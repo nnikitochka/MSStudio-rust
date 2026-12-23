@@ -1,0 +1,14 @@
+0 21 comment
+22 26 key
+26 27 separator
+27 42 value
+43 46 key
+46 47 separator
+47 53 invalid_escape
+54 59 key
+59 60 separator
+60 64 invalid_escape
+65 68 key
+68 72 invalid_escape
+72 73 separator
+73 76 value

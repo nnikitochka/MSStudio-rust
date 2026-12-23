@@ -1,0 +1,252 @@
+//! Однопроходный лексер по правилам java.util.Properties.load(Reader).
+//!
+//! Разделение на ключ и значение выполняется до обработки escape-последовательностей.
+//! Переносы логической строки только пропускаются, поэтому проверка \\u может
+//! продолжаться на следующей физической строке без копирования текста.
+
+use std::ops::Range;
+use std::time::Instant;
+
+use super::PropertiesHighlightKind::{self as Kind, *};
+use super::{
+    PropertiesAnalysis, PropertiesDiagnostic, PropertiesDiagnosticKind, PropertiesHighlight,
+};
+use crate::syntax::MAX_HIGHLIGHTS;
+
+pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
+    let mut scanner = Scanner::default();
+    let mut offset = 0;
+    let bytes = source.as_bytes();
+    while offset < bytes.len() {
+        if Instant::now() >= deadline {
+            return Err(ResourceLimit);
+        }
+        let end = bytes[offset..]
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .map_or(bytes.len(), |position| offset + position);
+        let next = match bytes.get(end..) {
+            Some([b'\r', b'\n', ..]) => end + 2,
+            Some([b'\r' | b'\n', ..]) => end + 1,
+            _ => end,
+        };
+        scanner.line(source, offset..end, next)?;
+        offset = next;
+    }
+    scanner.finish_escape()?;
+    if Instant::now() >= deadline {
+        return Err(ResourceLimit);
+    }
+    Ok(scanner.result)
+}
+
+pub(super) struct ResourceLimit;
+
+/// Состояние относится к логической, а не физической строке.
+#[derive(Default)]
+enum Field {
+    #[default]
+    Start,
+    Key,
+    BeforeSeparator,
+    AfterSeparator,
+    Value,
+}
+
+#[derive(Default)]
+enum PendingEscape {
+    #[default]
+    None,
+    Slash(Range<usize>),
+    Unicode {
+        range: Range<usize>,
+        remaining: u8,
+        valid: bool,
+    },
+}
+
+#[derive(Default)]
+struct Scanner {
+    field: Field,
+    // В ключе экранирован именно следующий символ, а не вся Unicode-последовательность.
+    key_slash: bool,
+    escape: PendingEscape,
+    result: PropertiesAnalysis,
+}
+
+impl Scanner {
+    fn line(&mut self, source: &str, line: Range<usize>, next: usize) -> Result<(), ResourceLimit> {
+        let content_start = source.as_bytes()[line.clone()]
+            .iter()
+            .position(|&byte| !space(byte))
+            .map_or(line.end, |position| line.start + position);
+
+        // Комментарий не продолжается на следующей строке, даже если оканчивается \\.
+        if matches!(self.field, Field::Start)
+            && content_start < line.end
+            && matches!(source.as_bytes()[content_start], b'#' | b'!')
+        {
+            return self.span(content_start..line.end, Comment);
+        }
+
+        let continued = source.as_bytes()[content_start..line.end]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count()
+            % 2
+            == 1;
+        let content_end = line.end - usize::from(continued);
+
+        // IDEA включает отступ продолженного значения в его цвет. Для Java
+        // этот отступ не является частью значения или Unicode-последовательности.
+        if matches!(self.field, Field::Value | Field::AfterSeparator)
+            && matches!(self.escape, PendingEscape::None)
+        {
+            self.span(line.start..content_start, Value)?;
+        }
+
+        for (relative, ch) in source[content_start..content_end].char_indices() {
+            let start = content_start + relative;
+            self.character(ch, start..start + ch.len_utf8())?;
+        }
+        if continued {
+            // Нечётный последний слеш и CR/LF/CRLF удаляются до разбора логической строки.
+            // В конце файла Java также принимает и удаляет последний нечётный слеш.
+            match &mut self.escape {
+                PendingEscape::None => self.span(content_end..next, Escape)?,
+                PendingEscape::Slash(range) | PendingEscape::Unicode { range, .. } => {
+                    range.end = next;
+                }
+            }
+        } else {
+            self.finish_escape()?;
+            self.field = Field::Start;
+            self.key_slash = false;
+        }
+        Ok(())
+    }
+
+    fn character(&mut self, ch: char, range: Range<usize>) -> Result<(), ResourceLimit> {
+        let field_space = matches!(ch, ' ' | '\t' | '\x0c');
+        let separator = matches!(ch, '=' | ':');
+        match self.field {
+            Field::Start | Field::Key if !self.key_slash && (separator || field_space) => {
+                self.finish_escape()?;
+                self.field = if separator {
+                    self.span(range, Separator)?;
+                    Field::AfterSeparator
+                } else {
+                    Field::BeforeSeparator
+                };
+                Ok(())
+            }
+            Field::BeforeSeparator | Field::AfterSeparator if field_space => Ok(()),
+            Field::BeforeSeparator if separator => {
+                self.field = Field::AfterSeparator;
+                self.span(range, Separator)
+            }
+            Field::BeforeSeparator | Field::AfterSeparator => {
+                self.field = Field::Value;
+                self.field_character(ch, range, Value)
+            }
+            Field::Start | Field::Key => {
+                self.field = Field::Key;
+                self.key_slash = ch == '\\' && !self.key_slash;
+                self.field_character(ch, range, Key)
+            }
+            Field::Value => self.field_character(ch, range, Value),
+        }
+    }
+
+    fn field_character(
+        &mut self,
+        ch: char,
+        range: Range<usize>,
+        kind: Kind,
+    ) -> Result<(), ResourceLimit> {
+        match std::mem::take(&mut self.escape) {
+            PendingEscape::None if ch == '\\' => self.escape = PendingEscape::Slash(range),
+            PendingEscape::None => self.span(range, kind)?,
+            PendingEscape::Slash(start) if ch == 'u' => {
+                self.escape = PendingEscape::Unicode {
+                    range: start.start..range.end,
+                    remaining: 4,
+                    valid: true,
+                };
+            }
+            // Java не считает неизвестный escape ошибкой: слеш просто отбрасывается.
+            PendingEscape::Slash(start) => self.span(start.start..range.end, Escape)?,
+            PendingEscape::Unicode {
+                range: start,
+                remaining,
+                valid,
+            } => {
+                let valid = valid && ch.is_ascii_hexdigit();
+                let range = start.start..range.end;
+                // Java читает UTF-16 code units; диапазон UTF-8 не должен
+                // разрезать supplementary символ даже в ошибочном токене.
+                let remaining = remaining.saturating_sub(ch.len_utf16() as u8);
+                if remaining == 0 {
+                    self.unicode_escape(range, valid)?;
+                } else {
+                    self.escape = PendingEscape::Unicode {
+                        range,
+                        remaining,
+                        valid,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_escape(&mut self) -> Result<(), ResourceLimit> {
+        match std::mem::take(&mut self.escape) {
+            PendingEscape::None => Ok(()),
+            PendingEscape::Slash(range) => self.span(range, Escape),
+            // Токен закончился раньше обязательных четырёх цифр, включая пустой \\u.
+            PendingEscape::Unicode { range, .. } => self.unicode_escape(range, false),
+        }
+    }
+
+    fn unicode_escape(&mut self, range: Range<usize>, valid: bool) -> Result<(), ResourceLimit> {
+        if valid {
+            return self.span(range, Escape);
+        }
+        // Как и Java Reader, сообщаем первую синтаксическую ошибку. Остальные
+        // ошибочные escape-токены видны в подсветке, не перегружая UI диагностикой.
+        if self.result.diagnostics.is_empty() {
+            self.result.diagnostics.push(PropertiesDiagnostic {
+                range: range.clone(),
+                kind: PropertiesDiagnosticKind::InvalidUnicodeEscape,
+            });
+        }
+        self.span(range, InvalidEscape)
+    }
+
+    /// Диапазоны сразу формируются по порядку, без сортировки или наложений.
+    fn span(&mut self, range: Range<usize>, kind: Kind) -> Result<(), ResourceLimit> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if let Some(last) = self.result.highlights.last_mut()
+            && last.kind == kind
+            && last.range.end == range.start
+        {
+            last.range.end = range.end;
+            return Ok(());
+        }
+        if self.result.highlights.len() == MAX_HIGHLIGHTS {
+            return Err(ResourceLimit);
+        }
+        self.result
+            .highlights
+            .push(PropertiesHighlight { range, kind });
+        Ok(())
+    }
+}
+
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\x0c')
+}
