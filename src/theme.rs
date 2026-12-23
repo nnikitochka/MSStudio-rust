@@ -12,6 +12,15 @@ pub(crate) struct Palette {
     pub icon: u32,
     pub selection: u32,
     pub hover: u32,
+    pub row_hover: u32,
+    pub tab_hover: u32,
+    pub toolbar_hover: u32,
+    pub toolbar_pressed: u32,
+    pub toolbar_border: u32,
+    pub popup: u32,
+    pub inactive_selection: u32,
+    pub inactive_tab: u32,
+    pub inactive_tab_border: u32,
     pub tab: u32,
     pub tab_border: u32,
     pub accent: u32,
@@ -45,7 +54,18 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     secondary: 0x73767c,
     icon: 0xc3c5cb,
     selection: 0x2a4371,
-    hover: 0x303238,
+    hover: 0x2e2f30,
+    // Source overlays: white #10 on island, white #17 on island/chrome,
+    // white #29 and #21 on chrome. These are precomposited opaque colors.
+    row_hover: 0x27282a,
+    tab_hover: 0x2e2f30,
+    toolbar_hover: 0x3a3b3f,
+    toolbar_pressed: 0x494b4e,
+    toolbar_border: 0x424447,
+    popup: 0x26282c,
+    inactive_selection: 0x33353b,
+    inactive_tab: 0x26282c,
+    inactive_tab_border: 0x40434a,
     tab: 0x233558,
     tab_border: 0x2e4d89,
     accent: 0x3871e1,
@@ -70,16 +90,20 @@ pub(crate) mod metrics {
     pub const ISLAND_RADIUS: f32 = 10.;
     pub const CONTROL_RADIUS: f32 = 6.;
     pub const ISLAND_GAP: f32 = 6.;
+    pub const ISLAND_INSET: f32 = ISLAND_GAP * 0.5;
+    pub const SPLITTER_MIN: f32 = 30.;
     pub const HEADER_HEIGHT: f32 = 40.;
     pub const PANE_HEADER_HEIGHT: f32 = 41.;
     pub const STATUS_HEIGHT: f32 = 27.;
-    pub const RAIL_WIDTH: f32 = 43.;
+    // StripeToolbar.Button 37pt + transparent 1pt toolbar border.
+    pub const RAIL_WIDTH: f32 = 38.;
     pub const RAIL_BUTTON_WIDTH: f32 = 37.;
     pub const RAIL_BUTTON_HEIGHT: f32 = 40.;
     pub const TOOLBAR_BUTTON_SIZE: f32 = 30.;
+    pub const TITLE_BUTTON_SIZE: f32 = 40.;
+    pub const TOOLBAR_GROUP_GAP: f32 = 10.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
     pub const TAB_HEIGHT: f32 = 28.;
-    pub const TERMINAL_HEIGHT: f32 = 162.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;
     pub const EDITOR_LINE_HEIGHT: f32 = 19.;

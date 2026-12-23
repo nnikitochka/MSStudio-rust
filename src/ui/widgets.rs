@@ -47,7 +47,7 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     context.set_fonts(font_definitions());
     context.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = color(palette.island);
+    visuals.window_fill = color(palette.popup);
     visuals.panel_fill = color(palette.window);
     visuals.override_text_color = Some(color(palette.primary));
     visuals.selection.bg_fill = color(palette.selection);
@@ -126,9 +126,31 @@ pub(super) fn interactive(
     rect: Rect,
     label: &str,
 ) -> Response {
-    let response = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    response.on_hover_cursor(CursorIcon::PointingHand)
+    control_response(ui, id, rect, label, true)
+}
+
+pub(super) fn control_response(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(id),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub(super) struct IconButton {
@@ -213,8 +235,7 @@ pub(super) fn control_action(
 ) -> Option<Action> {
     let label = localization.text(control.label);
     if !control.enabled {
-        let response = ui.interact(rect, ui.make_persistent_id(id), Sense::hover());
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+        control_response(ui, id, rect, label, false).on_hover_text(label);
         glyph(
             ui.painter(),
             control.icon,

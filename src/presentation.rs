@@ -5,13 +5,80 @@ mod panels;
 
 pub(crate) use panels::*;
 
-use crate::workspace::{FileId, FolderId, Workspace};
+use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, Workspace};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum PanelId {
     Project,
     Terminal,
     Details,
+}
+
+impl PanelId {
+    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Terminal, Self::Details];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Project => 0,
+            Self::Terminal => 1,
+            Self::Details => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum FocusTarget {
+    Editor,
+    Panel(PanelId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PanelSizes {
+    pub project: u16,
+    pub details: u16,
+    pub terminal: u16,
+}
+
+impl Default for PanelSizes {
+    fn default() -> Self {
+        Self {
+            project: 2500,
+            details: 2500,
+            terminal: 3300,
+        }
+    }
+}
+
+impl PanelSizes {
+    fn resize(&mut self, panel: PanelId, basis_points: u16) -> bool {
+        let size = match panel {
+            PanelId::Project => &mut self.project,
+            PanelId::Terminal => &mut self.terminal,
+            PanelId::Details => &mut self.details,
+        };
+        let target = basis_points.min(10_000);
+        if *size == target {
+            return false;
+        }
+        *size = target;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum SwitchTarget {
+    File(FileId),
+    Panel(PanelId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum SwitchMovement {
+    Next,
+    Previous,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -23,14 +90,36 @@ pub(crate) enum WindowAction {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Action {
+    Unavailable,
     TogglePanel(PanelId),
+    ActivatePanel(PanelId),
+    FocusPanel(PanelId),
+    HidePanel(PanelId),
+    HideActivePanel,
+    ToggleAllPanels,
+    TogglePanelMaximized(PanelId),
+    ResizePanel(PanelId, u16),
+    FocusEditor,
+    SetCaret(FileId, usize, usize),
     ToggleMenu,
     CloseMenu,
+    Escape,
+    SelectTreeNode(TreeId),
+    ActivateTreeNode(TreeId),
+    ActivateSelectedTreeNode,
+    MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     OpenFile(FileId),
+    RevealFile(FileId),
     CloseFile(FileId),
-    CloseActiveFile,
+    CloseFocusedContent,
+    CloseFileGroup(FileId, TabGroup),
     NextFile,
+    PreviousFile,
+    ShowSwitcher(bool),
+    MoveSwitcher(SwitchMovement),
+    ConfirmSwitcher,
+    ChooseSwitcher(SwitchTarget),
     Window(WindowAction),
 }
 
@@ -43,20 +132,28 @@ pub(crate) enum Effect {
 
 pub(crate) struct Presentation {
     workspace: Workspace,
-    show_project: bool,
-    show_terminal: bool,
-    show_details: bool,
+    visible: [bool; 3],
+    restore_panels: Option<([bool; 3], Option<PanelId>)>,
+    focus: FocusTarget,
+    panel_history: Vec<PanelId>,
+    sizes: PanelSizes,
+    maximized_panel: Option<PanelId>,
     show_menu: bool,
+    switcher: Option<SwitchTarget>,
 }
 
 impl Default for Presentation {
     fn default() -> Self {
         Self {
             workspace: Workspace::default(),
-            show_project: true,
-            show_terminal: true,
-            show_details: false,
+            visible: [true, true, false],
+            restore_panels: None,
+            focus: FocusTarget::Editor,
+            panel_history: Vec::new(),
+            sizes: PanelSizes::default(),
+            maximized_panel: None,
             show_menu: false,
+            switcher: None,
         }
     }
 }
@@ -66,50 +163,276 @@ impl Presentation {
         WorkbenchModel::from_state(self)
     }
 
-    pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
-        let changed = match action {
-            Action::TogglePanel(panel) => {
-                let visible = match panel {
-                    PanelId::Project => &mut self.show_project,
-                    PanelId::Terminal => &mut self.show_terminal,
-                    PanelId::Details => &mut self.show_details,
-                };
-                *visible = !*visible;
-                self.show_menu = false;
-                true
-            }
-            Action::ToggleMenu => {
-                self.show_menu = !self.show_menu;
-                true
-            }
-            Action::CloseMenu => std::mem::take(&mut self.show_menu),
-            Action::ToggleFolder(folder) => {
+    fn panel_visible(&self, panel: PanelId) -> bool {
+        self.visible[panel.index()]
+    }
+
+    fn set_focus(&mut self, focus: FocusTarget) -> bool {
+        if self.focus == focus {
+            return false;
+        }
+        self.focus = focus;
+        true
+    }
+
+    fn focus_panel(&mut self, panel: PanelId) -> bool {
+        if !self.panel_visible(panel) {
+            return false;
+        }
+        self.panel_history.retain(|&id| id != panel);
+        self.panel_history.insert(0, panel);
+        let mut changed = self.set_focus(FocusTarget::Panel(panel));
+        if self.maximized_panel.is_some_and(|id| id != panel) {
+            self.maximized_panel = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn show_panel(&mut self, panel: PanelId) -> bool {
+        let changed = !self.panel_visible(panel);
+        self.visible[panel.index()] = true;
+        self.focus_panel(panel) || changed
+    }
+
+    fn hide_panel(&mut self, panel: PanelId) -> bool {
+        if !self.panel_visible(panel) {
+            return false;
+        }
+        self.visible[panel.index()] = false;
+        if self.focus == FocusTarget::Panel(panel) {
+            self.set_focus(FocusTarget::Editor);
+        }
+        if self.maximized_panel == Some(panel) {
+            self.maximized_panel = None;
+        }
+        true
+    }
+
+    fn toggle_all_panels(&mut self) -> bool {
+        if self.visible.iter().any(|&visible| visible) {
+            self.restore_panels = Some((self.visible, self.maximized_panel));
+            self.visible = [false; 3];
+            self.focus = FocusTarget::Editor;
+            self.maximized_panel = None;
+            true
+        } else if let Some((restore, maximized)) = self.restore_panels.take() {
+            self.visible = restore;
+            self.maximized_panel = maximized;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_file(&mut self, file: FileId) -> bool {
+        let changed = self.workspace.open(file);
+        self.set_focus(FocusTarget::Editor) || changed
+    }
+
+    fn activate_tree_node(&mut self, node: TreeId) -> bool {
+        let selected = self.workspace.select_node(node);
+        match node {
+            TreeId::Folder(folder) => {
+                self.focus_panel(PanelId::Project);
                 self.workspace.toggle_folder(folder);
                 true
             }
-            Action::OpenFile(file) => {
-                let changed = self.workspace.active_file() != Some(file);
-                self.workspace.open(file);
-                changed
+            TreeId::File(file) => self.open_file(file) || selected,
+        }
+    }
+
+    fn switch_targets(&self) -> Vec<SwitchTarget> {
+        self.workspace
+            .recent_files()
+            .iter()
+            .copied()
+            .map(SwitchTarget::File)
+            .chain(PanelId::ALL.into_iter().map(SwitchTarget::Panel))
+            .collect()
+    }
+
+    fn show_switcher(&mut self, forward: bool) -> bool {
+        if self.switcher.is_some() {
+            return self.move_switcher(if forward {
+                SwitchMovement::Next
+            } else {
+                SwitchMovement::Previous
+            });
+        }
+        let current = self.workspace.active_file();
+        let files = self.workspace.recent_files();
+        // Стартовое выделение — первый недавний файл, отличный от открытого в редакторе.
+        self.switcher = files
+            .iter()
+            .copied()
+            .find(|&id| Some(id) != current)
+            .or_else(|| files.first().copied())
+            .map(SwitchTarget::File)
+            .or(Some(SwitchTarget::Panel(PanelId::Project)));
+        self.show_menu = false;
+        true
+    }
+
+    fn move_switcher(&mut self, movement: SwitchMovement) -> bool {
+        let Some(selected) = self.switcher else {
+            return false;
+        };
+        let list = self.switch_targets();
+        let Some(i) = list.iter().position(|&item| item == selected) else {
+            return false;
+        };
+        let files = self.workspace.recent_files();
+        let in_files = matches!(selected, SwitchTarget::File(_));
+        let target = match movement {
+            SwitchMovement::Next => list[(i + 1) % list.len()],
+            SwitchMovement::Previous => list[(i + list.len() - 1) % list.len()],
+            SwitchMovement::Up if in_files => list[i.saturating_sub(1)],
+            SwitchMovement::Down if in_files => list[(i + 1).min(files.len() - 1)],
+            SwitchMovement::Up => list[i.saturating_sub(1).max(files.len())],
+            SwitchMovement::Down => list[(i + 1).min(list.len() - 1)],
+            SwitchMovement::Left if in_files => SwitchTarget::Panel(PanelId::Project),
+            SwitchMovement::Right if !in_files => files
+                .first()
+                .copied()
+                .map(SwitchTarget::File)
+                .unwrap_or(selected),
+            _ => selected,
+        };
+        self.switcher = Some(target);
+        target != selected
+    }
+
+    fn choose_switcher(&mut self, target: SwitchTarget) -> bool {
+        if self.switcher.take().is_none() {
+            return false;
+        }
+        match target {
+            SwitchTarget::File(file) => {
+                self.open_file(file);
             }
-            Action::CloseFile(file) => {
-                let changed = self.workspace.open_files().contains(&file);
-                self.workspace.close(file);
-                changed
+            SwitchTarget::Panel(panel) => {
+                self.show_panel(panel);
             }
-            Action::CloseActiveFile => {
-                if let Some(file) = self.workspace.active_file() {
-                    self.workspace.close(file);
+        }
+        true
+    }
+
+    pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
+        let changed = match action {
+            Action::Unavailable => false,
+            // Мышиный stripe переключает видимость. Клавиатурный Activate сначала фокусирует.
+            Action::TogglePanel(panel) => {
+                self.show_menu = false;
+                if self.panel_visible(panel) {
+                    self.hide_panel(panel)
+                } else {
+                    self.show_panel(panel)
+                }
+            }
+            Action::ActivatePanel(panel) => {
+                self.show_menu = false;
+                if self.panel_visible(panel) && self.focus == FocusTarget::Panel(panel) {
+                    self.hide_panel(panel)
+                } else {
+                    self.show_panel(panel)
+                }
+            }
+            Action::FocusPanel(panel) => self.focus_panel(panel),
+            Action::HidePanel(panel) => self.hide_panel(panel),
+            Action::HideActivePanel => match self.focus {
+                FocusTarget::Panel(panel) => self.hide_panel(panel),
+                FocusTarget::Editor => self
+                    .panel_history
+                    .iter()
+                    .copied()
+                    .find(|&id| self.panel_visible(id))
+                    .is_some_and(|id| self.hide_panel(id)),
+            },
+            Action::ToggleAllPanels => self.toggle_all_panels(),
+            Action::TogglePanelMaximized(panel) => {
+                if self.panel_visible(panel) {
+                    let was_maximized = self.maximized_panel == Some(panel);
+                    self.focus_panel(panel);
+                    self.maximized_panel = (!was_maximized).then_some(panel);
                     true
                 } else {
                     false
                 }
             }
-            Action::NextFile => {
-                let changed = self.workspace.open_files().len() > 1;
-                self.workspace.next_file();
-                changed
+            Action::ResizePanel(panel, size) => {
+                let changed = self.sizes.resize(panel, size);
+                if self.maximized_panel == Some(panel) {
+                    self.maximized_panel = None;
+                    true
+                } else {
+                    changed
+                }
             }
+            Action::FocusEditor => self.set_focus(FocusTarget::Editor),
+            Action::SetCaret(file, line, column) => {
+                let changed = self.workspace.set_caret(file, line, column);
+                self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::ToggleMenu => {
+                self.switcher = None;
+                self.show_menu = !self.show_menu;
+                true
+            }
+            Action::CloseMenu => std::mem::take(&mut self.show_menu),
+            Action::Escape => {
+                if self.switcher.take().is_some() {
+                    true
+                } else if self.show_menu {
+                    self.show_menu = false;
+                    true
+                } else {
+                    self.set_focus(FocusTarget::Editor)
+                }
+            }
+            Action::SelectTreeNode(node) => {
+                let changed = self.workspace.select_node(node);
+                self.focus_panel(PanelId::Project) || changed
+            }
+            Action::ActivateTreeNode(node) => self.activate_tree_node(node),
+            Action::ActivateSelectedTreeNode => self
+                .workspace
+                .selected_node()
+                .is_some_and(|node| self.activate_tree_node(node)),
+            Action::MoveTreeSelection(movement) => self.workspace.move_tree_selection(movement),
+            Action::ToggleFolder(folder) => {
+                self.focus_panel(PanelId::Project);
+                self.workspace.toggle_folder(folder);
+                true
+            }
+            Action::OpenFile(file) => self.open_file(file),
+            Action::RevealFile(file) => {
+                let changed = self.workspace.reveal_file(file);
+                self.show_panel(PanelId::Project) || changed
+            }
+            Action::CloseFile(file) => self.workspace.close(file),
+            Action::CloseFocusedContent => match self.focus {
+                FocusTarget::Panel(panel) => self.hide_panel(panel),
+                FocusTarget::Editor => self
+                    .workspace
+                    .active_file()
+                    .is_some_and(|file| self.workspace.close(file)),
+            },
+            Action::CloseFileGroup(file, group) => self.workspace.close_group(file, group),
+            Action::NextFile => {
+                let changed = self.workspace.adjacent_file(true);
+                self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::PreviousFile => {
+                let changed = self.workspace.adjacent_file(false);
+                self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::ShowSwitcher(forward) => self.show_switcher(forward),
+            Action::MoveSwitcher(movement) => self.move_switcher(movement),
+            Action::ConfirmSwitcher => self
+                .switcher
+                .is_some_and(|target| self.choose_switcher(target)),
+            Action::ChooseSwitcher(target) => self.choose_switcher(target),
             Action::Window(window) => return Effect::Window(window),
         };
 
@@ -124,57 +447,108 @@ impl Presentation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::localization::Key;
 
     #[test]
-    fn descriptors_emit_typed_actions_and_state_is_the_only_mutable_source() {
+    fn tree_single_click_selects_only_and_activation_opens() {
         let mut state = Presentation::default();
-        let initial = state.model();
-        let project = initial.project.as_ref().unwrap();
-        let commands = project
+        let model = state.model();
+        let row = model
+            .project
+            .as_ref()
+            .unwrap()
             .rows
             .iter()
-            .find(|row| row.action == Action::OpenFile(FileId::Commands))
+            .find(|row| row.select_action == Action::SelectTreeNode(TreeId::File(FileId::Commands)))
             .unwrap();
-        assert_eq!(commands.label, "ServerCommands.kt");
-        assert!(!commands.selected);
-        assert_eq!(state.dispatch(commands.action), Effect::Changed);
-
-        let updated = state.model();
-        assert_eq!(
-            updated.editor.document.as_ref().unwrap().id,
-            FileId::Commands
-        );
-        let tab = updated
-            .editor
-            .tabs
-            .iter()
-            .find(|tab| tab.id == FileId::Commands)
-            .unwrap();
-        assert!(tab.selected);
-        assert_eq!(state.dispatch(tab.close_action), Effect::Changed);
-        assert_eq!(state.model().editor.tabs.len(), 3);
-
-        assert_eq!(
-            state.dispatch(Action::TogglePanel(PanelId::Project)),
-            Effect::Changed
-        );
-        assert!(state.model().project.is_none());
-        assert_eq!(
-            state.dispatch(Action::Window(WindowAction::Minimize)),
-            Effect::Window(WindowAction::Minimize)
-        );
-        assert!(state.model().project.is_none());
+        assert_eq!(row.label, "ServerCommands.kt");
+        assert!(!row.selected);
+        assert_eq!(state.dispatch(row.select_action), Effect::Changed);
+        assert_eq!(state.focus, FocusTarget::Panel(PanelId::Project));
+        assert_eq!(state.workspace.active_file(), Some(FileId::Plugin));
+        state.dispatch(row.activate_action);
+        assert_eq!(state.workspace.active_file(), Some(FileId::Commands));
+        assert_eq!(state.focus, FocusTarget::Editor);
+        state.dispatch(Action::CloseFile(FileId::Commands));
+        assert_eq!(state.workspace.open_files().len(), 3);
     }
 
     #[test]
-    fn folding_project_updates_rows_without_losing_open_tabs() {
+    fn mouse_visibility_and_keyboard_activation_are_distinct() {
         let mut state = Presentation::default();
-        let count = state.model().editor.tabs.len();
-        state.dispatch(Action::ToggleFolder(FolderId::Project));
+        state.dispatch(Action::ActivatePanel(PanelId::Project));
+        assert!(state.panel_visible(PanelId::Project));
+        assert_eq!(state.focus, FocusTarget::Panel(PanelId::Project));
+        state.dispatch(Action::Escape);
+        assert_eq!(state.focus, FocusTarget::Editor);
+        state.dispatch(Action::TogglePanel(PanelId::Project));
+        assert!(!state.panel_visible(PanelId::Project));
+        state.dispatch(Action::ActivatePanel(PanelId::Project));
+        state.dispatch(Action::ActivatePanel(PanelId::Project));
+        assert!(!state.panel_visible(PanelId::Project));
+        assert_eq!(state.focus, FocusTarget::Editor);
+    }
+
+    #[test]
+    fn panel_hiding_restores_layout_and_keeps_sizes() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 3100));
+        state.dispatch(Action::TogglePanel(PanelId::Details));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        assert_eq!(state.model().maximized_panel, Some(PanelId::Details));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        assert_eq!(state.model().maximized_panel, None);
+        state.dispatch(Action::ToggleAllPanels);
         let model = state.model();
-        assert_eq!(model.project.as_ref().unwrap().rows.len(), 1);
-        assert_eq!(model.editor.tabs.len(), count);
-        assert!(matches!(model.toolbar.menu.label, Key::MainMenu));
+        assert!(model.project.is_none() && model.details.is_none() && model.terminal.is_none());
+        state.dispatch(Action::ToggleAllPanels);
+        let model = state.model();
+        assert!(model.project.is_some() && model.details.is_some() && model.terminal.is_some());
+        assert_eq!(model.sizes.project, 3100);
+        state.dispatch(Action::FocusPanel(PanelId::Terminal));
+        state.dispatch(Action::HideActivePanel);
+        assert!(!state.panel_visible(PanelId::Terminal));
+    }
+
+    #[test]
+    fn shift_escape_hides_last_focused_visible_panel_after_escape() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::FocusPanel(PanelId::Project));
+        state.dispatch(Action::FocusPanel(PanelId::Terminal));
+        state.dispatch(Action::Escape);
+        state.dispatch(Action::HideActivePanel);
+        assert!(!state.panel_visible(PanelId::Terminal));
+        assert!(state.panel_visible(PanelId::Project));
+    }
+
+    #[test]
+    fn switcher_navigates_tools_and_files_without_activating_until_confirmed() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ShowSwitcher(true));
+        state.dispatch(Action::MoveSwitcher(SwitchMovement::Left));
+        state.dispatch(Action::MoveSwitcher(SwitchMovement::Down));
+        assert_eq!(state.switcher, Some(SwitchTarget::Panel(PanelId::Terminal)));
+        assert_eq!(state.focus, FocusTarget::Editor);
+        state.dispatch(Action::ConfirmSwitcher);
+        assert_eq!(state.focus, FocusTarget::Panel(PanelId::Terminal));
+        assert!(state.switcher.is_none());
+    }
+
+    #[test]
+    fn switcher_previews_mru_and_commits_only_on_confirmation() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::OpenFile(FileId::BuildScript));
+        state.dispatch(Action::OpenFile(FileId::Plugin));
+        state.dispatch(Action::ShowSwitcher(true));
+        assert_eq!(
+            state.switcher,
+            Some(SwitchTarget::File(FileId::BuildScript))
+        );
+        assert_eq!(state.workspace.active_file(), Some(FileId::Plugin));
+        state.dispatch(Action::Escape);
+        assert_eq!(state.workspace.active_file(), Some(FileId::Plugin));
+        state.dispatch(Action::ShowSwitcher(true));
+        state.dispatch(Action::ConfirmSwitcher);
+        assert_eq!(state.workspace.active_file(), Some(FileId::BuildScript));
+        assert!(state.switcher.is_none());
     }
 }

@@ -1,15 +1,15 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Align2, FontId, Layout, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2,
-    text::{LayoutJob, TextFormat},
+    Align, Align2, Button, FontId, Layout, PointerButton, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, pos2,
+    text::{CCursor, LayoutJob, TextFormat},
     vec2,
 };
 
 use crate::{
-    presentation::{Action, EditorModel, EditorTab},
+    presentation::{Action, EditorDocument, EditorModel, EditorTab},
     theme::{EditorPalette, metrics},
-    workspace::{Document, FileId},
 };
 
 use super::{
@@ -40,7 +40,7 @@ impl Studio {
             .auto_shrink([false, false])
             .show(&mut tab_ui, |ui| {
                 for tab in &model.tabs {
-                    actions.extend(self.editor_tab(ui, tab));
+                    self.editor_tab(ui, tab, model.active, actions);
                     ui.add_space(4.);
                 }
             });
@@ -49,34 +49,59 @@ impl Studio {
             pos2(rect.left() + 1., tabs.bottom()),
             pos2(rect.right() - 1., rect.bottom() - 2.),
         );
+        let body_response = ui.interact(body, ui.make_persistent_id("editor-body"), Sense::click());
+        if body_response.clicked() {
+            actions.push(model.focus_action);
+        }
         match &model.document {
-            Some(active) => self.preview_document(ui, body, active.id, &active.document),
+            Some(active) => self.preview_document(ui, body, active, model.active, actions),
             None => self.empty_editor(ui, body, model),
         }
     }
 
-    fn editor_tab(&self, ui: &mut Ui, tab: &EditorTab) -> Option<Action> {
+    fn editor_tab(
+        &self,
+        ui: &mut Ui,
+        tab: &EditorTab,
+        editor_active: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let palette = self.palette;
         let id = tab.id;
-        let selected = tab.selected;
         let width = text_width(ui.painter(), tab.name, metrics::BODY_SIZE) + 60.;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, metrics::TAB_HEIGHT), Sense::hover());
-        let close = Rect::from_center_size(rect.right_center() - vec2(15., 0.), vec2(17., 17.));
+        let (rect, container) =
+            ui.allocate_exact_size(vec2(width, metrics::TAB_HEIGHT), Sense::hover());
+        let close = rect.with_min_x(rect.right() - 29.);
         // Закрытие вкладки имеет отдельную область ввода, не совпадающую с выбором.
         let body = rect.with_max_x(close.left());
         let select = interactive(ui, ("tab", id), body, tab.name);
-        if selected || select.hovered() {
+        if tab.selected || select.hovered() {
             ui.painter().rect_filled(
                 rect,
                 metrics::CONTROL_RADIUS,
-                color(if selected { palette.tab } else { palette.hover }),
+                color(if tab.selected {
+                    if editor_active {
+                        palette.tab
+                    } else {
+                        palette.inactive_tab
+                    }
+                } else {
+                    palette.tab_hover
+                }),
             );
         }
-        if selected {
+        if tab.selected {
             ui.painter().rect_stroke(
                 rect,
                 metrics::CONTROL_RADIUS,
-                Stroke::new(1.0, color(palette.tab_border)),
+                Stroke::new(
+                    1.0,
+                    color(if editor_active {
+                        palette.tab_border
+                    } else {
+                        palette.inactive_tab_border
+                    }),
+                ),
                 StrokeKind::Inside,
             );
         }
@@ -93,7 +118,7 @@ impl Studio {
             Align2::LEFT_CENTER,
             tab.name,
             metrics::BODY_SIZE,
-            if selected {
+            if tab.selected {
                 palette.primary
             } else {
                 palette.muted
@@ -108,20 +133,50 @@ impl Studio {
             IconButton::new(Icon::X)
                 .side(12.)
                 .show(ui, ("close-tab", id), close, &label, palette);
-        if close_response.clicked() {
-            Some(tab.close_action)
+        let shift_close =
+            select.clicked_by(PointerButton::Primary) && ui.input(|input| input.modifiers.shift);
+        if close_response.clicked()
+            || close_response.clicked_by(PointerButton::Middle)
+            || select.clicked_by(PointerButton::Middle)
+            || shift_close
+        {
+            actions.push(tab.close_action);
+        } else if select.double_clicked() {
+            actions.push(tab.select_action);
+            actions.push(tab.maximize_action);
         } else if select.clicked() {
-            Some(tab.select_action)
-        } else {
-            None
+            actions.push(tab.select_action);
         }
+
+        // ПКМ адресован вкладке под мышью, даже если выбрана другая вкладка.
+        container.container_context_menu(|ui| {
+            for item in &tab.context {
+                if ui
+                    .add_enabled(
+                        item.enabled,
+                        Button::new(self.localization.text(item.label)),
+                    )
+                    .clicked()
+                {
+                    actions.push(item.action);
+                    ui.close();
+                }
+            }
+        });
     }
 
-    fn preview_document(&self, ui: &mut Ui, rect: Rect, id: FileId, doc: &Document) {
+    fn preview_document(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        active: &EditorDocument,
+        editor_active: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let palette = self.palette;
         let mut child = section(
             ui,
-            ("editor-preview", id.key()),
+            ("editor-preview", active.id.key()),
             rect,
             Layout::top_down(Align::Min),
         );
@@ -129,17 +184,18 @@ impl Studio {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 ui.add_space(6.);
-                for (index, source) in doc.text.lines().enumerate() {
+                for (index, source) in active.document.text.lines().enumerate() {
                     let galley = ui
                         .painter()
                         .layout_job(highlighted_line(source, &palette.editor));
                     let width = ui.available_width().max(51. + galley.size().x + 8.);
-                    let (row, _) = ui.allocate_exact_size(
+                    let (row, response) = ui.allocate_exact_size(
                         vec2(width, metrics::EDITOR_LINE_HEIGHT),
-                        Sense::hover(),
+                        Sense::click(),
                     );
                     let painter = ui.painter();
-                    if index == 0 {
+                    let (line, column) = active.caret;
+                    if index + 1 == line {
                         painter.rect_filled(row, 0, color(palette.editor.current_line));
                     }
                     painter.text(
@@ -149,11 +205,32 @@ impl Studio {
                         FontId::monospace(metrics::BODY_SIZE),
                         color(palette.editor.gutter),
                     );
-                    painter.galley(
-                        row.left_center() + vec2(51., -galley.size().y * 0.5),
-                        galley,
-                        color(palette.editor.text),
-                    );
+                    let origin = row.left_center() + vec2(51., -galley.size().y * 0.5);
+                    if response.clicked() {
+                        let col = response.interact_pointer_pos().map_or(1, |position| {
+                            if source.is_empty() || position.x < origin.x {
+                                1
+                            } else {
+                                galley.cursor_from_pos(position - origin).index.0 + 1
+                            }
+                        });
+                        actions.push(Action::SetCaret(active.id, index + 1, col));
+                    }
+                    if index + 1 == line && editor_active {
+                        let x = if source.is_empty() {
+                            origin.x
+                        } else {
+                            origin.x
+                                + galley
+                                    .pos_from_cursor(CCursor::new(column.saturating_sub(1)))
+                                    .left()
+                        };
+                        painter.line_segment(
+                            [pos2(x, row.top() + 2.), pos2(x, row.bottom() - 2.)],
+                            Stroke::new(1., color(palette.accent)),
+                        );
+                    }
+                    painter.galley(origin, galley, color(palette.editor.text));
                 }
             });
     }

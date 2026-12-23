@@ -1,13 +1,14 @@
 use super::{
     Studio,
-    widgets::{control_action, toolbar_cell},
+    icons::{Icon, glyph},
+    widgets::{color, control_response},
 };
 use crate::{
     presentation::{Action, Control, WindowAction},
     theme::metrics,
 };
 use eframe::egui::{
-    Context, CursorIcon, Id, InputState, Pos2, Rect, Sense, Ui, ViewportCommand, pos2,
+    Context, CursorIcon, Id, InputState, Pos2, Rect, Sense, Ui, ViewportCommand, pos2, vec2,
     viewport::ResizeDirection,
 };
 
@@ -20,18 +21,38 @@ impl Studio {
         controls: &[Control],
         actions: &mut Vec<Action>,
     ) -> f32 {
+        let maximized = ui.input(|input| input.viewport().maximized == Some(true));
+        let side = metrics::TITLE_BUTTON_SIZE;
+        let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
         for control in controls {
-            right -= metrics::TOOLBAR_BUTTON_SIZE;
-            actions.extend(control_action(
+            right -= side;
+            let rect = Rect::from_min_size(pos2(right, middle - side * 0.5), vec2(side, side));
+            let icon =
+                if maximized && control.action == Action::Window(WindowAction::ToggleMaximize) {
+                    Icon::Restore
+                } else {
+                    control.icon
+                };
+            let label = self.localization.text(control.label);
+            let response = control_response(
                 ui,
                 ("window", control.action),
-                toolbar_cell(right, middle),
-                *control,
-                self.localization,
-                self.palette,
-                18.,
-            ));
-            right -= 2.;
+                rect.intersect(safe_window),
+                label,
+                control.enabled,
+            );
+            if response.hovered() {
+                let fill = if control.action == Action::Window(WindowAction::Close) {
+                    self.palette.danger
+                } else {
+                    self.palette.toolbar_hover
+                };
+                ui.painter().rect_filled(rect, 0, color(fill));
+            }
+            glyph(ui.painter(), icon, rect.center(), 16., self.palette.icon);
+            if response.on_hover_text(label).clicked() && control.enabled {
+                actions.push(control.action);
+            }
         }
         right
     }

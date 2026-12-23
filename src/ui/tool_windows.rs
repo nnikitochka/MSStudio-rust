@@ -1,12 +1,12 @@
 use super::{
     Studio,
-    widgets::{color, control_action, text, text_width, toolbar_cell},
+    widgets::{color, control_action, section, text, text_width, toolbar_cell},
 };
 use crate::{
-    presentation::{Action, DetailsModel, TerminalModel},
+    presentation::{Action, Control, DetailsModel, TerminalModel},
     theme::{Palette, metrics},
 };
-use eframe::egui::{Align2, FontId, Rect, Ui, pos2, vec2};
+use eframe::egui::{Align, Align2, FontId, Layout, Rect, Sense, Ui, pos2, vec2};
 
 impl Studio {
     pub(super) fn console(
@@ -17,9 +17,21 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let palette = self.palette;
-        let painter = ui.painter().with_clip_rect(rect);
+        let mut ui = section(ui, "terminal-pane", rect, Layout::top_down(Align::Min));
+        let painter = ui.painter().clone();
         let title = self.localization.text(model.title);
-        pane_heading(&painter, rect, title, palette);
+        let heading = self.tool_window_heading(
+            &mut ui,
+            rect,
+            Heading {
+                title,
+                hide: model.hide,
+                focus: model.focus_action,
+                maximize: model.maximize_action,
+                active: model.active,
+            },
+            actions,
+        );
         let middle = rect.top() + metrics::PANE_HEADER_HEIGHT * 0.5;
         let tab = self.localization.text(model.tab);
         let left = rect.left() + 20. + text_width(&painter, title, metrics::BODY_SIZE);
@@ -36,15 +48,16 @@ impl Studio {
             metrics::SMALL_SIZE,
             palette.muted,
         );
-        actions.extend(control_action(
-            ui,
-            "hide-console",
-            toolbar_cell(rect.right() - 34., middle),
-            model.hide,
-            self.localization,
-            palette,
-            18.,
-        ));
+
+        let body = Rect::from_min_max(pos2(rect.left(), heading.bottom()), rect.max);
+        if !model.active
+            && body.is_positive()
+            && ui
+                .interact(body, ui.make_persistent_id("content-focus"), Sense::click())
+                .clicked()
+        {
+            actions.push(model.focus_action);
+        }
         let mut y = rect.top() + metrics::PANE_HEADER_HEIGHT + 5.;
         for (line, rgb) in [
             (
@@ -66,14 +79,37 @@ impl Studio {
         }
     }
 
-    pub(super) fn details_panel(&self, ui: &Ui, rect: Rect, model: &DetailsModel) {
-        let painter = ui.painter().with_clip_rect(rect);
-        pane_heading(
-            &painter,
+    pub(super) fn details_panel(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        model: &DetailsModel,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut ui = section(ui, "details-pane", rect, Layout::top_down(Align::Min));
+        let painter = ui.painter().clone();
+        let title = self.localization.text(model.title);
+        let heading = self.tool_window_heading(
+            &mut ui,
             rect,
-            self.localization.text(model.title),
-            self.palette,
+            Heading {
+                title,
+                hide: model.hide,
+                focus: model.focus_action,
+                maximize: model.maximize_action,
+                active: model.active,
+            },
+            actions,
         );
+        let body = Rect::from_min_max(pos2(rect.left(), heading.bottom()), rect.max);
+        if !model.active
+            && body.is_positive()
+            && ui
+                .interact(body, ui.make_persistent_id("content-focus"), Sense::click())
+                .clicked()
+        {
+            actions.push(model.focus_action);
+        }
         let x = rect.left() + 12.;
         let y = rect.top() + metrics::PANE_HEADER_HEIGHT;
         text(
@@ -98,9 +134,50 @@ impl Studio {
             self.localization.text(model.notice).to_owned(),
             FontId::proportional(metrics::SMALL_SIZE),
             color(self.palette.secondary),
-            rect.width() - 24.,
+            (rect.width() - 24.).max(1.),
         );
         painter.galley(pos2(x, y + 44.), notice, color(self.palette.secondary));
+    }
+
+    /// Заголовок tool window активирует её; двойной клик разворачивает
+    /// именно панель, а не системное окно. Семантика действия в диспетчере.
+    fn tool_window_heading(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        heading: Heading<'_>,
+        actions: &mut Vec<Action>,
+    ) -> Rect {
+        let header = rect.with_max_y((rect.top() + metrics::PANE_HEADER_HEIGHT).min(rect.bottom()));
+        let painter = ui.painter().clone();
+        pane_heading(&painter, rect, heading.title, self.palette);
+        let middle = rect.top() + metrics::PANE_HEADER_HEIGHT * 0.5;
+        let hide_rect = toolbar_cell(rect.right() - 34., middle).intersect(header);
+        let title_rect = header.with_max_x(hide_rect.left().max(header.left()));
+        if title_rect.is_positive() {
+            let response = ui.interact(
+                title_rect,
+                ui.make_persistent_id("pane-header"),
+                Sense::click(),
+            );
+            if response.double_clicked() {
+                actions.push(heading.maximize);
+            } else if response.clicked() && !heading.active {
+                actions.push(heading.focus);
+            }
+        }
+        if hide_rect.is_positive() {
+            actions.extend(control_action(
+                ui,
+                "hide-pane",
+                hide_rect,
+                heading.hide,
+                self.localization,
+                self.palette,
+                18.,
+            ));
+        }
+        header
     }
 }
 
@@ -116,4 +193,12 @@ fn pane_heading(painter: &eframe::egui::Painter, rect: Rect, label: &str, palett
         metrics::BODY_SIZE,
         palette.primary,
     );
+}
+
+struct Heading<'a> {
+    title: &'a str,
+    hide: Control,
+    focus: Action,
+    maximize: Action,
+    active: bool,
 }
