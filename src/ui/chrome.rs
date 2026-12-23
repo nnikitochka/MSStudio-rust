@@ -11,6 +11,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     widgets::{color, control_action, interactive, island, text, text_width, toolbar_cell},
+    window::resize_inset,
 };
 
 impl Studio {
@@ -130,13 +131,16 @@ impl Studio {
 
         if right > left {
             let drag = ui.interact(
-                Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())),
+                Rect::from_min_max(
+                    pos2(left, rect.top() + resize_inset(ui.ctx())),
+                    pos2(right, rect.bottom()),
+                ),
                 Id::unique("title-drag-region"),
                 Sense::click_and_drag(),
             );
             if drag.double_clicked() {
                 actions.push(Action::Window(WindowAction::ToggleMaximize));
-            } else if drag.drag_started() {
+            } else if drag.drag_started_by(eframe::egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
