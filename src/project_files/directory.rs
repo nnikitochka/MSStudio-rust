@@ -20,14 +20,11 @@ mod platform {
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
 
-    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
 
     use super::{Entry, EntryKind};
 
-    const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
-        .union(OFlags::DIRECTORY)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
+    use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root};
 
     pub(in crate::project_files) struct Directory(Dir);
 
@@ -35,6 +32,10 @@ mod platform {
         pub(in crate::project_files) fn open_root(path: &Path) -> io::Result<Self> {
             let fd = fs::open(path, OPEN_DIRECTORY, Mode::empty())?;
             Ok(Self(Dir::new(fd)?))
+        }
+
+        pub(in crate::project_files) fn open_registered_root(path: &Path) -> io::Result<Self> {
+            Ok(Self(Dir::new(open_registered_root(path)?)?))
         }
 
         pub(in crate::project_files) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
@@ -94,6 +95,11 @@ mod platform {
             Self::read(fs::canonicalize(path)?)
         }
 
+        pub(in crate::project_files) fn open_registered_root(path: &Path) -> io::Result<Self> {
+            crate::project_files::safe_open::check_registered_root(path)?;
+            Self::read(path.to_path_buf())
+        }
+
         pub(in crate::project_files) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
             let path = self.path.join(name);
             check_directory(&path)?;
@@ -138,16 +144,5 @@ mod platform {
         Ok(())
     }
 
-    fn is_indirect(metadata: &Metadata) -> bool {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            // Не обходим точки соединения каталогов и другие reparse points.
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return true;
-            }
-        }
-        metadata.file_type().is_symlink()
-    }
+    use crate::project_files::safe_open::is_indirect;
 }

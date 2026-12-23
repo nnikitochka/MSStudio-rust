@@ -1,0 +1,373 @@
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+
+struct TestArea(PathBuf);
+
+impl TestArea {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "msstudio-projects-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(fs::canonicalize(path).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("test directory: {error}"),
+            }
+        }
+    }
+
+    fn repo(&self) -> ProjectRepository {
+        ProjectRepository::new(self.0.join("metadata"))
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for TestArea {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn persists_named_projects_and_independent_roots_across_reopen() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    assert!(repo.list().unwrap().is_empty());
+    assert!(!repo.storage_path().exists());
+    let project = repo.create("  TerraCube  ").unwrap();
+    let other = repo.create("Another").unwrap();
+    let game = area.dir("game");
+    let proxy = area.dir("proxy");
+    fs::write(game.join("server.properties"), "motd=Game").unwrap();
+    fs::write(proxy.join("server.properties"), "motd=Proxy").unwrap();
+    let project = repo.add_root(&project.id(), "Игровая", &game).unwrap();
+    let project = repo.add_root(&project.id(), "Прокси", &proxy).unwrap();
+    let other = repo.add_root(&other.id(), "Игра", &game).unwrap();
+    drop(repo);
+
+    let reopened = area.repo();
+    assert_eq!(reopened.list().unwrap(), [other.clone(), project.clone()]);
+    assert_eq!(reopened.open(&project.id()).unwrap(), project);
+    assert_eq!(project.name(), "TerraCube");
+    assert_ne!(project.roots()[0].id(), project.roots()[1].id());
+    assert_ne!(project.roots()[0].id(), other.roots()[0].id());
+    let ids: Vec<_> = project
+        .roots()
+        .iter()
+        .map(|root| ProjectFileId::new(root.id(), "server.properties".into()))
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(project.read_text(&ids[0]).unwrap(), "motd=Game");
+    assert_eq!(project.read_text(&ids[1]).unwrap(), "motd=Proxy");
+    assert_eq!(
+        project.read_text(&ProjectFileId::new(
+            other.roots()[0].id(),
+            "server.properties".into()
+        )),
+        Err(ProjectError::RootNotFound),
+    );
+    assert_eq!(
+        project
+            .scan_root(&ids[0].root_id())
+            .unwrap()
+            .entries()
+            .len(),
+        1
+    );
+    assert_eq!(fs::read_dir(game).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(proxy).unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_duplicates_invalid_names_and_overlapping_storage() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    assert_eq!(repo.create(" "), Err(ProjectError::InvalidName));
+    assert!(!repo.storage_path().exists());
+    let project = repo.create("Сервер").unwrap();
+    assert_eq!(
+        repo.create("сервер"),
+        Err(ProjectError::DuplicateProjectName)
+    );
+    let root = area.dir("server");
+    let other = area.dir("other");
+    let project = repo.add_root(&project.id(), "Лобби", &root).unwrap();
+    assert_eq!(
+        repo.add_root(&project.id(), "лобби", &other),
+        Err(ProjectError::DuplicateRootName),
+    );
+    assert_eq!(
+        repo.add_root(&project.id(), "Другое", &root),
+        Err(ProjectError::DuplicateRootPath),
+    );
+    assert_eq!(
+        repo.add_root(&project.id(), "Нет", &area.0.join("missing")),
+        Err(ProjectError::InvalidRoot),
+    );
+    assert_eq!(
+        repo.add_root(&project.id(), "Общий", &area.0),
+        Err(ProjectError::RootOverlapsStorage),
+    );
+    assert_eq!(
+        repo.add_root(&project.id(), "Метаданные", repo.storage_path()),
+        Err(ProjectError::RootOverlapsStorage),
+    );
+    assert_eq!(repo.open(&project.id()).unwrap(), project);
+}
+
+#[test]
+fn disallows_adding_more_than_the_root_limit() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let mut project = repo.create("Project").unwrap();
+    for i in 0..MAX_ROOTS {
+        let name = format!("root-{i}");
+        let root = area.dir(&name);
+        project = repo.add_root(&project.id(), &name, &root).unwrap();
+    }
+    assert_eq!(
+        repo.add_root(&project.id(), "Another", &area.dir("extra")),
+        Err(ProjectError::RootLimit),
+    );
+    assert_eq!(repo.open(&project.id()).unwrap(), project);
+}
+
+#[test]
+fn missing_root_does_not_remove_project_or_other_roots() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let gone = area.dir("gone");
+    let live = area.dir("live");
+    let project = repo.add_root(&project.id(), "Gone", &gone).unwrap();
+    let project = repo.add_root(&project.id(), "Live", &live).unwrap();
+    fs::remove_dir(gone).unwrap();
+    let reopened = area.repo().open(&project.id()).unwrap();
+    assert_eq!(reopened, project);
+    assert!(matches!(
+        reopened.scan_root(&project.roots()[0].id()),
+        Err(ProjectError::Io(io::ErrorKind::NotFound))
+    ));
+    assert!(
+        reopened
+            .scan_root(&project.roots()[1].id())
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+}
+
+#[test]
+fn rejects_corrupt_metadata_and_unknown_version_without_overwriting() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    repo.create("Project").unwrap();
+    let catalog = repo.storage_path().join("projects.json");
+    for invalid in [b"invalid".as_slice(), br#"{"version":123,"projects":[]}"#,
+        br#"{"version":1,"projects":[{"id":1,"name":"A","roots":[]},{"id":1,"name":"B","roots":[]}]}"#] {
+        fs::write(&catalog, invalid).unwrap();
+        assert_eq!(repo.list(), Err(ProjectError::InvalidMetadata));
+        assert_eq!(repo.create("New"), Err(ProjectError::InvalidMetadata));
+        assert_eq!(fs::read(&catalog).unwrap(), invalid);
+    }
+    let file = fs::File::create(&catalog).unwrap();
+    file.set_len(1024 * 1024 + 1).unwrap();
+    assert_eq!(repo.list(), Err(ProjectError::MetadataTooLarge));
+}
+
+#[test]
+fn concurrent_creation_serializes_without_lost_projects_or_ids() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let reader = {
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            let mut last_count = 0;
+            for _ in 0..64 {
+                let count = repo.list().unwrap().len();
+                assert!(count >= last_count);
+                last_count = count;
+                std::thread::yield_now();
+            }
+        })
+    };
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let repo = repo.clone();
+            std::thread::spawn(move || repo.create(&format!("Project {i}")).unwrap().id())
+        })
+        .collect();
+    let mut ids: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    reader.join().unwrap();
+    assert_eq!(ids.len(), 8);
+    assert_eq!(repo.list().unwrap().len(), 8);
+    assert_eq!(fs::read_dir(repo.storage_path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_save_preserves_the_previous_catalog() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Existing").unwrap();
+    let catalog = repo.storage_path().join("projects.json");
+    let previous = fs::read(&catalog).unwrap();
+    fs::set_permissions(repo.storage_path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = fs::File::create(repo.storage_path().join("probe")).is_err();
+    let update = repo.create("New");
+    fs::set_permissions(repo.storage_path(), fs::Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert_eq!(
+            update,
+            Err(ProjectError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(fs::read(catalog).unwrap(), previous);
+        assert_eq!(repo.list().unwrap(), [project]);
+    }
+}
+
+#[test]
+fn bounds_reading_and_rejects_non_config_binary_and_traversal() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let root = area.dir("server");
+    let outside = area.dir("outside");
+    fs::write(outside.join("private.yml"), b"outside").unwrap();
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let id = project.roots()[0].id();
+    let open = |name| project.read_text(&ProjectFileId::new(id, PathBuf::from(name)));
+
+    fs::write(root.join("config.xml"), "<settings />").unwrap();
+    fs::write(
+        root.join("large.yml"),
+        vec![b'a'; MAX_FILE_BYTES as usize + 1],
+    )
+    .unwrap();
+    fs::write(root.join("limit.yml"), vec![b'a'; MAX_FILE_BYTES as usize]).unwrap();
+    fs::write(root.join("binary.yml"), [0xff]).unwrap();
+    fs::write(root.join("nul.yml"), b"text\0").unwrap();
+    fs::write(root.join("server.jar"), b"not a text format").unwrap();
+    fs::create_dir(root.join("directory.yml")).unwrap();
+    assert_eq!(open("config.xml").unwrap(), "<settings />");
+    assert_eq!(open("limit.yml").unwrap().len(), MAX_FILE_BYTES as usize);
+    assert_eq!(open("large.yml"), Err(ProjectError::FileTooLarge));
+    assert_eq!(open("binary.yml"), Err(ProjectError::InvalidText));
+    assert_eq!(open("nul.yml"), Err(ProjectError::InvalidText));
+    assert_eq!(open("server.jar"), Err(ProjectError::UnsupportedFileType));
+    assert!(open("directory.yml").is_err());
+    assert_eq!(
+        open("../outside/private.yml"),
+        Err(ProjectError::InvalidFilePath)
+    );
+    assert_eq!(
+        project.read_text(&ProjectFileId::new(id, outside.join("private.yml"))),
+        Err(ProjectError::InvalidFilePath),
+    );
+    assert_eq!(fs::read(root.join("config.xml")).unwrap(), b"<settings />");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_roots_children_and_files_and_preserves_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let outside = area.dir("outside");
+    fs::write(outside.join("private.yml"), b"outside").unwrap();
+    let root = area.0.join(std::ffi::OsStr::from_bytes(b"server-\xff"));
+    fs::create_dir(&root).unwrap();
+    symlink(&outside, root.join("linked-dir")).unwrap();
+    symlink(outside.join("private.yml"), root.join("linked.yml")).unwrap();
+    symlink(&outside, area.0.join("root-link")).unwrap();
+    assert_eq!(
+        repo.add_root(&project.id(), "Link", &area.0.join("root-link")),
+        Err(ProjectError::InvalidRoot),
+    );
+    let name = std::ffi::OsStr::from_bytes(b"config-\xff.yml");
+    fs::write(root.join(name), b"inside").unwrap();
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let reopened = area.repo().open(&project.id()).unwrap();
+    let id = reopened.roots()[0].id();
+    assert_eq!(reopened.roots()[0].path(), root);
+    assert_eq!(
+        reopened
+            .read_text(&ProjectFileId::new(id, name.into()))
+            .unwrap(),
+        "inside"
+    );
+    for path in ["linked.yml", "linked-dir/private.yml"] {
+        assert!(
+            reopened
+                .read_text(&ProjectFileId::new(id, path.into()))
+                .is_err()
+        );
+    }
+    assert_eq!(reopened.scan_root(&id).unwrap().entries().len(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replaced_registered_ancestor_cannot_redirect_scan_or_read() {
+    use std::os::unix::fs::symlink;
+
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let root = area.dir("ancestor/server");
+    let outside = area.dir("outside/server");
+    fs::write(root.join("config.yml"), b"inside").unwrap();
+    fs::write(outside.join("config.yml"), b"outside").unwrap();
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let id = project.roots()[0].id();
+    fs::rename(area.0.join("ancestor"), area.0.join("moved")).unwrap();
+    symlink(area.0.join("outside"), area.0.join("ancestor")).unwrap();
+    assert!(project.scan_root(&id).is_err());
+    assert!(
+        project
+            .read_text(&ProjectFileId::new(id, "config.yml".into()))
+            .is_err()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn refuses_named_pipe_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let root = area.dir("server");
+    let pipe = root.join("pipe.yml");
+    mknodat(CWD, &pipe, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let id = project.roots()[0].id();
+    assert!(
+        project
+            .read_text(&ProjectFileId::new(id, "pipe.yml".into()))
+            .is_err()
+    );
+    assert!(project.scan_root(&id).unwrap().entries().is_empty());
+}

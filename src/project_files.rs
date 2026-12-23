@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod directory;
+pub(crate) mod safe_open;
 #[cfg(test)]
 mod tests;
 
@@ -29,14 +30,29 @@ impl ProjectTree {
         // Удаляем замыкающий слеш и «.», чтобы они не обошли запрет ссылок в корне.
         let root: PathBuf = std::path::absolute(root)?.components().collect();
         let directory = Directory::open_root(&root)?;
+        Ok(Self::scan_directory(root, directory, limits))
+    }
+
+    /// Зарегистрированный канонический путь не должен сменить назначение
+    /// из-за ссылки в одном из каталогов-предков.
+    pub(crate) fn scan_registered_root(root: &Path) -> io::Result<Self> {
+        let directory = Directory::open_registered_root(root)?;
+        Ok(Self::scan_directory(
+            root.to_path_buf(),
+            directory,
+            ScanLimits::DEFAULT,
+        ))
+    }
+
+    fn scan_directory(root: PathBuf, directory: Directory, limits: ScanLimits) -> Self {
         let mut scan = Scan::new(limits);
         let entries = scan.read_children(directory, Path::new(""), 0);
-        Ok(Self {
+        Self {
             root,
             entries,
             issues: scan.issues,
             omitted_issues: scan.omitted_issues,
-        })
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -102,6 +118,7 @@ pub enum FileKind {
     Toml,
     Json,
     Json5,
+    Xml,
     Ini,
     Conf,
     Text,
@@ -120,6 +137,7 @@ impl FileKind {
             ("toml", Self::Toml),
             ("json", Self::Json),
             ("json5", Self::Json5),
+            ("xml", Self::Xml),
             ("ini", Self::Ini),
             ("conf", Self::Conf),
             ("cfg", Self::Conf),
