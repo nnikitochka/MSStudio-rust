@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use msstudio::image_preview::{ImagePreview, ImagePreviewError, ImagePreviewFormat};
 
-use super::{FileId, FileKind, LoadedDocument, MAX_OPEN_FILES, Workspace};
+use super::{FileId, FileKind, LoadedDocument, Workspace};
 
 pub(crate) enum LoadedFile {
     Text(LoadedDocument),
@@ -45,15 +45,13 @@ impl Workspace {
     }
 
     pub(crate) fn insert_image_marker(&mut self, file: FileId, format: ImagePreviewFormat) -> bool {
-        if !self.files.contains_key(&file)
-            || self.edit_dirty(file)
-            || (!self.open_files.contains(&file) && self.open_files.len() >= MAX_OPEN_FILES)
-        {
+        if !self.can_open_tab(file) || !self.can_refresh_from_disk(file) {
             return false;
         }
         // Изменённый внешним приложением чистый текстовый файл мог стать картинкой.
         self.previews.remove(&file);
         self.forget_edit(file);
+        self.forget_cached_file(file);
         self.carets.remove(&file);
         self.editor_scroll.remove(&file);
         self.restore_editor_scroll.remove(&file);

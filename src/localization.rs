@@ -88,6 +88,7 @@ keys! {
     ProjectAbsolutePath => "projects.error.absolute_path",
     ProjectPickerUnavailable => "projects.error.picker",
     ProjectPreviewLimit => "projects.error.preview_limit",
+    ProjectTabLimit => "projects.error.tab_limit",
     ProjectNotFound => "projects.error.not_found",
     ProjectPermissionError => "projects.error.permission",
     ProjectStorageError => "projects.error.storage",

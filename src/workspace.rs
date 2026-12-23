@@ -6,6 +6,7 @@ use std::{
 use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
 
 mod analysis;
+mod cache;
 #[cfg(test)]
 mod demo;
 mod edit;
@@ -15,6 +16,7 @@ mod session;
 pub(crate) use analysis::{
     SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxErrorPosition, SyntaxFormat,
 };
+pub(crate) use cache::{DeferredError, DeferredState};
 pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
 };
@@ -359,6 +361,7 @@ pub(crate) struct Workspace {
     previews: HashMap<FileId, PreviewText>,
     images: HashMap<FileId, image::ImageState>,
     edits: edit::Documents,
+    cache: cache::DocumentCache,
     open_files: Vec<FileId>,
     active_file: Option<FileId>,
     // Порядок обращения к файлам, а не физический порядок вкладок.
@@ -374,9 +377,9 @@ pub(crate) struct Workspace {
     pub(crate) recovery_incomplete: bool,
 }
 
-pub(crate) const MAX_OPEN_FILES: usize = 32;
+pub(crate) const MAX_OPEN_FILES: usize = msstudio::session::MAX_TABS;
 const MAX_INDEXED_NODES: usize = 60_000;
-const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECENT_FILES: usize = 64;
 
 impl Workspace {
@@ -450,18 +453,6 @@ impl Workspace {
             .sum()
     }
 
-    pub(crate) fn insert_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
-        if !self.files.contains_key(&id)
-            || (!self.open_files.contains(&id) && self.open_files.len() >= MAX_OPEN_FILES)
-            || self.preview_bytes_except(id) + preview.bytes() > MAX_PREVIEW_BYTES
-        {
-            return false;
-        }
-        self.previews.insert(id, preview);
-        self.open(id);
-        true
-    }
-
     fn release_closed_previews(&mut self) {
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
@@ -474,6 +465,7 @@ impl Workspace {
                     .get(file)
                     .is_some_and(|meta| meta.source.is_none())
         });
+        self.retain_open_cache();
         self.carets.retain(|file, _| {
             self.open_files.contains(file)
                 || self
@@ -510,6 +502,7 @@ impl Workspace {
         }
         self.active_file = file;
         if let Some(file) = file {
+            self.touch_resident(file);
             self.recent_files.retain(|&id| id != file);
             self.recent_files.insert(0, file);
             self.recent_files.truncate(MAX_RECENT_FILES);
@@ -517,18 +510,17 @@ impl Workspace {
     }
 
     pub(crate) fn open(&mut self, file: FileId) -> bool {
-        if !self.previews.contains_key(&file) && !self.images.contains_key(&file) {
-            return false;
-        }
-        let changed = self.active_file != Some(file);
         if !self.open_files.contains(&file) {
-            if self.open_files.len() >= MAX_OPEN_FILES {
+            if !self.can_open_tab(file)
+                || (!self.previews.contains_key(&file) && !self.images.contains_key(&file))
+            {
                 return false;
             }
             self.open_files.push(file);
         }
+        let changed = self.active_file != Some(file);
         self.set_active(Some(file));
-        changed
+        self.retry_deferred(file) || changed
     }
 
     pub(crate) fn close(&mut self, file: FileId) -> bool {

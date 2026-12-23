@@ -16,7 +16,7 @@ mod tests;
 pub use repository::SessionRepository;
 
 pub const MAX_PROJECTS: usize = 64;
-pub const MAX_TABS: usize = 32;
+pub const MAX_TABS: usize = 256;
 pub const MAX_EXPANDED: usize = 4096;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_STATE_BYTES: usize = 1024 * 1024;

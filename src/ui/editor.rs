@@ -91,6 +91,30 @@ impl Studio {
             self.image_view(ui, body, image);
             return None;
         }
+        if let Some(deferred) = &model.deferred {
+            let mut child = section(
+                ui,
+                ("deferred-document", deferred.id),
+                body,
+                Layout::top_down(Align::Center),
+            );
+            child.add_space((body.height() * 0.5 - 35.).max(0.));
+            child.label(
+                eframe::egui::RichText::new(self.localization.text(deferred.notice))
+                    .color(color(self.palette.muted)),
+            );
+            if deferred.retry
+                && child
+                    .button(
+                        self.localization
+                            .text(crate::localization::Key::EditorRetry),
+                    )
+                    .clicked()
+            {
+                actions.push(Action::OpenFile(deferred.id));
+            }
+            return None;
+        }
         match &model.document {
             Some(active)
                 if active.generation != 0 && !active.document.pathological_editor_size() =>

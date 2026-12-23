@@ -188,6 +188,11 @@ impl EditState {
         self.revision != self.saved_revision
     }
 
+    /// Не удаляем несохранённый снимок, страховую копию или конфликт.
+    fn can_drop(&self) -> bool {
+        !self.dirty() && self.failure.is_none() && self.written.is_none() && !self.recovered
+    }
+
     fn editable(&self) -> bool {
         cfg!(target_os = "linux") && self.encoding != TextEncoding::Mixed
             // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
@@ -257,23 +262,44 @@ pub(super) struct Documents {
 
 impl Workspace {
     pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
-        if self.edit_dirty(id)
-            || self.preview_bytes_except(id)
-                + document.preview.bytes()
-                + document.state.bytes_extra(&document.preview)
-                > super::MAX_PREVIEW_BYTES
+        let bytes = document.preview.bytes() + document.state.bytes_extra(&document.preview);
+        if !self.can_open_tab(id)
+            || !self.can_refresh_from_disk(id)
+            || !self.reserve_preview(id, bytes)
         {
             return false;
         }
-        if !self.insert_preview(id, document.preview) {
-            return false;
-        }
+        self.previews.insert(id, document.preview);
         self.edits.generation = self.edits.generation.wrapping_add(1);
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
         self.images.remove(&id);
+        self.track_resident(id);
         self.restore_text_metadata(id);
+        self.open(id);
+        // Позиция лёгкой вкладки может оказаться за новым концом файла.
+        let caret = self.caret(id);
+        self.set_caret(id, caret.0, caret.1);
         true
+    }
+
+    pub(crate) fn can_refresh_from_disk(&self, id: FileId) -> bool {
+        self.edits.states.get(&id).is_none_or(EditState::can_drop)
+    }
+
+    pub(super) fn edit_evictable(&self, id: FileId) -> bool {
+        self.files
+            .get(&id)
+            .is_some_and(|meta| meta.source.is_some())
+            && self.edits.states.get(&id).is_some_and(EditState::can_drop)
+    }
+
+    pub(crate) fn tab_has_pending_data(&self, id: FileId) -> bool {
+        self.edits
+            .states
+            .get(&id)
+            .is_some_and(|state| state.dirty() || state.written.is_some())
+            || self.deferred_tab(id).is_some_and(|tab| tab.recovery)
     }
 
     pub(super) fn document_extra_bytes(&self, id: FileId, preview: &PreviewText) -> usize {
@@ -373,13 +399,11 @@ impl Workspace {
         }
         // При нехватке места временная подсветка не должна препятствовать
         // вводу: сначала освобождаем только её; ограничения текста прежние.
-        let other_bytes = self.preview_bytes_except(id)
-            + raw.len()
-            + state.base.len()
-            + state.written.as_ref().map_or(0, |draft| draft.len());
-        if other_bytes + preview.bytes() > super::MAX_PREVIEW_BYTES {
+        let extra_bytes =
+            raw.len() + state.base.len() + state.written.as_ref().map_or(0, |draft| draft.len());
+        if !self.reserve_preview(id, extra_bytes + preview.bytes()) {
             preview.drop_projection();
-            if other_bytes + preview.bytes() > super::MAX_PREVIEW_BYTES {
+            if !self.reserve_preview(id, extra_bytes + preview.bytes()) {
                 return false;
             }
         }
@@ -477,14 +501,11 @@ impl Workspace {
             (_, Err(error)) if latest => state.failure = Some(error),
             (_, Err(_)) => {}
         }
-        if latest
-            && let Some(preview) = analysis
-            && self.preview_bytes_except(job.file)
-                + preview.bytes()
-                + self.document_extra_bytes(job.file, &preview)
-                <= super::MAX_PREVIEW_BYTES
-        {
-            self.previews.insert(job.file, preview);
+        if latest && let Some(preview) = analysis {
+            let bytes = preview.bytes() + self.document_extra_bytes(job.file, &preview);
+            if self.reserve_preview(job.file, bytes) {
+                self.previews.insert(job.file, preview);
+            }
         }
         true
     }

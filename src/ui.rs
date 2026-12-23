@@ -409,6 +409,8 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         self.poll_project(ui.ctx());
+        let effect = self.presentation.request_active_deferred();
+        self.apply_effect(ui.ctx(), effect);
         let effect = self.presentation.request_active_image();
         self.apply_effect(ui.ctx(), effect);
         let can_open_search =

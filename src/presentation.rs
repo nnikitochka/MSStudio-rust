@@ -310,7 +310,7 @@ impl Presentation {
     fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
         self.pending_caret = None;
         self.reveal_caret = None;
-        if !self.workspace.edit_dirty(file)
+        if self.workspace.can_refresh_from_disk(file)
             && self
                 .workspace
                 .file(file)
@@ -407,7 +407,10 @@ impl Presentation {
         if self.project_busy() {
             return Effect::None;
         }
-        if self.workspace.has_preview(file) || self.workspace.image_tab(file).is_some() {
+        if self.workspace.has_preview(file)
+            || self.workspace.image_tab(file).is_some()
+            || self.workspace.open_files().contains(&file)
+        {
             let changed = self.workspace.open(file);
             return if self.set_focus(FocusTarget::Editor) || changed {
                 Effect::Changed
@@ -514,6 +517,9 @@ impl Presentation {
         let effect = self.dispatch_action(action);
         if effect == Effect::Changed && action.affects_session() {
             self.session_changed();
+            if let deferred @ Effect::Project(_) = self.request_active_deferred() {
+                return deferred;
+            }
         }
         effect
     }

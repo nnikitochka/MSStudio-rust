@@ -207,11 +207,18 @@ pub(crate) struct EditorImage {
     pub notice: Key,
 }
 
+pub(crate) struct EditorDeferred {
+    pub id: FileId,
+    pub notice: Key,
+    pub retry: bool,
+}
+
 pub(crate) struct EditorModel {
     pub epoch: u64,
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
     pub image: Option<EditorImage>,
+    pub deferred: Option<EditorDeferred>,
     pub empty_prompt: Key,
     pub empty_shortcut: Key,
     pub active: bool,
@@ -282,6 +289,7 @@ pub(crate) struct StatusModel {
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
     pub image_view: bool,
+    pub deferred_view: bool,
     pub image_dimensions: Option<(u32, u32)>,
     pub syntax: Option<SyntaxStatus>,
     pub line_ending: Key,
@@ -354,11 +362,29 @@ impl WorkbenchModel {
                 notice,
             })
         });
+        let deferred = state.workspace.active_file().and_then(|id| {
+            use crate::workspace::{DeferredError, DeferredState};
+            let tab = state.workspace.deferred_tab(id)?;
+            let notice = match tab.state {
+                DeferredState::Pending | DeferredState::Loading => Key::ProjectReadingFile,
+                DeferredState::Failed(DeferredError::Read(error)) => {
+                    super::projects::image_error_key(&error)
+                }
+                DeferredState::Failed(DeferredError::CacheFull) => Key::ProjectPreviewLimit,
+            };
+            Some(EditorDeferred {
+                id,
+                notice,
+                retry: matches!(tab.state, DeferredState::Failed(_)),
+            })
+        });
+        let deferred_view = deferred.is_some();
+        let deferred_notice = deferred.as_ref().map(|view| view.notice);
         let image_view = image.is_some();
         let image_dimensions = image
             .as_ref()
             .and_then(|view| view.data.as_ref().map(|data| (data.width, data.height)));
-        let image_notice = image.as_ref().map(|view| view.notice);
+        let image_notice = image.as_ref().map(|view| view.notice).or(deferred_notice);
         let project_name = state
             .workspace
             .project_name()
@@ -470,7 +496,7 @@ impl WorkbenchModel {
                             name: meta.name.clone(),
                             kind: meta.kind,
                             selected: state.workspace.active_file() == Some(id),
-                            dirty: state.workspace.edit_dirty(id),
+                            dirty: state.workspace.tab_has_pending_data(id),
                             select_action: Action::OpenFile(id),
                             close_label: Key::CloseEditorTab,
                             close_action: Action::CloseFile(id),
@@ -516,6 +542,7 @@ impl WorkbenchModel {
                     })
                 }),
                 image,
+                deferred,
                 empty_prompt: if project_open || demo {
                     Key::EditorEmpty
                 } else {
@@ -575,9 +602,10 @@ impl WorkbenchModel {
                 caret: state
                     .workspace
                     .active_file()
-                    .filter(|_| !image_view)
+                    .filter(|&id| state.workspace.has_preview(id))
                     .map(|id| state.workspace.caret(id)),
                 image_view,
+                deferred_view,
                 image_dimensions,
                 syntax: state
                     .workspace

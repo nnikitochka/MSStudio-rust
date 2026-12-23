@@ -1010,6 +1010,267 @@ mod tests {
     }
 
     #[test]
+    fn many_open_tabs_restore_lazily_and_revisit_fresh_bytes() {
+        use msstudio::session::SessionRepository;
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        for index in 0..72 {
+            fs::write(
+                root.join(format!("tab-{index:02}.yml")),
+                format!("number: {index}\ntext: Привет🚀\n"),
+            )
+            .unwrap();
+        }
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("tabs").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let rows = state.model().project.unwrap().rows;
+        let ids = rows
+            .iter()
+            .filter_map(|row| match row.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 72);
+        action(&mut state, &repo, Action::OpenFile(ids[0]));
+        let first_generation = state.model().editor.document.unwrap().generation;
+        state.dispatch(Action::SetCaret(ids[0], 2, 4));
+        state.dispatch(Action::SetEditorScroll(ids[0], 15, 99));
+        for &id in &ids[1..] {
+            action(&mut state, &repo, Action::OpenFile(id));
+        }
+        let model = state.model();
+        assert_eq!(model.editor.tabs.len(), 72);
+        assert_eq!(
+            model.editor.tabs[0].generation, 0,
+            "oldest resident evicted, tab retained"
+        );
+        assert_eq!(
+            model
+                .editor
+                .tabs
+                .iter()
+                .filter(|tab| tab.generation != 0)
+                .count(),
+            24
+        );
+        assert_eq!(model.editor.tabs.last().unwrap().id, ids[71]);
+        assert!(model.editor.tabs.last().unwrap().selected);
+        assert!(state.project_status().is_none());
+        fs::write(root.join("tab-00.yml"), "number: 500\ntext: Новый🚀\n").unwrap();
+        action(&mut state, &repo, Action::OpenFile(ids[0]));
+        let document = state.model().editor.document.unwrap();
+        assert_eq!(document.document.line(0), "number: 500");
+        assert_eq!(document.caret, (2, 4));
+        assert_eq!(document.scroll, Some([15, 99]));
+        assert!(document.restore_scroll);
+        assert_ne!(document.generation, first_generation);
+        assert_eq!(
+            document.document.analysis().unwrap().format(),
+            SyntaxFormat::Yaml
+        );
+
+        let store = SessionRepository::new(sandbox.0.join("session"));
+        let snapshot = state.session_snapshot(Default::default());
+        store.save(&snapshot).unwrap();
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(store.load().unwrap());
+        complete(&mut restored, &repo, effect);
+        let model = restored.model();
+        assert_eq!(model.editor.tabs.len(), 72);
+        assert_eq!(
+            model
+                .editor
+                .tabs
+                .iter()
+                .filter(|tab| tab.generation != 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            model.editor.document.unwrap().document.line(0),
+            "number: 500"
+        );
+        assert_eq!(restored.session_snapshot(Default::default()), snapshot);
+        let second = model.editor.tabs[1].id;
+        let third = model.editor.tabs[2].id;
+        fs::write(root.join("tab-01.yml"), "number: 501\ntext: Новый🚀\n").unwrap();
+        action(&mut restored, &repo, Action::NextFile);
+        assert_eq!(restored.model().editor.document.unwrap().id, second);
+        assert_eq!(
+            restored.model().editor.document.unwrap().document.line(0),
+            "number: 501"
+        );
+        action(&mut restored, &repo, Action::OpenFileAt(third, 2, 5));
+        let current = restored.model().editor.document.unwrap();
+        assert_eq!(current.id, third);
+        assert_eq!(current.caret, (2, 5));
+        assert!(current.reveal_caret);
+        // Закрытие во время ленивого чтения не восстанавливает вкладку поздним ответом.
+        let deferred = restored.model().editor.tabs[3].id;
+        let loading = restored.dispatch(Action::OpenFile(deferred));
+        assert!(matches!(
+            loading,
+            Effect::Project(ProjectOperation::ReadFile { .. })
+        ));
+        assert!(restored.model().editor.deferred.is_some());
+        action(&mut restored, &repo, Action::CloseFile(deferred));
+        complete(&mut restored, &repo, loading);
+        let model = restored.model();
+        assert_eq!(model.editor.tabs.len(), 71);
+        assert!(model.editor.tabs.iter().all(|tab| tab.id != deferred));
+        assert_eq!(model.editor.document.unwrap().id, third);
+    }
+
+    #[test]
+    fn actual_document_byte_budget_evicts_clean_preview_before_count_limit() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        // Почти 1 МиБ CRLF на файл: нормализованная строка и индекс строк
+        // занимают ещё больше памяти. Такие файлы доступны как предпросмотр.
+        let text = "a\r\n".repeat(340_000);
+        for index in 0..36 {
+            fs::write(root.join(format!("long-{index:02}.txt")), &text).unwrap();
+        }
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("bytes").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let rows = state.model().project.unwrap().rows;
+        for row in rows {
+            if let TreeId::File(id) = row.id {
+                action(&mut state, &repo, Action::OpenFile(id));
+            }
+        }
+        let model = state.model();
+        assert_eq!(model.editor.tabs.len(), 36);
+        let resident = model
+            .editor
+            .tabs
+            .iter()
+            .filter(|tab| tab.generation != 0)
+            .count();
+        assert!(
+            resident > 6 && resident < 24,
+            "byte budget should evict before count: {resident}"
+        );
+        assert_eq!(
+            model.editor.document.unwrap().document.line_count(),
+            340_001
+        );
+        assert!(state.project_status().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lazy_cache_never_evicts_dirty_or_conflicting_recovery_document() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        for index in 0..38 {
+            fs::write(
+                root.join(format!("file-{index:02}.txt")),
+                format!("value {index}\n"),
+            )
+            .unwrap();
+        }
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        let project_id = repo.create("dirty").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let ids = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|row| match row.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let protected = ids[0];
+        action(&mut state, &repo, Action::OpenFile(protected));
+        let generation = state.model().editor.document.unwrap().generation;
+        let now = std::time::Instant::now();
+        assert!(state.update_text(protected, "сохранённый черновик🚀\n".into(), now));
+        for &id in &ids[1..] {
+            action(&mut state, &repo, Action::OpenFile(id));
+        }
+        let model = state.model();
+        let protected_tab = model
+            .editor
+            .tabs
+            .iter()
+            .find(|tab| tab.id == protected)
+            .unwrap();
+        assert_eq!(protected_tab.generation, generation);
+        assert!(protected_tab.dirty);
+        action(&mut state, &repo, Action::OpenFile(protected));
+        assert_eq!(
+            &*state.model().editor.document.unwrap().document.text,
+            "сохранённый черновик🚀\n"
+        );
+        let job = state.next_save(now, true).0.unwrap();
+        assert_eq!(job.phase, SavePhase::Record);
+        let result = execute_save(Ok(repo.clone()), Ok(recovery.clone()), job);
+        assert_eq!(result.result, Ok(()));
+        assert!(state.finish_save(result));
+        // Внешнее изменение после записи страховой копии: восстановленная
+        // конфликтная вкладка имеет dirty=false, но не должна вытесняться.
+        let target = root.join("file-00.txt");
+        fs::write(&target, "внешние данные\n").unwrap();
+        let saved = state.session_snapshot(Default::default());
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(saved);
+        complete(&mut restored, &repo, effect);
+        let document = restored.model().editor.document.unwrap();
+        let protected = document.id;
+        let generation = document.generation;
+        assert!(!document.editable);
+        assert!(!restored.edit_pending(&[protected]));
+        let ids = restored
+            .model()
+            .editor
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != protected)
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            action(&mut restored, &repo, Action::OpenFile(id));
+        }
+        let model = restored.model();
+        let protected_tab = model
+            .editor
+            .tabs
+            .iter()
+            .find(|tab| tab.id == protected)
+            .unwrap();
+        assert_eq!(protected_tab.generation, generation);
+        assert!(
+            protected_tab.dirty,
+            "durable conflict remains visibly marked"
+        );
+        action(&mut restored, &repo, Action::OpenFile(protected));
+        let document = restored.model().editor.document.unwrap();
+        assert!(!document.editable);
+        assert_eq!(&*document.document.text, "сохранённый черновик🚀\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "внешние данные\n");
+    }
+
+    #[test]
     fn actual_project_lifecycle_search_and_read_distinct_roots() {
         let sandbox = Sandbox::new();
         let game = sandbox.0.join("game");
@@ -1476,11 +1737,12 @@ mod tests {
         complete(&mut restored, &repo, effect);
         assert_eq!(restored.model().status.image_dimensions, Some((3, 2)));
         let photo = file(&restored, "photo.jpg");
-        action(&mut restored, &repo, Action::OpenFile(photo));
-        let loading = restored.request_active_image();
+        // Неактивная вкладка при восстановлении не читалась вообще:
+        // первая активация проверяет формат и загружает пиксели одним запросом.
+        let loading = restored.dispatch(Action::OpenFile(photo));
         assert!(matches!(
             loading,
-            Effect::Project(ProjectOperation::LoadImage { .. })
+            Effect::Project(ProjectOperation::ReadFile { .. })
         ));
         // Даже уже декодированный поздний ответ не восстанавливает закрытую вкладку.
         action(&mut restored, &repo, Action::CloseFile(photo));

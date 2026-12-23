@@ -10,6 +10,8 @@ use super::*;
 
 // Даже тысячи длинных путей не должны раздувать снимок метаданных.
 const EXPANDED_PATH_BUDGET: usize = 512 * 1024;
+// Оставляем запас для общей оболочки JSON и настроек окна/панелей.
+const PROJECT_STATE_BUDGET: usize = 1000 * 1024;
 
 impl Workspace {
     pub(crate) fn epoch(&self) -> u64 {
@@ -73,7 +75,21 @@ impl Workspace {
 
     pub(crate) fn session_state(&self) -> Option<ProjectSessionState> {
         let project_id = self.project?;
-        let mut budget = EXPANDED_PATH_BUDGET;
+        let selected = self
+            .selected_node
+            .and_then(|id| self.selection_identity(id));
+        let active = self
+            .active_file
+            .and_then(|id| self.files.get(&id)?.source.clone());
+        let selected_cost = selected.as_ref().map_or(0, |selection| match selection {
+            TreeSelection::Directory(path) | TreeSelection::File(path) => session_path_cost(path),
+            TreeSelection::ProjectRoot => 0,
+        });
+        let fixed = 2048
+            + self.tab_metadata_cost()
+            + selected_cost
+            + active.as_ref().map_or(0, session_path_cost);
+        let mut budget = EXPANDED_PATH_BUDGET.min(PROJECT_STATE_BUDGET.saturating_sub(fixed));
         let expanded = self
             .expanded
             .iter()
@@ -93,9 +109,7 @@ impl Workspace {
             active_root: self.active_root,
             project_root_expanded: true,
             expanded,
-            selected: self
-                .selected_node
-                .and_then(|id| self.selection_identity(id)),
+            selected,
             tabs: self
                 .open_files
                 .iter()
@@ -108,9 +122,7 @@ impl Workspace {
                 })
                 .take(MAX_TABS)
                 .collect(),
-            active: self
-                .active_file
-                .and_then(|id| self.files.get(&id)?.source.clone()),
+            active,
             tree_scroll: self.tree_scroll.map(to_saved_scroll),
             panels: Default::default(),
         })
@@ -129,10 +141,6 @@ impl Workspace {
         let selected = self.active_file;
         let mut skipped = false;
         for path in paths {
-            if self.open_files().len() >= MAX_TABS {
-                skipped = true;
-                break;
-            }
             let existing = self
                 .files
                 .iter()
@@ -140,18 +148,34 @@ impl Workspace {
             if existing.is_some_and(|id| self.has_preview(id)) {
                 continue;
             }
-            let Ok(document) = read(path) else {
+            let Some(id) = existing.or_else(|| self.register_recovery_file(path)) else {
                 skipped = true;
                 continue;
             };
-            let id = existing.or_else(|| self.register_recovery_file(path));
-            if !id.is_some_and(|id| self.insert_loaded(id, document)) {
+            if !self.defer_tab(id, true) {
                 skipped = true;
+                continue;
+            }
+            match read(path) {
+                Ok(document) => {
+                    if !self.insert_loaded(id, document) {
+                        self.fail_deferred_load(id, DeferredError::CacheFull);
+                        skipped = true;
+                    }
+                }
+                Err(error) => {
+                    self.fail_deferred_load(id, DeferredError::Read(error.into()));
+                    skipped = true;
+                }
             }
         }
-        if selected.is_some() {
-            self.set_active(selected);
-        }
+        // Если ни одна страховая копия не поместилась, вкладка остаётся
+        // доступной для повторного чтения; оригинал и черновик не меняются.
+        self.set_active(
+            selected
+                .or(self.active_file)
+                .or_else(|| self.open_files.first().copied()),
+        );
         skipped
     }
 
@@ -223,55 +247,57 @@ impl Workspace {
         };
         self.restore_tree_scroll = self.tree_scroll.is_some();
 
-        // Если файлы выросли и бюджет не позволяет открыть все вкладки, сначала
-        // пытаемся восстановить активную. Порядок вкладок возвращаем после чтения.
-        let mut tabs = state.tabs.iter().take(MAX_TABS).collect::<Vec<_>>();
-        tabs.sort_by_key(|tab| Some(&tab.file) != state.active.as_ref());
+        // Восстанавливаем порядок и метаданные вкладок, не читая содержимое
+        // всех файлов. Реальный снимок нужен пока только активной вкладке.
         let mut skipped = false;
-        for tab in tabs {
+        for tab in state.tabs.iter().take(MAX_TABS) {
             let Some(&id) = ids.get(&tab.file) else {
                 skipped = true;
                 continue;
             };
-            if self.has_preview(id) {
-                continue;
-            }
-            let Ok(document) = read(&tab.file) else {
-                skipped = true;
-                continue;
-            };
-            let document = match document {
-                super::RestoredFile::Image(format) => {
-                    if !self.insert_image_marker(id, format) {
-                        skipped = true;
-                    }
-                    continue;
-                }
-                super::RestoredFile::Text(document) => document,
-            };
-            if !self.insert_loaded(id, document) {
+            if !self.defer_tab(id, false) {
                 skipped = true;
                 continue;
             }
-            self.set_caret(id, tab.caret.0, tab.caret.1);
+            self.carets.insert(id, tab.caret);
             if let Some(scroll) = tab.scroll {
                 self.editor_scroll.insert(id, from_saved_scroll(scroll));
                 self.restore_editor_scroll.insert(id);
             }
         }
-        self.open_files.sort_by_key(|id| {
-            state
-                .tabs
-                .iter()
-                .position(|tab| ids.get(&tab.file) == Some(id))
-        });
         let active = state
             .active
             .as_ref()
             .and_then(|path| ids.get(path).copied())
             .filter(|file| self.open_files.contains(file))
             .or_else(|| self.open_files.first().copied());
+        // Сессия не сериализует MRU; остальные восстановленные вкладки
+        // всё равно доступны из переключателя без немедленного чтения.
+        self.recent_files = self
+            .open_files
+            .iter()
+            .rev()
+            .take(super::MAX_RECENT_FILES)
+            .copied()
+            .collect();
         self.set_active(active);
+        if let Some(id) = active
+            && let Some(source) = self.files.get(&id).and_then(|meta| meta.source.clone())
+        {
+            let accepted = match read(&source) {
+                Ok(super::RestoredFile::Text(document)) => self.insert_loaded(id, document),
+                Ok(super::RestoredFile::Image(format)) => self.insert_image_marker(id, format),
+                Err(error) => {
+                    self.fail_deferred_load(id, DeferredError::Read(error.into()));
+                    skipped = true;
+                    return skipped;
+                }
+            };
+            if !accepted {
+                self.fail_deferred_load(id, DeferredError::CacheFull);
+                skipped = true;
+            }
+        }
         skipped
     }
 }

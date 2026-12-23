@@ -84,6 +84,7 @@ pub(super) struct Projects {
     root_path: String,
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
+    pending_read: Option<(FileId, bool)>,
     pub(super) notice: Option<Key>,
 }
 
@@ -208,10 +209,8 @@ impl Presentation {
         if self.project_busy() {
             return Effect::None;
         }
-        if !self.workspace.open_files().contains(&id)
-            && self.workspace.open_files().len() >= crate::workspace::MAX_OPEN_FILES
-        {
-            self.projects.notice = Some(Key::ProjectPreviewLimit);
+        if !self.workspace.can_open_tab(id) {
+            self.projects.notice = Some(Key::ProjectTabLimit);
             return Effect::Changed;
         }
         let Some(project) = self.workspace.project_id() else {
@@ -220,11 +219,37 @@ impl Presentation {
         let Some(source) = self.workspace.file(id).and_then(|meta| meta.source.clone()) else {
             return Effect::None;
         };
-        self.projects.request(ProjectOperation::ReadFile {
+        let was_open = self.workspace.open_files().contains(&id);
+        let effect = self.projects.request(ProjectOperation::ReadFile {
             project,
             id,
             source,
-        })
+        });
+        if matches!(&effect, Effect::Project(ProjectOperation::ReadFile { .. })) {
+            self.projects.pending_read = Some((id, was_open));
+            self.workspace.begin_deferred_load(id);
+        }
+        effect
+    }
+
+    /// Загружаем вытесненную вкладку только в ответ на её активацию.
+    /// Pending меняется на Loading до отправки задания; ошибка ждёт повтора.
+    pub(crate) fn request_active_deferred(&mut self) -> Effect {
+        if self.project_busy() || self.project_is_modal() {
+            return Effect::None;
+        }
+        let Some(id) = self.workspace.active_file() else {
+            return Effect::None;
+        };
+        if self
+            .workspace
+            .deferred_tab(id)
+            .is_some_and(|tab| tab.state == crate::workspace::DeferredState::Pending)
+        {
+            self.request_file(id)
+        } else {
+            Effect::None
+        }
     }
 
     /// Восстановленная или вновь выбранная вкладка изображения получает
@@ -328,6 +353,7 @@ impl Presentation {
         if self.projects.busy.take().is_none() {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         }
+        let pending_read = self.projects.pending_read.take();
         let opening = matches!(
             completion,
             ProjectCompletion::Opened(_) | ProjectCompletion::Failed
@@ -422,7 +448,10 @@ impl Presentation {
                 if self.workspace.project_id() != Some(project) {
                     return Effect::None;
                 }
-                if self.workspace.accept_loaded_file(id, preview) {
+                if pending_read == Some((id, true)) && !self.workspace.open_files().contains(&id) {
+                    // Пользователь закрыл отложенную вкладку во время чтения.
+                    // Не воскрешаем её результатом фоновой операции.
+                } else if self.workspace.accept_loaded_file(id, preview) {
                     self.focus = FocusTarget::Editor;
                     if let Some((file, line, column)) = pending_caret
                         && file == id
@@ -431,6 +460,8 @@ impl Presentation {
                         self.jump_to_caret(file, line, column);
                     }
                 } else {
+                    self.workspace
+                        .fail_deferred_load(id, crate::workspace::DeferredError::CacheFull);
                     session.notice = Some(Key::ProjectPreviewLimit);
                 }
             }
@@ -485,9 +516,28 @@ impl Presentation {
             | ProjectCompletion::Created(Err(error))
             | ProjectCompletion::Added(Err(error)) => session.notice = Some(error_key(error)),
             ProjectCompletion::ReadFile {
-                result: Err(error), ..
-            } => session.notice = Some(image_error_key(&error)),
+                project,
+                id,
+                result: Err(error),
+            } => {
+                if self.workspace.project_id() == Some(project)
+                    && (pending_read != Some((id, true))
+                        || self.workspace.open_files().contains(&id))
+                {
+                    self.workspace
+                        .fail_deferred_load(id, crate::workspace::DeferredError::Read(error));
+                    session.notice = Some(image_error_key(&error));
+                }
+            }
             ProjectCompletion::Failed => {
+                if let Some((id, _)) = pending_read {
+                    self.workspace.fail_deferred_load(
+                        id,
+                        crate::workspace::DeferredError::Read(ImagePreviewError::Project(
+                            ProjectError::Io(ErrorKind::Other),
+                        )),
+                    );
+                }
                 if let Some(id) = self.workspace.active_file() {
                     self.workspace.fail_image_load(
                         id,
@@ -500,7 +550,10 @@ impl Presentation {
         if changed {
             self.session_changed();
         }
-        Effect::Changed
+        match self.request_active_deferred() {
+            Effect::None => Effect::Changed,
+            effect => effect,
+        }
     }
 }
 

@@ -537,7 +537,7 @@ impl Studio {
                 );
                 right -= text_width(&painter, &label, metrics::SMALL_SIZE) + 14.;
             }
-        } else if model.language.is_some() {
+        } else if model.language.is_some() && !model.deferred_view {
             if model.save_error
                 || matches!(
                     model.notice,
