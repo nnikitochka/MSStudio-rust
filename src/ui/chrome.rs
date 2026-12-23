@@ -35,14 +35,16 @@ impl Studio {
         left += button + 7.;
         left = self.project_widget(ui, left, middle, model, actions);
         left += gap;
-        ui.painter().line_segment(
-            [
-                pos2(left - gap * 0.5, middle - 8.),
-                pos2(left - gap * 0.5, middle + 8.),
-            ],
-            Stroke::new(1., color(self.palette.toolbar_border)),
-        );
-        left = self.branch_widget(ui, left, middle, model, actions) + gap;
+        if !model.branch.is_empty() {
+            ui.painter().line_segment(
+                [
+                    pos2(left - gap * 0.5, middle - 8.),
+                    pos2(left - gap * 0.5, middle + 8.),
+                ],
+                Stroke::new(1., color(self.palette.toolbar_border)),
+            );
+            left = self.branch_widget(ui, left, middle, model, actions) + gap;
+        }
 
         // Системные кнопки имеют 40×40, остальные действия toolbar — 30×30.
         let mut right =
@@ -139,7 +141,8 @@ impl Studio {
         model: &ToolbarModel,
         actions: &mut Vec<Action>,
     ) -> f32 {
-        let width = 30. + text_width(ui.painter(), model.project, metrics::BODY_SIZE) + 28.;
+        let width =
+            (30. + text_width(ui.painter(), &model.project, metrics::BODY_SIZE) + 28.).min(240.);
         let rect = Rect::from_min_size(pos2(left, middle - 15.), vec2(width, 30.));
         let control = model.project_button;
         let label = self.localization.text(control.label);
@@ -162,10 +165,11 @@ impl Studio {
             self.palette.on_accent,
         );
         text(
-            ui.painter(),
+            &ui.painter()
+                .with_clip_rect(rect.with_max_x(rect.right() - 26.)),
             rect.left_center() + vec2(30., 0.),
             Align2::LEFT_CENTER,
-            model.project,
+            &model.project,
             metrics::BODY_SIZE,
             self.palette.primary,
         );
@@ -428,13 +432,13 @@ impl Studio {
             &painter,
             pos2(left, y),
             Align2::LEFT_CENTER,
-            model.project,
+            &model.project,
             metrics::SMALL_SIZE,
             palette.muted,
         );
-        left += text_width(&painter, model.project, metrics::SMALL_SIZE);
-        if let Some(name) = model.file_name {
-            for part in model.directory.iter().chain(std::iter::once(&name)) {
+        left += text_width(&painter, &model.project, metrics::SMALL_SIZE);
+        if let Some(name) = model.file_name.as_ref() {
+            for part in model.directory.iter().chain(std::iter::once(name)) {
                 glyph(
                     &painter,
                     Icon::ChevronRight,
@@ -444,7 +448,7 @@ impl Studio {
                 );
                 left += 19.;
                 let width = text_width(&painter, part, metrics::SMALL_SIZE);
-                if *part == name
+                if part == name
                     && let Some(action) = model.file_action
                 {
                     let hit = Rect::from_min_size(pos2(left - 2., y - 10.), vec2(width + 4., 20.))

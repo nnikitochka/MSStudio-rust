@@ -68,13 +68,13 @@ impl Studio {
     ) {
         let palette = self.palette;
         let id = tab.id;
-        let width = text_width(ui.painter(), tab.name, metrics::BODY_SIZE) + 60.;
+        let width = text_width(ui.painter(), &tab.name, metrics::BODY_SIZE) + 60.;
         let (rect, container) =
             ui.allocate_exact_size(vec2(width, metrics::TAB_HEIGHT), Sense::hover());
         let close = rect.with_min_x(rect.right() - 29.);
         // Закрытие вкладки имеет отдельную область ввода, не совпадающую с выбором.
         let body = rect.with_max_x(close.left());
-        let select = interactive(ui, ("tab", id), body, tab.name);
+        let select = interactive(ui, ("tab", id), body, &tab.name);
         if tab.selected || select.hovered() {
             ui.painter().rect_filled(
                 rect,
@@ -116,7 +116,7 @@ impl Studio {
             ui.painter(),
             rect.left_center() + vec2(29., 0.),
             Align2::LEFT_CENTER,
-            tab.name,
+            &tab.name,
             metrics::BODY_SIZE,
             if tab.selected {
                 palette.primary
@@ -128,7 +128,7 @@ impl Studio {
         let label = self
             .localization
             .text(tab.close_label)
-            .replace("{file}", tab.name);
+            .replace("{file}", &tab.name);
         let close_response =
             IconButton::new(Icon::X)
                 .side(12.)
@@ -176,63 +176,108 @@ impl Studio {
         let palette = self.palette;
         let mut child = section(
             ui,
-            ("editor-preview", active.id.key()),
+            ("editor-preview", active.id),
             rect,
             Layout::top_down(Align::Min),
         );
+        const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
         ScrollArea::both()
             .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                ui.add_space(6.);
-                for (index, source) in active.document.text.lines().enumerate() {
-                    let galley = ui
+            .content_margin(eframe::egui::Margin {
+                left: 0,
+                right: 0,
+                top: 6,
+                bottom: 0,
+            })
+            .show_rows(
+                &mut child,
+                metrics::EDITOR_LINE_HEIGHT,
+                active.document.line_count(),
+                |ui, rows| {
+                    // Максимальная ширина оценивается по индексу, а шейпинг шрифта
+                    // выполняется только для строк текущего viewport.
+                    let visible_columns = active
+                        .document
+                        .max_line_columns()
+                        .min(MAX_VISIBLE_LINE_COLUMNS);
+                    let cell_width = ui
                         .painter()
-                        .layout_job(highlighted_line(source, &palette.editor));
-                    let width = ui.available_width().max(51. + galley.size().x + 8.);
-                    let (row, response) = ui.allocate_exact_size(
-                        vec2(width, metrics::EDITOR_LINE_HEIGHT),
-                        Sense::click(),
-                    );
-                    let painter = ui.painter();
-                    let (line, column) = active.caret;
-                    if index + 1 == line {
-                        painter.rect_filled(row, 0, color(palette.editor.current_line));
-                    }
-                    painter.text(
-                        row.left_center() + vec2(32., 0.),
-                        Align2::RIGHT_CENTER,
-                        (index + 1).to_string(),
-                        FontId::monospace(metrics::BODY_SIZE),
-                        color(palette.editor.gutter),
-                    );
-                    let origin = row.left_center() + vec2(51., -galley.size().y * 0.5);
-                    if response.clicked() {
-                        let col = response.interact_pointer_pos().map_or(1, |position| {
-                            if source.is_empty() || position.x < origin.x {
-                                1
-                            } else {
-                                galley.cursor_from_pos(position - origin).index.0 + 1
-                            }
-                        });
-                        actions.push(Action::SetCaret(active.id, index + 1, col));
-                    }
-                    if index + 1 == line && editor_active {
-                        let x = if source.is_empty() {
-                            origin.x
-                        } else {
-                            origin.x
-                                + galley
-                                    .pos_from_cursor(CCursor::new(column.saturating_sub(1)))
-                                    .left()
-                        };
-                        painter.line_segment(
-                            [pos2(x, row.top() + 2.), pos2(x, row.bottom() - 2.)],
-                            Stroke::new(1., color(palette.accent)),
+                        .layout_no_wrap(
+                            "M".into(),
+                            FontId::monospace(metrics::BODY_SIZE),
+                            color(palette.editor.text),
+                        )
+                        .size()
+                        .x;
+                    ui.set_min_width(51. + cell_width * visible_columns as f32 + 8.);
+                    for index in rows {
+                        let full = active.document.line(index);
+                        let end = full
+                            .char_indices()
+                            .nth(MAX_VISIBLE_LINE_COLUMNS)
+                            .map_or(full.len(), |(i, _)| i);
+                        let source = &full[..end];
+                        let galley = ui
+                            .painter()
+                            .layout_job(highlighted_line(source, &palette.editor));
+                        let width = ui.available_width().max(51. + galley.size().x + 8.);
+                        let (row, response) = ui.allocate_exact_size(
+                            vec2(width, metrics::EDITOR_LINE_HEIGHT),
+                            Sense::click(),
                         );
+                        let painter = ui.painter();
+                        let (line, column) = active.caret;
+                        if index + 1 == line {
+                            painter.rect_filled(row, 0, color(palette.editor.current_line));
+                        }
+                        painter.text(
+                            row.left_center() + vec2(32., 0.),
+                            Align2::RIGHT_CENTER,
+                            (index + 1).to_string(),
+                            FontId::monospace(metrics::BODY_SIZE),
+                            color(palette.editor.gutter),
+                        );
+                        let origin = row.left_center() + vec2(51., -galley.size().y * 0.5);
+                        if response.clicked() {
+                            let col = response.interact_pointer_pos().map_or(1, |position| {
+                                if source.is_empty() || position.x < origin.x {
+                                    1
+                                } else {
+                                    galley.cursor_from_pos(position - origin).index.0 + 1
+                                }
+                            });
+                            actions.push(Action::SetCaret(active.id, index + 1, col));
+                        }
+                        if end < full.len() {
+                            painter.text(
+                                pos2(origin.x + galley.size().x + 4., row.center().y),
+                                Align2::LEFT_CENTER,
+                                "…",
+                                FontId::monospace(metrics::BODY_SIZE),
+                                color(palette.editor.comment),
+                            );
+                        }
+                        if index + 1 == line
+                            && editor_active
+                            && column <= source.chars().count() + 1
+                        {
+                            let x = if source.is_empty() {
+                                origin.x
+                            } else {
+                                origin.x
+                                    + galley
+                                        .pos_from_cursor(CCursor::new(column.saturating_sub(1)))
+                                        .left()
+                            };
+                            painter.line_segment(
+                                [pos2(x, row.top() + 2.), pos2(x, row.bottom() - 2.)],
+                                Stroke::new(1., color(palette.accent)),
+                            );
+                        }
+                        painter.galley(origin, galley, color(palette.editor.text));
                     }
-                    painter.galley(origin, galley, color(palette.editor.text));
-                }
-            });
+                },
+            );
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {

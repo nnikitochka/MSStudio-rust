@@ -93,9 +93,9 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let palette = self.palette;
-        let (name, kind) = match item.label {
-            SwitcherLabel::Text(key) => (self.localization.text(key), None),
-            SwitcherLabel::File(name, kind) => (name, Some(kind)),
+        let (name, kind) = match &item.label {
+            SwitcherLabel::Text(key) => (self.localization.text(*key), None),
+            SwitcherLabel::File(name, kind) => (name.as_ref(), Some(*kind)),
         };
         let response = interactive(ui, ("switcher-entry", item.target), rect, name);
         if item.selected || response.hovered() {

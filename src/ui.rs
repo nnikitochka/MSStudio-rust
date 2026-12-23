@@ -5,6 +5,7 @@ use crate::{
     presentation::{
         Action, Effect, FocusTarget, PanelId, Presentation, SwitchMovement, WorkbenchModel,
     },
+    project_io::ProjectIo,
     theme::{ISLAND_DARK, Palette},
     workspace::TreeMovement,
 };
@@ -15,6 +16,7 @@ mod editor;
 mod icons;
 mod layout;
 mod project;
+mod projects;
 mod search;
 mod switcher;
 mod tool_windows;
@@ -27,6 +29,7 @@ use widgets::{color, configure_theme, island};
 pub(crate) struct Studio {
     localization: Localization,
     presentation: Presentation,
+    project_io: ProjectIo,
     palette: &'static Palette,
     smoke: bool,
     empty_window: bool,
@@ -42,16 +45,61 @@ impl Studio {
         empty_window: bool,
         diagnostics: bool,
     ) -> Self {
+        let mut studio = Self::with_state(
+            context,
+            localization,
+            smoke,
+            empty_window,
+            diagnostics,
+            Presentation::new(localization),
+            ProjectIo::new(msstudio::projects::ProjectRepository::default_local()),
+        );
+        if !empty_window {
+            let effect = studio.presentation.open_project_manager();
+            studio.apply_effect(context, effect);
+        }
+        studio
+    }
+
+    fn with_state(
+        context: &Context,
+        localization: Localization,
+        smoke: bool,
+        empty_window: bool,
+        diagnostics: bool,
+        presentation: Presentation,
+        project_io: ProjectIo,
+    ) -> Self {
         configure_theme(context, &ISLAND_DARK);
         Self {
             localization,
-            presentation: Presentation::new(localization),
+            presentation,
+            project_io,
             palette: &ISLAND_DARK,
             smoke,
             empty_window,
             diagnostics,
             double_shift: double_shift::DoubleShift::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn demo(
+        context: &Context,
+        localization: Localization,
+        smoke: bool,
+        empty_window: bool,
+        diagnostics: bool,
+    ) -> Self {
+        Self::with_state(
+            context,
+            localization,
+            smoke,
+            empty_window,
+            diagnostics,
+            Presentation::demo(localization),
+            ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
+        )
     }
 
     fn shortcuts(&self, context: &Context, model: &WorkbenchModel, actions: &mut Vec<Action>) {
@@ -193,21 +241,30 @@ impl Studio {
         });
     }
 
-    fn apply_actions(&mut self, context: &Context, actions: Vec<Action>) {
-        let mut changed = false;
-        for action in actions {
-            match self.presentation.dispatch(action) {
-                Effect::None => {}
-                Effect::Changed => changed = true,
-                Effect::Window(action) => window::apply_window_action(context, action),
+    fn apply_effect(&mut self, context: &Context, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Changed => context.request_repaint(),
+            Effect::Window(action) => window::apply_window_action(context, action),
+            Effect::Project(operation) => {
+                self.project_io.submit(context, operation);
+                context.request_repaint();
             }
         }
-        if changed {
-            context.request_repaint();
+    }
+
+    fn apply_actions(&mut self, context: &Context, actions: Vec<Action>) {
+        for action in actions {
+            let effect = self.presentation.dispatch(action);
+            self.apply_effect(context, effect);
         }
     }
 
     fn workbench(&mut self, ui: &mut Ui) {
+        if let Some(result) = self.project_io.take_completed() {
+            self.presentation.complete_project(result);
+            ui.ctx().request_repaint();
+        }
         let can_open_search =
             self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
         if self.double_shift.detect(ui.ctx(), can_open_search) {
@@ -217,6 +274,17 @@ impl Studio {
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         let mut actions = Vec::new();
+        if let Some(projects) = self.presentation.project_manager_model() {
+            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                ui.set_opacity(1.);
+                self.draw_workbench(ui, &layout, &model, &mut actions);
+            });
+            for action in self.project_manager(ui, projects) {
+                let effect = self.presentation.dispatch_project(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            return;
+        }
         if let Some(search) = self.presentation.search_model() {
             // Рисуем прежний фон как есть, но без hit-test, drag и контекстных меню.
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
@@ -225,9 +293,8 @@ impl Studio {
             });
             let actions = self.search_popup(ui, layout.window, search);
             for action in actions {
-                if self.presentation.dispatch_search(action) == Effect::Changed {
-                    ui.ctx().request_repaint();
-                }
+                let effect = self.presentation.dispatch_search(action);
+                self.apply_effect(ui.ctx(), effect);
             }
             return;
         }
@@ -243,6 +310,9 @@ impl Studio {
             self.panel_dividers(ui, &layout, &mut actions);
         }
         self.resize_window(ui, layout.window);
+        if let Some(status) = self.presentation.project_status() {
+            self.project_status(ui, status, &mut actions);
+        }
         self.apply_actions(ui.ctx(), actions);
     }
 
@@ -435,7 +505,7 @@ mod tests {
     #[test]
     fn egui_double_shift_is_modal_and_preserves_input_in_the_same_batch() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         let gesture = || {
             [
@@ -501,7 +571,7 @@ mod tests {
         use crate::presentation::SearchTab;
 
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         let search_button = pos2(SCREEN.x - 175., 20.);
         click(&context, &mut studio, search_button);
@@ -562,7 +632,7 @@ mod tests {
     #[test]
     fn egui_tree_click_selects_double_click_opens_and_disclosure_only_folds() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         let project = layout(&studio).project.unwrap();
         let selected = pos2(
@@ -602,7 +672,7 @@ mod tests {
     #[test]
     fn egui_shortcuts_focus_hide_restore_and_confirm_switcher() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         // Видимая панель без фокуса сначала активируется клавиатурой.
         press(&context, &mut studio, KeyboardKey::Num1, Modifiers::ALT);
@@ -666,7 +736,7 @@ mod tests {
     #[test]
     fn egui_close_focused_panel_preserves_open_editor_tabs() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         press(&context, &mut studio, KeyboardKey::Num1, Modifiers::ALT);
         let count = studio.presentation.model().editor.tabs.len();
@@ -678,7 +748,7 @@ mod tests {
     #[test]
     fn egui_middle_click_closes_inactive_tab_without_selecting_it() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         press(
             &context,
@@ -714,7 +784,7 @@ mod tests {
     #[test]
     fn egui_mouse_rail_toggles_unfocused_panel_and_header_actions_use_dispatcher() {
         let context = Context::default();
-        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         let stripe = layout(&studio).left_rail;
         let pos = pos2(stripe.center().x, stripe.top() + 20.);

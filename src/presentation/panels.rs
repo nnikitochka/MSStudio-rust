@@ -1,13 +1,13 @@
-//! Описания содержимого панелей: локализационные ключи, статические данные,
+//! Описания содержимого панелей: локализационные ключи, данные,
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
+use std::sync::Arc;
+
 use super::{Action, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget, WindowAction};
+pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
     localization::Key,
-    workspace::{
-        Document, FileId, FolderId, Node, PROJECT_NAME, PROJECT_TREE, TabGroup, TreeId, Workspace,
-        document,
-    },
+    workspace::{FileId, Node, PreviewText, TabGroup, TreeId, Workspace},
 };
 
 #[derive(Clone, Copy)]
@@ -35,27 +35,6 @@ pub(crate) enum Icon {
     Restore,
     Lock,
     Bell,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum FileKind {
-    KotlinClass,
-    Yaml,
-    Properties,
-    BuildScript,
-    Text,
-}
-
-impl From<FileId> for FileKind {
-    fn from(file: FileId) -> Self {
-        match file {
-            FileId::Plugin | FileId::Commands => Self::KotlinClass,
-            FileId::PluginDescriptor => Self::Yaml,
-            FileId::ServerProperties => Self::Properties,
-            FileId::BuildScript => Self::BuildScript,
-            FileId::Readme => Self::Text,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +77,7 @@ impl Control {
 
 pub(crate) struct ToolbarModel {
     pub menu: Control,
-    pub project: &'static str,
+    pub project: Arc<str>,
     pub project_button: Control,
     pub branch: &'static str,
     pub branch_button: Control,
@@ -148,29 +127,6 @@ impl ContextCommand {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum FolderKind {
-    Module,
-    Directory,
-    SourceSet,
-    SourceRoot,
-    Package,
-    ResourcesRoot,
-}
-
-impl From<FolderId> for FolderKind {
-    fn from(folder: FolderId) -> Self {
-        match folder {
-            FolderId::Project => Self::Module,
-            FolderId::Source => Self::Directory,
-            FolderId::Main => Self::SourceSet,
-            FolderId::Kotlin => Self::SourceRoot,
-            FolderId::Package => Self::Package,
-            FolderId::Resources => Self::ResourcesRoot,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum TreeItem {
     Folder { expanded: bool, kind: FolderKind },
     File(FileKind),
@@ -178,7 +134,7 @@ pub(crate) enum TreeItem {
 
 pub(crate) struct ProjectRow {
     pub id: TreeId,
-    pub label: &'static str,
+    pub label: Arc<str>,
     pub depth: usize,
     pub item: TreeItem,
     pub selected: bool,
@@ -199,7 +155,7 @@ pub(crate) struct ProjectModel {
 
 pub(crate) struct EditorTab {
     pub id: FileId,
-    pub name: &'static str,
+    pub name: Arc<str>,
     pub kind: FileKind,
     pub selected: bool,
     pub select_action: Action,
@@ -211,7 +167,7 @@ pub(crate) struct EditorTab {
 
 pub(crate) struct EditorDocument {
     pub id: FileId,
-    pub document: Document,
+    pub document: PreviewText,
     pub caret: (usize, usize),
 }
 
@@ -232,7 +188,7 @@ pub(crate) struct TerminalModel {
     pub tab: Key,
     pub heading: Key,
     pub body: Key,
-    pub project: &'static str,
+    pub project: Arc<str>,
     pub hide: Control,
 }
 
@@ -244,14 +200,14 @@ pub(crate) struct DetailsModel {
     pub hide: Control,
     pub empty: Key,
     pub notice: Key,
-    pub file_name: Option<&'static str>,
+    pub file_name: Option<Arc<str>>,
     pub language: Option<&'static str>,
 }
 
 pub(crate) struct StatusModel {
-    pub project: &'static str,
-    pub directory: &'static [&'static str],
-    pub file_name: Option<&'static str>,
+    pub project: Arc<str>,
+    pub directory: Arc<[Arc<str>]>,
+    pub file_name: Option<Arc<str>>,
     pub file_action: Option<Action>,
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
@@ -261,10 +217,10 @@ pub(crate) struct StatusModel {
     pub notifications: Key,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum SwitcherLabel {
     Text(Key),
-    File(&'static str, FileKind),
+    File(Arc<str>, FileKind),
 }
 
 pub(crate) struct SwitcherEntry {
@@ -299,7 +255,17 @@ pub(crate) struct WorkbenchModel {
 
 impl WorkbenchModel {
     pub(super) fn from_state(state: &Presentation) -> Self {
-        let active = state.workspace.active_file().map(document);
+        let active = state
+            .workspace
+            .active_file()
+            .and_then(|id| state.workspace.file(id));
+        let project_name = state
+            .workspace
+            .project_name()
+            .cloned()
+            .unwrap_or_else(|| state.localization.text(Key::NoProject).into());
+        let project_open = state.workspace.project_id().is_some();
+        let demo = !project_open && state.workspace.project_name().is_some();
         let open_files = state.workspace.open_files();
         let show_project = state.panel_visible(PanelId::Project);
         let show_terminal = state.panel_visible(PanelId::Terminal);
@@ -307,9 +273,13 @@ impl WorkbenchModel {
         Self {
             toolbar: ToolbarModel {
                 menu: Control::new(Key::MainMenu, Icon::Menu, Action::ToggleMenu),
-                project: PROJECT_NAME,
-                project_button: Control::unavailable(Key::ToolbarProject, Icon::ChevronDown),
-                branch: "main",
+                project: project_name.clone(),
+                project_button: Control::new(
+                    Key::ToolbarProject,
+                    Icon::ChevronDown,
+                    Action::ManageProjects,
+                ),
+                branch: if demo { "main" } else { "" },
                 branch_button: Control::unavailable(Key::ToolbarBranch, Icon::ChevronDown),
                 run_configuration: Key::ToolbarRunConfiguration,
                 run: Control::unavailable(Key::ToolbarRun, Icon::Run),
@@ -354,7 +324,7 @@ impl WorkbenchModel {
             menu: state.show_menu.then(|| workbench_menu(state)),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
-                collect_rows(&state.workspace, PROJECT_TREE, 0, &mut rows);
+                collect_rows(&state.workspace, state.workspace.nodes(), 0, &mut rows);
                 ProjectModel {
                     title: Key::ProjectTitle,
                     hide: Control::new(
@@ -372,47 +342,60 @@ impl WorkbenchModel {
                 tabs: open_files
                     .iter()
                     .enumerate()
-                    .map(|(index, &id)| EditorTab {
-                        id,
-                        name: document(id).name,
-                        kind: id.into(),
-                        selected: state.workspace.active_file() == Some(id),
-                        select_action: Action::OpenFile(id),
-                        close_label: Key::CloseEditorTab,
-                        close_action: Action::CloseFile(id),
-                        context: [
-                            ContextCommand::new(Key::TabMenuClose, Action::CloseFile(id)),
-                            ContextCommand::new(
-                                Key::TabMenuCloseOthers,
-                                Action::CloseFileGroup(id, TabGroup::Others),
-                            )
-                            .enabled(open_files.len() > 1),
-                            ContextCommand::new(
-                                Key::TabMenuCloseLeft,
-                                Action::CloseFileGroup(id, TabGroup::Left),
-                            )
-                            .enabled(index > 0),
-                            ContextCommand::new(
-                                Key::TabMenuCloseRight,
-                                Action::CloseFileGroup(id, TabGroup::Right),
-                            )
-                            .enabled(index + 1 < open_files.len()),
-                            ContextCommand::new(
-                                Key::TabMenuCloseAll,
-                                Action::CloseFileGroup(id, TabGroup::All),
-                            ),
-                            ContextCommand::new(Key::TabMenuReveal, Action::RevealFile(id)),
-                        ],
-                        maximize_action: Action::ToggleAllPanels,
+                    .filter_map(|(index, &id)| {
+                        let meta = state.workspace.file(id)?;
+                        Some(EditorTab {
+                            id,
+                            name: meta.name.clone(),
+                            kind: meta.kind,
+                            selected: state.workspace.active_file() == Some(id),
+                            select_action: Action::OpenFile(id),
+                            close_label: Key::CloseEditorTab,
+                            close_action: Action::CloseFile(id),
+                            context: [
+                                ContextCommand::new(Key::TabMenuClose, Action::CloseFile(id)),
+                                ContextCommand::new(
+                                    Key::TabMenuCloseOthers,
+                                    Action::CloseFileGroup(id, TabGroup::Others),
+                                )
+                                .enabled(open_files.len() > 1),
+                                ContextCommand::new(
+                                    Key::TabMenuCloseLeft,
+                                    Action::CloseFileGroup(id, TabGroup::Left),
+                                )
+                                .enabled(index > 0),
+                                ContextCommand::new(
+                                    Key::TabMenuCloseRight,
+                                    Action::CloseFileGroup(id, TabGroup::Right),
+                                )
+                                .enabled(index + 1 < open_files.len()),
+                                ContextCommand::new(
+                                    Key::TabMenuCloseAll,
+                                    Action::CloseFileGroup(id, TabGroup::All),
+                                ),
+                                ContextCommand::new(Key::TabMenuReveal, Action::RevealFile(id)),
+                            ],
+                            maximize_action: Action::ToggleAllPanels,
+                        })
                     })
                     .collect(),
-                document: state.workspace.active_file().map(|id| EditorDocument {
-                    id,
-                    document: document(id),
-                    caret: state.workspace.caret(id),
+                document: state.workspace.active_file().and_then(|id| {
+                    Some(EditorDocument {
+                        id,
+                        document: state.workspace.document(id)?,
+                        caret: state.workspace.caret(id),
+                    })
                 }),
-                empty_prompt: Key::EditorEmpty,
-                empty_shortcut: Key::EditorEmptyShortcut,
+                empty_prompt: if project_open || demo {
+                    Key::EditorEmpty
+                } else {
+                    Key::EditorNoProject
+                },
+                empty_shortcut: if project_open || demo {
+                    Key::EditorEmptyShortcut
+                } else {
+                    Key::EditorNoProjectHint
+                },
                 active: state.focus == FocusTarget::Editor,
                 focus_action: Action::FocusEditor,
             },
@@ -424,7 +407,7 @@ impl WorkbenchModel {
                 tab: Key::TerminalTab,
                 heading: Key::TerminalHeading,
                 body: Key::TerminalBody,
-                project: PROJECT_NAME,
+                project: project_name.clone(),
                 hide: Control::new(
                     Key::TerminalHide,
                     Icon::X,
@@ -443,15 +426,15 @@ impl WorkbenchModel {
                 ),
                 empty: Key::FileDetailsEmpty,
                 notice: Key::FileDetailsPreview,
-                file_name: active.as_ref().map(|doc| doc.name),
-                language: active.as_ref().map(|doc| doc.language),
+                file_name: active.map(|doc| doc.name.clone()),
+                language: active.map(|doc| doc.language),
             }),
             status: StatusModel {
-                project: PROJECT_NAME,
-                directory: active.as_ref().map_or(&[], |doc| doc.directory),
-                file_name: active.as_ref().map(|doc| doc.name),
+                project: project_name.clone(),
+                directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
+                file_name: active.map(|doc| doc.name.clone()),
                 file_action: state.workspace.active_file().map(Action::RevealFile),
-                language: active.as_ref().map(|doc| doc.language),
+                language: active.map(|doc| doc.language),
                 caret: state
                     .workspace
                     .active_file()
@@ -556,11 +539,12 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             .workspace
             .recent_files()
             .iter()
-            .map(|&id| {
-                entry(
+            .filter_map(|&id| {
+                let meta = state.workspace.file(id)?;
+                Some(entry(
                     SwitchTarget::File(id),
-                    SwitcherLabel::File(document(id).name, id.into()),
-                )
+                    SwitcherLabel::File(meta.name.clone(), meta.kind),
+                ))
             })
             .collect(),
         tools: [
@@ -577,21 +561,26 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
 fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut Vec<ProjectRow>) {
     for node in nodes {
         match node {
-            Node::Folder { id, name, children } => {
+            Node::Folder {
+                id,
+                name,
+                kind,
+                children,
+            } => {
                 let expanded = workspace.is_expanded(*id);
                 let node_id = TreeId::Folder(*id);
                 rows.push(ProjectRow {
                     id: node_id,
-                    label: name,
+                    label: name.clone(),
                     depth,
                     item: TreeItem::Folder {
                         expanded,
-                        kind: (*id).into(),
+                        kind: *kind,
                     },
                     selected: workspace.selected_node() == Some(node_id),
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
-                    disclosure_action: Some(Action::ToggleFolder(*id)),
+                    disclosure_action: (!children.is_empty()).then_some(Action::ToggleFolder(*id)),
                     context: ContextCommand::new(
                         if expanded {
                             Key::TreeCollapse
@@ -606,12 +595,15 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                 }
             }
             Node::File(id) => {
+                let Some(meta) = workspace.file(*id) else {
+                    continue;
+                };
                 let node_id = TreeId::File(*id);
                 rows.push(ProjectRow {
                     id: node_id,
-                    label: document(*id).name,
+                    label: meta.name.clone(),
                     depth,
-                    item: TreeItem::File((*id).into()),
+                    item: TreeItem::File(meta.kind),
                     selected: workspace.selected_node() == Some(node_id),
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),

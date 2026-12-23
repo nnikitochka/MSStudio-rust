@@ -260,10 +260,26 @@ impl Studio {
             .animated(false)
             .auto_shrink([false, false])
             .max_height(bounds.height())
-            .show(&mut list, |ui| {
-                if let Some(heading) = model.heading {
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), SECTION), Sense::hover());
+            .show_viewport(&mut list, |ui, viewport| {
+                let heading_height = if model.heading.is_some() { SECTION } else { 0. };
+                let origin = ui.max_rect().top();
+                ui.set_height(heading_height + model.rows.len() as f32 * ROW);
+                if follow_selection {
+                    let top = origin + heading_height + model.selected as f32 * ROW;
+                    let clip = ui.clip_rect();
+                    ui.scroll_to_rect_animation(
+                        Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), ROW)),
+                        None,
+                        ScrollAnimation::none(),
+                    );
+                }
+                if let Some(heading) = model.heading
+                    && viewport.min.y < heading_height
+                {
+                    let rect = Rect::from_min_size(
+                        pos2(ui.max_rect().left(), origin),
+                        vec2(ui.available_width(), heading_height),
+                    );
                     text(
                         ui.painter(),
                         rect.left_center() + vec2(8., 0.),
@@ -273,22 +289,29 @@ impl Studio {
                         self.palette.muted,
                     );
                 }
-                for (index, row) in model.rows.iter().enumerate() {
-                    let selected = index == model.selected;
-                    let response = self.search_row(ui, row, selected);
-                    if selected && follow_selection {
-                        response.scroll_to_me_animation(None, ScrollAnimation::none());
+                let first = ((viewport.min.y - heading_height).max(0.) / ROW).floor() as usize;
+                let end = (((viewport.max.y - heading_height).max(0.) / ROW).ceil() as usize + 1)
+                    .min(model.rows.len());
+                let first = first.min(end);
+                let top = origin + heading_height + first as f32 * ROW;
+                let rect = ui
+                    .max_rect()
+                    .with_min_y(top)
+                    .with_max_y(origin + heading_height + end as f32 * ROW);
+                ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
+                    for (offset, row) in model.rows[first..end].iter().enumerate() {
+                        let response = self.search_row(ui, row, first + offset == model.selected);
+                        if response.clicked() {
+                            actions.push(SearchAction::Choose(row.action));
+                        }
                     }
-                    if response.clicked() {
-                        actions.push(SearchAction::Choose(row.action));
-                    }
-                }
+                });
             });
     }
 
     fn search_row(&self, ui: &mut Ui, row: &SearchEntry, selected: bool) -> eframe::egui::Response {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let response = interactive(ui, ("search-row", row.action), rect, row.name);
+        let response = interactive(ui, ("search-row", row.action), rect, &row.name);
         let palette = self.palette;
         if selected || response.hovered() {
             ui.painter().rect_filled(
@@ -314,12 +337,12 @@ impl Studio {
             ui.painter(),
             name_position,
             Align2::LEFT_CENTER,
-            row.name,
+            &row.name,
             metrics::BODY_SIZE,
             palette.primary,
         );
         if !row.directory.is_empty() {
-            let name_width = text_width(ui.painter(), row.name, metrics::BODY_SIZE);
+            let name_width = text_width(ui.painter(), &row.name, metrics::BODY_SIZE);
             text(
                 ui.painter(),
                 name_position + vec2(name_width + 10., 0.),

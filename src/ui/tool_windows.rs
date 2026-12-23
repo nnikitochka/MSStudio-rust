@@ -63,7 +63,7 @@ impl Studio {
             (
                 self.localization
                     .text(model.heading)
-                    .replace("{project}", model.project),
+                    .replace("{project}", &model.project),
                 palette.success,
             ),
             (self.localization.text(model.body).to_owned(), palette.muted),
@@ -118,6 +118,7 @@ impl Studio {
             Align2::LEFT_TOP,
             model
                 .file_name
+                .as_deref()
                 .unwrap_or(self.localization.text(model.empty)),
             metrics::BODY_SIZE,
             self.palette.primary,

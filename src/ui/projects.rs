@@ -1,0 +1,218 @@
+//! Диалог выбора проекта поверх существующего рабочего экрана.
+
+use eframe::egui::{Area, Button, Frame, Id, Modal, Order, ScrollArea, TextEdit, Ui, pos2, vec2};
+
+use crate::{
+    localization::Key,
+    presentation::{Action, ProjectAction, ProjectManagerModel},
+    theme::metrics,
+};
+
+use super::{Studio, widgets::color};
+
+impl Studio {
+    pub(super) fn project_manager(
+        &self,
+        ui: &mut Ui,
+        model: ProjectManagerModel<'_>,
+    ) -> Vec<ProjectAction> {
+        let localization = self.localization;
+        let mut actions = Vec::new();
+        let response = Modal::new(Id::unique("project-manager"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 490.));
+                ui.spacing_mut().item_spacing = vec2(8., 7.);
+                ui.visuals_mut().text_cursor.blink = false;
+                ui.heading(localization.text(Key::ProjectsTitle));
+                if let Some(key) = model.busy {
+                    ui.colored_label(color(self.palette.muted), localization.text(key));
+                }
+                if let Some(key) = model.notice {
+                    ui.label(localization.text(key));
+                }
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 130.).max(120.))
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(model.busy.is_none(), |ui| {
+                            ui.label(localization.text(Key::ProjectsSaved));
+                            if model.projects.is_empty() {
+                                ui.weak(localization.text(Key::ProjectsEmpty));
+                            }
+                            ScrollArea::vertical()
+                                .id_salt("saved-projects")
+                                .max_height(130.)
+                                .show(ui, |ui| {
+                                    for project in model.projects {
+                                        let active = model
+                                            .active
+                                            .is_some_and(|current| current.id() == project.id());
+                                        let text = if active {
+                                            format!(
+                                                "{} · {}",
+                                                project.name(),
+                                                localization.text(Key::ProjectCurrent)
+                                            )
+                                        } else {
+                                            project.name().to_owned()
+                                        };
+                                        if ui.selectable_label(active, text).clicked() {
+                                            actions.push(ProjectAction::Open(project.id()));
+                                        }
+                                    }
+                                });
+                            ui.separator();
+                            ui.label(localization.text(Key::ProjectName));
+                            let mut project_name = model.project_name.to_owned();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        TextEdit::singleline(&mut project_name)
+                                            .id_salt("new-project-name")
+                                            .desired_width((ui.available_width() - 90.).max(100.))
+                                            .hint_text(localization.text(Key::ProjectNameHint)),
+                                    )
+                                    .changed()
+                                {
+                                    actions
+                                        .push(ProjectAction::EditProjectName(project_name.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !project_name.trim().is_empty(),
+                                        Button::new(localization.text(Key::ProjectCreate)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(ProjectAction::Create);
+                                }
+                            });
+
+                            if let Some(project) = model.active {
+                                ui.separator();
+                                ui.label(
+                                    localization
+                                        .text(Key::ProjectServers)
+                                        .replace("{project}", project.name()),
+                                );
+                                if project.roots().is_empty() {
+                                    ui.weak(localization.text(Key::ProjectNoServers));
+                                }
+                                ScrollArea::vertical()
+                                    .id_salt("server-roots")
+                                    .max_height(105.)
+                                    .show(ui, |ui| {
+                                        for root in project.roots() {
+                                            ui.label(root.name());
+                                            ui.weak(root.path().display().to_string());
+                                        }
+                                    });
+                                ui.label(localization.text(Key::ProjectRootName));
+                                let mut root_name = model.root_name.to_owned();
+                                if ui
+                                    .add(
+                                        TextEdit::singleline(&mut root_name)
+                                            .id_salt("new-root-name")
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text(localization.text(Key::ProjectRootNameHint)),
+                                    )
+                                    .changed()
+                                {
+                                    actions.push(ProjectAction::EditRootName(root_name.clone()));
+                                }
+                                ui.label(localization.text(Key::ProjectRootPath));
+                                let mut path = model.root_path.to_owned();
+                                ui.horizontal(|ui| {
+                                    let chooser_width =
+                                        if cfg!(target_os = "linux") { 92. } else { 0. };
+                                    if ui
+                                        .add(
+                                            TextEdit::singleline(&mut path)
+                                                .id_salt("new-root-path")
+                                                .desired_width(
+                                                    (ui.available_width() - chooser_width)
+                                                        .max(100.),
+                                                )
+                                                .hint_text(
+                                                    localization.text(Key::ProjectRootPathHint),
+                                                ),
+                                        )
+                                        .changed()
+                                    {
+                                        actions.push(ProjectAction::EditRootPath(path.clone()));
+                                    }
+                                    if cfg!(target_os = "linux")
+                                        && ui
+                                            .button(localization.text(Key::ProjectBrowse))
+                                            .clicked()
+                                    {
+                                        actions.push(ProjectAction::Browse);
+                                    }
+                                });
+                                ui.weak(localization.text(Key::ProjectRootDescription));
+                                if ui
+                                    .add_enabled(
+                                        !root_name.trim().is_empty() && !path.is_empty(),
+                                        Button::new(localization.text(Key::ProjectAddRoot)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(ProjectAction::AddRoot);
+                                }
+                            }
+                        });
+                    });
+                ui.separator();
+                ui.with_layout(
+                    eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add_enabled(
+                                model.busy.is_none(),
+                                Button::new(localization.text(Key::ProjectsClose)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(ProjectAction::Close);
+                        }
+                    },
+                );
+            });
+        if model.busy.is_none() && response.should_close() {
+            actions.push(ProjectAction::Close);
+        }
+        actions
+    }
+
+    pub(super) fn project_status(
+        &self,
+        ui: &mut Ui,
+        status: (Key, bool),
+        actions: &mut Vec<Action>,
+    ) {
+        let (key, dismissible) = status;
+        let viewport = ui.max_rect();
+        Area::new(Id::unique("project-operation-status"))
+            .order(Order::Foreground)
+            .pivot(eframe::egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(
+                viewport.center().x,
+                viewport.bottom() - metrics::STATUS_HEIGHT - 8.,
+            ))
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).inner_margin(8).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                    ui.horizontal(|ui| {
+                        ui.label(self.localization.text(key));
+                        if dismissible
+                            && ui
+                                .button(self.localization.text(Key::ProjectsClose))
+                                .clicked()
+                        {
+                            actions.push(Action::DismissProjectNotice);
+                        }
+                    });
+                });
+            });
+    }
+}

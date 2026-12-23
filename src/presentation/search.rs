@@ -1,8 +1,10 @@
 //! Поиск в имеющемся рабочем пространстве, без индексов и зависимости от UI.
 
+use std::sync::Arc;
+
 use crate::{
     localization::{Key, Localization},
-    workspace::{FileId, Node, PROJECT_TREE, document},
+    workspace::{FileId, Workspace},
 };
 
 use super::{Action, FileKind, Icon, Presentation, panels::workbench_menu};
@@ -50,25 +52,25 @@ pub(crate) enum SearchIcon {
     Command(Icon),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SearchEntry {
-    pub name: &'static str,
-    pub directory: &'static [&'static str],
+    pub name: Arc<str>,
+    pub directory: Arc<[Arc<str>]>,
     pub shortcut: &'static str,
     pub icon: SearchIcon,
     pub action: Action,
 }
 
 impl SearchEntry {
-    fn file(file: FileId) -> Self {
-        let doc = document(file);
-        Self {
-            name: doc.name,
-            directory: doc.directory,
+    fn file(workspace: &Workspace, file: FileId) -> Option<Self> {
+        let doc = workspace.file(file)?;
+        Some(Self {
+            name: doc.name.clone(),
+            directory: doc.directory.clone(),
             shortcut: "",
-            icon: SearchIcon::File(file.into()),
+            icon: SearchIcon::File(doc.kind),
             action: Action::OpenFile(file),
-        }
+        })
     }
 }
 
@@ -135,9 +137,17 @@ impl SearchSession {
         let recent = state.workspace.recent_files();
         let mut candidates = recent
             .iter()
-            .map(|&file| Candidate::new(SearchEntry::file(file)))
+            .filter_map(|&file| SearchEntry::file(&state.workspace, file).map(Candidate::new))
             .collect::<Vec<_>>();
-        collect_files(PROJECT_TREE, recent, &mut candidates);
+        candidates.extend(
+            state
+                .workspace
+                .file_ids()
+                .iter()
+                .copied()
+                .filter(|file| !recent.contains(file))
+                .filter_map(|file| SearchEntry::file(&state.workspace, file).map(Candidate::new)),
+        );
         candidates.extend(
             workbench_menu(state)
                 .items
@@ -145,8 +155,8 @@ impl SearchSession {
                 .filter(|item| item.control.enabled)
                 .map(|item| {
                     Candidate::new(SearchEntry {
-                        name: localization.text(item.control.label),
-                        directory: &[],
+                        name: localization.text(item.control.label).into(),
+                        directory: Arc::from([]),
                         shortcut: item.shortcut,
                         icon: SearchIcon::Command(item.control.icon),
                         action: item.control.action,
@@ -251,7 +261,7 @@ impl SearchSession {
                 } else {
                     candidate.rank(&query)?
                 };
-                Some((rank, candidate.entry))
+                Some((rank, candidate.entry.clone()))
             })
             .collect::<Vec<_>>();
         matches.sort_by_key(|(rank, _)| *rank);
@@ -260,18 +270,6 @@ impl SearchSession {
             .extend(matches.into_iter().map(|(_, entry)| entry));
         self.selected = 0;
         self.selection_revision = self.selection_revision.wrapping_add(1);
-    }
-}
-
-fn collect_files(nodes: &[Node], recent: &[FileId], candidates: &mut Vec<Candidate>) {
-    for node in nodes {
-        match node {
-            Node::Folder { children, .. } => collect_files(children, recent, candidates),
-            Node::File(file) if !recent.contains(file) => {
-                candidates.push(Candidate::new(SearchEntry::file(*file)));
-            }
-            Node::File(_) => {}
-        }
     }
 }
 

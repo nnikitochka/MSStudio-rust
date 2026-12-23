@@ -35,6 +35,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
     };
 
     match item {
+        #[cfg(test)]
         TreeItem::Folder {
             kind: FolderKind::SourceSet,
             ..
@@ -53,7 +54,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
             ));
         }
         TreeItem::Folder { kind, .. } => {
-            let (fill, stroke) = if matches!(kind, FolderKind::SourceRoot) {
+            let (fill, stroke) = if kind.is_source_root() {
                 (palette.tree.root_fill, palette.tree.root_stroke)
             } else {
                 (palette.tree.folder_fill, palette.icon)
@@ -104,9 +105,11 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                         StrokeKind::Middle,
                     );
                 }
+                #[cfg(test)]
                 FolderKind::Package => {
                     painter.circle_stroke(point(6., 9.), 1.2, Stroke::new(1., color(stroke)));
                 }
+                #[cfg(test)]
                 FolderKind::ResourcesRoot => {
                     painter.rect_filled(bounds(8.5, 9., 16., 15.5), 0.5, color(fill));
                     for y in [10.5, 12.5, 14.5] {
@@ -116,6 +119,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 _ => {}
             }
         }
+        #[cfg(test)]
         TreeItem::File(FileKind::KotlinClass) => {
             // Круглая пиктограмма класса с небольшим языковым значком.
             painter.circle_filled(point(8., 8.), 6.5, color(palette.tree.root_fill));
@@ -152,6 +156,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 palette.tree.source_stroke,
             );
         }
+        #[cfg(test)]
         TreeItem::File(FileKind::BuildScript) => {
             // Нейтральная пиктограмма сценария, без Gradle/Kotlin логотипов.
             let shape = bounds(2.5, 2.5, 13.5, 13.5);
@@ -200,7 +205,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
             line(&[(10.5, 10.), (13., 13.), (15.5, 10.)], palette.icon);
             line(&[(13., 13.), (13., 15.5)], palette.icon);
         }
-        TreeItem::File(FileKind::Properties) => {
+        TreeItem::File(FileKind::Properties | FileKind::Configuration) => {
             let cx = point(8., 8.);
             let stroke = Stroke::new(1., color(palette.icon));
             painter.circle_stroke(cx, 4.5, stroke);
@@ -211,7 +216,25 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 painter.line_segment([cx + ray * 4.5, cx + ray * 6.25], stroke);
             }
         }
-        TreeItem::File(FileKind::Text) => {
+        TreeItem::File(FileKind::Text | FileKind::Other) => {
+            line(
+                &[
+                    (4., 1.5),
+                    (10., 1.5),
+                    (13., 4.5),
+                    (13., 14.5),
+                    (4., 14.5),
+                    (4., 1.5),
+                ],
+                palette.icon,
+            );
+            line(&[(10., 1.5), (10., 4.5), (13., 4.5)], palette.icon);
+            if matches!(item, TreeItem::File(FileKind::Text)) {
+                line(&[(6., 8.), (11., 8.)], palette.icon);
+                line(&[(6., 11.), (11., 11.)], palette.icon);
+            }
+        }
+        TreeItem::File(FileKind::Markdown) => {
             line(
                 &[(1.5, 11.5), (1.5, 4.5), (5., 9.), (8.5, 4.5), (8.5, 11.5)],
                 palette.tree.root_stroke,

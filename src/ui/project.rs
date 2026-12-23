@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, FileKind, FolderKind, ProjectModel, ProjectRow, TreeItem},
+    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem},
     theme::{Palette, metrics},
     workspace::TreeId,
 };
@@ -142,19 +142,37 @@ impl Studio {
         let mut child = section(ui, "project-tree", body, Layout::top_down(Align::Min));
         ScrollArea::both()
             .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                ui.add_space(metrics::TREE_VERTICAL_INSET);
-                for row in &panel.rows {
-                    self.tree_row(
-                        ui,
-                        body,
-                        row,
-                        panel.active,
-                        scroll_to == Some(row.id),
-                        actions,
+            .show_viewport(&mut child, |ui, viewport| {
+                let height = metrics::TREE_ROW_HEIGHT;
+                let padding = metrics::TREE_VERTICAL_INSET;
+                let origin = ui.max_rect().top();
+                ui.set_height(panel.rows.len() as f32 * height + padding * 2.);
+                // При навигации с клавиатуры новый выбор может быть за пределами
+                // видимой области; прокручиваем к нему без построения всех строк.
+                if let Some(selected) = scroll_to
+                    && let Some(index) = panel.rows.iter().position(|row| row.id == selected)
+                {
+                    let top = origin + padding + index as f32 * height;
+                    let clip = ui.clip_rect();
+                    ui.scroll_to_rect(
+                        Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), height)),
+                        None,
                     );
                 }
-                ui.add_space(metrics::TREE_VERTICAL_INSET);
+                let first = ((viewport.min.y - padding).max(0.) / height).floor() as usize;
+                let end = (((viewport.max.y - padding).max(0.) / height).ceil() as usize + 1)
+                    .min(panel.rows.len());
+                let first = first.min(end);
+                let top = origin + padding + first as f32 * height;
+                let rect = ui
+                    .max_rect()
+                    .with_min_y(top)
+                    .with_max_y(origin + padding + end as f32 * height);
+                ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
+                    for row in &panel.rows[first..end] {
+                        self.tree_row(ui, body, row, panel.active, actions);
+                    }
+                });
             });
     }
 
@@ -164,18 +182,11 @@ impl Studio {
         viewport: Rect,
         model: &ProjectRow,
         active: bool,
-        scroll_to: bool,
         actions: &mut Vec<Action>,
     ) {
-        let label = model.label;
+        let label = model.label.as_ref();
         // По IDEA модуль и Gradle source set выделяются жирным, остальные строки обычные.
-        let family = if matches!(
-            model.item,
-            TreeItem::Folder {
-                kind: FolderKind::Module | FolderKind::SourceSet,
-                ..
-            }
-        ) {
+        let family = if matches!(model.item, TreeItem::Folder { kind, .. } if kind.emphasized()) {
             FontFamily::Name("inter-reference-bold".into())
         } else {
             FontFamily::Proportional
@@ -234,7 +245,9 @@ impl Studio {
             );
         }
         let painter = ui.painter();
-        if let TreeItem::Folder { expanded, .. } = model.item {
+        if let TreeItem::Folder { expanded, .. } = model.item
+            && model.disclosure_action.is_some()
+        {
             glyphs::disclosure(
                 painter,
                 geometry.disclosure.center(),
@@ -248,10 +261,6 @@ impl Studio {
             galley,
             color(self.palette.primary),
         );
-        if scroll_to {
-            ui.scroll_to_rect(row, None);
-        }
-
         if let Some((action, _, response)) = disclosure
             && response.clicked()
         {
@@ -283,10 +292,15 @@ pub(super) fn file_icon(
     palette: &Palette,
 ) {
     let (icon, rgb) = match kind {
+        #[cfg(test)]
         FileKind::KotlinClass => (Icon::File, palette.language),
-        FileKind::Yaml | FileKind::Properties => (Icon::File, palette.warning),
+        FileKind::Yaml | FileKind::Properties | FileKind::Configuration => {
+            (Icon::File, palette.warning)
+        }
+        #[cfg(test)]
         FileKind::BuildScript => (Icon::Package, palette.success),
-        FileKind::Text => (Icon::File, palette.muted),
+        FileKind::Markdown | FileKind::Text => (Icon::File, palette.muted),
+        FileKind::Other => (Icon::Package, palette.muted),
     };
     glyph(painter, icon, position, 16., rgb);
 }

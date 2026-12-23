@@ -1,0 +1,357 @@
+//! Пользовательские намерения, форма и состояние операций над проектами.
+//! Доступ к файловой системе выполняет отдельный адаптер project_io.
+
+use std::{io::ErrorKind, path::PathBuf};
+
+use msstudio::{
+    project_files::ProjectTree,
+    projects::{Project, ProjectError, ProjectFileId, ProjectId, ServerRoot},
+};
+
+use crate::{
+    localization::Key,
+    workspace::{FileId, PreviewText, Workspace},
+};
+
+use super::{Effect, FocusTarget, PanelId, Presentation};
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ProjectOperation {
+    List,
+    Create(String),
+    Open(ProjectId),
+    AddRoot {
+        project: ProjectId,
+        name: String,
+        path: PathBuf,
+    },
+    ReadFile {
+        project: ProjectId,
+        id: FileId,
+        source: ProjectFileId,
+    },
+    BrowseDirectory(&'static str),
+}
+
+pub(crate) enum ProjectCompletion {
+    Listed(Result<Vec<Project>, ProjectError>),
+    Opened(Result<(Project, Workspace), ProjectError>),
+    Created(Result<(Project, Workspace), ProjectError>),
+    Added(Result<(Project, ServerRoot, Option<ProjectTree>), ProjectError>),
+    ReadFile {
+        project: ProjectId,
+        id: FileId,
+        result: Result<PreviewText, ProjectError>,
+    },
+    Picked(Result<Option<PathBuf>, ()>),
+    Failed,
+}
+
+pub(crate) enum ProjectAction {
+    EditProjectName(String),
+    EditRootName(String),
+    EditRootPath(String),
+    Create,
+    Open(ProjectId),
+    AddRoot,
+    Browse,
+    Close,
+}
+
+#[derive(Default)]
+pub(super) struct Projects {
+    list: Vec<Project>,
+    active: Option<Project>,
+    visible: bool,
+    project_name: String,
+    root_name: String,
+    root_path: String,
+    picked_path: Option<PathBuf>,
+    busy: Option<Key>,
+    notice: Option<Key>,
+}
+
+pub(crate) struct ProjectManagerModel<'a> {
+    pub projects: &'a [Project],
+    pub active: Option<&'a Project>,
+    pub project_name: &'a str,
+    pub root_name: &'a str,
+    pub root_path: &'a str,
+    pub busy: Option<Key>,
+    pub notice: Option<Key>,
+}
+
+impl Projects {
+    fn request(&mut self, operation: ProjectOperation) -> Effect {
+        if self.busy.is_some() {
+            return Effect::None;
+        }
+        self.notice = None;
+        self.busy = Some(match &operation {
+            ProjectOperation::List => Key::ProjectsLoading,
+            ProjectOperation::Open(_) => Key::ProjectOpening,
+            ProjectOperation::Create(_) => Key::ProjectCreating,
+            ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
+            ProjectOperation::ReadFile { .. } => Key::ProjectReadingFile,
+            ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+        });
+        Effect::Project(operation)
+    }
+
+    fn remember(&mut self, project: Project) {
+        self.list.retain(|entry| entry.id() != project.id());
+        self.list.push(project.clone());
+        self.list
+            .sort_by_cached_key(|entry| (entry.name().to_lowercase(), entry.id()));
+        self.active = Some(project);
+    }
+}
+
+impl Presentation {
+    pub(crate) fn project_manager_model(&self) -> Option<ProjectManagerModel<'_>> {
+        let session = &self.projects;
+        session.visible.then_some(ProjectManagerModel {
+            projects: &session.list,
+            active: session.active.as_ref(),
+            project_name: &session.project_name,
+            root_name: &session.root_name,
+            root_path: &session.root_path,
+            busy: session.busy,
+            notice: session.notice,
+        })
+    }
+
+    pub(crate) fn project_status(&self) -> Option<(Key, bool)> {
+        let session = &self.projects;
+        if session.visible {
+            return None;
+        }
+        session
+            .busy
+            .map(|key| (key, false))
+            .or_else(|| session.notice.map(|key| (key, true)))
+    }
+
+    pub(super) fn project_is_modal(&self) -> bool {
+        self.projects.visible
+    }
+    pub(super) fn project_busy(&self) -> bool {
+        self.projects.busy.is_some()
+    }
+
+    pub(crate) fn open_project_manager(&mut self) -> Effect {
+        if self.projects.visible {
+            return Effect::None;
+        }
+        self.search = None;
+        self.switcher = None;
+        self.show_menu = false;
+        self.projects.visible = true;
+        if self.projects.busy.is_some() {
+            Effect::Changed
+        } else {
+            self.projects.request(ProjectOperation::List)
+        }
+    }
+
+    pub(super) fn dismiss_project_notice(&mut self) -> Effect {
+        if self.projects.notice.take().is_some() {
+            Effect::Changed
+        } else {
+            Effect::None
+        }
+    }
+
+    pub(super) fn request_file(&mut self, id: FileId) -> Effect {
+        if self.project_busy() {
+            return Effect::None;
+        }
+        if self.workspace.open_files().len() >= crate::workspace::MAX_OPEN_FILES {
+            self.projects.notice = Some(Key::ProjectPreviewLimit);
+            return Effect::Changed;
+        }
+        let Some(project) = self.workspace.project_id() else {
+            return Effect::None;
+        };
+        let Some(source) = self.workspace.file(id).and_then(|meta| meta.source.clone()) else {
+            return Effect::None;
+        };
+        self.projects.request(ProjectOperation::ReadFile {
+            project,
+            id,
+            source,
+        })
+    }
+
+    pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
+        let session = &mut self.projects;
+        if !session.visible || session.busy.is_some() {
+            return Effect::None;
+        }
+        match action {
+            ProjectAction::EditProjectName(value) => session.project_name = value,
+            ProjectAction::EditRootName(value) => session.root_name = value,
+            ProjectAction::EditRootPath(value) => {
+                session.root_path = value;
+                session.picked_path = None;
+            }
+            ProjectAction::Create => {
+                let name = session.project_name.trim();
+                if name.is_empty() {
+                    return Effect::None;
+                }
+                return session.request(ProjectOperation::Create(name.into()));
+            }
+            ProjectAction::Open(id) if session.list.iter().any(|entry| entry.id() == id) => {
+                return session.request(ProjectOperation::Open(id));
+            }
+            ProjectAction::Open(_) => return Effect::None,
+            ProjectAction::AddRoot => {
+                let Some(project) = session.active.as_ref().map(Project::id) else {
+                    return Effect::None;
+                };
+                if session.root_name.trim().is_empty() || session.root_path.is_empty() {
+                    return Effect::None;
+                }
+                let path = session
+                    .picked_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&session.root_path));
+                if !path.is_absolute() {
+                    session.notice = Some(Key::ProjectAbsolutePath);
+                } else {
+                    return session.request(ProjectOperation::AddRoot {
+                        project,
+                        name: session.root_name.trim().into(),
+                        path,
+                    });
+                }
+            }
+            ProjectAction::Browse => {
+                return session.request(ProjectOperation::BrowseDirectory(
+                    self.localization.text(Key::ProjectChooserTitle),
+                ));
+            }
+            ProjectAction::Close => {
+                session.visible = false;
+                session.notice = None;
+                return Effect::Changed;
+            }
+        }
+        Effect::Changed
+    }
+
+    pub(crate) fn complete_project(&mut self, completion: ProjectCompletion) {
+        let session = &mut self.projects;
+        if session.busy.take().is_none() {
+            return; // Результат вне активной операции не меняет рабочую область.
+        }
+        match completion {
+            ProjectCompletion::Listed(Ok(list)) => session.list = list,
+            ProjectCompletion::Opened(Ok((project, workspace))) => {
+                session.remember(project);
+                session.visible = false;
+                session.notice =
+                    (workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan);
+                self.workspace = workspace;
+                self.switcher = None;
+                self.search = None;
+                self.visible[PanelId::Project.index()] = true;
+                self.restore_panels = None;
+                self.maximized_panel = None;
+                self.focus = FocusTarget::Panel(PanelId::Project);
+            }
+            ProjectCompletion::Created(Ok((project, workspace))) => {
+                session.remember(project);
+                session.project_name.clear();
+                session.root_name.clear();
+                session.root_path.clear();
+                session.picked_path = None;
+                session.notice = Some(Key::ProjectCreated);
+                self.workspace = workspace;
+                self.switcher = None;
+                self.search = None;
+                self.visible[PanelId::Project.index()] = true;
+                self.restore_panels = None;
+                self.maximized_panel = None;
+                self.focus = FocusTarget::Panel(PanelId::Project);
+            }
+            ProjectCompletion::Added(Ok((project, root, tree))) => {
+                if self.workspace.project_id() != Some(project.id()) {
+                    return;
+                }
+                let previous_partial = self.workspace.partial_roots();
+                self.workspace.append_root(&root, tree.as_ref(), true);
+                session.remember(project);
+                session.root_name.clear();
+                session.root_path.clear();
+                session.picked_path = None;
+                session.visible = false;
+                session.notice = if self.workspace.partial_roots() > previous_partial {
+                    Some(Key::ProjectPartialScan)
+                } else {
+                    Some(Key::ProjectRootAdded)
+                };
+                self.search = None;
+                self.switcher = None;
+                self.visible[PanelId::Project.index()] = true;
+                self.focus = FocusTarget::Panel(PanelId::Project);
+            }
+            ProjectCompletion::ReadFile {
+                project,
+                id,
+                result: Ok(preview),
+            } => {
+                if self.workspace.project_id() != Some(project) {
+                    return;
+                }
+                if self.workspace.insert_preview(id, preview) {
+                    self.focus = FocusTarget::Editor;
+                } else {
+                    session.notice = Some(Key::ProjectPreviewLimit);
+                }
+            }
+            ProjectCompletion::Picked(Ok(Some(path))) => {
+                session.root_path = path.to_string_lossy().into_owned();
+                session.picked_path = Some(path);
+            }
+            ProjectCompletion::Picked(Ok(None)) => {}
+            ProjectCompletion::Picked(Err(())) => {
+                session.notice = Some(Key::ProjectPickerUnavailable)
+            }
+            ProjectCompletion::Listed(Err(error))
+            | ProjectCompletion::Opened(Err(error))
+            | ProjectCompletion::Created(Err(error))
+            | ProjectCompletion::Added(Err(error))
+            | ProjectCompletion::ReadFile {
+                result: Err(error), ..
+            } => session.notice = Some(error_key(error)),
+            ProjectCompletion::Failed => session.notice = Some(Key::ProjectIoError),
+        }
+    }
+}
+
+fn error_key(error: ProjectError) -> Key {
+    match error {
+        ProjectError::Io(ErrorKind::NotFound)
+        | ProjectError::ProjectNotFound
+        | ProjectError::RootNotFound => Key::ProjectNotFound,
+        ProjectError::Io(ErrorKind::PermissionDenied) => Key::ProjectPermissionError,
+        ProjectError::StorageUnavailable
+        | ProjectError::InvalidMetadata
+        | ProjectError::MetadataTooLarge
+        | ProjectError::IdExhausted => Key::ProjectStorageError,
+        ProjectError::InvalidName => Key::ProjectInvalidName,
+        ProjectError::DuplicateProjectName => Key::ProjectDuplicateName,
+        ProjectError::DuplicateRootName => Key::ProjectDuplicateRootName,
+        ProjectError::DuplicateRootPath => Key::ProjectDuplicateRootPath,
+        ProjectError::RootLimit => Key::ProjectRootLimit,
+        ProjectError::RootOverlapsStorage => Key::ProjectRootOverlapsStorage,
+        ProjectError::InvalidRoot => Key::ProjectInvalidRoot,
+        ProjectError::InvalidFilePath => Key::ProjectInvalidFilePath,
+        ProjectError::UnsupportedFileType => Key::ProjectUnsupportedType,
+        ProjectError::FileTooLarge => Key::ProjectFileTooLarge,
+        ProjectError::InvalidText => Key::ProjectInvalidText,
+        ProjectError::Io(_) => Key::ProjectIoError,
+    }
+}

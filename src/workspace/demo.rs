@@ -1,62 +1,66 @@
 //! A read-only example workspace. The shell does not open files or start a server.
 
-use super::{FileId, FolderId};
+use super::*;
 
 pub(crate) const PROJECT_NAME: &str = "TerraServer";
 
-pub(crate) enum Node {
+enum DemoNode {
     Folder {
         id: FolderId,
         name: &'static str,
-        children: &'static [Node],
+        children: &'static [DemoNode],
     },
     File(FileId),
 }
 
-pub(crate) const PROJECT_TREE: &[Node] = &[Node::Folder {
+const PROJECT_TREE: &[DemoNode] = &[DemoNode::Folder {
     id: FolderId::Project,
     name: PROJECT_NAME,
     children: &[
-        Node::Folder {
+        DemoNode::Folder {
             id: FolderId::Source,
             name: "src",
-            children: &[Node::Folder {
+            children: &[DemoNode::Folder {
                 id: FolderId::Main,
                 name: "main",
                 children: &[
-                    Node::Folder {
+                    DemoNode::Folder {
                         id: FolderId::Kotlin,
                         name: "kotlin",
-                        children: &[Node::Folder {
+                        children: &[DemoNode::Folder {
                             id: FolderId::Package,
                             name: "dev.terracube.server",
-                            children: &[Node::File(FileId::Plugin), Node::File(FileId::Commands)],
+                            children: &[
+                                DemoNode::File(FileId::Plugin),
+                                DemoNode::File(FileId::Commands),
+                            ],
                         }],
                     },
-                    Node::Folder {
+                    DemoNode::Folder {
                         id: FolderId::Resources,
                         name: "resources",
-                        children: &[Node::File(FileId::PluginDescriptor)],
+                        children: &[DemoNode::File(FileId::PluginDescriptor)],
                     },
                 ],
             }],
         },
-        Node::File(FileId::BuildScript),
-        Node::File(FileId::ServerProperties),
-        Node::File(FileId::Readme),
+        DemoNode::File(FileId::BuildScript),
+        DemoNode::File(FileId::ServerProperties),
+        DemoNode::File(FileId::Readme),
     ],
 }];
 
-pub(crate) struct Document {
+struct DemoDocument {
     pub name: &'static str,
     pub directory: &'static [&'static str],
     pub language: &'static str,
     pub text: &'static str,
 }
 
-pub(crate) const fn document(id: FileId) -> Document {
+const fn document(id: FileId) -> DemoDocument {
     match id {
-        FileId::Plugin => Document {
+        FileId::Live(_) => panic!("not a test file"),
+        FileId::Plugin => DemoDocument {
             name: "TerraServerPlugin.kt",
             directory: &["src", "main", "kotlin", "dev.terracube.server"],
             language: "Kotlin",
@@ -84,7 +88,7 @@ class TerraServerPlugin : JavaPlugin() {
     }
 }"#,
         },
-        FileId::Commands => Document {
+        FileId::Commands => DemoDocument {
             name: "ServerCommands.kt",
             directory: &["src", "main", "kotlin", "dev.terracube.server"],
             language: "Kotlin",
@@ -99,7 +103,7 @@ class ServerCommands(private val plugin: JavaPlugin) {
     }
 }"#,
         },
-        FileId::PluginDescriptor => Document {
+        FileId::PluginDescriptor => DemoDocument {
             name: "paper-plugin.yml",
             directory: &["src", "main", "resources"],
             language: "YAML",
@@ -109,7 +113,7 @@ main: dev.terracube.server.TerraServerPlugin
 api-version: '1.21'
 description: An example Minecraft server plugin."#,
         },
-        FileId::ServerProperties => Document {
+        FileId::ServerProperties => DemoDocument {
             name: "server.properties",
             directory: &[],
             language: "Properties",
@@ -119,7 +123,7 @@ max-players=20
 view-distance=10
 online-mode=true"#,
         },
-        FileId::BuildScript => Document {
+        FileId::BuildScript => DemoDocument {
             name: "build.gradle.kts",
             directory: &[],
             language: "Kotlin",
@@ -143,7 +147,7 @@ kotlin {
     jvmToolchain(21)
 }"#,
         },
-        FileId::Readme => Document {
+        FileId::Readme => DemoDocument {
             name: "README.md",
             directory: &[],
             language: "Markdown",
@@ -153,5 +157,86 @@ Example workspace for MS Studio.
 
 The editor shows bundled sample files. No server process runs in this preview."#,
         },
+    }
+}
+
+pub(super) fn workspace() -> Workspace {
+    fn nodes(input: &[DemoNode]) -> Vec<Node> {
+        input
+            .iter()
+            .map(|node| match node {
+                DemoNode::Folder { id, name, children } => Node::Folder {
+                    id: *id,
+                    name: (*name).into(),
+                    kind: match id {
+                        FolderId::Project => FolderKind::Module,
+                        FolderId::Source => FolderKind::Directory,
+                        FolderId::Main => FolderKind::SourceSet,
+                        FolderId::Kotlin => FolderKind::SourceRoot,
+                        FolderId::Package => FolderKind::Package,
+                        FolderId::Resources => FolderKind::ResourcesRoot,
+                        FolderId::Live(_) => unreachable!(),
+                    },
+                    children: nodes(children),
+                },
+                DemoNode::File(id) => Node::File(*id),
+            })
+            .collect()
+    }
+    let open_files = vec![
+        FileId::Plugin,
+        FileId::PluginDescriptor,
+        FileId::BuildScript,
+    ];
+    let file_order = vec![
+        FileId::Plugin,
+        FileId::Commands,
+        FileId::PluginDescriptor,
+        FileId::BuildScript,
+        FileId::ServerProperties,
+        FileId::Readme,
+    ];
+    let mut files = HashMap::new();
+    let mut previews = HashMap::new();
+    for &id in &file_order {
+        let doc = document(id);
+        files.insert(
+            id,
+            FileMetadata {
+                name: doc.name.into(),
+                directory: doc.directory.iter().map(|s| Arc::<str>::from(*s)).collect(),
+                kind: match id {
+                    FileId::Plugin | FileId::Commands => FileKind::KotlinClass,
+                    FileId::PluginDescriptor => FileKind::Yaml,
+                    FileId::ServerProperties => FileKind::Properties,
+                    FileId::BuildScript => FileKind::BuildScript,
+                    FileId::Readme => FileKind::Markdown,
+                    FileId::Live(_) => unreachable!(),
+                },
+                language: doc.language,
+                source: None,
+            },
+        );
+        previews.insert(id, PreviewText::new(doc.text.into()));
+    }
+    Workspace {
+        project_name: Some(PROJECT_NAME.into()),
+        roots: nodes(PROJECT_TREE),
+        files,
+        file_order,
+        previews,
+        recent_files: open_files.clone(),
+        open_files,
+        active_file: Some(FileId::Plugin),
+        expanded: BTreeSet::from([
+            FolderId::Project,
+            FolderId::Source,
+            FolderId::Main,
+            FolderId::Kotlin,
+            FolderId::Package,
+            FolderId::Resources,
+        ]),
+        selected_node: Some(TreeId::File(FileId::Plugin)),
+        ..Workspace::default()
     }
 }

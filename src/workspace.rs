@@ -1,39 +1,165 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
+use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
+
+#[cfg(test)]
 mod demo;
-
-pub(crate) use demo::{Document, Node, PROJECT_NAME, PROJECT_TREE, document};
+mod project;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum FolderId {
+    Live(u32),
+    #[cfg(test)]
     Project,
+    #[cfg(test)]
     Source,
+    #[cfg(test)]
     Main,
+    #[cfg(test)]
     Kotlin,
+    #[cfg(test)]
     Package,
+    #[cfg(test)]
     Resources,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum FileId {
+    Live(u32),
+    #[cfg(test)]
     Plugin,
+    #[cfg(test)]
     Commands,
+    #[cfg(test)]
     PluginDescriptor,
+    #[cfg(test)]
     ServerProperties,
+    #[cfg(test)]
     BuildScript,
+    #[cfg(test)]
     Readme,
 }
 
-impl FileId {
-    pub(crate) const fn key(self) -> &'static str {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FolderKind {
+    Module,
+    Directory,
+    #[cfg(test)]
+    SourceSet,
+    #[cfg(test)]
+    SourceRoot,
+    #[cfg(test)]
+    Package,
+    #[cfg(test)]
+    ResourcesRoot,
+}
+
+impl FolderKind {
+    pub(crate) fn emphasized(self) -> bool {
         match self {
-            Self::Plugin => "plugin",
-            Self::Commands => "commands",
-            Self::PluginDescriptor => "descriptor",
-            Self::ServerProperties => "properties",
-            Self::BuildScript => "build-script",
-            Self::Readme => "readme",
+            Self::Module => true,
+            #[cfg(test)]
+            Self::SourceSet => true,
+            _ => false,
         }
+    }
+
+    pub(crate) fn is_source_root(self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::SourceRoot => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileKind {
+    #[cfg(test)]
+    KotlinClass,
+    Yaml,
+    Properties,
+    #[cfg(test)]
+    BuildScript,
+    Markdown,
+    Configuration,
+    Text,
+    Other,
+}
+
+pub(crate) enum Node {
+    Folder {
+        id: FolderId,
+        name: Arc<str>,
+        kind: FolderKind,
+        children: Vec<Node>,
+    },
+    File(FileId),
+}
+
+#[derive(Clone)]
+pub(crate) struct FileMetadata {
+    pub name: Arc<str>,
+    pub directory: Arc<[Arc<str>]>,
+    pub kind: FileKind,
+    pub language: &'static str,
+    pub source: Option<ProjectFileId>,
+}
+
+/// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
+#[derive(Clone)]
+pub(crate) struct PreviewText {
+    pub text: Arc<str>,
+    starts: Arc<[u32]>,
+    max_line_columns: usize,
+}
+
+impl PreviewText {
+    pub(crate) fn new(text: String) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            text.bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n' && i + 1 < text.len()).then_some((i + 1) as u32)),
+        );
+        let max_line_columns = text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        Self {
+            text: text.into(),
+            starts: starts.into(),
+            max_line_columns,
+        }
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub(crate) fn line(&self, index: usize) -> &str {
+        let start = self.starts[index] as usize;
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.text.len(), |&i| i as usize);
+        self.text[start..end]
+            .strip_suffix('\n')
+            .map_or(&self.text[start..end], |line| {
+                line.strip_suffix('\r').unwrap_or(line)
+            })
+    }
+
+    pub(crate) fn max_line_columns(&self) -> usize {
+        self.max_line_columns
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.text.len() + self.starts.len() * size_of::<u32>()
     }
 }
 
@@ -61,8 +187,18 @@ pub(crate) enum TabGroup {
     All,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Default)]
 pub(crate) struct Workspace {
+    project: Option<ProjectId>,
+    project_name: Option<Arc<str>>,
+    registered_roots: BTreeSet<ServerRootId>,
+    partial_roots: usize,
+    indexed_nodes: usize,
+    roots: Vec<Node>,
+    files: HashMap<FileId, FileMetadata>,
+    file_order: Vec<FileId>,
+    next_id: u32,
+    previews: HashMap<FileId, PreviewText>,
     open_files: Vec<FileId>,
     active_file: Option<FileId>,
     // Порядок обращения к файлам, а не физический порядок вкладок.
@@ -72,32 +208,84 @@ pub(crate) struct Workspace {
     carets: HashMap<FileId, (usize, usize)>,
 }
 
-impl Default for Workspace {
-    fn default() -> Self {
-        let open_files = vec![
-            FileId::Plugin,
-            FileId::PluginDescriptor,
-            FileId::BuildScript,
-        ];
-        Self {
-            recent_files: open_files.clone(),
-            open_files,
-            active_file: Some(FileId::Plugin),
-            expanded: BTreeSet::from([
-                FolderId::Project,
-                FolderId::Source,
-                FolderId::Main,
-                FolderId::Kotlin,
-                FolderId::Package,
-                FolderId::Resources,
-            ]),
-            selected_node: Some(TreeId::File(FileId::Plugin)),
-            carets: HashMap::new(),
-        }
-    }
-}
+pub(crate) const MAX_OPEN_FILES: usize = 32;
+const MAX_INDEXED_NODES: usize = 60_000;
+const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RECENT_FILES: usize = 64;
 
 impl Workspace {
+    pub(crate) fn can_index_root(&self) -> bool {
+        self.indexed_nodes < MAX_INDEXED_NODES
+    }
+
+    pub(crate) fn partial_roots(&self) -> usize {
+        self.partial_roots
+    }
+
+    pub(crate) fn project_id(&self) -> Option<ProjectId> {
+        self.project
+    }
+    pub(crate) fn project_name(&self) -> Option<&Arc<str>> {
+        self.project_name.as_ref()
+    }
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.roots
+    }
+    pub(crate) fn file_ids(&self) -> &[FileId] {
+        &self.file_order
+    }
+    pub(crate) fn file(&self, id: FileId) -> Option<&FileMetadata> {
+        self.files.get(&id)
+    }
+    pub(crate) fn document(&self, id: FileId) -> Option<PreviewText> {
+        self.previews.get(&id).cloned()
+    }
+    pub(crate) fn has_preview(&self, id: FileId) -> bool {
+        self.previews.contains_key(&id)
+    }
+
+    pub(crate) fn insert_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
+        if !self.files.contains_key(&id)
+            || self.open_files.len() >= MAX_OPEN_FILES
+            || self
+                .previews
+                .values()
+                .map(PreviewText::bytes)
+                .sum::<usize>()
+                + preview.bytes()
+                > MAX_PREVIEW_BYTES
+        {
+            return false;
+        }
+        self.previews.insert(id, preview);
+        self.open(id);
+        true
+    }
+
+    fn release_closed_previews(&mut self) {
+        // Тестовые встроенные документы не читаются с диска; реальные закрытые
+        // документы освобождаются и прочитаются заново при следующем открытии.
+        self.previews.retain(|file, _| {
+            self.open_files.contains(file)
+                || self
+                    .files
+                    .get(file)
+                    .is_some_and(|meta| meta.source.is_none())
+        });
+        self.carets.retain(|file, _| {
+            self.open_files.contains(file)
+                || self
+                    .files
+                    .get(file)
+                    .is_some_and(|meta| meta.source.is_none())
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn demo() -> Self {
+        demo::workspace()
+    }
+
     pub(crate) fn active_file(&self) -> Option<FileId> {
         self.active_file
     }
@@ -115,12 +303,19 @@ impl Workspace {
         if let Some(file) = file {
             self.recent_files.retain(|&id| id != file);
             self.recent_files.insert(0, file);
+            self.recent_files.truncate(MAX_RECENT_FILES);
         }
     }
 
     pub(crate) fn open(&mut self, file: FileId) -> bool {
+        if !self.previews.contains_key(&file) {
+            return false;
+        }
         let changed = self.active_file != Some(file);
         if !self.open_files.contains(&file) {
+            if self.open_files.len() >= MAX_OPEN_FILES {
+                return false;
+            }
             self.open_files.push(file);
         }
         self.set_active(Some(file));
@@ -137,6 +332,7 @@ impl Workspace {
             let neighbor = self.open_files.get(index.saturating_sub(1)).copied();
             self.set_active(neighbor);
         }
+        self.release_closed_previews();
         true
     }
 
@@ -159,6 +355,7 @@ impl Workspace {
         {
             self.set_active(self.open_files.contains(&file).then_some(file));
         }
+        self.release_closed_previews();
         original_len != self.open_files.len()
     }
 
@@ -187,13 +384,11 @@ impl Workspace {
         if self.active_file != Some(file) {
             return false;
         }
-        let count = document(file).text.lines().count().max(1);
-        let line = line.clamp(1, count);
-        let width = document(file)
-            .text
-            .lines()
-            .nth(line - 1)
-            .map_or(0, |text| text.chars().count());
+        let Some(preview) = self.previews.get(&file) else {
+            return false;
+        };
+        let line = line.clamp(1, preview.line_count());
+        let width = preview.line(line - 1).chars().count();
         let target = (line, column.clamp(1, width + 1));
         if target == self.caret(file) {
             return false;
@@ -267,7 +462,7 @@ impl Workspace {
 
     pub(crate) fn reveal_file(&mut self, file: FileId) -> bool {
         let mut path = Vec::new();
-        if !find_file_path(PROJECT_TREE, file, &mut path) {
+        if !find_file_path(&self.roots, file, &mut path) {
             return false;
         }
         let mut changed = false;
@@ -297,7 +492,7 @@ impl Workspace {
             }
         }
         let mut result = Vec::new();
-        collect(self, PROJECT_TREE, None, &mut result);
+        collect(self, &self.roots, None, &mut result);
         result
     }
 }
@@ -325,7 +520,7 @@ mod tests {
 
     #[test]
     fn opening_the_same_document_does_not_duplicate_tabs() {
-        let mut workspace = Workspace::default();
+        let mut workspace = Workspace::demo();
         workspace.open(FileId::Commands);
         workspace.open(FileId::Commands);
         assert_eq!(workspace.active_file(), Some(FileId::Commands));
@@ -335,7 +530,7 @@ mod tests {
 
     #[test]
     fn closing_active_document_prefers_left_and_inactive_keeps_active() {
-        let mut workspace = Workspace::default();
+        let mut workspace = Workspace::demo();
         workspace.open(FileId::PluginDescriptor);
         workspace.close(FileId::PluginDescriptor);
         assert_eq!(workspace.active_file(), Some(FileId::Plugin));
@@ -351,7 +546,7 @@ mod tests {
 
     #[test]
     fn selection_is_independent_of_active_editor_and_follows_visible_tree() {
-        let mut workspace = Workspace::default();
+        let mut workspace = Workspace::demo();
         workspace.select_node(TreeId::File(FileId::Commands));
         assert_eq!(workspace.active_file(), Some(FileId::Plugin));
         workspace.move_tree_selection(TreeMovement::Left);
@@ -389,7 +584,7 @@ mod tests {
 
     #[test]
     fn read_only_caret_is_per_file_and_clamped_to_document() {
-        let mut workspace = Workspace::default();
+        let mut workspace = Workspace::demo();
         assert_eq!(workspace.caret(FileId::Plugin), (1, 1));
         assert!(workspace.set_caret(FileId::Plugin, 2, 20));
         assert_eq!(workspace.caret(FileId::Plugin), (2, 1));
@@ -402,7 +597,7 @@ mod tests {
 
     #[test]
     fn context_close_groups_keep_an_existing_active_file() {
-        let mut workspace = Workspace::default();
+        let mut workspace = Workspace::demo();
         workspace.close_group(FileId::PluginDescriptor, TabGroup::Others);
         assert_eq!(workspace.open_files(), &[FileId::PluginDescriptor]);
         assert_eq!(workspace.active_file(), Some(FileId::PluginDescriptor));

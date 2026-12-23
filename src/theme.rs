@@ -28,6 +28,7 @@ pub(crate) struct Palette {
     pub danger: u32,
     pub success: u32,
     pub warning: u32,
+    #[cfg(test)]
     pub language: u32,
     pub editor: EditorPalette,
     pub tree: TreePalette,
@@ -39,9 +40,13 @@ pub(crate) struct TreePalette {
     pub folder_fill: u32,
     pub root_stroke: u32,
     pub root_fill: u32,
+    #[cfg(test)]
     pub source_set: u32,
+    #[cfg(test)]
     pub resource: u32,
+    #[cfg(test)]
     pub source_stroke: u32,
+    #[cfg(test)]
     pub source_fill: u32,
     pub yaml_stroke: u32,
     pub yaml_fill: u32,
@@ -88,15 +93,20 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     danger: 0xa63640,
     success: 0x73bd79,
     warning: 0xe7b570,
+    #[cfg(test)]
     language: 0xa78cea,
     tree: TreePalette {
         disclosure: 0xb4b8bf,
         folder_fill: 0x43454a,
         root_stroke: 0x548af7,
         root_fill: 0x25324d,
+        #[cfg(test)]
         source_set: 0x009bdb,
+        #[cfg(test)]
         resource: 0xf2c55c,
+        #[cfg(test)]
         source_stroke: 0xa571e6,
+        #[cfg(test)]
         source_fill: 0x2f2936,
         yaml_stroke: 0xdb5c5c,
         yaml_fill: 0x402929,

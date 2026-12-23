@@ -2,9 +2,13 @@
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
 mod panels;
+mod projects;
 mod search;
 
 pub(crate) use panels::*;
+pub(crate) use projects::{
+    ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+};
 pub(crate) use search::{SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab};
 
 use crate::localization::Localization;
@@ -115,6 +119,8 @@ pub(crate) enum Action {
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     OpenFile(FileId),
+    ManageProjects,
+    DismissProjectNotice,
     OpenSearch,
     RevealFile(FileId),
     CloseFile(FileId),
@@ -129,15 +135,17 @@ pub(crate) enum Action {
     Window(WindowAction),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Effect {
     None,
     Changed,
     Window(WindowAction),
+    Project(ProjectOperation),
 }
 
 pub(crate) struct Presentation {
     workspace: Workspace,
+    projects: projects::Projects,
     visible: [bool; 3],
     restore_panels: Option<([bool; 3], Option<PanelId>)>,
     focus: FocusTarget,
@@ -150,9 +158,10 @@ pub(crate) struct Presentation {
     localization: Localization,
 }
 
+#[cfg(test)]
 impl Default for Presentation {
     fn default() -> Self {
-        Self::new(Localization::russian())
+        Self::demo(Localization::russian())
     }
 }
 
@@ -160,6 +169,7 @@ impl Presentation {
     pub(crate) fn new(localization: Localization) -> Self {
         Self {
             workspace: Workspace::default(),
+            projects: projects::Projects::default(),
             visible: [true, true, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
@@ -172,12 +182,22 @@ impl Presentation {
             localization,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn demo(localization: Localization) -> Self {
+        Self {
+            workspace: Workspace::demo(),
+            ..Self::new(localization)
+        }
+    }
     pub(crate) fn model(&self) -> WorkbenchModel {
         WorkbenchModel::from_state(self)
     }
 
     pub(crate) fn can_open_search(&self) -> bool {
-        self.search.is_none() && self.switcher.is_none()
+        self.search.is_none()
+            && self.switcher.is_none()
+            && !self.project_is_modal()
+            && !self.project_busy()
     }
 
     pub(crate) fn search_model(&self) -> Option<SearchModel<'_>> {
@@ -282,20 +302,33 @@ impl Presentation {
         }
     }
 
-    fn open_file(&mut self, file: FileId) -> bool {
-        let changed = self.workspace.open(file);
-        self.set_focus(FocusTarget::Editor) || changed
+    fn open_file(&mut self, file: FileId) -> Effect {
+        if self.project_busy() {
+            return Effect::None;
+        }
+        if self.workspace.has_preview(file) {
+            let changed = self.workspace.open(file);
+            return if self.set_focus(FocusTarget::Editor) || changed {
+                Effect::Changed
+            } else {
+                Effect::None
+            };
+        }
+        self.request_file(file)
     }
 
-    fn activate_tree_node(&mut self, node: TreeId) -> bool {
+    fn activate_tree_node(&mut self, node: TreeId) -> Effect {
         let selected = self.workspace.select_node(node);
         match node {
             TreeId::Folder(folder) => {
                 self.focus_panel(PanelId::Project);
                 self.workspace.toggle_folder(folder);
-                true
+                Effect::Changed
             }
-            TreeId::File(file) => self.open_file(file) || selected,
+            TreeId::File(file) => match self.open_file(file) {
+                Effect::None if selected => Effect::Changed,
+                effect => effect,
+            },
         }
     }
 
@@ -360,19 +393,20 @@ impl Presentation {
         target != selected
     }
 
-    fn choose_switcher(&mut self, target: SwitchTarget) -> bool {
+    fn choose_switcher(&mut self, target: SwitchTarget) -> Effect {
         if self.switcher.take().is_none() {
-            return false;
+            return Effect::None;
         }
         match target {
-            SwitchTarget::File(file) => {
-                self.open_file(file);
-            }
+            SwitchTarget::File(file) => match self.open_file(file) {
+                Effect::None => Effect::Changed,
+                effect => effect,
+            },
             SwitchTarget::Panel(panel) => {
                 self.show_panel(panel);
+                Effect::Changed
             }
         }
-        true
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
@@ -451,18 +485,22 @@ impl Presentation {
                 let changed = self.workspace.select_node(node);
                 self.focus_panel(PanelId::Project) || changed
             }
-            Action::ActivateTreeNode(node) => self.activate_tree_node(node),
-            Action::ActivateSelectedTreeNode => self
-                .workspace
-                .selected_node()
-                .is_some_and(|node| self.activate_tree_node(node)),
+            Action::ActivateTreeNode(node) => return self.activate_tree_node(node),
+            Action::ActivateSelectedTreeNode => {
+                return self
+                    .workspace
+                    .selected_node()
+                    .map_or(Effect::None, |node| self.activate_tree_node(node));
+            }
             Action::MoveTreeSelection(movement) => self.workspace.move_tree_selection(movement),
             Action::ToggleFolder(folder) => {
                 self.focus_panel(PanelId::Project);
                 self.workspace.toggle_folder(folder);
                 true
             }
-            Action::OpenFile(file) => self.open_file(file),
+            Action::OpenFile(file) => return self.open_file(file),
+            Action::ManageProjects => return self.open_project_manager(),
+            Action::DismissProjectNotice => return self.dismiss_project_notice(),
             Action::OpenSearch if self.can_open_search() => {
                 self.show_menu = false;
                 self.search = Some(SearchSession::new(self, self.localization));
@@ -483,19 +521,27 @@ impl Presentation {
             },
             Action::CloseFileGroup(file, group) => self.workspace.close_group(file, group),
             Action::NextFile => {
+                if self.project_busy() {
+                    return Effect::None;
+                }
                 let changed = self.workspace.adjacent_file(true);
                 self.set_focus(FocusTarget::Editor) || changed
             }
             Action::PreviousFile => {
+                if self.project_busy() {
+                    return Effect::None;
+                }
                 let changed = self.workspace.adjacent_file(false);
                 self.set_focus(FocusTarget::Editor) || changed
             }
             Action::ShowSwitcher(forward) => self.show_switcher(forward),
             Action::MoveSwitcher(movement) => self.move_switcher(movement),
-            Action::ConfirmSwitcher => self
-                .switcher
-                .is_some_and(|target| self.choose_switcher(target)),
-            Action::ChooseSwitcher(target) => self.choose_switcher(target),
+            Action::ConfirmSwitcher => {
+                return self
+                    .switcher
+                    .map_or(Effect::None, |target| self.choose_switcher(target));
+            }
+            Action::ChooseSwitcher(target) => return self.choose_switcher(target),
             Action::Window(window) => return Effect::Window(window),
         };
 
@@ -523,7 +569,7 @@ mod tests {
             .iter()
             .find(|row| row.select_action == Action::SelectTreeNode(TreeId::File(FileId::Commands)))
             .unwrap();
-        assert_eq!(row.label, "ServerCommands.kt");
+        assert_eq!(row.label.as_ref(), "ServerCommands.kt");
         assert!(!row.selected);
         assert_eq!(state.dispatch(row.select_action), Effect::Changed);
         assert_eq!(state.focus, FocusTarget::Panel(PanelId::Project));

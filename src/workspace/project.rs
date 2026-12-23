@@ -1,0 +1,149 @@
+use std::path::Path;
+
+use msstudio::{
+    project_files::{FileKind as DiskKind, NodeKind, ProjectNode, ProjectTree},
+    projects::{Project, ServerRoot},
+};
+
+use super::*;
+
+impl Workspace {
+    pub(crate) fn for_project(project: &Project) -> Self {
+        let root_id = FolderId::Live(0);
+        Self {
+            project: Some(project.id()),
+            project_name: Some(project.name().into()),
+            roots: vec![Node::Folder {
+                id: root_id,
+                name: project.name().into(),
+                kind: FolderKind::Module,
+                children: Vec::new(),
+            }],
+            next_id: 1,
+            expanded: BTreeSet::from([root_id]),
+            ..Self::default()
+        }
+    }
+
+    /// Корень относится к именованной ссылке проекта; весь набор файлов здесь —
+    /// метаданные. Даже неизвестные типы остаются видимы без чтения содержимого.
+    pub(crate) fn append_root(
+        &mut self,
+        root: &ServerRoot,
+        tree: Option<&ProjectTree>,
+        expand: bool,
+    ) {
+        if !self.registered_roots.insert(root.id()) {
+            return;
+        }
+        let mut partial = tree.is_none_or(ProjectTree::is_partial);
+        let id = FolderId::Live(self.allocate_id());
+        let directory = vec![Arc::<str>::from(root.name())];
+        let children = tree.map_or_else(Vec::new, |tree| {
+            self.convert_nodes(root, tree.entries(), &directory, &mut partial)
+        });
+        if partial {
+            self.partial_roots += 1;
+        }
+        if expand {
+            self.expanded.insert(id);
+        }
+        if let Some(Node::Folder {
+            children: roots, ..
+        }) = self.roots.first_mut()
+        {
+            roots.push(Node::Folder {
+                id,
+                name: root.name().into(),
+                kind: FolderKind::Module,
+                children,
+            });
+        }
+    }
+
+    fn allocate_id(&mut self) -> u32 {
+        // Домен ограничивает число корней (16) и объём снимков (20k на корень).
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn convert_nodes(
+        &mut self,
+        root: &ServerRoot,
+        nodes: &[ProjectNode],
+        directory: &[Arc<str>],
+        partial: &mut bool,
+    ) -> Vec<Node> {
+        let mut result = Vec::new();
+        for node in nodes {
+            if !self.can_index_root() {
+                *partial = true;
+                break;
+            }
+            self.indexed_nodes += 1;
+            let value = {
+                let name: Arc<str> = node.name().to_string_lossy().as_ref().into();
+                match node.kind() {
+                    NodeKind::Directory { children } => {
+                        let id = FolderId::Live(self.allocate_id());
+                        let mut path = directory.to_vec();
+                        path.push(name.clone());
+                        let children = self.convert_nodes(root, children, &path, partial);
+                        Node::Folder {
+                            id,
+                            name,
+                            kind: FolderKind::Directory,
+                            children,
+                        }
+                    }
+                    NodeKind::File(disk_kind) => {
+                        let id = FileId::Live(self.allocate_id());
+                        let (kind, language) = file_presentation(*disk_kind, node.relative_path());
+                        self.files.insert(
+                            id,
+                            FileMetadata {
+                                name,
+                                directory: directory.into(),
+                                kind,
+                                language,
+                                // Логическая идентичность — ID именованного корня и исходный
+                                // PathBuf; отброшенные при отображении OS-символы не влияют на чтение.
+                                source: Some(ProjectFileId::new(
+                                    root.id(),
+                                    node.relative_path().into(),
+                                )),
+                            },
+                        );
+                        self.file_order.push(id);
+                        Node::File(id)
+                    }
+                }
+            };
+            result.push(value);
+        }
+        result
+    }
+}
+
+fn file_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str) {
+    match kind {
+        DiskKind::Properties => (FileKind::Properties, "Properties"),
+        DiskKind::Yaml => (FileKind::Yaml, "YAML"),
+        DiskKind::Toml => (FileKind::Configuration, "TOML"),
+        DiskKind::Json => (FileKind::Configuration, "JSON"),
+        DiskKind::Xml => (FileKind::Configuration, "XML"),
+        DiskKind::Json5 => (FileKind::Configuration, "JSON5"),
+        DiskKind::Ini => (FileKind::Configuration, "INI"),
+        DiskKind::Conf => (FileKind::Configuration, "CONF"),
+        DiskKind::Text
+            if relative
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")) =>
+        {
+            (FileKind::Markdown, "Markdown")
+        }
+        DiskKind::Text => (FileKind::Text, "TXT"),
+        DiskKind::Other => (FileKind::Other, ""),
+    }
+}

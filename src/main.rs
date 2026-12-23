@@ -1,5 +1,6 @@
 mod localization;
 mod presentation;
+mod project_io;
 mod theme;
 mod ui;
 mod workspace;
