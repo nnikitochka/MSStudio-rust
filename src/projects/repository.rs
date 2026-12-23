@@ -1,14 +1,16 @@
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+use crate::local_metadata;
 
 use super::{MAX_ROOTS, Project, ProjectError, ProjectId, ServerRoot, ServerRootId, safe_open};
 
 const CATALOG_FILE: &str = "projects.json";
+const LOCK_FILE: &str = "catalog.lock";
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 const FORMAT_VERSION: u32 = 1;
 
@@ -133,52 +135,21 @@ impl ProjectRepository {
     }
 
     fn load(&self) -> Result<Catalog, ProjectError> {
-        let lock_path = self.storage.join("catalog.lock");
-        let lock = match self.open_lock(false) {
-            Ok(lock) => lock,
-            Err(ProjectError::Io(io::ErrorKind::NotFound)) => {
-                match fs::symlink_metadata(self.storage.join(CATALOG_FILE)) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        return Ok(Catalog::default());
-                    }
-                    Err(error) => return Err(error.into()),
-                    Ok(_) => {}
-                }
-                // Первый процесс мог создать lock и каталог после нашей
-                // первой попытки открытия. Повторяем без создания файлов.
-                if !lock_path.exists() {
-                    return Err(ProjectError::InvalidMetadata);
-                }
-                self.open_lock(false)?
-            }
-            Err(error) => return Err(error),
+        let Some(_lock) = local_metadata::read_lock(&self.storage, LOCK_FILE, CATALOG_FILE)
+            .map_err(metadata_error)?
+        else {
+            return Ok(Catalog::default());
         };
-        lock.lock_shared()?;
         self.load_locked()
     }
 
     fn load_locked(&self) -> Result<Catalog, ProjectError> {
-        let storage = match fs::canonicalize(&self.storage) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Catalog::default()),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) =
+            local_metadata::read_bytes(&self.storage, CATALOG_FILE, MAX_METADATA_BYTES)
+                .map_err(metadata_error)?
+        else {
+            return Ok(Catalog::default());
         };
-        let file = match safe_open::open_regular_file(&storage, Path::new(CATALOG_FILE)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Catalog::default()),
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                return Err(ProjectError::InvalidMetadata);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if file.metadata()?.len() > MAX_METADATA_BYTES {
-            return Err(ProjectError::MetadataTooLarge);
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_METADATA_BYTES {
-            return Err(ProjectError::MetadataTooLarge);
-        }
         let catalog: Catalog =
             serde_json::from_slice(&bytes).map_err(|_| ProjectError::InvalidMetadata)?;
         catalog.validate()?;
@@ -189,71 +160,18 @@ impl ProjectRepository {
         &self,
         change: impl FnOnce(&mut Catalog) -> Result<T, ProjectError>,
     ) -> Result<T, ProjectError> {
-        fs::create_dir_all(&self.storage)?;
-        let lock = self.open_lock(true)?;
-        // Сериализуем изменения между экземплярами приложения, чтобы они не
-        // потеряли изменения друг друга. Освобождение файла снимет блокировку.
-        lock.lock()?;
+        let _lock = local_metadata::write_lock(&self.storage, LOCK_FILE).map_err(metadata_error)?;
         let mut catalog = self.load_locked()?;
         let result = change(&mut catalog)?;
         self.save(&catalog)?;
         Ok(result)
     }
 
-    fn open_lock(&self, create: bool) -> Result<File, ProjectError> {
-        let path = self.storage.join("catalog.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if safe_open::is_indirect(&metadata) || !metadata.is_file() => {
-                return Err(ProjectError::InvalidMetadata);
-            }
-            Ok(_) => {}
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let mut options = private_file_options();
-        let lock = options.read(true).write(create).create(create).open(path)?;
-        if !lock.metadata()?.is_file() {
-            return Err(ProjectError::InvalidMetadata);
-        }
-        Ok(lock)
-    }
-
     fn save(&self, catalog: &Catalog) -> Result<(), ProjectError> {
         catalog.validate()?;
-        let bytes =
-            serde_json::to_vec_pretty(catalog).map_err(|_| ProjectError::InvalidMetadata)?;
-        if bytes.len() as u64 > MAX_METADATA_BYTES {
-            return Err(ProjectError::MetadataTooLarge);
-        }
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let (temp, mut file) = loop {
-            let temp = self.storage.join(format!(
-                ".projects-{}-{}.tmp",
-                std::process::id(),
-                NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
-            ));
-            match private_file_options()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
-                Ok(file) => break (temp, file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            // Сначала полностью записываем новый файл в том же каталоге.
-            // Читатели получат либо старый, либо новый целый каталог.
-            fs::rename(&temp, self.storage.join(CATALOG_FILE))
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        Ok(result?)
+        let bytes = local_metadata::encode_json(catalog, MAX_METADATA_BYTES as usize)
+            .map_err(metadata_error)?;
+        local_metadata::atomic_write(&self.storage, CATALOG_FILE, &bytes).map_err(metadata_error)
     }
 }
 
@@ -285,20 +203,12 @@ fn resolve_storage_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn private_file_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+fn metadata_error(error: io::Error) -> ProjectError {
+    match error.kind() {
+        io::ErrorKind::InvalidData => ProjectError::InvalidMetadata,
+        io::ErrorKind::FileTooLarge => ProjectError::MetadataTooLarge,
+        kind => ProjectError::Io(kind),
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    options
 }
 
 #[derive(Serialize, Deserialize)]

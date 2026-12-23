@@ -1,0 +1,260 @@
+//! Переживающее перезапуск состояние рабочей области. Без содержимого файлов.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use crate::project_files::safe_open;
+use crate::projects::{MAX_FILE_BYTES, ProjectFileId, ProjectId};
+
+mod repository;
+#[cfg(test)]
+mod tests;
+
+pub use repository::SessionRepository;
+
+pub const MAX_PROJECTS: usize = 64;
+pub const MAX_TABS: usize = 32;
+pub const MAX_EXPANDED: usize = 4096;
+const MAX_PATH_BYTES: usize = 16 * 1024;
+const MAX_STATE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionState {
+    pub last_project: Option<ProjectId>,
+    pub projects: Vec<ProjectSessionState>,
+    pub panels: PanelState,
+    pub window: WindowState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSessionState {
+    pub project_id: ProjectId,
+    pub project_root_expanded: bool,
+    /// Пустой относительный путь означает именованный серверный корень.
+    pub expanded: Vec<ProjectFileId>,
+    pub selected: Option<TreeSelection>,
+    pub tabs: Vec<TabState>,
+    pub active: Option<ProjectFileId>,
+    pub tree_scroll: Option<[f32; 2]>,
+    pub panels: PanelState,
+}
+
+impl ProjectSessionState {
+    pub fn new(project_id: ProjectId) -> Self {
+        Self {
+            project_id,
+            project_root_expanded: true,
+            expanded: Vec::new(),
+            selected: None,
+            tabs: Vec::new(),
+            active: None,
+            tree_scroll: None,
+            panels: PanelState::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TreeSelection {
+    ProjectRoot,
+    Directory(ProjectFileId),
+    File(ProjectFileId),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabState {
+    pub file: ProjectFileId,
+    /// Строка и столбец, начиная с единицы.
+    pub caret: (usize, usize),
+    pub scroll: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SessionPanel {
+    Project,
+    Terminal,
+    Details,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelState {
+    /// Порядок: проект, терминал, информация.
+    pub visible: [bool; 3],
+    pub project_size: u16,
+    pub terminal_size: u16,
+    pub details_size: u16,
+    pub maximized: Option<SessionPanel>,
+    /// None означает редактор.
+    pub focus: Option<SessionPanel>,
+    /// Видимость и максимизированная панель до временного скрытия всех панелей.
+    pub restore: Option<([bool; 3], Option<SessionPanel>)>,
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            visible: [true, true, false],
+            project_size: 2500,
+            terminal_size: 3300,
+            details_size: 2500,
+            maximized: None,
+            focus: None,
+            restore: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowState {
+    /// В логических единицах, независимо от DPI экрана.
+    pub inner_size: [f32; 2],
+    pub outer_position: Option<[f32; 2]>,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            inner_size: [1180.0, 760.0],
+            outer_position: None,
+            maximized: false,
+        }
+    }
+}
+
+impl SessionState {
+    fn validate(&self) -> Result<(), SessionError> {
+        if self.projects.len() > MAX_PROJECTS {
+            return Err(SessionError::LimitExceeded);
+        }
+        if self.last_project.is_some_and(|id| !id.valid())
+            || !self.panels.valid_sizes()
+            || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)
+            || self
+                .window
+                .outer_position
+                .is_some_and(|position| !coordinates_in_range(position, -65_536.0, 65_536.0))
+        {
+            return Err(SessionError::InvalidState);
+        }
+
+        let mut ids = HashSet::new();
+        for project in &self.projects {
+            if !project.project_id.valid() || !ids.insert(project.project_id) {
+                return Err(SessionError::InvalidState);
+            }
+            project.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl ProjectSessionState {
+    fn validate(&self) -> Result<(), SessionError> {
+        if self.expanded.len() > MAX_EXPANDED || self.tabs.len() > MAX_TABS {
+            return Err(SessionError::LimitExceeded);
+        }
+        if !valid_scroll(self.tree_scroll) || !self.panels.valid_sizes() {
+            return Err(SessionError::InvalidState);
+        }
+        let mut directories = HashSet::new();
+        for directory in &self.expanded {
+            validate_path(directory, true)?;
+            if !directories.insert(directory) {
+                return Err(SessionError::InvalidState);
+            }
+        }
+        match &self.selected {
+            Some(TreeSelection::Directory(directory)) => validate_path(directory, true)?,
+            Some(TreeSelection::File(file)) => validate_path(file, false)?,
+            _ => {}
+        }
+        let mut files = HashSet::new();
+        for tab in &self.tabs {
+            validate_path(&tab.file, false)?;
+            if !files.insert(&tab.file)
+                || !(1..=MAX_FILE_BYTES as usize + 1).contains(&tab.caret.0)
+                || !(1..=MAX_FILE_BYTES as usize + 1).contains(&tab.caret.1)
+                || !valid_scroll(tab.scroll)
+            {
+                return Err(SessionError::InvalidState);
+            }
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|file| !files.contains(file))
+        {
+            return Err(SessionError::InvalidState);
+        }
+        Ok(())
+    }
+}
+
+impl PanelState {
+    fn valid_sizes(&self) -> bool {
+        [self.project_size, self.terminal_size, self.details_size]
+            .into_iter()
+            .all(|size| size <= 10_000)
+    }
+}
+
+fn validate_path(id: &ProjectFileId, allow_root: bool) -> Result<(), SessionError> {
+    let path = id.relative_path();
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() > MAX_PATH_BYTES {
+        return Err(SessionError::LimitExceeded);
+    }
+    if !id.root_id().valid()
+        || bytes.contains(&0)
+        || !(allow_root && bytes.is_empty() || safe_open::valid_relative_path(path))
+    {
+        return Err(SessionError::InvalidState);
+    }
+    Ok(())
+}
+
+fn coordinates_in_range(coordinates: [f32; 2], min: f32, max: f32) -> bool {
+    coordinates
+        .into_iter()
+        .all(|coordinate| coordinate.is_finite() && (min..=max).contains(&coordinate))
+}
+
+fn valid_scroll(scroll: Option<[f32; 2]>) -> bool {
+    scroll.is_none_or(|coordinates| coordinates_in_range(coordinates, 0.0, 100_000_000.0))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionError {
+    Io(io::ErrorKind),
+    StorageUnavailable,
+    InvalidState,
+    StateTooLarge,
+    LimitExceeded,
+}
+
+impl From<io::Error> for SessionError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::InvalidData => Self::InvalidState,
+            io::ErrorKind::FileTooLarge => Self::StateTooLarge,
+            kind => Self::Io(kind),
+        }
+    }
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for SessionError {}

@@ -1,0 +1,286 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::projects::{Project, ProjectRepository};
+
+struct TestArea(PathBuf);
+
+impl TestArea {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "msstudio-session-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(fs::canonicalize(path).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("test directory: {error}"),
+            }
+        }
+    }
+
+    fn repo(&self) -> SessionRepository {
+        SessionRepository::new(self.0.join("config"))
+    }
+
+    fn project_repo(&self) -> ProjectRepository {
+        ProjectRepository::new(self.0.join("data"))
+    }
+
+    fn project(&self) -> Project {
+        let projects = self.project_repo();
+        let project = projects.create("Test").unwrap();
+        let server = self.0.join("server");
+        fs::create_dir(&server).unwrap();
+        fs::write(server.join("config.yml"), b"secret: private-test-content").unwrap();
+        projects.add_root(&project.id(), "Server", &server).unwrap()
+    }
+}
+
+impl Drop for TestArea {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn example(project: &Project) -> SessionState {
+    let server = project.roots()[0].id();
+    let file = ProjectFileId::new(server, "config.yml".into());
+    let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
+    SessionState {
+        last_project: Some(project.id()),
+        projects: vec![ProjectSessionState {
+            project_id: project.id(),
+            project_root_expanded: false,
+            expanded: vec![
+                ProjectFileId::new(server, PathBuf::new()),
+                ProjectFileId::new(server, "plugins/Plugin".into()),
+            ],
+            selected: Some(TreeSelection::Directory(ProjectFileId::new(
+                server,
+                "plugins".into(),
+            ))),
+            tabs: vec![
+                TabState {
+                    file,
+                    caret: (12, 4),
+                    scroll: Some([10.0, 100.25]),
+                },
+                TabState {
+                    file: other.clone(),
+                    caret: (2, 1),
+                    scroll: None,
+                },
+            ],
+            active: Some(other),
+            tree_scroll: Some([8.0, 900.5]),
+            panels: PanelState {
+                visible: [true, false, false],
+                project_size: 1900,
+                ..PanelState::default()
+            },
+        }],
+        panels: PanelState {
+            visible: [false, true, true],
+            project_size: 1200,
+            terminal_size: 5300,
+            details_size: 1900,
+            maximized: Some(SessionPanel::Terminal),
+            focus: Some(SessionPanel::Details),
+            restore: Some(([true, false, true], Some(SessionPanel::Project))),
+        },
+        window: WindowState {
+            inner_size: [1440.0, 960.0],
+            outer_position: Some([-1200.0, 30.25]),
+            maximized: true,
+        },
+    }
+}
+
+#[test]
+fn missing_session_does_not_create_storage() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    assert_eq!(repo.load().unwrap(), SessionState::default());
+    assert!(!repo.storage_path().exists());
+}
+
+#[test]
+fn roundtrip_preserves_session_and_not_file_contents_or_catalog() {
+    let area = TestArea::new();
+    let project = area.project();
+    let catalog = area.project_repo().storage_path().join("projects.json");
+    let catalog_before = fs::read(&catalog).unwrap();
+    let repo = area.repo();
+    let state = example(&project);
+    repo.save(&state).unwrap();
+    let bytes = fs::read_to_string(repo.storage_path().join("session.json")).unwrap();
+    assert!(!bytes.contains("private-test-content"));
+    assert!(!bytes.contains(&area.0.to_string_lossy().to_string()));
+    assert_eq!(area.repo().load().unwrap(), state);
+    assert_eq!(fs::read(catalog).unwrap(), catalog_before);
+    assert_eq!(area.project_repo().open(&project.id()).unwrap(), project);
+    assert_eq!(fs::read_dir(area.0.join("server")).unwrap().count(), 1);
+}
+
+#[test]
+fn invalid_or_unknown_format_is_reported_without_touching_projects() {
+    let area = TestArea::new();
+    let project = area.project();
+    let state = example(&project);
+    let repo = area.repo();
+    repo.save(&state).unwrap();
+    let file = repo.storage_path().join("session.json");
+    for invalid in [b"broken".as_slice(), br#"{"version":123,"state":{}}"#] {
+        fs::write(&file, invalid).unwrap();
+        assert_eq!(repo.load(), Err(SessionError::InvalidState));
+        assert_eq!(fs::read(&file).unwrap(), invalid);
+        assert_eq!(area.project_repo().open(&project.id()).unwrap(), project);
+    }
+    // После нового намеренного снимка рабочая область снова загружается.
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+}
+
+#[test]
+fn validates_identifiers_paths_sizes_uniqueness_and_active_tabs() {
+    let area = TestArea::new();
+    let project = area.project();
+    let state = example(&project);
+    let server = project.roots()[0].id();
+    let repo = area.repo();
+    repo.save(&state).unwrap();
+    for path in ["../outside.yml", "/etc/passwd", ""] {
+        let mut invalid = state.clone();
+        invalid.projects[0].tabs[0].file = ProjectFileId::new(server, path.into());
+        assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    }
+    let mut invalid = state.clone();
+    invalid.projects[0].active = Some(ProjectFileId::new(server, "not-open.yml".into()));
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    let mut invalid = state.clone();
+    let duplicate = invalid.projects[0].tabs[0].clone();
+    invalid.projects[0].tabs.push(duplicate);
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    let mut invalid = state.clone();
+    invalid.window.inner_size[0] = f32::NAN;
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    let mut invalid = state.clone();
+    invalid.projects[0].tabs[1].caret = (0, 1);
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    assert_eq!(repo.load().unwrap(), state);
+}
+
+#[test]
+fn limits_state_items_and_serialized_bytes_before_replacing_previous_file() {
+    let area = TestArea::new();
+    let project = area.project();
+    let repo = area.repo();
+    let state = example(&project);
+    repo.save(&state).unwrap();
+    let mut too_many = state.clone();
+    too_many.projects[0].tabs = vec![state.projects[0].tabs[0].clone(); MAX_TABS + 1];
+    assert_eq!(repo.save(&too_many), Err(SessionError::LimitExceeded));
+    let mut too_large = state.clone();
+    let server = project.roots()[0].id();
+    let segment = "x".repeat(240);
+    too_large.projects[0].expanded = (0..1200)
+        .map(|i| {
+            let path = format!("{segment}/{segment}/{segment}/{segment}/{i}");
+            ProjectFileId::new(server, path.into())
+        })
+        .collect();
+    assert_eq!(repo.save(&too_large), Err(SessionError::StateTooLarge));
+    assert_eq!(repo.load().unwrap(), state);
+    let file = fs::File::create(repo.storage_path().join("session.json")).unwrap();
+    file.set_len(MAX_STATE_BYTES as u64 + 1).unwrap();
+    assert_eq!(repo.load(), Err(SessionError::StateTooLarge));
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_non_utf8_relative_id_without_lossy_conversion() {
+    use std::os::unix::ffi::OsStrExt;
+    let area = TestArea::new();
+    let project = area.project();
+    let mut state = example(&project);
+    let path = std::ffi::OsStr::from_bytes(b"plugins/\xff/config.yml");
+    let file = ProjectFileId::new(project.roots()[0].id(), path.into());
+    state.projects[0].tabs[0].file = file.clone();
+    state.projects[0].selected = Some(TreeSelection::File(file.clone()));
+    area.repo().save(&state).unwrap();
+    let reopened = area.repo().load().unwrap();
+    assert_eq!(reopened, state);
+    assert_eq!(reopened.projects[0].tabs[0].file, file);
+}
+
+#[test]
+fn concurrent_readers_observe_only_complete_session_snapshots() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    repo.save(&SessionState::default()).unwrap();
+    let reader = {
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            for _ in 0..64 {
+                let state = repo.load().unwrap();
+                let [width, height] = state.window.inner_size;
+                assert!(width == 1180.0 && height == 760.0 || width == height * 2.0);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let repo = repo.clone();
+            std::thread::spawn(move || {
+                let height = (i + 400) as f32;
+                let state = SessionState {
+                    window: WindowState {
+                        inner_size: [height * 2.0, height],
+                        ..WindowState::default()
+                    },
+                    ..SessionState::default()
+                };
+                repo.save(&state).unwrap();
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    reader.join().unwrap();
+    let state = repo.load().unwrap();
+    assert_eq!(state.window.inner_size[0], state.window.inner_size[1] * 2.0);
+    assert_eq!(fs::read_dir(repo.storage_path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_atomic_write_keeps_previous_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let area = TestArea::new();
+    let project = area.project();
+    let repo = area.repo();
+    let state = example(&project);
+    repo.save(&state).unwrap();
+    let file = repo.storage_path().join("session.json");
+    let before = fs::read(&file).unwrap();
+    fs::set_permissions(repo.storage_path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = fs::File::create(repo.storage_path().join("probe")).is_err();
+    let update = repo.save(&SessionState::default());
+    fs::set_permissions(repo.storage_path(), fs::Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert_eq!(
+            update,
+            Err(SessionError::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(fs::read(file).unwrap(), before);
+        assert_eq!(repo.load().unwrap(), state);
+    }
+}

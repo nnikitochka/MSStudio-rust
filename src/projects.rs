@@ -21,12 +21,26 @@ const MAX_ROOTS: usize = 16;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProjectId(u64);
 
+impl ProjectId {
+    pub(crate) fn valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ServerRootId(u64);
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+impl ServerRootId {
+    pub(crate) fn valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectFileId {
     root_id: ServerRootId,
+    #[serde(with = "stored_path")]
     relative_path: PathBuf,
 }
 
