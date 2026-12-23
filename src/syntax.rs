@@ -1,5 +1,7 @@
 //! Общие модели и ограниченный Tree-sitter query для анализаторов конфигов.
 
+mod projection;
+
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};
 use std::time::{Duration, Instant};

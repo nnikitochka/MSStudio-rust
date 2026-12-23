@@ -480,6 +480,7 @@ impl Studio {
         ui: &mut Ui,
         rect: Rect,
         model: &StatusModel,
+        syntax_current: bool,
         actions: &mut Vec<Action>,
     ) {
         let palette = self.palette;
@@ -605,7 +606,7 @@ impl Studio {
             }
         }
 
-        if let Some(syntax) = &model.syntax {
+        if syntax_current && let Some(syntax) = &model.syntax {
             let partial = syntax.limited || syntax.unavailable;
             let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
                 match syntax.format {

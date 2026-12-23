@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::{Action, FocusTarget, Presentation, ProjectAction, WindowAction};
 use crate::{
     localization::Key,
-    workspace::{EditStatus, FileId, SaveJob, SaveResult, TabGroup},
+    workspace::{EditStatus, FileId, PreviewText, SaveJob, SaveResult, TabGroup},
 };
 use msstudio::projects::ProjectError;
 
@@ -58,8 +58,32 @@ impl Presentation {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_text(&mut self, id: FileId, text: String, now: Instant) -> bool {
-        if !self.workspace.replace_text(id, text, now) {
+        let Some(old) = self.workspace.document(id) else {
+            return false;
+        };
+        self.update_document(
+            id,
+            self.workspace.epoch(),
+            self.workspace.edit_generation(id),
+            old.edited(text.into()),
+            now,
+        )
+    }
+
+    pub(crate) fn update_document(
+        &mut self,
+        id: FileId,
+        epoch: u64,
+        generation: u64,
+        document: PreviewText,
+        now: Instant,
+    ) -> bool {
+        if self.workspace.epoch() != epoch || self.workspace.edit_generation(id) != generation {
+            return false;
+        }
+        if !self.workspace.replace_document(id, document, now) {
             self.session_notice(Key::EditorDocumentLimit);
             return false;
         }

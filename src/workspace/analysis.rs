@@ -91,6 +91,63 @@ impl SyntaxAnalysis {
         }
     }
 
+    /// Переносится только цвет на известные участки нового текста.
+    /// Красные лексические эффекты старой версии тоже снимаются:
+    /// ошибка могла уже исчезнуть, а новый парсер ещё не ответил.
+    pub(crate) fn project_highlights(&self, before: &str, after: &str) -> Option<Self> {
+        use msstudio::{
+            json::JsonHighlightKind as J, properties::PropertiesHighlightKind as P,
+            toml::TomlHighlightKind as T, yaml::YamlHighlightKind as Y,
+        };
+        match self {
+            Self::Yaml(a) => a
+                .project_highlights(before, after, |kind| kind != Y::Punctuation, |kind| kind)
+                .map(Self::Yaml),
+            Self::Toml(a) => a
+                .project_highlights(
+                    before,
+                    after,
+                    |kind| !matches!(kind, T::Escape | T::InvalidEscape | T::Punctuation),
+                    |kind| {
+                        if kind == T::InvalidEscape {
+                            T::Escape
+                        } else {
+                            kind
+                        }
+                    },
+                )
+                .map(Self::Toml),
+            Self::Properties(a) => a
+                .project_highlights(
+                    before,
+                    after,
+                    |kind| matches!(kind, P::Key | P::Value | P::Comment),
+                    |kind| {
+                        if kind == P::InvalidEscape {
+                            P::Escape
+                        } else {
+                            kind
+                        }
+                    },
+                )
+                .map(Self::Properties),
+            Self::Json(a) => a
+                .project_highlights(
+                    before,
+                    after,
+                    |kind| !matches!(kind, J::Escape | J::InvalidEscape | J::Punctuation),
+                    |kind| {
+                        if kind == J::InvalidEscape {
+                            J::Escape
+                        } else {
+                            kind
+                        }
+                    },
+                )
+                .map(Self::Json),
+        }
+    }
+
     /// Общее представление диагностики не копирует диапазоны и не выделяет
     /// второй массив; сами результаты принадлежат конкретному парсеру.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {

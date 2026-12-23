@@ -457,8 +457,20 @@ impl Studio {
             && let Some(edit) = edit
         {
             match edit {
-                editor::editable::EditorUpdate::Changed { id, text, caret } => {
-                    if self.presentation.update_text(id, text, Instant::now()) {
+                editor::editable::EditorUpdate::Changed {
+                    id,
+                    epoch,
+                    generation,
+                    document,
+                    caret,
+                } => {
+                    if self.presentation.update_document(
+                        id,
+                        epoch,
+                        generation,
+                        document,
+                        Instant::now(),
+                    ) {
                         actions.insert(0, Action::SetCaret(id, caret.0, caret.1));
                     }
                 }
@@ -511,7 +523,14 @@ impl Studio {
             island(ui, rect, self.palette);
             self.console(ui, rect, panel, actions);
         }
-        self.status_bar(ui, layout.status, &model.status, actions);
+        // Во время того же кадра модель ещё содержит предыдущую проверку.
+        // Не показываем её при изменении или незавершённом IME-вводе.
+        let syntax_current =
+            update.is_none()
+                && model.editor.document.as_ref().is_none_or(|document| {
+                    !editor::editable::composition_active(ui.ctx(), document)
+                });
+        self.status_bar(ui, layout.status, &model.status, syntax_current, actions);
         if let Some(menu) = &model.menu {
             self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);
         }
@@ -525,7 +544,17 @@ impl Studio {
             .iter()
             .map(|tab| editor::editable::widget_id(model.editor.epoch, tab.id, tab.generation))
             .collect();
+        let active = model
+            .editor
+            .document
+            .as_ref()
+            .map(|doc| editor::editable::widget_id(doc.epoch, doc.id, doc.generation));
         context.data_mut(|data| {
+            for &id in &current {
+                if Some(id) != active {
+                    editor::editable::release_composition(data, id);
+                }
+            }
             for id in self
                 .live_editor_widgets
                 .iter()

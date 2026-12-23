@@ -433,7 +433,7 @@ fn document_layout(
     palette: &EditorPalette,
     demo: bool,
 ) -> LayoutJob {
-    if let Some(analysis) = document.analysis() {
+    if let Some(analysis) = document.highlight_analysis() {
         syntax::layout_fragment(analysis, source, offset, palette)
     } else if demo {
         highlighted_line(source, palette)

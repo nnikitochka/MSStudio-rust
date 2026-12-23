@@ -16,7 +16,7 @@ use crate::{
     localization::Key,
     presentation::{Action, EditorDocument},
     theme::metrics,
-    workspace::{MAX_EDIT_BYTES, TextEncoding},
+    workspace::{MAX_EDIT_BYTES, PreviewText, TextEncoding},
 };
 
 use super::{PREVIEW_TEXT_INSET, Studio, color, section, syntax};
@@ -24,7 +24,9 @@ use super::{PREVIEW_TEXT_INSET, Studio, color, section, syntax};
 pub(crate) enum EditorUpdate {
     Changed {
         id: crate::workspace::FileId,
-        text: String,
+        epoch: u64,
+        generation: u64,
+        document: PreviewText,
         caret: (usize, usize),
     },
     Rejected(Key),
@@ -37,6 +39,27 @@ pub(crate) fn widget_id(epoch: u64, file: crate::workspace::FileId, generation: 
 pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
+}
+
+pub(crate) fn release_composition(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
+    let ime_id = id.with("ime-preview");
+    if let Some(composition) = data.get_temp::<Composition>(ime_id) {
+        // У egui диапазон IME хранится отдельно от выделения. При смене
+        // вкладки возвращаем состояние перед незавершённой композицией.
+        data.insert_persisted(id, composition.committed_state);
+        data.remove::<Composition>(ime_id);
+    }
+}
+
+pub(crate) fn composition_active(
+    context: &eframe::egui::Context,
+    document: &EditorDocument,
+) -> bool {
+    let id = widget_id(document.epoch, document.id, document.generation);
+    context.data_mut(|data| {
+        data.get_temp::<Composition>(id.with("ime-preview"))
+            .is_some()
+    })
 }
 
 struct EditorBuffer<'a> {
@@ -99,9 +122,62 @@ impl TextBuffer for EditorBuffer<'_> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Composition {
-    text: String,
+    document: PreviewText,
+    committed_state: eframe::egui::text_edit::TextEditState,
+}
+
+/// TextEdit вызывает layouter до и после изменения собственного буфера.
+/// Сохраняем ровно один временный снимок и повторно используем его как
+/// при следующем layout этого же текста, так и при передаче модели.
+fn layout_snapshot<'a>(
+    committed: &'a PreviewText,
+    composition: Option<&'a PreviewText>,
+    transient: &'a mut Option<PreviewText>,
+    source: &str,
+) -> &'a PreviewText {
+    if source == &*committed.text {
+        *transient = None;
+        return committed;
+    }
+    if let Some(previous) = composition.filter(|previous| source == &*previous.text) {
+        *transient = None;
+        return previous;
+    }
+    if transient
+        .as_ref()
+        .is_none_or(|preview| source != &*preview.text)
+    {
+        let basis = transient.as_ref().or(composition).unwrap_or(committed);
+        *transient = Some(basis.edited(source.into()));
+    }
+    transient.as_ref().expect("projected snapshot")
+}
+
+fn editable_layout(document: &PreviewText, palette: &crate::theme::EditorPalette) -> LayoutJob {
+    let source = &*document.text;
+    let mut job = if let Some(analysis) = document.highlight_analysis() {
+        syntax::layout_fragment(analysis, source, 0, palette)
+    } else {
+        let mut job = LayoutJob::default();
+        job.append(
+            source,
+            0.,
+            TextFormat {
+                font_id: FontId::monospace(metrics::BODY_SIZE),
+                color: color(palette.text),
+                ..Default::default()
+            },
+        );
+        job
+    };
+    job.wrap.max_width = f32::INFINITY;
+    job.keep_trailing_whitespace = true;
+    for section in &mut job.sections {
+        section.format.line_height = Some(metrics::EDITOR_LINE_HEIGHT);
+    }
+    job
 }
 
 fn bounded_undo(text: &str) -> Undoer<(CCursorRange, String)> {
@@ -143,7 +219,7 @@ impl Studio {
             .data_mut(|data| data.get_temp::<Composition>(ime_id));
         let mut buffer = EditorBuffer {
             text: if let Some(comp) = &previous {
-                Cow::Borrowed(&comp.text)
+                Cow::Borrowed(&comp.document.text)
             } else {
                 Cow::Borrowed(&active.document.text)
             },
@@ -202,31 +278,26 @@ impl Studio {
         } else {
             (false, None)
         };
+        // Копируем ограниченную историю только при начале реального IME:
+        // отложенное подтверждение не должно попадать в историю отмены.
+        let composition_restore = if previous.is_none() && preedit == Some(true) {
+            let mut restore = eframe::egui::text_edit::TextEditState::default();
+            restore.set_undoer(state.undoer());
+            restore.cursor = state.cursor;
+            Some(restore)
+        } else {
+            None
+        };
+        let mut transient = None;
+        let composition = previous.as_ref().map(|previous| &previous.document);
         let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
-            let source = buffer.as_str();
-            let palette = &self.palette.editor;
-            let mut job = if let Some(analysis) = active.document.analysis()
-                && source == &*active.document.text
-            {
-                syntax::layout_fragment(analysis, source, 0, palette)
-            } else {
-                let mut job = LayoutJob::default();
-                job.append(
-                    source,
-                    0.,
-                    TextFormat {
-                        font_id: FontId::monospace(metrics::BODY_SIZE),
-                        color: color(palette.text),
-                        ..Default::default()
-                    },
-                );
-                job
-            };
-            job.wrap.max_width = f32::INFINITY;
-            job.keep_trailing_whitespace = true;
-            for section in &mut job.sections {
-                section.format.line_height = Some(metrics::EDITOR_LINE_HEIGHT);
-            }
+            let document = layout_snapshot(
+                &active.document,
+                composition,
+                &mut transient,
+                buffer.as_str(),
+            );
+            let job = editable_layout(document, &self.palette.editor);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let mut scroll = ScrollArea::both().auto_shrink([false, false]);
@@ -354,7 +425,7 @@ impl Studio {
             .unwrap_or(active.caret);
 
         if let Some(reason) = buffer.rejected {
-            let mut state = edit.state;
+            let mut state = eframe::egui::text_edit::TextEditState::default();
             state.set_undoer(bounded_undo(&active.document.text));
             state
                 .cursor
@@ -372,30 +443,52 @@ impl Studio {
             && (preedit == Some(true) || previous.is_some() && preedit.is_none())
         {
             // Незавершённый IME-ввод никогда не отправляется в автосохранение.
-            if let Cow::Owned(composition) = buffer.text {
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(ime_id, Composition { text: composition }));
+            if matches!(buffer.text, Cow::Owned(_)) {
+                let document = layout_snapshot(
+                    &active.document,
+                    composition,
+                    &mut transient,
+                    buffer.as_str(),
+                )
+                .clone();
+                if let Some(committed_state) = previous
+                    .as_ref()
+                    .map(|previous| previous.committed_state.clone())
+                    .or(composition_restore)
+                {
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            ime_id,
+                            Composition {
+                                document,
+                                committed_state,
+                            },
+                        )
+                    });
+                }
             }
             return None;
         }
-        if previous.is_some() {
+        if let Some(previous) = &previous {
             ui.ctx().data_mut(|data| data.remove::<Composition>(ime_id));
             if !committed {
-                state
-                    .cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(caret_index(
-                        &active.document,
-                        active.caret.0,
-                        active.caret.1,
-                    )))));
-                state.store(ui.ctx(), id);
+                previous.committed_state.clone().store(ui.ctx(), id);
                 return None;
             }
         }
         if enabled && edit.response.changed() && *buffer.text != *active.document.text {
+            let document = layout_snapshot(
+                &active.document,
+                composition,
+                &mut transient,
+                buffer.as_str(),
+            )
+            .clone();
             return Some(EditorUpdate::Changed {
                 id: active.id,
-                text: buffer.text.into_owned(),
+                epoch: active.epoch,
+                generation: active.generation,
+                document,
                 caret,
             });
         }
@@ -437,5 +530,84 @@ mod tests {
             0
         );
         assert!(matches!(buffer.rejected, Some(Key::EditorDocumentLimit)));
+    }
+
+    #[test]
+    fn same_frame_editor_layout_keeps_colors_for_all_supported_formats() {
+        use crate::theme::ISLAND_DARK;
+        let cases = [
+            (
+                "config.yml",
+                "name: \"Игрок🚀\"\ncount: 42\n",
+                "name: \"Игрок😀a\"\ncount: 42\n",
+                "count",
+                0xcf8e6d,
+            ),
+            (
+                "config.toml",
+                "name = \"Игрок🚀\"\ncount = 42\n",
+                "name = \"Игрок😀a\"\ncount = 42\n",
+                "42",
+                0x2aacb8,
+            ),
+            (
+                "config.properties",
+                "name=Игрок🚀\ncount=42\n",
+                "name=Игрок😀a\ncount=42\n",
+                "count",
+                0xcf8e6d,
+            ),
+            (
+                "config.json",
+                "{\"name\": \"Игрок🚀\", \"count\":42}",
+                "{\"name\": \"Игрок😀a\", \"count\":42}",
+                "42",
+                0x2aacb8,
+            ),
+        ];
+        for (path, old, updated, unchanged, rgb) in cases {
+            let committed = PreviewText::for_path(old.into(), std::path::Path::new(path));
+            let mut transient = None;
+            let projected = layout_snapshot(&committed, None, &mut transient, updated).clone();
+            assert!(projected.analysis().is_none(), "{path}");
+            assert!(projected.highlight_analysis().is_some(), "{path}");
+            let job = editable_layout(&projected, &ISLAND_DARK.editor);
+            assert_eq!(job.text, updated);
+            let start = updated.find(unchanged).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    section.byte_range.start.0 <= start && start < section.byte_range.end.0
+                })
+                .unwrap();
+            assert_eq!(section.format.color, color(rgb), "{path}");
+            // Повторный layout того же изменённого буфера не пересчитывает
+            // диапазоны и не выделяет ещё один снимок.
+            let repeated = layout_snapshot(&committed, None, &mut transient, updated);
+            assert!(std::ptr::eq(
+                projected.highlight_analysis().unwrap(),
+                repeated.highlight_analysis().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn pending_layout_never_keeps_stale_invalid_escape_effects() {
+        use crate::theme::ISLAND_DARK;
+        let before = "bad=\\uG123\nname=привет\n";
+        let after = "bad=\\uG123\nname=привет🚀\n";
+        let committed =
+            PreviewText::for_path(before.into(), std::path::Path::new("config.properties"));
+        assert!(committed.first_error().is_some());
+        let mut transient = None;
+        let projected = layout_snapshot(&committed, None, &mut transient, after);
+        assert!(projected.analysis().is_none());
+        assert!(projected.first_error().is_none());
+        let job = editable_layout(projected, &ISLAND_DARK.editor);
+        assert!(job.sections.iter().all(|section| {
+            section.format.underline.width == 0.
+                && section.format.color != color(ISLAND_DARK.editor.properties_invalid_escape)
+        }));
     }
 }

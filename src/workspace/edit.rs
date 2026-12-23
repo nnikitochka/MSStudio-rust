@@ -341,32 +341,41 @@ impl Workspace {
 
     /// Принять только новую версию текущей вкладки. Оригинальные байты
     /// не меняются до команды рабочего потока и подтверждения записи.
-    pub(crate) fn replace_text(&mut self, id: FileId, text: String, now: Instant) -> bool {
+    pub(crate) fn replace_document(
+        &mut self,
+        id: FileId,
+        mut preview: PreviewText,
+        now: Instant,
+    ) -> bool {
         if self.active_file != Some(id)
-            || self.previews.get(&id).is_none_or(|old| *old.text == text)
+            || self
+                .previews
+                .get(&id)
+                .is_none_or(|old| old.text == preview.text)
+            || preview.analysis().is_some()
         {
             return false;
         }
         let Some(state) = self.edits.states.get(&id).filter(|state| state.editable()) else {
             return false;
         };
-        let text: Arc<str> = text.into();
-        let Some(raw) = state.encoding.encode(text.clone()) else {
+        let Some(raw) = state.encoding.encode(preview.text.clone()) else {
             return false;
         };
-        let preview = PreviewText::new_arc(text);
         if preview.pathological_editor_size() {
             return false;
         }
-        // Включаем текущую кодировку, базу сравнения и подтверждённую копию.
-        if self.preview_bytes_except(id)
-            + preview.bytes()
+        // При нехватке места временная подсветка не должна препятствовать
+        // вводу: сначала освобождаем только её; ограничения текста прежние.
+        let other_bytes = self.preview_bytes_except(id)
             + raw.len()
             + state.base.len()
-            + state.written.as_ref().map_or(0, |draft| draft.len())
-            > super::MAX_PREVIEW_BYTES
-        {
-            return false;
+            + state.written.as_ref().map_or(0, |draft| draft.len());
+        if other_bytes + preview.bytes() > super::MAX_PREVIEW_BYTES {
+            preview.drop_projection();
+            if other_bytes + preview.bytes() > super::MAX_PREVIEW_BYTES {
+                return false;
+            }
         }
         let state = self.edits.states.get_mut(&id).expect("known editor");
         state.raw = raw;

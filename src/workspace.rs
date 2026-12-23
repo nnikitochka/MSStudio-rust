@@ -121,13 +121,19 @@ pub(crate) struct FileMetadata {
     pub source: Option<ProjectFileId>,
 }
 
+#[derive(Clone)]
+enum AnalysisSnapshot {
+    Authoritative(Arc<SyntaxAnalysis>),
+    Projected(Arc<SyntaxAnalysis>),
+}
+
 /// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
 #[derive(Clone)]
 pub(crate) struct PreviewText {
     pub text: Arc<str>,
     starts: Arc<[u32]>,
     max_line_columns: usize,
-    analysis: Option<Arc<SyntaxAnalysis>>,
+    analysis: Option<AnalysisSnapshot>,
     first_error: Option<SyntaxErrorPosition>,
 }
 
@@ -181,13 +187,44 @@ impl PreviewText {
                         column,
                     }
                 });
-            document.analysis = Some(Arc::new(analysis));
+            document.analysis = Some(AnalysisSnapshot::Authoritative(Arc::new(analysis)));
         }
         document
     }
 
+    /// Диагностика доступна только от анализатора именно этого текста.
     pub(crate) fn analysis(&self) -> Option<&SyntaxAnalysis> {
-        self.analysis.as_deref()
+        match &self.analysis {
+            Some(AnalysisSnapshot::Authoritative(analysis)) => Some(analysis),
+            _ => None,
+        }
+    }
+
+    /// Подсветка остаётся при вводе, даже пока проверяется новая версия.
+    pub(crate) fn highlight_analysis(&self) -> Option<&SyntaxAnalysis> {
+        match &self.analysis {
+            Some(
+                AnalysisSnapshot::Authoritative(analysis) | AnalysisSnapshot::Projected(analysis),
+            ) => Some(analysis),
+            None => None,
+        }
+    }
+
+    /// Не обращается к парсерам. Каждый последовательный ввод переносит
+    /// диапазоны с предыдущего снимка, включая уже временную подсветку.
+    pub(crate) fn edited(&self, text: Arc<str>) -> Self {
+        let mut document = Self::new_arc(text);
+        document.analysis = self
+            .highlight_analysis()
+            .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))
+            .map(|analysis| AnalysisSnapshot::Projected(Arc::new(analysis)));
+        document
+    }
+
+    pub(crate) fn drop_projection(&mut self) {
+        if matches!(self.analysis, Some(AnalysisSnapshot::Projected(_))) {
+            self.analysis = None;
+        }
     }
 
     pub(crate) fn first_error(&self) -> Option<SyntaxErrorPosition> {
@@ -240,7 +277,7 @@ impl PreviewText {
     pub(crate) fn bytes(&self) -> usize {
         self.text.len()
             + self.starts.len() * size_of::<u32>()
-            + self.analysis().map_or(0, SyntaxAnalysis::bytes)
+            + self.highlight_analysis().map_or(0, SyntaxAnalysis::bytes)
     }
 }
 

@@ -819,6 +819,71 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn colors_survive_rapid_unicode_edits_while_save_worker_is_withheld() {
+        use msstudio::yaml::YamlHighlightKind;
+        let initial = "name: \"Игрок🚀\"\nkeep: \"unchanged\"\nnumber: 42\n";
+        let mut f = EditingFixture::for_file("config.yml", initial);
+        let now = std::time::Instant::now();
+        let target = f.root.join("config.yml");
+        let body = "name: \"Игрок😀a\"\nkeep: \"unchanged\"\nnumber: 42\n";
+        assert!(f.state.update_text(f.file, body.into(), now));
+        let stale = f.state.next_save(now, false).0.unwrap();
+
+        // Рабочий поток ещё не закончил первую версию; редактируем другую
+        // строку, затем удаляем Unicode-символ и вставляем целую строку.
+        let second = "name: \"Игрок😀a\"\nkeep: \"unchanged\"\nnumber: 43\n";
+        let third = "name: \"Игрокa\"\nkeep: \"unchanged\"\nnumber: 43\n";
+        let latest = "name: \"Игрокa\"\nnew: \"🚀\"\nkeep: \"unchanged\"\nnumber: 43\n";
+        for text in [second, third, latest] {
+            assert!(f.state.update_text(f.file, text.into(), now));
+            let current = f.state.model();
+            let document = current.editor.document.unwrap().document;
+            assert_eq!(&*document.text, text);
+            assert!(document.analysis().is_none());
+            assert!(document.first_error().is_none());
+            assert!(current.status.syntax.is_none());
+            let Some(SyntaxAnalysis::Yaml(analysis)) = document.highlight_analysis() else {
+                panic!("projected YAML expected");
+            };
+            let start = text.find("keep:").unwrap();
+            assert!(analysis.highlights.iter().any(|token| {
+                token.kind == YamlHighlightKind::Key && token.range == (start..start + 4)
+            }));
+            assert!(analysis.highlights.iter().any(|token| {
+                token.kind == YamlHighlightKind::Quoted
+                    && &text[token.range.clone()] == "\"unchanged\""
+            }));
+            assert!(document.bytes() > PreviewText::new(text.into()).bytes());
+        }
+        let pending = f.state.model().editor.document.unwrap().document;
+        assert_eq!(fs::read_to_string(&target).unwrap(), initial);
+        f.save(stale).unwrap();
+        let after_stale = f.state.model().editor.document.unwrap().document;
+        assert!(std::ptr::eq(
+            pending.highlight_analysis().unwrap(),
+            after_stale.highlight_analysis().unwrap()
+        ));
+        assert!(after_stale.analysis().is_none());
+
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let exact = f.state.model();
+        let document = exact.editor.document.unwrap().document;
+        assert!(document.analysis().is_some());
+        assert_eq!(exact.status.syntax.unwrap().errors, 0);
+        let Some(SyntaxAnalysis::Yaml(analysis)) = document.analysis() else {
+            panic!("YAML expected")
+        };
+        assert!(analysis.highlights.iter().any(|token| {
+            token.kind == YamlHighlightKind::Key && &latest[token.range.clone()] == "new"
+        }));
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), latest);
+    }
+
     #[test]
     fn actual_project_lifecycle_search_and_read_distinct_roots() {
         let sandbox = Sandbox::new();
