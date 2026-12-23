@@ -20,12 +20,11 @@ use super::{PREVIEW_TEXT_INSET, Studio, color};
 fn text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) -> TextFormat {
     use YamlHighlightKind::*;
     let rgb = match kind {
-        Some(Key | Boolean | Null) => palette.keyword,
-        Some(String) => palette.string,
-        Some(Number) => palette.number,
+        Some(Key) => palette.keyword,
+        Some(Quoted) => palette.string,
         Some(Comment) => palette.yaml_comment,
         Some(Tag | Anchor | Alias) => palette.yaml_reference,
-        Some(Punctuation) | None => palette.text,
+        Some(Plain | Punctuation) | None => palette.text,
     };
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -208,6 +207,26 @@ mod tests {
     use msstudio::yaml::YamlHighlight;
 
     #[test]
+    fn yaml_text_attributes_match_islands_dark_scheme() {
+        use YamlHighlightKind::*;
+        for (role, rgb, italic) in [
+            (None, 0xbcbec4, false),
+            (Some(Plain), 0xbcbec4, false),
+            (Some(Punctuation), 0xbcbec4, false),
+            (Some(Key), 0xcf8e6d, false),
+            (Some(Quoted), 0x6aab73, false),
+            (Some(Comment), 0x5f826b, true),
+            (Some(Anchor), 0xe8bf6a, false),
+            (Some(Alias), 0xe8bf6a, false),
+            (Some(Tag), 0xe8bf6a, false),
+        ] {
+            let format = text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert_eq!(format.italics, italic, "{role:?}");
+        }
+    }
+
+    #[test]
     fn layout_intersects_absolute_spans_without_losing_unicode_or_gaps() {
         let contents = "ключ: \"Привет🚀\" # текст\n";
         let start = contents.find('П').unwrap();
@@ -221,7 +240,7 @@ mod tests {
                 },
                 YamlHighlight {
                     range: token_start..end + 1,
-                    kind: YamlHighlightKind::String,
+                    kind: YamlHighlightKind::Quoted,
                 },
             ],
             diagnostics: vec![],

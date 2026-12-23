@@ -44,11 +44,11 @@ fn uses_real_tree_sitter_tokens_across_rows() {
     for (kind, token) in [
         (Key, "\"ключ\""),
         (Key, "count"),
-        (String, "'Огонь 🚀 # строка'"),
-        (Number, "42"),
-        (Number, "1.5"),
-        (Boolean, "true"),
-        (Null, "null"),
+        (Quoted, "'Огонь 🚀 # строка'"),
+        (Plain, "42"),
+        (Plain, "1.5"),
+        (Plain, "true"),
+        (Plain, "null"),
         (Comment, "# комментарий"),
         (Anchor, "origin"),
         (Alias, "origin"),
@@ -57,7 +57,7 @@ fn uses_real_tree_sitter_tokens_across_rows() {
         assert!(matches(source, &analysis, kind, token), "{kind:?} {token}");
     }
     assert!(analysis.highlights.iter().any(|span| {
-        span.kind == String
+        span.kind == Plain
             && source[span.range.clone()].contains("текст с # не комментарием")
             && source[span.range.clone()].contains("и : двоеточием")
     }));
@@ -208,4 +208,53 @@ fn byte_limit_is_not_a_syntax_error() {
         analysis.diagnostics[0].kind,
         YamlDiagnosticKind::ResourceLimit
     );
+}
+
+#[test]
+fn matches_installed_idea_yaml_lexer_on_islands_dark_fixture() {
+    // Собственный синтетический fixture прогнан через настоящий
+    // YAMLSyntaxHighlighter установленного IDEA IU-262.10315.125.
+    // Gold содержит только отличающиеся от TEXT роли, не скопированный лексер.
+    let source = include_str!("fixtures/idea-islands.yml");
+    let expected = include_str!("fixtures/idea-islands.colors");
+    let analysis = analyze(source);
+    assert_ranges(source, &analysis);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut expected_colors = vec!["text"; source.len()];
+    for line in expected.lines().filter(|line| !line.starts_with('#')) {
+        let mut fields = line.split_whitespace();
+        let start = fields.next().unwrap().parse::<usize>().unwrap();
+        let end = fields.next().unwrap().parse::<usize>().unwrap();
+        let role = fields.next().unwrap();
+        expected_colors[start..end].fill(role);
+    }
+    let mut actual_colors = vec!["text"; source.len()];
+    for span in analysis.highlights {
+        let role = match span.kind {
+            YamlHighlightKind::Key => "key",
+            YamlHighlightKind::Quoted => "quoted",
+            YamlHighlightKind::Plain | YamlHighlightKind::Punctuation => "text",
+            YamlHighlightKind::Comment => "comment",
+            YamlHighlightKind::Tag | YamlHighlightKind::Anchor | YamlHighlightKind::Alias => {
+                "reference"
+            }
+        };
+        actual_colors[span.range].fill(role);
+    }
+    let differences: Vec<_> = source
+        .char_indices()
+        .filter_map(|(byte, ch)| {
+            (!ch.is_whitespace() && expected_colors[byte] != actual_colors[byte]).then_some((
+                byte,
+                ch,
+                expected_colors[byte],
+                actual_colors[byte],
+            ))
+        })
+        .collect();
+    assert!(differences.is_empty(), "{differences:?}");
 }

@@ -1,0 +1,39 @@
+%YAML 1.2
+%TAG !e! tag:example.com,2026:
+---
+# Комментарий
+plain: Hello Minecraft
+plain-mini: <red>Привет</red>
+single: '<green>Привет 🚀</green>'
+double: "<red>Hi</red> \"yes\""
+number: 25565
+float: 1.50
+boolean: true
+nullable: null
+timestamp: 2026-12-24
+"quoted key": "quoted value"
+42: numeric key
+false: boolean key
+~: null key
+folded: >-
+  folded content
+  # not a comment
+literal: |+
+  block content
+  <blue>Text</blue>
+multiline: plain string
+  continued
+anchor: &settings {port: 25565, true: 'yes', "name": 'TerraCube'}
+alias: *settings
+tagged: !!str 1234
+tag-handle: !e!custom value
+sequence:
+  - home
+  - 42
+  - null
+  - "quoted"
+? explicit key
+: value
+? 'quoted explicit'
+: text
+...

@@ -6,13 +6,39 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use tree_sitter::{
-    Language, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator,
+    Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator,
 };
 
 use super::{YamlDiagnosticKind, YamlHighlight, YamlHighlightKind};
 
 const MAX_CAPTURES: usize = 16_384;
 const MAX_HIGHLIGHTS: usize = 16_384;
+
+// Атрибуты YAML-синтаксиса IntelliJ различают ключи, кавычки и обычный
+// текст, а не семантический тип скаляра. Используем узлы той же грамматики
+// Tree-sitter с запросом, соответствующим этой классификации.
+const IDEA_HIGHLIGHTS_QUERY: &str = r#"
+[
+  (plain_scalar)
+  (block_scalar)
+  (yaml_directive)
+  (tag_directive)
+  (reserved_directive)
+] @plain
+[
+  (double_quote_scalar)
+  (single_quote_scalar)
+] @quoted
+(comment) @comment
+(anchor_name) @anchor
+(alias_name) @alias
+(tag) @tag
+[
+  "," "-" ":" "?"
+  "[" "]" "{" "}"
+  "*" "&" "---" "..."
+] @punctuation
+"#;
 
 /// Грамматика и запрос общие для всех документов. Сам парсер не хранит текст.
 static GRAMMAR: OnceLock<Option<(Language, Query)>> = OnceLock::new();
@@ -24,7 +50,7 @@ pub(super) fn highlight(
     let (language, query) = GRAMMAR
         .get_or_init(|| {
             let language = tree_sitter_yaml::LANGUAGE.into();
-            let query = Query::new(&language, tree_sitter_yaml::HIGHLIGHTS_QUERY).ok()?;
+            let query = Query::new(&language, IDEA_HIGHLIGHTS_QUERY).ok()?;
             Some((language, query))
         })
         .as_ref()
@@ -58,10 +84,23 @@ pub(super) fn highlight(
             }
             let capture = matched.captures()[*capture_index];
             let capture_name = query.capture_names()[capture.index as usize];
-            let Some(kind) = highlight_kind(capture_name, capture.node.kind()) else {
+            let Some(mut kind) = highlight_kind(capture_name, capture.node, source) else {
                 continue;
             };
-            let range = capture.node.byte_range();
+            let mut range = capture.node.byte_range();
+            // IDEA lexes the terminal colon of a %TAG prefix as a separator:
+            // '%' and ':' stay neutral, the intervening text is SCALAR_KEY.
+            // Preserve this observed coloring without affecting validation.
+            if capture.node.kind() == "tag_directive"
+                && let Some(prefix) = source
+                    .get(range.clone())
+                    .and_then(|text| text.strip_prefix('%'))
+                && let Some(key) = prefix.trim_end_matches([' ', '\t']).strip_suffix(':')
+            {
+                range.start += 1;
+                range.end = range.start + key.trim_end_matches([' ', '\t']).len();
+                kind = YamlHighlightKind::Key;
+            }
             if !range.is_empty() && source.get(range.clone()).is_some() {
                 raw.push(YamlHighlight { range, kind });
             }
@@ -82,28 +121,52 @@ fn check_deadline(deadline: Instant) -> ControlFlow<()> {
     }
 }
 
-fn highlight_kind(capture: &str, node_kind: &str) -> Option<YamlHighlightKind> {
+fn highlight_kind(capture: &str, node: Node<'_>, source: &str) -> Option<YamlHighlightKind> {
     use YamlHighlightKind::*;
     Some(match capture {
-        "property" => Key,
-        "string" => String,
-        "number" => Number,
-        "boolean" => Boolean,
-        "constant.builtin" => Null,
+        "plain" | "quoted" if is_scalar_key(node, source) => Key,
+        "plain" => Plain,
+        "quoted" => Quoted,
         "comment" => Comment,
-        "type" | "attribute" => Tag,
-        "label" if node_kind == "anchor_name" => Anchor,
-        "label" if node_kind == "alias_name" => Alias,
-        name if name.starts_with("punctuation.") => Punctuation,
+        "tag" => Tag,
+        "anchor" => Anchor,
+        "alias" => Alias,
+        "punctuation" => Punctuation,
         _ => return None,
     })
 }
 
+/// IntelliJ YAML lexer помечает SCALAR_KEY только у одно­строчного
+/// скаляра с двоеточием на той же строке. Явный "? key\n: value",
+/// в частности, остается обычным текстом или строкой в кавычках.
+/// Поле key дерева позволяет не принять двоеточие внутри значения за ключ.
+fn is_scalar_key(node: Node<'_>, source: &str) -> bool {
+    if !matches!(
+        node.kind(),
+        "plain_scalar" | "double_quote_scalar" | "single_quote_scalar"
+    ) || node.start_position().row != node.end_position().row
+    {
+        return false;
+    }
+    let Some(flow) = node.parent().filter(|parent| parent.kind() == "flow_node") else {
+        return false;
+    };
+    let Some(pair) = flow.parent() else {
+        return false;
+    };
+    if pair.child_by_field_name("key") != Some(flow) {
+        return false;
+    }
+    source
+        .get(node.end_byte()..)
+        .is_some_and(|tail| tail.trim_start_matches([' ', '\t']).starts_with(':'))
+}
+
 fn priority(kind: YamlHighlightKind) -> u8 {
-    // Ключ тоже может быть строкой, а скалярный блок содержит свой разделитель.
+    // Вложенные знаки/комментарии не должны перекрашиваться plain-узлом.
     match kind {
         YamlHighlightKind::Key => 2,
-        YamlHighlightKind::String => 0,
+        YamlHighlightKind::Plain | YamlHighlightKind::Quoted => 0,
         _ => 1,
     }
 }

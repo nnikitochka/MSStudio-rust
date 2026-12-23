@@ -35,10 +35,8 @@ pub struct YamlHighlight {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YamlHighlightKind {
     Key,
-    String,
-    Number,
-    Boolean,
-    Null,
+    Quoted,
+    Plain,
     Comment,
     Tag,
     Anchor,
