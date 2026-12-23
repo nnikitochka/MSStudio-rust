@@ -14,12 +14,14 @@ mod edit_tests;
 mod images;
 mod recovery;
 mod repository;
+mod server_core;
 mod stored_path;
 #[cfg(test)]
 mod tests;
 
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
+pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_ROOTS: usize = 16;
@@ -74,6 +76,8 @@ pub struct ServerRoot {
     name: String,
     #[serde(with = "stored_path")]
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core: Option<CoreDetection>,
 }
 
 impl ServerRoot {
@@ -87,6 +91,10 @@ impl ServerRoot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn core(&self) -> Option<&CoreDetection> {
+        self.core.as_ref()
     }
 }
 

@@ -141,7 +141,7 @@ fn execute(
         }
         ProjectOperation::Open { id, restore } => {
             ProjectCompletion::Opened(repository.and_then(|repo| {
-                let project = repo.open(&id)?;
+                let project = repo.refresh_server_cores(repo.open(&id)?, None);
                 let mut workspace = scan_project(&project);
                 if let Some(state) = restore {
                     workspace.restore_incomplete =
@@ -180,6 +180,12 @@ fn execute(
             path,
         } => ProjectCompletion::Added(repository.and_then(|repo| {
             let project = repo.add_root(&project, &name, &path)?;
+            let root_id = project
+                .roots()
+                .last()
+                .ok_or(ProjectError::RootNotFound)?
+                .id();
+            let project = repo.refresh_server_cores(project, Some(root_id));
             let root = project
                 .roots()
                 .last()
@@ -412,6 +418,68 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[test]
+    fn opening_and_adding_roots_detects_and_persists_core_metadata() {
+        use msstudio::projects::{CoreDetection, ServerCoreKind};
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let root = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&proxy).unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let recovery = Ok(RecoveryRepository::new(area.0.join("drafts")));
+        let id = repo.create("test").unwrap().id();
+        repo.add_root(&id, "game", &root).unwrap();
+        let jar_path = root.join("renamed.jar");
+        let mut zip = ZipWriter::new(File::create(&jar_path).unwrap());
+        zip.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())
+            .unwrap();
+        write!(
+            zip,
+            "Manifest-Version: 1.0\r\nMain-Class: net.minecraft.server.Main\r\n\r\n"
+        )
+        .unwrap();
+        zip.start_file(
+            "net/minecraft/server/Main.class",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"test class").unwrap();
+        drop(zip.finish().unwrap());
+
+        let op = ProjectOperation::Open { id, restore: None };
+        let ProjectCompletion::Opened(Ok((project, _))) =
+            execute(Ok(repo.clone()), recovery.clone(), op)
+        else {
+            panic!("expected successful open");
+        };
+        assert!(
+            matches!(project.roots()[0].core(), Some(CoreDetection::Detected { core })
+            if core.kind == ServerCoreKind::Vanilla)
+        );
+        assert_eq!(repo.open(&id).unwrap(), project);
+        let op = ProjectOperation::AddRoot {
+            project: id,
+            name: "proxy".to_owned(),
+            path: proxy,
+        };
+        let ProjectCompletion::Added(Ok((project, root, _))) =
+            execute(Ok(repo.clone()), recovery, op)
+        else {
+            panic!("expected successful add");
+        };
+        assert_eq!(root.core(), Some(&CoreDetection::Unknown));
+        assert!(matches!(
+            project.roots()[0].core(),
+            Some(CoreDetection::Detected { .. })
+        ));
+        assert_eq!(repo.open(&id).unwrap(), project);
+        fs::remove_file(jar_path).unwrap();
     }
 
     #[cfg(target_os = "linux")]

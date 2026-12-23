@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
-struct TestArea(PathBuf);
+pub(super) struct TestArea(PathBuf);
 
 impl TestArea {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let path = std::env::temp_dir().join(format!(
@@ -22,11 +22,11 @@ impl TestArea {
         }
     }
 
-    fn repo(&self) -> ProjectRepository {
+    pub(super) fn repo(&self) -> ProjectRepository {
         ProjectRepository::new(self.0.join("metadata"))
     }
 
-    fn dir(&self, name: &str) -> PathBuf {
+    pub(super) fn dir(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         fs::create_dir_all(&path).unwrap();
         path

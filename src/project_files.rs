@@ -11,6 +11,35 @@ mod tests;
 
 use directory::{Directory, EntryKind};
 
+/// Перечисляет только интересующие обычные файлы непосредственно в
+/// зарегистрированном корне, без спуска в каталоги и без открытия файлов.
+pub(crate) fn registered_root_files(
+    root: &Path,
+    max_entries: usize,
+    max_matches: usize,
+    matches: impl Fn(&Path) -> bool,
+) -> io::Result<Vec<PathBuf>> {
+    let mut directory = Directory::open_registered_root(root)?;
+    let mut paths = Vec::new();
+    for index in 0..=max_entries {
+        let Some(entry) = directory.next_entry() else {
+            return Ok(paths);
+        };
+        let entry = entry?;
+        if index == max_entries {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        let path = PathBuf::from(entry.name);
+        if matches!(entry.kind, EntryKind::File) && matches(&path) {
+            if paths.len() == max_matches {
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+            }
+            paths.push(path);
+        }
+    }
+    unreachable!("проверка бюджета возвращает результат на последней итерации")
+}
+
 #[derive(Debug)]
 pub struct ProjectTree {
     root: PathBuf,
