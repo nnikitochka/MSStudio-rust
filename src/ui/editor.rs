@@ -94,6 +94,9 @@ impl Studio {
             ScrollArea::horizontal().auto_shrink([false, false]),
             None,
         );
+        // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
+        // области сохраняют собственную обработку направления прокрутки.
+        tab_ui.style_mut().always_scroll_the_only_direction = true;
         tab_scroll.show(&mut tab_ui, |ui| {
             for tab in &model.tabs {
                 let rect = self.editor_tab(ui, tab, model.active, actions);
@@ -815,9 +818,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_reveal_happens_once_and_modal_keeps_horizontal_offset() {
+    fn file_tab_wheel_scroll_preserves_selection_and_modal_offset() {
         use crate::{localization::Localization, workspace::FileId};
-        use eframe::egui::{Context, RawInput, UiBuilder, scroll_area::State};
+        use eframe::egui::{
+            Context, Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase,
+            UiBuilder, scroll_area::State,
+        };
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
         let mut model = studio.presentation.model().editor;
@@ -834,7 +840,7 @@ mod tests {
                 kind: crate::workspace::FileKind::Yaml,
                 selected: index == 0,
                 dirty: false,
-                select_action: Action::Unavailable,
+                select_action: Action::OpenFile(FileId::Live(index)),
                 close_label,
                 close_action: Action::Unavailable,
                 context: commands,
@@ -842,16 +848,18 @@ mod tests {
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
-        let frame = |model: &EditorModel, enabled: bool| {
+        let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
+            let mut actions = Vec::new();
             context
                 .run_ui(
                     RawInput {
                         screen_rect: Some(rect),
+                        events,
                         ..Default::default()
                     },
                     |ui| {
-                        let render = |ui: &mut Ui| {
-                            let _ = studio.editor(ui, rect, model, &mut Vec::new());
+                        let mut render = |ui: &mut Ui| {
+                            let _ = studio.editor(ui, rect, model, &mut actions);
                         };
                         if enabled {
                             render(ui);
@@ -861,43 +869,94 @@ mod tests {
                     },
                 )
                 .drop_without_applying_deltas();
+            assert!(actions.is_empty(), "прокрутка не меняет выбранную вкладку");
         };
-        frame(&model, true);
         let normal_id = scroll::state_id("editor-tabs", model.epoch);
-        model.tabs[0].selected = false;
-        model.tabs[19].selected = true;
-        frame(&model, true);
-        frame(&model, true);
-        let last = State::load(&context, normal_id).unwrap().clamped_offset();
-        assert!(last.x > 1500.);
-        frame(&model, false);
+        let offset = || State::load(&context, normal_id).unwrap().clamped_offset().x;
+        let strip = pos2(100., 18.);
+        let wheel = |model: &EditorModel, enabled: bool, pointer, lines| {
+            frame(
+                model,
+                enabled,
+                vec![
+                    Event::PointerMoved(pointer),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., lines),
+                        phase: TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                        source: MouseWheelSource::Wheel,
+                    },
+                ],
+            );
+            // egui постепенно применяет дискретный шаг колеса. Дожидаемся
+            // конца прокрутки без зависимости от скорости выполнения теста.
+            for _ in 0..30 {
+                frame(model, enabled, vec![]);
+            }
+        };
+
+        frame(&model, true, vec![]);
+        assert_eq!(offset(), 0.);
+        wheel(&model, true, strip, 3.);
+        assert_eq!(offset(), 0.);
+        wheel(&model, true, strip, -3.);
+        let scrolled = offset();
+        assert!(scrolled > 0.);
+        wheel(&model, true, pos2(100., 120.), -3.);
+        assert_eq!(offset(), scrolled);
+        wheel(&model, false, strip, -3.);
+        assert_eq!(offset(), scrolled);
         assert_eq!(
             State::load(&context, scroll::frozen_state_id("editor-tabs"))
                 .unwrap()
-                .clamped_offset(),
-            last
+                .clamped_offset()
+                .x,
+            scrolled
         );
-        assert_eq!(
-            State::load(&context, normal_id).unwrap().clamped_offset(),
-            last
+        frame(&model, true, vec![]);
+        assert_eq!(offset(), scrolled);
+
+        frame(
+            &model,
+            true,
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(-5., 0.),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+                source: MouseWheelSource::Trackpad,
+            }],
         );
-        // Эмулируем ручное возвращение к первой вкладке при том же выборе.
-        context.data_mut(|data| data.remove::<State>(normal_id));
-        frame(&model, true);
-        assert_eq!(
-            State::load(&context, normal_id).unwrap().clamped_offset().x,
-            0.
-        );
+        assert!(offset() > scrolled);
+        wheel(&model, true, strip, 50.);
+        assert_eq!(offset(), 0.);
+
+        // Прокрутка не блокирует раскрытие вкладки при реальной смене выбора.
+        model.tabs[0].selected = false;
+        model.tabs[19].selected = true;
+        frame(&model, true, vec![]);
+        frame(&model, true, vec![]);
+        assert!(offset() > 1500.);
+        wheel(&model, true, strip, -3.);
+        let last = offset();
+        wheel(&model, true, strip, -3.);
+        assert_eq!(offset(), last);
+        // Вкладка раскрывается лишь раз: ручная прокрутка не возвращается к ней.
+        wheel(&model, true, strip, 100.);
+        assert_eq!(offset(), 0.);
         model.tabs[19].selected = false;
         model.tabs[10].selected = true;
-        frame(&model, false);
-        assert_eq!(
-            State::load(&context, normal_id).unwrap().clamped_offset().x,
-            0.
-        );
-        frame(&model, true);
-        frame(&model, true);
-        assert!(State::load(&context, normal_id).unwrap().clamped_offset().x > 500.);
+        frame(&model, false, vec![]);
+        assert_eq!(offset(), 0.);
+        frame(&model, true, vec![]);
+        frame(&model, true, vec![]);
+        assert!(offset() > 500.);
+
+        model.tabs.truncate(1);
+        model.tabs[0].selected = true;
+        wheel(&model, true, strip, -3.);
+        assert_eq!(offset(), 0.);
     }
 
     #[test]
