@@ -4,6 +4,7 @@
 use std::{ops::Range, path::Path};
 
 use msstudio::{
+    hocon::{self, HoconAnalysis, HoconDiagnosticKind},
     json::{self, JsonAnalysis, JsonDiagnosticKind},
     project_files::FileKind,
     properties::{self, PropertiesAnalysis, PropertiesDiagnosticKind},
@@ -17,6 +18,7 @@ pub(crate) enum SyntaxFormat {
     Toml,
     Properties,
     Json,
+    Hocon,
 }
 
 pub(crate) enum SyntaxAnalysis {
@@ -24,6 +26,7 @@ pub(crate) enum SyntaxAnalysis {
     Toml(TomlAnalysis),
     Properties(PropertiesAnalysis),
     Json(JsonAnalysis),
+    Hocon(HoconAnalysis),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +72,7 @@ impl SyntaxAnalysis {
             FileKind::Toml => Some(Self::Toml(toml::analyze(source))),
             FileKind::Properties => Some(Self::Properties(properties::analyze(source))),
             FileKind::Json => Some(Self::Json(json::analyze(source))),
+            FileKind::Hocon => Some(Self::Hocon(hocon::analyze(source))),
             _ => None,
         }
     }
@@ -79,6 +83,7 @@ impl SyntaxAnalysis {
             Self::Toml(_) => SyntaxFormat::Toml,
             Self::Properties(_) => SyntaxFormat::Properties,
             Self::Json(_) => SyntaxFormat::Json,
+            Self::Hocon(_) => SyntaxFormat::Hocon,
         }
     }
 
@@ -88,6 +93,7 @@ impl SyntaxAnalysis {
             Self::Toml(analysis) => analysis.bytes(),
             Self::Properties(analysis) => analysis.bytes(),
             Self::Json(analysis) => analysis.bytes(),
+            Self::Hocon(analysis) => analysis.bytes(),
         }
     }
 
@@ -96,8 +102,9 @@ impl SyntaxAnalysis {
     /// ошибка могла уже исчезнуть, а новый парсер ещё не ответил.
     pub(crate) fn project_highlights(&self, before: &str, after: &str) -> Option<Self> {
         use msstudio::{
-            json::JsonHighlightKind as J, properties::PropertiesHighlightKind as P,
-            toml::TomlHighlightKind as T, yaml::YamlHighlightKind as Y,
+            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+            yaml::YamlHighlightKind as Y,
         };
         match self {
             Self::Yaml(a) => a
@@ -145,19 +152,67 @@ impl SyntaxAnalysis {
                     },
                 )
                 .map(Self::Json),
+            Self::Hocon(a) => a
+                .project_highlights(
+                    before,
+                    after,
+                    |kind| {
+                        matches!(
+                            kind,
+                            H::Key | H::String | H::Number | H::Comment | H::Substitution
+                        )
+                    },
+                    |kind| {
+                        if kind == H::InvalidEscape {
+                            H::Escape
+                        } else {
+                            kind
+                        }
+                    },
+                )
+                .map(Self::Hocon),
         }
     }
 
     /// Общее представление диагностики не копирует диапазоны и не выделяет
     /// второй массив; сами результаты принадлежат конкретному парсеру.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
-        let (yaml, toml, properties, json) = match self {
-            Self::Yaml(analysis) => (analysis.diagnostics.as_slice(), &[][..], &[][..], &[][..]),
-            Self::Toml(analysis) => (&[][..], analysis.diagnostics.as_slice(), &[][..], &[][..]),
-            Self::Properties(analysis) => {
-                (&[][..], &[][..], analysis.diagnostics.as_slice(), &[][..])
-            }
-            Self::Json(analysis) => (&[][..], &[][..], &[][..], analysis.diagnostics.as_slice()),
+        let (yaml, toml, properties, json, hocon) = match self {
+            Self::Yaml(analysis) => (
+                analysis.diagnostics.as_slice(),
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+            ),
+            Self::Toml(analysis) => (
+                &[][..],
+                analysis.diagnostics.as_slice(),
+                &[][..],
+                &[][..],
+                &[][..],
+            ),
+            Self::Properties(analysis) => (
+                &[][..],
+                &[][..],
+                analysis.diagnostics.as_slice(),
+                &[][..],
+                &[][..],
+            ),
+            Self::Json(analysis) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                analysis.diagnostics.as_slice(),
+                &[][..],
+            ),
+            Self::Hocon(analysis) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                analysis.diagnostics.as_slice(),
+            ),
         };
         yaml.iter()
             .map(|diagnostic| SyntaxDiagnostic {
@@ -195,6 +250,15 @@ impl SyntaxAnalysis {
                     JsonDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
                     JsonDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                     JsonDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
+                },
+            }))
+            .chain(hocon.iter().map(|diagnostic| SyntaxDiagnostic {
+                range: &diagnostic.range,
+                kind: match diagnostic.kind {
+                    HoconDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
+                    HoconDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
+                    HoconDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
+                    HoconDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },
             }))
     }

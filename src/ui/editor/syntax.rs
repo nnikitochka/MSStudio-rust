@@ -8,8 +8,8 @@ use eframe::egui::{
     vec2,
 };
 use msstudio::{
-    json::JsonHighlightKind, properties::PropertiesHighlightKind, toml::TomlHighlightKind,
-    yaml::YamlHighlightKind,
+    hocon::HoconHighlightKind, json::JsonHighlightKind, properties::PropertiesHighlightKind,
+    toml::TomlHighlightKind, yaml::YamlHighlightKind,
 };
 
 use crate::{
@@ -112,6 +112,31 @@ fn json_text_format(kind: JsonHighlightKind, palette: &EditorPalette) -> TextFor
     }
 }
 
+fn hocon_text_format(kind: HoconHighlightKind, palette: &EditorPalette) -> TextFormat {
+    use HoconHighlightKind::*;
+    // Одинаковая семантика получает существующие цвета Islands Dark:
+    // свойства как JSON, ссылки на значения как YAML.
+    let rgb = match kind {
+        Key => palette.json_property_key,
+        String => palette.string,
+        Number => palette.number,
+        Keyword | Escape | InvalidEscape | Include => palette.keyword,
+        Comment => palette.comment,
+        Substitution => palette.yaml_reference,
+        Punctuation => palette.text,
+    };
+    TextFormat {
+        color: color(rgb),
+        underline: if kind == InvalidEscape {
+            Stroke::new(1., color(palette.error))
+        } else {
+            Stroke::NONE
+        },
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        ..Default::default()
+    }
+}
+
 fn plain_format(palette: &EditorPalette) -> TextFormat {
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -159,6 +184,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| json_text_format(token.kind, palette),
+        ),
+        SyntaxAnalysis::Hocon(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| hocon_text_format(token.kind, palette),
         ),
     }
 }
@@ -232,6 +265,7 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
         (_, UnknownAlias) => Key::YamlUnknownAlias,
         (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
+        (SyntaxFormat::Hocon, InvalidEscape) => Key::HoconEscapeError,
         (_, InvalidEscape) => Key::JsonEscapeError,
         (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
         (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
@@ -245,6 +279,9 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Json, Syntax | DuplicateKey) => Key::JsonSyntaxError,
         (SyntaxFormat::Json, ResourceLimit) => Key::JsonResourceLimit,
         (SyntaxFormat::Json, Unavailable) => Key::JsonUnavailable,
+        (SyntaxFormat::Hocon, Syntax | DuplicateKey) => Key::HoconSyntaxError,
+        (SyntaxFormat::Hocon, ResourceLimit) => Key::HoconResourceLimit,
+        (SyntaxFormat::Hocon, Unavailable) => Key::HoconUnavailable,
     }
 }
 
@@ -281,6 +318,7 @@ impl Studio {
                 SyntaxFormat::Toml => Key::TomlErrorLocation,
                 SyntaxFormat::Properties => Key::PropertiesErrorLocation,
                 SyntaxFormat::Json => Key::JsonErrorLocation,
+                SyntaxFormat::Hocon => Key::HoconErrorLocation,
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())

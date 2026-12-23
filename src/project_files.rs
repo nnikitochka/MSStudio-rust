@@ -121,6 +121,7 @@ pub enum FileKind {
     Xml,
     Ini,
     Conf,
+    Hocon,
     Text,
     Other,
 }
@@ -139,7 +140,8 @@ impl FileKind {
             ("json5", Self::Json5),
             ("xml", Self::Xml),
             ("ini", Self::Ini),
-            ("conf", Self::Conf),
+            ("conf", Self::Hocon),
+            ("hocon", Self::Hocon),
             ("cfg", Self::Conf),
             ("txt", Self::Text),
             ("md", Self::Text),

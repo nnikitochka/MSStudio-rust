@@ -646,6 +646,15 @@ impl Studio {
                         Key::JsonResourceLimit,
                         Key::JsonUnavailable,
                     ),
+                    SyntaxFormat::Hocon => (
+                        Key::HoconStatusOk,
+                        Key::HoconStatusErrors,
+                        Key::HoconStatusPartial,
+                        Key::HoconStatusPartialErrors,
+                        Key::HoconStatusExplanation,
+                        Key::HoconResourceLimit,
+                        Key::HoconUnavailable,
+                    ),
                 };
             let key = match (syntax.errors > 0, partial) {
                 (false, false) => ok,

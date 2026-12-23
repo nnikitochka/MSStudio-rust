@@ -163,6 +163,7 @@ fn file_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str
         DiskKind::Json5 => (FileKind::Configuration, "JSON5"),
         DiskKind::Ini => (FileKind::Configuration, "INI"),
         DiskKind::Conf => (FileKind::Configuration, "CONF"),
+        DiskKind::Hocon => (FileKind::Configuration, "HOCON"),
         DiskKind::Text
             if relative
                 .extension()

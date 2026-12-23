@@ -884,6 +884,77 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), latest);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hocon_analysis_is_local_revision_bound_and_preserves_autosave() {
+        let initial = "\u{feff}motd = \"Привет🚀\"\r\nvalue = ${?UNDEFINED}\r\ninclude file(\"missing-fixture.conf\")\r\n";
+        let target_name = "server.HOCON";
+        let mut f = EditingFixture::for_file(target_name, initial);
+        let target = f.root.join(target_name);
+        let now = std::time::Instant::now();
+        let doc = f.state.model().editor.document.unwrap().document;
+        let Some(SyntaxAnalysis::Hocon(hocon)) = doc.analysis() else {
+            panic!("HOCON expected");
+        };
+        // Подстановки и include проверены по синтаксису без обращения к среде.
+        assert!(!hocon.highlights.is_empty());
+        assert!(hocon.diagnostics.is_empty());
+        assert!(doc.bytes() > PreviewText::new(doc.text.to_string()).bytes());
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.format, SyntaxFormat::Hocon);
+        assert_eq!(status.errors, 0);
+        assert!(!status.limited && !status.unavailable);
+
+        let invalid = "motd = \"Привет🚀\\q\"\nvalue = ${?UNDEFINED}\n";
+        let valid = "motd = \"Привет🚀\\u0041\"\nvalue = ${?UNDEFINED}\n";
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let stale = f.state.next_save(now, false).0.unwrap();
+        assert!(f.state.update_text(f.file, valid.into(), now));
+        f.save(stale).unwrap();
+        let model = f.state.model();
+        let preview = model.editor.document.unwrap().document;
+        assert_eq!(&*preview.text, valid);
+        assert!(preview.analysis().is_none());
+        assert!(model.status.syntax.is_none());
+        let Some(SyntaxAnalysis::Hocon(projected)) = preview.highlight_analysis() else {
+            panic!("HOCON temporary highlights expected");
+        };
+        assert!(!projected.highlights.is_empty());
+        assert!(projected.diagnostics.is_empty());
+
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        let raw = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), raw(valid));
+
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let status = f.state.model().status.syntax.unwrap();
+        assert!(status.errors > 0);
+        let error = status.first_error.unwrap();
+        assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidEscape);
+        let expected = invalid[..invalid.find("\\q").unwrap()].chars().count() + 1;
+        assert_eq!((error.line, error.column), (1, expected));
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), raw(invalid));
+
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(f.state.session_snapshot(Default::default()));
+        complete(&mut restored, &f.repo, effect);
+        let doc = restored.model().editor.document.unwrap().document;
+        assert_eq!(&*doc.text, invalid);
+        assert_eq!(doc.analysis().unwrap().format(), SyntaxFormat::Hocon);
+        assert_eq!(
+            doc.first_error().unwrap().kind,
+            SyntaxDiagnosticKind::InvalidEscape
+        );
+    }
+
     #[test]
     fn actual_project_lifecycle_search_and_read_distinct_roots() {
         let sandbox = Sandbox::new();

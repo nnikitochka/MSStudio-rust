@@ -119,6 +119,7 @@ fn searchable(path: &Path) -> bool {
                 "json5",
                 "ini",
                 "conf",
+                "hocon",
                 "cfg",
                 "xml",
                 "txt",
