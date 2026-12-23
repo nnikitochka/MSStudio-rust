@@ -3,14 +3,13 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::syntax::{Grammar, disjoint_ranges};
+use crate::syntax::{Grammar, disjoint_ranges, is_decimal_literal};
 use tree_sitter::Node;
 
 use super::{YamlDiagnosticKind, YamlHighlight, YamlHighlightKind};
 
-// Атрибуты YAML-синтаксиса IntelliJ различают ключи, кавычки и обычный
-// текст, а не семантический тип скаляра. Используем узлы той же грамматики
-// Tree-sitter с запросом, соответствующим этой классификации.
+// Базовые роли YAML следуют IntelliJ. По явному правилу проекта обычные
+// числовые скаляры выделяются отдельно, но не ключи и не строки.
 const IDEA_HIGHLIGHTS_QUERY: &str = r#"
 [
   (plain_scalar)
@@ -71,6 +70,15 @@ fn highlight_kind(capture: &str, node: Node<'_>, source: &str) -> Option<YamlHig
     use YamlHighlightKind::*;
     Some(match capture {
         "plain" | "quoted" if is_scalar_key(node, source) => Key,
+        "plain" if is_numeric_scalar(node, source) => {
+            if is_mapping_key(node) {
+                Key
+            } else if explicitly_string(node, source) {
+                Plain
+            } else {
+                Number
+            }
+        }
         "plain" => Plain,
         "quoted" => Quoted,
         "comment" => Comment,
@@ -79,6 +87,41 @@ fn highlight_kind(capture: &str, node: Node<'_>, source: &str) -> Option<YamlHig
         "alias" => Alias,
         "punctuation" => Punctuation,
         _ => return None,
+    })
+}
+
+/// Тип берём из целого plain_scalar (включая его знак), а не из
+/// подстроки. Дополнительная десятичная форма учитывает exponent,
+/// если используемая грамматика отнесла его к string_scalar.
+fn is_numeric_scalar(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "plain_scalar"
+        && (node
+            .named_child(0)
+            .is_some_and(|child| matches!(child.kind(), "integer_scalar" | "float_scalar"))
+            || source
+                .get(node.byte_range())
+                .is_some_and(is_decimal_literal))
+}
+
+fn is_mapping_key(node: Node<'_>) -> bool {
+    let Some(flow) = node.parent().filter(|parent| parent.kind() == "flow_node") else {
+        return false;
+    };
+    flow.parent()
+        .is_some_and(|pair| pair.child_by_field_name("key") == Some(flow))
+}
+
+fn explicitly_string(node: Node<'_>, source: &str) -> bool {
+    let Some(flow) = node.parent() else {
+        return false;
+    };
+    let mut cursor = flow.walk();
+    flow.named_children(&mut cursor).any(|child| {
+        child.kind() == "tag"
+            && matches!(
+                source.get(child.byte_range()),
+                Some("!!str" | "!<tag:yaml.org,2002:str>")
+            )
     })
 }
 
@@ -112,7 +155,7 @@ fn priority(kind: YamlHighlightKind) -> u8 {
     // Вложенные знаки/комментарии не должны перекрашиваться plain-узлом.
     match kind {
         YamlHighlightKind::Key => 2,
-        YamlHighlightKind::Plain | YamlHighlightKind::Quoted => 0,
+        YamlHighlightKind::Plain | YamlHighlightKind::Quoted | YamlHighlightKind::Number => 0,
         _ => 1,
     }
 }

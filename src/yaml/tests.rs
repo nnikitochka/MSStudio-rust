@@ -45,8 +45,8 @@ fn uses_real_tree_sitter_tokens_across_rows() {
         (Key, "\"ключ\""),
         (Key, "count"),
         (Quoted, "'Огонь 🚀 # строка'"),
-        (Plain, "42"),
-        (Plain, "1.5"),
+        (Number, "42"),
+        (Number, "1.5"),
         (Plain, "true"),
         (Plain, "null"),
         (Comment, "# комментарий"),
@@ -232,11 +232,29 @@ fn matches_installed_idea_yaml_lexer_on_islands_dark_fixture() {
         let role = fields.next().unwrap();
         expected_colors[start..end].fill(role);
     }
+    // Эталон IDEA сохраняется без изменения. Явное правило проекта
+    // переопределяет только цельные числовые значения, не числовые ключи,
+    // строковые теги, кавычки, даты или многострочный текст.
+    for (context, number) in [
+        ("number: 25565", "25565"),
+        ("float: 1.50", "1.50"),
+        ("port: 25565", "25565"),
+        ("- 42", "42"),
+    ] {
+        let start = source.find(context).unwrap() + context.find(number).unwrap();
+        assert!(
+            expected_colors[start..start + number.len()]
+                .iter()
+                .all(|role| *role == "text")
+        );
+        expected_colors[start..start + number.len()].fill("number");
+    }
     let mut actual_colors = vec!["text"; source.len()];
     for span in analysis.highlights {
         let role = match span.kind {
             YamlHighlightKind::Key => "key",
             YamlHighlightKind::Quoted => "quoted",
+            YamlHighlightKind::Number => "number",
             YamlHighlightKind::Plain | YamlHighlightKind::Punctuation => "text",
             YamlHighlightKind::Comment => "comment",
             YamlHighlightKind::Tag | YamlHighlightKind::Anchor | YamlHighlightKind::Alias => {
@@ -257,4 +275,42 @@ fn matches_installed_idea_yaml_lexer_on_islands_dark_fixture() {
         })
         .collect();
     assert!(differences.is_empty(), "{differences:?}");
+}
+
+#[test]
+fn signed_numbers_are_full_tokens_but_keys_and_quoted_values_are_not_numbers() {
+    use YamlHighlightKind::*;
+    let source = concat!(
+        "Cooldown: -1\n",
+        "positive: +42\n",
+        "fraction: -12.5\n",
+        "exponent: -1.2e-3\n",
+        "exponent2: +2E+8\n",
+        "quoted: \"-1\"\n",
+        "single: '-1'\n",
+        "-17: numeric key\n",
+        "\"-18\": text key\n",
+        "explicit: !!str 1234\n",
+        "date: 2026-12-24\n",
+        "version: 1.2.3\n",
+        "duration: 500ms\n",
+        "sequence: [-2, 0xFF, 0o17]\n",
+    );
+    let analysis = analyze(source);
+    assert_ranges(source, &analysis);
+    for value in [
+        "-1", "+42", "-12.5", "-1.2e-3", "+2E+8", "-2", "0xFF", "0o17",
+    ] {
+        assert!(matches(source, &analysis, Number, value), "{value}");
+    }
+    for value in ["\"-1\"", "'-1'"] {
+        assert!(matches(source, &analysis, Quoted, value), "{value}");
+    }
+    for key in ["-17", "\"-18\""] {
+        assert!(matches(source, &analysis, Key, key), "{key}");
+        assert!(!matches(source, &analysis, Number, key));
+    }
+    for text in ["1234", "2026-12-24", "1.2.3", "500ms"] {
+        assert!(matches(source, &analysis, Plain, text), "{text}");
+    }
 }

@@ -17,6 +17,7 @@ pub type YamlDiagnostic = Diagnostic<YamlDiagnosticKind>;
 pub enum YamlHighlightKind {
     Key,
     Quoted,
+    Number,
     Plain,
     Comment,
     Tag,

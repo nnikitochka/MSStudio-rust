@@ -58,6 +58,22 @@ fn exact_idea_lexer_golden() {
             };
             expected[start..end].fill(Some(kind));
         }
+        // Исходный IDEA golden остаётся прежним. По правилу проекта
+        // цельные обычные числовые значения получают Number.
+        for (context, number) in [
+            ("server-port=25565", "25565"),
+            ("spawn-protection  16", "16"),
+        ] {
+            if let Some(start) = source.find(context) {
+                let start = start + context.find(number).unwrap();
+                assert!(
+                    expected[start..start + number.len()]
+                        .iter()
+                        .all(|role| *role == Some(Value))
+                );
+                expected[start..start + number.len()].fill(Some(Number));
+            }
+        }
         for (offset, role) in expected.into_iter().enumerate() {
             assert_eq!(role_at(&result, offset), role, "байт {offset}");
         }
@@ -242,4 +258,52 @@ fn bounded_source_and_span_budgets() {
             kind: Key,
         }]
     );
+}
+
+#[test]
+fn plain_numeric_values_include_the_full_sign_and_never_partially_color_text() {
+    let source = concat!(
+        "Cooldown=-1\n",
+        "positive:+42\n",
+        "fraction -12.5\n",
+        "exponent=-1.2e-3\n",
+        "exponent2=+2E+8\n",
+        "-17=value\n",
+        "quoted=\"-1\"\n",
+        "single='-1'\n",
+        "date=2026-12-24\n",
+        "version=1.2.3\n",
+        "duration=500ms\n",
+        "escape=123\\n\n",
+        "escaped=\\t456\n",
+        "continued=1\\\n  2\n",
+        "true=true\n",
+    );
+    let analysis = analyze(source);
+    assert_ranges(source, &analysis);
+    assert!(analysis.diagnostics.is_empty());
+    let nums: Vec<_> = analysis
+        .highlights
+        .iter()
+        .filter(|span| span.kind == Number)
+        .map(|span| &source[span.range.clone()])
+        .collect();
+    assert_eq!(nums, ["-1", "+42", "-12.5", "-1.2e-3", "+2E+8"]);
+    let key = source.find("-17=").unwrap();
+    assert_eq!(role_at(&analysis, key), Some(Key));
+    for text in [
+        "\"-1\"",
+        "'-1'",
+        "2026-12-24",
+        "1.2.3",
+        "500ms",
+        "123",
+        "456",
+    ] {
+        assert_eq!(
+            role_at(&analysis, source.find(text).unwrap()),
+            Some(Value),
+            "{text}"
+        );
+    }
 }

@@ -121,7 +121,7 @@ impl SyntaxAnalysis {
                 .project_highlights(
                     before,
                     after,
-                    |kind| matches!(kind, P::Key | P::Value | P::Comment),
+                    |kind| matches!(kind, P::Key | P::Value | P::Number | P::Comment),
                     |kind| {
                         if kind == P::InvalidEscape {
                             P::Escape

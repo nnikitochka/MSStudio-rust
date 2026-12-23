@@ -14,6 +14,7 @@ pub type PropertiesDiagnostic = Diagnostic<PropertiesDiagnosticKind>;
 pub enum PropertiesHighlightKind {
     Key,
     Value,
+    Number,
     Comment,
     Separator,
     Escape,
@@ -32,8 +33,9 @@ pub enum PropertiesDiagnosticKind {
 /// Не декодирует значения и не изменяет исходные байты.
 pub fn analyze(source: &str) -> PropertiesAnalysis {
     if source.len() <= MAX_SOURCE_BYTES
-        && let Ok(result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
+        && let Ok(mut result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
     {
+        mark_numeric_values(source, &mut result.highlights);
         return result;
     }
     PropertiesAnalysis {
@@ -42,6 +44,35 @@ pub fn analyze(source: &str) -> PropertiesAnalysis {
             range: 0..0,
             kind: PropertiesDiagnosticKind::ResourceLimit,
         }],
+    }
+}
+
+/// У Java Properties все значения строки. Цвет числа — только визуальное
+/// правило проекта для целого простого значения; фрагменты рядом с escape
+/// или продолжением логической строки не переклассифицируются.
+fn mark_numeric_values(source: &str, spans: &mut [PropertiesHighlight]) {
+    use PropertiesHighlightKind::*;
+    for index in 0..spans.len() {
+        let span = &spans[index];
+        if span.kind != Value {
+            continue;
+        }
+        let adjacent_escape = index
+            .checked_sub(1)
+            .and_then(|i| spans.get(i))
+            .is_some_and(|left| {
+                left.range.end == span.range.start && matches!(left.kind, Escape | InvalidEscape)
+            })
+            || spans.get(index + 1).is_some_and(|right| {
+                span.range.end == right.range.start && matches!(right.kind, Escape | InvalidEscape)
+            });
+        if !adjacent_escape
+            && crate::syntax::is_decimal_literal(
+                source[span.range.clone()].trim_end_matches([' ', '\t', '\x0c']),
+            )
+        {
+            spans[index].kind = Number;
+        }
     }
 }
 

@@ -237,3 +237,16 @@ fn current_toml_1_1_optional_seconds_remain_valid_and_have_date_role() {
         TomlHighlightKind::Date,
     );
 }
+
+#[test]
+fn signed_and_exponential_values_include_sign_but_quoted_values_stay_strings() {
+    use TomlHighlightKind::*;
+    let source = "negative = -1\npositive = +42\nfloat = -1.2e-3\nquoted = \"-1\"\n-17 = 'key'\n";
+    let analysis = analyze(source);
+    assert!(analysis.diagnostics.is_empty());
+    for text in ["-1", "+42", "-1.2e-3"] {
+        assert_role(source, &analysis, text, Number);
+    }
+    assert_role(source, &analysis, "\"-1\"", String);
+    assert_role(source, &analysis, "-17", Key);
+}

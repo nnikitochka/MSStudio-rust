@@ -268,3 +268,21 @@ fn lexical_roles_match_installed_intellij_islands_dark_golden() {
         }
     }
 }
+
+#[test]
+fn negative_and_exponential_tokens_include_sign_but_strings_are_not_numbers() {
+    use JsonHighlightKind::*;
+    let source = "{\"negative\": -1, \"exponent\": -1.25e+3, \"-17\": \"-1\"}";
+    let analysis = analyze(source);
+    assert_ranges(source, &analysis);
+    assert!(analysis.diagnostics.is_empty());
+    let spans: Vec<_> = analysis
+        .highlights
+        .iter()
+        .map(|span| (&source[span.range.clone()], span.kind))
+        .collect();
+    assert!(spans.contains(&("-1", Number)));
+    assert!(spans.contains(&("-1.25e+3", Number)));
+    assert!(spans.contains(&("\"-17\"", Key)));
+    assert!(spans.contains(&("\"-1\"", String)));
+}

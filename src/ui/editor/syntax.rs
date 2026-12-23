@@ -27,6 +27,7 @@ fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) ->
     let rgb = match kind {
         Some(Key) => palette.keyword,
         Some(Quoted) => palette.string,
+        Some(Number) => palette.number,
         Some(Comment) => palette.yaml_comment,
         Some(Tag | Anchor | Alias) => palette.yaml_reference,
         Some(Plain | Punctuation) | None => palette.text,
@@ -68,6 +69,7 @@ fn properties_text_format(kind: PropertiesHighlightKind, palette: &EditorPalette
     let rgb = match kind {
         Key => palette.keyword,
         Value => palette.string,
+        Number => palette.number,
         Comment => palette.comment,
         Separator => palette.properties_separator,
         Escape => palette.text,
@@ -381,6 +383,7 @@ mod tests {
             (Some(Punctuation), 0xbcbec4, false),
             (Some(Key), 0xcf8e6d, false),
             (Some(Quoted), 0x6aab73, false),
+            (Some(Number), 0x2aacb8, false),
             (Some(Comment), 0x5f826b, true),
             (Some(Anchor), 0xe8bf6a, false),
             (Some(Alias), 0xe8bf6a, false),
@@ -518,6 +521,7 @@ mod tests {
         for (role, rgb) in [
             (Key, 0xcf8e6d),
             (Value, 0x6aab73),
+            (Number, 0x2aacb8),
             (Comment, 0x7a7e85),
             (Separator, 0x808080),
             (Escape, 0xbcbec4),
@@ -604,5 +608,106 @@ mod tests {
         let json5 =
             PreviewText::for_path("{key: true,}".into(), std::path::Path::new("server.JSON5"));
         assert!(json5.analysis().is_none());
+    }
+
+    #[test]
+    fn signed_numbers_and_quoted_negative_strings_use_distinct_colors() {
+        let cases = [
+            ("test.yml", "Cooldown: -1\nText: \"-1\"\n"),
+            ("test.properties", "Cooldown=-1\nText=\"-1\"\n"),
+            ("test.toml", "Cooldown = -1\nText = \"-1\"\n"),
+            ("test.json", "{\"Cooldown\": -1, \"Text\": \"-1\"}"),
+        ];
+        for (path, source) in cases {
+            let document = PreviewText::for_path(source.into(), std::path::Path::new(path));
+            let job = layout_fragment(document.analysis().unwrap(), source, 0, &ISLAND_DARK.editor);
+            let start = source.find("-1").unwrap();
+            let quoted = source.rfind("-1").unwrap();
+            let color_at = |byte: usize| {
+                job.sections
+                    .iter()
+                    .find(|section| {
+                        section.byte_range.start.0 <= byte && byte < section.byte_range.end.0
+                    })
+                    .map(|section| section.format.color)
+            };
+            assert_eq!(
+                color_at(start),
+                Some(color(ISLAND_DARK.editor.number)),
+                "{path}: minus"
+            );
+            assert_eq!(
+                color_at(start + 1),
+                Some(color(ISLAND_DARK.editor.number)),
+                "{path}: digit"
+            );
+            assert_eq!(
+                color_at(quoted),
+                Some(color(ISLAND_DARK.editor.string)),
+                "{path}: quoted minus"
+            );
+            assert_eq!(
+                color_at(quoted + 1),
+                Some(color(ISLAND_DARK.editor.string)),
+                "{path}: quoted digit"
+            );
+        }
+    }
+
+    #[test]
+    fn hocon_attributes_use_consistent_islands_dark_semantic_palette() {
+        use HoconHighlightKind::*;
+        for (role, rgb, underlined) in [
+            (Key, 0xc77dbb, false),
+            (String, 0x6aab73, false),
+            (Number, 0x2aacb8, false),
+            (Keyword, 0xcf8e6d, false),
+            (Escape, 0xcf8e6d, false),
+            (InvalidEscape, 0xcf8e6d, true),
+            (Include, 0xcf8e6d, false),
+            (Comment, 0x7a7e85, false),
+            (Substitution, 0xe8bf6a, false),
+            (Punctuation, 0xbcbec4, false),
+        ] {
+            let format = hocon_text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert!(!format.italics, "{role:?}");
+            assert_eq!(format.underline.width > 0., underlined, "{role:?}");
+            if underlined {
+                assert_eq!(format.underline.color, color(ISLAND_DARK.editor.error));
+            }
+        }
+    }
+
+    #[test]
+    fn hocon_fragment_preserves_utf8_and_does_not_style_cfg() {
+        let source = r#"motd = "Привет🚀\n""#;
+        for ext in ["conf", "HOCON"] {
+            let path = format!("server.{ext}");
+            let document = PreviewText::for_path(source.into(), std::path::Path::new(&path));
+            let analysis = document.analysis().unwrap();
+            assert_eq!(analysis.format(), SyntaxFormat::Hocon);
+            let start = source.find('П').unwrap();
+            let fragment = &source[start..];
+            let job = layout_fragment(analysis, fragment, start, &ISLAND_DARK.editor);
+            assert_eq!(job.text, fragment);
+            assert_eq!(
+                job.sections[0].format.color,
+                color(ISLAND_DARK.editor.string)
+            );
+            assert_eq!(
+                job.sections[1].format.color,
+                color(ISLAND_DARK.editor.keyword)
+            );
+            assert_eq!(
+                job.sections[2].format.color,
+                color(ISLAND_DARK.editor.string)
+            );
+        }
+        let cfg = PreviewText::for_path(
+            "[other]\nkey = 1".into(),
+            std::path::Path::new("server.CFG"),
+        );
+        assert!(cfg.analysis().is_none());
     }
 }

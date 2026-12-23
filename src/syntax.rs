@@ -1,5 +1,7 @@
 //! Общие модели и ограниченный Tree-sitter query для анализаторов конфигов.
 
+mod numeric;
+pub(crate) use numeric::is_decimal_literal;
 mod projection;
 
 use std::collections::BTreeSet;
