@@ -1,0 +1,112 @@
+use eframe::egui::{Painter, Pos2, Rect, Stroke, StrokeKind, pos2};
+
+use super::widgets::color;
+
+pub(super) use crate::presentation::Icon;
+
+/// Собственные контурные пиктограммы в логических координатах 20×20.
+/// Растеризация выполняется общим GPU-рендерером без SVG-библиотеки и текстур.
+pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb: u32) {
+    let scale = side / 20.0;
+    let point =
+        |(x, y): (f32, f32)| pos2(center.x + (x - 10.0) * scale, center.y + (y - 10.0) * scale);
+    let stroke = Stroke::new(1.45 * scale, color(rgb));
+    let path = |points: &[(f32, f32)]| {
+        painter.line(points.iter().copied().map(point).collect(), stroke);
+    };
+    let rect = |x1, y1, x2, y2, radius: f32| {
+        painter.rect_stroke(
+            Rect::from_min_max(point((x1, y1)), point((x2, y2))),
+            radius * scale,
+            stroke,
+            StrokeKind::Middle,
+        );
+    };
+    let circle = |x, y, radius| {
+        painter.circle_stroke(point((x, y)), radius * scale, stroke);
+    };
+
+    match icon {
+        Icon::Cube | Icon::Package => {
+            path(&[
+                (10., 2.8),
+                (16.7, 6.4),
+                (16.7, 13.6),
+                (10., 17.2),
+                (3.3, 13.6),
+                (3.3, 6.4),
+                (10., 2.8),
+            ]);
+            path(&[(3.3, 6.4), (10., 10.), (16.7, 6.4)]);
+            path(&[(10., 10.), (10., 17.2)]);
+            if matches!(icon, Icon::Package) {
+                path(&[(6.7, 4.7), (13.3, 8.3), (13.3, 10.6)]);
+            }
+        }
+        Icon::Menu => {
+            for y in [5.5, 10., 14.5] {
+                path(&[(4., y), (16., y)]);
+            }
+        }
+        Icon::ChevronDown => path(&[(6., 8.), (10., 12.), (14., 8.)]),
+        Icon::ChevronRight => path(&[(8., 6.), (12., 10.), (8., 14.)]),
+        Icon::Folder => {
+            path(&[
+                (3.5, 15.5),
+                (3.5, 5.3),
+                (8.5, 5.3),
+                (10., 7.1),
+                (16.5, 7.1),
+                (16.5, 15.5),
+                (3.5, 15.5),
+            ]);
+            path(&[(3.5, 8.8), (16.5, 8.8)]);
+        }
+        Icon::File => {
+            path(&[
+                (5., 3.2),
+                (11., 3.2),
+                (15., 7.2),
+                (15., 16.8),
+                (5., 16.8),
+                (5., 3.2),
+            ]);
+            path(&[(11., 3.2), (11., 7.2), (15., 7.2)]);
+            path(&[(7.5, 10.3), (12.5, 10.3)]);
+            path(&[(7.5, 13.), (12.5, 13.)]);
+        }
+        Icon::Terminal => {
+            rect(2.8, 4.4, 17.2, 15.6, 2.);
+            path(&[(6.3, 7.7), (8.8, 10.), (6.3, 12.3)]);
+            path(&[(10.8, 12.5), (13.8, 12.5)]);
+        }
+        Icon::Panel => {
+            rect(3.7, 4.1, 16.3, 15.9, 1.7);
+            path(&[(12., 4.4), (12., 15.6)]);
+            for y in [7.6, 10.4, 13.2] {
+                path(&[(6.4, y), (8.9, y)]);
+            }
+        }
+        Icon::X => {
+            path(&[(5.5, 5.5), (14.5, 14.5)]);
+            path(&[(14.5, 5.5), (5.5, 14.5)]);
+        }
+        Icon::Minimize => path(&[(5., 12.), (15., 12.)]),
+        Icon::Maximize => rect(5.2, 5.2, 14.8, 14.8, 0.65),
+        Icon::Branch => {
+            circle(6., 4.3, 1.5);
+            circle(6., 15.7, 1.5);
+            circle(14., 5.6, 1.5);
+            path(&[(6., 5.8), (6., 14.2)]);
+            path(&[
+                (6., 12.),
+                (10., 12.),
+                (12., 11.4),
+                (13.3, 10.),
+                (14., 8.),
+                (14., 7.1),
+            ]);
+        }
+        Icon::Run => path(&[(7., 4.5), (15.2, 10.), (7., 15.5), (7., 4.5)]),
+    }
+}

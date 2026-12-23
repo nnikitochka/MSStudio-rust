@@ -1,0 +1,210 @@
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Role, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+};
+
+use crate::{
+    localization::Localization,
+    presentation::{Action, Control, WindowAction},
+    theme::{Palette, metrics},
+};
+
+use super::icons::{Icon, glyph};
+
+pub(super) fn color(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
+    context.set_theme(egui::Theme::Dark);
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = color(palette.island);
+    visuals.panel_fill = color(palette.window);
+    visuals.override_text_color = Some(color(palette.primary));
+    visuals.selection.bg_fill = color(palette.selection);
+    visuals.selection.stroke = Stroke::new(1.0, color(palette.tab_border));
+    visuals.weak_text_color = Some(color(palette.muted));
+    visuals.extreme_bg_color = color(palette.island);
+    visuals.faint_bg_color = color(palette.alternate);
+    visuals.window_stroke = Stroke::new(1.0, color(palette.outline));
+    visuals.window_corner_radius = metrics::ISLAND_RADIUS.into();
+    visuals.menu_corner_radius = metrics::CONTROL_RADIUS.into();
+    for (widget, background) in [
+        (&mut visuals.widgets.noninteractive, palette.island),
+        (&mut visuals.widgets.inactive, palette.alternate),
+        (&mut visuals.widgets.hovered, palette.hover),
+        (&mut visuals.widgets.active, palette.selection),
+        (&mut visuals.widgets.open, palette.tab),
+    ] {
+        widget.bg_fill = color(background);
+        widget.weak_bg_fill = color(background);
+        widget.bg_stroke.color = color(palette.outline);
+        widget.fg_stroke.color = color(palette.icon);
+        widget.corner_radius = metrics::CONTROL_RADIUS.into();
+    }
+    context.set_visuals(visuals);
+    context.global_style_mut(|style| {
+        style.spacing.item_spacing = egui::Vec2::ZERO;
+        style.override_font_id = Some(FontId::proportional(metrics::BODY_SIZE));
+        style.animation_time = 0.0;
+    });
+}
+
+pub(super) fn island(ui: &Ui, rect: Rect, palette: &Palette) {
+    ui.painter()
+        .rect_filled(rect, metrics::ISLAND_RADIUS, color(palette.island));
+    ui.painter().rect_stroke(
+        rect,
+        metrics::ISLAND_RADIUS,
+        Stroke::new(1.0, color(palette.border)),
+        StrokeKind::Inside,
+    );
+}
+
+pub(super) fn section(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, layout: Layout) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child
+}
+
+pub(super) fn text(
+    painter: &Painter,
+    position: Pos2,
+    align: Align2,
+    value: &str,
+    size: f32,
+    rgb: u32,
+) {
+    painter.text(
+        position,
+        align,
+        value,
+        FontId::proportional(size),
+        color(rgb),
+    );
+}
+
+pub(super) fn text_width(painter: &Painter, value: &str, size: f32) -> f32 {
+    painter
+        .layout_no_wrap(value.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x
+}
+
+pub(super) fn interactive(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    rect: Rect,
+    label: &str,
+) -> Response {
+    let response = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) struct IconButton {
+    pub icon: Icon,
+    pub selected: bool,
+    pub danger: bool,
+    pub side: f32,
+}
+
+impl IconButton {
+    pub fn new(icon: Icon) -> Self {
+        Self {
+            icon,
+            selected: false,
+            danger: false,
+            side: 18.0,
+        }
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn side(mut self, side: f32) -> Self {
+        self.side = side;
+        self
+    }
+
+    pub fn show(
+        self,
+        ui: &mut Ui,
+        id: impl egui::AsIdSalt,
+        rect: Rect,
+        label: &str,
+        palette: &Palette,
+    ) -> Response {
+        let response = interactive(ui, id, rect, label);
+        if self.selected || response.hovered() {
+            let fill = if self.selected {
+                palette.accent
+            } else if self.danger {
+                palette.danger
+            } else {
+                palette.hover
+            };
+            ui.painter()
+                .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
+        }
+        let rgb = if self.selected {
+            palette.on_accent
+        } else {
+            palette.icon
+        };
+        glyph(ui.painter(), self.icon, rect.center(), self.side, rgb);
+        response.on_hover_text(label)
+    }
+}
+
+pub(super) fn toolbar_cell(left: f32, middle: f32) -> Rect {
+    let side = metrics::TOOLBAR_BUTTON_SIZE;
+    Rect::from_min_size(
+        egui::pos2(left, middle - side * 0.5),
+        egui::vec2(side, side),
+    )
+}
+
+/// Отображает описание кнопки и возвращает намерение, не меняя состояние проекта.
+pub(super) fn control_action(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    rect: Rect,
+    control: Control,
+    localization: Localization,
+    palette: &Palette,
+    side: f32,
+) -> Option<Action> {
+    let label = localization.text(control.label);
+    if !control.enabled {
+        let response = ui.interact(rect, ui.make_persistent_id(id), Sense::hover());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+        glyph(
+            ui.painter(),
+            control.icon,
+            rect.center(),
+            side,
+            palette.secondary,
+        );
+        return None;
+    }
+    let button = IconButton::new(control.icon)
+        .selected(control.selected)
+        .side(side);
+    let button = if control.action == Action::Window(WindowAction::Close) {
+        button.danger()
+    } else {
+        button
+    };
+    button
+        .show(ui, id, rect, label, palette)
+        .clicked()
+        .then_some(control.action)
+}
