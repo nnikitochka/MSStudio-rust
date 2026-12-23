@@ -47,6 +47,7 @@ pub(crate) enum FileId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FolderKind {
+    #[cfg(test)]
     Module,
     Directory,
     #[cfg(test)]
@@ -62,6 +63,7 @@ pub(crate) enum FolderKind {
 impl FolderKind {
     pub(crate) fn emphasized(self) -> bool {
         match self {
+            #[cfg(test)]
             Self::Module => true,
             #[cfg(test)]
             Self::SourceSet => true,
@@ -189,15 +191,23 @@ pub(crate) enum TabGroup {
     All,
 }
 
+struct ServerTree {
+    id: ServerRootId,
+    name: Arc<str>,
+    nodes: Vec<Node>,
+}
+
 #[derive(Default)]
 pub(crate) struct Workspace {
     project: Option<ProjectId>,
     project_name: Option<Arc<str>>,
     epoch: u64,
     folders: HashMap<FolderId, ProjectFileId>,
-    registered_roots: BTreeSet<ServerRootId>,
+    server_trees: Vec<ServerTree>,
+    active_root: Option<ServerRootId>,
     partial_roots: usize,
     indexed_nodes: usize,
+    #[cfg(test)]
     roots: Vec<Node>,
     files: HashMap<FileId, FileMetadata>,
     file_order: Vec<FileId>,
@@ -238,7 +248,39 @@ impl Workspace {
         self.project_name.as_ref()
     }
     pub(crate) fn nodes(&self) -> &[Node] {
-        &self.roots
+        if let Some(root) = self.active_root {
+            return self
+                .server_trees
+                .iter()
+                .find(|tree| tree.id == root)
+                .map_or(&[], |tree| tree.nodes.as_slice());
+        }
+        #[cfg(test)]
+        if self.project.is_none() {
+            return &self.roots;
+        }
+        &[]
+    }
+
+    pub(crate) fn server_roots(&self) -> impl Iterator<Item = (ServerRootId, &Arc<str>)> {
+        self.server_trees.iter().map(|tree| (tree.id, &tree.name))
+    }
+
+    pub(crate) fn active_root(&self) -> Option<ServerRootId> {
+        self.active_root
+    }
+
+    pub(crate) fn select_root(&mut self, root: ServerRootId) -> bool {
+        if self.active_root == Some(root) || !self.server_trees.iter().any(|tree| tree.id == root) {
+            return false;
+        }
+        self.active_root = Some(root);
+        // Раскрытые папки принадлежат конкретным корням. Выделение и видимая
+        // прокрутка относятся к выбранной сборке, не переносятся между ними.
+        self.selected_node = None;
+        self.tree_scroll = Some([0, 0]);
+        self.restore_tree_scroll = true;
+        true
     }
     pub(crate) fn file_ids(&self) -> &[FileId] {
         &self.file_order
@@ -476,10 +518,15 @@ impl Workspace {
 
     pub(crate) fn reveal_file(&mut self, file: FileId) -> bool {
         let mut path = Vec::new();
-        if !find_file_path(&self.roots, file, &mut path) {
+        let root = self
+            .files
+            .get(&file)
+            .and_then(|meta| meta.source.as_ref())
+            .map(ProjectFileId::root_id);
+        let mut changed = root.is_some_and(|root| self.select_root(root));
+        if !find_file_path(self.nodes(), file, &mut path) {
             return false;
         }
-        let mut changed = false;
         for folder in path {
             changed |= self.expanded.insert(folder);
         }
@@ -506,7 +553,7 @@ impl Workspace {
             }
         }
         let mut result = Vec::new();
-        collect(self, &self.roots, None, &mut result);
+        collect(self, self.nodes(), None, &mut result);
         result
     }
 }

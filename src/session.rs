@@ -7,7 +7,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::project_files::safe_open;
-use crate::projects::{MAX_FILE_BYTES, ProjectFileId, ProjectId};
+use crate::projects::{MAX_FILE_BYTES, ProjectFileId, ProjectId, ServerRootId};
 
 mod repository;
 #[cfg(test)]
@@ -34,6 +34,9 @@ pub struct SessionState {
 #[serde(deny_unknown_fields)]
 pub struct ProjectSessionState {
     pub project_id: ProjectId,
+    #[serde(default)]
+    pub active_root: Option<ServerRootId>,
+    // Поле прежних сессий; отдельные строки проекта в новом дереве не нужны.
     pub project_root_expanded: bool,
     /// Пустой относительный путь означает именованный серверный корень.
     pub expanded: Vec<ProjectFileId>,
@@ -48,6 +51,7 @@ impl ProjectSessionState {
     pub fn new(project_id: ProjectId) -> Self {
         Self {
             project_id,
+            active_root: None,
             project_root_expanded: true,
             expanded: Vec::new(),
             selected: None,
@@ -162,7 +166,10 @@ impl ProjectSessionState {
         if self.expanded.len() > MAX_EXPANDED || self.tabs.len() > MAX_TABS {
             return Err(SessionError::LimitExceeded);
         }
-        if !valid_scroll(self.tree_scroll) || !self.panels.valid_sizes() {
+        if self.active_root.is_some_and(|root| !root.valid())
+            || !valid_scroll(self.tree_scroll)
+            || !self.panels.valid_sizes()
+        {
             return Err(SessionError::InvalidState);
         }
         let mut directories = HashSet::new();

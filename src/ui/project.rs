@@ -130,7 +130,7 @@ impl Studio {
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
         let selection = panel.rows.iter().find(|row| row.selected).map(|row| row.id);
         let scroll_to = ui.ctx().data_mut(|data| {
-            let id = Id::unique(("project-last-rendered-selection", panel.epoch));
+            let id = Id::unique(("project-last-rendered-selection", panel.epoch, panel.root));
             let previous = data.get_temp::<Option<TreeId>>(id).flatten();
             data.insert_temp(id, selection);
             if !panel.restore_scroll && previous != selection {
@@ -141,7 +141,7 @@ impl Studio {
         });
         let mut child = section(
             ui,
-            ("project-tree", panel.epoch),
+            ("project-tree", panel.epoch, panel.root),
             body,
             Layout::top_down(Align::Min),
         );
@@ -185,7 +185,7 @@ impl Studio {
         });
         let offset = super::scroll_offset(output.state.clamped_offset());
         if panel.epoch != 0 && (panel.restore_scroll || panel.scroll != Some(offset)) {
-            actions.push(Action::SetTreeScroll(offset[0], offset[1]));
+            actions.push(Action::SetTreeScroll(panel.root, offset[0], offset[1]));
         }
     }
 

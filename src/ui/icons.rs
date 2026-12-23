@@ -48,6 +48,10 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 path(&[(4., y), (16., y)]);
             }
         }
+        Icon::Plus => {
+            path(&[(4., 10.), (16., 10.)]);
+            path(&[(10., 4.), (10., 16.)]);
+        }
         Icon::ChevronDown => path(&[(6., 8.), (10., 12.), (14., 8.)]),
         Icon::ChevronRight => path(&[(8., 6.), (12., 10.), (8., 14.)]),
         Icon::Folder => {

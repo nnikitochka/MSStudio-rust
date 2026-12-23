@@ -6,7 +6,7 @@ mod projects;
 mod search;
 mod session;
 
-use msstudio::config_search::SearchWorker;
+use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
     ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
@@ -114,7 +114,9 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
-    SetTreeScroll(u32, u32),
+    SetTreeScroll(Option<ServerRootId>, u32, u32),
+    SelectRoot(ServerRootId),
+    AddServerRoot,
     SetEditorScroll(FileId, u32, u32),
     ToggleMenu,
     CloseMenu,
@@ -289,6 +291,13 @@ impl Presentation {
 
     fn activate_search_result(&mut self, action: Action) -> Effect {
         self.close_search();
+        if let Action::OpenFile(file) | Action::OpenFileAt(file, ..) = action
+            && self.workspace.reveal_file(file)
+        {
+            // Результат поиска относится к конкретному root, даже если на
+            // экране был выбран другой. Обычные редакторские вкладки независимы.
+            self.session_changed();
+        }
         match self.dispatch(action) {
             Effect::None => Effect::Changed,
             effect => effect,
@@ -561,7 +570,20 @@ impl Presentation {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
-            Action::SetTreeScroll(x, y) => self.workspace.set_tree_scroll(x, y),
+            Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
+            Action::SelectRoot(root) => {
+                if self.project_busy() {
+                    false
+                } else if self.workspace.active_root() == Some(root) {
+                    self.show_panel(PanelId::Project)
+                } else if self.workspace.select_root(root) {
+                    self.show_panel(PanelId::Project);
+                    true
+                } else {
+                    false
+                }
+            }
+            Action::AddServerRoot => return self.open_add_root(),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;

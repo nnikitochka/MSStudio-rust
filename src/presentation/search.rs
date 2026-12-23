@@ -470,6 +470,7 @@ mod tests {
         )
         .unwrap();
 
+        state.dispatch(Action::SelectRoot(project.roots()[1].id()));
         state.dispatch(Action::OpenSearch);
         state.dispatch_search(SearchAction::SetTab(SearchTab::Text));
         state.dispatch_search(SearchAction::EditQuery("мир".into()));
@@ -503,6 +504,11 @@ mod tests {
             result: project.read_text(&source).map(PreviewText::new),
         });
         assert!(state.search_model().is_none());
+        assert_eq!(
+            state.model().project.unwrap().root,
+            Some(project.roots()[0].id())
+        );
+        assert!(state.model().project.unwrap().rows[0].selected);
         let editor = state.model().editor.document.unwrap();
         assert_eq!(editor.caret, (302, 11));
         assert_eq!(editor.document.line(301), "название: МиР");

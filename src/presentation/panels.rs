@@ -1,6 +1,7 @@
 //! Описания содержимого панелей: локализационные ключи, данные,
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
+use msstudio::projects::ServerRootId;
 use std::sync::Arc;
 
 use super::{Action, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget, WindowAction};
@@ -16,6 +17,7 @@ pub(crate) enum Icon {
     Menu,
     ChevronDown,
     ChevronRight,
+    Plus,
     Folder,
     File,
     Package,
@@ -75,7 +77,17 @@ impl Control {
     }
 }
 
+pub(crate) struct RootChip {
+    pub id: ServerRootId,
+    pub name: Arc<str>,
+    pub selected: bool,
+    pub action: Action,
+}
+
 pub(crate) struct ToolbarModel {
+    pub roots: Vec<RootChip>,
+    pub add_root: Option<Control>,
+    pub roots_enabled: bool,
     pub menu: Control,
     pub project: Arc<str>,
     pub project_button: Control,
@@ -145,6 +157,7 @@ pub(crate) struct ProjectRow {
 }
 
 pub(crate) struct ProjectModel {
+    pub root: Option<ServerRootId>,
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
     pub restore_scroll: bool,
@@ -279,6 +292,21 @@ impl WorkbenchModel {
         let show_details = state.panel_visible(PanelId::Details);
         Self {
             toolbar: ToolbarModel {
+                roots: state
+                    .workspace
+                    .server_roots()
+                    .map(|(id, name)| RootChip {
+                        id,
+                        name: name.clone(),
+                        selected: state.workspace.active_root() == Some(id),
+                        action: Action::SelectRoot(id),
+                    })
+                    .collect(),
+                add_root: project_open.then_some(Control {
+                    enabled: !state.project_busy(),
+                    ..Control::new(Key::ToolbarAddRoot, Icon::Plus, Action::AddServerRoot)
+                }),
+                roots_enabled: !state.project_busy(),
                 menu: Control::new(Key::MainMenu, Icon::Menu, Action::ToggleMenu),
                 project: project_name.clone(),
                 project_button: Control::new(
@@ -333,6 +361,7 @@ impl WorkbenchModel {
                 let mut rows = Vec::new();
                 collect_rows(&state.workspace, state.workspace.nodes(), 0, &mut rows);
                 ProjectModel {
+                    root: state.workspace.active_root(),
                     epoch: state.workspace.epoch(),
                     scroll: state.workspace.tree_scroll(),
                     restore_scroll: state.workspace.restore_tree_scroll(),

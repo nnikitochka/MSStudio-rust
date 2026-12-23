@@ -1,6 +1,6 @@
 use eframe::egui::{
-    Align2, Area, Id, Order, Rect, Response, Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2,
-    vec2,
+    Align2, Area, Id, Order, Popup, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    ViewportCommand, pos2, vec2,
 };
 
 use crate::{
@@ -35,6 +35,14 @@ impl Studio {
         left += button + 7.;
         left = self.project_widget(ui, left, middle, model, actions);
         left += gap;
+        let mut right =
+            self.window_controls(ui, rect.right(), middle, &model.window_controls, actions) - gap;
+        if model.add_root.is_some() {
+            // Search/Settings остаются справа; плюс, активная сборка и доступ
+            // к скрытым именам важнее отключённых Run/Debug. Не занимаем drag.
+            let available = (right - left - 2. * button - metrics::TOOLBAR_DRAG_MIN - gap).max(0.);
+            left = self.roots_widget(ui, left, middle, available, model, actions) + gap;
+        }
         if !model.branch.is_empty() {
             ui.painter().line_segment(
                 [
@@ -46,10 +54,6 @@ impl Studio {
             left = self.branch_widget(ui, left, middle, model, actions) + gap;
         }
 
-        // Системные кнопки имеют 40×40, остальные действия toolbar — 30×30.
-        let mut right =
-            self.window_controls(ui, rect.right(), middle, &model.window_controls, actions) - gap;
-
         // Правый action group в IDEA: Run configuration, Run, Debug, Stop, More,
         // затем Search Everywhere и Settings. Обратный обход сохраняет этот порядок.
         for (id, control) in [
@@ -60,13 +64,11 @@ impl Studio {
             ("run-debug", model.debug),
             ("run", model.run),
         ] {
-            if id == "run-more" {
-                right -= gap;
-            }
-            if right - button < left {
+            let next_right = right - button - if id == "run-more" { gap } else { 0. };
+            if next_right < left + metrics::TOOLBAR_DRAG_MIN {
                 break;
             }
-            right -= button;
+            right = next_right;
             actions.extend(self.chrome_icon(ui, id, toolbar_cell(right, middle), control));
         }
 
@@ -74,7 +76,7 @@ impl Studio {
         // неперекрывающиеся кнопки и область нативного перетаскивания.
         let config = self.localization.text(model.run_configuration);
         let width = text_width(ui.painter(), config, metrics::BODY_SIZE) + 32.;
-        if right - left > width + 15. {
+        if right - left > width + metrics::TOOLBAR_DRAG_MIN + 4. {
             right -= width;
             let item = Rect::from_min_size(pos2(right, middle - 15.), vec2(width, 30.));
             control_response(ui, "run-configuration", item, config, false).on_hover_text(config);
@@ -111,6 +113,119 @@ impl Studio {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
+    }
+
+    fn roots_widget(
+        &self,
+        ui: &mut Ui,
+        mut left: f32,
+        middle: f32,
+        available: f32,
+        model: &ToolbarModel,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let widths = model
+            .roots
+            .iter()
+            .map(|root| {
+                (text_width(ui.painter(), &root.name, metrics::BODY_SIZE)
+                    + 2. * metrics::ROOT_CHIP_PADDING)
+                    .clamp(metrics::ROOT_CHIP_MIN_WIDTH, metrics::ROOT_CHIP_MAX_WIDTH)
+            })
+            .collect::<Vec<_>>();
+        let selected = model.roots.iter().position(|root| root.selected);
+        let slots = root_chip_slots(&widths, selected, available);
+        for (index, width) in &slots {
+            let root = &model.roots[*index];
+            let rect = Rect::from_center_size(
+                pos2(left + width / 2., middle),
+                vec2(*width, metrics::ROOT_CHIP_HEIGHT),
+            );
+            let response = control_response(
+                ui,
+                ("server-root", root.id),
+                rect,
+                &root.name,
+                model.roots_enabled,
+            );
+            let fill = if root.selected {
+                self.palette.tab
+            } else if response.hovered() && model.roots_enabled {
+                self.palette.toolbar_hover
+            } else {
+                self.palette.toolbar_pressed
+            };
+            ui.painter()
+                .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
+            if root.selected {
+                ui.painter().rect_stroke(
+                    rect,
+                    metrics::CONTROL_RADIUS,
+                    Stroke::new(1., color(self.palette.tab_border)),
+                    StrokeKind::Inside,
+                );
+            }
+            root_chip_text(
+                ui,
+                rect,
+                &root.name,
+                if model.roots_enabled {
+                    self.palette.primary
+                } else {
+                    self.palette.muted
+                },
+            );
+            if response.on_hover_text(root.name.as_ref()).clicked() && model.roots_enabled {
+                actions.push(root.action);
+            }
+            left = rect.right() + metrics::ROOT_CHIP_GAP;
+        }
+        if slots.len() < model.roots.len() {
+            let rect = root_button(left, middle);
+            let label = self.localization.text(Key::ToolbarRootOverflow);
+            let response =
+                control_response(ui, "server-root-overflow", rect, label, model.roots_enabled);
+            if response.hovered() && model.roots_enabled {
+                ui.painter().rect_filled(
+                    rect,
+                    metrics::CONTROL_RADIUS,
+                    color(self.palette.toolbar_hover),
+                );
+            }
+            glyph(
+                ui.painter(),
+                Icon::ChevronDown,
+                rect.center(),
+                16.,
+                self.palette.icon,
+            );
+            let response = response.on_hover_text(label);
+            if model.roots_enabled {
+                Popup::menu(&response).show(|ui| {
+                    ui.set_min_width(160.);
+                    ui.set_max_width(260.);
+                    ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                        for (index, root) in model.roots.iter().enumerate() {
+                            if !slots.iter().any(|(visible, _)| *visible == index)
+                                && ui
+                                    .selectable_label(root.selected, root.name.as_ref())
+                                    .clicked()
+                            {
+                                actions.push(root.action);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+            left = rect.right() + metrics::ROOT_CHIP_GAP;
+        }
+        if let Some(control) = model.add_root {
+            let rect = root_button(left, middle);
+            actions.extend(self.chrome_icon(ui, "add-server-root", rect, control));
+            left = rect.right();
+        }
+        left
     }
 
     fn chrome_icon(&self, ui: &mut Ui, id: &str, rect: Rect, control: Control) -> Option<Action> {
@@ -481,6 +596,56 @@ impl Studio {
     }
 }
 
+fn root_chip_text(ui: &Ui, rect: Rect, value: &str, rgb: u32) {
+    // Полное имя доступно в tooltip; длинная плашка не обрезает глиф посередине.
+    let text_rect = rect.shrink2(vec2(metrics::ROOT_CHIP_PADDING, 0.));
+    let mut job = eframe::egui::text::LayoutJob::simple(
+        value.to_owned(),
+        eframe::egui::FontId::proportional(metrics::BODY_SIZE),
+        color(rgb),
+        text_rect.width(),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let painter = ui.painter().with_clip_rect(text_rect);
+    let galley = painter.layout_job(job);
+    let origin = text_rect.left_center() - vec2(0., galley.size().y / 2.);
+    painter.galley(origin, galley, color(rgb));
+}
+
+fn root_button(left: f32, middle: f32) -> Rect {
+    Rect::from_center_size(
+        pos2(left + metrics::ROOT_CHIP_BUTTON_SIZE / 2., middle),
+        vec2(metrics::ROOT_CHIP_BUTTON_SIZE, metrics::ROOT_CHIP_HEIGHT),
+    )
+}
+
+fn root_chip_slots(widths: &[f32], selected: Option<usize>, available: f32) -> Vec<(usize, f32)> {
+    let plus = metrics::ROOT_CHIP_BUTTON_SIZE;
+    let gap = metrics::ROOT_CHIP_GAP;
+    let all: f32 = widths.iter().map(|width| width + gap).sum();
+    if all + plus <= available {
+        return widths.iter().copied().enumerate().collect();
+    }
+    let mut budget = (available - 2. * plus - gap).max(0.);
+    let mut slots = Vec::new();
+    if let Some(index) = selected.filter(|&index| index < widths.len()) {
+        let width = widths[index].min((budget - gap).max(0.));
+        if width >= metrics::ROOT_CHIP_MIN_WIDTH {
+            slots.push((index, width));
+            budget -= width + gap;
+        }
+    }
+    for (index, &width) in widths.iter().enumerate() {
+        if selected != Some(index) && width + gap <= budget {
+            slots.push((index, width));
+            budget -= width + gap;
+        }
+    }
+    slots.sort_by_key(|&(index, _)| index);
+    slots
+}
+
 fn menu_item(
     ui: &mut Ui,
     rect: Rect,
@@ -529,4 +694,30 @@ fn menu_item(
         palette.secondary,
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chips_fit_and_keep_selected_and_plus_with_overflow_at_minimum_width() {
+        let widths = vec![metrics::ROOT_CHIP_MAX_WIDTH; 16];
+        let available = 155.; // max project name, 680px window, native + right controls + drag
+        let slots = root_chip_slots(&widths, Some(15), available);
+        assert!(slots.iter().any(|&(index, _)| index == 15));
+        assert!(slots.len() < widths.len());
+        let occupied = slots
+            .iter()
+            .map(|&(_, width)| width + metrics::ROOT_CHIP_GAP)
+            .sum::<f32>()
+            + 2. * metrics::ROOT_CHIP_BUTTON_SIZE
+            + metrics::ROOT_CHIP_GAP;
+        assert!(occupied <= available);
+        assert_eq!(
+            root_chip_slots(&[48., 60.], Some(1), 160.),
+            vec![(0, 48.), (1, 60.)]
+        );
+        assert!(root_chip_slots(&[], None, 155.).is_empty());
+    }
 }

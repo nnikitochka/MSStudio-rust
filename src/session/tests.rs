@@ -56,6 +56,7 @@ fn example(project: &Project) -> SessionState {
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
             project_id: project.id(),
+            active_root: Some(server),
             project_root_expanded: false,
             expanded: vec![
                 ProjectFileId::new(server, PathBuf::new()),
@@ -283,4 +284,23 @@ fn failed_atomic_write_keeps_previous_session() {
         assert_eq!(fs::read(file).unwrap(), before);
         assert_eq!(repo.load().unwrap(), state);
     }
+}
+
+#[test]
+fn old_session_json_without_active_root_is_still_loadable() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = area.project();
+    let state = example(&project);
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["state"]["projects"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("active_root");
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let mut expected = state;
+    expected.projects[0].active_root = None;
+    assert_eq!(repo.load().unwrap(), expected);
 }

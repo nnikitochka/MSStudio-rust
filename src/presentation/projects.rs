@@ -67,6 +67,7 @@ pub(super) struct Projects {
     list: Vec<Project>,
     active: Option<Project>,
     pub(super) visible: bool,
+    add_root_only: bool,
     project_name: String,
     root_name: String,
     root_path: String,
@@ -76,6 +77,7 @@ pub(super) struct Projects {
 }
 
 pub(crate) struct ProjectManagerModel<'a> {
+    pub add_root_only: bool,
     pub projects: &'a [Project],
     pub active: Option<&'a Project>,
     pub project_name: &'a str,
@@ -119,6 +121,7 @@ impl Presentation {
     pub(crate) fn project_manager_model(&self) -> Option<ProjectManagerModel<'_>> {
         let session = &self.projects;
         session.visible.then_some(ProjectManagerModel {
+            add_root_only: session.add_root_only,
             projects: &session.list,
             active: session.active.as_ref(),
             project_name: &session.project_name,
@@ -155,11 +158,29 @@ impl Presentation {
         self.switcher = None;
         self.show_menu = false;
         self.projects.visible = true;
+        self.projects.add_root_only = false;
         if self.projects.busy.is_some() {
             Effect::Changed
         } else {
             self.projects.request(ProjectOperation::List)
         }
+    }
+
+    pub(super) fn open_add_root(&mut self) -> Effect {
+        if self.projects.visible || self.project_busy() || self.projects.active_project().is_none()
+        {
+            return Effect::None;
+        }
+        self.close_search();
+        self.switcher = None;
+        self.show_menu = false;
+        self.projects.visible = true;
+        self.projects.add_root_only = true;
+        self.projects.notice = None;
+        self.projects.root_name.clear();
+        self.projects.root_path.clear();
+        self.projects.picked_path = None;
+        Effect::Changed
     }
 
     pub(super) fn dismiss_project_notice(&mut self) -> Effect {
@@ -257,6 +278,7 @@ impl Presentation {
             }
             ProjectAction::Close => {
                 session.visible = false;
+                session.add_root_only = false;
                 session.notice = None;
                 return Effect::Changed;
             }
@@ -339,6 +361,7 @@ impl Presentation {
                 session.root_path.clear();
                 session.picked_path = None;
                 session.visible = false;
+                session.add_root_only = false;
                 session.notice = if self.workspace.partial_roots() > previous_partial {
                     Some(Key::ProjectPartialScan)
                 } else {

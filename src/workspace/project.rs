@@ -13,19 +13,11 @@ use super::*;
 impl Workspace {
     pub(crate) fn for_project(project: &Project) -> Self {
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
-        let root_id = FolderId::Live(0);
         Self {
             epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             project: Some(project.id()),
             project_name: Some(project.name().into()),
-            roots: vec![Node::Folder {
-                id: root_id,
-                name: project.name().into(),
-                kind: FolderKind::Module,
-                children: Vec::new(),
-            }],
             next_id: 1,
-            expanded: BTreeSet::from([root_id]),
             ..Self::default()
         }
     }
@@ -36,15 +28,12 @@ impl Workspace {
         &mut self,
         root: &ServerRoot,
         tree: Option<&ProjectTree>,
-        expand: bool,
+        select: bool,
     ) {
-        if !self.registered_roots.insert(root.id()) {
+        if self.server_trees.iter().any(|tree| tree.id == root.id()) {
             return;
         }
         let mut partial = tree.is_none_or(ProjectTree::is_partial);
-        let id = FolderId::Live(self.allocate_id());
-        self.folders
-            .insert(id, ProjectFileId::new(root.id(), Path::new("").into()));
         let directory = vec![Arc::<str>::from(root.name())];
         let children = tree.map_or_else(Vec::new, |tree| {
             self.convert_nodes(root, tree.entries(), &directory, &mut partial)
@@ -52,19 +41,13 @@ impl Workspace {
         if partial {
             self.partial_roots += 1;
         }
-        if expand {
-            self.expanded.insert(id);
-        }
-        if let Some(Node::Folder {
-            children: roots, ..
-        }) = self.roots.first_mut()
-        {
-            roots.push(Node::Folder {
-                id,
-                name: root.name().into(),
-                kind: FolderKind::Module,
-                children,
-            });
+        self.server_trees.push(ServerTree {
+            id: root.id(),
+            name: root.name().into(),
+            nodes: children,
+        });
+        if select || self.active_root.is_none() {
+            self.select_root(root.id());
         }
     }
 

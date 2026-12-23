@@ -32,7 +32,11 @@ impl Studio {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 490.));
                 ui.spacing_mut().item_spacing = vec2(8., 7.);
                 ui.visuals_mut().text_cursor.blink = false;
-                ui.heading(localization.text(Key::ProjectsTitle));
+                ui.heading(localization.text(if model.add_root_only {
+                    Key::ProjectAddRootTitle
+                } else {
+                    Key::ProjectsTitle
+                }));
                 if let Some(key) = model.busy {
                     ui.colored_label(color(self.palette.muted), localization.text(key));
                 }
@@ -43,6 +47,10 @@ impl Studio {
                     .max_height((ui.ctx().content_rect().height() - 130.).max(120.))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(model.busy.is_none(), |ui| {
+                            if model.add_root_only {
+                                self.root_form(ui, &model, &mut actions);
+                                return;
+                            }
                             ui.label(localization.text(Key::ProjectsSaved));
                             if model.projects.is_empty() {
                                 ui.weak(localization.text(Key::ProjectsEmpty));
@@ -115,58 +123,7 @@ impl Studio {
                                             ui.weak(root.path().display().to_string());
                                         }
                                     });
-                                ui.label(localization.text(Key::ProjectRootName));
-                                let mut root_name = model.root_name.to_owned();
-                                if ui
-                                    .add(
-                                        TextEdit::singleline(&mut root_name)
-                                            .id_salt("new-root-name")
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text(localization.text(Key::ProjectRootNameHint)),
-                                    )
-                                    .changed()
-                                {
-                                    actions.push(ProjectAction::EditRootName(root_name.clone()));
-                                }
-                                ui.label(localization.text(Key::ProjectRootPath));
-                                let mut path = model.root_path.to_owned();
-                                ui.horizontal(|ui| {
-                                    let chooser_width =
-                                        if cfg!(target_os = "linux") { 92. } else { 0. };
-                                    if ui
-                                        .add(
-                                            TextEdit::singleline(&mut path)
-                                                .id_salt("new-root-path")
-                                                .desired_width(
-                                                    (ui.available_width() - chooser_width)
-                                                        .max(100.),
-                                                )
-                                                .hint_text(
-                                                    localization.text(Key::ProjectRootPathHint),
-                                                ),
-                                        )
-                                        .changed()
-                                    {
-                                        actions.push(ProjectAction::EditRootPath(path.clone()));
-                                    }
-                                    if cfg!(target_os = "linux")
-                                        && ui
-                                            .button(localization.text(Key::ProjectBrowse))
-                                            .clicked()
-                                    {
-                                        actions.push(ProjectAction::Browse);
-                                    }
-                                });
-                                ui.weak(localization.text(Key::ProjectRootDescription));
-                                if ui
-                                    .add_enabled(
-                                        !root_name.trim().is_empty() && !path.is_empty(),
-                                        Button::new(localization.text(Key::ProjectAddRoot)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(ProjectAction::AddRoot);
-                                }
+                                self.root_form(ui, &model, &mut actions);
                             }
                         });
                     });
@@ -194,6 +151,59 @@ impl Studio {
             actions.push(ProjectAction::Close);
         }
         actions
+    }
+
+    fn root_form(
+        &self,
+        ui: &mut Ui,
+        model: &ProjectManagerModel<'_>,
+        actions: &mut Vec<ProjectAction>,
+    ) {
+        let localization = self.localization;
+        ui.label(localization.text(Key::ProjectRootName));
+        let mut root_name = model.root_name.to_owned();
+        if ui
+            .add(
+                TextEdit::singleline(&mut root_name)
+                    .id_salt("new-root-name")
+                    .desired_width(f32::INFINITY)
+                    .hint_text(localization.text(Key::ProjectRootNameHint)),
+            )
+            .changed()
+        {
+            actions.push(ProjectAction::EditRootName(root_name.clone()));
+        }
+        ui.label(localization.text(Key::ProjectRootPath));
+        let mut path = model.root_path.to_owned();
+        ui.horizontal(|ui| {
+            let chooser_width = if cfg!(target_os = "linux") { 92. } else { 0. };
+            if ui
+                .add(
+                    TextEdit::singleline(&mut path)
+                        .id_salt("new-root-path")
+                        .desired_width((ui.available_width() - chooser_width).max(100.))
+                        .hint_text(localization.text(Key::ProjectRootPathHint)),
+                )
+                .changed()
+            {
+                actions.push(ProjectAction::EditRootPath(path.clone()));
+            }
+            if cfg!(target_os = "linux")
+                && ui.button(localization.text(Key::ProjectBrowse)).clicked()
+            {
+                actions.push(ProjectAction::Browse);
+            }
+        });
+        ui.weak(localization.text(Key::ProjectRootDescription));
+        if ui
+            .add_enabled(
+                !root_name.trim().is_empty() && !path.is_empty(),
+                Button::new(localization.text(Key::ProjectAddRoot)),
+            )
+            .clicked()
+        {
+            actions.push(ProjectAction::AddRoot);
+        }
     }
 
     pub(super) fn project_status(

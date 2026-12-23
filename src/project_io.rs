@@ -128,7 +128,7 @@ fn scan_project(project: &Project) -> Workspace {
         } else {
             None
         };
-        workspace.append_root(root, tree.as_ref(), project.roots().len() == 1);
+        workspace.append_root(root, tree.as_ref(), false);
     }
     workspace
 }
@@ -173,7 +173,7 @@ mod tests {
     use super::*;
     use crate::{
         localization::Localization,
-        presentation::{Action, Effect, Presentation, ProjectAction, SearchAction, TreeItem},
+        presentation::{Action, Effect, Presentation, ProjectAction, SearchAction},
         workspace::TreeId,
     };
     use std::{
@@ -260,7 +260,8 @@ mod tests {
 
         for (name, root) in [("Игровая", &game), ("Прокси", &proxy)] {
             if state.project_manager_model().is_none() {
-                action(&mut state, &repo, Action::ManageProjects);
+                action(&mut state, &repo, Action::AddServerRoot);
+                assert!(state.project_manager_model().unwrap().add_root_only);
             }
             project_action(&mut state, &repo, ProjectAction::EditRootName(name.into()));
             project_action(
@@ -271,31 +272,42 @@ mod tests {
             project_action(&mut state, &repo, ProjectAction::AddRoot);
         }
         assert_eq!(repo.open(&id).unwrap().roots().len(), 2);
-        let model = state.model();
-        let ids = model
-            .project
+        let roots = repo
+            .open(&id)
             .unwrap()
-            .rows
+            .roots()
             .iter()
-            .filter_map(|row| match row.id {
-                TreeId::File(id)
-                    if matches!(row.item, TreeItem::File(_))
-                        && row.label.as_ref() == "server.properties" =>
-                {
-                    Some(id)
-                }
-                _ => None,
-            })
+            .map(|root| root.id())
             .collect::<Vec<_>>();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0], ids[1]);
-        for (&file, expected) in ids.iter().zip(["port=25565", "port=25566"]) {
+        let toolbar = state.model().toolbar;
+        assert_eq!(toolbar.roots.len(), 2);
+        assert!(toolbar.roots[1].selected); // только что добавленный root
+        let mut ids = Vec::new();
+        for (root, expected, rows_count) in
+            [(roots[0], "port=25565", 2), (roots[1], "port=25566", 1)]
+        {
+            action(&mut state, &repo, Action::SelectRoot(root));
+            let model = state.model();
+            let tree = model.project.unwrap();
+            assert_eq!(tree.root, Some(root));
+            assert_eq!(tree.rows.len(), rows_count);
+            assert!(tree.rows.iter().all(|row| row.depth == 0));
+            let file = tree
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::File(id) if row.label.as_ref() == "server.properties" => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            ids.push(file);
             action(&mut state, &repo, Action::OpenFile(file));
             assert_eq!(
                 state.model().editor.document.unwrap().document.line(0),
                 expected
             );
         }
+        assert_ne!(ids[0], ids[1]);
         assert_eq!(state.model().editor.tabs.len(), 2);
         state.dispatch(Action::CloseFile(ids[1]));
         fs::write(proxy.join("server.properties"), "port=25567\n").unwrap();
@@ -320,6 +332,9 @@ mod tests {
             reopened.model().editor.document.unwrap().document.line(0),
             "port=25567"
         );
+        assert_eq!(reopened.model().project.unwrap().root, Some(roots[1]));
+        assert!(reopened.model().project.unwrap().rows[0].selected);
+
         assert_eq!(
             fs::read_to_string(game.join("server.properties")).unwrap(),
             "port=25565\n"
@@ -355,41 +370,74 @@ mod tests {
         let mut state = Presentation::new(Localization::russian());
         action(&mut state, &repo, Action::ManageProjects);
         project_action(&mut state, &repo, ProjectAction::Open(project_id));
-        // Раскрываем серверные корни и внутреннюю папку, не открывая файлов.
-        for name in ["game", "proxy", "nested"] {
-            let folder = state
-                .model()
-                .project
-                .unwrap()
-                .rows
-                .iter()
-                .find_map(|row| match row.id {
-                    TreeId::Folder(id) if row.label.as_ref() == name => Some(id),
-                    _ => None,
-                })
-                .unwrap();
-            state.dispatch(Action::ToggleFolder(folder));
-        }
-        let files = state
+        let roots = repo
+            .open(&project_id)
+            .unwrap()
+            .roots()
+            .iter()
+            .map(|root| root.id())
+            .collect::<Vec<_>>();
+        assert_eq!(state.model().project.unwrap().root, Some(roots[0]));
+        let nested = state
             .model()
             .project
             .unwrap()
             .rows
             .iter()
-            .filter_map(|row| match row.id {
+            .find_map(|row| match row.id {
+                TreeId::Folder(id) if row.label.as_ref() == "nested" => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        state.dispatch(Action::ToggleFolder(nested));
+        let game_file = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
                 TreeId::File(id) if row.label.as_ref() == "config.yml" => Some(id),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 2);
-        action(&mut state, &repo, Action::OpenFile(files[0]));
-        state.dispatch(Action::SetCaret(files[0], 2, 4));
-        state.dispatch(Action::SetEditorScroll(files[0], 5, 90));
-        action(&mut state, &repo, Action::OpenFile(files[1]));
-        state.dispatch(Action::SetCaret(files[1], 1, 5));
-        state.dispatch(Action::SetEditorScroll(files[1], 10, 30));
-        state.dispatch(Action::SelectTreeNode(TreeId::File(files[0])));
-        state.dispatch(Action::SetTreeScroll(7, 42));
+            .unwrap();
+        action(&mut state, &repo, Action::OpenFile(game_file));
+        state.dispatch(Action::SetCaret(game_file, 2, 4));
+        state.dispatch(Action::SetEditorScroll(game_file, 5, 90));
+        state.dispatch(Action::SelectRoot(roots[1]));
+        let proxy_file = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::File(id) if row.label.as_ref() == "config.yml" => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(game_file, proxy_file);
+        action(&mut state, &repo, Action::OpenFile(proxy_file));
+        state.dispatch(Action::SetCaret(proxy_file, 1, 5));
+        state.dispatch(Action::SetEditorScroll(proxy_file, 10, 30));
+        state.dispatch(Action::SelectRoot(roots[0]));
+        // Раскрытие сохраняется между сборками, открытая вкладка прокси независима.
+        assert_eq!(state.model().editor.tabs.len(), 2);
+        assert!(
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.id == TreeId::File(game_file))
+        );
+        state.dispatch(Action::SelectTreeNode(TreeId::File(game_file)));
+        state.dispatch(Action::SetTreeScroll(Some(roots[0]), 7, 42));
+        assert_eq!(
+            state.dispatch(Action::SetTreeScroll(Some(roots[1]), 20, 20)),
+            Effect::None
+        );
         state.dispatch(Action::ResizePanel(PanelId::Project, 3500));
         state.dispatch(Action::HidePanel(PanelId::Terminal));
 
@@ -411,7 +459,8 @@ mod tests {
         assert_eq!(project.tabs[0].scroll, Some([5., 90.]));
         assert_eq!(project.tabs[1].caret, (1, 5));
         assert_eq!(project.active, Some(project.tabs[1].file.clone()));
-        assert_eq!(project.expanded.len(), 3);
+        assert_eq!(project.expanded.len(), 1);
+        assert_eq!(project.active_root, Some(roots[0]));
         assert_eq!(project.tree_scroll, Some([7., 42.]));
         assert_eq!(project.panels.visible, [true, false, false]);
         assert_eq!(project.panels.project_size, 3500);
@@ -449,6 +498,7 @@ mod tests {
         assert!(restored.project_manager_model().is_none());
         let model = restored.model();
         assert_eq!(model.editor.tabs.len(), 2);
+        assert_eq!(model.project.as_ref().unwrap().root, Some(roots[0]));
         assert_eq!(
             model.editor.document.as_ref().unwrap().document.line(0),
             "proxy: true"
@@ -482,6 +532,41 @@ mod tests {
             fs::read_to_string(game.join("nested/config.yml")).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn old_or_stale_session_root_falls_back_to_first_registered_root() {
+        use msstudio::session::{ProjectSessionState, SessionState};
+        let sandbox = Sandbox::new();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let other_id = repo.create("other").unwrap().id();
+        for (project, name) in [(project_id, "a"), (project_id, "b"), (other_id, "foreign")] {
+            let path = sandbox.0.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(format!("{name}.yml")), "test: 1").unwrap();
+            repo.add_root(&project, name, &path).unwrap();
+        }
+        let first = repo.open(&project_id).unwrap().roots()[0].id();
+        let foreign = repo.open(&other_id).unwrap().roots()[0].id();
+        for root in [None, Some(foreign)] {
+            let mut profile = ProjectSessionState::new(project_id);
+            profile.active_root = root;
+            profile.tree_scroll = Some([500., 200.]);
+            let state = SessionState {
+                last_project: Some(project_id),
+                projects: vec![profile],
+                ..Default::default()
+            };
+            let mut restored = Presentation::new(Localization::russian());
+            let effect = restored.load_session(state);
+            complete(&mut restored, &repo, effect);
+            let tree = restored.model().project.unwrap();
+            assert_eq!(tree.root, Some(first));
+            assert_eq!(tree.scroll, Some([0, 0]));
+            assert_eq!(tree.rows.len(), 1);
+            assert_eq!(tree.rows[0].label.as_ref(), "a.yml");
+        }
     }
 
     #[test]

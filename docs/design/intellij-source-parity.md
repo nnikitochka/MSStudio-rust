@@ -20,7 +20,7 @@
 - Порядок групп установлен в `platform/platform-impl/resources/idea/PlatformActions.xml:816–829`. Project widget слева; Git plugin добавляет VCS group (`plugins/git4idea/shared/resources/intellij.vcs.git.shared.xml:33–35`). Центр по умолчанию свободен при видимых вкладках (`FilenameToolbarWidgetAction.kt:53–60`). Между группами — 10 логических px.
 - Правая группа: Run configuration → Run, Debug, Stop, More → Search Everywhere, Settings. Run widget внедряется из `platform/execution-impl/resources/intellij.platform.execution.impl.actions.xml:231–246`. Порядок видимых controls воспроизводится. В демо нет запуска сервера, Git, индекса поиска и настроек, поэтому эти действия отображаются недоступными с русскими подсказками. Не симулировать выполнение.
 - `FrameHeader.kt:47–90` переключает Maximize/Restore по состоянию системы; `HeaderClickTransparentListener.kt:8–15` делегирует drag нативному заголовку. В Rust системные команды изолированы в window adapter, не в модели панели.
-- При малой ширине toolbar не должен перекрывать группы. Сжимаются/скрываются необязательные элементы до того, как пострадают системные controls и область перемещения.
+- При малой ширине toolbar не должен перекрывать группы. Сжимаются/скрываются необязательные элементы до того, как пострадают системные controls и область перемещения. Специфичные для MS Studio плашки сборок высотой 26 вписываются в 40px header, используют палитру Islands; активная сборка, кнопка «+», меню скрытых сборок и область перемещения остаются доступны.
 
 ## Инструментальные панели
 

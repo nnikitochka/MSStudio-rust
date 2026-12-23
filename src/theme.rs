@@ -139,6 +139,14 @@ pub(crate) mod metrics {
     pub const TOOLBAR_BUTTON_SIZE: f32 = 30.;
     pub const TITLE_BUTTON_SIZE: f32 = 40.;
     pub const TOOLBAR_GROUP_GAP: f32 = 10.;
+    pub const TOOLBAR_DRAG_MIN: f32 = 32.;
+    // Плашки сборок в пределах 40px header, c фиксированными +/overflow.
+    pub const ROOT_CHIP_HEIGHT: f32 = 26.;
+    pub const ROOT_CHIP_BUTTON_SIZE: f32 = 26.;
+    pub const ROOT_CHIP_PADDING: f32 = 8.;
+    pub const ROOT_CHIP_GAP: f32 = 4.;
+    pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
+    pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
     // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
     pub const TREE_VERTICAL_INSET: f32 = 4.;

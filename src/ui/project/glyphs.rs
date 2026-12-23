@@ -1,12 +1,17 @@
 //! Файловые пиктограммы в 16×16 логических координатах, без внешнего
 //! растрирования, текстур и логотипов IDEA/Gradle.
 
-use eframe::egui::{Painter, Pos2, Rect, Shape, Stroke, StrokeKind, vec2};
+use eframe::egui::{Painter, Pos2, Rect, Shape, Stroke, vec2};
 
 use crate::{
-    presentation::{FileKind, FolderKind, TreeItem},
+    presentation::{FileKind, TreeItem},
     theme::Palette,
 };
+
+#[cfg(test)]
+use crate::presentation::FolderKind;
+#[cfg(test)]
+use eframe::egui::StrokeKind;
 
 use super::super::widgets::color;
 
@@ -93,6 +98,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 ],
                 stroke,
             );
+            #[cfg(test)]
             match kind {
                 FolderKind::Module => {
                     let badge = bounds(9.5, 9.5, 15.5, 15.5);

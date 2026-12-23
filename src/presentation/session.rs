@@ -38,7 +38,8 @@ impl Action {
                 | Self::ResizePanel(_, _)
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
-                | Self::SetTreeScroll(_, _)
+                | Self::SetTreeScroll(_, _, _)
+                | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)
                 | Self::Escape
                 | Self::SelectTreeNode(_)

@@ -23,7 +23,10 @@ impl Workspace {
         self.restore_tree_scroll
     }
 
-    pub(crate) fn set_tree_scroll(&mut self, x: u32, y: u32) -> bool {
+    pub(crate) fn set_tree_scroll(&mut self, root: Option<ServerRootId>, x: u32, y: u32) -> bool {
+        if root != self.active_root {
+            return false;
+        }
         self.restore_tree_scroll = false;
         let offset = Some([x, y]);
         if self.tree_scroll == offset {
@@ -54,7 +57,6 @@ impl Workspace {
 
     fn selection_identity(&self, id: TreeId) -> Option<TreeSelection> {
         match id {
-            TreeId::Folder(FolderId::Live(0)) => Some(TreeSelection::ProjectRoot),
             TreeId::Folder(folder) => self
                 .folders
                 .get(&folder)
@@ -88,7 +90,8 @@ impl Workspace {
             .collect();
         Some(ProjectSessionState {
             project_id,
-            project_root_expanded: self.expanded.contains(&FolderId::Live(0)),
+            active_root: self.active_root,
+            project_root_expanded: true,
             expanded,
             selected: self
                 .selected_node
@@ -125,13 +128,13 @@ impl Workspace {
         }
         let wanted: HashSet<_> = state.expanded.iter().take(MAX_EXPANDED).collect();
         self.expanded.clear();
-        if state.project_root_expanded {
-            self.expanded.insert(FolderId::Live(0));
-        }
         for (&folder, path) in &self.folders {
             if wanted.contains(path) {
                 self.expanded.insert(folder);
             }
+        }
+        if let Some(root) = state.active_root {
+            self.select_root(root);
         }
         self.selected_node = None;
 
@@ -157,7 +160,7 @@ impl Workspace {
             .collect();
 
         let selected = match &state.selected {
-            Some(TreeSelection::ProjectRoot) => Some(TreeId::Folder(FolderId::Live(0))),
+            Some(TreeSelection::ProjectRoot) => None,
             Some(TreeSelection::Directory(source)) => self
                 .folders
                 .iter()
@@ -169,7 +172,13 @@ impl Workspace {
             self.select_node(selected);
         }
 
-        self.tree_scroll = state.tree_scroll.map(from_saved_scroll);
+        // Если сохранённый корень больше не зарегистрирован, выбираем первый
+        // доступный и не применяем его чужую прокрутку.
+        self.tree_scroll = if state.active_root.is_some() && state.active_root == self.active_root {
+            state.tree_scroll.map(from_saved_scroll)
+        } else {
+            Some([0, 0])
+        };
         self.restore_tree_scroll = self.tree_scroll.is_some();
 
         // Если файлы выросли и бюджет не позволяет открыть все вкладки, сначала
