@@ -82,6 +82,10 @@ pub(crate) struct ProjectManagerModel<'a> {
 }
 
 impl Projects {
+    pub(super) fn active_project(&self) -> Option<&Project> {
+        self.active.as_ref()
+    }
+
     fn request(&mut self, operation: ProjectOperation) -> Effect {
         if self.busy.is_some() {
             return Effect::None;
@@ -143,7 +147,7 @@ impl Presentation {
         if self.projects.visible {
             return Effect::None;
         }
-        self.search = None;
+        self.close_search();
         self.switcher = None;
         self.show_menu = false;
         self.projects.visible = true;
@@ -166,7 +170,9 @@ impl Presentation {
         if self.project_busy() {
             return Effect::None;
         }
-        if self.workspace.open_files().len() >= crate::workspace::MAX_OPEN_FILES {
+        if !self.workspace.open_files().contains(&id)
+            && self.workspace.open_files().len() >= crate::workspace::MAX_OPEN_FILES
+        {
             self.projects.notice = Some(Key::ProjectPreviewLimit);
             return Effect::Changed;
         }
@@ -246,6 +252,7 @@ impl Presentation {
         if session.busy.take().is_none() {
             return; // Результат вне активной операции не меняет рабочую область.
         }
+        let pending_caret = self.pending_caret.take();
         match completion {
             ProjectCompletion::Listed(Ok(list)) => session.list = list,
             ProjectCompletion::Opened(Ok((project, workspace))) => {
@@ -256,6 +263,8 @@ impl Presentation {
                 self.workspace = workspace;
                 self.switcher = None;
                 self.search = None;
+                self.search_worker.cancel();
+                self.reveal_caret = None;
                 self.visible[PanelId::Project.index()] = true;
                 self.restore_panels = None;
                 self.maximized_panel = None;
@@ -271,6 +280,8 @@ impl Presentation {
                 self.workspace = workspace;
                 self.switcher = None;
                 self.search = None;
+                self.search_worker.cancel();
+                self.reveal_caret = None;
                 self.visible[PanelId::Project.index()] = true;
                 self.restore_panels = None;
                 self.maximized_panel = None;
@@ -293,6 +304,8 @@ impl Presentation {
                     Some(Key::ProjectRootAdded)
                 };
                 self.search = None;
+                self.search_worker.cancel();
+                self.reveal_caret = None;
                 self.switcher = None;
                 self.visible[PanelId::Project.index()] = true;
                 self.focus = FocusTarget::Panel(PanelId::Project);
@@ -307,6 +320,11 @@ impl Presentation {
                 }
                 if self.workspace.insert_preview(id, preview) {
                     self.focus = FocusTarget::Editor;
+                    if let Some((file, line, column)) = pending_caret
+                        && file == id
+                    {
+                        self.jump_to_caret(file, line, column);
+                    }
                 } else {
                     session.notice = Some(Key::ProjectPreviewLimit);
                 }

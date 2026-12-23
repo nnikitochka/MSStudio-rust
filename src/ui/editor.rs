@@ -19,6 +19,32 @@ use super::{
     widgets::{IconButton, color, interactive, section, text, text_width},
 };
 
+// Для огромной однострочной конфигурации держим ограниченный фрагмент,
+// но после поиска он должен охватывать найденную колонку, а не только начало.
+const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
+
+fn display_start(column: usize) -> usize {
+    let index = column.saturating_sub(1);
+    if index >= MAX_VISIBLE_LINE_COLUMNS - msstudio::config_search::MAX_QUERY_CHARS {
+        index.saturating_sub(MAX_VISIBLE_LINE_COLUMNS / 2)
+    } else {
+        0
+    }
+}
+
+fn preview_slice(line: &str, start_column: usize) -> (&str, bool) {
+    let start = line
+        .char_indices()
+        .nth(start_column)
+        .map_or(line.len(), |(byte, _)| byte);
+    let remaining = &line[start..];
+    let end = remaining
+        .char_indices()
+        .nth(MAX_VISIBLE_LINE_COLUMNS)
+        .map_or(remaining.len(), |(byte, _)| byte);
+    (&remaining[..end], end < remaining.len())
+}
+
 impl Studio {
     pub(super) fn editor(
         &self,
@@ -180,9 +206,38 @@ impl Studio {
             rect,
             Layout::top_down(Align::Min),
         );
-        const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
-        ScrollArea::both()
-            .auto_shrink([false, false])
+        let cell_width = ui
+            .painter()
+            .layout_no_wrap(
+                "M".into(),
+                FontId::monospace(metrics::BODY_SIZE),
+                color(palette.editor.text),
+            )
+            .size()
+            .x;
+        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
+        if active.reveal_caret {
+            // Прямой offset работает и для строки за пределами виртуализированного
+            // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
+            let (line, column) = active.caret;
+            let y = ((line.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
+                - rect.height() * 0.4)
+                .max(0.);
+            let start = display_start(column);
+            let (source, _) = preview_slice(active.document.line(line - 1), start);
+            let galley = ui
+                .painter()
+                .layout_job(highlighted_line(source, &palette.editor));
+            let x = (51.
+                + galley
+                    .pos_from_cursor(CCursor::new(column.saturating_sub(1) - start))
+                    .left()
+                - rect.width() * 0.4)
+                .max(0.);
+            scroll = scroll.scroll_offset(vec2(x, y));
+            actions.push(Action::CaretRevealHandled(active.id));
+        }
+        scroll
             .content_margin(eframe::egui::Margin {
                 left: 0,
                 right: 0,
@@ -200,23 +255,16 @@ impl Studio {
                         .document
                         .max_line_columns()
                         .min(MAX_VISIBLE_LINE_COLUMNS);
-                    let cell_width = ui
-                        .painter()
-                        .layout_no_wrap(
-                            "M".into(),
-                            FontId::monospace(metrics::BODY_SIZE),
-                            color(palette.editor.text),
-                        )
-                        .size()
-                        .x;
                     ui.set_min_width(51. + cell_width * visible_columns as f32 + 8.);
                     for index in rows {
                         let full = active.document.line(index);
-                        let end = full
-                            .char_indices()
-                            .nth(MAX_VISIBLE_LINE_COLUMNS)
-                            .map_or(full.len(), |(i, _)| i);
-                        let source = &full[..end];
+                        let (line, column) = active.caret;
+                        let start_column = if index + 1 == line {
+                            display_start(column)
+                        } else {
+                            0
+                        };
+                        let (source, clipped_right) = preview_slice(full, start_column);
                         let galley = ui
                             .painter()
                             .layout_job(highlighted_line(source, &palette.editor));
@@ -226,7 +274,6 @@ impl Studio {
                             Sense::click(),
                         );
                         let painter = ui.painter();
-                        let (line, column) = active.caret;
                         if index + 1 == line {
                             painter.rect_filled(row, 0, color(palette.editor.current_line));
                         }
@@ -246,9 +293,22 @@ impl Studio {
                                     galley.cursor_from_pos(position - origin).index.0 + 1
                                 }
                             });
-                            actions.push(Action::SetCaret(active.id, index + 1, col));
+                            actions.push(Action::SetCaret(
+                                active.id,
+                                index + 1,
+                                start_column + col,
+                            ));
                         }
-                        if end < full.len() {
+                        if start_column != 0 {
+                            painter.text(
+                                pos2(origin.x - 4., row.center().y),
+                                Align2::RIGHT_CENTER,
+                                "…",
+                                FontId::monospace(metrics::BODY_SIZE),
+                                color(palette.editor.comment),
+                            );
+                        }
+                        if clipped_right {
                             painter.text(
                                 pos2(origin.x + galley.size().x + 4., row.center().y),
                                 Align2::LEFT_CENTER,
@@ -259,14 +319,15 @@ impl Studio {
                         }
                         if index + 1 == line
                             && editor_active
-                            && column <= source.chars().count() + 1
+                            && column > start_column
+                            && column - start_column <= source.chars().count() + 1
                         {
                             let x = if source.is_empty() {
                                 origin.x
                             } else {
                                 origin.x
                                     + galley
-                                        .pos_from_cursor(CCursor::new(column.saturating_sub(1)))
+                                        .pos_from_cursor(CCursor::new(column - start_column - 1))
                                         .left()
                             };
                             painter.line_segment(
@@ -409,5 +470,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["fun", "пример", "\"Привет\"", "// комментарий"],
         );
+    }
+
+    #[test]
+    fn search_jump_keeps_a_match_far_into_a_long_unicode_line_visible() {
+        let line = format!("{}needle{}", "Ж".repeat(20_000), "я".repeat(20_000));
+        let column = 20_001;
+        let start = display_start(column);
+        let (source, clipped_right) = preview_slice(&line, start);
+        assert!(start > 0 && clipped_right);
+        assert_eq!(source.chars().count(), MAX_VISIBLE_LINE_COLUMNS);
+        let relative = column - 1 - start;
+        let byte = source.char_indices().nth(relative).unwrap().0;
+        assert!(source[byte..].starts_with("needle"));
+        assert_eq!(display_start(31), 0);
     }
 }

@@ -246,11 +246,12 @@ impl Workspace {
 
     pub(crate) fn insert_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
         if !self.files.contains_key(&id)
-            || self.open_files.len() >= MAX_OPEN_FILES
+            || (!self.open_files.contains(&id) && self.open_files.len() >= MAX_OPEN_FILES)
             || self
                 .previews
-                .values()
-                .map(PreviewText::bytes)
+                .iter()
+                .filter(|(file, _)| **file != id)
+                .map(|(_, preview)| preview.bytes())
                 .sum::<usize>()
                 + preview.bytes()
                 > MAX_PREVIEW_BYTES

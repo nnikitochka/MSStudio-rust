@@ -15,7 +15,7 @@ mod tests;
 
 pub use repository::ProjectRepository;
 
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_ROOTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -99,28 +99,41 @@ impl Project {
     /// Открывает только поддерживаемый текстовый файл в зарегистрированной
     /// серверной папке. Текст остаётся неизменным, доступ только для чтения.
     pub fn read_text(&self, id: &ProjectFileId) -> Result<String, ProjectError> {
-        let root = self.root(&id.root_id)?;
-        let relative = id.relative_path();
-        if !safe_open::valid_relative_path(relative) {
-            return Err(ProjectError::InvalidFilePath);
-        }
-        if FileKind::from_path(relative) == FileKind::Other {
-            return Err(ProjectError::UnsupportedFileType);
-        }
-        let file = safe_open::open_regular_file(root.path(), relative)?;
-        if file.metadata()?.len() > MAX_FILE_BYTES {
-            return Err(ProjectError::FileTooLarge);
-        }
-        // Размер мог измениться между проверкой и чтением.
+        self.read_text_metered(id).0
+    }
+
+    /// Возвращает также фактически прочитанные байты, даже при ошибке текста:
+    /// вызывающий сможет ограничить весь объём чтения без обхода reader.
+    pub fn read_text_metered(&self, id: &ProjectFileId) -> (Result<String, ProjectError>, usize) {
         let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(ProjectError::FileTooLarge);
-        }
-        if bytes.contains(&0) {
-            return Err(ProjectError::InvalidText);
-        }
-        String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)
+        let read = (|| {
+            let root = self.root(&id.root_id)?;
+            let relative = id.relative_path();
+            if !safe_open::valid_relative_path(relative) {
+                return Err(ProjectError::InvalidFilePath);
+            }
+            if FileKind::from_path(relative) == FileKind::Other {
+                return Err(ProjectError::UnsupportedFileType);
+            }
+            let file = safe_open::open_regular_file(root.path(), relative)?;
+            if file.metadata()?.len() > MAX_FILE_BYTES {
+                return Err(ProjectError::FileTooLarge);
+            }
+            // Размер мог измениться между проверкой и чтением.
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(ProjectError::FileTooLarge);
+            }
+            if bytes.contains(&0) {
+                return Err(ProjectError::InvalidText);
+            }
+            Ok(())
+        })();
+        let consumed = bytes.len();
+        (
+            read.and_then(|()| String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)),
+            consumed,
+        )
     }
 
     fn root(&self, id: &ServerRootId) -> Result<&ServerRoot, ProjectError> {

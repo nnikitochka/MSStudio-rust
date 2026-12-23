@@ -169,6 +169,7 @@ pub(crate) struct EditorDocument {
     pub id: FileId,
     pub document: PreviewText,
     pub caret: (usize, usize),
+    pub reveal_caret: bool,
 }
 
 pub(crate) struct EditorModel {
@@ -384,6 +385,7 @@ impl WorkbenchModel {
                         id,
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),
+                        reveal_caret: state.reveal_caret == Some(id),
                     })
                 }),
                 empty_prompt: if project_open || demo {

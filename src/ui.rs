@@ -67,10 +67,12 @@ impl Studio {
         smoke: bool,
         empty_window: bool,
         diagnostics: bool,
-        presentation: Presentation,
+        mut presentation: Presentation,
         project_io: ProjectIo,
     ) -> Self {
         configure_theme(context, &ISLAND_DARK);
+        let wake = context.clone();
+        presentation.configure_search_wake(move || wake.request_repaint());
         Self {
             localization,
             presentation,
@@ -261,6 +263,9 @@ impl Studio {
     }
 
     fn workbench(&mut self, ui: &mut Ui) {
+        if self.presentation.poll_search() {
+            ui.ctx().request_repaint();
+        }
         if let Some(result) = self.project_io.take_completed() {
             self.presentation.complete_project(result);
             ui.ctx().request_repaint();

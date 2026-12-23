@@ -1,3 +1,5 @@
+mod content;
+
 use eframe::egui::{
     Align2, Area, Color32, Event, FontId, Frame, Id, Key, Layout, Modal, Modifiers, Order, Pos2,
     Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, style::ScrollAnimation, vec2,
@@ -46,7 +48,16 @@ impl Studio {
         let scroll_id = popup_id.with("selected");
         let width = WIDTH.min((window.width() - 2. * SAFE_AREA).max(0.));
         let position = popup_position(window, width);
-        let remaining = window.bottom() - position.y - SAFE_AREA - HEADER - FIELD - FOOTER;
+        let summary_height = model
+            .content_summary
+            .map_or(0., |_| content::SUMMARY_HEIGHT);
+        let footer = FOOTER + summary_height;
+        let row_height = if model.tab == SearchTab::Text {
+            content::ROW_HEIGHT
+        } else {
+            ROW
+        };
+        let remaining = window.bottom() - position.y - SAFE_AREA - HEADER - FIELD - footer;
         let mut actions = Vec::new();
 
         ui.ctx().memory_mut(|memory| {
@@ -71,13 +82,13 @@ impl Studio {
             .frame(Frame::NONE)
             .show(ui.ctx(), |ui| {
                 let heading = model.heading.map_or(0., |_| SECTION);
-                let body = (model.rows.len().max(1) as f32 * ROW + heading + 2. * INSET)
-                    .min(remaining.clamp(ROW, 600.));
+                let body = (model.rows.len().max(1) as f32 * row_height + heading + 2. * INSET)
+                    .min(remaining.clamp(row_height, 600.));
                 let (bounds, _) = ui.allocate_exact_size(
-                    vec2(width, HEADER + FIELD + body + FOOTER),
+                    vec2(width, HEADER + FIELD + body + footer),
                     Sense::hover(),
                 );
-                self.paint_search_frame(ui, bounds);
+                self.paint_search_frame(ui, bounds, footer);
                 self.search_tabs(ui, bounds, model.tab, &mut actions);
                 self.search_field(ui, bounds, input_id, &model, &mut actions);
                 let list = Rect::from_min_size(
@@ -85,6 +96,20 @@ impl Studio {
                     vec2(width - 2. * INSET, body - 2. * INSET),
                 );
                 self.search_results(ui, list, &model, follow_selection, &mut actions);
+                if let Some(summary) = model.content_summary {
+                    text(
+                        ui.painter(),
+                        bounds.left_bottom() + vec2(12., -FOOTER - summary_height * 0.5),
+                        Align2::LEFT_CENTER,
+                        &content::summary_text(summary, self.localization),
+                        metrics::SMALL_SIZE,
+                        if summary.partial() {
+                            self.palette.warning
+                        } else {
+                            self.palette.muted
+                        },
+                    );
+                }
 
                 text(
                     ui.painter(),
@@ -118,7 +143,7 @@ impl Studio {
         actions
     }
 
-    fn paint_search_frame(&self, ui: &Ui, bounds: Rect) {
+    fn paint_search_frame(&self, ui: &Ui, bounds: Rect, footer: f32) {
         let palette = self.palette;
         ui.painter()
             .rect_filled(bounds, metrics::ISLAND_RADIUS, color(palette.popup));
@@ -131,7 +156,7 @@ impl Studio {
         for y in [
             bounds.top() + HEADER,
             bounds.top() + HEADER + FIELD,
-            bounds.bottom() - FOOTER,
+            bounds.bottom() - footer,
         ] {
             ui.painter().hline(
                 bounds.left() + 1. ..=bounds.right() - 1.,
@@ -224,7 +249,7 @@ impl Studio {
                 .font(FontId::proportional(14.))
                 .align(Align2::LEFT_CENTER)
                 .desired_width(input.width())
-                .char_limit(256),
+                .char_limit(msstudio::config_search::MAX_QUERY_CHARS),
         );
         if edit.changed() {
             actions.push(SearchAction::EditQuery(query));
@@ -256,6 +281,11 @@ impl Studio {
             );
             return;
         }
+        let row_height = if model.tab == SearchTab::Text {
+            content::ROW_HEIGHT
+        } else {
+            ROW
+        };
         ScrollArea::vertical()
             .animated(false)
             .auto_shrink([false, false])
@@ -263,12 +293,12 @@ impl Studio {
             .show_viewport(&mut list, |ui, viewport| {
                 let heading_height = if model.heading.is_some() { SECTION } else { 0. };
                 let origin = ui.max_rect().top();
-                ui.set_height(heading_height + model.rows.len() as f32 * ROW);
+                ui.set_height(heading_height + model.rows.len() as f32 * row_height);
                 if follow_selection {
-                    let top = origin + heading_height + model.selected as f32 * ROW;
+                    let top = origin + heading_height + model.selected as f32 * row_height;
                     let clip = ui.clip_rect();
                     ui.scroll_to_rect_animation(
-                        Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), ROW)),
+                        Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), row_height)),
                         None,
                         ScrollAnimation::none(),
                     );
@@ -289,15 +319,17 @@ impl Studio {
                         self.palette.muted,
                     );
                 }
-                let first = ((viewport.min.y - heading_height).max(0.) / ROW).floor() as usize;
-                let end = (((viewport.max.y - heading_height).max(0.) / ROW).ceil() as usize + 1)
-                    .min(model.rows.len());
+                let first =
+                    ((viewport.min.y - heading_height).max(0.) / row_height).floor() as usize;
+                let end =
+                    (((viewport.max.y - heading_height).max(0.) / row_height).ceil() as usize + 1)
+                        .min(model.rows.len());
                 let first = first.min(end);
-                let top = origin + heading_height + first as f32 * ROW;
+                let top = origin + heading_height + first as f32 * row_height;
                 let rect = ui
                     .max_rect()
                     .with_min_y(top)
-                    .with_max_y(origin + heading_height + end as f32 * ROW);
+                    .with_max_y(origin + heading_height + end as f32 * row_height);
                 ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                     for (offset, row) in model.rows[first..end].iter().enumerate() {
                         let response = self.search_row(ui, row, first + offset == model.selected);
@@ -310,7 +342,13 @@ impl Studio {
     }
 
     fn search_row(&self, ui: &mut Ui, row: &SearchEntry, selected: bool) -> eframe::egui::Response {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let row_height = if row.content.is_some() {
+            content::ROW_HEIGHT
+        } else {
+            ROW
+        };
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
         let response = interactive(ui, ("search-row", row.action), rect, &row.name);
         let palette = self.palette;
         if selected || response.hovered() {
@@ -324,7 +362,12 @@ impl Studio {
                 }),
             );
         }
-        let icon_position = rect.left_center() + vec2(16., 0.);
+        let y = if row.content.is_some() {
+            rect.top() + 12.
+        } else {
+            rect.center().y
+        };
+        let icon_position = pos2(rect.left() + 16., y);
         match row.icon {
             SearchIcon::File(kind) => file_icon(ui.painter(), kind, icon_position, palette),
             SearchIcon::Command(icon) => {
@@ -332,9 +375,21 @@ impl Studio {
             }
         }
 
-        let name_position = rect.left_center() + vec2(31., 0.);
+        let name_position = pos2(rect.left() + 31., y);
+        let right = if row.content.is_some() || !row.shortcut.is_empty() {
+            rect.right() - 88.
+        } else {
+            rect.right() - 8.
+        };
+        let name_painter = ui.painter().with_clip_rect(
+            Rect::from_min_max(
+                pos2(name_position.x, rect.top()),
+                pos2(right.max(name_position.x), rect.bottom()),
+            )
+            .intersect(ui.clip_rect()),
+        );
         text(
-            ui.painter(),
+            &name_painter,
             name_position,
             Align2::LEFT_CENTER,
             &row.name,
@@ -342,26 +397,38 @@ impl Studio {
             palette.primary,
         );
         if !row.directory.is_empty() {
-            let name_width = text_width(ui.painter(), &row.name, metrics::BODY_SIZE);
+            let name_width = text_width(&name_painter, &row.name, metrics::BODY_SIZE);
             text(
-                ui.painter(),
+                &name_painter,
                 name_position + vec2(name_width + 10., 0.),
                 Align2::LEFT_CENTER,
                 &row.directory.join("/"),
                 metrics::SMALL_SIZE,
                 palette.muted,
             );
-        } else if !row.shortcut.is_empty() {
-            text(
-                ui.painter(),
-                rect.right_center() - vec2(10., 0.),
-                Align2::RIGHT_CENTER,
-                row.shortcut,
-                metrics::SMALL_SIZE,
-                palette.muted,
-            );
         }
-        response
+        if let Some(found) = &row.content {
+            content::paint_match(ui, rect, found, palette);
+            response.on_hover_text(format!(
+                "{}/{}:{}:{}",
+                row.directory.join("/"),
+                row.name,
+                found.line,
+                found.column
+            ))
+        } else {
+            if !row.shortcut.is_empty() {
+                text(
+                    ui.painter(),
+                    rect.right_center() - vec2(10., 0.),
+                    Align2::RIGHT_CENTER,
+                    row.shortcut,
+                    metrics::SMALL_SIZE,
+                    palette.muted,
+                );
+            }
+            response
+        }
     }
 }
 

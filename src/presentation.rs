@@ -5,11 +5,14 @@ mod panels;
 mod projects;
 mod search;
 
+use msstudio::config_search::SearchWorker;
 pub(crate) use panels::*;
 pub(crate) use projects::{
     ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
 };
-pub(crate) use search::{SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab};
+pub(crate) use search::{
+    ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
+};
 
 use crate::localization::Localization;
 use search::SearchSession;
@@ -119,6 +122,8 @@ pub(crate) enum Action {
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     OpenFile(FileId),
+    OpenFileAt(FileId, usize, usize),
+    CaretRevealHandled(FileId),
     ManageProjects,
     DismissProjectNotice,
     OpenSearch,
@@ -155,6 +160,10 @@ pub(crate) struct Presentation {
     show_menu: bool,
     switcher: Option<SwitchTarget>,
     search: Option<SearchSession>,
+    search_worker: SearchWorker,
+    // Координаты ожидают успешного чтения файла; раскрытие редактора — одноразовое UI-намерение.
+    pending_caret: Option<(FileId, usize, usize)>,
+    reveal_caret: Option<FileId>,
     localization: Localization,
 }
 
@@ -179,6 +188,9 @@ impl Presentation {
             show_menu: false,
             switcher: None,
             search: None,
+            search_worker: SearchWorker::new(|| {}),
+            pending_caret: None,
+            reveal_caret: None,
             localization,
         }
     }
@@ -204,14 +216,39 @@ impl Presentation {
         self.search.as_ref().map(SearchSession::model)
     }
 
+    pub(crate) fn configure_search_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.search_worker = SearchWorker::new(wake);
+    }
+
+    pub(crate) fn poll_search(&mut self) -> bool {
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        self.search_worker
+            .take_completion()
+            .is_some_and(|completion| search.complete_content(completion, &self.workspace))
+    }
+
+    fn close_search(&mut self) -> bool {
+        let closed = self.search.take().is_some();
+        if closed {
+            self.search_worker.cancel();
+        }
+        closed
+    }
+
     pub(crate) fn dispatch_search(&mut self, action: SearchAction) -> Effect {
         let Some(search) = &mut self.search else {
             return Effect::None;
         };
+        let query_changed = matches!(
+            &action,
+            SearchAction::EditQuery(_) | SearchAction::SetTab(_) | SearchAction::MoveTab { .. }
+        );
         let changed = match action {
-            SearchAction::EditQuery(query) => search.set_query(query),
-            SearchAction::SetTab(tab) => search.set_tab(tab),
-            SearchAction::MoveTab { forward } => search.change_tab(forward),
+            SearchAction::EditQuery(query) => search.set_query(query, &self.workspace),
+            SearchAction::SetTab(tab) => search.set_tab(tab, &self.workspace),
+            SearchAction::MoveTab { forward } => search.change_tab(forward, &self.workspace),
             SearchAction::MoveSelection { forward } => search.move_selection(forward),
             SearchAction::Confirm => {
                 let Some(action) = search.selected() else {
@@ -223,8 +260,21 @@ impl Presentation {
                 return self.activate_search_result(action);
             }
             SearchAction::Choose(_) => false,
-            SearchAction::Dismiss => self.search.take().is_some(),
+            SearchAction::Dismiss => {
+                return if self.close_search() {
+                    Effect::Changed
+                } else {
+                    Effect::None
+                };
+            }
         };
+        if changed && query_changed {
+            search.restart_content(
+                &mut self.search_worker,
+                self.projects.active_project(),
+                &self.workspace,
+            );
+        }
         if changed {
             Effect::Changed
         } else {
@@ -233,10 +283,43 @@ impl Presentation {
     }
 
     fn activate_search_result(&mut self, action: Action) -> Effect {
-        self.search = None;
+        self.close_search();
         match self.dispatch(action) {
             Effect::None => Effect::Changed,
             effect => effect,
+        }
+    }
+
+    fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
+        self.pending_caret = None;
+        self.reveal_caret = None;
+        if self
+            .workspace
+            .file(file)
+            .is_some_and(|meta| meta.source.is_some())
+        {
+            // Результат поиска получен из актуального файла, а открытая ранее
+            // вкладка могла содержать старый preview. Перечитываем перед переходом.
+            let effect = self.request_file(file);
+            if matches!(&effect, Effect::Project(ProjectOperation::ReadFile { .. })) {
+                self.pending_caret = Some((file, line, column));
+            }
+            return effect;
+        }
+        if self.workspace.has_preview(file) {
+            self.workspace.open(file);
+            self.set_focus(FocusTarget::Editor);
+            self.jump_to_caret(file, line, column);
+            Effect::Changed
+        } else {
+            Effect::None
+        }
+    }
+
+    fn jump_to_caret(&mut self, file: FileId, line: usize, column: usize) {
+        if self.workspace.active_file() == Some(file) {
+            self.workspace.set_caret(file, line, column);
+            self.reveal_caret = Some(file);
         }
     }
 
@@ -472,7 +555,7 @@ impl Presentation {
             }
             Action::CloseMenu => std::mem::take(&mut self.show_menu),
             Action::Escape => {
-                if self.switcher.take().is_some() {
+                if self.close_search() || self.switcher.take().is_some() {
                     true
                 } else if self.show_menu {
                     self.show_menu = false;
@@ -499,6 +582,15 @@ impl Presentation {
                 true
             }
             Action::OpenFile(file) => return self.open_file(file),
+            Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
+            Action::CaretRevealHandled(file) => {
+                if self.reveal_caret == Some(file) {
+                    self.reveal_caret = None;
+                    true
+                } else {
+                    false
+                }
+            }
             Action::ManageProjects => return self.open_project_manager(),
             Action::DismissProjectNotice => return self.dismiss_project_notice(),
             Action::OpenSearch if self.can_open_search() => {
