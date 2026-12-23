@@ -254,7 +254,8 @@ impl SyntaxStatus {
             match diagnostic.kind {
                 SyntaxDiagnosticKind::Syntax
                 | SyntaxDiagnosticKind::DuplicateKey
-                | SyntaxDiagnosticKind::UnknownAlias => status.errors += 1,
+                | SyntaxDiagnosticKind::UnknownAlias
+                | SyntaxDiagnosticKind::InvalidUnicodeEscape => status.errors += 1,
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
             }

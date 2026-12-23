@@ -63,6 +63,8 @@ pub(crate) struct EditorPalette {
     pub function: u32,
     pub yaml_comment: u32,
     pub yaml_reference: u32,
+    pub properties_separator: u32,
+    pub properties_invalid_escape: u32,
     pub error: u32,
 }
 
@@ -126,6 +128,9 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         // YAML Darcula → IslandSchemeDark token inheritance.
         yaml_comment: 0x5f826b,
         yaml_reference: 0xe8bf6a,
+        // Properties: прямое наследование цветов Darcula и Islands Dark.
+        properties_separator: 0x808080,
+        properties_invalid_escape: 0xf75464,
         error: 0xfa6675,
     },
 };

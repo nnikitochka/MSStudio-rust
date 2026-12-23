@@ -7,7 +7,9 @@ use eframe::egui::{
     text::{CCursor, LayoutJob, TextFormat},
     vec2,
 };
-use msstudio::{toml::TomlHighlightKind, yaml::YamlHighlightKind};
+use msstudio::{
+    properties::PropertiesHighlightKind, toml::TomlHighlightKind, yaml::YamlHighlightKind,
+};
 
 use crate::{
     localization::Key,
@@ -60,6 +62,30 @@ fn toml_text_format(kind: TomlHighlightKind, palette: &EditorPalette) -> TextFor
     }
 }
 
+fn properties_text_format(kind: PropertiesHighlightKind, palette: &EditorPalette) -> TextFormat {
+    use PropertiesHighlightKind::*;
+    let rgb = match kind {
+        Key => palette.keyword,
+        Value => palette.string,
+        Comment => palette.comment,
+        Separator => palette.properties_separator,
+        Escape => palette.text,
+        InvalidEscape => palette.properties_invalid_escape,
+    };
+    TextFormat {
+        color: color(rgb),
+        // Валидатор сообщает первую ошибку, а остальные неверные escape
+        // остаются визуально различимыми без дополнительных диагностик.
+        underline: if kind == InvalidEscape {
+            Stroke::new(1., color(palette.error))
+        } else {
+            Stroke::NONE
+        },
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        ..Default::default()
+    }
+}
+
 fn plain_format(palette: &EditorPalette) -> TextFormat {
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -91,6 +117,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| toml_text_format(token.kind, palette),
+        ),
+        SyntaxAnalysis::Properties(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| properties_text_format(token.kind, palette),
         ),
     }
 }
@@ -163,12 +197,16 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
         (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
         (_, UnknownAlias) => Key::YamlUnknownAlias,
+        (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
         (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
         (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
         (SyntaxFormat::Toml, Syntax) => Key::TomlSyntaxError,
         (SyntaxFormat::Toml, DuplicateKey) => Key::TomlKeyRepeated,
         (SyntaxFormat::Toml, ResourceLimit) => Key::TomlResourceLimit,
         (SyntaxFormat::Toml, Unavailable) => Key::TomlUnavailable,
+        (SyntaxFormat::Properties, Syntax | DuplicateKey) => Key::PropertiesSyntaxError,
+        (SyntaxFormat::Properties, ResourceLimit) => Key::PropertiesResourceLimit,
+        (SyntaxFormat::Properties, Unavailable) => Key::PropertiesUnavailable,
     }
 }
 
@@ -203,6 +241,7 @@ impl Studio {
             .text(match format {
                 SyntaxFormat::Yaml => Key::YamlErrorLocation,
                 SyntaxFormat::Toml => Key::TomlErrorLocation,
+                SyntaxFormat::Properties => Key::PropertiesErrorLocation,
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())
@@ -434,5 +473,45 @@ mod tests {
             job.sections[2].format.color,
             color(ISLAND_DARK.editor.string)
         );
+    }
+
+    #[test]
+    fn properties_text_attributes_match_islands_dark_and_darcula_parent() {
+        use PropertiesHighlightKind::*;
+        for (role, rgb) in [
+            (Key, 0xcf8e6d),
+            (Value, 0x6aab73),
+            (Comment, 0x7a7e85),
+            (Separator, 0x808080),
+            (Escape, 0xbcbec4),
+            (InvalidEscape, 0xf75464),
+        ] {
+            let format = properties_text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert!(!format.italics, "{role:?}");
+            let invalid = role == InvalidEscape;
+            assert_eq!(format.underline.width > 0., invalid, "{role:?}");
+            if invalid {
+                assert_eq!(format.underline.color, color(ISLAND_DARK.editor.error));
+            }
+        }
+    }
+
+    #[test]
+    fn properties_fragment_keeps_unicode_and_highlights_escape_ranges() {
+        let source = "motd=Привет🚀\\u0041";
+        let document =
+            PreviewText::for_path(source.into(), std::path::Path::new("server.PROPERTIES"));
+        let start = source.find('П').unwrap();
+        let fragment = &source[start..];
+        let analysis = document.analysis().unwrap();
+        let job = layout_fragment(analysis, fragment, start, &ISLAND_DARK.editor);
+        assert_eq!(job.text, fragment);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(
+            job.sections[0].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+        assert_eq!(job.sections[1].format.color, color(ISLAND_DARK.editor.text));
     }
 }

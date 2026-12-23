@@ -135,6 +135,16 @@ keys! {
     TomlStatusErrors => "status_bar.editor.toml.errors",
     TomlStatusPartial => "status_bar.editor.toml.partial",
     TomlStatusPartialErrors => "status_bar.editor.toml.partial_errors",
+    PropertiesUnicodeEscapeError => "workspace.editor.properties.error.unicode_escape",
+    PropertiesSyntaxError => "workspace.editor.properties.error.syntax",
+    PropertiesResourceLimit => "workspace.editor.properties.warning.limit",
+    PropertiesUnavailable => "workspace.editor.properties.warning.unavailable",
+    PropertiesErrorLocation => "workspace.editor.properties.error.location",
+    PropertiesStatusExplanation => "status_bar.editor.properties.explanation",
+    PropertiesStatusOk => "status_bar.editor.properties.valid",
+    PropertiesStatusErrors => "status_bar.editor.properties.errors",
+    PropertiesStatusPartial => "status_bar.editor.properties.partial",
+    PropertiesStatusPartialErrors => "status_bar.editor.properties.partial_errors",
     EditorEmpty => "workspace.editor.empty_prompt",
     EditorEmptyShortcut => "workspace.editor.empty_shortcut",
     CloseEditorTab => "workspace.editor.tab.close",
@@ -236,6 +246,16 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn russian_catalog_remains_a_valid_java_properties_document() {
+        let analysis = msstudio::properties::analyze(RU);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+    }
 
     #[test]
     fn russian_catalog_defines_every_key_once() {

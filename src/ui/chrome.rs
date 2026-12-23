@@ -627,6 +627,15 @@ impl Studio {
                         Key::TomlResourceLimit,
                         Key::TomlUnavailable,
                     ),
+                    SyntaxFormat::Properties => (
+                        Key::PropertiesStatusOk,
+                        Key::PropertiesStatusErrors,
+                        Key::PropertiesStatusPartial,
+                        Key::PropertiesStatusPartialErrors,
+                        Key::PropertiesStatusExplanation,
+                        Key::PropertiesResourceLimit,
+                        Key::PropertiesUnavailable,
+                    ),
                 };
             let key = match (syntax.errors > 0, partial) {
                 (false, false) => ok,

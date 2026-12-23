@@ -520,6 +520,7 @@ mod tests {
         fs::write(root.join("good.YML"), good).unwrap();
         fs::write(root.join("broken.yaml"), broken).unwrap();
         fs::write(root.join("server.properties"), "port=25565\n").unwrap();
+        fs::write(root.join("server.json"), "{}\n").unwrap();
         let repo = ProjectRepository::new(sandbox.0.join("metadata"));
         let project_id = repo.create("test").unwrap().id();
         repo.add_root(&project_id, "root", &root).unwrap();
@@ -540,10 +541,11 @@ mod tests {
                 })
                 .unwrap()
         };
-        let (good_id, broken_id, properties_id) = (
+        let (good_id, broken_id, properties_id, json_id) = (
             file("good.YML"),
             file("broken.yaml"),
             file("server.properties"),
+            file("server.json"),
         );
 
         action(&mut state, &repo, Action::OpenFile(good_id));
@@ -572,6 +574,10 @@ mod tests {
         );
         assert_eq!(state.model().status.syntax.unwrap().errors, 1);
         action(&mut state, &repo, Action::OpenFile(properties_id));
+        let status = state.model().status.syntax.unwrap();
+        assert_eq!(status.format, SyntaxFormat::Properties);
+        assert_eq!(status.errors, 0);
+        action(&mut state, &repo, Action::OpenFile(json_id));
         assert!(state.model().status.syntax.is_none());
         assert!(
             state
@@ -610,7 +616,7 @@ mod tests {
             fs::read_to_string(root.join("broken.yaml")).unwrap(),
             broken
         );
-        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 4);
     }
 
     #[cfg(target_os = "linux")]
@@ -677,6 +683,68 @@ mod tests {
         assert_eq!(
             doc.first_error().unwrap().kind,
             SyntaxDiagnosticKind::DuplicateKey
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn properties_analysis_is_revision_bound_and_never_rewrites_java_values() {
+        let initial = "name=Привет🚀\nname=\\q\n";
+        let target_name = "server.PROPERTIES";
+        let mut f = EditingFixture::for_file(target_name, initial);
+        let target = f.root.join(target_name);
+        let now = std::time::Instant::now();
+        let document = f.state.model().editor.document.unwrap().document;
+        let Some(SyntaxAnalysis::Properties(properties)) = document.analysis() else {
+            panic!("Properties expected");
+        };
+        assert!(!properties.highlights.is_empty());
+        assert!(properties.diagnostics.is_empty());
+        assert!(document.bytes() > PreviewText::new(initial.into()).bytes());
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.format, SyntaxFormat::Properties);
+        assert_eq!(status.errors, 0);
+
+        let invalid = "motd=Привет🚀\\uG123\n";
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let stale = f.state.next_save(now, false).0.unwrap();
+        let valid = "motd=Привет🚀\\u0041\n";
+        assert!(f.state.update_text(f.file, valid.into(), now));
+        f.save(stale).unwrap();
+        let current = f.state.model();
+        let preview = current.editor.document.unwrap().document;
+        assert_eq!(&*preview.text, valid);
+        assert!(preview.analysis().is_none());
+        assert!(current.status.syntax.is_none());
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), valid);
+
+        // Даже ошибочный Unicode сохраняется байт-в-байт, без исправления.
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.errors, 1);
+        let error = status.first_error.unwrap();
+        assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidUnicodeEscape);
+        assert_eq!((error.line, error.column), (1, 13));
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), invalid);
+
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(f.state.session_snapshot(Default::default()));
+        complete(&mut restored, &f.repo, effect);
+        let doc = restored.model().editor.document.unwrap().document;
+        assert_eq!(&*doc.text, invalid);
+        assert_eq!(doc.analysis().unwrap().format(), SyntaxFormat::Properties);
+        assert_eq!(
+            doc.first_error().unwrap().kind,
+            SyntaxDiagnosticKind::InvalidUnicodeEscape
         );
     }
 
