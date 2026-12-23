@@ -72,7 +72,7 @@ impl Studio {
                 pos2(rect.left() + 12., y),
                 Align2::LEFT_TOP,
                 line,
-                FontId::monospace(metrics::SMALL_SIZE),
+                FontId::monospace(metrics::BODY_SIZE),
                 color(rgb),
             );
             y += metrics::EDITOR_LINE_HEIGHT;

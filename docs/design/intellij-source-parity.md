@@ -11,7 +11,7 @@
 | Stripe hit target 37×40; видимое заполнение 30×30: top/bottom 5, для left stripe left 5/right 2, для right наоборот | Тема `StripeToolbar.Button`; `platform/platform-impl/src/com/intellij/openapi/wm/impl/SquareStripeButtonLook.kt:62–108` | Отдельный hit-test и paint rect. Цветовое состояние не зависит от того, только ли панель видима. |
 | Sidebar фокусная панель — SELECTED (синий #3871E1, белая иконка); видимая, но не фокусная — PUSHED (toolbar pressed overlay white #29); скрытая — NORMAL/hover overlay white #17; tree hover white #10 | `SquareStripeButtonLook.kt:73–98,105–109`; theme ActionButton/ToolWindow colors | Активность и видимость разные поля модели. Цвета overlays скомпозированы на соответствующих поверхностях. |
 | Нормальный хедер 40, toolbar button 30×30; системная TitlePane.Button 40×40; icon ≈20, radius 6 | `platform/platform-impl/src/com/intellij/openapi/wm/impl/customFrameDecorations/header/CustomHeader.kt`; `ManyIslandsDark.theme.json` | Нативные системные controls имеют собственные размеры и restore icon. |
-| Tab pill, radius около 6, высота normal 28, padding 4; строка дерева normal 24, UI font 13, editor mono 13 | `IslandsTabPainter.kt:167–192`, `IslandsUICustomization.kt`, theme | Сохранена плотность и прямоугольная геометрия. Используются Inter Regular, Inter Bold и JetBrains Mono Regular из референса (SIL OFL 1.1, три неизменённых файла, лицензия в assets/fonts/OFL.txt). Нативный растеризатор egui и собственные глифы всё равно могут отличаться от JBR. |
+| Tab pill, radius около 6, высота normal 28, padding 4; строка дерева normal 24, UI font 13, editor mono 13 | `IslandsTabPainter.kt:167–192`, `IslandsUICustomization.kt`, theme | Сохранена плотность и прямоугольная геометрия. Используются Inter Regular, Inter Bold и JetBrains Mono Regular из референса (SIL OFL 1.1, три неизменённых файла, лицензия в assets/fonts/OFL.txt). Нативный растеризатор egui и системный fallback могут отличаться от JBR. |
 
 Ширина stripe соответствует кнопке 37 и прозрачной границе 1. Внешняя native resize-зона frameless окна 4 логических px имеет приоритет над clipping системных кнопок, заголовком и боковыми hit targets. Это адаптация к egui/Winit, а не копирование AWT.
 
@@ -29,6 +29,12 @@
 - Header click активирует содержимое, double-click maximizes/restores docked panel вдоль её оси: `ToolWindowHeader.kt:203–248`, `ToolWindowPane.kt:448–455,545–558`. Максимизация tool window ограничена splitter min/max и не разворачивает всё нативное окно; исходная пропорция возвращается при восстановлении.
 - `ToolWindowPane.kt:167–222`: визуально нет линии разделителя, есть зона перетаскивания 6 логических px, минимальное значение splitter — 30. `WindowInfoImpl.kt`: weight, не pixel width; bottom default 0.33, left reference 0.25. При обычном (non-widescreen) режиме нижний Terminal занимает ширину между рейлами. В Rust ratios нормализованы в базисные пункты; геометрия вычисляется только представлением, ограничивается viewport и не перезаписывает saved weight от одного изменения размера окна.
 - Другие plugin-specific tool windows не отвязываются от реального product функционала.
+
+## Типографика
+
+- `IntUiBridgeText.kt` (`retrieveDefaultTextStyle`, `retrieveEditorTextStyle`) указывает Inter 13 для UI и JetBrains Mono 13 для редактора; `FontPreferences.java` выбирает JetBrains Mono на JetBrains Runtime. Используем те же файлы из ресурсов Jewel и сохраняем существующие интервалы и размеры вспомогательных элементов.
+- `TerminalFontSettingsService.kt` (`noStateLoaded`) наследует шрифт консоли, а `AbstractColorsScheme.java` по умолчанию связывает настройки консоли с редактором. В MS Studio текст вывода терминала также использует JetBrains Mono 13.
+- Отсутствующие глифы, в том числе эмодзи, дополняет установленный в ОС шрифт через eframe, не смена основных семейств. Java/JBR и egui используют разные растеризаторы, поэтому форма, цвет и покрытие составных эмодзи могут различаться.
 
 ## Дерево и вкладки
 
