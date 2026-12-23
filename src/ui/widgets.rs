@@ -15,7 +15,36 @@ pub(super) fn color(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    // Two unmodified OFL fonts from the reference; copyright and license in assets/fonts/OFL.txt.
+    for (name, family, bytes) in [
+        (
+            "inter-reference",
+            egui::FontFamily::Proportional,
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf").as_slice(),
+        ),
+        (
+            "jetbrains-mono-reference",
+            egui::FontFamily::Monospace,
+            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+        ),
+    ] {
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.to_owned());
+    }
+    fonts
+}
+
 pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
+    context.set_fonts(font_definitions());
     context.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = color(palette.island);
@@ -207,4 +236,38 @@ pub(super) fn control_action(
         .show(ui, id, rect, label, palette)
         .clicked()
         .then_some(control.action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_fonts_are_primary_and_support_russian() {
+        let definitions = font_definitions();
+        assert_eq!(
+            definitions.families[&egui::FontFamily::Proportional][0],
+            "inter-reference"
+        );
+        assert_eq!(
+            definitions.families[&egui::FontFamily::Monospace][0],
+            "jetbrains-mono-reference"
+        );
+        let context = egui::Context::default();
+        context.set_fonts(definitions);
+        context
+            .run_ui(egui::RawInput::default(), |ui| {
+                let alphabet =
+                    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+                assert!(
+                    ui.ctx()
+                        .fonts_mut(|fonts| fonts.has_glyphs(&FontId::proportional(13.), alphabet))
+                );
+                assert!(
+                    ui.ctx()
+                        .fonts_mut(|fonts| fonts.has_glyphs(&FontId::monospace(13.), alphabet))
+                );
+            })
+            .drop_without_applying_deltas();
+    }
 }
