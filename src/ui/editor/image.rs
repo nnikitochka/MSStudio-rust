@@ -1,6 +1,7 @@
 //! Просмотр растра: единственная текстура текущей вкладки, без файлового I/O.
 use std::{
     cell::Cell,
+    collections::HashMap,
     sync::{Arc, Weak},
 };
 
@@ -10,24 +11,42 @@ use eframe::egui::{
 };
 use msstudio::image_preview::ImagePreview;
 
-use crate::{localization::Key, presentation::EditorImage, theme::metrics};
+use crate::{localization::Key, presentation::EditorImage, theme::metrics, workspace::FileId};
 
 use super::super::{
-    Studio,
+    Studio, scroll,
     widgets::{color, section},
 };
 
 #[derive(Default)]
 pub(in crate::ui) struct ImageTextureCache {
     active: Option<ImageTexture>,
+    // Масштаб и точное смещение принадлежат открытой вкладке, а не
+    // текстуре видеокарты или временному результату декодирования.
+    views: HashMap<(u64, FileId), ImageViewState>,
+}
+
+struct ImageViewState {
+    zoom: Cell<ZoomMode>,
+    pan: Cell<Vec2>,
+}
+
+impl Default for ImageViewState {
+    fn default() -> Self {
+        Self {
+            zoom: Cell::new(ZoomMode::Fit),
+            pan: Cell::new(Vec2::ZERO),
+        }
+    }
 }
 
 struct ImageTexture {
+    owner: (u64, FileId),
     // Слабая ссылка не удерживает декодированный буфер после закрытия вкладки.
     source: Weak<ImagePreview>,
     handle: Option<TextureHandle>,
     transparent: bool,
-    zoom: Cell<ZoomMode>,
+    restore_pan: Cell<bool>,
     rendered_image: Cell<Option<Rect>>,
 }
 
@@ -38,20 +57,44 @@ enum ZoomMode {
 }
 
 impl ImageTextureCache {
-    pub(in crate::ui) fn sync(&mut self, ctx: &Context, model: Option<&EditorImage>) {
-        let Some(data) = model.and_then(|image| image.data.as_ref()) else {
-            self.active = None;
+    pub(in crate::ui) fn sync(
+        &mut self,
+        ctx: &Context,
+        epoch: u64,
+        model: Option<&EditorImage>,
+        is_open: impl Fn(FileId) -> bool,
+    ) {
+        self.views.retain(|&(owner_epoch, file), _| {
+            let retain = owner_epoch == epoch && is_open(file);
+            if !retain {
+                // Закрытая вкладка не оставляет ни собственного масштаба,
+                // ни старой прокрутки при повторном открытии того же файла.
+                ctx.data_mut(|data| {
+                    data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
+                        "image-view-scroll",
+                        (owner_epoch, file),
+                    ))
+                });
+            }
+            retain
+        });
+        let Some((model, data)) =
+            model.and_then(|image| image.data.as_ref().map(|data| (image, data)))
+        else {
+            self.release_active(ctx);
             return;
         };
+        let owner = (model.epoch, model.id);
+        self.views.entry(owner).or_default();
         let source = Arc::downgrade(data);
         if self
             .active
             .as_ref()
-            .is_some_and(|texture| texture.source.ptr_eq(&source))
+            .is_some_and(|texture| texture.owner == owner && texture.source.ptr_eq(&source))
         {
             return;
         }
-        self.active = None;
+        self.release_active(ctx);
         let size = [data.width as usize, data.height as usize];
         let limit = ctx.input(|input| input.max_texture_side);
         let handle = (size[0] <= limit && size[1] <= limit).then(|| {
@@ -66,6 +109,7 @@ impl ImageTextureCache {
             )
         });
         self.active = Some(ImageTexture {
+            owner,
             source,
             handle,
             transparent: data
@@ -74,9 +118,22 @@ impl ImageTextureCache {
                 .0
                 .iter()
                 .any(|pixel| pixel[3] != 255),
-            zoom: Cell::new(ZoomMode::Fit),
+            restore_pan: Cell::new(true),
             rendered_image: Cell::new(None),
         });
+    }
+
+    fn release_active(&mut self, ctx: &Context) {
+        if let Some(texture) = self.active.take() {
+            // Сохранённое положение уже в views. Старая инерция и GPU-текстура
+            // не должны переживать переключение активного изображения.
+            ctx.data_mut(|data| {
+                data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
+                    "image-view-scroll",
+                    texture.owner,
+                ))
+            });
+        }
     }
 }
 
@@ -85,6 +142,9 @@ impl Studio {
         let Some((data, texture)) = model.data.as_ref().zip(self.image_texture.active.as_ref())
         else {
             self.image_message(ui, body, model.notice);
+            return;
+        };
+        let Some(view_state) = self.image_texture.views.get(&(model.epoch, model.id)) else {
             return;
         };
         let Some(handle) = texture.handle.as_ref() else {
@@ -106,15 +166,18 @@ impl Studio {
             (ZoomMode::Scale(1.), Key::ImageActualSize),
         ] {
             let response = controls.add(
-                Button::new(self.localization.text(label)).selected(texture.zoom.get() == mode),
+                Button::new(self.localization.text(label)).selected(view_state.zoom.get() == mode),
             );
             if response.clicked() {
-                texture.zoom.set(mode);
+                view_state.zoom.set(mode);
+                if mode == ZoomMode::Fit {
+                    view_state.pan.set(Vec2::ZERO);
+                }
                 reset = true;
             }
             controls.add_space(6.);
         }
-        if let ZoomMode::Scale(scale) = texture.zoom.get()
+        if let ZoomMode::Scale(scale) = view_state.zoom.get()
             && scale != 1.
         {
             controls.label(format!("{:.0} %", scale * 100.));
@@ -127,45 +190,81 @@ impl Studio {
         // 100 % — один пиксель растра на физический пиксель дисплея.
         let original = vec2(data.width as f32, data.height as f32) / ui.ctx().pixels_per_point();
         let fit = fit_scale(original, canvas.size());
+        if ui.is_enabled()
+            && texture.restore_pan.get()
+            && let ZoomMode::Scale(scale) = view_state.zoom.get()
+        {
+            view_state
+                .zoom
+                .set(ZoomMode::Scale(zoomed_scale(scale, fit, 1.)));
+        }
         let mut target_offset = None;
         if let Some((pointer, factor)) = ctrl_wheel(ui, body) {
-            let current = match texture.zoom.get() {
+            let current = match view_state.zoom.get() {
                 ZoomMode::Fit => fit,
                 ZoomMode::Scale(scale) => scale,
             };
             let scale = zoomed_scale(current, fit, factor);
             if scale != current {
-                let old = texture
-                    .rendered_image
-                    .get()
-                    .unwrap_or_else(|| Rect::from_center_size(canvas.center(), original * current));
+                let old = texture.rendered_image.get().unwrap_or_else(|| {
+                    let scaled = original * current;
+                    let center = match view_state.zoom.get() {
+                        ZoomMode::Fit => canvas.center(),
+                        ZoomMode::Scale(_) => {
+                            body.min + image_extent(scaled, body.size()) * 0.5
+                                - view_state.pan.get()
+                        }
+                    };
+                    Rect::from_center_size(center, scaled)
+                });
                 target_offset = Some(anchored_offset(old, pointer, body, original * scale));
-                texture.zoom.set(ZoomMode::Scale(scale));
+                view_state.zoom.set(ZoomMode::Scale(scale));
                 ui.ctx().request_repaint(); // Обновить подпись масштаба один раз.
             }
         }
-        if let ZoomMode::Scale(scale) = texture.zoom.get() {
+        if let ZoomMode::Scale(scale) = view_state.zoom.get() {
             let scaled = original * scale;
             let extent = image_extent(scaled, body.size());
             if reset && target_offset.is_none() {
                 target_offset = Some(((extent - body.size()) / 2.).max(Vec2::ZERO));
             }
-            let mut view = section(ui, "image-view-scroll", body, Layout::top_down(Align::Min));
-            let mut scroll = ScrollArea::both()
-                .id_salt((model.epoch, model.id, "image-manual-zoom"))
-                .auto_shrink([false, false]);
-            if let Some(offset) = target_offset {
+            let enabled = ui.is_enabled();
+            let (mut view, mut scroll) = scroll::section(
+                ui,
+                "image-view-scroll",
+                (model.epoch, model.id),
+                body,
+                Layout::top_down(Align::Min),
+                ScrollArea::both().auto_shrink([false, false]),
+                Some(view_state.pan.get()),
+            );
+            let restore = if enabled {
+                texture.restore_pan.replace(false)
+            } else {
+                texture.restore_pan.get()
+            };
+            if let Some(offset) = target_offset.or_else(|| restore.then(|| view_state.pan.get())) {
                 scroll = scroll.scroll_offset(offset);
             }
-            scroll.show(&mut view, |ui| {
+            let output = scroll.show(&mut view, |ui| {
                 let (outer, _) = ui.allocate_exact_size(extent, Sense::hover());
                 let image = Rect::from_center_size(outer.center(), scaled);
-                texture.rendered_image.set(Some(image));
+                if enabled {
+                    texture.rendered_image.set(Some(image));
+                }
                 paint_image(ui.painter(), handle, image, texture.transparent);
             });
+            if enabled {
+                // ScrollArea ограничивает ранее сохранённое смещение текущими
+                // размерами (в том числе после повторного чтения файла).
+                view_state.pan.set(output.state.clamped_offset());
+            }
         } else {
             let image = Rect::from_center_size(canvas.center(), original * fit);
-            texture.rendered_image.set(Some(image));
+            if ui.is_enabled() {
+                texture.rendered_image.set(Some(image));
+                texture.restore_pan.set(false);
+            }
             let painter = ui.painter().with_clip_rect(body);
             paint_image(&painter, handle, image, texture.transparent);
         }
@@ -318,56 +417,62 @@ mod tests {
         };
         let body = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
         let pointer = pos2(250., 200.);
-        let frame =
-            |studio: &mut Studio, pointer: Pos2, wheel: Option<(f32, bool)>, disabled: bool| {
-                let mut events = vec![Event::PointerMoved(pointer)];
-                let modifiers = Modifiers {
-                    ctrl: wheel.is_some_and(|(_, ctrl)| ctrl),
-                    command: wheel.is_some_and(|(_, ctrl)| ctrl),
-                    ..Default::default()
-                };
-                events.insert(0, Event::ModifiersChanged(modifiers));
-                if let Some((delta, _)) = wheel {
-                    events.push(Event::MouseWheel {
-                        unit: MouseWheelUnit::Line,
-                        delta: vec2(0., delta),
-                        phase: TouchPhase::Move,
-                        source: MouseWheelSource::Wheel,
-                        modifiers,
-                    });
-                }
-                let mut remains = false;
-                context
-                    .run_ui(
-                        RawInput {
-                            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 500.))),
-                            events,
-                            ..Default::default()
-                        },
-                        |ui| {
-                            studio.image_texture.sync(ui.ctx(), Some(&model));
-                            if disabled {
-                                ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
-                                    studio.image_view(ui, body, &model)
-                                });
-                            } else {
-                                studio.image_view(ui, body, &model);
-                            }
-                            remains = ui.input(|input| {
-                                input
-                                    .events
-                                    .iter()
-                                    .any(|event| matches!(event, Event::MouseWheel { .. }))
-                            });
-                        },
-                    )
-                    .drop_without_applying_deltas();
-                remains
+        let frame = |studio: &mut Studio,
+                     pointer: Pos2,
+                     wheel: Option<(f32, bool)>,
+                     disabled: bool| {
+            let mut events = vec![Event::PointerMoved(pointer)];
+            let modifiers = Modifiers {
+                ctrl: wheel.is_some_and(|(_, ctrl)| ctrl),
+                command: wheel.is_some_and(|(_, ctrl)| ctrl),
+                ..Default::default()
             };
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            if let Some((delta, _)) = wheel {
+                events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., delta),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Wheel,
+                    modifiers,
+                });
+            }
+            let mut remains = false;
+            context
+                .run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 500.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        studio
+                            .image_texture
+                            .sync(ui.ctx(), model.epoch, Some(&model), |file| file == model.id);
+                        if disabled {
+                            ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
+                                studio.image_view(ui, body, &model)
+                            });
+                        } else {
+                            studio.image_view(ui, body, &model);
+                        }
+                        remains = ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .any(|event| matches!(event, Event::MouseWheel { .. }))
+                        });
+                    },
+                )
+                .drop_without_applying_deltas();
+            remains
+        };
         let snapshot = |studio: &Studio| {
             let active = studio.image_texture.active.as_ref().unwrap();
             (
-                active.zoom.get(),
+                studio.image_texture.views[&(model.epoch, model.id)]
+                    .zoom
+                    .get(),
                 active.rendered_image.get().unwrap(),
                 active.handle.as_ref().unwrap().id(),
             )
@@ -403,6 +508,145 @@ mod tests {
         assert!(frame(&mut studio, pointer, Some((1., true)), true));
         assert!(snapshot(&studio).0 == mode);
         assert_eq!(context.zoom_factor(), 1.);
+    }
+
+    #[test]
+    fn open_image_tabs_keep_independent_view_after_texture_release() {
+        use crate::localization::Localization;
+        use eframe::egui::{RawInput, scroll_area::State};
+        use msstudio::image_preview::ImagePreviewFormat;
+        let context = Context::default();
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let image = |id, size| EditorImage {
+            epoch: 3,
+            id: FileId::Live(id),
+            data: Some(Arc::new(ImagePreview {
+                width: size,
+                height: size,
+                rgba: vec![255; size as usize * size as usize * 4],
+                format: ImagePreviewFormat::Png,
+            })),
+            notice: Key::ImageReadOnly,
+        };
+        let first = image(1, 800);
+        let second = image(2, 600);
+        let body = Rect::from_min_size(pos2(0., 0.), vec2(500., 400.));
+        let frame = |studio: &mut Studio, model: Option<&EditorImage>, first_open, disabled| {
+            context
+                .run_ui(
+                    RawInput {
+                        screen_rect: Some(body),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        studio.image_texture.sync(ui.ctx(), 3, model, |file| {
+                            file == second.id || first_open && file == first.id
+                        });
+                        if let Some(model) = model {
+                            if disabled {
+                                ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
+                                    studio.image_view(ui, body, model)
+                                });
+                            } else {
+                                studio.image_view(ui, body, model);
+                            }
+                        }
+                    },
+                )
+                .drop_without_applying_deltas();
+        };
+        frame(&mut studio, Some(&first), true, false);
+        let state = &studio.image_texture.views[&(3, first.id)];
+        state.zoom.set(ZoomMode::Scale(2.));
+        state.pan.set(vec2(240., 330.));
+        studio
+            .image_texture
+            .active
+            .as_ref()
+            .unwrap()
+            .restore_pan
+            .set(true);
+        frame(&mut studio, Some(&first), true, false);
+        let old_handle = studio
+            .image_texture
+            .active
+            .as_ref()
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .id();
+        let old_rect = studio
+            .image_texture
+            .active
+            .as_ref()
+            .unwrap()
+            .rendered_image
+            .get();
+        let pan = studio.image_texture.views[&(3, first.id)].pan.get();
+        assert_eq!(pan, vec2(240., 330.));
+        frame(&mut studio, Some(&first), true, true);
+        assert_eq!(
+            State::load(&context, scroll::frozen_state_id("image-view-scroll"))
+                .unwrap()
+                .clamped_offset(),
+            pan
+        );
+        assert_eq!(
+            studio
+                .image_texture
+                .active
+                .as_ref()
+                .unwrap()
+                .rendered_image
+                .get(),
+            old_rect
+        );
+        frame(&mut studio, None, true, false);
+        assert!(studio.image_texture.active.is_none());
+        frame(&mut studio, Some(&second), true, false);
+        assert!(studio.image_texture.views[&(3, second.id)].zoom.get() == ZoomMode::Fit);
+        frame(&mut studio, Some(&first), true, false);
+        assert!(studio.image_texture.views[&(3, first.id)].zoom.get() == ZoomMode::Scale(2.));
+        assert_eq!(studio.image_texture.views[&(3, first.id)].pan.get(), pan);
+        assert_ne!(
+            studio
+                .image_texture
+                .active
+                .as_ref()
+                .unwrap()
+                .handle
+                .as_ref()
+                .unwrap()
+                .id(),
+            old_handle
+        );
+        studio.image_texture.views[&(3, first.id)]
+            .zoom
+            .set(ZoomMode::Scale(100.));
+        studio.image_texture.views[&(3, first.id)]
+            .pan
+            .set(vec2(1_000_000., 1_000_000.));
+        let replacement = image(1, 1200);
+        frame(&mut studio, Some(&replacement), true, false);
+        assert!(studio.image_texture.views[&(3, first.id)].zoom.get() == ZoomMode::Scale(16.));
+        let clamped = studio.image_texture.views[&(3, first.id)].pan.get();
+        assert!(clamped.x < 20_000. && clamped.y < 20_000.);
+        frame(&mut studio, None, false, false);
+        assert!(!studio.image_texture.views.contains_key(&(3, first.id)));
+        assert!(
+            State::load(
+                &context,
+                scroll::state_id("image-view-scroll", (3_u64, first.id))
+            )
+            .is_none()
+        );
+        frame(&mut studio, Some(&first), true, false);
+        assert!(studio.image_texture.views[&(3, first.id)].zoom.get() == ZoomMode::Fit);
+        assert_eq!(
+            studio.image_texture.views[&(3, first.id)].pan.get(),
+            Vec2::ZERO
+        );
     }
 
     #[test]

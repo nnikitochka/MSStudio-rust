@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Align2, Button, FontId, Layout, PointerButton, Rect, ScrollArea, Sense, Stroke,
+    Align, Align2, Button, FontId, Id, Layout, PointerButton, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, pos2,
     text::{CCursor, LayoutJob, TextFormat},
     vec2,
@@ -17,6 +17,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     project::file_icon,
+    scroll,
     widgets::{IconButton, color, interactive, section, text, text_width},
 };
 
@@ -64,20 +65,50 @@ impl Studio {
         let tabs = rect
             .with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT - 4.0)
             .shrink2(vec2(5., 0.));
-        let mut tab_ui = section(
+        let reveal_tab = if ui.is_enabled() {
+            let selected = model.tabs.iter().find(|tab| tab.selected).map(|tab| tab.id);
+            ui.ctx().data_mut(|data| {
+                let id = Id::unique("editor-tabs-last-selection");
+                let selection = (model.epoch, selected);
+                let previous = data.get_temp::<(u64, Option<crate::workspace::FileId>)>(id);
+                if let Some((epoch, _)) = previous
+                    && epoch != model.epoch
+                {
+                    data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
+                        "editor-tabs",
+                        epoch,
+                    ));
+                }
+                data.insert_temp(id, selection);
+                previous != Some(selection)
+            })
+        } else {
+            false
+        };
+        let (mut tab_ui, tab_scroll) = scroll::section(
             ui,
             "editor-tabs",
+            model.epoch,
             tabs,
             Layout::left_to_right(Align::Center),
+            ScrollArea::horizontal().auto_shrink([false, false]),
+            None,
         );
-        ScrollArea::horizontal()
-            .auto_shrink([false, false])
-            .show(&mut tab_ui, |ui| {
-                for tab in &model.tabs {
-                    self.editor_tab(ui, tab, model.active, actions);
-                    ui.add_space(4.);
+        tab_scroll.show(&mut tab_ui, |ui| {
+            for tab in &model.tabs {
+                let rect = self.editor_tab(ui, tab, model.active, actions);
+                // Выбранная вкладка становится видимой только при смене
+                // выбора, а обычная ручная прокрутка не перехватывается.
+                if reveal_tab && tab.selected {
+                    ui.scroll_to_rect_animation(
+                        rect,
+                        None,
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
                 }
-            });
+                ui.add_space(4.);
+            }
+        });
 
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tabs.bottom()),
@@ -138,7 +169,7 @@ impl Studio {
         tab: &EditorTab,
         editor_active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> Rect {
         let palette = self.palette;
         let id = tab.id;
         let width = text_width(ui.painter(), &tab.name, metrics::BODY_SIZE)
@@ -246,6 +277,7 @@ impl Studio {
                 }
             }
         });
+        rect
     }
 
     fn preview_document(
@@ -264,11 +296,15 @@ impl Studio {
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
-        let mut child = section(
+        let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
+        let (mut child, mut scroll) = scroll::section(
             ui,
-            ("editor-preview", active.epoch, active.id),
+            "editor-preview",
+            owner,
             rect,
             Layout::top_down(Align::Min),
+            ScrollArea::both().auto_shrink([false, false]),
+            saved_offset,
         );
         let cell_width = ui
             .painter()
@@ -279,8 +315,7 @@ impl Studio {
             )
             .size()
             .x;
-        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
-        if active.reveal_caret {
+        if enabled && active.reveal_caret {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
             let (line, column) = active.caret;
@@ -306,9 +341,9 @@ impl Studio {
             scroll = scroll.scroll_offset(vec2(x, y));
             actions.push(Action::CaretRevealHandled(active.id));
         } else if active.restore_scroll
-            && let Some([x, y]) = active.scroll
+            && let Some(offset) = saved_offset
         {
-            scroll = scroll.scroll_offset(vec2(x as f32, y as f32));
+            scroll = scroll.scroll_offset(offset);
         }
         let output = scroll
             .content_margin(eframe::egui::Margin {
@@ -484,7 +519,8 @@ impl Studio {
             links::clear_press(ui.ctx());
         }
         let offset = super::scroll_offset(output.state.clamped_offset());
-        if active.epoch != 0 && (active.restore_scroll || active.scroll != Some(offset)) {
+        if enabled && active.epoch != 0 && (active.restore_scroll || active.scroll != Some(offset))
+        {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
     }
@@ -627,6 +663,242 @@ mod tests {
     use crate::theme::ISLAND_DARK;
 
     use super::*;
+
+    #[test]
+    fn modal_editor_preserves_scroll_selection_and_pending_reveal() {
+        use crate::{
+            localization::Localization,
+            workspace::{FileId, TextEncoding},
+        };
+        use eframe::egui::{
+            Context, Event, Modifiers, OutputCommand, RawInput, UiBuilder, scroll_area::State,
+            text::CCursorRange, text_edit::TextEditState,
+        };
+        let context = Context::default();
+        let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 420.));
+        let source = (0..100)
+            .map(|i| format!("key{i}: {} # https://example.test/one\n", "а".repeat(180)))
+            .collect::<String>();
+        let mut active = EditorDocument {
+            epoch: 5,
+            id: FileId::Live(9),
+            generation: 1,
+            editable: true,
+            encoding: Some(TextEncoding::Lf { bom: false }),
+            document: PreviewText::for_path(source, std::path::Path::new("test.yml")),
+            caret: (35, 44),
+            scroll: Some([90, 530]),
+            restore_scroll: true,
+            reveal_caret: false,
+        };
+        let owner = editable::widget_id(active.epoch, active.id, active.generation);
+        let frame = |active: &EditorDocument, enabled: bool, preview: bool, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let mut update = None;
+            let output = context.run_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut render = |ui: &mut Ui| {
+                        if preview {
+                            studio.preview_document(ui, rect, active, true, &mut actions);
+                        } else {
+                            update = studio.editable_document(ui, rect, active, true, &mut actions);
+                        }
+                    };
+                    if enabled {
+                        render(ui);
+                    } else {
+                        ui.scope_builder(UiBuilder::new().disabled(), render);
+                    }
+                },
+            );
+            (actions, update, output)
+        };
+        let _ = frame(&active, true, false, vec![]);
+        let normal_id = scroll::state_id("editor-text", owner);
+        let frozen_id = scroll::frozen_state_id("editor-text");
+        let before = State::load(&context, normal_id).unwrap().clamped_offset();
+        assert_eq!(before, vec2(90., 530.));
+        let mut state = TextEditState::load(&context, owner).unwrap();
+        let selection = CCursorRange::two(CCursor::new(0), CCursor::new(7));
+        state.cursor.set_char_range(Some(selection));
+        state.store(&context, owner);
+        active.restore_scroll = false;
+        active.reveal_caret = true;
+        let (actions, update, output) = frame(
+            &active,
+            false,
+            false,
+            vec![
+                Event::Text("not an edit".into()),
+                Event::Copy,
+                Event::Paste("not a paste".into()),
+                Event::PointerButton {
+                    pos: pos2(550., 100.),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::CTRL,
+                },
+                Event::PointerButton {
+                    pos: pos2(550., 100.),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::CTRL,
+                },
+            ],
+        );
+        assert!(actions.is_empty() && update.is_none());
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .all(|command| !matches!(
+                    command,
+                    OutputCommand::OpenUrl(_)
+                        | OutputCommand::CopyText(_)
+                        | OutputCommand::TextSelectionSettled(_)
+                ))
+        );
+        assert_eq!(
+            TextEditState::load(&context, owner)
+                .unwrap()
+                .cursor
+                .char_range(),
+            Some(selection)
+        );
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset(),
+            before
+        );
+        assert_eq!(
+            State::load(&context, frozen_id).unwrap().clamped_offset(),
+            before
+        );
+        // Реальное действие поиска после закрытия, в отличие от отрисовки его фона, раскрывает каретку.
+        let (actions, _, _) = frame(&active, true, false, vec![]);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::CaretRevealHandled(file) if *file==active.id))
+        );
+        // Виртуальный read-only viewport использует тот же контракт.
+        active.reveal_caret = false;
+        active.restore_scroll = true;
+        let _ = frame(&active, true, true, vec![]);
+        let normal_id = scroll::state_id("editor-preview", owner);
+        let frozen_id = scroll::frozen_state_id("editor-preview");
+        let before = State::load(&context, normal_id).unwrap().clamped_offset();
+        assert_eq!(before, vec2(90., 530.));
+        active.restore_scroll = false;
+        active.reveal_caret = true;
+        assert!(frame(&active, false, true, vec![]).0.is_empty());
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset(),
+            before
+        );
+        assert_eq!(
+            State::load(&context, frozen_id).unwrap().clamped_offset(),
+            before
+        );
+        assert!(
+            frame(&active, true, true, vec![])
+                .0
+                .iter()
+                .any(|a| matches!(a, Action::CaretRevealHandled(file) if *file==active.id))
+        );
+    }
+
+    #[test]
+    fn tab_reveal_happens_once_and_modal_keeps_horizontal_offset() {
+        use crate::{localization::Localization, workspace::FileId};
+        use eframe::egui::{Context, RawInput, UiBuilder, scroll_area::State};
+        let context = Context::default();
+        let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let mut model = studio.presentation.model().editor;
+        let sample = &model.tabs[0];
+        let commands = sample.context;
+        let close_label = sample.close_label;
+        model.epoch = 7;
+        model.document = None;
+        model.tabs = (0..20)
+            .map(|index| EditorTab {
+                id: FileId::Live(index),
+                generation: 1,
+                name: format!("tab-{index:02}-long-name.yml").into(),
+                kind: crate::workspace::FileKind::Yaml,
+                selected: index == 0,
+                dirty: false,
+                select_action: Action::Unavailable,
+                close_label,
+                close_action: Action::Unavailable,
+                context: commands,
+                maximize_action: Action::Unavailable,
+            })
+            .collect();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
+        let frame = |model: &EditorModel, enabled: bool| {
+            context
+                .run_ui(
+                    RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let render = |ui: &mut Ui| {
+                            let _ = studio.editor(ui, rect, model, &mut Vec::new());
+                        };
+                        if enabled {
+                            render(ui);
+                        } else {
+                            ui.scope_builder(UiBuilder::new().disabled(), render);
+                        }
+                    },
+                )
+                .drop_without_applying_deltas();
+        };
+        frame(&model, true);
+        let normal_id = scroll::state_id("editor-tabs", model.epoch);
+        model.tabs[0].selected = false;
+        model.tabs[19].selected = true;
+        frame(&model, true);
+        frame(&model, true);
+        let last = State::load(&context, normal_id).unwrap().clamped_offset();
+        assert!(last.x > 1500.);
+        frame(&model, false);
+        assert_eq!(
+            State::load(&context, scroll::frozen_state_id("editor-tabs"))
+                .unwrap()
+                .clamped_offset(),
+            last
+        );
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset(),
+            last
+        );
+        // Эмулируем ручное возвращение к первой вкладке при том же выборе.
+        context.data_mut(|data| data.remove::<State>(normal_id));
+        frame(&model, true);
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset().x,
+            0.
+        );
+        model.tabs[19].selected = false;
+        model.tabs[10].selected = true;
+        frame(&model, false);
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset().x,
+            0.
+        );
+        frame(&model, true);
+        frame(&model, true);
+        assert!(State::load(&context, normal_id).unwrap().clamped_offset().x > 500.);
+    }
 
     #[test]
     fn sample_highlights_keep_unicode_boundaries() {

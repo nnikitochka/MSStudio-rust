@@ -19,7 +19,7 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, PreviewText, TextEncoding},
 };
 
-use super::{PREVIEW_TEXT_INSET, Studio, color, links, section, syntax};
+use super::{PREVIEW_TEXT_INSET, Studio, color, links, scroll, syntax};
 
 pub(crate) enum EditorUpdate {
     Changed {
@@ -39,6 +39,8 @@ pub(crate) fn widget_id(epoch: u64, file: crate::workspace::FileId, generation: 
 pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
+    data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-text", id));
+    data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-preview", id));
 }
 
 pub(crate) fn release_composition(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
@@ -210,8 +212,22 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<EditorUpdate> {
         let id = widget_id(active.epoch, active.id, active.generation);
-        let mut child = section(ui, id, rect, Layout::top_down(Align::Min));
-        let enabled = child.is_enabled();
+        let enabled = ui.is_enabled();
+        let saved_offset = active
+            .scroll
+            .map(|[x, y]| eframe::egui::vec2(x as f32, y as f32));
+        let (mut child, mut scroll) = scroll::section(
+            ui,
+            "editor-text",
+            id,
+            rect,
+            Layout::top_down(Align::Min),
+            ScrollArea::both().auto_shrink([false, false]),
+            saved_offset,
+        );
+        if !enabled {
+            ui.ctx().data_mut(|data| release_composition(data, id));
+        }
         // Цвет курсора не меняется в простое и не запрашивает новые кадры.
         child.visuals_mut().text_cursor.blink = false;
         let ime_id = id.with("ime-preview");
@@ -243,7 +259,7 @@ impl Studio {
                 eframe::egui::text_edit::TextEditState::load(ui.ctx(), id)
                     .expect("stored text state")
             });
-        if active.reveal_caret {
+        if enabled && active.reveal_caret {
             state
                 .cursor
                 .set_char_range(Some(CCursorRange::one(CCursor::new(caret_index(
@@ -301,8 +317,7 @@ impl Studio {
             let job = editable_layout(document, &self.palette.editor);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
-        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
-        if active.reveal_caret {
+        if enabled && active.reveal_caret {
             let y = ((active.caret.0.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
                 - rect.height() * 0.4)
                 .max(0.);
@@ -320,19 +335,25 @@ impl Studio {
                 .max(0.);
             scroll = scroll.scroll_offset(eframe::egui::vec2(x, y));
         } else if active.restore_scroll
-            && let Some([x, y]) = active.scroll
+            && let Some(offset) = saved_offset
         {
-            scroll = scroll.scroll_offset(eframe::egui::vec2(x as f32, y as f32));
+            scroll = scroll.scroll_offset(offset);
         }
         let gesture = links::gesture(ui.ctx());
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
         let mut link_caret = None;
+        let render_id = if enabled {
+            id
+        } else {
+            Id::unique("frozen-editor-text")
+        };
         let output = scroll.show(&mut child, |ui| {
             let mut edit = TextEdit::multiline(&mut buffer)
                 .code_editor()
-                .id(id)
+                .id(render_id)
+                .interactive(enabled)
                 .frame(Frame::NONE.inner_margin(Margin {
                     left: PREVIEW_TEXT_INSET as i8,
                     right: 7,
@@ -465,6 +486,14 @@ impl Studio {
             edit
         });
         let edit = output.inner;
+        if !enabled {
+            // egui сбрасывает диапазон, потерявший фокус, даже без событий.
+            // Его временное состояние не должно затрагивать выбранный текст,
+            // каретку и историю отмены настоящего документа.
+            ui.ctx()
+                .data_mut(|data| data.remove::<eframe::egui::text_edit::TextEditState>(render_id));
+            return None;
+        }
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }

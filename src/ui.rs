@@ -21,6 +21,7 @@ mod layout;
 mod project;
 mod projects;
 mod save;
+mod scroll;
 mod search;
 mod switcher;
 mod tool_windows;
@@ -396,13 +397,9 @@ impl Studio {
         if !self.session_loaded {
             let model = self.presentation.model();
             let layout = WorkbenchLayout::new(ui.max_rect(), &model);
-            let mut ignored = Vec::new();
-            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
-                ui.set_opacity(1.);
-                let _ = self.draw_workbench(ui, &layout, &model, &mut ignored);
-            });
+            self.draw_frozen_workbench(ui, &layout, &model);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
-            self.project_status(ui, (Key::SessionLoading, false), &mut ignored);
+            self.project_status(ui, (Key::SessionLoading, false), &mut Vec::new());
             return;
         }
         if self.presentation.poll_search() {
@@ -422,22 +419,20 @@ impl Studio {
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         self.release_editor_widgets(ui.ctx(), &model);
-        self.image_texture
-            .sync(ui.ctx(), model.editor.image.as_ref());
+        self.image_texture.sync(
+            ui.ctx(),
+            model.editor.epoch,
+            model.editor.image.as_ref(),
+            |file| model.editor.tabs.iter().any(|tab| tab.id == file),
+        );
         let mut actions = Vec::new();
         if self.pending_edit_exit.is_some() {
-            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
-                ui.set_opacity(1.);
-                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
-            });
+            self.draw_frozen_workbench(ui, &layout, &model);
             self.edit_exit_modal(ui);
             return;
         }
         if let Some(projects) = self.presentation.project_manager_model() {
-            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
-                ui.set_opacity(1.);
-                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
-            });
+            self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.project_manager(ui, projects) {
                 self.apply_project_action(ui.ctx(), action);
             }
@@ -446,24 +441,37 @@ impl Studio {
         }
         if let Some(search) = self.presentation.search_model() {
             // Рисуем прежний фон как есть, но без hit-test, drag и контекстных меню.
-            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
-                ui.set_opacity(1.);
-                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
-            });
+            self.draw_frozen_workbench(ui, &layout, &model);
             let actions = self.search_popup(ui, layout.window, search);
             for action in actions {
                 let effect = self.presentation.dispatch_search(action);
                 self.apply_effect(ui.ctx(), effect);
             }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
 
         self.shortcuts(ui.ctx(), &model, &mut actions);
-        let shortcut_count = actions.len();
-        let edit = self.draw_workbench(ui, &layout, &model, &mut actions);
-        if model.switcher.is_none()
-            && let Some(edit) = edit
+        // В первом кадре Ctrl+Tab уже блокируем фон, даже пока команда
+        // открытия Switcher ещё не дошла до модели. Нельзя лишь отбросить
+        // Action после отрисовки: TextEdit и ScrollArea меняют свое состояние.
+        if model.switcher.is_some()
+            || actions
+                .iter()
+                .any(|action| matches!(action, Action::ShowSwitcher(_)))
         {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            if let Some(switcher) = &model.switcher {
+                self.switcher_popup(ui, layout.window, switcher, &mut actions);
+            } else {
+                // В пакет создания Switcher не должны попасть другие команды фона.
+                actions.retain(|action| matches!(action, Action::ShowSwitcher(_)));
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            self.apply_actions(ui.ctx(), actions);
+            return;
+        }
+        if let Some(edit) = self.draw_workbench(ui, &layout, &model, &mut actions) {
             match edit {
                 editor::editable::EditorUpdate::Changed {
                     id,
@@ -488,18 +496,19 @@ impl Studio {
             }
             ui.ctx().request_repaint();
         }
-        if let Some(switcher) = &model.switcher {
-            // В модальном Switcher фон виден, но не отправляет действия.
-            actions.truncate(shortcut_count);
-            self.switcher_popup(ui, layout.window, switcher, &mut actions);
-        } else {
-            self.panel_dividers(ui, &layout, &mut actions);
-        }
+        self.panel_dividers(ui, &layout, &mut actions);
         self.resize_window(ui, layout.window);
         if let Some(status) = self.presentation.project_status() {
             self.project_status(ui, status, &mut actions);
         }
         self.apply_actions(ui.ctx(), actions);
+    }
+
+    fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {
+        ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+            ui.set_opacity(1.);
+            let _ = self.draw_workbench(ui, layout, model, &mut Vec::new());
+        });
     }
 
     fn draw_workbench(
