@@ -1,0 +1,131 @@
+//! Анализ TOML: подсветка исходного текста и независимая строгая проверка.
+
+mod highlight;
+mod lexical;
+
+use std::ops::Range;
+use std::time::Instant;
+
+use crate::syntax::{
+    Analysis, Diagnostic, Highlight, HighlightError, MAX_SOURCE_BYTES, PHASE_BUDGET,
+};
+
+pub type TomlAnalysis = Analysis<TomlHighlightKind, TomlDiagnosticKind>;
+pub type TomlHighlight = Highlight<TomlHighlightKind>;
+pub type TomlDiagnostic = Diagnostic<TomlDiagnosticKind>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TomlHighlightKind {
+    Key,
+    String,
+    Number,
+    Boolean,
+    Date,
+    Comment,
+    Escape,
+    InvalidEscape,
+    Punctuation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TomlDiagnosticKind {
+    Syntax,
+    DuplicateKey,
+    ResourceLimit,
+    Unavailable,
+}
+
+impl From<HighlightError> for TomlDiagnosticKind {
+    fn from(error: HighlightError) -> Self {
+        match error {
+            HighlightError::ResourceLimit => Self::ResourceLimit,
+            HighlightError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+/// Вызывать в файловом worker; никогда не переписывает и не сохраняет текст.
+pub fn analyze(source: &str) -> TomlAnalysis {
+    let mut result = TomlAnalysis::default();
+    if source.len() > MAX_SOURCE_BYTES {
+        result
+            .diagnostics
+            .push(global(TomlDiagnosticKind::ResourceLimit));
+        return result;
+    }
+
+    let deadline = Instant::now() + PHASE_BUDGET;
+    let lexical = match lexical::scan(source, deadline) {
+        Ok(spans) => spans,
+        Err(error) => {
+            result.diagnostics.push(global(error.into()));
+            return result;
+        }
+    };
+
+    // Лексический бюджет проверен до построения дерева документа. В самом
+    // toml_edit дополнительно остаётся включённым RecursionGuard (80).
+    match toml_edit::Document::parse(source) {
+        _ if Instant::now() >= deadline => {
+            result
+                .diagnostics
+                .push(global(TomlDiagnosticKind::ResourceLimit));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let message = error.message();
+            let kind = if message.starts_with("duplicate key") {
+                TomlDiagnosticKind::DuplicateKey
+            } else if message.starts_with("recursion limit")
+                || message.starts_with("cannot recurse further")
+            {
+                TomlDiagnosticKind::ResourceLimit
+            } else {
+                TomlDiagnosticKind::Syntax
+            };
+            result.diagnostics.push(TomlDiagnostic {
+                range: byte_range(source, error.span().unwrap_or(0..0)),
+                kind,
+            });
+        }
+    }
+
+    match highlight::highlight(source, lexical, Instant::now() + PHASE_BUDGET) {
+        Ok(highlights) => result.highlights = highlights,
+        Err(error) => {
+            let kind = error.into();
+            if !result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == kind)
+            {
+                result.diagnostics.push(global(kind));
+            }
+        }
+    }
+    result
+        .diagnostics
+        .sort_by_key(|diagnostic| diagnostic.range.start);
+    result
+}
+
+fn global(kind: TomlDiagnosticKind) -> TomlDiagnostic {
+    TomlDiagnostic { range: 0..0, kind }
+}
+
+/// Парсер даёт байтовые позиции. Не разрезаем Unicode-символ, даже если
+/// диагностика лексера указывает только на часть его UTF-8 представления.
+fn byte_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let mut start = range.start.min(source.len());
+    let mut end = range.end.min(source.len()).max(start);
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    while !source.is_char_boundary(end) {
+        end += 1;
+    }
+    start..end
+}
+
+#[cfg(test)]
+mod tests;

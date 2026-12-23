@@ -1,0 +1,33 @@
+# Привет! 🚀
+title = "TOML Example"
+"connection_max" = 5000
+'literal key' = -7
+a.b."quoted.key" = "тест <green>Привет</green> 🚀"
+true = false
+123 = 123
+2001-02-03 = 2001-02-03
+port = +8080
+hex = 0xff
+oct = 0o777
+bin = 0b0101
+float = 1.2e-3
+special = [+inf, -nan]
+timestamp = 1979-05-27T07:32:00Z
+local_datetime = 1979-05-27 07:32:00
+local_time = 07:32:00.123
+literal = 'C:\Users\test'
+escapes = "🚀\t\n\b\f\r\"\\\u0041\U0001F680"
+multi = """
+Многострочный\
+    текст.
+"""
+multiliteral = '''
+Привет # world \n
+'''
+inline = { key = "value", ports = [1, 2, 3], enabled = true }
+[database."db.test".1.true]
+host = 'localhost'
+[[players]]
+name = "Игрок"
+[[players]]
+name = "2"

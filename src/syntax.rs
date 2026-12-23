@@ -1,0 +1,178 @@
+//! Общие модели и ограниченный Tree-sitter query для анализаторов конфигов.
+
+use std::collections::BTreeSet;
+use std::ops::{ControlFlow, Range};
+use std::time::{Duration, Instant};
+
+use tree_sitter::{
+    Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator,
+};
+
+pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub(crate) const PHASE_BUDGET: Duration = Duration::from_millis(250);
+pub(crate) const MAX_HIGHLIGHTS: usize = 16_384;
+
+/// Диапазоны всегда считаются в байтах UTF-8 исходного снимка.
+#[derive(Debug)]
+pub struct Analysis<H, D> {
+    /// Отсортированные непересекающиеся диапазоны с подсветкой.
+    pub highlights: Vec<Highlight<H>>,
+    /// Диагностика, отсортированная по позиции в тексте.
+    pub diagnostics: Vec<Diagnostic<D>>,
+}
+
+impl<H, D> Default for Analysis<H, D> {
+    fn default() -> Self {
+        Self {
+            highlights: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+impl<H, D> Analysis<H, D> {
+    /// Объём выделенной памяти результатов без исходного текста.
+    pub fn bytes(&self) -> usize {
+        self.highlights.capacity() * size_of::<Highlight<H>>()
+            + self.diagnostics.capacity() * size_of::<Diagnostic<D>>()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Highlight<K> {
+    pub range: Range<usize>,
+    pub kind: K,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Diagnostic<K> {
+    /// Точка в конце текста может иметь нулевую длину.
+    pub range: Range<usize>,
+    pub kind: K,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HighlightError {
+    ResourceLimit,
+    Unavailable,
+}
+
+/// Грамматика и запрос неизменны; текст и парсер не хранятся между запусками.
+pub(crate) struct Grammar {
+    language: Language,
+    query: Query,
+}
+
+impl Grammar {
+    pub(crate) fn new(language: Language, query: &str) -> Option<Self> {
+        let query = Query::new(&language, query).ok()?;
+        Some(Self { language, query })
+    }
+
+    pub(crate) fn captures<K>(
+        &self,
+        source: &str,
+        deadline: Instant,
+        mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
+    ) -> Result<Vec<Highlight<K>>, HighlightError> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&self.language)
+            .map_err(|_| HighlightError::Unavailable)?;
+        let mut progress = |_: &tree_sitter::ParseState| check_deadline(deadline);
+        let options = ParseOptions::new().progress_callback(&mut progress);
+        let bytes = source.as_bytes();
+        let tree = parser
+            .parse_with_options(
+                &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+                None,
+                Some(options),
+            )
+            .ok_or(HighlightError::ResourceLimit)?;
+
+        let mut cursor = QueryCursor::new();
+        cursor.set_match_limit(1024);
+        let mut raw = Vec::new();
+        {
+            let mut progress = |_: &tree_sitter::QueryCursorState| check_deadline(deadline);
+            let options = QueryCursorOptions::new().progress_callback(&mut progress);
+            let mut captures =
+                cursor.captures_with_options(&self.query, tree.root_node(), bytes, options);
+            while let Some((matched, capture_index)) = captures.next() {
+                if raw.len() == MAX_HIGHLIGHTS || Instant::now() >= deadline {
+                    return Err(HighlightError::ResourceLimit);
+                }
+                let capture = matched.captures()[*capture_index];
+                let capture_name = self.query.capture_names()[capture.index as usize];
+                if let Some(span) = map(capture_name, capture.node, source)
+                    && !span.range.is_empty()
+                    && source.get(span.range.clone()).is_some()
+                {
+                    raw.push(span);
+                }
+            }
+        }
+        if cursor.did_exceed_match_limit() || Instant::now() >= deadline {
+            return Err(HighlightError::ResourceLimit);
+        }
+        Ok(raw)
+    }
+}
+
+fn check_deadline(deadline: Instant) -> ControlFlow<()> {
+    if Instant::now() >= deadline {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+/// Запросы могут захватывать вложенные и совпадающие диапазоны. Объединяем
+/// их по приоритету, чтобы UI мог искать диапазоны бинарным поиском.
+pub(crate) fn disjoint_ranges<K: Copy + Eq>(
+    raw: &[Highlight<K>],
+    priority: impl Fn(K) -> u8,
+) -> Result<Vec<Highlight<K>>, HighlightError> {
+    if raw.len() > MAX_HIGHLIGHTS {
+        return Err(HighlightError::ResourceLimit);
+    }
+    let mut endpoints = Vec::with_capacity(raw.len() * 2);
+    for (index, span) in raw.iter().enumerate() {
+        endpoints.push((span.range.start, true, index));
+        endpoints.push((span.range.end, false, index));
+    }
+    endpoints.sort_unstable();
+
+    let mut active = BTreeSet::<(u8, usize)>::new();
+    let mut result: Vec<Highlight<K>> = Vec::new();
+    let mut previous = 0;
+    for (position, starts, index) in endpoints {
+        if previous < position
+            && let Some(&(_, active_index)) = active.last()
+        {
+            let kind = raw[active_index].kind;
+            if let Some(last) = result.last_mut()
+                && last.kind == kind
+                && last.range.end == previous
+            {
+                last.range.end = position;
+            } else {
+                if result.len() == MAX_HIGHLIGHTS {
+                    return Err(HighlightError::ResourceLimit);
+                }
+                result.push(Highlight {
+                    range: previous..position,
+                    kind,
+                });
+            }
+        }
+        let entry = (priority(raw[index].kind), index);
+        if starts {
+            active.insert(entry);
+        } else {
+            active.remove(&entry);
+        }
+        previous = position;
+    }
+    Ok(result)
+}

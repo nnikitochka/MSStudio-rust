@@ -3,34 +3,15 @@
 mod highlight;
 mod validate;
 
-use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const MAX_SOURCE_BYTES: usize = 1024 * 1024;
-const PHASE_BUDGET: Duration = Duration::from_millis(250);
+use crate::syntax::{
+    Analysis, Diagnostic, Highlight, HighlightError, MAX_SOURCE_BYTES, PHASE_BUDGET,
+};
 
-/// Результаты для исходного текста. Диапазоны считаются в байтах UTF-8.
-#[derive(Debug, Default)]
-pub struct YamlAnalysis {
-    /// Отсортированные непересекающиеся диапазоны с подсветкой.
-    pub highlights: Vec<YamlHighlight>,
-    /// Диагностика, отсортированная по позиции в тексте.
-    pub diagnostics: Vec<YamlDiagnostic>,
-}
-
-impl YamlAnalysis {
-    /// Объём выделенной памяти результатов без исходного текста.
-    pub fn bytes(&self) -> usize {
-        self.highlights.capacity() * size_of::<YamlHighlight>()
-            + self.diagnostics.capacity() * size_of::<YamlDiagnostic>()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct YamlHighlight {
-    pub range: Range<usize>,
-    pub kind: YamlHighlightKind,
-}
+pub type YamlAnalysis = Analysis<YamlHighlightKind, YamlDiagnosticKind>;
+pub type YamlHighlight = Highlight<YamlHighlightKind>;
+pub type YamlDiagnostic = Diagnostic<YamlDiagnosticKind>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YamlHighlightKind {
@@ -44,13 +25,6 @@ pub enum YamlHighlightKind {
     Punctuation,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct YamlDiagnostic {
-    /// Точка в конце текста может иметь нулевую длину.
-    pub range: Range<usize>,
-    pub kind: YamlDiagnosticKind,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YamlDiagnosticKind {
     Syntax,
@@ -60,6 +34,15 @@ pub enum YamlDiagnosticKind {
     ResourceLimit,
     /// Движок не удалось инициализировать.
     Unavailable,
+}
+
+impl From<HighlightError> for YamlDiagnosticKind {
+    fn from(error: HighlightError) -> Self {
+        match error {
+            HighlightError::ResourceLimit => Self::ResourceLimit,
+            HighlightError::Unavailable => Self::Unavailable,
+        }
+    }
 }
 
 /// Запускает две независимые фазы: подсветку и проверку структуры.
