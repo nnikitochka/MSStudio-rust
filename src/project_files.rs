@@ -1,0 +1,253 @@
+//! Снимок структуры явно выбранного проекта без чтения содержимого файлов.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+
+mod directory;
+#[cfg(test)]
+mod tests;
+
+use directory::{Directory, EntryKind};
+
+#[derive(Debug)]
+pub struct ProjectTree {
+    root: PathBuf,
+    entries: Vec<ProjectNode>,
+    issues: Vec<ScanIssue>,
+    omitted_issues: usize,
+}
+
+impl ProjectTree {
+    /// Читает структуру только указанной папки. При ошибке открытия корня
+    /// возвращает ошибку, а ошибки обхода внутри проекта сохраняет в снимке.
+    pub fn scan(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::scan_with_limits(root.as_ref(), ScanLimits::DEFAULT)
+    }
+
+    fn scan_with_limits(root: &Path, limits: ScanLimits) -> io::Result<Self> {
+        // Удаляем замыкающий слеш и «.», чтобы они не обошли запрет ссылок в корне.
+        let root: PathBuf = std::path::absolute(root)?.components().collect();
+        let directory = Directory::open_root(&root)?;
+        let mut scan = Scan::new(limits);
+        let entries = scan.read_children(directory, Path::new(""), 0);
+        Ok(Self {
+            root,
+            entries,
+            issues: scan.issues,
+            omitted_issues: scan.omitted_issues,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn entries(&self) -> &[ProjectNode] {
+        &self.entries
+    }
+
+    pub fn issues(&self) -> &[ScanIssue] {
+        &self.issues
+    }
+
+    pub fn omitted_issues(&self) -> usize {
+        self.omitted_issues
+    }
+
+    pub fn is_partial(&self) -> bool {
+        !self.issues.is_empty() || self.omitted_issues != 0
+    }
+}
+
+#[derive(Debug)]
+pub struct ProjectNode {
+    relative_path: PathBuf,
+    kind: NodeKind,
+}
+
+impl ProjectNode {
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+
+    pub fn name(&self) -> &OsStr {
+        self.relative_path
+            .file_name()
+            .expect("project entries have a file name")
+    }
+
+    pub fn kind(&self) -> &NodeKind {
+        &self.kind
+    }
+}
+
+#[derive(Debug)]
+pub enum NodeKind {
+    Directory { children: Vec<ProjectNode> },
+    File(FileKind),
+}
+
+impl NodeKind {
+    pub fn is_directory(&self) -> bool {
+        matches!(self, Self::Directory { .. })
+    }
+}
+
+/// Предполагаемый тип по расширению, а не результат проверки содержимого.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileKind {
+    Properties,
+    Yaml,
+    Toml,
+    Json,
+    Json5,
+    Ini,
+    Conf,
+    Text,
+    Other,
+}
+
+impl FileKind {
+    pub fn from_path(path: &Path) -> Self {
+        let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+            return Self::Other;
+        };
+        [
+            ("properties", Self::Properties),
+            ("yml", Self::Yaml),
+            ("yaml", Self::Yaml),
+            ("toml", Self::Toml),
+            ("json", Self::Json),
+            ("json5", Self::Json5),
+            ("ini", Self::Ini),
+            ("conf", Self::Conf),
+            ("cfg", Self::Conf),
+            ("txt", Self::Text),
+            ("md", Self::Text),
+            ("log", Self::Text),
+        ]
+        .into_iter()
+        .find_map(|(known, kind)| extension.eq_ignore_ascii_case(known).then_some(kind))
+        .unwrap_or(Self::Other)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ScanIssue {
+    /// Пустой путь обозначает корневую папку проекта.
+    pub relative_path: PathBuf,
+    pub kind: ScanIssueKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanIssueKind {
+    Io(io::ErrorKind),
+    DepthLimit,
+    EntryLimit,
+}
+
+struct ScanLimits {
+    entries: usize,
+    depth: usize,
+    issues: usize,
+}
+
+impl ScanLimits {
+    const DEFAULT: Self = Self {
+        entries: 20_000,
+        depth: 48,
+        issues: 128,
+    };
+}
+
+struct Scan {
+    limits: ScanLimits,
+    visited: usize,
+    stopped: bool,
+    issues: Vec<ScanIssue>,
+    omitted_issues: usize,
+}
+
+impl Scan {
+    fn new(limits: ScanLimits) -> Self {
+        Self {
+            limits,
+            visited: 0,
+            stopped: false,
+            issues: Vec::new(),
+            omitted_issues: 0,
+        }
+    }
+
+    fn read_children(
+        &mut self,
+        mut directory: Directory,
+        parent: &Path,
+        depth: usize,
+    ) -> Vec<ProjectNode> {
+        let mut children = Vec::new();
+        while !self.stopped {
+            let Some(entry) = directory.next_entry() else {
+                break;
+            };
+            if self.visited == self.limits.entries {
+                self.report(parent, ScanIssueKind::EntryLimit);
+                self.stopped = true;
+                break;
+            }
+            self.visited += 1;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.report(parent, ScanIssueKind::Io(error.kind()));
+                    continue;
+                }
+            };
+
+            let relative_path = parent.join(&entry.name);
+            let kind = match entry.kind {
+                EntryKind::File => NodeKind::File(FileKind::from_path(&relative_path)),
+                EntryKind::Directory => {
+                    let children = if depth < self.limits.depth {
+                        match directory.open_child(&entry.name) {
+                            Ok(child) => self.read_children(child, &relative_path, depth + 1),
+                            Err(error) => {
+                                self.report(&relative_path, ScanIssueKind::Io(error.kind()));
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        self.report(&relative_path, ScanIssueKind::DepthLimit);
+                        Vec::new()
+                    };
+                    NodeKind::Directory { children }
+                }
+                // Ссылки и специальные объекты не входят в дерево проекта.
+                EntryKind::Ignored => continue,
+            };
+            children.push(ProjectNode {
+                relative_path,
+                kind,
+            });
+        }
+        children.sort_unstable_by(|a, b| {
+            b.kind
+                .is_directory()
+                .cmp(&a.kind.is_directory())
+                .then_with(|| a.name().cmp(b.name()))
+        });
+        children
+    }
+
+    fn report(&mut self, relative_path: &Path, kind: ScanIssueKind) {
+        if self.issues.len() < self.limits.issues {
+            self.issues.push(ScanIssue {
+                relative_path: relative_path.into(),
+                kind,
+            });
+        } else {
+            self.omitted_issues += 1;
+        }
+    }
+}

@@ -1,0 +1,304 @@
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+
+// Каждый тест обходит собственную папку, а не дерево проекта или домашний каталог.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "msstudio-project-scan-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("test directory: {error}"),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn dir(&self, path: &str) {
+        fs::create_dir(self.path().join(path)).unwrap();
+    }
+
+    fn file(&self, path: &str) {
+        fs::write(self.path().join(path), b"\xff not a valid configuration").unwrap();
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.path());
+    }
+}
+
+#[test]
+fn nested_tree_is_sorted_and_uses_stable_relative_paths() {
+    let fixture = TestDir::new();
+    fixture.file("z.bin");
+    fixture.dir("zzz");
+    fixture.file("server.ProPERties");
+    fixture.dir("plugins");
+    fixture.dir("plugins/Essentials");
+    fixture.file("plugins/Essentials/настройки.YmL");
+    fixture.file("plugins/Essentials/config.TOML");
+    fixture.file("plugins/vanilla.json");
+    let tree = ProjectTree::scan(fixture.path()).unwrap();
+
+    assert_eq!(tree.root(), fixture.path());
+    assert!(!tree.is_partial());
+    assert_eq!(
+        tree.entries()
+            .iter()
+            .map(ProjectNode::name)
+            .collect::<Vec<_>>(),
+        ["plugins", "zzz", "server.ProPERties", "z.bin"],
+    );
+    assert!(matches!(
+        tree.entries()[2].kind(),
+        NodeKind::File(FileKind::Properties)
+    ));
+    assert!(matches!(
+        tree.entries()[3].kind(),
+        NodeKind::File(FileKind::Other)
+    ));
+
+    let NodeKind::Directory { children } = tree.entries()[0].kind() else {
+        panic!("plugins is a directory");
+    };
+    assert!(matches!(children[1].kind(), NodeKind::File(FileKind::Json)));
+    let NodeKind::Directory { children } = children[0].kind() else {
+        panic!("plugins/Essentials is a directory");
+    };
+    assert_eq!(children.len(), 2);
+    assert_eq!(
+        children[1].relative_path(),
+        Path::new("plugins/Essentials/настройки.YmL"),
+    );
+    assert!(matches!(children[0].kind(), NodeKind::File(FileKind::Toml)));
+    assert!(matches!(children[1].kind(), NodeKind::File(FileKind::Yaml)));
+}
+
+#[test]
+fn categorizes_common_config_extensions_without_guessing_other_types() {
+    for (name, kind) in [
+        ("PaPeR.YaML", FileKind::Yaml),
+        ("settings.Json5", FileKind::Json5),
+        ("settings.InI", FileKind::Ini),
+        ("velocity.CONF", FileKind::Conf),
+        ("settings.CFG", FileKind::Conf),
+        ("README.md", FileKind::Text),
+        ("latest.LOG", FileKind::Text),
+        ("ops.json.backup", FileKind::Other),
+        ("motd", FileKind::Other),
+        (".yml", FileKind::Other),
+    ] {
+        assert_eq!(FileKind::from_path(Path::new(name)), kind);
+    }
+}
+
+#[test]
+fn reports_invalid_roots_and_accepts_empty_projects() {
+    let fixture = TestDir::new();
+    let tree = ProjectTree::scan(fixture.path()).unwrap();
+    assert!(tree.entries().is_empty());
+    assert!(!tree.is_partial());
+    assert_eq!(
+        ProjectTree::scan(fixture.path().join("missing"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound,
+    );
+    fixture.file("regular.yml");
+    assert_eq!(
+        ProjectTree::scan(fixture.path().join("regular.yml"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotADirectory,
+    );
+    assert!(ProjectTree::scan("").is_err());
+}
+
+#[test]
+fn bounds_entry_count_and_distinguishes_an_exact_fit() {
+    let fixture = TestDir::new();
+    fixture.file("a.properties");
+    fixture.file("b.yml");
+    let limits = || ScanLimits {
+        entries: 2,
+        depth: 4,
+        issues: 2,
+    };
+    let tree = ProjectTree::scan_with_limits(fixture.path(), limits()).unwrap();
+    assert_eq!(tree.entries().len(), 2);
+    assert!(!tree.is_partial());
+
+    fixture.file("c.toml");
+    let tree = ProjectTree::scan_with_limits(fixture.path(), limits()).unwrap();
+    assert_eq!(tree.entries().len(), 2);
+    assert!(tree.is_partial());
+    assert_eq!(
+        tree.issues(),
+        &[ScanIssue {
+            relative_path: PathBuf::new(),
+            kind: ScanIssueKind::EntryLimit
+        }],
+    );
+}
+
+#[test]
+fn bounds_recursion_and_retained_issues() {
+    let fixture = TestDir::new();
+    for path in ["a", "a/deep", "b", "b/deep", "c", "c/deep"] {
+        fixture.dir(path);
+    }
+    let tree = ProjectTree::scan_with_limits(
+        fixture.path(),
+        ScanLimits {
+            entries: 10,
+            depth: 0,
+            issues: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.entries().len(), 3);
+    assert!(tree.is_partial());
+    assert_eq!(tree.issues().len(), 1);
+    assert_eq!(tree.issues()[0].kind, ScanIssueKind::DepthLimit);
+    assert_eq!(tree.omitted_issues(), 2);
+    for entry in tree.entries() {
+        assert!(matches!(entry.kind(), NodeKind::Directory { children } if children.is_empty()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn skips_cyclic_broken_file_and_directory_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = TestDir::new();
+    let unrelated = TestDir::new();
+    unrelated.file("outside.yaml");
+    fixture.file("inside.yml");
+    fixture.dir("plugins");
+    symlink(fixture.path(), fixture.path().join("plugins/loop")).unwrap();
+    symlink(unrelated.path(), fixture.path().join("outside")).unwrap();
+    symlink(
+        unrelated.path().join("outside.yaml"),
+        fixture.path().join("alias.yaml"),
+    )
+    .unwrap();
+    symlink("missing", fixture.path().join("broken")).unwrap();
+
+    let tree = ProjectTree::scan(fixture.path()).unwrap();
+    assert_eq!(tree.entries().len(), 2);
+    assert_eq!(tree.entries()[0].name(), "plugins");
+    assert!(
+        matches!(tree.entries()[0].kind(), NodeKind::Directory { children } if children.is_empty())
+    );
+    assert_eq!(tree.entries()[1].name(), "inside.yml");
+    assert!(!tree.is_partial());
+    assert!(ProjectTree::scan(fixture.path().join("outside")).is_err());
+    assert!(ProjectTree::scan(fixture.path().join("outside/.")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn skipped_entries_still_count_towards_the_scan_budget() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = TestDir::new();
+    for name in ["one", "two", "three"] {
+        symlink("missing", fixture.path().join(name)).unwrap();
+    }
+
+    let tree = ProjectTree::scan_with_limits(
+        fixture.path(),
+        ScanLimits {
+            entries: 2,
+            depth: 4,
+            issues: 2,
+        },
+    )
+    .unwrap();
+    assert!(tree.entries().is_empty());
+    assert!(tree.is_partial());
+    assert_eq!(tree.issues()[0].kind, ScanIssueKind::EntryLimit);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replacing_a_listed_directory_with_a_link_cannot_escape_the_project() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = TestDir::new();
+    let unrelated = TestDir::new();
+    unrelated.file("outside.yaml");
+    fixture.dir("plugins");
+    let mut directory = Directory::open_root(fixture.path()).unwrap();
+    let entry = directory.next_entry().unwrap().unwrap();
+    assert!(matches!(entry.kind, EntryKind::Directory));
+
+    fs::remove_dir(fixture.path().join("plugins")).unwrap();
+    symlink(unrelated.path(), fixture.path().join("plugins")).unwrap();
+    assert!(directory.open_child(&entry.name).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_is_reported_but_unreadable_file_contents_are_not_needed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = TestDir::new();
+    fixture.dir("blocked");
+    fixture.file("only-name.YAML");
+    let blocked = fixture.path().join("blocked");
+    let denied = fs::Permissions::from_mode(0o000);
+    fs::set_permissions(&blocked, denied.clone()).unwrap();
+    fs::set_permissions(fixture.path().join("only-name.YAML"), denied).unwrap();
+    // У root доступ может сохраняться даже при mode 000.
+    let denied_by_os = fs::read_dir(&blocked).is_err();
+    let scan = ProjectTree::scan(fixture.path());
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let tree = scan.unwrap();
+    assert_eq!(tree.entries().len(), 2);
+    assert!(matches!(
+        tree.entries()[1].kind(),
+        NodeKind::File(FileKind::Yaml)
+    ));
+    if denied_by_os {
+        assert_eq!(
+            tree.issues(),
+            &[ScanIssue {
+                relative_path: PathBuf::from("blocked"),
+                kind: ScanIssueKind::Io(io::ErrorKind::PermissionDenied),
+            }],
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_non_utf8_names_without_lossy_conversion() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = TestDir::new();
+    let name = OsStr::from_bytes(b"config-\xff.YML");
+    fs::write(fixture.path().join(name), []).unwrap();
+    let tree = ProjectTree::scan(fixture.path()).unwrap();
+    assert_eq!(tree.entries()[0].name(), name);
+    assert!(matches!(
+        tree.entries()[0].kind(),
+        NodeKind::File(FileKind::Yaml)
+    ));
+}

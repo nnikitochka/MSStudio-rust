@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "=1.1.7", features = ["fs"] }
+
 [profile.dev]
 debug = 0
 
