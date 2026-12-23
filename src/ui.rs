@@ -1,4 +1,6 @@
 use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
+use msstudio::session::{SessionRepository, SessionState, WindowState};
+use std::time::{Duration, Instant};
 
 use crate::{
     localization::{Key, Localization},
@@ -6,6 +8,7 @@ use crate::{
         Action, Effect, FocusTarget, PanelId, Presentation, SwitchMovement, WorkbenchModel,
     },
     project_io::ProjectIo,
+    session_io::{SessionEvent, SessionIo},
     theme::{ISLAND_DARK, Palette},
     workspace::TreeMovement,
 };
@@ -30,6 +33,14 @@ pub(crate) struct Studio {
     localization: Localization,
     presentation: Presentation,
     project_io: ProjectIo,
+    session_io: Option<SessionIo>,
+    session_loaded: bool,
+    session_load_failed: bool,
+    last_saved_session: Option<SessionState>,
+    observed_revision: u64,
+    window_state: WindowState,
+    window_restore_until: Option<Instant>,
+    window_observed: bool,
     palette: &'static Palette,
     smoke: bool,
     empty_window: bool,
@@ -54,9 +65,14 @@ impl Studio {
             Presentation::new(localization),
             ProjectIo::new(msstudio::projects::ProjectRepository::default_local()),
         );
-        if !empty_window {
-            let effect = studio.presentation.open_project_manager();
-            studio.apply_effect(context, effect);
+        // Одноразовые smoke/empty-window не читают и не пишут пользовательскую
+        // сессию. Обычный интерактивный --gpu-info лишь добавляет диагностику.
+        if !smoke && !empty_window {
+            studio.session_loaded = false;
+            studio.session_io = Some(SessionIo::start(
+                context,
+                SessionRepository::default_local(),
+            ));
         }
         studio
     }
@@ -77,6 +93,14 @@ impl Studio {
             localization,
             presentation,
             project_io,
+            session_io: None,
+            session_loaded: true,
+            session_load_failed: false,
+            last_saved_session: None,
+            observed_revision: 0,
+            window_state: WindowState::default(),
+            window_restore_until: None,
+            window_observed: false,
             palette: &ISLAND_DARK,
             smoke,
             empty_window,
@@ -262,13 +286,112 @@ impl Studio {
         }
     }
 
+    fn poll_session(&mut self, context: &Context) {
+        while let Some(event) = self.session_io.as_ref().and_then(SessionIo::take_event) {
+            match event {
+                SessionEvent::Loaded(result) => {
+                    let failed = result.is_err();
+                    let state = result.unwrap_or_default();
+                    self.session_loaded = true;
+                    self.session_load_failed = failed;
+                    self.window_state = state.window.clone();
+                    self.last_saved_session = Some(state.clone());
+                    self.observed_revision = self.presentation.session_revision();
+                    window::restore_session_window(context, &self.window_state);
+                    self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
+                    // Единственный отложенный кадр после запроса оконному менеджеру.
+                    context.request_repaint_after(Duration::from_millis(450));
+                    let effect = self.presentation.load_session(state);
+                    if failed {
+                        self.presentation.session_notice(Key::SessionLoadError);
+                    }
+                    self.apply_effect(context, effect);
+                }
+                SessionEvent::SaveFailed => {
+                    self.last_saved_session = None;
+                    self.presentation.session_notice(Key::SessionSaveError);
+                }
+                SessionEvent::Limited => self.presentation.session_notice(Key::SessionLimited),
+            }
+        }
+    }
+
+    fn observe_session(&mut self, ui: &Ui) {
+        if self.session_io.is_none() || !self.session_loaded {
+            return;
+        }
+        let mut geometry_changed = false;
+        if self
+            .window_restore_until
+            .is_none_or(|deadline| Instant::now() >= deadline)
+            || ui.ctx().input(|input| input.viewport().close_requested())
+        {
+            self.window_restore_until = None;
+            let actual =
+                window::capture_session_window(ui.ctx(), ui.max_rect(), &self.window_state);
+            self.window_observed = true;
+            geometry_changed = self.window_state != actual;
+            self.window_state = actual;
+        }
+        if self.presentation.restoring_session() {
+            return;
+        }
+        let revision = self.presentation.session_revision();
+        let workspace_changed = revision != self.observed_revision;
+        if !geometry_changed && !workspace_changed {
+            return;
+        }
+        self.observed_revision = revision;
+        // Повреждённый файл не затирается пустой формой при одном запуске.
+        if workspace_changed {
+            self.session_load_failed = false;
+        }
+        if self.session_load_failed {
+            return;
+        }
+        self.queue_session_snapshot();
+    }
+
+    fn queue_session_snapshot(&mut self) {
+        let Some(io) = &self.session_io else {
+            return;
+        };
+        if !self.session_loaded || self.session_load_failed || self.presentation.restoring_session()
+        {
+            return;
+        }
+        let state = self
+            .presentation
+            .session_snapshot(self.window_state.clone());
+        if self.last_saved_session.as_ref() != Some(&state) {
+            if io.save_latest(state.clone()) {
+                self.last_saved_session = Some(state);
+            } else {
+                self.presentation.session_notice(Key::SessionSaveError);
+            }
+        }
+    }
+
     fn workbench(&mut self, ui: &mut Ui) {
+        self.poll_session(ui.ctx());
+        if !self.session_loaded {
+            let model = self.presentation.model();
+            let layout = WorkbenchLayout::new(ui.max_rect(), &model);
+            let mut ignored = Vec::new();
+            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                ui.set_opacity(1.);
+                self.draw_workbench(ui, &layout, &model, &mut ignored);
+            });
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            self.project_status(ui, (Key::SessionLoading, false), &mut ignored);
+            return;
+        }
         if self.presentation.poll_search() {
             ui.ctx().request_repaint();
         }
         if let Some(result) = self.project_io.take_completed() {
-            self.presentation.complete_project(result);
-            ui.ctx().request_repaint();
+            let effect = self.presentation.complete_project(result);
+            self.apply_effect(ui.ctx(), effect);
         }
         let can_open_search =
             self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
@@ -358,12 +481,19 @@ impl Studio {
     }
 }
 
+fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
+    [offset.x, offset.y].map(|coordinate| coordinate.round().clamp(0., 100_000_000.) as u32)
+}
+
 impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
+            if ui.ctx().current_pass_index() == 0 {
+                self.observe_session(ui);
+            }
         }
 
         // Только диагностические режимы запрашивают дополнительные кадры.
@@ -387,6 +517,23 @@ impl eframe::App for Studio {
                     ui.ctx().request_repaint();
                 }
             }
+        }
+    }
+    fn on_exit(&mut self) {
+        // При закрытии в момент начального восстановления старый корректный
+        // снимок остаётся нетронутым. Для обычного завершения дописываем
+        // только фактически изменённые данные.
+        if self.presentation.session_revision() != self.observed_revision {
+            self.observed_revision = self.presentation.session_revision();
+            self.session_load_failed = false;
+        }
+        if self.window_observed || self.presentation.session_revision() != 0 {
+            self.queue_session_snapshot();
+        }
+        if let Some(io) = &mut self.session_io
+            && !io.finish()
+        {
+            eprintln!("{}", self.localization.text(Key::SessionSaveError));
         }
     }
 }

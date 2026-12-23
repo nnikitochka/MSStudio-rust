@@ -446,7 +446,7 @@ mod tests {
         state.complete_project(ProjectCompletion::Listed(Ok(vec![project.clone()])));
         assert!(matches!(
             state.dispatch_project(ProjectAction::Open(project.id())),
-            Effect::Project(ProjectOperation::Open(_))
+            Effect::Project(ProjectOperation::Open { .. })
         ));
         state.complete_project(ProjectCompletion::Opened(Ok((project.clone(), workspace))));
 

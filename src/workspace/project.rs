@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use msstudio::{
     project_files::{FileKind as DiskKind, NodeKind, ProjectNode, ProjectTree},
@@ -9,8 +12,10 @@ use super::*;
 
 impl Workspace {
     pub(crate) fn for_project(project: &Project) -> Self {
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         let root_id = FolderId::Live(0);
         Self {
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             project: Some(project.id()),
             project_name: Some(project.name().into()),
             roots: vec![Node::Folder {
@@ -38,6 +43,8 @@ impl Workspace {
         }
         let mut partial = tree.is_none_or(ProjectTree::is_partial);
         let id = FolderId::Live(self.allocate_id());
+        self.folders
+            .insert(id, ProjectFileId::new(root.id(), Path::new("").into()));
         let directory = vec![Arc::<str>::from(root.name())];
         let children = tree.map_or_else(Vec::new, |tree| {
             self.convert_nodes(root, tree.entries(), &directory, &mut partial)
@@ -87,6 +94,10 @@ impl Workspace {
                 match node.kind() {
                     NodeKind::Directory { children } => {
                         let id = FolderId::Live(self.allocate_id());
+                        self.folders.insert(
+                            id,
+                            ProjectFileId::new(root.id(), node.relative_path().into()),
+                        );
                         let mut path = directory.to_vec();
                         path.push(name.clone());
                         let children = self.convert_nodes(root, children, &path, partial);

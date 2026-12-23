@@ -1,0 +1,235 @@
+//! Снимок сессии из стабильных идентификаторов, а не сессионных номеров UI.
+//! Восстановление файлов выполняется в том же рабочем потоке, что и анализ корней.
+
+use msstudio::{
+    projects::{Project, ProjectFileId},
+    session::{MAX_EXPANDED, MAX_TABS, ProjectSessionState, TabState, TreeSelection},
+};
+
+use super::*;
+
+// Даже тысячи длинных путей не должны раздувать снимок метаданных.
+const EXPANDED_PATH_BUDGET: usize = 512 * 1024;
+
+impl Workspace {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn tree_scroll(&self) -> Option<[u32; 2]> {
+        self.tree_scroll
+    }
+    pub(crate) fn restore_tree_scroll(&self) -> bool {
+        self.restore_tree_scroll
+    }
+
+    pub(crate) fn set_tree_scroll(&mut self, x: u32, y: u32) -> bool {
+        self.restore_tree_scroll = false;
+        let offset = Some([x, y]);
+        if self.tree_scroll == offset {
+            return false;
+        }
+        self.tree_scroll = offset;
+        true
+    }
+
+    pub(crate) fn editor_scroll(&self, file: FileId) -> Option<[u32; 2]> {
+        self.editor_scroll.get(&file).copied()
+    }
+    pub(crate) fn restore_editor_scroll(&self, file: FileId) -> bool {
+        self.restore_editor_scroll.contains(&file)
+    }
+    pub(crate) fn set_editor_scroll(&mut self, file: FileId, x: u32, y: u32) -> bool {
+        if self.active_file != Some(file) {
+            return false;
+        }
+        self.restore_editor_scroll.remove(&file);
+        let offset = [x, y];
+        if self.editor_scroll.get(&file) == Some(&offset) {
+            return false;
+        }
+        self.editor_scroll.insert(file, offset);
+        true
+    }
+
+    fn selection_identity(&self, id: TreeId) -> Option<TreeSelection> {
+        match id {
+            TreeId::Folder(FolderId::Live(0)) => Some(TreeSelection::ProjectRoot),
+            TreeId::Folder(folder) => self
+                .folders
+                .get(&folder)
+                .cloned()
+                .map(TreeSelection::Directory),
+            TreeId::File(file) => self
+                .files
+                .get(&file)?
+                .source
+                .clone()
+                .map(TreeSelection::File),
+        }
+    }
+
+    pub(crate) fn session_state(&self) -> Option<ProjectSessionState> {
+        let project_id = self.project?;
+        let mut budget = EXPANDED_PATH_BUDGET;
+        let expanded = self
+            .expanded
+            .iter()
+            .filter_map(|id| {
+                let path = self.folders.get(id)?;
+                let cost = session_path_cost(path);
+                if cost > budget {
+                    return None;
+                }
+                budget -= cost;
+                Some(path.clone())
+            })
+            .take(MAX_EXPANDED)
+            .collect();
+        Some(ProjectSessionState {
+            project_id,
+            project_root_expanded: self.expanded.contains(&FolderId::Live(0)),
+            expanded,
+            selected: self
+                .selected_node
+                .and_then(|id| self.selection_identity(id)),
+            tabs: self
+                .open_files
+                .iter()
+                .filter_map(|&id| {
+                    Some(TabState {
+                        file: self.files.get(&id)?.source.clone()?,
+                        caret: self.caret(id),
+                        scroll: self.editor_scroll(id).map(to_saved_scroll),
+                    })
+                })
+                .take(MAX_TABS)
+                .collect(),
+            active: self
+                .active_file
+                .and_then(|id| self.files.get(&id)?.source.clone()),
+            tree_scroll: self.tree_scroll.map(to_saved_scroll),
+            panels: Default::default(),
+        })
+    }
+
+    /// Пропущенные или изменившиеся файлы не отменяют восстановление остальных
+    /// вкладок. Текст читается заново безопасным доменным методом.
+    pub(crate) fn restore_session(
+        &mut self,
+        project: &Project,
+        state: &ProjectSessionState,
+    ) -> bool {
+        if self.project != Some(state.project_id) || self.project != Some(project.id()) {
+            return false;
+        }
+        let wanted: HashSet<_> = state.expanded.iter().take(MAX_EXPANDED).collect();
+        self.expanded.clear();
+        if state.project_root_expanded {
+            self.expanded.insert(FolderId::Live(0));
+        }
+        for (&folder, path) in &self.folders {
+            if wanted.contains(path) {
+                self.expanded.insert(folder);
+            }
+        }
+        self.selected_node = None;
+
+        // Сопоставляем лишь сохранённые ссылки, а не строим второй индекс 60k файлов.
+        let mut wanted_files: HashSet<_> = state
+            .tabs
+            .iter()
+            .take(MAX_TABS)
+            .map(|tab| &tab.file)
+            .collect();
+        if let Some(TreeSelection::File(source)) = &state.selected {
+            wanted_files.insert(source);
+        }
+        let ids: HashMap<_, _> = self
+            .files
+            .iter()
+            .filter_map(|(&id, meta)| {
+                let source = meta.source.as_ref()?;
+                wanted_files
+                    .contains(source)
+                    .then_some((source.clone(), id))
+            })
+            .collect();
+
+        let selected = match &state.selected {
+            Some(TreeSelection::ProjectRoot) => Some(TreeId::Folder(FolderId::Live(0))),
+            Some(TreeSelection::Directory(source)) => self
+                .folders
+                .iter()
+                .find_map(|(&id, path)| (path == source).then_some(TreeId::Folder(id))),
+            Some(TreeSelection::File(source)) => ids.get(source).copied().map(TreeId::File),
+            None => None,
+        };
+        if let Some(selected) = selected {
+            self.select_node(selected);
+        }
+
+        self.tree_scroll = state.tree_scroll.map(from_saved_scroll);
+        self.restore_tree_scroll = self.tree_scroll.is_some();
+
+        // Если файлы выросли и бюджет не позволяет открыть все вкладки, сначала
+        // пытаемся восстановить активную. Порядок вкладок возвращаем после чтения.
+        let mut tabs = state.tabs.iter().take(MAX_TABS).collect::<Vec<_>>();
+        tabs.sort_by_key(|tab| Some(&tab.file) != state.active.as_ref());
+        let mut skipped = false;
+        for tab in tabs {
+            let Some(&id) = ids.get(&tab.file) else {
+                skipped = true;
+                continue;
+            };
+            if self.has_preview(id) {
+                continue;
+            }
+            let Ok(text) = project.read_text(&tab.file) else {
+                skipped = true;
+                continue;
+            };
+            if !self.insert_preview(id, PreviewText::new(text)) {
+                skipped = true;
+                continue;
+            }
+            self.set_caret(id, tab.caret.0, tab.caret.1);
+            if let Some(scroll) = tab.scroll {
+                self.editor_scroll.insert(id, from_saved_scroll(scroll));
+                self.restore_editor_scroll.insert(id);
+            }
+        }
+        self.open_files.sort_by_key(|id| {
+            state
+                .tabs
+                .iter()
+                .position(|tab| ids.get(&tab.file) == Some(id))
+        });
+        let active = state
+            .active
+            .as_ref()
+            .and_then(|path| ids.get(path).copied())
+            .filter(|file| self.open_files.contains(file))
+            .or_else(|| self.open_files.first().copied());
+        self.set_active(active);
+        skipped
+    }
+}
+
+// Консервативная оценка размера: экранирование Unicode/control или
+// кодирование нативного пути требует больше исходных байтов.
+pub(crate) fn session_path_cost(path: &ProjectFileId) -> usize {
+    128 + path
+        .relative_path()
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        .saturating_mul(6)
+}
+
+fn to_saved_scroll(offset: [u32; 2]) -> [f32; 2] {
+    offset.map(|value| value as f32)
+}
+fn from_saved_scroll(offset: [f32; 2]) -> [u32; 2] {
+    offset.map(|value| value.max(0.).round() as u32)
+}

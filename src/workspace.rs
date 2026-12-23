@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -8,6 +8,8 @@ use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
 #[cfg(test)]
 mod demo;
 mod project;
+mod session;
+pub(crate) use session::session_path_cost;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum FolderId {
@@ -191,6 +193,8 @@ pub(crate) enum TabGroup {
 pub(crate) struct Workspace {
     project: Option<ProjectId>,
     project_name: Option<Arc<str>>,
+    epoch: u64,
+    folders: HashMap<FolderId, ProjectFileId>,
     registered_roots: BTreeSet<ServerRootId>,
     partial_roots: usize,
     indexed_nodes: usize,
@@ -206,6 +210,11 @@ pub(crate) struct Workspace {
     expanded: BTreeSet<FolderId>,
     selected_node: Option<TreeId>,
     carets: HashMap<FileId, (usize, usize)>,
+    tree_scroll: Option<[u32; 2]>,
+    restore_tree_scroll: bool,
+    editor_scroll: HashMap<FileId, [u32; 2]>,
+    restore_editor_scroll: HashSet<FileId>,
+    pub(crate) restore_incomplete: bool,
 }
 
 pub(crate) const MAX_OPEN_FILES: usize = 32;
@@ -280,6 +289,10 @@ impl Workspace {
                     .get(file)
                     .is_some_and(|meta| meta.source.is_none())
         });
+        self.editor_scroll
+            .retain(|file, _| self.open_files.contains(file));
+        self.restore_editor_scroll
+            .retain(|file| self.open_files.contains(file));
     }
 
     #[cfg(test)]

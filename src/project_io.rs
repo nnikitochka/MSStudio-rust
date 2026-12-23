@@ -74,11 +74,16 @@ fn execute(
         ProjectOperation::List => {
             ProjectCompletion::Listed(repository.and_then(|repo| repo.list()))
         }
-        ProjectOperation::Open(id) => ProjectCompletion::Opened(repository.and_then(|repo| {
-            let project = repo.open(&id)?;
-            let workspace = scan_project(&project);
-            Ok((project, workspace))
-        })),
+        ProjectOperation::Open { id, restore } => {
+            ProjectCompletion::Opened(repository.and_then(|repo| {
+                let project = repo.open(&id)?;
+                let mut workspace = scan_project(&project);
+                if let Some(state) = restore {
+                    workspace.restore_incomplete = workspace.restore_session(&project, &state);
+                }
+                Ok((project, workspace))
+            }))
+        }
         ProjectOperation::Create(name) => ProjectCompletion::Created(repository.and_then(|repo| {
             let project = repo.create(&name)?;
             let workspace = Workspace::for_project(&project);
@@ -201,7 +206,8 @@ mod tests {
         let Effect::Project(operation) = effect else {
             return;
         };
-        state.complete_project(execute(Ok(repo.clone()), operation));
+        let effect = state.complete_project(execute(Ok(repo.clone()), operation));
+        complete(state, repo, effect);
     }
 
     fn project_action(state: &mut Presentation, repo: &ProjectRepository, action: ProjectAction) {
@@ -326,6 +332,188 @@ mod tests {
         project_action(&mut reopened, &repo, ProjectAction::Open(id));
         assert!(reopened.project_status().is_some());
         assert_eq!(reopened.model().toolbar.project.as_ref(), "TerraTest");
+    }
+
+    #[test]
+    fn session_reopens_stable_tabs_tree_and_per_project_layout() {
+        use crate::presentation::PanelId;
+        use msstudio::session::{SessionRepository, SessionState, WindowState};
+
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        let proxy = sandbox.0.join("proxy");
+        fs::create_dir_all(game.join("nested")).unwrap();
+        fs::create_dir(&proxy).unwrap();
+        let config = "first: abc\nsecond: xyz\nthird: 3\n";
+        fs::write(game.join("nested/config.yml"), config).unwrap();
+        fs::write(proxy.join("config.yml"), "proxy: true\n").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let other_id = repo.create("other").unwrap().id();
+        repo.add_root(&project_id, "game", &game).unwrap();
+        repo.add_root(&project_id, "proxy", &proxy).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        // Раскрываем серверные корни и внутреннюю папку, не открывая файлов.
+        for name in ["game", "proxy", "nested"] {
+            let folder = state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::Folder(id) if row.label.as_ref() == name => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            state.dispatch(Action::ToggleFolder(folder));
+        }
+        let files = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|row| match row.id {
+                TreeId::File(id) if row.label.as_ref() == "config.yml" => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 2);
+        action(&mut state, &repo, Action::OpenFile(files[0]));
+        state.dispatch(Action::SetCaret(files[0], 2, 4));
+        state.dispatch(Action::SetEditorScroll(files[0], 5, 90));
+        action(&mut state, &repo, Action::OpenFile(files[1]));
+        state.dispatch(Action::SetCaret(files[1], 1, 5));
+        state.dispatch(Action::SetEditorScroll(files[1], 10, 30));
+        state.dispatch(Action::SelectTreeNode(TreeId::File(files[0])));
+        state.dispatch(Action::SetTreeScroll(7, 42));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 3500));
+        state.dispatch(Action::HidePanel(PanelId::Terminal));
+
+        let window = WindowState {
+            inner_size: [1050., 700.],
+            outer_position: Some([80., 90.]),
+            maximized: true,
+        };
+        let saved = state.session_snapshot(window.clone());
+        let project = saved
+            .projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+            .unwrap()
+            .clone();
+        assert_eq!(saved.last_project, Some(project_id));
+        assert_eq!(project.tabs.len(), 2);
+        assert_eq!(project.tabs[0].caret, (2, 4));
+        assert_eq!(project.tabs[0].scroll, Some([5., 90.]));
+        assert_eq!(project.tabs[1].caret, (1, 5));
+        assert_eq!(project.active, Some(project.tabs[1].file.clone()));
+        assert_eq!(project.expanded.len(), 3);
+        assert_eq!(project.tree_scroll, Some([7., 42.]));
+        assert_eq!(project.panels.visible, [true, false, false]);
+        assert_eq!(project.panels.project_size, 3500);
+
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(other_id));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 1700));
+        // Другой проект не должен менять сохранённые вкладки и размеры первого.
+        let saved = state.session_snapshot(window.clone());
+        assert_eq!(saved.last_project, Some(other_id));
+        assert_eq!(
+            saved.projects.iter().find(|p| p.project_id == project_id),
+            Some(&project)
+        );
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        assert_eq!(
+            state.session_snapshot(window.clone()).projects.last(),
+            Some(&project)
+        );
+
+        let session = SessionRepository::new(sandbox.0.join("session"));
+        let saved = state.session_snapshot(window.clone());
+        session.save(&saved).unwrap();
+        // Новое имя меняет сессионные номера узлов; восстановление не зависит от них.
+        fs::write(game.join("nested/aaa.yml"), "new: true\n").unwrap();
+        let mut restored = Presentation::new(Localization::russian());
+        let loaded: SessionState = session.load().unwrap();
+        assert_eq!(loaded.window, window);
+        let effect = restored.load_session(loaded);
+        assert!(restored.restoring_session());
+        assert!(restored.project_manager_model().is_none());
+        complete(&mut restored, &repo, effect);
+        assert!(!restored.restoring_session());
+        assert!(restored.project_manager_model().is_none());
+        let model = restored.model();
+        assert_eq!(model.editor.tabs.len(), 2);
+        assert_eq!(
+            model.editor.document.as_ref().unwrap().document.line(0),
+            "proxy: true"
+        );
+        assert_eq!(model.editor.document.as_ref().unwrap().caret, (1, 5));
+        assert!(model.editor.document.as_ref().unwrap().restore_scroll);
+        assert_eq!(model.project.as_ref().unwrap().scroll, Some([7, 42]));
+        assert!(model.project.as_ref().unwrap().restore_scroll);
+        assert!(
+            model
+                .project
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.selected && row.label.as_ref() == "config.yml")
+        );
+        assert_eq!(restored.session_snapshot(window.clone()), saved);
+        // Удалённая вкладка пропускается, оставшаяся и геометрия восстанавливаются.
+        fs::remove_file(proxy.join("config.yml")).unwrap();
+        let mut partial = Presentation::new(Localization::russian());
+        let effect = partial.load_session(session.load().unwrap());
+        complete(&mut partial, &repo, effect);
+        assert_eq!(partial.model().editor.tabs.len(), 1);
+        assert_eq!(
+            partial.model().editor.document.unwrap().document.line(0),
+            "first: abc"
+        );
+        assert!(partial.project_status().is_some());
+        assert_eq!(
+            fs::read_to_string(game.join("nested/config.yml")).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn unavailable_or_failed_startup_restore_returns_to_picker() {
+        use msstudio::session::SessionState;
+        let sandbox = Sandbox::new();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let state = SessionState {
+            last_project: Some(project_id),
+            ..Default::default()
+        };
+        for result in [
+            ProjectCompletion::Failed,
+            ProjectCompletion::Opened(Err(ProjectError::ProjectNotFound)),
+        ] {
+            let mut restored = Presentation::new(Localization::russian());
+            assert!(matches!(
+                restored.load_session(state.clone()),
+                Effect::Project(ProjectOperation::Open { .. })
+            ));
+            assert!(restored.restoring_session());
+            let effect = restored.complete_project(result);
+            complete(&mut restored, &repo, effect);
+            assert!(!restored.restoring_session());
+            assert!(restored.project_manager_model().is_some());
+            assert!(restored.project_manager_model().unwrap().notice.is_some());
+            assert_eq!(
+                restored.session_snapshot(Default::default()).last_project,
+                None
+            );
+        }
     }
 
     #[test]

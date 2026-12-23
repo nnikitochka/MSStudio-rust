@@ -345,6 +345,56 @@ pub(super) fn apply_window_action(context: &eframe::egui::Context, action: Windo
     context.send_viewport_cmd(command);
 }
 
+/// Восстанавливаем нормальный размер, затем флаг максимизации. Wayland не
+/// предоставляет абсолютную позицию окна, поэтому её там не запрашиваем.
+pub(super) fn restore_session_window(context: &Context, saved: &msstudio::session::WindowState) {
+    let info = context.input(|input| input.viewport().clone());
+    let monitor = info.monitor_size.unwrap_or(vec2(32_768., 32_768.));
+    let size = vec2(
+        saved.inner_size[0].clamp(680., monitor.x.max(680.)),
+        saved.inner_size[1].clamp(420., monitor.y.max(420.)),
+    );
+    context.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    if let Some([x, y]) = saved.outer_position
+        && info.outer_rect.is_some()
+        && x >= 0.
+        && y >= 0.
+        && x + 40. < monitor.x
+        && y + 40. < monitor.y
+    {
+        context.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+    }
+    context.send_viewport_cmd(ViewportCommand::Maximized(saved.maximized));
+}
+
+/// Не перезаписываем нормальный размер при максимизации или минимизации.
+pub(super) fn capture_session_window(
+    context: &Context,
+    content: Rect,
+    previous: &msstudio::session::WindowState,
+) -> msstudio::session::WindowState {
+    let mut state = previous.clone();
+    let info = context.input(|input| input.viewport().clone());
+    if let Some(maximized) = info.maximized {
+        state.maximized = maximized;
+    }
+    if !state.maximized && info.minimized != Some(true) && info.fullscreen != Some(true) {
+        let size = content.size();
+        if size.x.is_finite() && size.y.is_finite() && size.x >= 680. && size.y >= 420. {
+            state.inner_size = [size.x.round().min(32_768.), size.y.round().min(32_768.)];
+            state.outer_position = info
+                .outer_rect
+                .map(|outer| [outer.left().round(), outer.top().round()])
+                .filter(|position| {
+                    position
+                        .iter()
+                        .all(|coordinate| coordinate.is_finite() && coordinate.abs() <= 65_536.)
+                });
+        }
+    }
+    state
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput, ViewportId, vec2};

@@ -145,6 +145,9 @@ pub(crate) struct ProjectRow {
 }
 
 pub(crate) struct ProjectModel {
+    pub epoch: u64,
+    pub scroll: Option<[u32; 2]>,
+    pub restore_scroll: bool,
     pub title: Key,
     pub hide: Control,
     pub rows: Vec<ProjectRow>,
@@ -166,6 +169,9 @@ pub(crate) struct EditorTab {
 }
 
 pub(crate) struct EditorDocument {
+    pub epoch: u64,
+    pub scroll: Option<[u32; 2]>,
+    pub restore_scroll: bool,
     pub id: FileId,
     pub document: PreviewText,
     pub caret: (usize, usize),
@@ -327,6 +333,9 @@ impl WorkbenchModel {
                 let mut rows = Vec::new();
                 collect_rows(&state.workspace, state.workspace.nodes(), 0, &mut rows);
                 ProjectModel {
+                    epoch: state.workspace.epoch(),
+                    scroll: state.workspace.tree_scroll(),
+                    restore_scroll: state.workspace.restore_tree_scroll(),
                     title: Key::ProjectTitle,
                     hide: Control::new(
                         Key::ProjectHide,
@@ -382,6 +391,9 @@ impl WorkbenchModel {
                     .collect(),
                 document: state.workspace.active_file().and_then(|id| {
                     Some(EditorDocument {
+                        epoch: state.workspace.epoch(),
+                        scroll: state.workspace.editor_scroll(id),
+                        restore_scroll: state.workspace.restore_editor_scroll(id),
                         id,
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),

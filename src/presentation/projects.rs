@@ -6,6 +6,7 @@ use std::{io::ErrorKind, path::PathBuf};
 use msstudio::{
     project_files::ProjectTree,
     projects::{Project, ProjectError, ProjectFileId, ProjectId, ServerRoot},
+    session::ProjectSessionState,
 };
 
 use crate::{
@@ -15,11 +16,14 @@ use crate::{
 
 use super::{Effect, FocusTarget, PanelId, Presentation};
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum ProjectOperation {
     List,
     Create(String),
-    Open(ProjectId),
+    Open {
+        id: ProjectId,
+        restore: Option<Box<ProjectSessionState>>,
+    },
     AddRoot {
         project: ProjectId,
         name: String,
@@ -62,13 +66,13 @@ pub(crate) enum ProjectAction {
 pub(super) struct Projects {
     list: Vec<Project>,
     active: Option<Project>,
-    visible: bool,
+    pub(super) visible: bool,
     project_name: String,
     root_name: String,
     root_path: String,
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
-    notice: Option<Key>,
+    pub(super) notice: Option<Key>,
 }
 
 pub(crate) struct ProjectManagerModel<'a> {
@@ -86,14 +90,14 @@ impl Projects {
         self.active.as_ref()
     }
 
-    fn request(&mut self, operation: ProjectOperation) -> Effect {
+    pub(super) fn request(&mut self, operation: ProjectOperation) -> Effect {
         if self.busy.is_some() {
             return Effect::None;
         }
         self.notice = None;
         self.busy = Some(match &operation {
             ProjectOperation::List => Key::ProjectsLoading,
-            ProjectOperation::Open(_) => Key::ProjectOpening,
+            ProjectOperation::Open { .. } => Key::ProjectOpening,
             ProjectOperation::Create(_) => Key::ProjectCreating,
             ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
             ProjectOperation::ReadFile { .. } => Key::ProjectReadingFile,
@@ -190,6 +194,16 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
+        if self.projects.visible
+            && !self.project_busy()
+            && matches!(action, ProjectAction::Open(_) | ProjectAction::Create)
+        {
+            self.remember_workspace_session();
+        }
+        let restore = match &action {
+            ProjectAction::Open(id) => self.saved_project_session(*id).cloned().map(Box::new),
+            _ => None,
+        };
         let session = &mut self.projects;
         if !session.visible || session.busy.is_some() {
             return Effect::None;
@@ -209,7 +223,10 @@ impl Presentation {
                 return session.request(ProjectOperation::Create(name.into()));
             }
             ProjectAction::Open(id) if session.list.iter().any(|entry| entry.id() == id) => {
-                return session.request(ProjectOperation::Open(id));
+                self.set_pending_panel_layout(restore.as_ref().map(|state| state.panels.clone()));
+                return self
+                    .projects
+                    .request(ProjectOperation::Open { id, restore });
             }
             ProjectAction::Open(_) => return Effect::None,
             ProjectAction::AddRoot => {
@@ -247,28 +264,52 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(crate) fn complete_project(&mut self, completion: ProjectCompletion) {
-        let session = &mut self.projects;
-        if session.busy.take().is_none() {
-            return; // Результат вне активной операции не меняет рабочую область.
+    pub(crate) fn complete_project(&mut self, completion: ProjectCompletion) -> Effect {
+        if self.projects.busy.take().is_none() {
+            return Effect::None; // Результат вне активной операции не меняет рабочую область.
         }
+        let opening = matches!(
+            completion,
+            ProjectCompletion::Opened(_) | ProjectCompletion::Failed
+        );
+        let automatic = opening && self.finish_startup_restore();
+        let pending_layout = if opening {
+            self.take_pending_panel_layout()
+        } else {
+            None
+        };
+        let changed = matches!(
+            &completion,
+            ProjectCompletion::Opened(Ok(_))
+                | ProjectCompletion::Created(Ok(_))
+                | ProjectCompletion::Added(Ok(_))
+                | ProjectCompletion::ReadFile { result: Ok(_), .. }
+        );
+        let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
             ProjectCompletion::Listed(Ok(list)) => session.list = list,
             ProjectCompletion::Opened(Ok((project, workspace))) => {
                 session.remember(project);
                 session.visible = false;
-                session.notice =
-                    (workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan);
+                session.notice = if workspace.restore_incomplete {
+                    Some(Key::SessionFilesSkipped)
+                } else {
+                    (workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan)
+                };
                 self.workspace = workspace;
                 self.switcher = None;
                 self.search = None;
                 self.search_worker.cancel();
                 self.reveal_caret = None;
-                self.visible[PanelId::Project.index()] = true;
-                self.restore_panels = None;
-                self.maximized_panel = None;
-                self.focus = FocusTarget::Panel(PanelId::Project);
+                if let Some(layout) = pending_layout {
+                    self.apply_panel_session(&layout);
+                } else if !automatic {
+                    self.visible[PanelId::Project.index()] = true;
+                    self.restore_panels = None;
+                    self.maximized_panel = None;
+                    self.focus = FocusTarget::Panel(PanelId::Project);
+                }
             }
             ProjectCompletion::Created(Ok((project, workspace))) => {
                 session.remember(project);
@@ -289,7 +330,7 @@ impl Presentation {
             }
             ProjectCompletion::Added(Ok((project, root, tree))) => {
                 if self.workspace.project_id() != Some(project.id()) {
-                    return;
+                    return Effect::None;
                 }
                 let previous_partial = self.workspace.partial_roots();
                 self.workspace.append_root(&root, tree.as_ref(), true);
@@ -316,7 +357,7 @@ impl Presentation {
                 result: Ok(preview),
             } => {
                 if self.workspace.project_id() != Some(project) {
-                    return;
+                    return Effect::None;
                 }
                 if self.workspace.insert_preview(id, preview) {
                     self.focus = FocusTarget::Editor;
@@ -337,6 +378,20 @@ impl Presentation {
             ProjectCompletion::Picked(Err(())) => {
                 session.notice = Some(Key::ProjectPickerUnavailable)
             }
+            ProjectCompletion::Opened(Err(_)) if automatic => {
+                self.clear_startup_project();
+                let effect = self.open_project_manager();
+                self.projects.notice = Some(Key::SessionProjectUnavailable);
+                self.session_changed();
+                return effect;
+            }
+            ProjectCompletion::Failed if automatic => {
+                self.clear_startup_project();
+                let effect = self.open_project_manager();
+                self.projects.notice = Some(Key::SessionProjectUnavailable);
+                self.session_changed();
+                return effect;
+            }
             ProjectCompletion::Listed(Err(error))
             | ProjectCompletion::Opened(Err(error))
             | ProjectCompletion::Created(Err(error))
@@ -346,6 +401,10 @@ impl Presentation {
             } => session.notice = Some(error_key(error)),
             ProjectCompletion::Failed => session.notice = Some(Key::ProjectIoError),
         }
+        if changed {
+            self.session_changed();
+        }
+        Effect::Changed
     }
 }
 

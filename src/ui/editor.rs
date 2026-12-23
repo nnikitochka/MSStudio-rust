@@ -202,7 +202,7 @@ impl Studio {
         let palette = self.palette;
         let mut child = section(
             ui,
-            ("editor-preview", active.id),
+            ("editor-preview", active.epoch, active.id),
             rect,
             Layout::top_down(Align::Min),
         );
@@ -236,8 +236,12 @@ impl Studio {
                 .max(0.);
             scroll = scroll.scroll_offset(vec2(x, y));
             actions.push(Action::CaretRevealHandled(active.id));
+        } else if active.restore_scroll
+            && let Some([x, y]) = active.scroll
+        {
+            scroll = scroll.scroll_offset(vec2(x as f32, y as f32));
         }
-        scroll
+        let output = scroll
             .content_margin(eframe::egui::Margin {
                 left: 0,
                 right: 0,
@@ -339,6 +343,10 @@ impl Studio {
                     }
                 },
             );
+        let offset = super::scroll_offset(output.state.clamped_offset());
+        if active.epoch != 0 && (active.restore_scroll || active.scroll != Some(offset)) {
+            actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
+        }
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {

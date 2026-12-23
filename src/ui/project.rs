@@ -130,50 +130,63 @@ impl Studio {
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
         let selection = panel.rows.iter().find(|row| row.selected).map(|row| row.id);
         let scroll_to = ui.ctx().data_mut(|data| {
-            let id = Id::unique("project-last-rendered-selection");
+            let id = Id::unique(("project-last-rendered-selection", panel.epoch));
             let previous = data.get_temp::<Option<TreeId>>(id).flatten();
             data.insert_temp(id, selection);
-            if previous != selection {
+            if !panel.restore_scroll && previous != selection {
                 selection
             } else {
                 None
             }
         });
-        let mut child = section(ui, "project-tree", body, Layout::top_down(Align::Min));
-        ScrollArea::both()
-            .auto_shrink([false, false])
-            .show_viewport(&mut child, |ui, viewport| {
-                let height = metrics::TREE_ROW_HEIGHT;
-                let padding = metrics::TREE_VERTICAL_INSET;
-                let origin = ui.max_rect().top();
-                ui.set_height(panel.rows.len() as f32 * height + padding * 2.);
-                // При навигации с клавиатуры новый выбор может быть за пределами
-                // видимой области; прокручиваем к нему без построения всех строк.
-                if let Some(selected) = scroll_to
-                    && let Some(index) = panel.rows.iter().position(|row| row.id == selected)
-                {
-                    let top = origin + padding + index as f32 * height;
-                    let clip = ui.clip_rect();
-                    ui.scroll_to_rect(
-                        Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), height)),
-                        None,
-                    );
+        let mut child = section(
+            ui,
+            ("project-tree", panel.epoch),
+            body,
+            Layout::top_down(Align::Min),
+        );
+        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
+        if panel.restore_scroll
+            && let Some([x, y]) = panel.scroll
+        {
+            scroll = scroll.scroll_offset(vec2(x as f32, y as f32));
+        }
+        let output = scroll.show_viewport(&mut child, |ui, viewport| {
+            let height = metrics::TREE_ROW_HEIGHT;
+            let padding = metrics::TREE_VERTICAL_INSET;
+            let origin = ui.max_rect().top();
+            ui.set_height(panel.rows.len() as f32 * height + padding * 2.);
+            // При навигации с клавиатуры новый выбор может быть за пределами
+            // видимой области; прокручиваем к нему без построения всех строк.
+            if let Some(selected) = scroll_to
+                && let Some(index) = panel.rows.iter().position(|row| row.id == selected)
+            {
+                let top = origin + padding + index as f32 * height;
+                let clip = ui.clip_rect();
+                ui.scroll_to_rect(
+                    Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), height)),
+                    None,
+                );
+            }
+            let first = ((viewport.min.y - padding).max(0.) / height).floor() as usize;
+            let end = (((viewport.max.y - padding).max(0.) / height).ceil() as usize + 1)
+                .min(panel.rows.len());
+            let first = first.min(end);
+            let top = origin + padding + first as f32 * height;
+            let rect = ui
+                .max_rect()
+                .with_min_y(top)
+                .with_max_y(origin + padding + end as f32 * height);
+            ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
+                for row in &panel.rows[first..end] {
+                    self.tree_row(ui, body, row, panel.active, actions);
                 }
-                let first = ((viewport.min.y - padding).max(0.) / height).floor() as usize;
-                let end = (((viewport.max.y - padding).max(0.) / height).ceil() as usize + 1)
-                    .min(panel.rows.len());
-                let first = first.min(end);
-                let top = origin + padding + first as f32 * height;
-                let rect = ui
-                    .max_rect()
-                    .with_min_y(top)
-                    .with_max_y(origin + padding + end as f32 * height);
-                ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
-                    for row in &panel.rows[first..end] {
-                        self.tree_row(ui, body, row, panel.active, actions);
-                    }
-                });
             });
+        });
+        let offset = super::scroll_offset(output.state.clamped_offset());
+        if panel.epoch != 0 && (panel.restore_scroll || panel.scroll != Some(offset)) {
+            actions.push(Action::SetTreeScroll(offset[0], offset[1]));
+        }
     }
 
     fn tree_row(

@@ -4,6 +4,7 @@
 mod panels;
 mod projects;
 mod search;
+mod session;
 
 use msstudio::config_search::SearchWorker;
 pub(crate) use panels::*;
@@ -113,6 +114,8 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    SetTreeScroll(u32, u32),
+    SetEditorScroll(FileId, u32, u32),
     ToggleMenu,
     CloseMenu,
     Escape,
@@ -140,7 +143,7 @@ pub(crate) enum Action {
     Window(WindowAction),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Effect {
     None,
     Changed,
@@ -151,6 +154,7 @@ pub(crate) enum Effect {
 pub(crate) struct Presentation {
     workspace: Workspace,
     projects: projects::Projects,
+    session: session::Session,
     visible: [bool; 3],
     restore_panels: Option<([bool; 3], Option<PanelId>)>,
     focus: FocusTarget,
@@ -179,6 +183,7 @@ impl Presentation {
         Self {
             workspace: Workspace::default(),
             projects: projects::Projects::default(),
+            session: session::Session::default(),
             visible: [true, true, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
@@ -493,6 +498,14 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
+        let effect = self.dispatch_action(action);
+        if effect == Effect::Changed && action.affects_session() {
+            self.session_changed();
+        }
+        effect
+    }
+
+    fn dispatch_action(&mut self, action: Action) -> Effect {
         let changed = match action {
             Action::Unavailable => false,
             // Мышиный stripe переключает видимость. Клавиатурный Activate сначала фокусирует.
@@ -548,6 +561,8 @@ impl Presentation {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
+            Action::SetTreeScroll(x, y) => self.workspace.set_tree_scroll(x, y),
+            Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;
                 self.show_menu = !self.show_menu;
