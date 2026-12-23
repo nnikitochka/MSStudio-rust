@@ -3,7 +3,11 @@ use std::{
     sync::Arc,
 };
 
-use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
+use msstudio::{
+    project_files::FileKind as DiskKind,
+    projects::{ProjectFileId, ProjectId, ServerRootId},
+    yaml::{YamlAnalysis, YamlDiagnosticKind, analyze},
+};
 
 #[cfg(test)]
 mod demo;
@@ -113,12 +117,21 @@ pub(crate) struct FileMetadata {
     pub source: Option<ProjectFileId>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct YamlErrorPosition {
+    pub kind: YamlDiagnosticKind,
+    pub line: usize,
+    pub column: usize,
+}
+
 /// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
 #[derive(Clone)]
 pub(crate) struct PreviewText {
     pub text: Arc<str>,
     starts: Arc<[u32]>,
     max_line_columns: usize,
+    yaml: Option<Arc<YamlAnalysis>>,
+    yaml_first_error: Option<YamlErrorPosition>,
 }
 
 impl PreviewText {
@@ -138,24 +151,84 @@ impl PreviewText {
             text: text.into(),
             starts: starts.into(),
             max_line_columns,
+            yaml: None,
+            yaml_first_error: None,
         }
+    }
+
+    /// Чтение и анализ принадлежат одному снимку. Вызывается рабочим потоком,
+    /// в том числе при обновлении файла из поиска и восстановлении сеанса.
+    pub(crate) fn for_path(text: String, path: &std::path::Path) -> Self {
+        let mut document = Self::new(text);
+        if DiskKind::from_path(path) == DiskKind::Yaml {
+            let analysis = analyze(&document.text);
+            // Координаты первой ошибки считаются на worker даже у длинной
+            // строки, а не при каждом кадре строки состояния.
+            document.yaml_first_error = analysis
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    matches!(
+                        diagnostic.kind,
+                        YamlDiagnosticKind::Syntax
+                            | YamlDiagnosticKind::DuplicateKey
+                            | YamlDiagnosticKind::UnknownAlias
+                    )
+                })
+                .map(|diagnostic| {
+                    let (line, column) = document.line_column(diagnostic.range.start);
+                    YamlErrorPosition {
+                        kind: diagnostic.kind,
+                        line,
+                        column,
+                    }
+                });
+            document.yaml = Some(Arc::new(analysis));
+        }
+        document
+    }
+
+    pub(crate) fn yaml(&self) -> Option<&YamlAnalysis> {
+        self.yaml.as_deref()
+    }
+
+    pub(crate) fn yaml_first_error(&self) -> Option<YamlErrorPosition> {
+        self.yaml_first_error
     }
 
     pub(crate) fn line_count(&self) -> usize {
         self.starts.len()
     }
 
-    pub(crate) fn line(&self, index: usize) -> &str {
+    pub(crate) fn line_range(&self, index: usize) -> std::ops::Range<usize> {
         let start = self.starts[index] as usize;
         let end = self
             .starts
             .get(index + 1)
             .map_or(self.text.len(), |&i| i as usize);
-        self.text[start..end]
+        let raw = &self.text[start..end];
+        let line = raw
             .strip_suffix('\n')
-            .map_or(&self.text[start..end], |line| {
-                line.strip_suffix('\r').unwrap_or(line)
-            })
+            .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
+        start..start + line.len()
+    }
+
+    pub(crate) fn line(&self, index: usize) -> &str {
+        &self.text[self.line_range(index)]
+    }
+
+    pub(crate) fn line_index(&self, byte: usize) -> usize {
+        self.starts
+            .partition_point(|&start| start as usize <= byte.min(self.text.len()))
+            .saturating_sub(1)
+    }
+
+    pub(crate) fn line_column(&self, byte: usize) -> (usize, usize) {
+        let index = self.line_index(byte);
+        let range = self.line_range(index);
+        // В том числе EOF после перевода строки — конец последней видимой строки.
+        let byte = self.text.floor_char_boundary(byte.min(range.end));
+        (index + 1, self.text[range.start..byte].chars().count() + 1)
     }
 
     pub(crate) fn max_line_columns(&self) -> usize {
@@ -163,7 +236,9 @@ impl PreviewText {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.text.len() + self.starts.len() * size_of::<u32>()
+        self.text.len()
+            + self.starts.len() * size_of::<u32>()
+            + self.yaml().map_or(0, YamlAnalysis::bytes)
     }
 }
 

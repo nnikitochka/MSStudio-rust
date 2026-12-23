@@ -217,7 +217,10 @@ pub(super) fn workspace() -> Workspace {
                 source: None,
             },
         );
-        previews.insert(id, PreviewText::new(doc.text.into()));
+        previews.insert(
+            id,
+            PreviewText::for_path(doc.text.into(), std::path::Path::new(doc.name)),
+        );
     }
     Workspace {
         project_name: Some(PROJECT_NAME.into()),

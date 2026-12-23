@@ -198,7 +198,7 @@ impl Workspace {
                 skipped = true;
                 continue;
             };
-            if !self.insert_preview(id, PreviewText::new(text)) {
+            if !self.insert_preview(id, PreviewText::for_path(text, tab.file.relative_path())) {
                 skipped = true;
                 continue;
             }

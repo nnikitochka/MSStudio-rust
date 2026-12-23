@@ -541,6 +541,52 @@ impl Studio {
             }
         }
 
+        if let Some(yaml) = &model.yaml {
+            let partial = yaml.limited || yaml.unavailable;
+            let key = match (yaml.errors > 0, partial) {
+                (false, false) => Key::YamlStatusOk,
+                (true, false) => Key::YamlStatusErrors,
+                (false, true) => Key::YamlStatusPartial,
+                (true, true) => Key::YamlStatusPartialErrors,
+            };
+            let label = self
+                .localization
+                .text(key)
+                .replace("{count}", &yaml.errors.to_string());
+            let width = text_width(&painter, &label, metrics::SMALL_SIZE);
+            let hit =
+                Rect::from_min_size(pos2(right - width - 6., y - 11.), vec2(width + 12., 22.));
+            control_response(ui, "status-yaml", hit, &label, false).on_hover_ui(|ui| {
+                ui.set_max_width(320.);
+                ui.label(self.localization.text(Key::YamlStatusExplanation));
+                if let Some(first) = yaml.first_error {
+                    ui.label(self.yaml_error_location(first.kind, first.line, first.column));
+                }
+                if yaml.limited {
+                    ui.label(self.localization.text(Key::YamlResourceLimit));
+                }
+                if yaml.unavailable {
+                    ui.label(self.localization.text(Key::YamlUnavailable));
+                }
+            });
+            let rgb = if yaml.errors > 0 {
+                palette.editor.error
+            } else if partial {
+                palette.warning
+            } else {
+                palette.success
+            };
+            text(
+                &painter,
+                pos2(right, y),
+                Align2::RIGHT_CENTER,
+                &label,
+                metrics::SMALL_SIZE,
+                rgb,
+            );
+            right -= width + 14.;
+        }
+
         let painter = painter.with_clip_rect(rect.with_max_x(right));
         let mut left = rect.left() + metrics::RAIL_WIDTH + metrics::ISLAND_INSET;
         text(

@@ -10,6 +10,7 @@ use eframe::egui::{
 use crate::{
     presentation::{Action, EditorDocument, EditorModel, EditorTab},
     theme::{EditorPalette, metrics},
+    workspace::PreviewText,
 };
 
 use super::{
@@ -22,6 +23,9 @@ use super::{
 // Для огромной однострочной конфигурации держим ограниченный фрагмент,
 // но после поиска он должен охватывать найденную колонку, а не только начало.
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
+const PREVIEW_TEXT_INSET: f32 = 51.;
+
+mod yaml;
 
 fn display_start(column: usize) -> usize {
     let index = column.saturating_sub(1);
@@ -32,7 +36,7 @@ fn display_start(column: usize) -> usize {
     }
 }
 
-fn preview_slice(line: &str, start_column: usize) -> (&str, bool) {
+fn preview_slice(line: &str, start_column: usize) -> (&str, bool, usize) {
     let start = line
         .char_indices()
         .nth(start_column)
@@ -42,7 +46,7 @@ fn preview_slice(line: &str, start_column: usize) -> (&str, bool) {
         .char_indices()
         .nth(MAX_VISIBLE_LINE_COLUMNS)
         .map_or(remaining.len(), |(byte, _)| byte);
-    (&remaining[..end], end < remaining.len())
+    (&remaining[..end], end < remaining.len(), start)
 }
 
 impl Studio {
@@ -224,11 +228,15 @@ impl Studio {
                 - rect.height() * 0.4)
                 .max(0.);
             let start = display_start(column);
-            let (source, _) = preview_slice(active.document.line(line - 1), start);
-            let galley = ui
-                .painter()
-                .layout_job(highlighted_line(source, &palette.editor));
-            let x = (51.
+            let (source, _, byte) = preview_slice(active.document.line(line - 1), start);
+            let offset = active.document.line_range(line - 1).start + byte;
+            let galley = ui.painter().layout_job(document_layout(
+                &active.document,
+                source,
+                offset,
+                &palette.editor,
+            ));
+            let x = (PREVIEW_TEXT_INSET
                 + galley
                     .pos_from_cursor(CCursor::new(column.saturating_sub(1) - start))
                     .left()
@@ -259,7 +267,7 @@ impl Studio {
                         .document
                         .max_line_columns()
                         .min(MAX_VISIBLE_LINE_COLUMNS);
-                    ui.set_min_width(51. + cell_width * visible_columns as f32 + 8.);
+                    ui.set_min_width(PREVIEW_TEXT_INSET + cell_width * visible_columns as f32 + 8.);
                     for index in rows {
                         let full = active.document.line(index);
                         let (line, column) = active.caret;
@@ -268,11 +276,17 @@ impl Studio {
                         } else {
                             0
                         };
-                        let (source, clipped_right) = preview_slice(full, start_column);
-                        let galley = ui
-                            .painter()
-                            .layout_job(highlighted_line(source, &palette.editor));
-                        let width = ui.available_width().max(51. + galley.size().x + 8.);
+                        let (source, clipped_right, byte) = preview_slice(full, start_column);
+                        let offset = active.document.line_range(index).start + byte;
+                        let galley = ui.painter().layout_job(document_layout(
+                            &active.document,
+                            source,
+                            offset,
+                            &palette.editor,
+                        ));
+                        let width = ui
+                            .available_width()
+                            .max(PREVIEW_TEXT_INSET + galley.size().x + 8.);
                         let (row, response) = ui.allocate_exact_size(
                             vec2(width, metrics::EDITOR_LINE_HEIGHT),
                             Sense::click(),
@@ -288,7 +302,8 @@ impl Studio {
                             FontId::monospace(metrics::BODY_SIZE),
                             color(palette.editor.gutter),
                         );
-                        let origin = row.left_center() + vec2(51., -galley.size().y * 0.5);
+                        let origin =
+                            row.left_center() + vec2(PREVIEW_TEXT_INSET, -galley.size().y * 0.5);
                         if response.clicked() {
                             let col = response.interact_pointer_pos().map_or(1, |position| {
                                 if source.is_empty() || position.x < origin.x {
@@ -339,6 +354,14 @@ impl Studio {
                                 Stroke::new(1., color(palette.accent)),
                             );
                         }
+                        self.yaml_diagnostics(
+                            painter,
+                            &response,
+                            &active.document,
+                            index,
+                            offset..offset + source.len(),
+                            &galley,
+                        );
                         painter.galley(origin, galley, color(palette.editor.text));
                     }
                 },
@@ -375,6 +398,19 @@ impl Studio {
             metrics::SMALL_SIZE,
             self.palette.muted,
         );
+    }
+}
+
+fn document_layout(
+    document: &PreviewText,
+    source: &str,
+    offset: usize,
+    palette: &EditorPalette,
+) -> LayoutJob {
+    if let Some(analysis) = document.yaml() {
+        yaml::layout_fragment(analysis, source, offset, palette)
+    } else {
+        highlighted_line(source, palette)
     }
 }
 
@@ -485,7 +521,8 @@ mod tests {
         let line = format!("{}needle{}", "Ж".repeat(20_000), "я".repeat(20_000));
         let column = 20_001;
         let start = display_start(column);
-        let (source, clipped_right) = preview_slice(&line, start);
+        let (source, clipped_right, byte_start) = preview_slice(&line, start);
+        assert_eq!(byte_start, start * "Ж".len());
         assert!(start > 0 && clipped_right);
         assert_eq!(source.chars().count(), MAX_VISIBLE_LINE_COLUMNS);
         let relative = column - 1 - start;

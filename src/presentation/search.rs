@@ -461,9 +461,13 @@ mod tests {
         state.complete_project(ProjectCompletion::ReadFile {
             project: id,
             id: file,
-            result: project.read_text(&source).map(PreviewText::new),
+            result: project
+                .read_text(&source)
+                .map(|text| PreviewText::for_path(text, source.relative_path())),
         });
-        assert_eq!(state.workspace.document(game_id).unwrap().line_count(), 1);
+        let original = state.workspace.document(game_id).unwrap();
+        assert_eq!(original.line_count(), 1);
+        assert!(original.yaml().is_some());
         fs::write(
             game.join("config.yml"),
             format!("пусто\n{}название: МиР\n", "строка\n".repeat(300)),
@@ -501,7 +505,9 @@ mod tests {
         state.complete_project(ProjectCompletion::ReadFile {
             project: id,
             id: file,
-            result: project.read_text(&source).map(PreviewText::new),
+            result: project
+                .read_text(&source)
+                .map(|text| PreviewText::for_path(text, source.relative_path())),
         });
         assert!(state.search_model().is_none());
         assert_eq!(
@@ -512,6 +518,11 @@ mod tests {
         let editor = state.model().editor.document.unwrap();
         assert_eq!(editor.caret, (302, 11));
         assert_eq!(editor.document.line(301), "название: МиР");
+        assert!(editor.document.yaml().is_some());
+        assert!(!std::ptr::eq(
+            original.yaml().unwrap(),
+            editor.document.yaml().unwrap()
+        ));
         assert!(editor.reveal_caret);
         state.dispatch(Action::CaretRevealHandled(game_id));
         assert!(!state.model().editor.document.unwrap().reveal_caret);

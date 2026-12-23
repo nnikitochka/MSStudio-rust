@@ -112,7 +112,7 @@ fn execute(
             id,
             result: repository
                 .and_then(|repo| repo.open(&project)?.read_text(&source))
-                .map(PreviewText::new),
+                .map(|text| PreviewText::for_path(text, source.relative_path())),
         },
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
@@ -218,6 +218,110 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[test]
+    fn yaml_preview_cache_is_bound_to_the_loaded_text_and_restores_fresh_analysis() {
+        use msstudio::yaml::YamlDiagnosticKind;
+
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let good = "ключ: \"Привет 🚀\"\r\ncount: 2 # текст\r\n";
+        let broken = "list: [1,\n";
+        fs::write(root.join("good.YML"), good).unwrap();
+        fs::write(root.join("broken.yaml"), broken).unwrap();
+        fs::write(root.join("server.properties"), "port=25565\n").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let file = |name| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::File(id) if row.label.as_ref() == name => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (good_id, broken_id, properties_id) = (
+            file("good.YML"),
+            file("broken.yaml"),
+            file("server.properties"),
+        );
+
+        action(&mut state, &repo, Action::OpenFile(good_id));
+        let doc = state.model().editor.document.unwrap().document;
+        assert_eq!(&*doc.text, good);
+        let analysis = doc.yaml().unwrap();
+        assert!(!analysis.highlights.is_empty());
+        assert!(analysis.diagnostics.is_empty());
+        assert!(doc.bytes() > PreviewText::new(good.into()).bytes());
+        assert_eq!(doc.line(0), "ключ: \"Привет 🚀\"");
+        assert_eq!(doc.line_column(good.find('🚀').unwrap()), (1, 15));
+        assert_eq!(doc.line_column(good.find("count").unwrap()), (2, 1));
+        assert_eq!(state.model().status.yaml.unwrap().errors, 0);
+
+        action(&mut state, &repo, Action::OpenFile(broken_id));
+        let invalid = state.model().editor.document.unwrap().document;
+        assert!(
+            invalid
+                .yaml()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == YamlDiagnosticKind::Syntax)
+        );
+        assert_eq!(state.model().status.yaml.unwrap().errors, 1);
+        action(&mut state, &repo, Action::OpenFile(properties_id));
+        assert!(state.model().status.yaml.is_none());
+        assert!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .yaml()
+                .is_none()
+        );
+
+        // Выбор существующей вкладки не запускает парсер и сохраняет тот же Arc.
+        action(&mut state, &repo, Action::OpenFile(good_id));
+        let selected = state.model().editor.document.unwrap().document;
+        assert!(std::ptr::eq(analysis, selected.yaml().unwrap()));
+
+        let snapshot = state.session_snapshot(Default::default());
+        fs::write(root.join("good.YML"), broken).unwrap();
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(snapshot);
+        complete(&mut restored, &repo, effect);
+        let active = restored.model().editor.document.unwrap().document;
+        assert_eq!(&*active.text, broken);
+        assert!(
+            active
+                .yaml()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == YamlDiagnosticKind::Syntax)
+        );
+        assert!(!std::ptr::eq(analysis, active.yaml().unwrap()));
+        assert_eq!(restored.model().status.yaml.unwrap().errors, 1);
+        assert_eq!(fs::read_to_string(root.join("good.YML")).unwrap(), broken);
+        assert_eq!(
+            fs::read_to_string(root.join("broken.yaml")).unwrap(),
+            broken
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     }
 
     #[test]
