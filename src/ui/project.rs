@@ -1,5 +1,6 @@
 use eframe::egui::{
-    Align, Align2, FontFamily, FontId, Id, Layout, Pos2, Rect, ScrollArea, Sense, Ui, pos2, vec2,
+    Align, Align2, FontFamily, FontId, Id, IdSalt, Layout, Pos2, Rect, ScrollArea, Sense, Ui,
+    UiBuilder, pos2, scroll_area::State, vec2,
 };
 
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
 use super::{
     Studio,
     icons::{Icon, glyph},
-    widgets::{color, control_action, interactive, section, text},
+    widgets::{color, control_action, interactive, text},
 };
 
 mod glyphs;
@@ -128,28 +129,55 @@ impl Studio {
         let body = rect.with_min_y(header.bottom());
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
+        let enabled = ui.is_enabled();
         let selection = panel.rows.iter().find(|row| row.selected).map(|row| row.id);
-        let scroll_to = ui.ctx().data_mut(|data| {
-            let id = Id::unique(("project-last-rendered-selection", panel.epoch, panel.root));
-            let previous = data.get_temp::<Option<TreeId>>(id).flatten();
-            data.insert_temp(id, selection);
-            if !panel.restore_scroll && previous != selection {
-                selection
-            } else {
-                None
-            }
-        });
-        let mut child = section(
-            ui,
-            ("project-tree", panel.epoch, panel.root),
-            body,
-            Layout::top_down(Align::Min),
+        let scroll_to = if enabled {
+            ui.ctx().data_mut(|data| {
+                let id = Id::unique(("project-last-rendered-selection", panel.epoch, panel.root));
+                let previous = data.get_temp::<Option<TreeId>>(id).flatten();
+                data.insert_temp(id, selection);
+                if !panel.restore_scroll && previous != selection {
+                    selection
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // Модальное окно добавляет свой родительский Ui. Относительный id
+        // ScrollArea при этом изменился бы, а дерево прыгнуло бы к нулю.
+        let normal_scope = Id::unique(("project-tree", panel.epoch, panel.root));
+        let scope = if enabled {
+            normal_scope
+        } else {
+            normal_scope.with("frozen")
+        };
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .scope_id(scope)
+                .max_rect(body)
+                .layout(Layout::top_down(Align::Min)),
         );
-        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
-        if panel.restore_scroll
-            && let Some([x, y]) = panel.scroll
-        {
-            scroll = scroll.scroll_offset(vec2(x as f32, y as f32));
+        child.set_clip_rect(ui.clip_rect().intersect(body));
+        let mut scroll = ScrollArea::both()
+            .id_salt("tree-viewport")
+            .auto_shrink([false, false]);
+        // Копируем только точное смещение активного viewport: перенос состояния
+        // целиком принёс бы в заблокированный фон кинетическую скорость и анимацию.
+        // ScrollArea сначала создаёт IdSalt, затем использует его в make_persistent_id.
+        let saved_offset = || panel.scroll.map(|[x, y]| vec2(x as f32, y as f32));
+        let offset = if panel.restore_scroll {
+            saved_offset()
+        } else if !enabled {
+            State::load(ui.ctx(), normal_scope.with(IdSalt::new("tree-viewport")))
+                .map(|state| state.clamped_offset())
+                .or_else(saved_offset)
+        } else {
+            None
+        };
+        if let Some(offset) = offset {
+            scroll = scroll.scroll_offset(offset);
         }
         let output = scroll.show_viewport(&mut child, |ui, viewport| {
             let height = metrics::TREE_ROW_HEIGHT;
@@ -184,7 +212,7 @@ impl Studio {
             });
         });
         let offset = super::scroll_offset(output.state.clamped_offset());
-        if panel.epoch != 0 && (panel.restore_scroll || panel.scroll != Some(offset)) {
+        if enabled && panel.epoch != 0 && (panel.restore_scroll || panel.scroll != Some(offset)) {
             actions.push(Action::SetTreeScroll(panel.root, offset[0], offset[1]));
         }
     }
@@ -322,6 +350,91 @@ pub(super) fn file_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_tree_copies_both_axes_without_consuming_selection_or_restore() {
+        use crate::{localization::Localization, workspace::FileId};
+        use eframe::egui::{Context, RawInput};
+
+        let context = Context::default();
+        let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let mut panel = studio.presentation.model().project.unwrap();
+        let command = panel.rows[0].context;
+        panel.epoch = 42;
+        panel.rows = (0..220)
+            .map(|id| ProjectRow {
+                id: TreeId::File(FileId::Live(id)),
+                label: format!("{id:03}-{}", "long-file-name-".repeat(10)).into(),
+                depth: 0,
+                item: TreeItem::File(FileKind::Text),
+                selected: false,
+                select_action: Action::Unavailable,
+                activate_action: Action::Unavailable,
+                disclosure_action: None,
+                context: command,
+            })
+            .collect();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
+        let frame = |panel: &ProjectModel, disabled: bool| {
+            let mut actions = Vec::new();
+            context
+                .run_ui(
+                    RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if disabled {
+                            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                                studio.project_panel(ui, rect, panel, &mut actions)
+                            });
+                        } else {
+                            studio.project_panel(ui, rect, panel, &mut actions);
+                        }
+                    },
+                )
+                .drop_without_applying_deltas();
+            actions
+        };
+        let normal_scope = Id::unique(("project-tree", panel.epoch, panel.root));
+        let scroll_salt = IdSalt::new("tree-viewport");
+        let normal_id = normal_scope.with(scroll_salt);
+        let frozen_id = normal_scope.with("frozen").with(scroll_salt);
+        let history = Id::unique(("project-last-rendered-selection", panel.epoch, panel.root));
+        panel.scroll = Some([37, 1200]);
+        panel.restore_scroll = true;
+        // Восстановление могло ещё не завершиться, когда открылась модалка.
+        assert!(frame(&panel, true).is_empty());
+        assert!(State::load(&context, normal_id).is_none());
+        assert_eq!(
+            State::load(&context, frozen_id).unwrap().clamped_offset(),
+            vec2(37., 1200.)
+        );
+        frame(&panel, false);
+        let before = State::load(&context, normal_id).unwrap().clamped_offset();
+        assert_eq!(before, vec2(37., 1200.));
+        panel.restore_scroll = false;
+        panel.scroll = Some([0, 0]); // Снимок UI имеет приоритет над моделью.
+        panel.rows[180].selected = true;
+        assert!(frame(&panel, true).is_empty());
+        assert_eq!(
+            State::load(&context, frozen_id).unwrap().clamped_offset(),
+            before
+        );
+        assert_eq!(
+            State::load(&context, normal_id).unwrap().clamped_offset(),
+            before
+        );
+        assert_eq!(
+            context.data_mut(|data| data.get_temp::<Option<TreeId>>(history)),
+            Some(None)
+        );
+        frame(&panel, false);
+        assert_eq!(
+            context.data_mut(|data| data.get_temp::<Option<TreeId>>(history)),
+            Some(Some(panel.rows[180].id))
+        );
+    }
 
     #[test]
     fn normal_tree_geometry_matches_reference_at_each_depth() {
