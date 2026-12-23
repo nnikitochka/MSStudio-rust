@@ -2,8 +2,13 @@
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
 mod panels;
+mod search;
 
 pub(crate) use panels::*;
+pub(crate) use search::{SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab};
+
+use crate::localization::Localization;
+use search::SearchSession;
 
 use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, Workspace};
 
@@ -110,6 +115,7 @@ pub(crate) enum Action {
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     OpenFile(FileId),
+    OpenSearch,
     RevealFile(FileId),
     CloseFile(FileId),
     CloseFocusedContent,
@@ -140,10 +146,18 @@ pub(crate) struct Presentation {
     maximized_panel: Option<PanelId>,
     show_menu: bool,
     switcher: Option<SwitchTarget>,
+    search: Option<SearchSession>,
+    localization: Localization,
 }
 
 impl Default for Presentation {
     fn default() -> Self {
+        Self::new(Localization::russian())
+    }
+}
+
+impl Presentation {
+    pub(crate) fn new(localization: Localization) -> Self {
         Self {
             workspace: Workspace::default(),
             visible: [true, true, false],
@@ -154,13 +168,56 @@ impl Default for Presentation {
             maximized_panel: None,
             show_menu: false,
             switcher: None,
+            search: None,
+            localization,
         }
     }
-}
-
-impl Presentation {
     pub(crate) fn model(&self) -> WorkbenchModel {
         WorkbenchModel::from_state(self)
+    }
+
+    pub(crate) fn can_open_search(&self) -> bool {
+        self.search.is_none() && self.switcher.is_none()
+    }
+
+    pub(crate) fn search_model(&self) -> Option<SearchModel<'_>> {
+        self.search.as_ref().map(SearchSession::model)
+    }
+
+    pub(crate) fn dispatch_search(&mut self, action: SearchAction) -> Effect {
+        let Some(search) = &mut self.search else {
+            return Effect::None;
+        };
+        let changed = match action {
+            SearchAction::EditQuery(query) => search.set_query(query),
+            SearchAction::SetTab(tab) => search.set_tab(tab),
+            SearchAction::MoveTab { forward } => search.change_tab(forward),
+            SearchAction::MoveSelection { forward } => search.move_selection(forward),
+            SearchAction::Confirm => {
+                let Some(action) = search.selected() else {
+                    return Effect::None;
+                };
+                return self.activate_search_result(action);
+            }
+            SearchAction::Choose(action) if search.contains(action) => {
+                return self.activate_search_result(action);
+            }
+            SearchAction::Choose(_) => false,
+            SearchAction::Dismiss => self.search.take().is_some(),
+        };
+        if changed {
+            Effect::Changed
+        } else {
+            Effect::None
+        }
+    }
+
+    fn activate_search_result(&mut self, action: Action) -> Effect {
+        self.search = None;
+        match self.dispatch(action) {
+            Effect::None => Effect::Changed,
+            effect => effect,
+        }
     }
 
     fn panel_visible(&self, panel: PanelId) -> bool {
@@ -406,6 +463,12 @@ impl Presentation {
                 true
             }
             Action::OpenFile(file) => self.open_file(file),
+            Action::OpenSearch if self.can_open_search() => {
+                self.show_menu = false;
+                self.search = Some(SearchSession::new(self, self.localization));
+                true
+            }
+            Action::OpenSearch => false,
             Action::RevealFile(file) => {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed

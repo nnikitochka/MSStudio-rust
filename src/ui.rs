@@ -1,4 +1,4 @@
-use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, ViewportCommand};
+use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
 
 use crate::{
     localization::{Key, Localization},
@@ -10,10 +10,12 @@ use crate::{
 };
 
 mod chrome;
+mod double_shift;
 mod editor;
 mod icons;
 mod layout;
 mod project;
+mod search;
 mod switcher;
 mod tool_windows;
 mod widgets;
@@ -29,6 +31,7 @@ pub(crate) struct Studio {
     smoke: bool,
     empty_window: bool,
     diagnostics: bool,
+    double_shift: double_shift::DoubleShift,
 }
 
 impl Studio {
@@ -42,11 +45,12 @@ impl Studio {
         configure_theme(context, &ISLAND_DARK);
         Self {
             localization,
-            presentation: Presentation::default(),
+            presentation: Presentation::new(localization),
             palette: &ISLAND_DARK,
             smoke,
             empty_window,
             diagnostics,
+            double_shift: double_shift::DoubleShift::default(),
         }
     }
 
@@ -204,38 +208,33 @@ impl Studio {
     }
 
     fn workbench(&mut self, ui: &mut Ui) {
+        let can_open_search =
+            self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
+        if self.double_shift.detect(ui.ctx(), can_open_search) {
+            self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
+        }
+
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         let mut actions = Vec::new();
+        if let Some(search) = self.presentation.search_model() {
+            // Рисуем прежний фон как есть, но без hit-test, drag и контекстных меню.
+            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                ui.set_opacity(1.);
+                self.draw_workbench(ui, &layout, &model, &mut actions);
+            });
+            let actions = self.search_popup(ui, layout.window, search);
+            for action in actions {
+                if self.presentation.dispatch_search(action) == Effect::Changed {
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
+
         self.shortcuts(ui.ctx(), &model, &mut actions);
         let shortcut_count = actions.len();
-
-        self.toolbar(ui, layout.toolbar, &model.toolbar, &mut actions);
-        self.rails(
-            ui,
-            layout.left_rail,
-            layout.right_rail,
-            &model.rails,
-            &mut actions,
-        );
-        if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
-            island(ui, rect, self.palette);
-            self.project_panel(ui, rect, panel, &mut actions);
-        }
-        island(ui, layout.editor, self.palette);
-        self.editor(ui, layout.editor, &model.editor, &mut actions);
-        if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
-            island(ui, rect, self.palette);
-            self.details_panel(ui, rect, panel, &mut actions);
-        }
-        if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
-            island(ui, rect, self.palette);
-            self.console(ui, rect, panel, &mut actions);
-        }
-        self.status_bar(ui, layout.status, &model.status, &mut actions);
-        if let Some(menu) = &model.menu {
-            self.main_menu(ui, layout.toolbar.left_bottom(), menu, &mut actions);
-        }
+        self.draw_workbench(ui, &layout, &model, &mut actions);
         if let Some(switcher) = &model.switcher {
             // В модальном Switcher фон виден, но не отправляет действия.
             actions.truncate(shortcut_count);
@@ -245,6 +244,41 @@ impl Studio {
         }
         self.resize_window(ui, layout.window);
         self.apply_actions(ui.ctx(), actions);
+    }
+
+    fn draw_workbench(
+        &self,
+        ui: &mut Ui,
+        layout: &WorkbenchLayout,
+        model: &WorkbenchModel,
+        actions: &mut Vec<Action>,
+    ) {
+        self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
+        self.rails(
+            ui,
+            layout.left_rail,
+            layout.right_rail,
+            &model.rails,
+            actions,
+        );
+        if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
+            island(ui, rect, self.palette);
+            self.project_panel(ui, rect, panel, actions);
+        }
+        island(ui, layout.editor, self.palette);
+        self.editor(ui, layout.editor, &model.editor, actions);
+        if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
+            island(ui, rect, self.palette);
+            self.details_panel(ui, rect, panel, actions);
+        }
+        if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
+            island(ui, rect, self.palette);
+            self.console(ui, rect, panel, actions);
+        }
+        self.status_bar(ui, layout.status, &model.status, actions);
+        if let Some(menu) = &model.menu {
+            self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);
+        }
     }
 }
 
@@ -378,6 +412,135 @@ mod tests {
     fn press(context: &Context, studio: &mut Studio, key_value: KeyboardKey, modifiers: Modifiers) {
         key(context, studio, key_value, modifiers);
         flush(context, studio);
+    }
+
+    fn shift_key(key: KeyboardKey, pressed: bool) -> [Event; 2] {
+        let modifiers = if pressed {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        [
+            Event::ModifiersChanged(modifiers),
+            Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers,
+            },
+        ]
+    }
+
+    #[test]
+    fn egui_double_shift_is_modal_and_preserves_input_in_the_same_batch() {
+        let context = Context::default();
+        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        flush(&context, &mut studio);
+        let gesture = || {
+            [
+                (KeyboardKey::ShiftLeft, true),
+                (KeyboardKey::ShiftLeft, false),
+                (KeyboardKey::ShiftRight, true),
+                (KeyboardKey::ShiftRight, false),
+            ]
+            .into_iter()
+            .flat_map(|(key, pressed)| shift_key(key, pressed))
+        };
+        frame(
+            &context,
+            &mut studio,
+            gesture()
+                .chain([
+                    Event::Key {
+                        key: KeyboardKey::S,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Text("server.properties".into()),
+                ])
+                .collect(),
+            Modifiers::NONE,
+        )
+        .drop_without_applying_deltas();
+        let search = studio
+            .presentation
+            .search_model()
+            .expect("search opened on release");
+        assert_eq!(search.query, "server.properties");
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(document(&studio), Some(FileId::Plugin));
+        press(&context, &mut studio, KeyboardKey::Enter, Modifiers::NONE);
+        assert!(studio.presentation.search_model().is_none());
+        assert_eq!(document(&studio), Some(FileId::ServerProperties));
+
+        frame(
+            &context,
+            &mut studio,
+            [Event::Key {
+                key: KeyboardKey::S,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+            .into_iter()
+            .chain(gesture())
+            .collect(),
+            Modifiers::NONE,
+        )
+        .drop_without_applying_deltas();
+        // Не открываем во время набора Shift+буква.
+        assert!(studio.presentation.search_model().is_none());
+    }
+
+    #[test]
+    fn egui_search_tabs_escape_outside_click_and_result_click() {
+        use crate::presentation::SearchTab;
+
+        let context = Context::default();
+        let mut studio = Studio::new(&context, Localization::russian(), false, false, false);
+        flush(&context, &mut studio);
+        let search_button = pos2(SCREEN.x - 175., 20.);
+        click(&context, &mut studio, search_button);
+        assert!(studio.presentation.search_model().is_some());
+        press(&context, &mut studio, KeyboardKey::Tab, Modifiers::NONE);
+        assert_eq!(
+            studio.presentation.search_model().unwrap().tab,
+            SearchTab::Files
+        );
+        press(&context, &mut studio, KeyboardKey::Tab, Modifiers::SHIFT);
+        assert_eq!(
+            studio.presentation.search_model().unwrap().tab,
+            SearchTab::All
+        );
+
+        // Закрытие по клику на полосу окна не закрывает само приложение.
+        click(&context, &mut studio, pos2(SCREEN.x - 20., 20.));
+        assert!(studio.presentation.search_model().is_none());
+        assert_eq!(document(&studio), Some(FileId::Plugin));
+
+        click(&context, &mut studio, search_button);
+        press(&context, &mut studio, KeyboardKey::Escape, Modifiers::NONE);
+        assert!(studio.presentation.search_model().is_none());
+
+        click(&context, &mut studio, search_button);
+        frame(
+            &context,
+            &mut studio,
+            vec![Event::Text("build.gradle".into())],
+            Modifiers::NONE,
+        )
+        .drop_without_applying_deltas();
+        flush(&context, &mut studio);
+        let rows = studio.presentation.search_model().unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        // Верхняя четверть окна, сразу под заголовком и полем ввода.
+        click(&context, &mut studio, pos2(SCREEN.x * 0.5, 245.));
+        assert_eq!(document(&studio), Some(FileId::BuildScript));
+        assert!(studio.presentation.search_model().is_none());
     }
 
     fn document(studio: &Studio) -> Option<FileId> {

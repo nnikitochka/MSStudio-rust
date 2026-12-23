@@ -304,7 +304,6 @@ impl WorkbenchModel {
         let show_project = state.panel_visible(PanelId::Project);
         let show_terminal = state.panel_visible(PanelId::Terminal);
         let show_details = state.panel_visible(PanelId::Details);
-        let any_visible = show_project || show_terminal || show_details;
         Self {
             toolbar: ToolbarModel {
                 menu: Control::new(Key::MainMenu, Icon::Menu, Action::ToggleMenu),
@@ -317,7 +316,7 @@ impl WorkbenchModel {
                 debug: Control::unavailable(Key::ToolbarDebug, Icon::Debug),
                 stop: Control::unavailable(Key::ToolbarStop, Icon::Stop),
                 more: Control::unavailable(Key::ToolbarMore, Icon::More),
-                search: Control::unavailable(Key::ToolbarSearch, Icon::Search),
+                search: Control::new(Key::ToolbarSearch, Icon::Search, Action::OpenSearch),
                 settings: Control::unavailable(Key::ToolbarSettings, Icon::Settings),
                 window_controls: [
                     Control::new(
@@ -352,69 +351,7 @@ impl WorkbenchModel {
                     state,
                 ),
             },
-            menu: state.show_menu.then(|| MenuModel {
-                items: [
-                    MenuItem {
-                        control: Control::new(
-                            if show_project {
-                                if state.focus == FocusTarget::Panel(PanelId::Project) {
-                                    Key::HideProject
-                                } else {
-                                    Key::FocusProject
-                                }
-                            } else {
-                                Key::ShowProject
-                            },
-                            Icon::Folder,
-                            Action::ActivatePanel(PanelId::Project),
-                        ),
-                        shortcut: "Alt+1",
-                    },
-                    MenuItem {
-                        control: Control::new(
-                            if show_terminal {
-                                if state.focus == FocusTarget::Panel(PanelId::Terminal) {
-                                    Key::HideTerminal
-                                } else {
-                                    Key::FocusTerminal
-                                }
-                            } else {
-                                Key::ShowTerminal
-                            },
-                            Icon::Terminal,
-                            Action::ActivatePanel(PanelId::Terminal),
-                        ),
-                        shortcut: "Alt+F12",
-                    },
-                    MenuItem {
-                        control: Control::new(
-                            if show_details {
-                                Key::HideDetails
-                            } else {
-                                Key::ShowDetails
-                            },
-                            Icon::Panel,
-                            Action::TogglePanel(PanelId::Details),
-                        ),
-                        shortcut: "",
-                    },
-                    MenuItem {
-                        control: Control {
-                            enabled: any_visible || state.restore_panels.is_some(),
-                            ..Control::new(
-                                if any_visible {
-                                    Key::HideAllPanels
-                                } else {
-                                    Key::RestorePanels
-                                },
-                                Icon::Panel,
-                                Action::ToggleAllPanels,
-                            )
-                        },
-                        shortcut: "Ctrl+Shift+F12",
-                    },
-                ],
-            }),
+            menu: state.show_menu.then(|| workbench_menu(state)),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
                 collect_rows(&state.workspace, PROJECT_TREE, 0, &mut rows);
@@ -531,6 +468,76 @@ impl WorkbenchModel {
                 .switcher
                 .map(|selected| switcher_model(state, selected)),
         }
+    }
+}
+
+pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
+    let show_project = state.panel_visible(PanelId::Project);
+    let show_terminal = state.panel_visible(PanelId::Terminal);
+    let show_details = state.panel_visible(PanelId::Details);
+    let any_visible = show_project || show_terminal || show_details;
+    MenuModel {
+        items: [
+            MenuItem {
+                control: Control::new(
+                    if show_project {
+                        if state.focus == FocusTarget::Panel(PanelId::Project) {
+                            Key::HideProject
+                        } else {
+                            Key::FocusProject
+                        }
+                    } else {
+                        Key::ShowProject
+                    },
+                    Icon::Folder,
+                    Action::ActivatePanel(PanelId::Project),
+                ),
+                shortcut: "Alt+1",
+            },
+            MenuItem {
+                control: Control::new(
+                    if show_terminal {
+                        if state.focus == FocusTarget::Panel(PanelId::Terminal) {
+                            Key::HideTerminal
+                        } else {
+                            Key::FocusTerminal
+                        }
+                    } else {
+                        Key::ShowTerminal
+                    },
+                    Icon::Terminal,
+                    Action::ActivatePanel(PanelId::Terminal),
+                ),
+                shortcut: "Alt+F12",
+            },
+            MenuItem {
+                control: Control::new(
+                    if show_details {
+                        Key::HideDetails
+                    } else {
+                        Key::ShowDetails
+                    },
+                    Icon::Panel,
+                    Action::TogglePanel(PanelId::Details),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control {
+                    enabled: any_visible || state.restore_panels.is_some(),
+                    ..Control::new(
+                        if any_visible {
+                            Key::HideAllPanels
+                        } else {
+                            Key::RestorePanels
+                        },
+                        Icon::Panel,
+                        Action::ToggleAllPanels,
+                    )
+                },
+                shortcut: "Ctrl+Shift+F12",
+            },
+        ],
     }
 }
 

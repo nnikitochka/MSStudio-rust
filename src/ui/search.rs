@@ -1,0 +1,372 @@
+use eframe::egui::{
+    Align2, Area, Color32, Event, FontId, Frame, Id, Key, Layout, Modal, Modifiers, Order, Pos2,
+    Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, style::ScrollAnimation, vec2,
+};
+
+use crate::{
+    presentation::{SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab},
+    theme::metrics,
+};
+
+use super::{
+    Studio,
+    icons::{Icon, glyph},
+    project::file_icon,
+    widgets::{color, interactive, section, text, text_width},
+};
+
+// Размеры frontend Search Everywhere и отступы Islands Dark. Панель не зависит от дерева.
+const WIDTH: f32 = 700.;
+const HEADER: f32 = 43.;
+const FIELD: f32 = 36.;
+const ROW: f32 = 24.;
+const SECTION: f32 = 22.;
+const FOOTER: f32 = 32.;
+const INSET: f32 = 4.;
+const SAFE_AREA: f32 = 8.;
+
+fn popup_position(window: Rect, width: f32) -> Pos2 {
+    pos2(
+        window.center().x - width * 0.5,
+        (window.top() + window.height() * 0.25 - (HEADER + FIELD) * 0.5)
+            .max(window.top() + SAFE_AREA),
+    )
+}
+
+impl Studio {
+    pub(super) fn search_popup(
+        &self,
+        ui: &mut Ui,
+        window: Rect,
+        model: SearchModel<'_>,
+    ) -> Vec<SearchAction> {
+        let keyboard = search_keys(ui);
+        let popup_id = Id::unique("workspace-search");
+        let input_id = popup_id.with("input");
+        let scroll_id = popup_id.with("selected");
+        let width = WIDTH.min((window.width() - 2. * SAFE_AREA).max(0.));
+        let position = popup_position(window, width);
+        let remaining = window.bottom() - position.y - SAFE_AREA - HEADER - FIELD - FOOTER;
+        let mut actions = Vec::new();
+
+        ui.ctx().memory_mut(|memory| {
+            if !memory.has_focus(input_id) {
+                memory.request_focus(input_id);
+            }
+        });
+        let follow_selection = ui.ctx().data_mut(|data| {
+            let previous = data.get_temp::<usize>(scroll_id);
+            data.insert_temp(scroll_id, model.selection_revision);
+            previous != Some(model.selection_revision)
+        });
+        let popup = Modal::new(popup_id)
+            .area(
+                Area::new(popup_id)
+                    .order(Order::Foreground)
+                    .fixed_pos(position)
+                    .fade_in(false)
+                    .sense(Sense::hover()),
+            )
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(Frame::NONE)
+            .show(ui.ctx(), |ui| {
+                let heading = model.heading.map_or(0., |_| SECTION);
+                let body = (model.rows.len().max(1) as f32 * ROW + heading + 2. * INSET)
+                    .min(remaining.clamp(ROW, 600.));
+                let (bounds, _) = ui.allocate_exact_size(
+                    vec2(width, HEADER + FIELD + body + FOOTER),
+                    Sense::hover(),
+                );
+                self.paint_search_frame(ui, bounds);
+                self.search_tabs(ui, bounds, model.tab, &mut actions);
+                self.search_field(ui, bounds, input_id, &model, &mut actions);
+                let list = Rect::from_min_size(
+                    bounds.left_top() + vec2(INSET, HEADER + FIELD + INSET),
+                    vec2(width - 2. * INSET, body - 2. * INSET),
+                );
+                self.search_results(ui, list, &model, follow_selection, &mut actions);
+
+                text(
+                    ui.painter(),
+                    bounds.left_bottom() + vec2(12., -FOOTER * 0.5),
+                    Align2::LEFT_CENTER,
+                    self.localization.text(model.footer),
+                    metrics::SMALL_SIZE,
+                    self.palette.muted,
+                );
+            });
+        if popup.backdrop_response.clicked()
+            || !ui.input(|input| input.focused)
+            || keyboard
+                .iter()
+                .any(|key| matches!(key, SearchAction::Dismiss))
+        {
+            actions.clear();
+            actions.push(SearchAction::Dismiss);
+        } else {
+            // В одном пакете могут прийти ввод и Enter: сперва применяем новую строку.
+            actions.extend(keyboard);
+        }
+        if actions.iter().any(|action| {
+            matches!(
+                action,
+                SearchAction::Dismiss | SearchAction::Choose(_) | SearchAction::Confirm
+            )
+        }) {
+            ui.ctx().data_mut(|data| data.remove::<usize>(scroll_id));
+        }
+        actions
+    }
+
+    fn paint_search_frame(&self, ui: &Ui, bounds: Rect) {
+        let palette = self.palette;
+        ui.painter()
+            .rect_filled(bounds, metrics::ISLAND_RADIUS, color(palette.popup));
+        ui.painter().rect_stroke(
+            bounds,
+            metrics::ISLAND_RADIUS,
+            Stroke::new(1., color(palette.outline)),
+            StrokeKind::Inside,
+        );
+        for y in [
+            bounds.top() + HEADER,
+            bounds.top() + HEADER + FIELD,
+            bounds.bottom() - FOOTER,
+        ] {
+            ui.painter().hline(
+                bounds.left() + 1. ..=bounds.right() - 1.,
+                y,
+                Stroke::new(1., color(palette.outline)),
+            );
+        }
+    }
+
+    fn search_tabs(
+        &self,
+        ui: &mut Ui,
+        bounds: Rect,
+        current: SearchTab,
+        actions: &mut Vec<SearchAction>,
+    ) {
+        let mut x = bounds.left() + INSET;
+        for tab in SearchTab::ALL {
+            let label = self.localization.text(tab.label());
+            let width = text_width(ui.painter(), label, metrics::BODY_SIZE) + 24.;
+            let tab_rect =
+                Rect::from_min_size(pos2(x, bounds.top() + 6.), vec2(width, HEADER - 10.));
+            x += width + 2.;
+            let response = interactive(ui, ("search-tab", label), tab_rect, label);
+            ui.painter().rect_filled(
+                tab_rect,
+                metrics::CONTROL_RADIUS,
+                if tab == current {
+                    color(self.palette.tab)
+                } else if response.hovered() {
+                    color(self.palette.toolbar_hover)
+                } else {
+                    Color32::TRANSPARENT
+                },
+            );
+            text(
+                ui.painter(),
+                tab_rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                metrics::BODY_SIZE,
+                if tab == current {
+                    self.palette.on_accent
+                } else {
+                    self.palette.primary
+                },
+            );
+            if response.clicked() {
+                actions.push(SearchAction::SetTab(tab));
+            }
+        }
+    }
+
+    fn search_field(
+        &self,
+        ui: &mut Ui,
+        bounds: Rect,
+        id: Id,
+        model: &SearchModel<'_>,
+        actions: &mut Vec<SearchAction>,
+    ) {
+        let field = Rect::from_min_size(
+            bounds.left_top() + vec2(12., HEADER + 1.),
+            vec2(bounds.width() - 24., FIELD - 2.),
+        );
+        glyph(
+            ui.painter(),
+            Icon::Search,
+            field.left_center() + vec2(8., 0.),
+            16.,
+            self.palette.icon,
+        );
+        let input = Rect::from_min_max(field.left_top() + vec2(22., 0.), field.right_bottom());
+        let mut query = model.query.to_owned();
+        // Не будим приложение по таймеру мигания курсора.
+        let mut field_ui = section(
+            ui,
+            "search-text",
+            input,
+            Layout::top_down(eframe::egui::Align::Min),
+        );
+        field_ui.visuals_mut().text_cursor.blink = false;
+        let edit = field_ui.put(
+            input,
+            TextEdit::singleline(&mut query)
+                .id(id)
+                .margin(0)
+                .frame(Frame::NONE)
+                .hint_text(self.localization.text(model.hint))
+                .font(FontId::proportional(14.))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(input.width())
+                .char_limit(256),
+        );
+        if edit.changed() {
+            actions.push(SearchAction::EditQuery(query));
+        }
+    }
+
+    fn search_results(
+        &self,
+        ui: &mut Ui,
+        bounds: Rect,
+        model: &SearchModel<'_>,
+        follow_selection: bool,
+        actions: &mut Vec<SearchAction>,
+    ) {
+        let mut list = section(
+            ui,
+            "search-results",
+            bounds,
+            Layout::top_down(eframe::egui::Align::Min),
+        );
+        if model.rows.is_empty() {
+            text(
+                list.painter(),
+                bounds.left_center() + vec2(8., 0.),
+                Align2::LEFT_CENTER,
+                self.localization.text(model.empty),
+                metrics::BODY_SIZE,
+                self.palette.muted,
+            );
+            return;
+        }
+        ScrollArea::vertical()
+            .animated(false)
+            .auto_shrink([false, false])
+            .max_height(bounds.height())
+            .show(&mut list, |ui| {
+                if let Some(heading) = model.heading {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), SECTION), Sense::hover());
+                    text(
+                        ui.painter(),
+                        rect.left_center() + vec2(8., 0.),
+                        Align2::LEFT_CENTER,
+                        self.localization.text(heading),
+                        metrics::SMALL_SIZE,
+                        self.palette.muted,
+                    );
+                }
+                for (index, row) in model.rows.iter().enumerate() {
+                    let selected = index == model.selected;
+                    let response = self.search_row(ui, row, selected);
+                    if selected && follow_selection {
+                        response.scroll_to_me_animation(None, ScrollAnimation::none());
+                    }
+                    if response.clicked() {
+                        actions.push(SearchAction::Choose(row.action));
+                    }
+                }
+            });
+    }
+
+    fn search_row(&self, ui: &mut Ui, row: &SearchEntry, selected: bool) -> eframe::egui::Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let response = interactive(ui, ("search-row", row.action), rect, row.name);
+        let palette = self.palette;
+        if selected || response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                metrics::CONTROL_RADIUS,
+                color(if selected {
+                    palette.selection
+                } else {
+                    palette.toolbar_hover
+                }),
+            );
+        }
+        let icon_position = rect.left_center() + vec2(16., 0.);
+        match row.icon {
+            SearchIcon::File(kind) => file_icon(ui.painter(), kind, icon_position, palette),
+            SearchIcon::Command(icon) => {
+                glyph(ui.painter(), icon, icon_position, 16., palette.icon)
+            }
+        }
+
+        let name_position = rect.left_center() + vec2(31., 0.);
+        text(
+            ui.painter(),
+            name_position,
+            Align2::LEFT_CENTER,
+            row.name,
+            metrics::BODY_SIZE,
+            palette.primary,
+        );
+        if !row.directory.is_empty() {
+            let name_width = text_width(ui.painter(), row.name, metrics::BODY_SIZE);
+            text(
+                ui.painter(),
+                name_position + vec2(name_width + 10., 0.),
+                Align2::LEFT_CENTER,
+                &row.directory.join("/"),
+                metrics::SMALL_SIZE,
+                palette.muted,
+            );
+        } else if !row.shortcut.is_empty() {
+            text(
+                ui.painter(),
+                rect.right_center() - vec2(10., 0.),
+                Align2::RIGHT_CENTER,
+                row.shortcut,
+                metrics::SMALL_SIZE,
+                palette.muted,
+            );
+        }
+        response
+    }
+}
+
+fn search_keys(ui: &Ui) -> Vec<SearchAction> {
+    let mut actions = Vec::new();
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let action = match (key, *modifiers) {
+                (Key::Escape, _) => SearchAction::Dismiss,
+                (Key::Tab, Modifiers::SHIFT) => SearchAction::MoveTab { forward: false },
+                (Key::Tab, Modifiers::NONE) => SearchAction::MoveTab { forward: true },
+                (Key::ArrowUp, Modifiers::NONE) => SearchAction::MoveSelection { forward: false },
+                (Key::ArrowDown, Modifiers::NONE) => SearchAction::MoveSelection { forward: true },
+                (Key::Enter, Modifiers::NONE) => SearchAction::Confirm,
+                _ => return true,
+            };
+            actions.push(action);
+            false
+        });
+    });
+    actions
+}
