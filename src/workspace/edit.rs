@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use msstudio::projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft};
+use msstudio::projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft, validate_text};
 
 use super::{FileId, PreviewText, Workspace};
 
@@ -56,7 +56,7 @@ impl TextEncoding {
     }
 
     fn encode(self, text: Arc<str>) -> Option<Arc<str>> {
-        if text.contains(['\0', '\r']) {
+        if text.contains('\r') || validate_text(&text).is_err() {
             return None;
         }
         let (bom, crlf) = match self {

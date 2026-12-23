@@ -483,9 +483,10 @@ mod tests {
     #[test]
     fn autosave_recovers_unlisted_drafts_and_conflict_is_copyable_not_written() {
         use crate::workspace::EditStatus;
-        let mut f = EditingFixture::new();
+        let target_name = "notes.custom";
+        let mut f = EditingFixture::for_file(target_name, "\u{feff}value: old\r\n");
         let now = std::time::Instant::now();
-        let target = f.root.join("config.yml");
+        let target = f.root.join(target_name);
         assert!(f.state.update_text(f.file, "value: draft\n".into(), now));
         let draft_job = f.state.next_save(now, false).0.unwrap();
         f.save(draft_job).unwrap();
@@ -507,6 +508,8 @@ mod tests {
         let tab = deleted.active_file().unwrap();
         assert_eq!(&*deleted.document(tab).unwrap().text, "value: draft\n");
         assert!(!deleted.can_edit(tab));
+        assert!(!deleted.file_ids().contains(&tab));
+        assert!(deleted.document(tab).unwrap().analysis().is_none());
         assert!(!target.exists());
     }
 
@@ -1202,7 +1205,7 @@ mod tests {
         let sandbox = Sandbox::new();
         let root = sandbox.0.join("root");
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("plugin.jar"), "binary").unwrap();
+        fs::write(root.join("binary.yml"), b"binary\0\xff").unwrap();
         let repo = ProjectRepository::new(sandbox.0.join("metadata"));
         let project = repo.create("test").unwrap();
         repo.add_root(&project.id(), "root", &root).unwrap();

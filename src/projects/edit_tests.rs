@@ -286,9 +286,19 @@ fn invalid_inputs_limits_and_unrelated_paths_do_not_create_files() {
     );
     assert!(!f.root.join("new.yml").exists());
     let binary = ProjectFileId::new(f.id.root_id(), "theme.bin".into());
+    fs::write(f.root.join("theme.bin"), b"\x03bad").unwrap();
     assert_eq!(
-        f.project.save_text(&binary, "", "new"),
-        Err(ProjectError::UnsupportedFileType)
+        f.project.save_text(&binary, "base", "good"),
+        Err(ProjectError::SaveConflict)
+    );
+    assert_eq!(
+        f.project.save_text(&binary, "\x03bad", "good"),
+        Err(ProjectError::InvalidText)
+    );
+    assert_eq!(fs::read(f.root.join("theme.bin")).unwrap(), b"\x03bad");
+    assert_eq!(
+        f.project.save_text(&f.id, "base", "new\x1b"),
+        Err(ProjectError::InvalidText)
     );
     assert_eq!(
         f.record("base", &"x".repeat(MAX_FILE_BYTES as usize + 1), None),
@@ -300,6 +310,40 @@ fn invalid_inputs_limits_and_unrelated_paths_do_not_create_files() {
     );
     assert!(!f.recovery.storage_path().exists());
     assert_eq!(f.actual(), "base");
+}
+
+#[test]
+fn reopens_and_autosaves_unknown_text_with_exact_bom_and_crlf() {
+    let f = Fixture::new();
+    let id = ProjectFileId::new(f.id.root_id(), "notes.custom".into());
+    let target = f.root.join(id.relative_path());
+    let original = "\u{feff}Примечания\r\n";
+    let update = "\u{feff}Новые строки 🚀\r\nГотово\r\n";
+    fs::write(&target, original).unwrap();
+    let repo = ProjectRepository::new(f.area.join("catalog"));
+    let project = repo.open(&f.project.id()).unwrap();
+    let baseline = project.read_text(&id).unwrap();
+    f.recovery
+        .record_draft(&project, &id, &baseline, update, None)
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), original.as_bytes());
+    assert_eq!(f.list().as_slice(), std::slice::from_ref(&id));
+
+    let reopened = repo.open(&project.id()).unwrap();
+    let recovery = RecoveryRepository::new(f.recovery.storage_path().into());
+    let draft = recovery
+        .recover(&reopened, &id, Some(original))
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.text, update);
+    assert_eq!(draft.baseline, original);
+    recovery
+        .commit_draft(&reopened, &id, &draft.baseline, &draft.text)
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), update.as_bytes());
+    assert_eq!(reopened.read_text(&id).unwrap(), update);
+    assert!(recovery.list(&reopened).unwrap().is_empty());
+    f.no_server_temps();
 }
 
 #[test]

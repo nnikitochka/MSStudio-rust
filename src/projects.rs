@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::project_files::{FileKind, ProjectTree, safe_open};
+use crate::project_files::{ProjectTree, safe_open};
 
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
@@ -115,8 +115,8 @@ impl Project {
         Ok(ProjectTree::scan_registered_root(root.path())?)
     }
 
-    /// Открывает только поддерживаемый текстовый файл в зарегистрированной
-    /// серверной папке. Текст остаётся неизменным, доступ только для чтения.
+    /// Открывает текст UTF-8 в зарегистрированной серверной папке.
+    /// Расширение не влияет на доступ, а прочитанные байты не меняются.
     pub fn read_text(&self, id: &ProjectFileId) -> Result<String, ProjectError> {
         self.read_text_metered(id).0
     }
@@ -131,9 +131,6 @@ impl Project {
             if !safe_open::valid_relative_path(relative) {
                 return Err(ProjectError::InvalidFilePath);
             }
-            if FileKind::from_path(relative) == FileKind::Other {
-                return Err(ProjectError::UnsupportedFileType);
-            }
             let file = safe_open::open_regular_file(root.path(), relative)?;
             if file.metadata()?.len() > MAX_FILE_BYTES {
                 return Err(ProjectError::FileTooLarge);
@@ -143,14 +140,15 @@ impl Project {
             if bytes.len() as u64 > MAX_FILE_BYTES {
                 return Err(ProjectError::FileTooLarge);
             }
-            if bytes.contains(&0) {
-                return Err(ProjectError::InvalidText);
-            }
             Ok(())
         })();
         let consumed = bytes.len();
         (
-            read.and_then(|()| String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)),
+            read.and_then(|()| {
+                let text = String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)?;
+                validate_text(&text)?;
+                Ok(text)
+            }),
             consumed,
         )
     }
@@ -161,6 +159,21 @@ impl Project {
             .find(|root| root.id == *id)
             .ok_or(ProjectError::RootNotFound)
     }
+}
+
+/// Проверяет допустимый объём и отсутствие управляющих символов двоичных
+/// данных. Пробелы, табуляция, текстовые разделители строк и страниц остаются
+/// без изменений; BOM — допустимый символ Unicode.
+pub fn validate_text(text: &str) -> Result<(), ProjectError> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(ProjectError::FileTooLarge);
+    }
+    if text.chars().any(|ch| {
+        ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}')
+    }) {
+        return Err(ProjectError::InvalidText);
+    }
+    Ok(())
 }
 
 /// Коды ошибок для локализации в слое интерфейса. Здесь нет содержимого
@@ -181,7 +194,6 @@ pub enum ProjectError {
     RootOverlapsStorage,
     InvalidRoot,
     InvalidFilePath,
-    UnsupportedFileType,
     FileTooLarge,
     InvalidText,
     IdExhausted,

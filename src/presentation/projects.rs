@@ -451,7 +451,6 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::RootOverlapsStorage => Key::ProjectRootOverlapsStorage,
         ProjectError::InvalidRoot => Key::ProjectInvalidRoot,
         ProjectError::InvalidFilePath => Key::ProjectInvalidFilePath,
-        ProjectError::UnsupportedFileType => Key::ProjectUnsupportedType,
         ProjectError::FileTooLarge => Key::ProjectFileTooLarge,
         ProjectError::InvalidText => Key::ProjectInvalidText,
         ProjectError::Io(_) => Key::ProjectIoError,

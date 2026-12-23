@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use super::{MAX_FILE_BYTES, Project, ProjectError, ProjectFileId};
-use crate::project_files::{FileKind, safe_open};
+use super::{Project, ProjectError, ProjectFileId, validate_text};
+use crate::project_files::safe_open;
 
 impl Project {
     /// Сравнивает текущие байты с исходным снимком перед атомарной заменой.
@@ -33,21 +33,8 @@ impl Project {
         if !safe_open::valid_relative_path(id.relative_path()) {
             return Err(ProjectError::InvalidFilePath);
         }
-        if FileKind::from_path(id.relative_path()) == FileKind::Other {
-            return Err(ProjectError::UnsupportedFileType);
-        }
         Ok(root.path())
     }
-}
-
-pub(super) fn validate_text(text: &str) -> Result<(), ProjectError> {
-    if text.len() as u64 > MAX_FILE_BYTES {
-        return Err(ProjectError::FileTooLarge);
-    }
-    if text.contains('\0') {
-        return Err(ProjectError::InvalidText);
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

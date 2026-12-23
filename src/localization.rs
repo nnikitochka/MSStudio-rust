@@ -99,7 +99,6 @@ keys! {
     ProjectRootOverlapsStorage => "projects.error.root_overlaps",
     ProjectInvalidRoot => "projects.error.invalid_root",
     ProjectInvalidFilePath => "projects.error.invalid_file_path",
-    ProjectUnsupportedType => "projects.error.unsupported_type",
     ProjectFileTooLarge => "projects.error.file_too_large",
     ProjectInvalidText => "projects.error.invalid_text",
     ProjectIoError => "projects.error.io",

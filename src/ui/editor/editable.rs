@@ -10,7 +10,10 @@ use eframe::egui::{
     util::undoer::{Settings, Undoer},
 };
 
+use msstudio::projects::{ProjectError, validate_text};
+
 use crate::{
+    localization::Key,
     presentation::{Action, EditorDocument},
     theme::metrics,
     workspace::{MAX_EDIT_BYTES, TextEncoding},
@@ -24,7 +27,7 @@ pub(crate) enum EditorUpdate {
         text: String,
         caret: (usize, usize),
     },
-    Limit,
+    Rejected(Key),
 }
 
 pub(crate) fn widget_id(epoch: u64, file: crate::workspace::FileId, generation: u64) -> Id {
@@ -40,7 +43,7 @@ struct EditorBuffer<'a> {
     text: Cow<'a, str>,
     mutable: bool,
     encoding: Option<TextEncoding>,
-    rejected: bool,
+    rejected: Option<Key>,
 }
 
 impl TextBuffer for EditorBuffer<'_> {
@@ -54,7 +57,7 @@ impl TextBuffer for EditorBuffer<'_> {
         &self.text
     }
     fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
-        if !self.mutable || self.rejected {
+        if !self.mutable || self.rejected.is_some() {
             return 0;
         }
         let text = if text.contains('\r') {
@@ -62,6 +65,13 @@ impl TextBuffer for EditorBuffer<'_> {
         } else {
             Cow::Borrowed(text)
         };
+        if let Err(error) = validate_text(&text) {
+            self.rejected = Some(match error {
+                ProjectError::InvalidText => Key::ProjectInvalidText,
+                _ => Key::EditorDocumentLimit,
+            });
+            return 0;
+        }
         let expanded = match self.encoding {
             Some(TextEncoding::Crlf { bom }) => {
                 text.bytes().filter(|&b| b == b'\n').count()
@@ -71,8 +81,8 @@ impl TextBuffer for EditorBuffer<'_> {
             Some(TextEncoding::Lf { bom: true }) => 3,
             _ => 0,
         };
-        if text.contains('\0') || self.text.len() + text.len() + expanded > MAX_EDIT_BYTES {
-            self.rejected = true;
+        if self.text.len() + text.len() + expanded > MAX_EDIT_BYTES {
+            self.rejected = Some(Key::EditorDocumentLimit);
             return 0;
         }
         let byte = self.byte_index_from_char_index(char_index).0;
@@ -80,7 +90,7 @@ impl TextBuffer for EditorBuffer<'_> {
         text.chars().count()
     }
     fn delete_char_range(&mut self, range: std::ops::Range<CharIndex>) {
-        if !self.mutable || self.rejected || range.is_empty() {
+        if !self.mutable || self.rejected.is_some() || range.is_empty() {
             return;
         }
         let start = self.byte_index_from_char_index(range.start).0;
@@ -139,7 +149,7 @@ impl Studio {
             },
             mutable: active.editable && enabled,
             encoding: active.encoding,
-            rejected: false,
+            rejected: None,
         };
         let mut state =
             eframe::egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_else(|| {
@@ -343,7 +353,7 @@ impl Studio {
             })
             .unwrap_or(active.caret);
 
-        if buffer.rejected {
+        if let Some(reason) = buffer.rejected {
             let mut state = edit.state;
             state.set_undoer(bounded_undo(&active.document.text));
             state
@@ -355,7 +365,7 @@ impl Studio {
                 )))));
             state.store(ui.ctx(), id);
             ui.ctx().data_mut(|data| data.remove::<Composition>(ime_id));
-            return Some(EditorUpdate::Limit);
+            return Some(EditorUpdate::Rejected(reason));
         }
         if enabled
             && edit.response.has_focus()
@@ -400,12 +410,25 @@ impl Studio {
 mod tests {
     use super::*;
     #[test]
+    fn text_buffer_rejects_pasted_binary_controls() {
+        let mut buffer = EditorBuffer {
+            text: Cow::Borrowed("исходный текст"),
+            mutable: true,
+            encoding: Some(TextEncoding::Lf { bom: false }),
+            rejected: None,
+        };
+        assert_eq!(buffer.insert_text("цвет\u{1b}[0m", CharIndex(0)), 0);
+        assert!(matches!(buffer.rejected, Some(Key::ProjectInvalidText)));
+        assert_eq!(buffer.as_str(), "исходный текст");
+    }
+
+    #[test]
     fn text_buffer_checks_raw_byte_bound_and_paste_line_endings() {
         let mut buffer = EditorBuffer {
             text: Cow::Borrowed(""),
             mutable: true,
             encoding: Some(TextEncoding::Crlf { bom: true }),
-            rejected: false,
+            rejected: None,
         };
         assert_eq!(buffer.insert_text("Ё\r\n😀", CharIndex(0)), 3);
         assert_eq!(buffer.as_str(), "Ё\n😀");
@@ -413,6 +436,6 @@ mod tests {
             buffer.insert_text(&"a".repeat(MAX_EDIT_BYTES), CharIndex(0)),
             0
         );
-        assert!(buffer.rejected);
+        assert!(matches!(buffer.rejected, Some(Key::EditorDocumentLimit)));
     }
 }

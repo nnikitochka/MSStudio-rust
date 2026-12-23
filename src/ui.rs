@@ -462,8 +462,8 @@ impl Studio {
                         actions.insert(0, Action::SetCaret(id, caret.0, caret.1));
                     }
                 }
-                editor::editable::EditorUpdate::Limit => {
-                    self.presentation.session_notice(Key::EditorDocumentLimit);
+                editor::editable::EditorUpdate::Rejected(reason) => {
+                    self.presentation.session_notice(reason);
                 }
             }
             ui.ctx().request_repaint();

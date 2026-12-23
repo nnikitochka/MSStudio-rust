@@ -245,7 +245,7 @@ fn failed_save_preserves_the_previous_catalog() {
 }
 
 #[test]
-fn bounds_reading_and_rejects_non_config_binary_and_traversal() {
+fn bounds_reading_and_rejects_binary_and_traversal() {
     let area = TestArea::new();
     let repo = area.repo();
     let project = repo.create("Project").unwrap();
@@ -265,14 +265,22 @@ fn bounds_reading_and_rejects_non_config_binary_and_traversal() {
     fs::write(root.join("limit.yml"), vec![b'a'; MAX_FILE_BYTES as usize]).unwrap();
     fs::write(root.join("binary.yml"), [0xff]).unwrap();
     fs::write(root.join("nul.yml"), b"text\0").unwrap();
-    fs::write(root.join("server.jar"), b"not a text format").unwrap();
+    fs::write(root.join("server.jar"), b"PK\x03\x04\0").unwrap();
+    fs::write(root.join("utf16.txt"), [0xff, 0xfe, b'a', 0]).unwrap();
+    fs::write(root.join("control.data"), b"pretend text\x1b").unwrap();
+    fs::write(root.join("control.yaml"), "pretend text\u{7f}\u{9b}").unwrap();
     fs::create_dir(root.join("directory.yml")).unwrap();
     assert_eq!(open("config.xml").unwrap(), "<settings />");
     assert_eq!(open("limit.yml").unwrap().len(), MAX_FILE_BYTES as usize);
     assert_eq!(open("large.yml"), Err(ProjectError::FileTooLarge));
     assert_eq!(open("binary.yml"), Err(ProjectError::InvalidText));
     assert_eq!(open("nul.yml"), Err(ProjectError::InvalidText));
-    assert_eq!(open("server.jar"), Err(ProjectError::UnsupportedFileType));
+    for path in ["server.jar", "utf16.txt", "control.data", "control.yaml"] {
+        let source = ProjectFileId::new(id, path.into());
+        let (result, bytes) = project.read_text_metered(&source);
+        assert_eq!(result, Err(ProjectError::InvalidText));
+        assert_eq!(bytes as u64, fs::metadata(root.join(path)).unwrap().len());
+    }
     assert!(open("directory.yml").is_err());
     assert_eq!(
         open("../outside/private.yml"),
@@ -283,6 +291,32 @@ fn bounds_reading_and_rejects_non_config_binary_and_traversal() {
         Err(ProjectError::InvalidFilePath),
     );
     assert_eq!(fs::read(root.join("config.xml")).unwrap(), b"<settings />");
+}
+
+#[test]
+fn reads_utf8_by_content_including_extensionless_and_empty_files() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Project").unwrap();
+    let root = area.dir("server");
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let id = project.roots()[0].id();
+    let text = "\u{feff}текст 🚀\r\n\tразделители\u{b}\u{c}\u{85}\r\n";
+    for (name, data) in [
+        ("motd", text),
+        ("README.md", "# Описание\n"),
+        ("start.sh", "#!/bin/sh\n"),
+        ("notes.foo", text),
+        (".env", "NAME=local\n"),
+        ("empty", ""),
+        ("text-named-binary.bin", "это текст\n"),
+    ] {
+        let source = ProjectFileId::new(id, name.into());
+        fs::write(root.join(name), data).unwrap();
+        let (result, bytes) = project.read_text_metered(&source);
+        assert_eq!(result.unwrap(), data, "{name}");
+        assert_eq!(bytes, data.len(), "{name}");
+    }
 }
 
 #[cfg(unix)]

@@ -163,9 +163,11 @@ fn searches_config_formats_but_not_logs_worlds_or_binary_extensions() {
         "md",
         "jar",
         "mca",
+        "custom",
     ] {
         fs::write(root.join(format!("settings.{extension}")), "needle").unwrap();
     }
+    fs::write(root.join("settings"), "needle").unwrap();
     fs::create_dir(root.join("logs")).unwrap();
     fs::write(root.join("logs/settings.txt"), "needle").unwrap();
     for world in ["world", "my-custom-world"] {

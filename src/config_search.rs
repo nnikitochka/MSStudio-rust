@@ -106,8 +106,8 @@ fn eq_ascii(value: &OsStr, expected: &str) -> bool {
 }
 
 fn searchable(path: &Path) -> bool {
-    // TXT может быть конфигом; MD и LOG не являются конфигами. Классификатор
-    // проекта одновременно определяет, умеет ли безопасный reader открыть файл.
+    // TXT может быть конфигом; MD и LOG не являются конфигами. Открытие файла
+    // не ограничено расширением, но фоновый поиск сохраняет этот список форматов.
     FileKind::from_path(path) != FileKind::Other
         && path.extension().is_some_and(|ext| {
             [

@@ -10,11 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::{Project, ProjectError, ProjectFileId, RecoveryDraft, RecoveryRepository};
 use crate::local_metadata;
 use crate::project_files::safe_open::OPEN_DIRECTORY;
-use crate::projects::edit::{
-    linux::{TemporaryFile, regular_at},
-    validate_text,
-};
-use crate::projects::{MAX_FILE_BYTES, ProjectId, stored_path};
+use crate::projects::edit::linux::{TemporaryFile, regular_at};
+use crate::projects::{MAX_FILE_BYTES, ProjectId, stored_path, validate_text};
 
 const MAX_DRAFTS: usize = 32;
 const MAX_ENTRIES: usize = 128;

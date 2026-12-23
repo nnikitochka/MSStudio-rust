@@ -54,9 +54,6 @@ impl Workspace {
     pub(super) fn register_recovery_file(&mut self, source: &ProjectFileId) -> Option<FileId> {
         let path = source.relative_path();
         let kind = DiskKind::from_path(path);
-        if kind == DiskKind::Other {
-            return None;
-        }
         let name: Arc<str> = path.file_name()?.to_string_lossy().as_ref().into();
         let root = self
             .server_trees
