@@ -1,0 +1,148 @@
+//! Анализ исходного JSON: подсветка IntelliJ и строгая проверка RFC 8259.
+
+mod highlight;
+mod lexical;
+
+use std::ops::Range;
+use std::time::Instant;
+
+use serde::de::IgnoredAny;
+
+use crate::syntax::{
+    Analysis, Diagnostic, Highlight, HighlightError, MAX_SOURCE_BYTES, PHASE_BUDGET,
+};
+
+pub type JsonAnalysis = Analysis<JsonHighlightKind, JsonDiagnosticKind>;
+pub type JsonHighlight = Highlight<JsonHighlightKind>;
+pub type JsonDiagnostic = Diagnostic<JsonDiagnosticKind>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonHighlightKind {
+    Key,
+    String,
+    Number,
+    Keyword,
+    Escape,
+    InvalidEscape,
+    Punctuation,
+    Comment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonDiagnosticKind {
+    Syntax,
+    InvalidEscape,
+    ResourceLimit,
+    Unavailable,
+}
+
+impl From<HighlightError> for JsonDiagnosticKind {
+    fn from(error: HighlightError) -> Self {
+        match error {
+            HighlightError::ResourceLimit => Self::ResourceLimit,
+            HighlightError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+/// Анализирует снимок `.json`, не декодируя значения и не переписывая текст.
+/// Вызывать на файловом worker, не в отрисовке. JSON5 имеет другой синтаксис.
+pub fn analyze(source: &str) -> JsonAnalysis {
+    if source.len() > MAX_SOURCE_BYTES {
+        return limited();
+    }
+    // RFC 8259 §8.1 разрешает игнорировать начальный BOM. В диапазонах UI
+    // его байты остаются учтёнными, исходный снимок не нормализуется.
+    let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let offset = source.len() - body.len();
+    let deadline = Instant::now() + PHASE_BUDGET;
+    let lexical = match lexical::scan(body, deadline) {
+        Ok(spans) => spans,
+        Err(_) => return limited(),
+    };
+    // IgnoredAny проверяет грамматику, не создавая дерево значений. Числа
+    // не преобразуются в f64/u64, а \uXXXX не декодируются в Rust String.
+    let parsed = serde_json::from_str::<IgnoredAny>(body);
+    if Instant::now() >= deadline {
+        return limited();
+    }
+    let mut result = JsonAnalysis::default();
+    if let Err(error) = parsed {
+        let mut range = error_range(body, &error);
+        let kind = if let Some(span) = lexical.iter().find(|span| {
+            span.kind == JsonHighlightKind::InvalidEscape
+                && relates_to_error(body, &span.range, range.start)
+        }) {
+            range = span.range.clone();
+            JsonDiagnosticKind::InvalidEscape
+        } else {
+            JsonDiagnosticKind::Syntax
+        };
+        result.diagnostics.push(JsonDiagnostic {
+            range: (range.start + offset)..(range.end + offset),
+            kind,
+        });
+    }
+    match highlight::highlight(body, &lexical, Instant::now() + PHASE_BUDGET) {
+        Ok(mut highlights) => {
+            for span in &mut highlights {
+                span.range.start += offset;
+                span.range.end += offset;
+            }
+            result.highlights = highlights;
+        }
+        Err(error) => result.diagnostics.push(global(error.into())),
+    }
+    result
+        .diagnostics
+        .sort_by_key(|diagnostic| diagnostic.range.start);
+    result
+}
+
+fn relates_to_error(source: &str, span: &Range<usize>, error_at: usize) -> bool {
+    // При коротком \uXXXX serde_json может прочитать закрывающую кавычку
+    // или сообщить EOF. Привязываем ошибку к самому escape, а не к кавычке.
+    span.contains(&error_at)
+        || (span.end <= error_at
+            && error_at - span.start <= 6
+            && span.len() < 6
+            && source[span.clone()].starts_with(r"\u"))
+}
+
+fn limited() -> JsonAnalysis {
+    JsonAnalysis {
+        diagnostics: vec![global(JsonDiagnosticKind::ResourceLimit)],
+        ..JsonAnalysis::default()
+    }
+}
+
+fn global(kind: JsonDiagnosticKind) -> JsonDiagnostic {
+    JsonDiagnostic { range: 0..0, kind }
+}
+
+/// В serde_json строка и байтовая колонка начинаются с 1. При EOF нужен
+/// курсор после последнего символа, а не подчёркивание корректного байта.
+fn error_range(source: &str, error: &serde_json::Error) -> Range<usize> {
+    if error.is_eof() {
+        return source.len()..source.len();
+    }
+    let line_start = if error.line() > 1 {
+        source
+            .bytes()
+            .enumerate()
+            .filter(|&(_, byte)| byte == b'\n')
+            .nth(error.line() - 2)
+            .map_or(source.len(), |(offset, _)| offset + 1)
+    } else {
+        0
+    };
+    let mut start = (line_start + error.column().saturating_sub(1)).min(source.len());
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    let end = start + source[start..].chars().next().map_or(0, char::len_utf8);
+    start..end
+}
+
+#[cfg(test)]
+mod tests;

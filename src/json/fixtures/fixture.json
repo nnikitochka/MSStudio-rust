@@ -1,0 +1,9 @@
+{
+  "motd": "Привет🚀",
+  "escaped\u0410key": "\"\\\/\b\f\n\r\t\uD83D\uDE80",
+  "config": {"enabled": true, "fallback": false, "empty": null},
+  "number": -17.25e+03,
+  "list": ["", 0, 123, 42.0, -0, 1E-2, [], {}],
+  "colon:comma,": "https://example.invalid/a?b=c#d",
+  "nested": [ {"space ключ": "<red>test</red>"}, {"\"": "name"} ]
+}
