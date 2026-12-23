@@ -1,0 +1,49 @@
+# Исходники IntelliJ IDEA как референс текущего экрана
+
+Цель исследования: проверить не только цвета, но реальную геометрию, взаимодействия и модель состояний главного окна нового UI. Источник — соседний локальный проект `MSStudio` (ревизия `5697d7c477`); ссылки ниже относительно его корня. Это правила для текущего одного экрана Rust-редактора конфигураций Minecraft, а не разрешение переносить все плагины и сервисы IDEA. Код IDEA и её логотипы/пиктограммы в Rust-приложение не копируются.
+
+## Геометрия и оформление
+
+| Проверенное правило исходников | Источник | Применение в MS Studio |
+| --- | --- | --- |
+| Фон окна #26282C, островов #191A1C; popup #26282C, border #33353B; активная вкладка #233558 / #2E4D89; неактивная #26282C / #40434A | `platform/platform-resources/src/themes/islands/ManyIslandsDark.theme.json`; `IslandSchemeDark.xml` | Семантические токены в `theme.rs`. Только Island Dark. |
+| Радиус острова 10 (исходное значение arc20 — диаметр); промежуток 6, внешний inset 3 на каждой стороне | `platform/platform-impl/src/com/intellij/openapi/application/impl/islands/IslandsUICustomization.kt` (правила island insets/arc, строки 861–875 и 941–963) | Внешний отступ от chrome и соседних островов отделён от их содержимого. |
+| Stripe hit target 37×40; видимое заполнение 30×30: top/bottom 5, для left stripe left 5/right 2, для right наоборот | Тема `StripeToolbar.Button`; `platform/platform-impl/src/com/intellij/openapi/wm/impl/SquareStripeButtonLook.kt:62–108` | Отдельный hit-test и paint rect. Цветовое состояние не зависит от того, только ли панель видима. |
+| Sidebar фокусная панель — SELECTED (синий #3871E1, белая иконка); видимая, но не фокусная — PUSHED (toolbar pressed overlay white #29); скрытая — NORMAL/hover overlay white #17; tree hover white #10 | `SquareStripeButtonLook.kt:73–98,105–109`; theme ActionButton/ToolWindow colors | Активность и видимость разные поля модели. Цвета overlays скомпозированы на соответствующих поверхностях. |
+| Нормальный хедер 40, toolbar button 30×30; системная TitlePane.Button 40×40; icon ≈20, radius 6 | `platform/platform-impl/src/com/intellij/openapi/wm/impl/customFrameDecorations/header/CustomHeader.kt`; `ManyIslandsDark.theme.json` | Нативные системные controls имеют собственные размеры и restore icon. |
+| Tab pill, radius около 6, высота normal 28, padding 4; строка дерева normal 24, UI font 13, editor mono 13 | `IslandsTabPainter.kt:167–192`, `IslandsUICustomization.kt`, theme | Сохранена плотность и прямоугольная геометрия. Используются Inter Regular и JetBrains Mono Regular из референса (SIL OFL 1.1, два неизменённых файла, лицензия в assets/fonts/OFL.txt). Нативный растеризатор egui и собственные глифы всё равно могут отличаться от JBR. |
+
+Ширина stripe соответствует кнопке 37 и прозрачной границе 1. Внешняя native resize-зона frameless окна 4 логических px имеет приоритет над clipping системных кнопок, заголовком и боковыми hit targets. Это адаптация к egui/Winit, а не копирование AWT.
+
+## Верхняя панель и системные controls
+
+- Порядок групп установлен в `platform/platform-impl/resources/idea/PlatformActions.xml:816–829`. Project widget слева; Git plugin добавляет VCS group (`plugins/git4idea/shared/resources/intellij.vcs.git.shared.xml:33–35`). Центр по умолчанию свободен при видимых вкладках (`FilenameToolbarWidgetAction.kt:53–60`). Между группами — 10 логических px.
+- Правая группа: Run configuration → Run, Debug, Stop, More → Search Everywhere, Settings. Run widget внедряется из `platform/execution-impl/resources/intellij.platform.execution.impl.actions.xml:231–246`. Порядок видимых controls воспроизводится. В демо нет запуска сервера, Git, индекса поиска и настроек, поэтому эти действия отображаются недоступными с русскими подсказками. Не симулировать выполнение.
+- `FrameHeader.kt:47–90` переключает Maximize/Restore по состоянию системы; `HeaderClickTransparentListener.kt:8–15` делегирует drag нативному заголовку. В Rust системные команды изолированы в window adapter, не в модели панели.
+- При малой ширине toolbar не должен перекрывать группы. Сжимаются/скрываются необязательные элементы до того, как пострадают системные controls и область перемещения.
+
+## Инструментальные панели
+
+- Native-like click на rail скрывает уже видимую панель независимо от того, в фокусе ли она; скрытую открывает и активирует: `SquareStripeButton.kt:391–415`.
+- Keyboard activation Alt+1 (Project) или Alt+F12 (Terminal) сперва активирует открытую, но пассивную панель; повторное действие скрывает активную: `platform/platform-impl/src/com/intellij/ide/actions/ActivateToolWindowAction.kt:145–175`. Это отдельное семантическое действие.
+- Header click активирует содержимое, double-click maximizes/restores docked panel вдоль её оси: `ToolWindowHeader.kt:203–248`, `ToolWindowPane.kt:448–455,545–558`. Максимизация tool window ограничена splitter min/max и не разворачивает всё нативное окно; исходная пропорция возвращается при восстановлении.
+- `ToolWindowPane.kt:167–222`: визуально нет линии разделителя, есть зона перетаскивания 6 логических px, минимальное значение splitter — 30. `WindowInfoImpl.kt`: weight, не pixel width; bottom default 0.33, left reference 0.25. При обычном (non-widescreen) режиме нижний Terminal занимает ширину между рейлами. В Rust ratios нормализованы в базисные пункты; геометрия вычисляется только представлением, ограничивается viewport и не перезаписывает saved weight от одного изменения размера окна.
+- Другие plugin-specific tool windows не отвязываются от реального product функционала.
+
+## Дерево и вкладки
+
+- `AbstractProjectViewPaneWithAsyncSupport.java:168–180`: обычный клик выделяет строку; двойной клик/Enter открывают файл. `ProjectViewState.kt:34–35`: раскрытие папки по имени по умолчанию double-click, отдельный disclosure arrow immediate. Автоматическое открытие при выделении — отдельная опция, по умолчанию false.
+- `TabLabel.kt:125–166`: вкладка выбирается на primary press; X закрывает только эту вкладку, не открывая её обратно. Tab context menu поддерживает доступные действия. Double-click `EditorTabbedContainer.kt:354–401` / `HideAllToolWindowsAction.kt:14–30` скрывает или восстанавливает ранее видимые панели.
+- `platform/platform-resources/src/keymaps/$default.xml` (Linux): Ctrl+F4 закрывает вкладку при фокусе редактора или скрывает активную панель, Alt+Left/Right переходят между вкладками, Ctrl+Tab — switcher, Esc возвращает focus в редактор, Shift+Esc скрывает активную панель, Ctrl+Shift+F12 скрывает/восстанавливает все панели. Alt+1/F12 активируют соответствующую tool window. Демо содержит только доступные операции, не полный редактор или language server.
+
+## Status bar / navigation
+
+В `platform/platform-impl/resources/intellij.platform.ide.impl.xml:1671–1691` регистрируются position, line separator, encoding, read-only status, notifications и условные дополнительные widgets. Breadcrumb снизу по умолчанию; `NavBarItemComponent.kt:98–161` предусматривает popup/activate/context menu. В демо отображаются position/line ending/UTF-8, read-only, цепочка каталогов; активный file breadcrumb может показать выбранный файл в дереве. Недоступные dropdown и уведомления не эмулируют сервисы. Путь, имена файлов и код — технические данные, а не локализуемый пользовательский текст.
+
+## Отличие локального Java-форка от upstream IDEA
+
+У пользовательского Java-форка есть собственные продуктовые окна: `Files` (слева), `Plugins` (слева), `Logs` (справа), `Hex` (снизу), регистрация в `msstudio-customization/ide-customization/resources/intellij.msstudio.ide.customization.xml:26–42`. `ProjectFrameCapabilitiesProvider.kt:16–29` ограничивает стандартный Project для server folder. Это отдельные функции продукта, а не универсальная геометрия нового UI. Текущий Rust shell с демонстрационными Project, Terminal и File Details не реализует эти продуктовые сервисы и не выдаёт Details за Structure либо Logs. Добавление самих сервисов — отдельная согласованная задача.
+
+## Область подтверждения
+
+Референсные метрики и условия поведения установлены чтением локальных исходников. Совпадение всех пикселей и работа всех функций IDEA не заявляются: это исходный односценовый демо-shell с шаблонными файлами. Тестировать соответствие отдельными UI/state тестами и реальным нативным окном на Wayland/X11; для оконных resize обязательно последовательные жесты без искусственной очистки предыдущего drag.
