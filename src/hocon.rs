@@ -1,0 +1,117 @@
+//! Локальный анализ синтаксиса HOCON без чтения include и разрешения подстановок.
+
+mod grammar;
+mod lexer;
+
+use std::time::Instant;
+
+use crate::syntax::{
+    Analysis, Diagnostic, Highlight, HighlightError, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES,
+    PHASE_BUDGET, disjoint_ranges,
+};
+
+pub type HoconAnalysis = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
+pub type HoconHighlight = Highlight<HoconHighlightKind>;
+pub type HoconDiagnostic = Diagnostic<HoconDiagnosticKind>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoconHighlightKind {
+    Key,
+    String,
+    Number,
+    Keyword,
+    Comment,
+    Escape,
+    InvalidEscape,
+    Substitution,
+    Include,
+    Punctuation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoconDiagnosticKind {
+    Syntax,
+    InvalidEscape,
+    ResourceLimit,
+    Unavailable,
+}
+
+/// Проверяет единственный снимок текста, не создавая дерево значений. Никаких
+/// операций с окружением, другими файлами или сетью, даже для include.
+pub fn analyze(source: &str) -> HoconAnalysis {
+    if source.len() > MAX_SOURCE_BYTES {
+        return limited();
+    }
+    let deadline = Instant::now() + PHASE_BUDGET;
+    let Ok(mut lexical) = lexer::scan(source, deadline) else {
+        return limited();
+    };
+    let parsed = grammar::check(source, &mut lexical.tokens, deadline);
+    if matches!(parsed, Err(grammar::Failure::Limit)) {
+        return limited();
+    }
+
+    let mut result = HoconAnalysis::default();
+    // Лексическая ошибка имеет более точную позицию, например внутри строки.
+    // Показываем первую ошибку, а не вторичные последствия её восстановления.
+    let diagnostic = match (lexical.error, parsed) {
+        (Some(lexical), Err(grammar::Failure::Syntax(grammar)))
+            if grammar.range.start < lexical.range.start =>
+        {
+            Some(grammar)
+        }
+        (Some(lexical), _) => Some(lexical),
+        (None, Err(grammar::Failure::Syntax(grammar))) => Some(grammar),
+        (None, _) => None,
+    };
+    if let Some(error) = diagnostic {
+        result.diagnostics.push(error);
+    }
+
+    for token in lexical.tokens {
+        if let Some(kind) = token.style {
+            if lexical.spans.len() == MAX_HIGHLIGHTS {
+                return limited();
+            }
+            lexical.spans.push(HoconHighlight {
+                range: token.range(),
+                kind,
+            });
+        }
+    }
+    match disjoint_ranges(&lexical.spans, priority) {
+        Ok(spans) if Instant::now() < deadline => result.highlights = spans,
+        Ok(_) | Err(HighlightError::ResourceLimit) => return limited(),
+        Err(HighlightError::Unavailable) => {
+            result.diagnostics.insert(
+                0,
+                HoconDiagnostic {
+                    range: 0..0,
+                    kind: HoconDiagnosticKind::Unavailable,
+                },
+            );
+        }
+    }
+    result
+}
+
+fn priority(kind: HoconHighlightKind) -> u8 {
+    match kind {
+        HoconHighlightKind::InvalidEscape => 3,
+        HoconHighlightKind::Escape => 2,
+        _ => 1,
+    }
+}
+
+fn limited() -> HoconAnalysis {
+    HoconAnalysis {
+        diagnostics: vec![HoconDiagnostic {
+            range: 0..0,
+            kind: HoconDiagnosticKind::ResourceLimit,
+        }],
+        ..HoconAnalysis::default()
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,322 @@
+[
+  {
+    "source": "",
+    "valid": true
+  },
+  {
+    "source": "{}",
+    "valid": true
+  },
+  {
+    "source": "[]",
+    "valid": true
+  },
+  {
+    "source": "a\n=\n1",
+    "valid": true
+  },
+  {
+    "source": "a\n {}",
+    "valid": true
+  },
+  {
+    "source": "a{} {}",
+    "valid": false
+  },
+  {
+    "source": "a=1 {}",
+    "valid": false
+  },
+  {
+    "source": "a={} []",
+    "valid": false
+  },
+  {
+    "source": "a={} ${x} 3",
+    "valid": true
+  },
+  {
+    "source": "a=${missing}",
+    "valid": true
+  },
+  {
+    "source": "a=${X[]}",
+    "valid": true
+  },
+  {
+    "source": "a=${?X[]}",
+    "valid": true
+  },
+  {
+    "source": "a=${ x }",
+    "valid": true
+  },
+  {
+    "source": "a=${\"a.b\"}",
+    "valid": true
+  },
+  {
+    "source": "a=${\nfoo}",
+    "valid": false
+  },
+  {
+    "source": "a=${foo.}",
+    "valid": false
+  },
+  {
+    "source": "a=${include}",
+    "valid": true
+  },
+  {
+    "source": "a=1\n, b=2",
+    "valid": true
+  },
+  {
+    "source": "a. .b=1",
+    "valid": true
+  },
+  {
+    "source": "\"\"=1",
+    "valid": true
+  },
+  {
+    "source": "\"\".a=1",
+    "valid": true
+  },
+  {
+    "source": "a. =1",
+    "valid": false
+  },
+  {
+    "source": "a..b=1",
+    "valid": false
+  },
+  {
+    "source": "include.foo=1",
+    "valid": true
+  },
+  {
+    "source": "include foo=1",
+    "valid": false
+  },
+  {
+    "source": "include(\"test\")=1",
+    "valid": true
+  },
+  {
+    "source": "include \"fixture\"",
+    "valid": true
+  },
+  {
+    "source": "include\n\"fixture\"",
+    "valid": true
+  },
+  {
+    "source": "include file(\"fixture\")",
+    "valid": true
+  },
+  {
+    "source": "include file (\"fixture\")",
+    "valid": false
+  },
+  {
+    "source": "include required ( \"fixture\" )",
+    "valid": false
+  },
+  {
+    "source": "include required( file( \"fixture\" ) )",
+    "valid": true
+  },
+  {
+    "source": "include required(file(\"fixture\"))",
+    "valid": true
+  },
+  {
+    "source": "include required(\"fixture\")",
+    "valid": true
+  },
+  {
+    "source": "include file(\n\"fixture\"\n)",
+    "valid": true
+  },
+  {
+    "source": "include \"\"\"fixture\"\"\"",
+    "valid": true
+  },
+  {
+    "source": "include url(\"https://example.invalid/a\")",
+    "valid": true
+  },
+  {
+    "source": "include url(\"invalid\")",
+    "valid": false
+  },
+  {
+    "source": "include classpath(\"fixture\")",
+    "valid": true
+  },
+  {
+    "source": "include required(required(\"fixture\"))",
+    "valid": false
+  },
+  {
+    "source": "include file(\"fixture\") extra",
+    "valid": false
+  },
+  {
+    "source": "a=foo(bar)",
+    "valid": true
+  },
+  {
+    "source": "a=foo(bar).baz",
+    "valid": true
+  },
+  {
+    "source": "a=1e+2ms",
+    "valid": true
+  },
+  {
+    "source": "a=1e+ms",
+    "valid": false
+  },
+  {
+    "source": "a=1e9999",
+    "valid": true
+  },
+  {
+    "source": "a=-01",
+    "valid": true
+  },
+  {
+    "source": "a=1.2.3",
+    "valid": true
+  },
+  {
+    "source": "a=1.",
+    "valid": true
+  },
+  {
+    "source": "a=-",
+    "valid": true
+  },
+  {
+    "source": "a=-.5",
+    "valid": true
+  },
+  {
+    "source": "a=1+2",
+    "valid": false
+  },
+  {
+    "source": "a=foo1e+2",
+    "valid": false
+  },
+  {
+    "source": "a=trueish",
+    "valid": true
+  },
+  {
+    "source": "a=\\u1234",
+    "valid": false
+  },
+  {
+    "source": "a=\"\\uD83D\\uDE80\"",
+    "valid": true
+  },
+  {
+    "source": "a=\"\\uD800\"",
+    "valid": true
+  },
+  {
+    "source": "a=\"\u0000\"",
+    "valid": false
+  },
+  {
+    "source": "a=foo\u0000bar",
+    "valid": true
+  },
+  {
+    "source": "a = \"\"\"\"\"\"",
+    "valid": true
+  },
+  {
+    "source": "a = \"\"\"a\"\"\"\"",
+    "valid": true
+  },
+  {
+    "source": "a = [1 2,3,]",
+    "valid": true
+  },
+  {
+    "source": "a = [1,\n]",
+    "valid": true
+  },
+  {
+    "source": "a = [1\n,2]",
+    "valid": true
+  },
+  {
+    "source": "a=[,]",
+    "valid": false
+  },
+  {
+    "source": "a=[1,,2]",
+    "valid": false
+  },
+  {
+    "source": "{} {}",
+    "valid": false
+  },
+  {
+    "source": "1+=2",
+    "valid": false
+  },
+  {
+    "source": "-1+=2",
+    "valid": false
+  },
+  {
+    "source": "1 +=2",
+    "valid": true
+  },
+  {
+    "source": "-1 +=2",
+    "valid": true
+  },
+  {
+    "source": "a.1+=2",
+    "valid": true
+  },
+  {
+    "source": "a.1 +=2",
+    "valid": true
+  },
+  {
+    "source": "a=999999999999999999999999999",
+    "valid": true
+  },
+  {
+    "source": "a=1e+1",
+    "valid": true
+  },
+  {
+    "source": "a=foo(1e+2)",
+    "valid": false
+  },
+  {
+    "source": "a=foo( 1e+2)",
+    "valid": true
+  },
+  {
+    "source": "a=(1e+2)",
+    "valid": false
+  },
+  {
+    "source": "a=1+=2",
+    "valid": false
+  },
+  {
+    "source": "a=3.0 += 1",
+    "valid": false
+  }
+]

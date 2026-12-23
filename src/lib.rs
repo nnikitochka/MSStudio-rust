@@ -1,4 +1,5 @@
 pub mod config_search;
+pub mod hocon;
 pub mod json;
 mod local_metadata;
 pub mod project_files;
