@@ -17,12 +17,17 @@ pub(super) fn color(rgb: u32) -> Color32 {
 
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    // Two unmodified OFL fonts from the reference; copyright and license in assets/fonts/OFL.txt.
+    // Неизменённые OFL-шрифты; авторские права и лицензия в assets/fonts/OFL.txt.
     for (name, family, bytes) in [
         (
             "inter-reference",
             egui::FontFamily::Proportional,
             include_bytes!("../../assets/fonts/Inter-Regular.ttf").as_slice(),
+        ),
+        (
+            "inter-reference-bold",
+            egui::FontFamily::Name("inter-reference-bold".into()),
+            include_bytes!("../../assets/fonts/Inter-Bold.ttf").as_slice(),
         ),
         (
             "jetbrains-mono-reference",

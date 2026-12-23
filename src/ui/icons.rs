@@ -91,6 +91,16 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             path(&[(5.5, 5.5), (14.5, 14.5)]);
             path(&[(14.5, 5.5), (5.5, 14.5)]);
         }
+        Icon::HideToolWindow => {
+            // Отдельно от кнопки сворачивания окна: 16×16, черта по центру.
+            painter.line_segment(
+                [
+                    center - eframe::egui::vec2(side * 0.375, 0.),
+                    center + eframe::egui::vec2(side * 0.375, 0.),
+                ],
+                Stroke::new(side / 16., color(rgb)),
+            );
+        }
         Icon::Minimize => path(&[(5., 12.), (15., 12.)]),
         Icon::Maximize => rect(5.2, 5.2, 14.8, 14.8, 0.65),
         Icon::Branch => {

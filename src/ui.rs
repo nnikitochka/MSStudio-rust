@@ -428,7 +428,10 @@ mod tests {
         click(&context, &mut studio, root_disclosure);
         assert!(matches!(
             studio.presentation.model().project.unwrap().rows[0].item,
-            TreeItem::Folder { expanded: false }
+            TreeItem::Folder {
+                expanded: false,
+                ..
+            }
         ));
         assert_eq!(document(&studio), Some(FileId::Commands));
     }

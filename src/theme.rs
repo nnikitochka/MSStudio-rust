@@ -30,6 +30,21 @@ pub(crate) struct Palette {
     pub warning: u32,
     pub language: u32,
     pub editor: EditorPalette,
+    pub tree: TreePalette,
+}
+
+/// Цвета файловых пиктограмм, отдельно от подсветки текста и редактора.
+pub(crate) struct TreePalette {
+    pub disclosure: u32,
+    pub folder_fill: u32,
+    pub root_stroke: u32,
+    pub root_fill: u32,
+    pub source_set: u32,
+    pub resource: u32,
+    pub source_stroke: u32,
+    pub source_fill: u32,
+    pub yaml_stroke: u32,
+    pub yaml_fill: u32,
 }
 
 pub(crate) struct EditorPalette {
@@ -74,6 +89,18 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     success: 0x73bd79,
     warning: 0xe7b570,
     language: 0xa78cea,
+    tree: TreePalette {
+        disclosure: 0xb4b8bf,
+        folder_fill: 0x43454a,
+        root_stroke: 0x548af7,
+        root_fill: 0x25324d,
+        source_set: 0x009bdb,
+        resource: 0xf2c55c,
+        source_stroke: 0xa571e6,
+        source_fill: 0x2f2936,
+        yaml_stroke: 0xdb5c5c,
+        yaml_fill: 0x402929,
+    },
     editor: EditorPalette {
         text: 0xbcbec4,
         gutter: 0x4b5059,
@@ -103,6 +130,20 @@ pub(crate) mod metrics {
     pub const TITLE_BUTTON_SIZE: f32 = 40.;
     pub const TOOLBAR_GROUP_GAP: f32 = 10.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
+    pub const TREE_VERTICAL_INSET: f32 = 4.;
+    pub const TREE_HORIZONTAL_INSET: f32 = 12.;
+    pub const TREE_SELECTION_RADIUS: f32 = 4.;
+    pub const TREE_SELECTION_TEXT_OVERHANG: f32 = 4.;
+    pub const TREE_ICON_SIZE: f32 = 16.;
+    // ClassicPainter: max(leftChildIndent=7, control width/2=8) + rightChildIndent=11.
+    pub const TREE_INDENT: f32 = 19.;
+    pub const TREE_RENDERER_PADDING: f32 = 2.;
+    pub const TREE_ICON_TEXT_GAP: f32 = 2.;
+    pub const TREE_RENDERER_TEXT_BORDER: f32 = 1.;
+    pub const PROJECT_HEADER_LABEL_INSET: f32 = 12.;
+    pub const PROJECT_HEADER_TOOLBAR_INSET: f32 = 8.;
+    pub const PROJECT_HEADER_BUTTON_SIZE: f32 = 22.;
     pub const TAB_HEIGHT: f32 = 28.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;

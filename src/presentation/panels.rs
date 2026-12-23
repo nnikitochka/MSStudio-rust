@@ -5,7 +5,8 @@ use super::{Action, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget
 use crate::{
     localization::Key,
     workspace::{
-        Document, FileId, Node, PROJECT_NAME, PROJECT_TREE, TabGroup, TreeId, Workspace, document,
+        Document, FileId, FolderId, Node, PROJECT_NAME, PROJECT_TREE, TabGroup, TreeId, Workspace,
+        document,
     },
 };
 
@@ -21,6 +22,7 @@ pub(crate) enum Icon {
     Terminal,
     Panel,
     X,
+    HideToolWindow,
     Minimize,
     Maximize,
     Branch,
@@ -37,8 +39,9 @@ pub(crate) enum Icon {
 
 #[derive(Clone, Copy)]
 pub(crate) enum FileKind {
-    Source,
-    Configuration,
+    KotlinClass,
+    Yaml,
+    Properties,
     BuildScript,
     Text,
 }
@@ -46,8 +49,9 @@ pub(crate) enum FileKind {
 impl From<FileId> for FileKind {
     fn from(file: FileId) -> Self {
         match file {
-            FileId::Plugin | FileId::Commands => Self::Source,
-            FileId::PluginDescriptor | FileId::ServerProperties => Self::Configuration,
+            FileId::Plugin | FileId::Commands => Self::KotlinClass,
+            FileId::PluginDescriptor => Self::Yaml,
+            FileId::ServerProperties => Self::Properties,
             FileId::BuildScript => Self::BuildScript,
             FileId::Readme => Self::Text,
         }
@@ -143,8 +147,32 @@ impl ContextCommand {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FolderKind {
+    Module,
+    Directory,
+    SourceSet,
+    SourceRoot,
+    Package,
+    ResourcesRoot,
+}
+
+impl From<FolderId> for FolderKind {
+    fn from(folder: FolderId) -> Self {
+        match folder {
+            FolderId::Project => Self::Module,
+            FolderId::Source => Self::Directory,
+            FolderId::Main => Self::SourceSet,
+            FolderId::Kotlin => Self::SourceRoot,
+            FolderId::Package => Self::Package,
+            FolderId::Resources => Self::ResourcesRoot,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum TreeItem {
-    Folder { expanded: bool },
+    Folder { expanded: bool, kind: FolderKind },
     File(FileKind),
 }
 
@@ -394,7 +422,7 @@ impl WorkbenchModel {
                     title: Key::ProjectTitle,
                     hide: Control::new(
                         Key::ProjectHide,
-                        Icon::X,
+                        Icon::HideToolWindow,
                         Action::HidePanel(PanelId::Project),
                     ),
                     rows,
@@ -549,7 +577,10 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     id: node_id,
                     label: name,
                     depth,
-                    item: TreeItem::Folder { expanded },
+                    item: TreeItem::Folder {
+                        expanded,
+                        kind: (*id).into(),
+                    },
                     selected: workspace.selected_node() == Some(node_id),
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
