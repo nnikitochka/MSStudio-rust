@@ -308,7 +308,7 @@ mod tests {
     use crate::{
         localization::Localization,
         presentation::{Action, Effect, Presentation, ProjectAction, SearchAction},
-        workspace::TreeId,
+        workspace::{SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxFormat, TreeId},
     };
     use std::{
         fs,
@@ -374,10 +374,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl EditingFixture {
         fn new() -> Self {
+            Self::for_file("config.yml", "\u{feff}value: old\r\n")
+        }
+
+        fn for_file(name: &str, content: &str) -> Self {
             let sandbox = Sandbox::new();
             let root = sandbox.0.join("root");
             fs::create_dir(&root).unwrap();
-            fs::write(root.join("config.yml"), "\u{feff}value: old\r\n").unwrap();
+            fs::write(root.join(name), content).unwrap();
             let repo = ProjectRepository::new(sandbox.0.join("metadata"));
             let recovery = RecoveryRepository::new(sandbox.0.join("drafts"));
             let project_id = repo.create("test").unwrap().id();
@@ -508,8 +512,6 @@ mod tests {
 
     #[test]
     fn yaml_preview_cache_is_bound_to_the_loaded_text_and_restores_fresh_analysis() {
-        use msstudio::yaml::YamlDiagnosticKind;
-
         let sandbox = Sandbox::new();
         let root = sandbox.0.join("root");
         fs::create_dir(&root).unwrap();
@@ -547,28 +549,30 @@ mod tests {
         action(&mut state, &repo, Action::OpenFile(good_id));
         let doc = state.model().editor.document.unwrap().document;
         assert_eq!(&*doc.text, good.replace("\r\n", "\n"));
-        let analysis = doc.yaml().unwrap();
-        assert!(!analysis.highlights.is_empty());
-        assert!(analysis.diagnostics.is_empty());
+        let analysis = doc.analysis().unwrap();
+        let SyntaxAnalysis::Yaml(yaml) = analysis else {
+            panic!("YAML expected")
+        };
+        assert!(!yaml.highlights.is_empty());
+        assert!(yaml.diagnostics.is_empty());
         assert!(doc.bytes() > PreviewText::new(good.into()).bytes());
         assert_eq!(doc.line(0), "ключ: \"Привет 🚀\"");
         assert_eq!(doc.line_column(good.find('🚀').unwrap()), (1, 15));
         assert_eq!(doc.line_column(doc.text.find("count").unwrap()), (2, 1));
-        assert_eq!(state.model().status.yaml.unwrap().errors, 0);
+        assert_eq!(state.model().status.syntax.unwrap().errors, 0);
 
         action(&mut state, &repo, Action::OpenFile(broken_id));
         let invalid = state.model().editor.document.unwrap().document;
         assert!(
             invalid
-                .yaml()
+                .analysis()
                 .unwrap()
-                .diagnostics
-                .iter()
-                .any(|d| d.kind == YamlDiagnosticKind::Syntax)
+                .diagnostics()
+                .any(|d| d.kind == SyntaxDiagnosticKind::Syntax)
         );
-        assert_eq!(state.model().status.yaml.unwrap().errors, 1);
+        assert_eq!(state.model().status.syntax.unwrap().errors, 1);
         action(&mut state, &repo, Action::OpenFile(properties_id));
-        assert!(state.model().status.yaml.is_none());
+        assert!(state.model().status.syntax.is_none());
         assert!(
             state
                 .model()
@@ -576,14 +580,14 @@ mod tests {
                 .document
                 .unwrap()
                 .document
-                .yaml()
+                .analysis()
                 .is_none()
         );
 
         // Выбор существующей вкладки не запускает парсер и сохраняет тот же Arc.
         action(&mut state, &repo, Action::OpenFile(good_id));
         let selected = state.model().editor.document.unwrap().document;
-        assert!(std::ptr::eq(analysis, selected.yaml().unwrap()));
+        assert!(std::ptr::eq(analysis, selected.analysis().unwrap()));
 
         let snapshot = state.session_snapshot(Default::default());
         fs::write(root.join("good.YML"), broken).unwrap();
@@ -594,20 +598,86 @@ mod tests {
         assert_eq!(&*active.text, broken);
         assert!(
             active
-                .yaml()
+                .analysis()
                 .unwrap()
-                .diagnostics
-                .iter()
-                .any(|d| d.kind == YamlDiagnosticKind::Syntax)
+                .diagnostics()
+                .any(|d| d.kind == SyntaxDiagnosticKind::Syntax)
         );
-        assert!(!std::ptr::eq(analysis, active.yaml().unwrap()));
-        assert_eq!(restored.model().status.yaml.unwrap().errors, 1);
+        assert!(!std::ptr::eq(analysis, active.analysis().unwrap()));
+        assert_eq!(restored.model().status.syntax.unwrap().errors, 1);
         assert_eq!(fs::read_to_string(root.join("good.YML")).unwrap(), broken);
         assert_eq!(
             fs::read_to_string(root.join("broken.yaml")).unwrap(),
             broken
         );
         assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
+        let initial = "name = \"Игрок🚀\"\ncount = 1\n";
+        let target_name = "server.TOML";
+        let mut f = EditingFixture::for_file(target_name, initial);
+        let target = f.root.join(target_name);
+        let now = std::time::Instant::now();
+        let document = f.state.model().editor.document.unwrap().document;
+        let Some(SyntaxAnalysis::Toml(toml)) = document.analysis() else {
+            panic!("TOML expected");
+        };
+        assert!(!toml.highlights.is_empty());
+        assert!(toml.diagnostics.is_empty());
+        assert!(document.bytes() > PreviewText::new(initial.into()).bytes());
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.format, SyntaxFormat::Toml);
+        assert_eq!(status.errors, 0);
+
+        let invalid = "name = \"Игрок🚀\"\ncount = [1,\n";
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let stale = f.state.next_save(now, false).0.unwrap();
+        assert_eq!(stale.phase, SavePhase::Record);
+        // Более новая версия не должна получить красную диагностику старой.
+        let valid = "name = \"Игрок🚀\"\ncount = 2\n";
+        assert!(f.state.update_text(f.file, valid.into(), now));
+        f.save(stale).unwrap();
+        let current = f.state.model();
+        let preview = current.editor.document.unwrap().document;
+        assert_eq!(&*preview.text, valid);
+        assert!(preview.analysis().is_none());
+        assert!(current.status.syntax.is_none());
+
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), valid);
+
+        // Даже синтаксически неверный текст остаётся пользовательским файлом:
+        // проверка информирует, но не запрещает запись.
+        let duplicate = "name = \"Игрок🚀\"\nname = \"Повтор\"\n";
+        assert!(f.state.update_text(f.file, duplicate.into(), now));
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.errors, 1);
+        let error = status.first_error.unwrap();
+        assert_eq!(error.kind, SyntaxDiagnosticKind::DuplicateKey);
+        assert_eq!(error.line, 2);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), duplicate);
+
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(f.state.session_snapshot(Default::default()));
+        complete(&mut restored, &f.repo, effect);
+        let doc = restored.model().editor.document.unwrap().document;
+        assert_eq!(&*doc.text, duplicate);
+        assert_eq!(doc.analysis().unwrap().format(), SyntaxFormat::Toml);
+        assert_eq!(
+            doc.first_error().unwrap().kind,
+            SyntaxDiagnosticKind::DuplicateKey
+        );
     }
 
     #[test]

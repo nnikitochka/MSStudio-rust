@@ -3,17 +3,17 @@ use std::{
     sync::Arc,
 };
 
-use msstudio::{
-    project_files::FileKind as DiskKind,
-    projects::{ProjectFileId, ProjectId, ServerRootId},
-    yaml::{YamlAnalysis, YamlDiagnosticKind, analyze},
-};
+use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
 
+mod analysis;
 #[cfg(test)]
 mod demo;
 mod edit;
 mod project;
 mod session;
+pub(crate) use analysis::{
+    SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxErrorPosition, SyntaxFormat,
+};
 pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
 };
@@ -121,21 +121,14 @@ pub(crate) struct FileMetadata {
     pub source: Option<ProjectFileId>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct YamlErrorPosition {
-    pub kind: YamlDiagnosticKind,
-    pub line: usize,
-    pub column: usize,
-}
-
 /// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
 #[derive(Clone)]
 pub(crate) struct PreviewText {
     pub text: Arc<str>,
     starts: Arc<[u32]>,
     max_line_columns: usize,
-    yaml: Option<Arc<YamlAnalysis>>,
-    yaml_first_error: Option<YamlErrorPosition>,
+    analysis: Option<Arc<SyntaxAnalysis>>,
+    first_error: Option<SyntaxErrorPosition>,
 }
 
 impl PreviewText {
@@ -160,8 +153,8 @@ impl PreviewText {
             text,
             starts: starts.into(),
             max_line_columns,
-            yaml: None,
-            yaml_first_error: None,
+            analysis: None,
+            first_error: None,
         }
     }
 
@@ -174,40 +167,31 @@ impl PreviewText {
 
     pub(crate) fn for_path_arc(text: Arc<str>, path: &std::path::Path) -> Self {
         let mut document = Self::new_arc(text);
-        if DiskKind::from_path(path) == DiskKind::Yaml {
-            let analysis = analyze(&document.text);
+        if let Some(analysis) = SyntaxAnalysis::for_path(&document.text, path) {
             // Координаты первой ошибки считаются на worker даже у длинной
             // строки, а не при каждом кадре строки состояния.
-            document.yaml_first_error = analysis
-                .diagnostics
-                .iter()
-                .find(|diagnostic| {
-                    matches!(
-                        diagnostic.kind,
-                        YamlDiagnosticKind::Syntax
-                            | YamlDiagnosticKind::DuplicateKey
-                            | YamlDiagnosticKind::UnknownAlias
-                    )
-                })
+            document.first_error = analysis
+                .diagnostics()
+                .find(|diagnostic| diagnostic.kind.is_error())
                 .map(|diagnostic| {
                     let (line, column) = document.line_column(diagnostic.range.start);
-                    YamlErrorPosition {
+                    SyntaxErrorPosition {
                         kind: diagnostic.kind,
                         line,
                         column,
                     }
                 });
-            document.yaml = Some(Arc::new(analysis));
+            document.analysis = Some(Arc::new(analysis));
         }
         document
     }
 
-    pub(crate) fn yaml(&self) -> Option<&YamlAnalysis> {
-        self.yaml.as_deref()
+    pub(crate) fn analysis(&self) -> Option<&SyntaxAnalysis> {
+        self.analysis.as_deref()
     }
 
-    pub(crate) fn yaml_first_error(&self) -> Option<YamlErrorPosition> {
-        self.yaml_first_error
+    pub(crate) fn first_error(&self) -> Option<SyntaxErrorPosition> {
+        self.first_error
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -256,7 +240,7 @@ impl PreviewText {
     pub(crate) fn bytes(&self) -> usize {
         self.text.len()
             + self.starts.len() * size_of::<u32>()
-            + self.yaml().map_or(0, YamlAnalysis::bytes)
+            + self.analysis().map_or(0, SyntaxAnalysis::bytes)
     }
 }
 

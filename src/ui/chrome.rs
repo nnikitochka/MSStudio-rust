@@ -9,6 +9,7 @@ use crate::{
         Action, Control, MenuModel, RailsModel, StatusModel, ToolbarModel, WindowAction,
     },
     theme::{Palette, metrics},
+    workspace::SyntaxFormat,
 };
 
 use super::{
@@ -604,35 +605,61 @@ impl Studio {
             }
         }
 
-        if let Some(yaml) = &model.yaml {
-            let partial = yaml.limited || yaml.unavailable;
-            let key = match (yaml.errors > 0, partial) {
-                (false, false) => Key::YamlStatusOk,
-                (true, false) => Key::YamlStatusErrors,
-                (false, true) => Key::YamlStatusPartial,
-                (true, true) => Key::YamlStatusPartialErrors,
+        if let Some(syntax) = &model.syntax {
+            let partial = syntax.limited || syntax.unavailable;
+            let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
+                match syntax.format {
+                    SyntaxFormat::Yaml => (
+                        Key::YamlStatusOk,
+                        Key::YamlStatusErrors,
+                        Key::YamlStatusPartial,
+                        Key::YamlStatusPartialErrors,
+                        Key::YamlStatusExplanation,
+                        Key::YamlResourceLimit,
+                        Key::YamlUnavailable,
+                    ),
+                    SyntaxFormat::Toml => (
+                        Key::TomlStatusOk,
+                        Key::TomlStatusErrors,
+                        Key::TomlStatusPartial,
+                        Key::TomlStatusPartialErrors,
+                        Key::TomlStatusExplanation,
+                        Key::TomlResourceLimit,
+                        Key::TomlUnavailable,
+                    ),
+                };
+            let key = match (syntax.errors > 0, partial) {
+                (false, false) => ok,
+                (true, false) => errors,
+                (false, true) => incomplete,
+                (true, true) => incomplete_errors,
             };
             let label = self
                 .localization
                 .text(key)
-                .replace("{count}", &yaml.errors.to_string());
+                .replace("{count}", &syntax.errors.to_string());
             let width = text_width(&painter, &label, metrics::SMALL_SIZE);
             let hit =
                 Rect::from_min_size(pos2(right - width - 6., y - 11.), vec2(width + 12., 22.));
-            control_response(ui, "status-yaml", hit, &label, false).on_hover_ui(|ui| {
+            control_response(ui, "status-syntax", hit, &label, false).on_hover_ui(|ui| {
                 ui.set_max_width(320.);
-                ui.label(self.localization.text(Key::YamlStatusExplanation));
-                if let Some(first) = yaml.first_error {
-                    ui.label(self.yaml_error_location(first.kind, first.line, first.column));
+                ui.label(self.localization.text(explanation));
+                if let Some(first) = syntax.first_error {
+                    ui.label(self.syntax_error_location(
+                        syntax.format,
+                        first.kind,
+                        first.line,
+                        first.column,
+                    ));
                 }
-                if yaml.limited {
-                    ui.label(self.localization.text(Key::YamlResourceLimit));
+                if syntax.limited {
+                    ui.label(self.localization.text(limit));
                 }
-                if yaml.unavailable {
-                    ui.label(self.localization.text(Key::YamlUnavailable));
+                if syntax.unavailable {
+                    ui.label(self.localization.text(unavailable));
                 }
             });
-            let rgb = if yaml.errors > 0 {
+            let rgb = if syntax.errors > 0 {
                 palette.editor.error
             } else if partial {
                 palette.warning

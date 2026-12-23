@@ -1,17 +1,17 @@
 //! Описания содержимого панелей: локализационные ключи, данные,
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
-use msstudio::{
-    projects::ServerRootId,
-    yaml::{YamlAnalysis, YamlDiagnosticKind},
-};
+use msstudio::projects::ServerRootId;
 use std::sync::Arc;
 
 use super::{Action, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget, WindowAction};
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
     localization::Key,
-    workspace::{FileId, Node, PreviewText, TabGroup, TreeId, Workspace, YamlErrorPosition},
+    workspace::{
+        FileId, Node, PreviewText, SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxErrorPosition,
+        SyntaxFormat, TabGroup, TreeId, Workspace,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -233,28 +233,30 @@ pub(crate) struct DetailsModel {
     pub language: Option<&'static str>,
 }
 
-pub(crate) struct YamlStatus {
+pub(crate) struct SyntaxStatus {
+    pub format: SyntaxFormat,
     pub errors: usize,
     pub limited: bool,
     pub unavailable: bool,
-    pub first_error: Option<YamlErrorPosition>,
+    pub first_error: Option<SyntaxErrorPosition>,
 }
 
-impl YamlStatus {
-    fn from_analysis(analysis: &YamlAnalysis, first_error: Option<YamlErrorPosition>) -> Self {
+impl SyntaxStatus {
+    fn from_analysis(analysis: &SyntaxAnalysis, first_error: Option<SyntaxErrorPosition>) -> Self {
         let mut status = Self {
+            format: analysis.format(),
             errors: 0,
             limited: false,
             unavailable: false,
             first_error,
         };
-        for diagnostic in &analysis.diagnostics {
+        for diagnostic in analysis.diagnostics() {
             match diagnostic.kind {
-                YamlDiagnosticKind::Syntax
-                | YamlDiagnosticKind::DuplicateKey
-                | YamlDiagnosticKind::UnknownAlias => status.errors += 1,
-                YamlDiagnosticKind::ResourceLimit => status.limited = true,
-                YamlDiagnosticKind::Unavailable => status.unavailable = true,
+                SyntaxDiagnosticKind::Syntax
+                | SyntaxDiagnosticKind::DuplicateKey
+                | SyntaxDiagnosticKind::UnknownAlias => status.errors += 1,
+                SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
+                SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
             }
         }
         status
@@ -268,7 +270,7 @@ pub(crate) struct StatusModel {
     pub file_action: Option<Action>,
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
-    pub yaml: Option<YamlStatus>,
+    pub syntax: Option<SyntaxStatus>,
     pub line_ending: Key,
     pub notice: Key,
     pub save_error: bool,
@@ -533,13 +535,13 @@ impl WorkbenchModel {
                     .workspace
                     .active_file()
                     .map(|id| state.workspace.caret(id)),
-                yaml: state
+                syntax: state
                     .workspace
                     .active_file()
                     .and_then(|id| state.workspace.document(id))
                     .and_then(|document| {
-                        document.yaml().map(|analysis| {
-                            YamlStatus::from_analysis(analysis, document.yaml_first_error())
+                        document.analysis().map(|analysis| {
+                            SyntaxStatus::from_analysis(analysis, document.first_error())
                         })
                     }),
                 line_ending: match state

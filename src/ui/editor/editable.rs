@@ -16,7 +16,7 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, TextEncoding},
 };
 
-use super::{PREVIEW_TEXT_INSET, Studio, color, section, yaml};
+use super::{PREVIEW_TEXT_INSET, Studio, color, section, syntax};
 
 pub(crate) enum EditorUpdate {
     Changed {
@@ -195,10 +195,10 @@ impl Studio {
         let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
             let source = buffer.as_str();
             let palette = &self.palette.editor;
-            let mut job = if let Some(analysis) = active.document.yaml()
+            let mut job = if let Some(analysis) = active.document.analysis()
                 && source == &*active.document.text
             {
-                yaml::layout_fragment(analysis, source, 0, palette)
+                syntax::layout_fragment(analysis, source, 0, palette)
             } else {
                 let mut job = LayoutJob::default();
                 job.append(
@@ -267,6 +267,8 @@ impl Studio {
                 .galley
                 .rows
                 .partition_point(|row| row.rect().bottom() + origin.y < clip.top());
+            let analyzed =
+                buffer.as_str() == &*active.document.text && active.document.analysis().is_some();
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
             for (index, row) in &mut labels {
@@ -281,32 +283,9 @@ impl Studio {
                     FontId::monospace(metrics::BODY_SIZE),
                     color(self.palette.editor.gutter),
                 );
-                if buffer.as_str() == &*active.document.text
-                    && let Some(analysis) = active.document.yaml()
-                {
-                    for diagnostic in analysis.diagnostics.iter().filter(|item| {
-                        matches!(
-                            item.kind,
-                            msstudio::yaml::YamlDiagnosticKind::Syntax
-                                | msstudio::yaml::YamlDiagnosticKind::DuplicateKey
-                                | msstudio::yaml::YamlDiagnosticKind::UnknownAlias
-                        )
-                    }) {
-                        if index >= active.document.line_count() {
-                            break;
-                        }
-                        let line = active.document.line_range(index);
-                        if active.document.line_index(diagnostic.range.start) > index
-                            || active.document.line_index(
-                                diagnostic
-                                    .range
-                                    .end
-                                    .saturating_sub(1)
-                                    .max(diagnostic.range.start),
-                            ) < index
-                        {
-                            continue;
-                        }
+                if analyzed && index < active.document.line_count() {
+                    let line = active.document.line_range(index);
+                    for diagnostic in syntax::errors_on_line(&active.document, index) {
                         let base = *char_offset.get_or_insert_with(|| {
                             active.document.text[..line.start].chars().count()
                         });
@@ -329,10 +308,7 @@ impl Studio {
                         let right = location(diagnostic.range.end).max(left + 5.);
                         let error = color(self.palette.editor.error);
                         let y = row_rect.bottom() - 2.;
-                        painter.line_segment(
-                            [pos2(left, y), pos2(right, y)],
-                            eframe::egui::Stroke::new(1., error),
-                        );
+                        syntax::error_wave(painter, left, right, y, error);
                         painter.circle_filled(
                             pos2(origin.x - PREVIEW_TEXT_INSET + 11., row_rect.center().y),
                             3.,

@@ -1,0 +1,438 @@
+//! Отображение готового синтаксического анализа. Рендер не запускает парсеры.
+
+use std::ops::Range;
+
+use eframe::egui::{
+    Galley, Painter, Response, Shape, Stroke, pos2,
+    text::{CCursor, LayoutJob, TextFormat},
+    vec2,
+};
+use msstudio::{toml::TomlHighlightKind, yaml::YamlHighlightKind};
+
+use crate::{
+    localization::Key,
+    theme::{EditorPalette, metrics},
+    workspace::{
+        PreviewText, SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxFormat,
+    },
+};
+
+use super::{PREVIEW_TEXT_INSET, Studio, color};
+
+fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) -> TextFormat {
+    use YamlHighlightKind::*;
+    let rgb = match kind {
+        Some(Key) => palette.keyword,
+        Some(Quoted) => palette.string,
+        Some(Comment) => palette.yaml_comment,
+        Some(Tag | Anchor | Alias) => palette.yaml_reference,
+        Some(Plain | Punctuation) | None => palette.text,
+    };
+    TextFormat {
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        color: color(rgb),
+        italics: kind == Some(Comment),
+        ..Default::default()
+    }
+}
+
+fn toml_text_format(kind: TomlHighlightKind, palette: &EditorPalette) -> TextFormat {
+    use TomlHighlightKind::*;
+    let rgb = match kind {
+        Key | Escape | InvalidEscape => palette.keyword,
+        String => palette.string,
+        Number => palette.number,
+        Comment => palette.comment,
+        Boolean | Date | Punctuation => palette.text,
+    };
+    TextFormat {
+        color: color(rgb),
+        italics: kind == Date,
+        // Даже если строгий валидатор остановился на более ранней ошибке,
+        // видимая неверная escape-последовательность должна выделяться.
+        underline: if kind == InvalidEscape {
+            Stroke::new(1., color(palette.error))
+        } else {
+            Stroke::NONE
+        },
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        ..Default::default()
+    }
+}
+
+fn plain_format(palette: &EditorPalette) -> TextFormat {
+    TextFormat {
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        color: color(palette.text),
+        ..Default::default()
+    }
+}
+
+/// Парсеры имеют собственные типы ролей, но алгоритм обрезки один.
+pub(super) fn layout_fragment(
+    analysis: &SyntaxAnalysis,
+    source: &str,
+    byte_start: usize,
+    palette: &EditorPalette,
+) -> LayoutJob {
+    match analysis {
+        SyntaxAnalysis::Yaml(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| yaml_text_format(Some(token.kind), palette),
+        ),
+        SyntaxAnalysis::Toml(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| toml_text_format(token.kind, palette),
+        ),
+    }
+}
+
+/// Диапазоны движка абсолютные, а отрисовка работает с ограниченным фрагментом
+/// одной строки. Двоичный поиск пропускает токены невидимой части документа.
+fn layout_spans<T>(
+    highlights: &[T],
+    source: &str,
+    byte_start: usize,
+    palette: &EditorPalette,
+    range: impl Fn(&T) -> &Range<usize>,
+    format: impl Fn(&T) -> TextFormat,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let byte_end = byte_start + source.len();
+    let first = highlights.partition_point(|token| range(token).end <= byte_start);
+    let mut cursor = 0;
+    for token in &highlights[first..] {
+        let span = range(token);
+        if span.start >= byte_end {
+            break;
+        }
+        let start = span.start.max(byte_start) - byte_start;
+        let end = span.end.min(byte_end) - byte_start;
+        // Невалидный диапазон не должен превращаться в падение рендера.
+        if start < cursor
+            || start >= end
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(end)
+        {
+            continue;
+        }
+        if cursor < start {
+            job.append(&source[cursor..start], 0., plain_format(palette));
+        }
+        job.append(&source[start..end], 0., format(token));
+        cursor = end;
+    }
+    if cursor < source.len() {
+        job.append(&source[cursor..], 0., plain_format(palette));
+    }
+    job
+}
+
+pub(super) fn errors_on_line(
+    document: &PreviewText,
+    index: usize,
+) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
+    document
+        .analysis()
+        .into_iter()
+        .flat_map(SyntaxAnalysis::diagnostics)
+        .filter(move |diagnostic| {
+            diagnostic.kind.is_error()
+                && document.line_index(diagnostic.range.start) <= index
+                && document.line_index(
+                    diagnostic
+                        .range
+                        .end
+                        .saturating_sub(1)
+                        .max(diagnostic.range.start),
+                ) >= index
+        })
+}
+
+fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
+    use SyntaxDiagnosticKind::*;
+    match (format, kind) {
+        (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
+        (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
+        (_, UnknownAlias) => Key::YamlUnknownAlias,
+        (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
+        (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
+        (SyntaxFormat::Toml, Syntax) => Key::TomlSyntaxError,
+        (SyntaxFormat::Toml, DuplicateKey) => Key::TomlKeyRepeated,
+        (SyntaxFormat::Toml, ResourceLimit) => Key::TomlResourceLimit,
+        (SyntaxFormat::Toml, Unavailable) => Key::TomlUnavailable,
+    }
+}
+
+/// Обрезаем диапазон до видимой части строки, не теряя точку EOF/перевода
+/// строки. Если ошибка далеко за горизонтально обрезанным фрагментом,
+/// остаётся только отметка в gutter.
+fn visible_error(
+    diagnostic: &Range<usize>,
+    line: Range<usize>,
+    visible: Range<usize>,
+) -> Option<Range<usize>> {
+    let start = diagnostic.start.clamp(line.start, line.end);
+    let end = diagnostic.end.clamp(line.start, line.end);
+    if start == end {
+        return (visible.start <= start && start <= visible.end)
+            .then_some(start.saturating_sub(visible.start)..end.saturating_sub(visible.start));
+    }
+    let start = start.max(visible.start);
+    let end = end.min(visible.end);
+    (start < end).then(|| start - visible.start..end - visible.start)
+}
+
+impl Studio {
+    pub(in crate::ui) fn syntax_error_location(
+        &self,
+        format: SyntaxFormat,
+        kind: SyntaxDiagnosticKind,
+        line: usize,
+        column: usize,
+    ) -> String {
+        self.localization
+            .text(match format {
+                SyntaxFormat::Yaml => Key::YamlErrorLocation,
+                SyntaxFormat::Toml => Key::TomlErrorLocation,
+            })
+            .replace("{line}", &line.to_string())
+            .replace("{column}", &column.to_string())
+            .replace("{message}", self.localization.text(error_key(format, kind)))
+    }
+
+    pub(super) fn syntax_diagnostics(
+        &self,
+        painter: &Painter,
+        response: &Response,
+        document: &PreviewText,
+        index: usize,
+        visible: Range<usize>,
+        galley: &Galley,
+    ) {
+        let Some(analysis) = document.analysis() else {
+            return;
+        };
+        let mut errors = errors_on_line(document, index).peekable();
+        if errors.peek().is_none() {
+            return;
+        }
+        let row = response.rect;
+        let rgb = color(self.palette.editor.error);
+        painter.circle_filled(row.left_center() + vec2(11., 0.), 3., rgb);
+        let origin = row.left_center() + vec2(PREVIEW_TEXT_INSET, -galley.size().y * 0.5);
+        let source = &document.text[visible.clone()];
+        let y = row.bottom() - 2.;
+        for diagnostic in errors {
+            let Some(range) = visible_error(
+                diagnostic.range,
+                document.line_range(index),
+                visible.clone(),
+            ) else {
+                continue;
+            };
+            let position = |byte: usize| {
+                let column = source[..source.floor_char_boundary(byte)].chars().count();
+                origin.x + galley.pos_from_cursor(CCursor::new(column)).left()
+            };
+            let left = position(range.start);
+            let right = position(range.end).max(left + 5.);
+            error_wave(painter, left, right, y, rgb);
+        }
+        response.clone().on_hover_ui(|ui| {
+            ui.set_max_width(360.);
+            for diagnostic in errors_on_line(document, index) {
+                let (line, column) = document.line_column(diagnostic.range.start);
+                ui.label(self.syntax_error_location(
+                    analysis.format(),
+                    diagnostic.kind,
+                    line,
+                    column,
+                ));
+            }
+        });
+    }
+}
+
+/// Общая волнистая линия ошибок для предпросмотра и редактируемого текста.
+pub(super) fn error_wave(
+    painter: &Painter,
+    left: f32,
+    right: f32,
+    y: f32,
+    rgb: eframe::egui::Color32,
+) {
+    let clip = painter.clip_rect();
+    // Ограничиваем число сегментов непосредственно видимой шириной.
+    let (left, right) = (left.max(clip.left()), right.min(clip.right()));
+    if left < right {
+        let mut points = vec![pos2(left, y)];
+        let mut x = left + 2.;
+        let mut high = true;
+        while x < right {
+            points.push(pos2(x, y + if high { -1. } else { 1. }));
+            high = !high;
+            x += 2.;
+        }
+        points.push(pos2(right, y));
+        painter.add(Shape::line(points, Stroke::new(1., rgb)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ISLAND_DARK;
+    use msstudio::{
+        toml::{TomlAnalysis, TomlHighlight},
+        yaml::{YamlAnalysis, YamlHighlight},
+    };
+
+    #[test]
+    fn yaml_text_attributes_match_islands_dark_scheme() {
+        use YamlHighlightKind::*;
+        for (role, rgb, italic) in [
+            (None, 0xbcbec4, false),
+            (Some(Plain), 0xbcbec4, false),
+            (Some(Punctuation), 0xbcbec4, false),
+            (Some(Key), 0xcf8e6d, false),
+            (Some(Quoted), 0x6aab73, false),
+            (Some(Comment), 0x5f826b, true),
+            (Some(Anchor), 0xe8bf6a, false),
+            (Some(Alias), 0xe8bf6a, false),
+            (Some(Tag), 0xe8bf6a, false),
+        ] {
+            let format = yaml_text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert_eq!(format.italics, italic, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn layout_intersects_absolute_spans_without_losing_unicode_or_gaps() {
+        let contents = "ключ: \"Привет🚀\" # текст\n";
+        let start = contents.find('П').unwrap();
+        let end = contents.find('"').unwrap() + 1 + "Привет🚀".len();
+        let token_start = start - 1;
+        let analysis = SyntaxAnalysis::Yaml(YamlAnalysis {
+            highlights: vec![
+                YamlHighlight {
+                    range: 0..8,
+                    kind: YamlHighlightKind::Key,
+                },
+                YamlHighlight {
+                    range: token_start..end + 1,
+                    kind: YamlHighlightKind::Quoted,
+                },
+            ],
+            diagnostics: vec![],
+        });
+        let source = &contents[start..end + 2];
+        let job = layout_fragment(&analysis, source, start, &ISLAND_DARK.editor);
+        assert_eq!(job.text, source);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(
+            job.sections[0].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+        assert_eq!(job.sections[1].format.color, color(ISLAND_DARK.editor.text));
+    }
+
+    #[test]
+    fn empty_line_layout_supports_a_point_error_at_eof() {
+        let analysis = SyntaxAnalysis::Yaml(YamlAnalysis::default());
+        assert_eq!(visible_error(&(0..0), 0..0, 0..0), Some(0..0));
+        let context = eframe::egui::Context::default();
+        context
+            .run_ui(Default::default(), |ui| {
+                let galley =
+                    ui.painter()
+                        .layout_job(layout_fragment(&analysis, "", 0, &ISLAND_DARK.editor));
+                assert_eq!(galley.pos_from_cursor(CCursor::new(0)).left(), 0.);
+            })
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn zero_length_eof_and_multibyte_diagnostics_are_visible_only_in_the_correct_fragment() {
+        assert_eq!(visible_error(&(12..12), 4..12, 8..12), Some(4..4));
+        assert_eq!(visible_error(&(12..12), 4..12, 4..8), None);
+        assert_eq!(visible_error(&(6..10), 4..12, 8..12), Some(0..2));
+        assert_eq!(visible_error(&(6..10), 4..12, 4..6), None);
+    }
+
+    #[test]
+    fn toml_text_attributes_match_islands_dark_scheme() {
+        use TomlHighlightKind::*;
+        for (role, rgb, italic, underlined) in [
+            (Key, 0xcf8e6d, false, false),
+            (String, 0x6aab73, false, false),
+            (Number, 0x2aacb8, false, false),
+            (Boolean, 0xbcbec4, false, false),
+            (Date, 0xbcbec4, true, false),
+            (Comment, 0x7a7e85, false, false),
+            (Escape, 0xcf8e6d, false, false),
+            (InvalidEscape, 0xcf8e6d, false, true),
+            (Punctuation, 0xbcbec4, false, false),
+        ] {
+            let format = toml_text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert_eq!(format.italics, italic, "{role:?}");
+            assert_eq!(format.underline.width > 0., underlined, "{role:?}");
+            if underlined {
+                assert_eq!(format.underline.color, color(ISLAND_DARK.editor.error));
+            }
+        }
+    }
+
+    #[test]
+    fn toml_fragment_retains_emoji_escape_and_uncolored_punctuation() {
+        let source = "name = \"Игрок🚀\\n\"";
+        let escape = source.find('\\').unwrap();
+        let start = source.find('И').unwrap();
+        let analysis = SyntaxAnalysis::Toml(TomlAnalysis {
+            highlights: vec![
+                TomlHighlight {
+                    range: 0..4,
+                    kind: TomlHighlightKind::Key,
+                },
+                TomlHighlight {
+                    range: start - 1..escape,
+                    kind: TomlHighlightKind::String,
+                },
+                TomlHighlight {
+                    range: escape..escape + 2,
+                    kind: TomlHighlightKind::Escape,
+                },
+                TomlHighlight {
+                    range: escape + 2..source.len(),
+                    kind: TomlHighlightKind::String,
+                },
+            ],
+            diagnostics: vec![],
+        });
+        let job = layout_fragment(&analysis, &source[start..], start, &ISLAND_DARK.editor);
+        assert_eq!(job.text, &source[start..]);
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(
+            job.sections[0].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+        assert_eq!(
+            job.sections[1].format.color,
+            color(ISLAND_DARK.editor.keyword)
+        );
+        assert_eq!(
+            job.sections[2].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+    }
+}

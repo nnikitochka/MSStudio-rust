@@ -467,7 +467,7 @@ mod tests {
         });
         let original = state.workspace.document(game_id).unwrap();
         assert_eq!(original.line_count(), 1);
-        assert!(original.yaml().is_some());
+        assert!(original.analysis().is_some());
         fs::write(
             game.join("config.yml"),
             format!("пусто\n{}название: МиР\n", "строка\n".repeat(300)),
@@ -518,10 +518,10 @@ mod tests {
         let editor = state.model().editor.document.unwrap();
         assert_eq!(editor.caret, (302, 11));
         assert_eq!(editor.document.line(301), "название: МиР");
-        assert!(editor.document.yaml().is_some());
+        assert!(editor.document.analysis().is_some());
         assert!(!std::ptr::eq(
-            original.yaml().unwrap(),
-            editor.document.yaml().unwrap()
+            original.analysis().unwrap(),
+            editor.document.analysis().unwrap()
         ));
         assert!(editor.reveal_caret);
         state.dispatch(Action::CaretRevealHandled(game_id));

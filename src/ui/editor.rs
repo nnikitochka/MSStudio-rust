@@ -26,7 +26,7 @@ const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 const PREVIEW_TEXT_INSET: f32 = 51.;
 
 pub(super) mod editable;
-mod yaml;
+mod syntax;
 use editable::EditorUpdate;
 
 fn display_start(column: usize) -> usize {
@@ -377,7 +377,7 @@ impl Studio {
                                 Stroke::new(1., color(palette.accent)),
                             );
                         }
-                        self.yaml_diagnostics(
+                        self.syntax_diagnostics(
                             painter,
                             &response,
                             &active.document,
@@ -430,8 +430,8 @@ fn document_layout(
     offset: usize,
     palette: &EditorPalette,
 ) -> LayoutJob {
-    if let Some(analysis) = document.yaml() {
-        yaml::layout_fragment(analysis, source, offset, palette)
+    if let Some(analysis) = document.analysis() {
+        syntax::layout_fragment(analysis, source, offset, palette)
     } else {
         highlighted_line(source, palette)
     }
