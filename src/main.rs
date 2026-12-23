@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod linux_graphics;
 mod localization;
 mod presentation;
 mod project_io;
@@ -12,9 +14,9 @@ use ui::Studio;
 
 fn main() -> eframe::Result {
     let localization = Localization::russian();
-    let smoke = std::env::args().any(|arg| arg == "--smoke");
-    let empty_window = std::env::args().any(|arg| arg == "--empty-window");
-    let diagnostics = smoke || std::env::args().any(|arg| arg == "--gpu-info");
+    let smoke = std::env::args_os().any(|arg| arg == "--smoke");
+    let empty_window = std::env::args_os().any(|arg| arg == "--empty-window");
+    let diagnostics = smoke || std::env::args_os().any(|arg| arg == "--gpu-info");
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
@@ -38,10 +40,15 @@ fn main() -> eframe::Result {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    let graphics = linux_graphics::Startup::new(&mut options);
+
     let result = eframe::run_native(
         localization.text(Key::WindowTitle),
         options,
-        Box::new(move |context| {
+        Box::new(|context| {
+            #[cfg(target_os = "linux")]
+            graphics.mark_app_started();
             if diagnostics && let Some(render_state) = &context.wgpu_render_state {
                 let info = render_state.adapter.get_info();
                 eprintln!("WGPU_ADAPTER={}", info.name);
@@ -58,6 +65,8 @@ fn main() -> eframe::Result {
         }),
     );
     if let Err(error) = &result {
+        #[cfg(target_os = "linux")]
+        graphics.retry_opengl(error, localization);
         eprintln!("{}: {error}", localization.text(Key::WindowError));
     }
     result

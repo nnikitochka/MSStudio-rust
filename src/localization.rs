@@ -7,9 +7,9 @@ const RU: &str = include_str!("../locales/ru.properties");
 type Catalog = BTreeMap<&'static str, &'static str>;
 
 macro_rules! keys {
-    ($($name:ident => $key:literal),+ $(,)?) => {
+    ($($(#[$attr:meta])* $name:ident => $key:literal),+ $(,)?) => {
         #[derive(Clone, Copy)]
-        pub(crate) enum Key { $($name),+ }
+        pub(crate) enum Key { $($(#[$attr])* $name),+ }
 
         impl Key {
             fn name(self) -> &'static str {
@@ -25,6 +25,10 @@ macro_rules! keys {
 keys! {
     WindowTitle => "app.window.title",
     WindowError => "app.startup.window_error",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    VulkanFallback => "app.startup.vulkan_fallback",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    VulkanFallbackExecError => "app.startup.vulkan_fallback_exec_error",
     FrameRendered => "app.diagnostics.frame_rendered",
     MainMenu => "toolbar.main_menu.label",
     ToolbarProject => "toolbar.project.button",
