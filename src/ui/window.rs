@@ -57,6 +57,92 @@ impl Studio {
         right
     }
 
+    /// Модальный диалог блокирует команды рабочего экрана, но не оконный менеджер.
+    /// При захвате композитором начало жеста должно приходить из первичного
+    /// нажатия, а не из Response виджета под модальным слоем.
+    pub(super) fn project_modal_window_input(&self, ui: &mut Ui, rect: Rect, controls: &[Control]) {
+        self.resize_window(ui, rect);
+        let ctx = ui.ctx();
+        let inset = resize_inset(ctx);
+        let hit = |position: Pos2| {
+            controls.iter().enumerate().find_map(|(index, control)| {
+                let Action::Window(action) = control.action else {
+                    return None;
+                };
+                let right = rect.right() - index as f32 * metrics::TITLE_BUTTON_SIZE;
+                let bounds = Rect::from_min_size(
+                    pos2(right - metrics::TITLE_BUTTON_SIZE, rect.top()),
+                    vec2(metrics::TITLE_BUTTON_SIZE, metrics::TITLE_BUTTON_SIZE),
+                );
+                (bounds.intersect(rect.shrink(inset)).contains(position)
+                    && !(inset > 0. && resize_hit(rect, position).is_some()))
+                .then_some((bounds, action, control.icon))
+            })
+        };
+        if let Some(position) = ui.input(|input| input.pointer.hover_pos())
+            && let Some((bounds, action, icon)) = hit(position)
+        {
+            let fill = if action == WindowAction::Close {
+                self.palette.danger
+            } else {
+                self.palette.toolbar_hover
+            };
+            ui.painter().rect_filled(bounds, 0, color(fill));
+            let icon = if action == WindowAction::ToggleMaximize
+                && ui.input(|input| input.viewport().maximized == Some(true))
+            {
+                Icon::Restore
+            } else {
+                icon
+            };
+            glyph(ui.painter(), icon, bounds.center(), 16., self.palette.icon);
+        }
+        if ctx.current_pass_index() != 0 {
+            return;
+        }
+        // Глобальный Modal перехватывает Responses, поэтому отслеживаем только
+        // первичное нажатие/клик системных кнопок, сохраняя исходную цель.
+        let (press, release) = ui.input(|input| {
+            let mut press = None;
+            let mut release = None;
+            for event in &input.events {
+                if let eframe::egui::Event::PointerButton {
+                    pos,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } = event
+                {
+                    if *pressed {
+                        press = Some(*pos);
+                    } else {
+                        release = Some(*pos);
+                    }
+                }
+            }
+            (press, release.filter(|_| input.pointer.primary_clicked()))
+        });
+        let id = Id::unique("modal-window-control-press");
+        let button = ctx.data_mut(|data| {
+            if let Some(position) = press {
+                data.insert_temp(id, hit(position).map(|(_, action, _)| action));
+            }
+            release.and_then(|position| {
+                let origin = data.get_temp::<Option<WindowAction>>(id).flatten();
+                data.remove::<Option<WindowAction>>(id);
+                hit(position)
+                    .map(|(_, action, _)| action)
+                    .filter(|action| Some(*action) == origin)
+            })
+        });
+        if let Some(action) = button {
+            apply_window_action(ctx, action);
+        } else if ui.input(|input| modal_drag_press(rect, input)) {
+            ctx.stop_dragging();
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
     /// Передаём перетаскивание рамки оконному менеджеру, не вычисляя размер окна сами.
     pub(super) fn resize_window(&self, ui: &mut Ui, rect: Rect) {
         if ui.input(|input| !resize_available(input)) {
@@ -192,17 +278,13 @@ fn resize_hit(rect: Rect, position: Pos2) -> Option<ResizeRegion> {
         .find(|region| region.bounds.contains(position))
 }
 
-fn resize_press(rect: Rect, input: &InputState) -> Option<ResizeDirection> {
-    if !resize_available(input)
-        || !input.focused
-        || !input.pointer.primary_down()
-        || !input.pointer.primary_pressed()
-    {
+fn fresh_primary_press(input: &InputState) -> Option<Pos2> {
+    if !input.focused || !input.pointer.primary_down() || !input.pointer.primary_pressed() {
         return None;
     }
     // Берём координату первичного press, а не текущую позицию после движения
     // или сохранённый результат drag hit-test предыдущего кадра.
-    let origin = input.events.iter().rev().find_map(|event| match event {
+    input.events.iter().rev().find_map(|event| match event {
         eframe::egui::Event::PointerButton {
             pos,
             button: eframe::egui::PointerButton::Primary,
@@ -210,8 +292,44 @@ fn resize_press(rect: Rect, input: &InputState) -> Option<ResizeDirection> {
             ..
         } => Some(*pos),
         _ => None,
-    })?;
-    resize_hit(rect, origin).map(|region| region.direction)
+    })
+}
+
+fn resize_press(rect: Rect, input: &InputState) -> Option<ResizeDirection> {
+    if !resize_available(input) {
+        return None;
+    }
+    resize_hit(rect, fresh_primary_press(input)?).map(|region| region.direction)
+}
+
+/// Пока модальный диалог открыт, рабочая панель toolbar недоступна.
+/// Заголовок до системных кнопок остаётся нативной зоной перемещения.
+fn modal_drag_press(rect: Rect, input: &InputState) -> bool {
+    if input.viewport().fullscreen == Some(true) {
+        return false;
+    }
+    let inset = if resize_available(input) {
+        RESIZE_EDGE
+    } else {
+        0.
+    };
+    let title = Rect::from_min_max(
+        pos2(rect.left() + inset, rect.top() + inset),
+        pos2(
+            rect.right() - 3. * metrics::TITLE_BUTTON_SIZE,
+            rect.top() + metrics::HEADER_HEIGHT,
+        ),
+    );
+    fresh_primary_press(input).is_some_and(|position| {
+        title.contains(position) && !(inset > 0. && resize_hit(rect, position).is_some())
+    })
+}
+
+/// Щелчок по рамке/заголовку не является щелчком по подложке диалога.
+pub(super) fn modal_chrome_contains(ctx: &Context, rect: Rect, position: Pos2) -> bool {
+    rect.contains(position)
+        && (position.y <= rect.top() + metrics::HEADER_HEIGHT
+            || ctx.input(resize_available) && resize_hit(rect, position).is_some())
 }
 
 /// Единственный адаптер семантических действий к командам нативного окна.
@@ -269,6 +387,34 @@ mod tests {
             })
             .drop_without_applying_deltas();
         result
+    }
+
+    #[test]
+    fn modal_drag_uses_native_title_without_resize_edges_or_content() {
+        for (point, expected) in [
+            (pos2(590., 20.), true), // title
+            (pos2(590., 2.), false), // resize edge takes precedence
+            (pos2(590., 4.), false), // inclusive shared pixel
+            (pos2(4., 20.), false),
+            (pos2(2., 20.), false),    // resize edge
+            (pos2(1160., 20.), false), // system button
+            (pos2(590., 380.), false), // modal content
+        ] {
+            let context = Context::default();
+            let raw = RawInput {
+                screen_rect: Some(window()),
+                events: vec![pointer(point, PointerButton::Primary, true)],
+                focused: true,
+                ..Default::default()
+            };
+            let mut actual = false;
+            context
+                .run_ui(raw, |ui| {
+                    actual = ui.input(|input| modal_drag_press(window(), input));
+                })
+                .drop_without_applying_deltas();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

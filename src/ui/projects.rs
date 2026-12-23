@@ -8,7 +8,7 @@ use crate::{
     theme::metrics,
 };
 
-use super::{Studio, widgets::color};
+use super::{Studio, widgets::color, window::modal_chrome_contains};
 
 impl Studio {
     pub(super) fn project_manager(
@@ -18,7 +18,15 @@ impl Studio {
     ) -> Vec<ProjectAction> {
         let localization = self.localization;
         let mut actions = Vec::new();
+        // Затемняем рабочую область, но не нативный заголовок.
+        ui.painter().rect_filled(
+            ui.max_rect()
+                .with_min_y(ui.max_rect().top() + metrics::HEADER_HEIGHT),
+            0.,
+            eframe::egui::Color32::from_black_alpha(100),
+        );
         let response = Modal::new(Id::unique("project-manager"))
+            .backdrop_color(eframe::egui::Color32::TRANSPARENT)
             .frame(Frame::popup(ui.style()).inner_margin(16))
             .show(ui.ctx(), |ui| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 490.));
@@ -178,7 +186,11 @@ impl Studio {
                     },
                 );
             });
-        if model.busy.is_none() && response.should_close() {
+        let chrome_click = response.backdrop_response.clicked()
+            && ui
+                .input(|input| input.pointer.interact_pos())
+                .is_some_and(|position| modal_chrome_contains(ui.ctx(), ui.max_rect(), position));
+        if model.busy.is_none() && response.should_close() && !chrome_click {
             actions.push(ProjectAction::Close);
         }
         actions

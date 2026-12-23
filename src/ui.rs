@@ -283,6 +283,7 @@ impl Studio {
                 let effect = self.presentation.dispatch_project(action);
                 self.apply_effect(ui.ctx(), effect);
             }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
         if let Some(search) = self.presentation.search_model() {
