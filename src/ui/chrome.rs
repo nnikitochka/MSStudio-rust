@@ -636,6 +636,15 @@ impl Studio {
                         Key::PropertiesResourceLimit,
                         Key::PropertiesUnavailable,
                     ),
+                    SyntaxFormat::Json => (
+                        Key::JsonStatusOk,
+                        Key::JsonStatusErrors,
+                        Key::JsonStatusPartial,
+                        Key::JsonStatusPartialErrors,
+                        Key::JsonStatusExplanation,
+                        Key::JsonResourceLimit,
+                        Key::JsonUnavailable,
+                    ),
                 };
             let key = match (syntax.errors > 0, partial) {
                 (false, false) => ok,

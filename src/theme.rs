@@ -65,6 +65,7 @@ pub(crate) struct EditorPalette {
     pub yaml_reference: u32,
     pub properties_separator: u32,
     pub properties_invalid_escape: u32,
+    pub json_property_key: u32,
     pub error: u32,
 }
 
@@ -131,6 +132,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         // Properties: прямое наследование цветов Darcula и Islands Dark.
         properties_separator: 0x808080,
         properties_invalid_escape: 0xf75464,
+        // JSON.PROPERTY_KEY наследует DEFAULT_INSTANCE_FIELD.
+        json_property_key: 0xc77dbb,
         error: 0xfa6675,
     },
 };

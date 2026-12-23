@@ -520,7 +520,7 @@ mod tests {
         fs::write(root.join("good.YML"), good).unwrap();
         fs::write(root.join("broken.yaml"), broken).unwrap();
         fs::write(root.join("server.properties"), "port=25565\n").unwrap();
-        fs::write(root.join("server.json"), "{}\n").unwrap();
+        fs::write(root.join("server.json5"), "{example: true,}\n").unwrap();
         let repo = ProjectRepository::new(sandbox.0.join("metadata"));
         let project_id = repo.create("test").unwrap().id();
         repo.add_root(&project_id, "root", &root).unwrap();
@@ -545,7 +545,7 @@ mod tests {
             file("good.YML"),
             file("broken.yaml"),
             file("server.properties"),
-            file("server.json"),
+            file("server.json5"),
         );
 
         action(&mut state, &repo, Action::OpenFile(good_id));
@@ -745,6 +745,74 @@ mod tests {
         assert_eq!(
             doc.first_error().unwrap().kind,
             SyntaxDiagnosticKind::InvalidUnicodeEscape
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn json_analysis_is_revision_bound_and_autosave_preserves_raw_text() {
+        let initial = "\u{feff}{\r\n  \"motd\": \"Привет🚀\", \"enabled\": true\r\n}\r\n";
+        let target_name = "server.JSON";
+        let mut f = EditingFixture::for_file(target_name, initial);
+        let target = f.root.join(target_name);
+        let now = std::time::Instant::now();
+        let document = f.state.model().editor.document.unwrap().document;
+        let Some(SyntaxAnalysis::Json(json)) = document.analysis() else {
+            panic!("JSON expected");
+        };
+        assert!(!json.highlights.is_empty());
+        assert!(json.diagnostics.is_empty());
+        assert!(document.bytes() > PreviewText::new(document.text.to_string()).bytes());
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.format, SyntaxFormat::Json);
+        assert_eq!(status.errors, 0);
+
+        let invalid = "{\n  \"motd\": \"Игрок🚀\\q\"\n}\n";
+        let valid = "{\n  \"motd\": \"Игрок🚀\\u0041\", \"enabled\": false\n}\n";
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let stale = f.state.next_save(now, false).0.unwrap();
+        assert!(f.state.update_text(f.file, valid.into(), now));
+        f.save(stale).unwrap();
+        let model = f.state.model();
+        let preview = model.editor.document.unwrap().document;
+        assert_eq!(&*preview.text, valid);
+        assert!(preview.analysis().is_none());
+        assert!(model.status.syntax.is_none());
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        let raw = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), raw(valid));
+
+        // Ошибочный текст сохраняется без вмешательства валидатора.
+        assert!(f.state.update_text(f.file, invalid.into(), now));
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let status = f.state.model().status.syntax.unwrap();
+        assert_eq!(status.errors, 1);
+        let error = status.first_error.unwrap();
+        assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidEscape);
+        let position = invalid.find("\\q").unwrap();
+        let expected = invalid[invalid.find('\n').unwrap() + 1..position]
+            .chars()
+            .count()
+            + 1;
+        assert_eq!((error.line, error.column), (2, expected));
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), raw(invalid));
+
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(f.state.session_snapshot(Default::default()));
+        complete(&mut restored, &f.repo, effect);
+        let doc = restored.model().editor.document.unwrap().document;
+        assert_eq!(&*doc.text, invalid);
+        assert_eq!(doc.analysis().unwrap().format(), SyntaxFormat::Json);
+        assert_eq!(
+            doc.first_error().unwrap().kind,
+            SyntaxDiagnosticKind::InvalidEscape
         );
     }
 

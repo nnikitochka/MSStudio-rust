@@ -8,7 +8,8 @@ use eframe::egui::{
     vec2,
 };
 use msstudio::{
-    properties::PropertiesHighlightKind, toml::TomlHighlightKind, yaml::YamlHighlightKind,
+    json::JsonHighlightKind, properties::PropertiesHighlightKind, toml::TomlHighlightKind,
+    yaml::YamlHighlightKind,
 };
 
 use crate::{
@@ -86,6 +87,29 @@ fn properties_text_format(kind: PropertiesHighlightKind, palette: &EditorPalette
     }
 }
 
+fn json_text_format(kind: JsonHighlightKind, palette: &EditorPalette) -> TextFormat {
+    use JsonHighlightKind::*;
+    let rgb = match kind {
+        Key => palette.json_property_key,
+        String => palette.string,
+        Number => palette.number,
+        Keyword | Escape | InvalidEscape => palette.keyword,
+        Comment => palette.comment,
+        Punctuation => palette.text,
+    };
+    TextFormat {
+        color: color(rgb),
+        // Лексический слой выделяет неверные escape даже за первой ошибкой.
+        underline: if kind == InvalidEscape {
+            Stroke::new(1., color(palette.error))
+        } else {
+            Stroke::NONE
+        },
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        ..Default::default()
+    }
+}
+
 fn plain_format(palette: &EditorPalette) -> TextFormat {
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -125,6 +149,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| properties_text_format(token.kind, palette),
+        ),
+        SyntaxAnalysis::Json(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| json_text_format(token.kind, palette),
         ),
     }
 }
@@ -198,6 +230,7 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
         (_, UnknownAlias) => Key::YamlUnknownAlias,
         (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
+        (_, InvalidEscape) => Key::JsonEscapeError,
         (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
         (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
         (SyntaxFormat::Toml, Syntax) => Key::TomlSyntaxError,
@@ -207,6 +240,9 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Properties, Syntax | DuplicateKey) => Key::PropertiesSyntaxError,
         (SyntaxFormat::Properties, ResourceLimit) => Key::PropertiesResourceLimit,
         (SyntaxFormat::Properties, Unavailable) => Key::PropertiesUnavailable,
+        (SyntaxFormat::Json, Syntax | DuplicateKey) => Key::JsonSyntaxError,
+        (SyntaxFormat::Json, ResourceLimit) => Key::JsonResourceLimit,
+        (SyntaxFormat::Json, Unavailable) => Key::JsonUnavailable,
     }
 }
 
@@ -242,6 +278,7 @@ impl Studio {
                 SyntaxFormat::Yaml => Key::YamlErrorLocation,
                 SyntaxFormat::Toml => Key::TomlErrorLocation,
                 SyntaxFormat::Properties => Key::PropertiesErrorLocation,
+                SyntaxFormat::Json => Key::JsonErrorLocation,
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())
@@ -513,5 +550,59 @@ mod tests {
             color(ISLAND_DARK.editor.string)
         );
         assert_eq!(job.sections[1].format.color, color(ISLAND_DARK.editor.text));
+    }
+
+    #[test]
+    fn json_text_attributes_match_islands_dark_inherited_roles() {
+        use JsonHighlightKind::*;
+        for (role, rgb, underlined) in [
+            (Key, 0xc77dbb, false),
+            (String, 0x6aab73, false),
+            (Number, 0x2aacb8, false),
+            (Keyword, 0xcf8e6d, false),
+            (Escape, 0xcf8e6d, false),
+            (InvalidEscape, 0xcf8e6d, true),
+            (Comment, 0x7a7e85, false),
+            (Punctuation, 0xbcbec4, false),
+        ] {
+            let format = json_text_format(role, &ISLAND_DARK.editor);
+            assert_eq!(format.color, color(rgb), "{role:?}");
+            assert!(!format.italics, "{role:?}");
+            assert_eq!(format.underline.width > 0., underlined, "{role:?}");
+            if underlined {
+                assert_eq!(format.underline.color, color(ISLAND_DARK.editor.error));
+            }
+        }
+    }
+
+    #[test]
+    fn json_fragment_retains_utf8_and_does_not_style_json5() {
+        let source = r#"{"ключ": "Привет🚀\n", "count": 42}"#;
+        let document = PreviewText::for_path(source.into(), std::path::Path::new("server.JSON"));
+        let start = source.find('П').unwrap();
+        let end = source.find("count").unwrap() - 3;
+        let fragment = &source[start..end];
+        let job = layout_fragment(
+            document.analysis().unwrap(),
+            fragment,
+            start,
+            &ISLAND_DARK.editor,
+        );
+        assert_eq!(job.text, fragment);
+        assert_eq!(
+            job.sections[0].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+        assert_eq!(
+            job.sections[1].format.color,
+            color(ISLAND_DARK.editor.keyword)
+        );
+        assert_eq!(
+            job.sections[2].format.color,
+            color(ISLAND_DARK.editor.string)
+        );
+        let json5 =
+            PreviewText::for_path("{key: true,}".into(), std::path::Path::new("server.JSON5"));
+        assert!(json5.analysis().is_none());
     }
 }

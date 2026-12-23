@@ -255,7 +255,8 @@ impl SyntaxStatus {
                 SyntaxDiagnosticKind::Syntax
                 | SyntaxDiagnosticKind::DuplicateKey
                 | SyntaxDiagnosticKind::UnknownAlias
-                | SyntaxDiagnosticKind::InvalidUnicodeEscape => status.errors += 1,
+                | SyntaxDiagnosticKind::InvalidUnicodeEscape
+                | SyntaxDiagnosticKind::InvalidEscape => status.errors += 1,
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
             }

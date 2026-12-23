@@ -4,6 +4,7 @@
 use std::{ops::Range, path::Path};
 
 use msstudio::{
+    json::{self, JsonAnalysis, JsonDiagnosticKind},
     project_files::FileKind,
     properties::{self, PropertiesAnalysis, PropertiesDiagnosticKind},
     toml::{self, TomlAnalysis, TomlDiagnosticKind},
@@ -15,12 +16,14 @@ pub(crate) enum SyntaxFormat {
     Yaml,
     Toml,
     Properties,
+    Json,
 }
 
 pub(crate) enum SyntaxAnalysis {
     Yaml(YamlAnalysis),
     Toml(TomlAnalysis),
     Properties(PropertiesAnalysis),
+    Json(JsonAnalysis),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +32,7 @@ pub(crate) enum SyntaxDiagnosticKind {
     DuplicateKey,
     UnknownAlias,
     InvalidUnicodeEscape,
+    InvalidEscape,
     ResourceLimit,
     Unavailable,
 }
@@ -37,7 +41,11 @@ impl SyntaxDiagnosticKind {
     pub(crate) fn is_error(self) -> bool {
         matches!(
             self,
-            Self::Syntax | Self::DuplicateKey | Self::UnknownAlias | Self::InvalidUnicodeEscape
+            Self::Syntax
+                | Self::DuplicateKey
+                | Self::UnknownAlias
+                | Self::InvalidUnicodeEscape
+                | Self::InvalidEscape
         )
     }
 }
@@ -60,6 +68,7 @@ impl SyntaxAnalysis {
             FileKind::Yaml => Some(Self::Yaml(yaml::analyze(source))),
             FileKind::Toml => Some(Self::Toml(toml::analyze(source))),
             FileKind::Properties => Some(Self::Properties(properties::analyze(source))),
+            FileKind::Json => Some(Self::Json(json::analyze(source))),
             _ => None,
         }
     }
@@ -69,6 +78,7 @@ impl SyntaxAnalysis {
             Self::Yaml(_) => SyntaxFormat::Yaml,
             Self::Toml(_) => SyntaxFormat::Toml,
             Self::Properties(_) => SyntaxFormat::Properties,
+            Self::Json(_) => SyntaxFormat::Json,
         }
     }
 
@@ -77,16 +87,20 @@ impl SyntaxAnalysis {
             Self::Yaml(analysis) => analysis.bytes(),
             Self::Toml(analysis) => analysis.bytes(),
             Self::Properties(analysis) => analysis.bytes(),
+            Self::Json(analysis) => analysis.bytes(),
         }
     }
 
     /// Общее представление диагностики не копирует диапазоны и не выделяет
     /// второй массив; сами результаты принадлежат конкретному парсеру.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
-        let (yaml, toml, properties) = match self {
-            Self::Yaml(analysis) => (analysis.diagnostics.as_slice(), &[][..], &[][..]),
-            Self::Toml(analysis) => (&[][..], analysis.diagnostics.as_slice(), &[][..]),
-            Self::Properties(analysis) => (&[][..], &[][..], analysis.diagnostics.as_slice()),
+        let (yaml, toml, properties, json) = match self {
+            Self::Yaml(analysis) => (analysis.diagnostics.as_slice(), &[][..], &[][..], &[][..]),
+            Self::Toml(analysis) => (&[][..], analysis.diagnostics.as_slice(), &[][..], &[][..]),
+            Self::Properties(analysis) => {
+                (&[][..], &[][..], analysis.diagnostics.as_slice(), &[][..])
+            }
+            Self::Json(analysis) => (&[][..], &[][..], &[][..], analysis.diagnostics.as_slice()),
         };
         yaml.iter()
             .map(|diagnostic| SyntaxDiagnostic {
@@ -115,6 +129,15 @@ impl SyntaxAnalysis {
                         SyntaxDiagnosticKind::InvalidUnicodeEscape
                     }
                     PropertiesDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
+                },
+            }))
+            .chain(json.iter().map(|diagnostic| SyntaxDiagnostic {
+                range: &diagnostic.range,
+                kind: match diagnostic.kind {
+                    JsonDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
+                    JsonDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
+                    JsonDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
+                    JsonDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },
             }))
     }
