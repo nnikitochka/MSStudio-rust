@@ -32,7 +32,7 @@ fn font_definitions() -> egui::FontDefinitions {
         (
             "jetbrains-mono-reference",
             egui::FontFamily::Monospace,
-            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/JetBrainsMonoNL-Regular.ttf").as_slice(),
         ),
     ] {
         fonts.font_data.insert(
@@ -267,6 +267,35 @@ pub(super) fn control_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_operators_keep_individual_glyphs() {
+        let context = egui::Context::default();
+        context.set_fonts(font_definitions());
+        context
+            .run_ui(egui::RawInput::default(), |ui| {
+                ui.ctx().fonts_mut(|fonts| {
+                    // Шаг моноширинного шрифта составляет 0,6 em. При 20 px
+                    // все глифы имеют одинаковую дробную фазу растеризации.
+                    let mut layout =
+                        |text| fonts.layout_no_wrap(text, FontId::monospace(20.), Color32::WHITE);
+                    for operator in ["=>", "!=", "===", "->", "++", "<=", "!==", "::"] {
+                        let combined = layout(operator.to_owned());
+                        assert_eq!(combined.rows[0].glyphs.len(), operator.len());
+                        // Сравниваем растеризованные глифы, а не только их ширину:
+                        // некоторые лигатуры занимают те же позиции, что и отдельные символы.
+                        for (glyph, chr) in combined.rows[0].glyphs.iter().zip(operator.chars()) {
+                            let separate = layout(chr.to_string());
+                            assert_eq!(
+                                glyph.uv_rect, separate.rows[0].glyphs[0].uv_rect,
+                                "{operator}"
+                            );
+                        }
+                    }
+                });
+            })
+            .drop_without_applying_deltas();
+    }
 
     #[test]
     fn reference_fonts_are_primary_and_support_russian() {
