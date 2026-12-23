@@ -174,6 +174,53 @@ impl SyntaxAnalysis {
         }
     }
 
+    /// Передаём детектору только реальные лексические Comment-диапазоны.
+    /// Строки, значения, ключи и неизвестные форматы сюда не попадают.
+    pub(crate) fn detect_links(&self, source: &str) -> Vec<Range<usize>> {
+        use msstudio::{
+            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+            yaml::YamlHighlightKind as Y,
+        };
+        match self {
+            Self::Yaml(a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == Y::Comment)
+                    .map(|token| token.range.clone()),
+            ),
+            Self::Toml(a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == T::Comment)
+                    .map(|token| token.range.clone()),
+            ),
+            Self::Properties(a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == P::Comment)
+                    .map(|token| token.range.clone()),
+            ),
+            Self::Json(a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == J::Comment)
+                    .map(|token| token.range.clone()),
+            ),
+            Self::Hocon(a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == H::Comment)
+                    .map(|token| token.range.clone()),
+            ),
+        }
+    }
+
     /// Общее представление диагностики не копирует диапазоны и не выделяет
     /// второй массив; сами результаты принадлежат конкретному парсеру.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {

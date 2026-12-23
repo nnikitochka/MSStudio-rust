@@ -19,7 +19,7 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, PreviewText, TextEncoding},
 };
 
-use super::{PREVIEW_TEXT_INSET, Studio, color, section, syntax};
+use super::{PREVIEW_TEXT_INSET, Studio, color, links, section, syntax};
 
 pub(crate) enum EditorUpdate {
     Changed {
@@ -157,7 +157,7 @@ fn layout_snapshot<'a>(
 
 fn editable_layout(document: &PreviewText, palette: &crate::theme::EditorPalette) -> LayoutJob {
     let source = &*document.text;
-    let mut job = if let Some(analysis) = document.highlight_analysis() {
+    let job = if let Some(analysis) = document.highlight_analysis() {
         syntax::layout_fragment(analysis, source, 0, palette)
     } else {
         let mut job = LayoutJob::default();
@@ -172,6 +172,7 @@ fn editable_layout(document: &PreviewText, palette: &crate::theme::EditorPalette
         );
         job
     };
+    let mut job = links::overlay(job, 0, document.links(), color(palette.link));
     job.wrap.max_width = f32::INFINITY;
     job.keep_trailing_whitespace = true;
     for section in &mut job.sections {
@@ -323,8 +324,13 @@ impl Studio {
         {
             scroll = scroll.scroll_offset(eframe::egui::vec2(x as f32, y as f32));
         }
+        let gesture = links::gesture(ui.ctx());
+        if !enabled || gesture.press.is_some() {
+            links::clear_press(ui.ctx());
+        }
+        let mut link_caret = None;
         let output = scroll.show(&mut child, |ui| {
-            let edit = TextEdit::multiline(&mut buffer)
+            let mut edit = TextEdit::multiline(&mut buffer)
                 .code_editor()
                 .id(id)
                 .frame(Frame::NONE.inner_margin(Margin {
@@ -348,8 +354,65 @@ impl Studio {
                 .galley
                 .rows
                 .partition_point(|row| row.rect().bottom() + origin.y < clip.top());
-            let analyzed =
-                buffer.as_str() == &*active.document.text && active.document.analysis().is_some();
+            let same_text = buffer.as_str() == &*active.document.text;
+            let analyzed = same_text && active.document.analysis().is_some();
+            let links_current = enabled && analyzed && previous.is_none() && preedit.is_none();
+            let find_link = |position| {
+                links::hit(
+                    &edit.galley,
+                    0,
+                    active.document.links(),
+                    origin,
+                    clip,
+                    position,
+                )
+            };
+            if enabled
+                && same_text
+                && edit.response.hovered()
+                && let Some(position) = edit.response.hover_pos()
+                && let Some(hit) = find_link(position)
+            {
+                links::underline(painter, hit.rect, color(self.palette.editor.link));
+                if links_current && (!active.editable || ui.input(|input| input.modifiers.ctrl)) {
+                    ui.ctx()
+                        .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+                }
+            }
+            let primary_clicked = edit
+                .response
+                .clicked_by(eframe::egui::PointerButton::Primary);
+            if links_current
+                && (edit.response.is_pointer_button_down_on() || primary_clicked)
+                && let Some((position, ctrl)) = gesture.press
+                && (!active.editable || ctrl)
+                && let Some(hit) = find_link(position)
+            {
+                links::remember_press(
+                    ui.ctx(),
+                    id,
+                    active.document.text.clone(),
+                    hit.range,
+                    state.cursor.char_range(),
+                    active.caret,
+                );
+            }
+            if links_current
+                && primary_clicked
+                && let Some((position, ctrl)) = gesture.release
+                && (!active.editable || ctrl)
+                && let Some(hit) = find_link(position)
+                && let Some(press) =
+                    links::matching_press(ui.ctx(), id, &active.document.text, hit.range)
+                && links::open(ui.ctx(), &active.document.text, hit.range)
+            {
+                // Ctrl+клик переходит по адресу, но не меняет прежнее
+                // выделение, положение каретки или содержимое документа.
+                edit.state.cursor.set_char_range(press.selection);
+                edit.state.clone().store(ui.ctx(), id);
+                link_caret = Some(press.caret);
+                ui.ctx().request_repaint();
+            }
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
             for (index, row) in &mut labels {
@@ -402,6 +465,9 @@ impl Studio {
             edit
         });
         let edit = output.inner;
+        if gesture.release.is_some() {
+            links::clear_press(ui.ctx());
+        }
         if enabled && edit.response.clicked() {
             actions.push(Action::FocusEditor);
         }
@@ -415,6 +481,10 @@ impl Studio {
         let offset = super::super::scroll_offset(output.state.clamped_offset());
         if enabled && (active.restore_scroll || active.scroll != Some(offset)) {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
+        }
+        if let Some(caret) = link_caret {
+            actions.push(Action::SetCaret(active.id, caret.0, caret.1));
+            return None;
         }
         let caret = edit
             .cursor_range

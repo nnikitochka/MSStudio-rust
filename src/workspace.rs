@@ -124,10 +124,22 @@ pub(crate) struct FileMetadata {
     pub source: Option<ProjectFileId>,
 }
 
+struct SyntaxSnapshot {
+    analysis: SyntaxAnalysis,
+    links: Box<[std::ops::Range<usize>]>,
+}
+
+impl SyntaxSnapshot {
+    fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
+        let links = analysis.detect_links(text).into_boxed_slice();
+        Arc::new(Self { analysis, links })
+    }
+}
+
 #[derive(Clone)]
 enum AnalysisSnapshot {
-    Authoritative(Arc<SyntaxAnalysis>),
-    Projected(Arc<SyntaxAnalysis>),
+    Authoritative(Arc<SyntaxSnapshot>),
+    Projected(Arc<SyntaxSnapshot>),
 }
 
 /// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
@@ -190,7 +202,10 @@ impl PreviewText {
                         column,
                     }
                 });
-            document.analysis = Some(AnalysisSnapshot::Authoritative(Arc::new(analysis)));
+            document.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
+                analysis,
+                &document.text,
+            )));
         }
         document
     }
@@ -198,7 +213,7 @@ impl PreviewText {
     /// Диагностика доступна только от анализатора именно этого текста.
     pub(crate) fn analysis(&self) -> Option<&SyntaxAnalysis> {
         match &self.analysis {
-            Some(AnalysisSnapshot::Authoritative(analysis)) => Some(analysis),
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(&snapshot.analysis),
             _ => None,
         }
     }
@@ -207,8 +222,8 @@ impl PreviewText {
     pub(crate) fn highlight_analysis(&self) -> Option<&SyntaxAnalysis> {
         match &self.analysis {
             Some(
-                AnalysisSnapshot::Authoritative(analysis) | AnalysisSnapshot::Projected(analysis),
-            ) => Some(analysis),
+                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
+            ) => Some(&snapshot.analysis),
             None => None,
         }
     }
@@ -220,8 +235,19 @@ impl PreviewText {
         document.analysis = self
             .highlight_analysis()
             .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))
-            .map(|analysis| AnalysisSnapshot::Projected(Arc::new(analysis)));
+            .map(|analysis| {
+                AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, &document.text))
+            });
         document
+    }
+
+    pub(crate) fn links(&self) -> &[std::ops::Range<usize>] {
+        match &self.analysis {
+            Some(
+                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
+            ) => &snapshot.links,
+            None => &[],
+        }
     }
 
     pub(crate) fn drop_projection(&mut self) {
@@ -281,6 +307,7 @@ impl PreviewText {
         self.text.len()
             + self.starts.len() * size_of::<u32>()
             + self.highlight_analysis().map_or(0, SyntaxAnalysis::bytes)
+            + std::mem::size_of_val(self.links())
     }
 }
 
@@ -790,5 +817,63 @@ mod tests {
         assert_eq!(workspace.active_file(), Some(FileId::PluginDescriptor));
         workspace.close_group(FileId::PluginDescriptor, TabGroup::All);
         assert_eq!(workspace.active_file(), None);
+    }
+
+    #[test]
+    fn only_real_comment_tokens_produce_links_in_each_config_format() {
+        let cases = [
+            (
+                "config.yml",
+                "url: https://example.test/value\nquoted: '# https://example.test/quoted'\nblock: |\n  # https://example.test/block\n#https://example.test/comment\n",
+            ),
+            (
+                "config.toml",
+                "url = \"https://example.test/value\"\nquoted = '# https://example.test/quoted'\n#https://example.test/comment\n",
+            ),
+            (
+                "server.properties",
+                "url=https://example.test/value\ncontinued=first\\\n  # https://example.test/continued\n!https://example.test/comment\n",
+            ),
+            (
+                "config.json",
+                "{\"url\": \"https://example.test/value\", \"quoted\": \"//https://example.test/quoted\" //https://example.test/comment\n}",
+            ),
+            (
+                "server.conf",
+                "url = \"https://example.test/value\"\nquoted = \"# https://example.test/quoted\"\n//https://example.test/comment\n",
+            ),
+        ];
+        for (path, source) in cases {
+            let document = PreviewText::for_path(source.into(), std::path::Path::new(path));
+            let links: Vec<_> = document
+                .links()
+                .iter()
+                .map(|range| &source[range.clone()])
+                .collect();
+            assert_eq!(links, ["https://example.test/comment"], "{path}");
+            assert!(document.analysis().is_some(), "{path}");
+        }
+        for path in ["unknown.txt", "config.json5"] {
+            let document = PreviewText::for_path(
+                "# https://example.test/plain".into(),
+                std::path::Path::new(path),
+            );
+            assert!(document.links().is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn projected_links_are_visual_only_until_exact_comment_analysis_arrives() {
+        let source = "# https://пример.рф/путь\nurl: \"https://example.test/value\"\n";
+        let document = PreviewText::for_path(source.into(), std::path::Path::new("config.yml"));
+        let changed = "x https://пример.рф/путь\nurl: \"https://example.test/value\"\n";
+        let mut pending = document.edited(changed.into());
+        assert!(pending.analysis().is_none());
+        assert_eq!(pending.links().len(), 1);
+        assert!(pending.bytes() > PreviewText::new(changed.into()).bytes());
+        pending.drop_projection();
+        assert!(pending.links().is_empty());
+        let exact = PreviewText::for_path(changed.into(), std::path::Path::new("config.yml"));
+        assert!(exact.links().is_empty());
     }
 }

@@ -27,6 +27,7 @@ const PREVIEW_TEXT_INSET: f32 = 51.;
 
 pub(super) mod editable;
 pub(super) mod image;
+pub(super) mod links;
 mod syntax;
 use editable::EditorUpdate;
 
@@ -232,6 +233,13 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let palette = self.palette;
+        let owner = editable::widget_id(active.epoch, active.id, active.generation);
+        let gesture = links::gesture(ui.ctx());
+        let enabled = ui.is_enabled();
+        let authoritative = enabled && active.document.analysis().is_some();
+        if !enabled || gesture.press.is_some() {
+            links::clear_press(ui.ctx());
+        }
         let mut child = section(
             ui,
             ("editor-preview", active.epoch, active.id),
@@ -334,7 +342,59 @@ impl Studio {
                         );
                         let origin =
                             row.left_center() + vec2(PREVIEW_TEXT_INSET, -galley.size().y * 0.5);
-                        if response.clicked() {
+                        let find_link = |position| {
+                            links::hit(
+                                &galley,
+                                offset,
+                                active.document.links(),
+                                origin,
+                                painter.clip_rect(),
+                                position,
+                            )
+                        };
+                        if enabled
+                            && response.hovered()
+                            && let Some(position) = response.hover_pos()
+                            && let Some(hit) = find_link(position)
+                        {
+                            links::underline(painter, hit.rect, color(palette.editor.link));
+                            if authoritative {
+                                ui.ctx()
+                                    .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+                            }
+                        }
+                        let primary_clicked =
+                            response.clicked_by(eframe::egui::PointerButton::Primary);
+                        if authoritative
+                            && (response.is_pointer_button_down_on() || primary_clicked)
+                            && let Some((position, _)) = gesture.press
+                            && let Some(hit) = find_link(position)
+                        {
+                            links::remember_press(
+                                ui.ctx(),
+                                owner,
+                                active.document.text.clone(),
+                                hit.range,
+                                None,
+                                active.caret,
+                            );
+                        }
+                        let opened = authoritative
+                            && primary_clicked
+                            && gesture
+                                .release
+                                .and_then(|(position, _)| find_link(position))
+                                .is_some_and(|hit| {
+                                    links::matching_press(
+                                        ui.ctx(),
+                                        owner,
+                                        &active.document.text,
+                                        hit.range,
+                                    )
+                                    .is_some()
+                                        && links::open(ui.ctx(), &active.document.text, hit.range)
+                                });
+                        if response.clicked() && !opened {
                             let col = response.interact_pointer_pos().map_or(1, |position| {
                                 if source.is_empty() || position.x < origin.x {
                                     1
@@ -396,6 +456,9 @@ impl Studio {
                     }
                 },
             );
+        if gesture.release.is_some() {
+            links::clear_press(ui.ctx());
+        }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if active.epoch != 0 && (active.restore_scroll || active.scroll != Some(offset)) {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
@@ -438,7 +501,7 @@ fn document_layout(
     palette: &EditorPalette,
     demo: bool,
 ) -> LayoutJob {
-    if let Some(analysis) = document.highlight_analysis() {
+    let job = if let Some(analysis) = document.highlight_analysis() {
         syntax::layout_fragment(analysis, source, offset, palette)
     } else if demo {
         highlighted_line(source, palette)
@@ -448,7 +511,8 @@ fn document_layout(
             FontId::monospace(metrics::BODY_SIZE),
             color(palette.text),
         )
-    }
+    };
+    links::overlay(job, offset, document.links(), color(palette.link))
 }
 
 fn highlighted_line(line: &str, palette: &EditorPalette) -> LayoutJob {

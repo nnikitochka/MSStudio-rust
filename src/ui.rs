@@ -556,6 +556,7 @@ impl Studio {
             .document
             .as_ref()
             .map(|doc| editor::editable::widget_id(doc.epoch, doc.id, doc.generation));
+        editor::links::retain_press(context, active);
         context.data_mut(|data| {
             for &id in &current {
                 if Some(id) != active {

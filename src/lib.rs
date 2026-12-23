@@ -2,6 +2,7 @@ pub mod config_search;
 pub mod hocon;
 pub mod image_preview;
 pub mod json;
+pub mod links;
 mod local_metadata;
 pub mod project_files;
 pub mod projects;
