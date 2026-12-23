@@ -8,11 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::project_files::{FileKind, ProjectTree, safe_open};
 
+mod edit;
+#[cfg(all(test, target_os = "linux"))]
+mod edit_tests;
+mod recovery;
 mod repository;
 mod stored_path;
 #[cfg(test)]
 mod tests;
 
+pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -180,6 +185,10 @@ pub enum ProjectError {
     FileTooLarge,
     InvalidText,
     IdExhausted,
+    SaveConflict,
+    SaveUnsupported,
+    RecoveryConflict,
+    RecoveryLimit,
 }
 
 impl From<io::Error> for ProjectError {

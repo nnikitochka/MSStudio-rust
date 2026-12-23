@@ -388,7 +388,7 @@ mod tests {
     fn text_search_reads_both_roots_and_refreshes_open_preview_before_jump() {
         use crate::{
             presentation::{ProjectAction, ProjectCompletion, ProjectOperation},
-            workspace::PreviewText,
+            workspace::LoadedDocument,
         };
         use msstudio::projects::ProjectRepository;
         use std::{
@@ -463,7 +463,7 @@ mod tests {
             id: file,
             result: project
                 .read_text(&source)
-                .map(|text| PreviewText::for_path(text, source.relative_path())),
+                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path())),
         });
         let original = state.workspace.document(game_id).unwrap();
         assert_eq!(original.line_count(), 1);
@@ -507,7 +507,7 @@ mod tests {
             id: file,
             result: project
                 .read_text(&source)
-                .map(|text| PreviewText::for_path(text, source.relative_path())),
+                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path())),
         });
         assert!(state.search_model().is_none());
         assert_eq!(

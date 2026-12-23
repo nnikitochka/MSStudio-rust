@@ -52,7 +52,7 @@ pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use unix::{OPEN_DIRECTORY, open_registered_root};
+pub(crate) use unix::{OPEN_DIRECTORY, open_registered_root};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
@@ -62,12 +62,12 @@ mod unix {
     use rustix::fd::OwnedFd;
     use rustix::fs::{self, Mode, OFlags};
 
-    pub(in crate::project_files) const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
+    pub(crate) const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
-    pub(in crate::project_files) fn open_registered_root(path: &Path) -> io::Result<OwnedFd> {
+    pub(crate) fn open_registered_root(path: &Path) -> io::Result<OwnedFd> {
         let mut components = path.components();
         if components.next() != Some(Component::RootDir) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));

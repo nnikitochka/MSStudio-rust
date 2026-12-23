@@ -7,16 +7,21 @@ use std::{
 };
 
 use eframe::egui::Context;
-use msstudio::projects::{Project, ProjectError, ProjectRepository};
+use msstudio::projects::{
+    Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository,
+};
 
 use crate::{
     presentation::{ProjectCompletion, ProjectOperation},
-    workspace::{PreviewText, Workspace},
+    workspace::{LoadedDocument, PreviewText, SaveJob, SavePhase, SaveResult, Workspace},
 };
 
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    recovery: Result<RecoveryRepository, ProjectError>,
+    saving: Option<(SaveJob, Receiver<SaveResult>)>,
+    queued: Option<ProjectOperation>,
 }
 
 impl ProjectIo {
@@ -24,21 +29,30 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            recovery: RecoveryRepository::default_local(),
+            saving: None,
+            queued: None,
         }
     }
 
     pub(crate) fn submit(&mut self, context: &Context, operation: ProjectOperation) {
+        if self.saving() {
+            debug_assert!(self.queued.is_none());
+            self.queued = Some(operation);
+            return;
+        }
         // Presentation не разрешает вторую операцию одновременно.
         debug_assert!(self.pending.is_none());
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
         let repository = self.repository.clone();
+        let recovery = self.recovery.clone();
         let wake = context.clone();
         if std::thread::Builder::new()
             .name("msstudio-project-io".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute(repository, operation)
+                    execute(repository, recovery, operation)
                 }))
                 .unwrap_or(ProjectCompletion::Failed);
                 if sender.send(result).is_ok() {
@@ -64,10 +78,57 @@ impl ProjectIo {
             Err(TryRecvError::Empty) => None,
         }
     }
+    pub(crate) fn project_pending(&self) -> bool {
+        self.pending.is_some() || self.queued.is_some()
+    }
+
+    pub(crate) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub(crate) fn submit_save(&mut self, context: &Context, job: SaveJob) {
+        debug_assert!(self.saving.is_none());
+        let (sender, receiver) = mpsc::channel();
+        self.saving = Some((job.clone(), receiver));
+        let repository = self.repository.clone();
+        let recovery = self.recovery.clone();
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-editor-save".into())
+            .spawn(move || {
+                let result = execute_save(repository, recovery, job);
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_saved(&mut self, context: &Context) -> Option<SaveResult> {
+        let (job, pending) = self.saving.as_ref()?;
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => SaveResult {
+                job: job.clone(),
+                result: Err(ProjectError::Io(std::io::ErrorKind::Other)),
+                analysis: None,
+            },
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.saving = None;
+        if let Some(operation) = self.queued.take() {
+            self.submit(context, operation);
+        }
+        Some(result)
+    }
 }
 
 fn execute(
     repository: Result<ProjectRepository, ProjectError>,
+    recovery: Result<RecoveryRepository, ProjectError>,
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
@@ -79,7 +140,27 @@ fn execute(
                 let project = repo.open(&id)?;
                 let mut workspace = scan_project(&project);
                 if let Some(state) = restore {
-                    workspace.restore_incomplete = workspace.restore_session(&project, &state);
+                    workspace.restore_incomplete =
+                        workspace.restore_session(&project, &state, |file| {
+                            read_document(&project, recovery.as_ref().map_err(|error| *error), file)
+                        });
+                }
+                match recovery
+                    .as_ref()
+                    .map_err(|error| *error)
+                    .and_then(|store| store.list(&project))
+                {
+                    Ok(paths) => {
+                        workspace.recovery_incomplete =
+                            workspace.restore_recovery(&paths, |file| {
+                                read_document(
+                                    &project,
+                                    recovery.as_ref().map_err(|error| *error),
+                                    file,
+                                )
+                            });
+                    }
+                    Err(_) => workspace.recovery_incomplete = true,
                 }
                 Ok((project, workspace))
             }))
@@ -110,13 +191,66 @@ fn execute(
         } => ProjectCompletion::ReadFile {
             project,
             id,
-            result: repository
-                .and_then(|repo| repo.open(&project)?.read_text(&source))
-                .map(|text| PreviewText::for_path(text, source.relative_path())),
+            result: repository.and_then(|repo| {
+                read_document(
+                    &repo.open(&project)?,
+                    recovery.as_ref().map_err(|error| *error),
+                    &source,
+                )
+            }),
         },
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
         }
+    }
+}
+
+fn read_document(
+    project: &Project,
+    recovery: Result<&RecoveryRepository, ProjectError>,
+    source: &ProjectFileId,
+) -> Result<LoadedDocument, ProjectError> {
+    match project.read_text(source) {
+        Ok(disk) => {
+            let draft = recovery.and_then(|store| store.recover(project, source, Some(&disk)));
+            Ok(LoadedDocument::new(disk, draft, source.relative_path()))
+        }
+        Err(error) => {
+            let draft = recovery.and_then(|store| store.recover(project, source, None))?;
+            draft
+                .map(|draft| LoadedDocument::conflict(draft, source.relative_path()))
+                .ok_or(error)
+        }
+    }
+}
+
+fn execute_save(
+    repository: Result<ProjectRepository, ProjectError>,
+    recovery: Result<RecoveryRepository, ProjectError>,
+    job: SaveJob,
+) -> SaveResult {
+    let result = repository.and_then(|repository| {
+        let project = repository.open(&job.project)?;
+        let recovery = recovery?;
+        match job.phase {
+            SavePhase::Record => recovery.record_draft(
+                &project,
+                &job.source,
+                &job.baseline,
+                &job.raw,
+                job.previous.as_deref(),
+            ),
+            SavePhase::Commit => {
+                recovery.commit_draft(&project, &job.source, &job.baseline, &job.raw)
+            }
+        }
+    });
+    let analysis = (job.phase == SavePhase::Record)
+        .then(|| PreviewText::for_path_arc(job.source_text.clone(), job.source.relative_path()));
+    SaveResult {
+        job,
+        result,
+        analysis,
     }
 }
 
@@ -206,7 +340,13 @@ mod tests {
         let Effect::Project(operation) = effect else {
             return;
         };
-        let effect = state.complete_project(execute(Ok(repo.clone()), operation));
+        let effect = state.complete_project(execute(
+            Ok(repo.clone()),
+            Ok(RecoveryRepository::new(
+                repo.storage_path().join("recovery-tests"),
+            )),
+            operation,
+        ));
         complete(state, repo, effect);
     }
 
@@ -218,6 +358,152 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct EditingFixture {
+        _sandbox: Sandbox,
+        root: PathBuf,
+        repo: ProjectRepository,
+        recovery: RecoveryRepository,
+        project_id: msstudio::projects::ProjectId,
+        state: Presentation,
+        file: crate::workspace::FileId,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl EditingFixture {
+        fn new() -> Self {
+            let sandbox = Sandbox::new();
+            let root = sandbox.0.join("root");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("config.yml"), "\u{feff}value: old\r\n").unwrap();
+            let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+            let recovery = RecoveryRepository::new(sandbox.0.join("drafts"));
+            let project_id = repo.create("test").unwrap().id();
+            repo.add_root(&project_id, "root", &root).unwrap();
+            let mut state = Presentation::new(Localization::russian());
+            action(&mut state, &repo, Action::ManageProjects);
+            project_action(&mut state, &repo, ProjectAction::Open(project_id));
+            let TreeId::File(file) = state.model().project.unwrap().rows[0].id else {
+                panic!("expected file")
+            };
+            action(&mut state, &repo, Action::OpenFile(file));
+            Self {
+                _sandbox: sandbox,
+                root,
+                repo,
+                recovery,
+                project_id,
+                state,
+                file,
+            }
+        }
+
+        fn save(&mut self, job: SaveJob) -> Result<(), ProjectError> {
+            let result = execute_save(Ok(self.repo.clone()), Ok(self.recovery.clone()), job);
+            let status = result.result;
+            assert!(self.state.finish_save(result));
+            status
+        }
+
+        fn fresh(&self) -> Workspace {
+            let completion = execute(
+                Ok(self.repo.clone()),
+                Ok(self.recovery.clone()),
+                ProjectOperation::Open {
+                    id: self.project_id,
+                    restore: None,
+                },
+            );
+            let ProjectCompletion::Opened(Ok((_, workspace))) = completion else {
+                panic!("open fixture")
+            };
+            workspace
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autosave_draft_precedes_overwrite_and_stale_ack_does_not_clear_newer_edit() {
+        let mut f = EditingFixture::new();
+        let now = std::time::Instant::now();
+        let target = f.root.join("config.yml");
+        assert!(
+            f.state
+                .update_text(f.file, "значение: первый\n".into(), now)
+        );
+        let record = f.state.next_save(now, false).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        // API never autosaves until the worker has persisted the draft.
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}value: old\r\n"
+        );
+        assert!(
+            f.state
+                .update_text(f.file, "значение: второй 🚀\n".into(), now)
+        );
+        f.save(record).unwrap();
+        let record = f.state.next_save(now, false).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        assert!(record.previous.is_some());
+        f.save(record).unwrap();
+        assert!(f.state.next_save(now, false).0.is_none());
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(commit.phase, SavePhase::Commit);
+        assert!(
+            f.state
+                .update_text(f.file, "значение: третий\n".into(), now)
+        );
+        f.save(commit).unwrap();
+        assert!(f.state.edit_pending(&[f.file]));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}значение: второй 🚀\r\n"
+        );
+        let record = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(&*record.baseline, "\u{feff}значение: второй 🚀\r\n");
+        assert!(record.previous.is_none());
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert!(!f.state.edit_pending(&[f.file]));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}значение: третий\r\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autosave_recovers_unlisted_drafts_and_conflict_is_copyable_not_written() {
+        use crate::workspace::EditStatus;
+        let mut f = EditingFixture::new();
+        let now = std::time::Instant::now();
+        let target = f.root.join("config.yml");
+        assert!(f.state.update_text(f.file, "value: draft\n".into(), now));
+        let draft_job = f.state.next_save(now, false).0.unwrap();
+        f.save(draft_job).unwrap();
+        let restored = f.fresh();
+        let tab = restored.active_file().unwrap();
+        assert_eq!(&*restored.document(tab).unwrap().text, "value: draft\n");
+        assert_eq!(restored.edit_status(tab), EditStatus::Recovered);
+        fs::write(&target, "value: external\n").unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(f.save(commit), Err(ProjectError::SaveConflict));
+        assert_eq!(f.state.edit_blockers(&[f.file]), (true, true));
+        let recovered = f.fresh();
+        let tab = recovered.active_file().unwrap();
+        assert!(!recovered.can_edit(tab));
+        assert_eq!(&*recovered.document(tab).unwrap().text, "value: draft\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "value: external\n");
+        fs::remove_file(&target).unwrap();
+        let deleted = f.fresh();
+        let tab = deleted.active_file().unwrap();
+        assert_eq!(&*deleted.document(tab).unwrap().text, "value: draft\n");
+        assert!(!deleted.can_edit(tab));
+        assert!(!target.exists());
     }
 
     #[test]
@@ -260,14 +546,14 @@ mod tests {
 
         action(&mut state, &repo, Action::OpenFile(good_id));
         let doc = state.model().editor.document.unwrap().document;
-        assert_eq!(&*doc.text, good);
+        assert_eq!(&*doc.text, good.replace("\r\n", "\n"));
         let analysis = doc.yaml().unwrap();
         assert!(!analysis.highlights.is_empty());
         assert!(analysis.diagnostics.is_empty());
         assert!(doc.bytes() > PreviewText::new(good.into()).bytes());
         assert_eq!(doc.line(0), "ключ: \"Привет 🚀\"");
         assert_eq!(doc.line_column(good.find('🚀').unwrap()), (1, 15));
-        assert_eq!(doc.line_column(good.find("count").unwrap()), (2, 1));
+        assert_eq!(doc.line_column(doc.text.find("count").unwrap()), (2, 1));
         assert_eq!(state.model().status.yaml.unwrap().errors, 0);
 
         action(&mut state, &repo, Action::OpenFile(broken_id));

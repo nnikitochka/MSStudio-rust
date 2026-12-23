@@ -20,6 +20,7 @@ mod icons;
 mod layout;
 mod project;
 mod projects;
+mod save;
 mod search;
 mod switcher;
 mod tool_windows;
@@ -46,6 +47,9 @@ pub(crate) struct Studio {
     empty_window: bool,
     diagnostics: bool,
     double_shift: double_shift::DoubleShift,
+    pending_edit_exit: Option<save::PendingExit>,
+    close_permitted: bool,
+    live_editor_widgets: Vec<eframe::egui::Id>,
 }
 
 impl Studio {
@@ -106,6 +110,9 @@ impl Studio {
             empty_window,
             diagnostics,
             double_shift: double_shift::DoubleShift::default(),
+            pending_edit_exit: None,
+            close_permitted: false,
+            live_editor_widgets: Vec::new(),
         }
     }
 
@@ -281,7 +288,17 @@ impl Studio {
 
     fn apply_actions(&mut self, context: &Context, actions: Vec<Action>) {
         for action in actions {
+            if self.pending_edit_exit.is_some() || self.guard_action(context, action) {
+                continue;
+            }
             let effect = self.presentation.dispatch(action);
+            self.apply_effect(context, effect);
+        }
+    }
+
+    fn poll_project(&mut self, context: &Context) {
+        if let Some(result) = self.project_io.take_completed() {
+            let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
         }
     }
@@ -380,7 +397,7 @@ impl Studio {
             let mut ignored = Vec::new();
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
                 ui.set_opacity(1.);
-                self.draw_workbench(ui, &layout, &model, &mut ignored);
+                let _ = self.draw_workbench(ui, &layout, &model, &mut ignored);
             });
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             self.project_status(ui, (Key::SessionLoading, false), &mut ignored);
@@ -389,10 +406,7 @@ impl Studio {
         if self.presentation.poll_search() {
             ui.ctx().request_repaint();
         }
-        if let Some(result) = self.project_io.take_completed() {
-            let effect = self.presentation.complete_project(result);
-            self.apply_effect(ui.ctx(), effect);
-        }
+        self.poll_project(ui.ctx());
         let can_open_search =
             self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
         if self.double_shift.detect(ui.ctx(), can_open_search) {
@@ -401,15 +415,23 @@ impl Studio {
 
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
+        self.release_editor_widgets(ui.ctx(), &model);
         let mut actions = Vec::new();
+        if self.pending_edit_exit.is_some() {
+            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                ui.set_opacity(1.);
+                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
+            });
+            self.edit_exit_modal(ui);
+            return;
+        }
         if let Some(projects) = self.presentation.project_manager_model() {
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
                 ui.set_opacity(1.);
-                self.draw_workbench(ui, &layout, &model, &mut actions);
+                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
             });
             for action in self.project_manager(ui, projects) {
-                let effect = self.presentation.dispatch_project(action);
-                self.apply_effect(ui.ctx(), effect);
+                self.apply_project_action(ui.ctx(), action);
             }
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
@@ -418,7 +440,7 @@ impl Studio {
             // Рисуем прежний фон как есть, но без hit-test, drag и контекстных меню.
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
                 ui.set_opacity(1.);
-                self.draw_workbench(ui, &layout, &model, &mut actions);
+                let _ = self.draw_workbench(ui, &layout, &model, &mut actions);
             });
             let actions = self.search_popup(ui, layout.window, search);
             for action in actions {
@@ -430,7 +452,22 @@ impl Studio {
 
         self.shortcuts(ui.ctx(), &model, &mut actions);
         let shortcut_count = actions.len();
-        self.draw_workbench(ui, &layout, &model, &mut actions);
+        let edit = self.draw_workbench(ui, &layout, &model, &mut actions);
+        if model.switcher.is_none()
+            && let Some(edit) = edit
+        {
+            match edit {
+                editor::editable::EditorUpdate::Changed { id, text, caret } => {
+                    if self.presentation.update_text(id, text, Instant::now()) {
+                        actions.insert(0, Action::SetCaret(id, caret.0, caret.1));
+                    }
+                }
+                editor::editable::EditorUpdate::Limit => {
+                    self.presentation.session_notice(Key::EditorDocumentLimit);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some(switcher) = &model.switcher {
             // В модальном Switcher фон виден, но не отправляет действия.
             actions.truncate(shortcut_count);
@@ -451,7 +488,7 @@ impl Studio {
         layout: &WorkbenchLayout,
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> Option<editor::editable::EditorUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
         self.rails(
             ui,
@@ -465,7 +502,7 @@ impl Studio {
             self.project_panel(ui, rect, panel, actions);
         }
         island(ui, layout.editor, self.palette);
-        self.editor(ui, layout.editor, &model.editor, actions);
+        let update = self.editor(ui, layout.editor, &model.editor, actions);
         if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
             island(ui, rect, self.palette);
             self.details_panel(ui, rect, panel, actions);
@@ -478,6 +515,26 @@ impl Studio {
         if let Some(menu) = &model.menu {
             self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);
         }
+        update
+    }
+
+    fn release_editor_widgets(&mut self, context: &Context, model: &WorkbenchModel) {
+        let current: Vec<_> = model
+            .editor
+            .tabs
+            .iter()
+            .map(|tab| editor::editable::widget_id(model.editor.epoch, tab.id, tab.generation))
+            .collect();
+        context.data_mut(|data| {
+            for id in self
+                .live_editor_widgets
+                .iter()
+                .filter(|id| !current.contains(id))
+            {
+                editor::editable::release_widget(data, *id);
+            }
+        });
+        self.live_editor_widgets = current;
     }
 }
 
@@ -486,11 +543,29 @@ fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
 }
 
 impl eframe::App for Studio {
+    fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        if !self.empty_window && self.session_loaded {
+            self.poll_project(context);
+            self.pump_autosave(context);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
+            // eframe принимает нативный запрос закрытия после UI. В том же
+            // наборе событий мог прийти последний ввод в редактор.
+            if ui.ctx().input(|input| input.viewport().close_requested())
+                && !self.close_permitted
+                && self.guard_action(
+                    ui.ctx(),
+                    Action::Window(crate::presentation::WindowAction::Close),
+                )
+            {
+                ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+            }
             if ui.ctx().current_pass_index() == 0 {
                 self.observe_session(ui);
             }

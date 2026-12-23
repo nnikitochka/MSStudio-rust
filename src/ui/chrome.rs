@@ -486,19 +486,82 @@ impl Studio {
         let y = rect.center().y;
         let mut right = rect.right() - 8.;
 
-        // Status-bar widgets follow the registered IDEA order: position, ending,
-        // encoding, read-only status, notifications. None performs fake editing.
+        // Индикатор автосохранения открывает повторную попытку только после ошибки.
         for (id, icon, key) in [
             ("status-notifications", Icon::Bell, model.notifications),
             ("status-read-only", Icon::Lock, model.notice),
         ] {
             let hit = Rect::from_min_size(pos2(right - 22., y - 11.), vec2(22., 22.));
             let label = self.localization.text(key);
-            control_response(ui, id, hit, label, false).on_hover_text(label);
-            glyph(&painter, icon, hit.center(), 16., palette.muted);
+            let retry = (id == "status-read-only")
+                .then_some(model.retry_save)
+                .flatten();
+            let response =
+                control_response(ui, id, hit, label, retry.is_some()).on_hover_text(label);
+            if response.clicked()
+                && let Some(action) = retry
+            {
+                actions.push(action);
+            }
+            glyph(
+                &painter,
+                icon,
+                hit.center(),
+                16.,
+                if id == "status-read-only" && model.save_error {
+                    palette.editor.error
+                } else {
+                    palette.muted
+                },
+            );
             right -= 25.;
         }
         if model.language.is_some() {
+            if model.save_error
+                || matches!(
+                    model.notice,
+                    Key::EditorSaving
+                        | Key::EditorRecovered
+                        | Key::EditorLarge
+                        | Key::EditorMixedEndings
+                )
+            {
+                let key = if model.save_error {
+                    Key::EditorSaveAttention
+                } else {
+                    model.notice
+                };
+                let label = self.localization.text(key);
+                let width = text_width(&painter, label, metrics::SMALL_SIZE);
+                let hit =
+                    Rect::from_min_size(pos2(right - width - 6., y - 11.), vec2(width + 12., 22.));
+                let response = control_response(
+                    ui,
+                    "status-autosave",
+                    hit,
+                    label,
+                    model.retry_save.is_some(),
+                )
+                .on_hover_text(self.localization.text(model.notice));
+                if response.clicked()
+                    && let Some(action) = model.retry_save
+                {
+                    actions.push(action);
+                }
+                text(
+                    &painter,
+                    pos2(right, y),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    metrics::SMALL_SIZE,
+                    if model.save_error {
+                        palette.editor.error
+                    } else {
+                        palette.muted
+                    },
+                );
+                right -= width + 14.;
+            }
             let caret = model
                 .caret
                 .map(|(line, column)| {

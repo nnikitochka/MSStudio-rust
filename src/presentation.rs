@@ -1,11 +1,13 @@
 //! Состояние рабочей области и обработка намерений пользователя.
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
+mod editing;
 mod panels;
 mod projects;
 mod search;
 mod session;
 
+pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
@@ -129,6 +131,7 @@ pub(crate) enum Action {
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
+    RetrySave(FileId),
     ManageProjects,
     DismissProjectNotice,
     OpenSearch,
@@ -307,10 +310,11 @@ impl Presentation {
     fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
         self.pending_caret = None;
         self.reveal_caret = None;
-        if self
-            .workspace
-            .file(file)
-            .is_some_and(|meta| meta.source.is_some())
+        if !self.workspace.edit_dirty(file)
+            && self
+                .workspace
+                .file(file)
+                .is_some_and(|meta| meta.source.is_some())
         {
             // Результат поиска получен из актуального файла, а открытая ранее
             // вкладка могла содержать старый preview. Перечитываем перед переходом.
@@ -627,6 +631,10 @@ impl Presentation {
                 } else {
                     false
                 }
+            }
+            Action::RetrySave(file) => {
+                self.workspace.retry_save(file);
+                true
             }
             Action::ManageProjects => return self.open_project_manager(),
             Action::DismissProjectNotice => return self.dismiss_project_notice(),

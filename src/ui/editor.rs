@@ -25,7 +25,9 @@ use super::{
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 const PREVIEW_TEXT_INSET: f32 = 51.;
 
+pub(super) mod editable;
 mod yaml;
+use editable::EditorUpdate;
 
 fn display_start(column: usize) -> usize {
     let index = column.saturating_sub(1);
@@ -56,7 +58,7 @@ impl Studio {
         rect: Rect,
         model: &EditorModel,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> Option<EditorUpdate> {
         let tabs = rect
             .with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT - 4.0)
             .shrink2(vec2(5., 0.));
@@ -84,8 +86,19 @@ impl Studio {
             actions.push(model.focus_action);
         }
         match &model.document {
-            Some(active) => self.preview_document(ui, body, active, model.active, actions),
-            None => self.empty_editor(ui, body, model),
+            Some(active)
+                if active.generation != 0 && !active.document.pathological_editor_size() =>
+            {
+                self.editable_document(ui, body, active, model.active, actions)
+            }
+            Some(active) => {
+                self.preview_document(ui, body, active, model.active, actions);
+                None
+            }
+            None => {
+                self.empty_editor(ui, body, model);
+                None
+            }
         }
     }
 
@@ -98,7 +111,9 @@ impl Studio {
     ) {
         let palette = self.palette;
         let id = tab.id;
-        let width = text_width(ui.painter(), &tab.name, metrics::BODY_SIZE) + 60.;
+        let width = text_width(ui.painter(), &tab.name, metrics::BODY_SIZE)
+            + 60.
+            + if tab.dirty { 11. } else { 0. };
         let (rect, container) =
             ui.allocate_exact_size(vec2(width, metrics::TAB_HEIGHT), Sense::hover());
         let close = rect.with_min_x(rect.right() - 29.);
@@ -154,6 +169,14 @@ impl Studio {
                 palette.muted
             },
         );
+
+        if tab.dirty {
+            ui.painter().circle_filled(
+                pos2(close.left() - 9., close.center().y),
+                2.8,
+                color(palette.accent),
+            );
+        }
 
         let label = self
             .localization

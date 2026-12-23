@@ -1,0 +1,98 @@
+//! Намерения закрытия, изменения документа и состояние автосохранения.
+use std::time::Instant;
+
+use super::{Action, FocusTarget, Presentation, ProjectAction, WindowAction};
+use crate::{
+    localization::Key,
+    workspace::{EditStatus, FileId, SaveJob, SaveResult, TabGroup},
+};
+use msstudio::projects::ProjectError;
+
+pub(crate) enum EditExit {
+    Action(Action),
+    Project(ProjectAction),
+}
+
+impl Presentation {
+    pub(crate) fn edit_action_files(&self, action: Action) -> Option<Vec<FileId>> {
+        let open = self.workspace.open_files();
+        let files = match action {
+            Action::Window(WindowAction::Close) => open.to_vec(),
+            Action::CloseFile(file) => vec![file],
+            Action::CloseFocusedContent if self.focus == FocusTarget::Editor => {
+                self.workspace.active_file().into_iter().collect()
+            }
+            Action::CloseFileGroup(file, group) => {
+                let index = open.iter().position(|&id| id == file)?;
+                match group {
+                    TabGroup::Others => open.iter().copied().filter(|&id| id != file).collect(),
+                    TabGroup::Left => open[..index].to_vec(),
+                    TabGroup::Right => open[index + 1..].to_vec(),
+                    TabGroup::All => open.to_vec(),
+                }
+            }
+            _ => return None,
+        };
+        self.workspace.edits_need_save(&files).then_some(files)
+    }
+
+    pub(crate) fn edit_project_files(&self, action: &ProjectAction) -> Option<Vec<FileId>> {
+        if matches!(action, ProjectAction::Open(_) | ProjectAction::Create) {
+            let open = self.workspace.open_files();
+            return self.workspace.edits_need_save(open).then(|| open.to_vec());
+        }
+        None
+    }
+
+    pub(crate) fn edit_blockers(&self, files: &[FileId]) -> (bool, bool) {
+        self.workspace.edit_blockers(files)
+    }
+
+    pub(crate) fn edit_pending(&self, files: &[FileId]) -> bool {
+        self.workspace.edits_need_save(files)
+    }
+
+    pub(crate) fn edit_retry(&mut self, files: &[FileId]) {
+        for &file in files {
+            self.workspace.retry_save(file);
+        }
+    }
+
+    pub(crate) fn update_text(&mut self, id: FileId, text: String, now: Instant) -> bool {
+        if !self.workspace.replace_text(id, text, now) {
+            self.session_notice(Key::EditorDocumentLimit);
+            return false;
+        }
+        self.set_focus(FocusTarget::Editor);
+        true
+    }
+
+    pub(crate) fn next_save(
+        &self,
+        now: Instant,
+        flush: bool,
+    ) -> (Option<SaveJob>, Option<Instant>) {
+        self.workspace.next_save(now, flush)
+    }
+
+    pub(crate) fn finish_save(&mut self, result: SaveResult) -> bool {
+        self.workspace.finish_save(result)
+    }
+}
+
+pub(super) fn status_label(status: EditStatus) -> Key {
+    match status {
+        EditStatus::Clean => Key::EditorAutosave,
+        EditStatus::Pending => Key::EditorSaving,
+        EditStatus::Recovered => Key::EditorRecovered,
+        EditStatus::ReadOnly => Key::EditorReadOnly,
+        EditStatus::Mixed => Key::EditorMixedEndings,
+        EditStatus::Large => Key::EditorLarge,
+        EditStatus::Failure {
+            error: ProjectError::SaveConflict,
+            ..
+        } => Key::EditorSaveConflict,
+        EditStatus::Failure { durable: true, .. } => Key::EditorDraftPreserved,
+        EditStatus::Failure { durable: false, .. } => Key::EditorRecoveryError,
+    }
+}

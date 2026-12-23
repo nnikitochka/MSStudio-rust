@@ -174,9 +174,11 @@ pub(crate) struct ProjectModel {
 
 pub(crate) struct EditorTab {
     pub id: FileId,
+    pub generation: u64,
     pub name: Arc<str>,
     pub kind: FileKind,
     pub selected: bool,
+    pub dirty: bool,
     pub select_action: Action,
     pub close_label: Key,
     pub close_action: Action,
@@ -189,12 +191,16 @@ pub(crate) struct EditorDocument {
     pub scroll: Option<[u32; 2]>,
     pub restore_scroll: bool,
     pub id: FileId,
+    pub generation: u64,
+    pub editable: bool,
+    pub encoding: Option<crate::workspace::TextEncoding>,
     pub document: PreviewText,
     pub caret: (usize, usize),
     pub reveal_caret: bool,
 }
 
 pub(crate) struct EditorModel {
+    pub epoch: u64,
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
     pub empty_prompt: Key,
@@ -265,6 +271,8 @@ pub(crate) struct StatusModel {
     pub yaml: Option<YamlStatus>,
     pub line_ending: Key,
     pub notice: Key,
+    pub save_error: bool,
+    pub retry_save: Option<Action>,
     pub encoding: Key,
     pub notifications: Key,
 }
@@ -410,6 +418,7 @@ impl WorkbenchModel {
                 }
             }),
             editor: EditorModel {
+                epoch: state.workspace.epoch(),
                 tabs: open_files
                     .iter()
                     .enumerate()
@@ -417,9 +426,11 @@ impl WorkbenchModel {
                         let meta = state.workspace.file(id)?;
                         Some(EditorTab {
                             id,
+                            generation: state.workspace.edit_generation(id),
                             name: meta.name.clone(),
                             kind: meta.kind,
                             selected: state.workspace.active_file() == Some(id),
+                            dirty: state.workspace.edit_dirty(id),
                             select_action: Action::OpenFile(id),
                             close_label: Key::CloseEditorTab,
                             close_action: Action::CloseFile(id),
@@ -456,6 +467,9 @@ impl WorkbenchModel {
                         scroll: state.workspace.editor_scroll(id),
                         restore_scroll: state.workspace.restore_editor_scroll(id),
                         id,
+                        generation: state.workspace.edit_generation(id),
+                        editable: state.workspace.can_edit(id) && !state.project_busy(),
+                        encoding: state.workspace.edit_encoding(id),
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),
                         reveal_caret: state.reveal_caret == Some(id),
@@ -500,7 +514,12 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Details),
                 ),
                 empty: Key::FileDetailsEmpty,
-                notice: Key::FileDetailsPreview,
+                notice: state
+                    .workspace
+                    .active_file()
+                    .map_or(Key::FileDetailsPreview, |id| {
+                        super::editing::status_label(state.workspace.edit_status(id))
+                    }),
                 file_name: active.map(|doc| doc.name.clone()),
                 language: active.map(|doc| doc.language),
             }),
@@ -523,9 +542,49 @@ impl WorkbenchModel {
                             YamlStatus::from_analysis(analysis, document.yaml_first_error())
                         })
                     }),
-                line_ending: Key::StatusLineEnding,
-                notice: Key::StatusPreview,
-                encoding: Key::StatusEncoding,
+                line_ending: match state
+                    .workspace
+                    .active_file()
+                    .and_then(|id| state.workspace.edit_encoding(id))
+                {
+                    Some(crate::workspace::TextEncoding::Crlf { .. }) => Key::EditorCrlf,
+                    Some(crate::workspace::TextEncoding::Mixed) => Key::EditorMixedEndingsShort,
+                    _ => Key::StatusLineEnding,
+                },
+                notice: state
+                    .workspace
+                    .active_file()
+                    .map_or(Key::StatusPreview, |id| {
+                        super::editing::status_label(state.workspace.edit_status(id))
+                    }),
+                save_error: state.workspace.active_file().is_some_and(|id| {
+                    matches!(
+                        state.workspace.edit_status(id),
+                        crate::workspace::EditStatus::Failure { .. }
+                    )
+                }),
+                retry_save: state
+                    .workspace
+                    .active_file()
+                    .filter(|&id| {
+                        state.workspace.edit_dirty(id)
+                            && matches!(
+                                state.workspace.edit_status(id),
+                                crate::workspace::EditStatus::Failure { .. }
+                            )
+                    })
+                    .map(Action::RetrySave),
+                encoding: match state
+                    .workspace
+                    .active_file()
+                    .and_then(|id| state.workspace.edit_encoding(id))
+                {
+                    Some(
+                        crate::workspace::TextEncoding::Crlf { bom: true }
+                        | crate::workspace::TextEncoding::Lf { bom: true },
+                    ) => Key::EditorUtf8Bom,
+                    _ => Key::StatusEncoding,
+                },
                 notifications: Key::StatusNotifications,
             },
             focus: state.focus,

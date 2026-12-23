@@ -51,6 +51,42 @@ impl Workspace {
         }
     }
 
+    pub(super) fn register_recovery_file(&mut self, source: &ProjectFileId) -> Option<FileId> {
+        let path = source.relative_path();
+        let kind = DiskKind::from_path(path);
+        if kind == DiskKind::Other {
+            return None;
+        }
+        let name: Arc<str> = path.file_name()?.to_string_lossy().as_ref().into();
+        let root = self
+            .server_trees
+            .iter()
+            .find(|tree| tree.id == source.root_id())?;
+        let mut directory = vec![root.name.clone()];
+        if let Some(parent) = path.parent() {
+            directory.extend(
+                parent
+                    .iter()
+                    .map(|name| Arc::from(name.to_string_lossy().as_ref())),
+            );
+        }
+        let id = FileId::Live(self.allocate_id());
+        let (kind, language) = file_presentation(kind, path);
+        // Только вкладка восстановления: не подмешиваем несуществующий файл
+        // в дерево или индекс поиска по реальным серверным файлам.
+        self.files.insert(
+            id,
+            FileMetadata {
+                name,
+                directory: directory.into(),
+                kind,
+                language,
+                source: Some(source.clone()),
+            },
+        );
+        Some(id)
+    }
+
     fn allocate_id(&mut self) -> u32 {
         // Домен ограничивает число корней (16) и объём снимков (20k на корень).
         let id = self.next_id;

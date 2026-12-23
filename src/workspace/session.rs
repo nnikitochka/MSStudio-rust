@@ -116,12 +116,54 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn restore_recovery(
+        &mut self,
+        paths: &[ProjectFileId],
+        mut read: impl FnMut(
+            &ProjectFileId,
+        ) -> Result<super::LoadedDocument, msstudio::projects::ProjectError>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let selected = self.active_file;
+        let mut skipped = false;
+        for path in paths {
+            if self.open_files().len() >= MAX_TABS {
+                skipped = true;
+                break;
+            }
+            let existing = self
+                .files
+                .iter()
+                .find_map(|(&id, meta)| (meta.source.as_ref() == Some(path)).then_some(id));
+            if existing.is_some_and(|id| self.has_preview(id)) {
+                continue;
+            }
+            let Ok(document) = read(path) else {
+                skipped = true;
+                continue;
+            };
+            let id = existing.or_else(|| self.register_recovery_file(path));
+            if !id.is_some_and(|id| self.insert_loaded(id, document)) {
+                skipped = true;
+            }
+        }
+        if selected.is_some() {
+            self.set_active(selected);
+        }
+        skipped
+    }
+
     /// Пропущенные или изменившиеся файлы не отменяют восстановление остальных
     /// вкладок. Текст читается заново безопасным доменным методом.
     pub(crate) fn restore_session(
         &mut self,
         project: &Project,
         state: &ProjectSessionState,
+        mut read: impl FnMut(
+            &ProjectFileId,
+        ) -> Result<super::LoadedDocument, msstudio::projects::ProjectError>,
     ) -> bool {
         if self.project != Some(state.project_id) || self.project != Some(project.id()) {
             return false;
@@ -194,11 +236,11 @@ impl Workspace {
             if self.has_preview(id) {
                 continue;
             }
-            let Ok(text) = project.read_text(&tab.file) else {
+            let Ok(document) = read(&tab.file) else {
                 skipped = true;
                 continue;
             };
-            if !self.insert_preview(id, PreviewText::for_path(text, tab.file.relative_path())) {
+            if !self.insert_loaded(id, document) {
                 skipped = true;
                 continue;
             }

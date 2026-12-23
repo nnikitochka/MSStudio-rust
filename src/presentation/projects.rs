@@ -11,7 +11,7 @@ use msstudio::{
 
 use crate::{
     localization::Key,
-    workspace::{FileId, PreviewText, Workspace},
+    workspace::{FileId, LoadedDocument, Workspace},
 };
 
 use super::{Effect, FocusTarget, PanelId, Presentation};
@@ -45,7 +45,7 @@ pub(crate) enum ProjectCompletion {
     ReadFile {
         project: ProjectId,
         id: FileId,
-        result: Result<PreviewText, ProjectError>,
+        result: Result<LoadedDocument, ProjectError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
     Failed,
@@ -314,7 +314,9 @@ impl Presentation {
             ProjectCompletion::Opened(Ok((project, workspace))) => {
                 session.remember(project);
                 session.visible = false;
-                session.notice = if workspace.restore_incomplete {
+                session.notice = if workspace.recovery_incomplete {
+                    Some(Key::EditorRecoveryMissing)
+                } else if workspace.restore_incomplete {
                     Some(Key::SessionFilesSkipped)
                 } else {
                     (workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan)
@@ -382,7 +384,7 @@ impl Presentation {
                 if self.workspace.project_id() != Some(project) {
                     return Effect::None;
                 }
-                if self.workspace.insert_preview(id, preview) {
+                if self.workspace.insert_loaded(id, preview) {
                     self.focus = FocusTarget::Editor;
                     if let Some((file, line, column)) = pending_caret
                         && file == id
@@ -453,5 +455,8 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::FileTooLarge => Key::ProjectFileTooLarge,
         ProjectError::InvalidText => Key::ProjectInvalidText,
         ProjectError::Io(_) => Key::ProjectIoError,
+        ProjectError::SaveConflict => Key::EditorSaveConflict,
+        ProjectError::SaveUnsupported => Key::EditorReadOnly,
+        ProjectError::RecoveryConflict | ProjectError::RecoveryLimit => Key::EditorRecoveryError,
     }
 }

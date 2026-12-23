@@ -1,0 +1,503 @@
+//! Буфер редактирования и порядок сохранения не зависят от egui.
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use msstudio::projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft};
+
+use super::{FileId, PreviewText, Workspace};
+
+pub(crate) const MAX_EDIT_BYTES: usize = msstudio::projects::MAX_FILE_BYTES as usize;
+const SAVE_DELAY: Duration = Duration::from_millis(250);
+const SAVE_MAX_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TextEncoding {
+    Lf { bom: bool },
+    Crlf { bom: bool },
+    Mixed,
+}
+
+impl TextEncoding {
+    fn detect(raw: &str) -> Self {
+        let bom = raw.starts_with('\u{feff}');
+        let mut crlf = false;
+        let mut lf = false;
+        for (index, byte) in raw.bytes().enumerate() {
+            if byte == b'\n' {
+                if index > 0 && raw.as_bytes()[index - 1] == b'\r' {
+                    crlf = true;
+                } else {
+                    lf = true;
+                }
+            } else if byte == b'\r' && raw.as_bytes().get(index + 1) != Some(&b'\n') {
+                return Self::Mixed;
+            }
+        }
+        match (crlf, lf) {
+            (true, true) => Self::Mixed,
+            (true, false) => Self::Crlf { bom },
+            _ => Self::Lf { bom },
+        }
+    }
+
+    fn decode(self, raw: Arc<str>) -> Arc<str> {
+        match self {
+            Self::Lf { bom: false } | Self::Mixed => raw,
+            Self::Lf { bom: true } => Arc::from(raw.strip_prefix('\u{feff}').unwrap_or(&raw)),
+            Self::Crlf { bom: _ } => Arc::from(
+                raw.strip_prefix('\u{feff}')
+                    .unwrap_or(&raw)
+                    .replace("\r\n", "\n"),
+            ),
+        }
+    }
+
+    fn encode(self, text: Arc<str>) -> Option<Arc<str>> {
+        if text.contains(['\0', '\r']) {
+            return None;
+        }
+        let (bom, crlf) = match self {
+            Self::Lf { bom: false } => return (text.len() <= MAX_EDIT_BYTES).then_some(text),
+            Self::Lf { bom: true } => (true, false),
+            Self::Crlf { bom } => (bom, true),
+            Self::Mixed => return None,
+        };
+        let size = text.len()
+            + if bom { 3 } else { 0 }
+            + if crlf {
+                text.bytes().filter(|&b| b == b'\n').count()
+            } else {
+                0
+            };
+        if size > MAX_EDIT_BYTES {
+            return None;
+        }
+        let mut raw = String::with_capacity(size);
+        if bom {
+            raw.push('\u{feff}');
+        }
+        if crlf {
+            for part in text.split_inclusive('\n') {
+                if let Some(line) = part.strip_suffix('\n') {
+                    raw.push_str(line);
+                    raw.push_str("\r\n");
+                } else {
+                    raw.push_str(part);
+                }
+            }
+        } else {
+            raw.push_str(&text);
+        }
+        Some(raw.into())
+    }
+}
+
+pub(crate) struct LoadedDocument {
+    pub preview: PreviewText,
+    state: EditState,
+}
+
+impl LoadedDocument {
+    pub(crate) fn new(
+        disk: String,
+        recovery: Result<Option<RecoveryDraft>, ProjectError>,
+        path: &Path,
+    ) -> Self {
+        let disk: Arc<str> = disk.into();
+        let mut failure = None;
+        let mut recovered_draft = false;
+        let (base, raw, written) = match recovery {
+            Ok(Some(draft)) if draft.baseline == *disk => {
+                recovered_draft = true;
+                let raw: Arc<str> = draft.text.into();
+                (disk, raw.clone(), Some(raw))
+            }
+            Ok(Some(draft)) => return Self::conflict(draft, path),
+            Err(error) => {
+                failure = Some(error);
+                (disk.clone(), disk, None)
+            }
+            Ok(None) => (disk.clone(), disk, None),
+        };
+        let encoding = TextEncoding::detect(&raw);
+        let source = encoding.decode(raw.clone());
+        let preview = PreviewText::for_path_arc(source, path);
+        Self {
+            preview,
+            state: EditState {
+                base,
+                raw,
+                encoding,
+                revision: u64::from(recovered_draft),
+                saved_revision: 0,
+                written,
+                due: recovered_draft.then(Instant::now),
+                since: recovered_draft.then(Instant::now),
+                failure,
+                recovered: recovered_draft,
+                generation: 0,
+            },
+        }
+    }
+    /// Внешний файл не заменяем. Данные черновика доступны для копирования.
+    pub(crate) fn conflict(draft: RecoveryDraft, path: &Path) -> Self {
+        let baseline = draft.baseline.into();
+        let raw: Arc<str> = draft.text.into();
+        let encoding = TextEncoding::detect(&raw);
+        let source = encoding.decode(raw.clone());
+        Self {
+            preview: PreviewText::for_path_arc(source, path),
+            state: EditState {
+                base: baseline,
+                raw: raw.clone(),
+                encoding,
+                revision: 0,
+                saved_revision: 0,
+                written: Some(raw),
+                due: None,
+                since: None,
+                failure: Some(ProjectError::SaveConflict),
+                recovered: false,
+                generation: 0,
+            },
+        }
+    }
+}
+
+struct EditState {
+    base: Arc<str>,
+    raw: Arc<str>,
+    encoding: TextEncoding,
+    revision: u64,
+    saved_revision: u64,
+    // Последняя подтверждённая локальная копия. Сравнение на диске не позволяет
+    // заменить независимую копию, созданную другим экземпляром MS Studio.
+    written: Option<Arc<str>>,
+    due: Option<Instant>,
+    since: Option<Instant>,
+    failure: Option<ProjectError>,
+    recovered: bool,
+    generation: u64,
+}
+
+impl EditState {
+    fn dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    fn editable(&self) -> bool {
+        cfg!(target_os = "linux") && self.encoding != TextEncoding::Mixed
+            // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
+            && (self.failure.is_none() || self.dirty())
+    }
+
+    fn bytes_extra(&self, preview: &PreviewText) -> usize {
+        let mut bytes = 0;
+        for (index, chunk) in [Some(&self.base), Some(&self.raw), self.written.as_ref()]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(chunk) = chunk
+                && !Arc::ptr_eq(chunk, &preview.text)
+                && !(index > 0 && Arc::ptr_eq(chunk, &self.base))
+                && !(index == 2 && Arc::ptr_eq(chunk, &self.raw))
+            {
+                bytes += chunk.len();
+            }
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SavePhase {
+    Record,
+    Commit,
+}
+
+#[derive(Clone)]
+pub(crate) struct SaveJob {
+    pub epoch: u64,
+    pub project: ProjectId,
+    pub file: FileId,
+    pub source: ProjectFileId,
+    pub revision: u64,
+    pub phase: SavePhase,
+    pub baseline: Arc<str>,
+    pub raw: Arc<str>,
+    pub previous: Option<Arc<str>>,
+    pub source_text: Arc<str>,
+}
+
+pub(crate) struct SaveResult {
+    pub job: SaveJob,
+    pub result: Result<(), ProjectError>,
+    pub analysis: Option<PreviewText>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EditStatus {
+    ReadOnly,
+    Mixed,
+    Large,
+    Clean,
+    Recovered,
+    Pending,
+    Failure { error: ProjectError, durable: bool },
+}
+
+#[derive(Default)]
+pub(super) struct Documents {
+    states: std::collections::HashMap<FileId, EditState>,
+    generation: u64,
+}
+
+impl Workspace {
+    pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
+        if self.edit_dirty(id)
+            || self.preview_bytes_except(id)
+                + document.preview.bytes()
+                + document.state.bytes_extra(&document.preview)
+                > super::MAX_PREVIEW_BYTES
+        {
+            return false;
+        }
+        if !self.insert_preview(id, document.preview) {
+            return false;
+        }
+        self.edits.generation = self.edits.generation.wrapping_add(1);
+        document.state.generation = self.edits.generation;
+        self.edits.states.insert(id, document.state);
+        true
+    }
+
+    pub(super) fn document_extra_bytes(&self, id: FileId, preview: &PreviewText) -> usize {
+        self.edits
+            .states
+            .get(&id)
+            .map_or(0, |state| state.bytes_extra(preview))
+    }
+
+    pub(super) fn retain_open_edits(&mut self) {
+        self.edits
+            .states
+            .retain(|file, _| self.open_files.contains(file));
+    }
+
+    pub(crate) fn edit_dirty(&self, id: FileId) -> bool {
+        self.edits.states.get(&id).is_some_and(EditState::dirty)
+    }
+
+    pub(crate) fn can_edit(&self, id: FileId) -> bool {
+        self.edits.states.get(&id).is_some_and(EditState::editable)
+            && self
+                .previews
+                .get(&id)
+                .is_some_and(|doc| !doc.pathological_editor_size())
+    }
+
+    pub(crate) fn edit_generation(&self, id: FileId) -> u64 {
+        self.edits
+            .states
+            .get(&id)
+            .map_or(0, |state| state.generation)
+    }
+
+    pub(crate) fn edit_encoding(&self, id: FileId) -> Option<TextEncoding> {
+        self.edits.states.get(&id).map(|state| state.encoding)
+    }
+
+    pub(crate) fn edit_status(&self, id: FileId) -> EditStatus {
+        let Some(state) = self.edits.states.get(&id) else {
+            return EditStatus::ReadOnly;
+        };
+        if let Some(error) = state.failure {
+            return EditStatus::Failure {
+                error,
+                durable: state.written.as_ref() == Some(&state.raw),
+            };
+        }
+        if self
+            .previews
+            .get(&id)
+            .is_some_and(PreviewText::pathological_editor_size)
+        {
+            EditStatus::Large
+        } else if state.encoding == TextEncoding::Mixed {
+            EditStatus::Mixed
+        } else if !state.editable() {
+            EditStatus::ReadOnly
+        } else if state.recovered {
+            EditStatus::Recovered
+        } else if state.dirty() {
+            EditStatus::Pending
+        } else {
+            EditStatus::Clean
+        }
+    }
+
+    /// Принять только новую версию текущей вкладки. Оригинальные байты
+    /// не меняются до команды рабочего потока и подтверждения записи.
+    pub(crate) fn replace_text(&mut self, id: FileId, text: String, now: Instant) -> bool {
+        if self.active_file != Some(id)
+            || self.previews.get(&id).is_none_or(|old| *old.text == text)
+        {
+            return false;
+        }
+        let Some(state) = self.edits.states.get(&id).filter(|state| state.editable()) else {
+            return false;
+        };
+        let text: Arc<str> = text.into();
+        let Some(raw) = state.encoding.encode(text.clone()) else {
+            return false;
+        };
+        let preview = PreviewText::new_arc(text);
+        if preview.pathological_editor_size() {
+            return false;
+        }
+        // Включаем текущую кодировку, базу сравнения и подтверждённую копию.
+        if self.preview_bytes_except(id)
+            + preview.bytes()
+            + raw.len()
+            + state.base.len()
+            + state.written.as_ref().map_or(0, |draft| draft.len())
+            > super::MAX_PREVIEW_BYTES
+        {
+            return false;
+        }
+        let state = self.edits.states.get_mut(&id).expect("known editor");
+        state.raw = raw;
+        state.revision = state.revision.wrapping_add(1);
+        state.failure = None;
+        state.recovered = false;
+        let since = *state.since.get_or_insert(now);
+        state.due = Some((now + SAVE_DELAY).min(since + SAVE_MAX_DELAY));
+        self.previews.insert(id, preview);
+        true
+    }
+
+    /// Сначала пишется страховая копия, затем (после паузы) оригинал.
+    /// При продолжающемся вводе в очереди остаётся только свежая версия.
+    pub(crate) fn next_save(
+        &self,
+        now: Instant,
+        flush: bool,
+    ) -> (Option<SaveJob>, Option<Instant>) {
+        let Some(project) = self.project else {
+            return (None, None);
+        };
+        let mut wake = None;
+        for &file in &self.open_files {
+            let Some(state) = self.edits.states.get(&file) else {
+                continue;
+            };
+            if !state.dirty() || state.failure.is_some() {
+                continue;
+            }
+            let phase = if state.written.as_ref() != Some(&state.raw) {
+                SavePhase::Record
+            } else if flush || state.due.is_none_or(|due| now >= due) {
+                SavePhase::Commit
+            } else {
+                wake = match (wake, state.due) {
+                    (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+                    (None, candidate) => candidate,
+                    (existing, None) => existing,
+                };
+                continue;
+            };
+            let Some(source) = self.files.get(&file).and_then(|meta| meta.source.clone()) else {
+                continue;
+            };
+            let Some(preview) = self.previews.get(&file) else {
+                continue;
+            };
+            return (
+                Some(SaveJob {
+                    epoch: self.epoch,
+                    project,
+                    file,
+                    source,
+                    revision: state.revision,
+                    phase,
+                    baseline: state.base.clone(),
+                    raw: state.raw.clone(),
+                    previous: state.written.clone(),
+                    source_text: preview.text.clone(),
+                }),
+                wake,
+            );
+        }
+        (None, wake)
+    }
+
+    pub(crate) fn finish_save(&mut self, result: SaveResult) -> bool {
+        let SaveResult {
+            job,
+            result,
+            analysis,
+        } = result;
+        if self.project != Some(job.project) || self.epoch != job.epoch {
+            return false;
+        }
+        let Some(state) = self.edits.states.get_mut(&job.file) else {
+            return false;
+        };
+        let latest = state.revision == job.revision;
+        match (job.phase, result) {
+            (SavePhase::Record, Ok(())) => state.written = Some(job.raw),
+            (SavePhase::Commit, Ok(())) => {
+                state.base = job.raw;
+                state.written = None;
+                state.saved_revision = job.revision;
+                if latest {
+                    state.due = None;
+                    state.since = None;
+                    state.recovered = false;
+                }
+            }
+            (_, Err(error)) if latest => state.failure = Some(error),
+            (_, Err(_)) => {}
+        }
+        if latest
+            && let Some(preview) = analysis
+            && self.preview_bytes_except(job.file)
+                + preview.bytes()
+                + self.document_extra_bytes(job.file, &preview)
+                <= super::MAX_PREVIEW_BYTES
+        {
+            self.previews.insert(job.file, preview);
+        }
+        true
+    }
+
+    pub(crate) fn retry_save(&mut self, file: FileId) {
+        if let Some(state) = self.edits.states.get_mut(&file)
+            && state.dirty()
+        {
+            state.failure = None;
+            state.due = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn edits_need_save(&self, files: &[FileId]) -> bool {
+        files.iter().any(|&file| self.edit_dirty(file))
+    }
+
+    pub(crate) fn edit_blockers(&self, files: &[FileId]) -> (bool, bool) {
+        let mut failure = false;
+        let mut can_leave = true;
+        for &file in files {
+            if let Some(state) = self.edits.states.get(&file)
+                && state.dirty()
+            {
+                failure |= state.failure.is_some();
+                can_leave &= state.written.as_ref() == Some(&state.raw);
+            }
+        }
+        (failure, can_leave)
+    }
+}

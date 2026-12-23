@@ -11,8 +11,12 @@ use msstudio::{
 
 #[cfg(test)]
 mod demo;
+mod edit;
 mod project;
 mod session;
+pub(crate) use edit::{
+    EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
+};
 pub(crate) use session::session_path_cost;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -135,12 +139,17 @@ pub(crate) struct PreviewText {
 }
 
 impl PreviewText {
+    #[cfg(test)]
     pub(crate) fn new(text: String) -> Self {
+        Self::new_arc(text.into())
+    }
+
+    fn new_arc(text: Arc<str>) -> Self {
         let mut starts = vec![0];
         starts.extend(
             text.bytes()
                 .enumerate()
-                .filter_map(|(i, b)| (b == b'\n' && i + 1 < text.len()).then_some((i + 1) as u32)),
+                .filter_map(|(i, b)| (b == b'\n').then_some((i + 1) as u32)),
         );
         let max_line_columns = text
             .lines()
@@ -148,7 +157,7 @@ impl PreviewText {
             .max()
             .unwrap_or(0);
         Self {
-            text: text.into(),
+            text,
             starts: starts.into(),
             max_line_columns,
             yaml: None,
@@ -158,8 +167,13 @@ impl PreviewText {
 
     /// Чтение и анализ принадлежат одному снимку. Вызывается рабочим потоком,
     /// в том числе при обновлении файла из поиска и восстановлении сеанса.
+    #[cfg(test)]
     pub(crate) fn for_path(text: String, path: &std::path::Path) -> Self {
-        let mut document = Self::new(text);
+        Self::for_path_arc(text.into(), path)
+    }
+
+    pub(crate) fn for_path_arc(text: Arc<str>, path: &std::path::Path) -> Self {
+        let mut document = Self::new_arc(text);
         if DiskKind::from_path(path) == DiskKind::Yaml {
             let analysis = analyze(&document.text);
             // Координаты первой ошибки считаются на worker даже у длинной
@@ -231,6 +245,10 @@ impl PreviewText {
         (index + 1, self.text[range.start..byte].chars().count() + 1)
     }
 
+    pub(crate) fn pathological_editor_size(&self) -> bool {
+        self.line_count() > 25_000 || self.max_line_columns > 65_536
+    }
+
     pub(crate) fn max_line_columns(&self) -> usize {
         self.max_line_columns
     }
@@ -288,6 +306,7 @@ pub(crate) struct Workspace {
     file_order: Vec<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
+    edits: edit::Documents,
     open_files: Vec<FileId>,
     active_file: Option<FileId>,
     // Порядок обращения к файлам, а не физический порядок вкладок.
@@ -300,6 +319,7 @@ pub(crate) struct Workspace {
     editor_scroll: HashMap<FileId, [u32; 2]>,
     restore_editor_scroll: HashSet<FileId>,
     pub(crate) restore_incomplete: bool,
+    pub(crate) recovery_incomplete: bool,
 }
 
 pub(crate) const MAX_OPEN_FILES: usize = 32;
@@ -370,17 +390,18 @@ impl Workspace {
         self.previews.contains_key(&id)
     }
 
+    fn preview_bytes_except(&self, id: FileId) -> usize {
+        self.previews
+            .iter()
+            .filter(|(file, _)| **file != id)
+            .map(|(&file, preview)| preview.bytes() + self.document_extra_bytes(file, preview))
+            .sum()
+    }
+
     pub(crate) fn insert_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
         if !self.files.contains_key(&id)
             || (!self.open_files.contains(&id) && self.open_files.len() >= MAX_OPEN_FILES)
-            || self
-                .previews
-                .iter()
-                .filter(|(file, _)| **file != id)
-                .map(|(_, preview)| preview.bytes())
-                .sum::<usize>()
-                + preview.bytes()
-                > MAX_PREVIEW_BYTES
+            || self.preview_bytes_except(id) + preview.bytes() > MAX_PREVIEW_BYTES
         {
             return false;
         }
@@ -390,6 +411,7 @@ impl Workspace {
     }
 
     fn release_closed_previews(&mut self) {
+        self.retain_open_edits();
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
         // документы освобождаются и прочитаются заново при следующем открытии.
         self.previews.retain(|file, _| {
