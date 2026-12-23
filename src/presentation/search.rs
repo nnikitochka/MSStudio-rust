@@ -463,7 +463,9 @@ mod tests {
             id: file,
             result: project
                 .read_text(&source)
-                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path())),
+                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path()))
+                .map(crate::workspace::LoadedFile::Text)
+                .map_err(msstudio::image_preview::ImagePreviewError::Project),
         });
         let original = state.workspace.document(game_id).unwrap();
         assert_eq!(original.line_count(), 1);
@@ -507,7 +509,9 @@ mod tests {
             id: file,
             result: project
                 .read_text(&source)
-                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path())),
+                .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path()))
+                .map(crate::workspace::LoadedFile::Text)
+                .map_err(msstudio::image_preview::ImagePreviewError::Project),
         });
         assert!(state.search_model().is_none());
         assert_eq!(

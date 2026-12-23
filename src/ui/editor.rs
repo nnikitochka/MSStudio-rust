@@ -26,6 +26,7 @@ const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 const PREVIEW_TEXT_INSET: f32 = 51.;
 
 pub(super) mod editable;
+pub(super) mod image;
 mod syntax;
 use editable::EditorUpdate;
 
@@ -84,6 +85,10 @@ impl Studio {
         let body_response = ui.interact(body, ui.make_persistent_id("editor-body"), Sense::click());
         if body_response.clicked() {
             actions.push(model.focus_action);
+        }
+        if let Some(image) = &model.image {
+            self.image_view(ui, body, image);
+            return None;
         }
         match &model.document {
             Some(active)

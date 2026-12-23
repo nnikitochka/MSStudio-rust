@@ -4,6 +4,7 @@
 use std::{io::ErrorKind, path::PathBuf};
 
 use msstudio::{
+    image_preview::ImagePreviewError,
     project_files::ProjectTree,
     projects::{Project, ProjectError, ProjectFileId, ProjectId, ServerRoot},
     session::ProjectSessionState,
@@ -11,7 +12,7 @@ use msstudio::{
 
 use crate::{
     localization::Key,
-    workspace::{FileId, LoadedDocument, Workspace},
+    workspace::{FileId, LoadedFile, Workspace},
 };
 
 use super::{Effect, FocusTarget, PanelId, Presentation};
@@ -34,6 +35,11 @@ pub(crate) enum ProjectOperation {
         id: FileId,
         source: ProjectFileId,
     },
+    LoadImage {
+        project: ProjectId,
+        id: FileId,
+        source: ProjectFileId,
+    },
     BrowseDirectory(&'static str),
 }
 
@@ -45,7 +51,12 @@ pub(crate) enum ProjectCompletion {
     ReadFile {
         project: ProjectId,
         id: FileId,
-        result: Result<LoadedDocument, ProjectError>,
+        result: Result<LoadedFile, ImagePreviewError>,
+    },
+    ImageLoaded {
+        project: ProjectId,
+        id: FileId,
+        result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
     Failed,
@@ -102,7 +113,9 @@ impl Projects {
             ProjectOperation::Open { .. } => Key::ProjectOpening,
             ProjectOperation::Create(_) => Key::ProjectCreating,
             ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
-            ProjectOperation::ReadFile { .. } => Key::ProjectReadingFile,
+            ProjectOperation::ReadFile { .. } | ProjectOperation::LoadImage { .. } => {
+                Key::ProjectReadingFile
+            }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
         });
         Effect::Project(operation)
@@ -208,6 +221,31 @@ impl Presentation {
             return Effect::None;
         };
         self.projects.request(ProjectOperation::ReadFile {
+            project,
+            id,
+            source,
+        })
+    }
+
+    /// Восстановленная или вновь выбранная вкладка изображения получает
+    /// пиксели только когда она активна. Никакого фонового предчтения.
+    pub(crate) fn request_active_image(&mut self) -> Effect {
+        if self.project_busy() || self.project_is_modal() {
+            return Effect::None;
+        }
+        let Some(id) = self.workspace.active_file() else {
+            return Effect::None;
+        };
+        let Some(project) = self.workspace.project_id() else {
+            return Effect::None;
+        };
+        let Some(source) = self.workspace.file(id).and_then(|meta| meta.source.clone()) else {
+            return Effect::None;
+        };
+        if !self.workspace.begin_image_load(id) {
+            return Effect::None;
+        }
+        self.projects.request(ProjectOperation::LoadImage {
             project,
             id,
             source,
@@ -384,15 +422,40 @@ impl Presentation {
                 if self.workspace.project_id() != Some(project) {
                     return Effect::None;
                 }
-                if self.workspace.insert_loaded(id, preview) {
+                if self.workspace.accept_loaded_file(id, preview) {
                     self.focus = FocusTarget::Editor;
                     if let Some((file, line, column)) = pending_caret
                         && file == id
+                        && self.workspace.has_preview(id)
                     {
                         self.jump_to_caret(file, line, column);
                     }
                 } else {
                     session.notice = Some(Key::ProjectPreviewLimit);
+                }
+            }
+            ProjectCompletion::ImageLoaded {
+                project,
+                id,
+                result,
+            } => {
+                // Вкладку можно закрыть во время декодирования.
+                // Поздний результат не воскрешает закрытую вкладку.
+                if self.workspace.project_id() != Some(project) || !self.workspace.image_loading(id)
+                {
+                    return Effect::Changed;
+                }
+                match result {
+                    Ok(file) => {
+                        if !self.workspace.accept_loaded_file(id, file) {
+                            self.workspace.fail_image_load(
+                                id,
+                                ImagePreviewError::Project(ProjectError::FileTooLarge),
+                            );
+                            session.notice = Some(Key::ProjectPreviewLimit);
+                        }
+                    }
+                    Err(error) => self.workspace.fail_image_load(id, error),
                 }
             }
             ProjectCompletion::Picked(Ok(Some(path))) => {
@@ -420,16 +483,34 @@ impl Presentation {
             ProjectCompletion::Listed(Err(error))
             | ProjectCompletion::Opened(Err(error))
             | ProjectCompletion::Created(Err(error))
-            | ProjectCompletion::Added(Err(error))
-            | ProjectCompletion::ReadFile {
+            | ProjectCompletion::Added(Err(error)) => session.notice = Some(error_key(error)),
+            ProjectCompletion::ReadFile {
                 result: Err(error), ..
-            } => session.notice = Some(error_key(error)),
-            ProjectCompletion::Failed => session.notice = Some(Key::ProjectIoError),
+            } => session.notice = Some(image_error_key(&error)),
+            ProjectCompletion::Failed => {
+                if let Some(id) = self.workspace.active_file() {
+                    self.workspace.fail_image_load(
+                        id,
+                        ImagePreviewError::Project(ProjectError::Io(ErrorKind::Other)),
+                    );
+                }
+                session.notice = Some(Key::ProjectIoError);
+            }
         }
         if changed {
             self.session_changed();
         }
         Effect::Changed
+    }
+}
+
+pub(super) fn image_error_key(error: &ImagePreviewError) -> Key {
+    match error {
+        ImagePreviewError::Project(error) => error_key(*error),
+        ImagePreviewError::UnsupportedFormat => Key::ImageUnsupported,
+        ImagePreviewError::InputTooLarge => Key::ImageInputLimit,
+        ImagePreviewError::DimensionsTooLarge => Key::ImageDimensionsLimit,
+        ImagePreviewError::DecodeFailed => Key::ImageDecodeFailed,
     }
 }
 

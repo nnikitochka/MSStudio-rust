@@ -518,7 +518,26 @@ impl Studio {
             );
             right -= 25.;
         }
-        if model.language.is_some() {
+        if model.image_view {
+            if let Some((width, height)) = model.image_dimensions {
+                let format = model.language.unwrap_or("");
+                let label = self
+                    .localization
+                    .text(Key::ImageDimensions)
+                    .replace("{width}", &width.to_string())
+                    .replace("{height}", &height.to_string())
+                    .replace("{format}", format);
+                text(
+                    &painter,
+                    pos2(right, y),
+                    Align2::RIGHT_CENTER,
+                    &label,
+                    metrics::SMALL_SIZE,
+                    palette.muted,
+                );
+                right -= text_width(&painter, &label, metrics::SMALL_SIZE) + 14.;
+            }
+        } else if model.language.is_some() {
             if model.save_error
                 || matches!(
                     model.notice,

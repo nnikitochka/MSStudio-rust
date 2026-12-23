@@ -9,6 +9,7 @@ mod analysis;
 #[cfg(test)]
 mod demo;
 mod edit;
+mod image;
 mod project;
 mod session;
 pub(crate) use analysis::{
@@ -17,6 +18,7 @@ pub(crate) use analysis::{
 pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
 };
+pub(crate) use image::{ImageState, LoadedFile, RestoredFile};
 pub(crate) use session::session_path_cost;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -99,6 +101,7 @@ pub(crate) enum FileKind {
     Markdown,
     Configuration,
     Text,
+    Image,
     Other,
 }
 
@@ -327,6 +330,7 @@ pub(crate) struct Workspace {
     file_order: Vec<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
+    images: HashMap<FileId, image::ImageState>,
     edits: edit::Documents,
     open_files: Vec<FileId>,
     active_file: Option<FileId>,
@@ -433,6 +437,7 @@ impl Workspace {
 
     fn release_closed_previews(&mut self) {
         self.retain_open_edits();
+        self.images.retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
         // документы освобождаются и прочитаются заново при следующем открытии.
         self.previews.retain(|file, _| {
@@ -473,6 +478,9 @@ impl Workspace {
     }
 
     fn set_active(&mut self, file: Option<FileId>) {
+        if self.active_file != file {
+            self.release_active_image();
+        }
         self.active_file = file;
         if let Some(file) = file {
             self.recent_files.retain(|&id| id != file);
@@ -482,7 +490,7 @@ impl Workspace {
     }
 
     pub(crate) fn open(&mut self, file: FileId) -> bool {
-        if !self.previews.contains_key(&file) {
+        if !self.previews.contains_key(&file) && !self.images.contains_key(&file) {
             return false;
         }
         let changed = self.active_file != Some(file);

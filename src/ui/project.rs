@@ -313,6 +313,7 @@ pub(super) fn file_icon(
         #[cfg(test)]
         FileKind::BuildScript => (Icon::Package, palette.success),
         FileKind::Markdown | FileKind::Text => (Icon::File, palette.muted),
+        FileKind::Image => (Icon::Image, palette.muted),
         FileKind::Other => (Icon::Package, palette.muted),
     };
     glyph(painter, icon, position, 16., rgb);

@@ -163,7 +163,7 @@ impl Workspace {
         state: &ProjectSessionState,
         mut read: impl FnMut(
             &ProjectFileId,
-        ) -> Result<super::LoadedDocument, msstudio::projects::ProjectError>,
+        ) -> Result<super::RestoredFile, msstudio::projects::ProjectError>,
     ) -> bool {
         if self.project != Some(state.project_id) || self.project != Some(project.id()) {
             return false;
@@ -239,6 +239,15 @@ impl Workspace {
             let Ok(document) = read(&tab.file) else {
                 skipped = true;
                 continue;
+            };
+            let document = match document {
+                super::RestoredFile::Image(format) => {
+                    if !self.insert_image_marker(id, format) {
+                        skipped = true;
+                    }
+                    continue;
+                }
+                super::RestoredFile::Text(document) => document,
             };
             if !self.insert_loaded(id, document) {
                 skipped = true;

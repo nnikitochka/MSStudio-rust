@@ -23,6 +23,7 @@ pub(crate) enum Icon {
     Plus,
     Folder,
     File,
+    Image,
     Package,
     Terminal,
     Panel,
@@ -199,10 +200,18 @@ pub(crate) struct EditorDocument {
     pub reveal_caret: bool,
 }
 
+pub(crate) struct EditorImage {
+    pub epoch: u64,
+    pub id: FileId,
+    pub data: Option<Arc<msstudio::image_preview::ImagePreview>>,
+    pub notice: Key,
+}
+
 pub(crate) struct EditorModel {
     pub epoch: u64,
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
+    pub image: Option<EditorImage>,
     pub empty_prompt: Key,
     pub empty_shortcut: Key,
     pub active: bool,
@@ -272,6 +281,8 @@ pub(crate) struct StatusModel {
     pub file_action: Option<Action>,
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
+    pub image_view: bool,
+    pub image_dimensions: Option<(u32, u32)>,
     pub syntax: Option<SyntaxStatus>,
     pub line_ending: Key,
     pub notice: Key,
@@ -323,6 +334,31 @@ impl WorkbenchModel {
             .workspace
             .active_file()
             .and_then(|id| state.workspace.file(id));
+        let image = state.workspace.active_file().and_then(|id| {
+            let tab = state.workspace.image_tab(id)?;
+            let (data, notice) = match tab {
+                crate::workspace::ImageState::Pending | crate::workspace::ImageState::Loading => {
+                    (None, Key::ImageLoading)
+                }
+                crate::workspace::ImageState::Ready(image) => {
+                    (Some(image.clone()), Key::ImageReadOnly)
+                }
+                crate::workspace::ImageState::Failed(error) => {
+                    (None, super::projects::image_error_key(error))
+                }
+            };
+            Some(EditorImage {
+                epoch: state.workspace.epoch(),
+                id,
+                data,
+                notice,
+            })
+        });
+        let image_view = image.is_some();
+        let image_dimensions = image
+            .as_ref()
+            .and_then(|view| view.data.as_ref().map(|data| (data.width, data.height)));
+        let image_notice = image.as_ref().map(|view| view.notice);
         let project_name = state
             .workspace
             .project_name()
@@ -479,6 +515,7 @@ impl WorkbenchModel {
                         reveal_caret: state.reveal_caret == Some(id),
                     })
                 }),
+                image,
                 empty_prompt: if project_open || demo {
                     Key::EditorEmpty
                 } else {
@@ -522,7 +559,9 @@ impl WorkbenchModel {
                     .workspace
                     .active_file()
                     .map_or(Key::FileDetailsPreview, |id| {
-                        super::editing::status_label(state.workspace.edit_status(id))
+                        image_notice.unwrap_or_else(|| {
+                            super::editing::status_label(state.workspace.edit_status(id))
+                        })
                     }),
                 file_name: active.map(|doc| doc.name.clone()),
                 language: active.map(|doc| doc.language),
@@ -536,7 +575,10 @@ impl WorkbenchModel {
                 caret: state
                     .workspace
                     .active_file()
+                    .filter(|_| !image_view)
                     .map(|id| state.workspace.caret(id)),
+                image_view,
+                image_dimensions,
                 syntax: state
                     .workspace
                     .active_file()
@@ -559,7 +601,9 @@ impl WorkbenchModel {
                     .workspace
                     .active_file()
                     .map_or(Key::StatusPreview, |id| {
-                        super::editing::status_label(state.workspace.edit_status(id))
+                        image_notice.unwrap_or_else(|| {
+                            super::editing::status_label(state.workspace.edit_status(id))
+                        })
                     }),
                 save_error: state.workspace.active_file().is_some_and(|id| {
                     matches!(

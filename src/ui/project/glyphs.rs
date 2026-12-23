@@ -222,6 +222,15 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 painter.line_segment([cx + ray * 4.5, cx + ray * 6.25], stroke);
             }
         }
+        TreeItem::File(FileKind::Image) => {
+            super::super::icons::glyph(
+                &painter,
+                crate::presentation::Icon::Image,
+                canvas.center(),
+                16.,
+                palette.icon,
+            );
+        }
         TreeItem::File(FileKind::Text | FileKind::Other) => {
             line(
                 &[

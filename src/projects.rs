@@ -11,6 +11,7 @@ use crate::project_files::{ProjectTree, safe_open};
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
+mod images;
 mod recovery;
 mod repository;
 mod stored_path;

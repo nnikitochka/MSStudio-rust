@@ -407,7 +407,7 @@ impl Presentation {
         if self.project_busy() {
             return Effect::None;
         }
-        if self.workspace.has_preview(file) {
+        if self.workspace.has_preview(file) || self.workspace.image_tab(file).is_some() {
             let changed = self.workspace.open(file);
             return if self.set_focus(FocusTarget::Editor) || changed {
                 Effect::Changed

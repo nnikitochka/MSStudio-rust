@@ -7,13 +7,17 @@ use std::{
 };
 
 use eframe::egui::Context;
+use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
     Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository,
 };
 
 use crate::{
     presentation::{ProjectCompletion, ProjectOperation},
-    workspace::{LoadedDocument, PreviewText, SaveJob, SavePhase, SaveResult, Workspace},
+    workspace::{
+        LoadedDocument, LoadedFile, PreviewText, RestoredFile, SaveJob, SavePhase, SaveResult,
+        Workspace,
+    },
 };
 
 pub(crate) struct ProjectIo {
@@ -142,7 +146,7 @@ fn execute(
                 if let Some(state) = restore {
                     workspace.restore_incomplete =
                         workspace.restore_session(&project, &state, |file| {
-                            read_document(&project, recovery.as_ref().map_err(|error| *error), file)
+                            classify_file(&project, recovery.as_ref().map_err(|error| *error), file)
                         });
                 }
                 match recovery
@@ -191,17 +195,67 @@ fn execute(
         } => ProjectCompletion::ReadFile {
             project,
             id,
-            result: repository.and_then(|repo| {
-                read_document(
-                    &repo.open(&project)?,
-                    recovery.as_ref().map_err(|error| *error),
-                    &source,
-                )
-            }),
+            result: load_file(repository, recovery, project, &source),
+        },
+        ProjectOperation::LoadImage {
+            project,
+            id,
+            source,
+        } => ProjectCompletion::ImageLoaded {
+            project,
+            id,
+            result: load_file(repository, recovery, project, &source),
         },
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
         }
+    }
+}
+
+/// Проверяем сигнатуру только у явно открытого файла или сохранённой вкладки.
+/// Черновик текста сохраняет приоритет, даже если исходник заменили картинкой.
+fn classify_file(
+    project: &Project,
+    recovery: Result<&RecoveryRepository, ProjectError>,
+    source: &ProjectFileId,
+) -> Result<RestoredFile, ProjectError> {
+    if let Ok(Some(format)) = project.probe_image(source) {
+        if let Ok(store) = recovery {
+            // Если конкретный черновик нельзя прочитать, ошибка не должна
+            // незаметно уступить место картинке. В отсутствие всего хранилища
+            // всё ещё доступен безопасный просмотр изображения.
+            if let Some(draft) = store.recover(project, source, None)? {
+                return Ok(RestoredFile::Text(LoadedDocument::conflict(
+                    draft,
+                    source.relative_path(),
+                )));
+            }
+        }
+        return Ok(RestoredFile::Image(format));
+    }
+    read_document(project, recovery, source).map(RestoredFile::Text)
+}
+
+fn load_file(
+    repository: Result<ProjectRepository, ProjectError>,
+    recovery: Result<RecoveryRepository, ProjectError>,
+    project: msstudio::projects::ProjectId,
+    source: &ProjectFileId,
+) -> Result<LoadedFile, ImagePreviewError> {
+    let project = repository
+        .and_then(|repository| repository.open(&project))
+        .map_err(ImagePreviewError::Project)?;
+    let recovery = recovery.as_ref().map_err(|error| *error);
+    match classify_file(&project, recovery, source).map_err(ImagePreviewError::Project)? {
+        RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
+        RestoredFile::Image(_) => match project.read_image(source) {
+            Ok(image) => Ok(LoadedFile::Image(image)),
+            // Сигнатура BMP/GIF может встретиться и в текстовом файле;
+            // кроме того, файл мог измениться между проверкой и чтением.
+            Err(image_error) => read_document(&project, recovery, source)
+                .map(LoadedFile::Text)
+                .map_err(|_| image_error),
+        },
     }
 }
 
@@ -1334,6 +1388,144 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn image_tabs_release_pixels_and_restore_lazily_beside_text() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let png = include_bytes!("image_preview/fixtures/alpha.png");
+        let jpeg = include_bytes!("image_preview/fixtures/solid.jpg");
+        fs::write(root.join("texture"), png).unwrap();
+        fs::write(root.join("photo.jpg"), jpeg).unwrap();
+        fs::write(root.join("notes.png"), "BMобычный текст\n").unwrap();
+        fs::write(root.join("broken.png"), &png[..18]).unwrap();
+        let mut huge = png.to_vec();
+        huge[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        fs::write(root.join("huge.png"), &huge).unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let file = |state: &Presentation, name: &str| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::File(id) if row.label.as_ref() == name => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let texture = file(&state, "texture");
+        let photo = file(&state, "photo.jpg");
+        let notes = file(&state, "notes.png");
+        let broken = file(&state, "broken.png");
+        let huge = file(&state, "huge.png");
+        action(&mut state, &repo, Action::OpenFile(texture));
+        let model = state.model();
+        assert_eq!(model.status.image_dimensions, Some((3, 2)));
+        assert!(model.status.image_view && model.status.caret.is_none());
+        assert!(model.editor.document.is_none());
+        assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
+        let weak = std::sync::Arc::downgrade(model.editor.image.unwrap().data.as_ref().unwrap());
+        // Переход к JPEG освобождает RGBA предыдущей вкладки, саму вкладку оставляет.
+        action(&mut state, &repo, Action::OpenFile(photo));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(state.model().status.image_dimensions, Some((16, 16)));
+        action(&mut state, &repo, Action::OpenFile(notes));
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "BMобычный текст\n"
+        );
+        assert!(!state.model().status.image_view);
+        for id in [broken, huge] {
+            action(&mut state, &repo, Action::OpenFile(id));
+            assert_eq!(state.model().editor.tabs.len(), 3);
+            assert!(state.project_status().is_some());
+        }
+        action(&mut state, &repo, Action::OpenFile(texture));
+        assert!(state.model().editor.image.unwrap().data.is_none());
+        let effect = state.request_active_image();
+        complete(&mut state, &repo, effect);
+        assert_eq!(state.model().status.image_dimensions, Some((3, 2)));
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(state.session_snapshot(Default::default()));
+        complete(&mut restored, &repo, effect);
+        assert_eq!(restored.model().editor.tabs.len(), 3);
+        // Сессия содержит только идентификаторы вкладок, а не пиксели.
+        assert!(restored.model().editor.image.unwrap().data.is_none());
+        let effect = restored.request_active_image();
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::LoadImage { .. })
+        ));
+        complete(&mut restored, &repo, effect);
+        assert_eq!(restored.model().status.image_dimensions, Some((3, 2)));
+        let photo = file(&restored, "photo.jpg");
+        action(&mut restored, &repo, Action::OpenFile(photo));
+        let loading = restored.request_active_image();
+        assert!(matches!(
+            loading,
+            Effect::Project(ProjectOperation::LoadImage { .. })
+        ));
+        // Даже уже декодированный поздний ответ не восстанавливает закрытую вкладку.
+        action(&mut restored, &repo, Action::CloseFile(photo));
+        complete(&mut restored, &repo, loading);
+        assert!(
+            restored
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .all(|tab| tab.id != photo)
+        );
+        assert!(
+            restored
+                .next_save(std::time::Instant::now(), true)
+                .0
+                .is_none()
+        );
+        assert_eq!(fs::read(root.join("texture")).unwrap(), png);
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), jpeg);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_classification_keeps_pending_text_recovery_conflict() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let png = include_bytes!("image_preview/fixtures/alpha.png");
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&project_id, "root", &root).unwrap();
+        let source = ProjectFileId::new(project.roots()[0].id(), "notes".into());
+        fs::write(root.join("notes"), "original").unwrap();
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        recovery
+            .record_draft(&project, &source, "original", "unsaved text", None)
+            .unwrap();
+        fs::write(root.join("notes"), png).unwrap();
+        let result = load_file(Ok(repo), Ok(recovery), project_id, &source).unwrap();
+        let LoadedFile::Text(document) = result else {
+            panic!("lost the existing text draft")
+        };
+        assert_eq!(document.preview.text.as_ref(), "unsaved text");
+        assert_eq!(fs::read(root.join("notes")).unwrap(), png);
     }
 
     #[test]

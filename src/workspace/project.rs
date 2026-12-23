@@ -84,6 +84,16 @@ impl Workspace {
         Some(id)
     }
 
+    pub(super) fn restore_text_metadata(&mut self, id: FileId) {
+        let Some(meta) = self.files.get_mut(&id) else {
+            return;
+        };
+        if let Some(source) = meta.source.as_ref() {
+            let path = source.relative_path();
+            (meta.kind, meta.language) = text_presentation(DiskKind::from_path(path), path);
+        }
+    }
+
     fn allocate_id(&mut self) -> u32 {
         // Домен ограничивает число корней (16) и объём снимков (20k на корень).
         let id = self.next_id;
@@ -154,6 +164,13 @@ impl Workspace {
 }
 
 fn file_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str) {
+    if msstudio::image_preview::is_image_path(relative) {
+        return (FileKind::Image, "");
+    }
+    text_presentation(kind, relative)
+}
+
+fn text_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str) {
     match kind {
         DiskKind::Properties => (FileKind::Properties, "Properties"),
         DiskKind::Yaml => (FileKind::Yaml, "YAML"),

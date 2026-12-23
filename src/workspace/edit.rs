@@ -271,6 +271,8 @@ impl Workspace {
         self.edits.generation = self.edits.generation.wrapping_add(1);
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
+        self.images.remove(&id);
+        self.restore_text_metadata(id);
         true
     }
 
@@ -279,6 +281,10 @@ impl Workspace {
             .states
             .get(&id)
             .map_or(0, |state| state.bytes_extra(preview))
+    }
+
+    pub(super) fn forget_edit(&mut self, id: FileId) {
+        self.edits.states.remove(&id);
     }
 
     pub(super) fn retain_open_edits(&mut self) {

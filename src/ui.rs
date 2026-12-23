@@ -50,6 +50,7 @@ pub(crate) struct Studio {
     pending_edit_exit: Option<save::PendingExit>,
     close_permitted: bool,
     live_editor_widgets: Vec<eframe::egui::Id>,
+    image_texture: editor::image::ImageTextureCache,
 }
 
 impl Studio {
@@ -113,6 +114,7 @@ impl Studio {
             pending_edit_exit: None,
             close_permitted: false,
             live_editor_widgets: Vec::new(),
+            image_texture: Default::default(),
         }
     }
 
@@ -407,6 +409,8 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         self.poll_project(ui.ctx());
+        let effect = self.presentation.request_active_image();
+        self.apply_effect(ui.ctx(), effect);
         let can_open_search =
             self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
         if self.double_shift.detect(ui.ctx(), can_open_search) {
@@ -416,6 +420,8 @@ impl Studio {
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         self.release_editor_widgets(ui.ctx(), &model);
+        self.image_texture
+            .sync(ui.ctx(), model.editor.image.as_ref());
         let mut actions = Vec::new();
         if self.pending_edit_exit.is_some() {
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
@@ -542,6 +548,7 @@ impl Studio {
             .editor
             .tabs
             .iter()
+            .filter(|tab| tab.generation != 0)
             .map(|tab| editor::editable::widget_id(model.editor.epoch, tab.id, tab.generation))
             .collect();
         let active = model
