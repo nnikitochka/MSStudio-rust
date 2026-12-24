@@ -1,6 +1,7 @@
 //! Состояние рабочей области и обработка намерений пользователя.
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
+pub(crate) mod diagnostic;
 mod editing;
 mod panels;
 mod projects;
@@ -104,6 +105,12 @@ pub(crate) enum WindowAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum DiagnosticDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Action {
     Unavailable,
     TogglePanel(PanelId),
@@ -116,6 +123,7 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    NavigateDiagnostic(FileId, DiagnosticDirection),
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
     AddServerRoot,
@@ -580,6 +588,7 @@ impl Presentation {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
+            Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
             Action::SelectRoot(root) => {
                 if self.project_busy() {

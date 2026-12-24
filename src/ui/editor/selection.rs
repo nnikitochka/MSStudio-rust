@@ -45,6 +45,30 @@ pub(super) fn navigate(
                 navigated |= expand::step(document, &mut range, &mut trace, shrink);
                 scroll = 0.;
             }
+            keys::Command::Diagnostic(direction) => {
+                if eframe::egui::Popup::is_any_open(ui.ctx()) {
+                    continue;
+                }
+                let displayed_caret = trace.map_or(range.primary, expand::Expansion::anchor);
+                let caret = document
+                    .text
+                    .char_indices()
+                    .nth(displayed_caret.index.0)
+                    .map_or(document.text.len(), |(byte, _)| byte);
+                if let Some(byte) =
+                    crate::presentation::diagnostic::target_byte(document, caret, direction)
+                {
+                    if byte != caret {
+                        range =
+                            CCursorRange::one(CCursor::new(document.text[..byte].chars().count()));
+                        trace = None;
+                    }
+                    // Одна ошибка при повторном F2 остаётся выбранной точкой:
+                    // раскрываем её, но не теряем существующее выделение.
+                    navigated = true;
+                    scroll = 0.;
+                }
+            }
             keys::Command::Copy => super::editable::editing::copy(ui, galley.text(), range),
         }
     }

@@ -421,6 +421,20 @@ impl Studio {
         {
             scroll = scroll.scroll_offset(offset);
         }
+        if enabled && editor_active && !eframe::egui::Popup::is_any_open(ui.ctx()) {
+            ui.input_mut(|input| {
+                if input.focused {
+                    input.events.retain(|event| {
+                        if let Some(direction) = selection::keys::diagnostic_shortcut(event) {
+                            actions.push(Action::NavigateDiagnostic(active.id, direction));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            });
+        }
         child.spacing_mut().item_spacing.y = 0.;
         let output = scroll
             .content_margin(eframe::egui::Margin {

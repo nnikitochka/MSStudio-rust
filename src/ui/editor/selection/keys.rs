@@ -1,5 +1,5 @@
 //! Отличия клавиш навигации IDEA от стандартного TextEdit.
-use crate::workspace::word_char;
+use crate::{presentation::DiagnosticDirection, workspace::word_char};
 
 use eframe::egui::{
     Event, Galley, Key, Modifiers, Ui,
@@ -46,6 +46,7 @@ fn special(os: OperatingSystem, key: Key, mods: Modifiers) -> bool {
 pub(in crate::ui::editor) enum Command {
     Move(Key, Modifiers),
     Expand { shrink: bool },
+    Diagnostic(DiagnosticDirection),
     Copy,
 }
 
@@ -53,7 +54,29 @@ fn ctrl_w(event: &Event) -> bool {
     matches!(*event, Event::Key { key: Key::W, pressed: true, modifiers, .. } if modifiers.ctrl)
 }
 
+pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDirection> {
+    let Event::Key {
+        key: Key::F2,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    (!modifiers.alt && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd).then_some(
+        if modifiers.shift {
+            DiagnosticDirection::Previous
+        } else {
+            DiagnosticDirection::Next
+        },
+    )
+}
+
 pub(in crate::ui::editor) fn command(event: &Event) -> Option<Command> {
+    if let Some(direction) = diagnostic_shortcut(event) {
+        return Some(Command::Diagnostic(direction));
+    }
     if ctrl_w(event)
         && let Event::Key { modifiers, .. } = event
     {
@@ -116,7 +139,7 @@ pub(in crate::ui::editor) fn take(ui: &Ui, allow_navigation: bool) -> KeyPlan {
             .iter()
             .filter_map(command)
             .any(|command| match command {
-                Command::Expand { .. } => true,
+                Command::Expand { .. } | Command::Diagnostic(_) => true,
                 Command::Move(key, mods) => special(os, key, mods),
                 Command::Copy => false,
             }) {
@@ -127,7 +150,7 @@ pub(in crate::ui::editor) fn take(ui: &Ui, allow_navigation: bool) -> KeyPlan {
         let after = if suffix
             .iter()
             .filter_map(command)
-            .any(|command| matches!(command, Command::Expand { .. }))
+            .any(|command| matches!(command, Command::Expand { .. } | Command::Diagnostic(_)))
         {
             suffix.iter().filter_map(command).collect()
         } else {

@@ -15,6 +15,12 @@ pub(super) struct Expansion {
     range: CCursorRange,
 }
 
+impl Expansion {
+    pub(super) fn anchor(self) -> CCursor {
+        self.anchor
+    }
+}
+
 fn trace_id(widget: Id) -> Id {
     widget.with("editor-structural-selection")
 }
