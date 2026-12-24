@@ -141,14 +141,21 @@ fn selection_mesh(
                     0.
                 }
         };
-        (left < right).then(|| {
-            let min = origin + row.pos.to_vec2() + vec2(left, 0.);
-            Rect::from_min_size(min, vec2(right - left, row.height()))
-        })
+        let min = origin + row.pos.to_vec2() + vec2(left, 0.);
+        // Epaint округляет высоту строки отдельно от её позиции. На 125%
+        // bottom, вычисленный по height(), может не совпасть с началом
+        // следующей строки. Берём общий шов из позиций одной раскладки.
+        let bottom = galley
+            .rows
+            .get(index + 1)
+            .map_or_else(|| min.y + row.height(), |next| origin.y + next.pos.y);
+        (left < right && min.y < bottom)
+            .then(|| Rect::from_min_max(min, pos2(min.x + right - left, bottom)))
     };
     let first = galley
         .rows
-        .partition_point(|row| row.rect().bottom() + origin.y < clip.top());
+        .partition_point(|row| row.pos.y + origin.y <= clip.top())
+        .saturating_sub(1);
     let mut mesh = Mesh::default();
     for index in first.max(start.row)..=end.row {
         let Some(rect) = row_rect(index) else {
@@ -157,12 +164,8 @@ fn selection_mesh(
         if rect.top() > clip.bottom() {
             break;
         }
-        let above = index
-            .checked_sub(1)
-            .and_then(row_rect)
-            .filter(|above| (above.bottom() - rect.top()).abs() < EDGE_EPSILON);
-        let below =
-            row_rect(index + 1).filter(|below| (below.top() - rect.bottom()).abs() < EDGE_EPSILON);
+        let above = index.checked_sub(1).and_then(row_rect);
+        let below = row_rect(index + 1);
         let radius = rect.height() / 6.;
         let corners = Corners {
             upper_left: corner(rect.left(), above, true, radius, rect.width()),

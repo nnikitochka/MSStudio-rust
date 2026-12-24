@@ -75,7 +75,7 @@ impl Studio {
                 FontId::monospace(metrics::BODY_SIZE),
                 color(rgb),
             );
-            y += metrics::EDITOR_LINE_HEIGHT;
+            y += metrics::TERMINAL_LINE_HEIGHT;
         }
     }
 

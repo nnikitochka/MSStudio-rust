@@ -207,7 +207,9 @@ pub(crate) mod metrics {
     pub const TAB_HEIGHT: f32 = 28.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;
-    pub const EDITOR_LINE_HEIGHT: f32 = 19.;
+    // IDEA IU-262: ceil((ascent 14 + descent 4) × spacing 1,2) для Mono NL 13.
+    pub const EDITOR_LINE_HEIGHT: f32 = 22.;
+    pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.
     pub const EDITOR_CARET_WIDTH: f32 = 2.;
 }

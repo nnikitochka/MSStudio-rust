@@ -17,6 +17,7 @@ struct Editor {
     rect: Rect,
     document: EditorDocument,
     time: f64,
+    native_scale: f32,
 }
 
 impl Editor {
@@ -43,6 +44,7 @@ impl Editor {
                 reveal_caret: false,
             },
             time: 0.,
+            native_scale: 1.,
         }
     }
 
@@ -64,11 +66,17 @@ impl Editor {
             })
             .unwrap_or_default();
         events.insert(0, Event::ModifiersChanged(modifiers));
+        let mut viewports = RawInput::default().viewports;
+        viewports
+            .get_mut(&eframe::egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(self.native_scale);
         self.context.run_ui(
             RawInput {
                 screen_rect: Some(self.rect),
                 time: Some(self.time),
                 focused,
+                viewports,
                 events,
                 ..Default::default()
             },
@@ -570,4 +578,67 @@ fn narrow_idea_steps_keep_full_vertical_run_and_continuous_seam() {
     assert_eq!(right(24.), 19.);
     assert_eq!(right(25.), 18.25);
     assert_eq!(right(28.), 18.);
+}
+
+#[test]
+fn screenshot_selection_has_one_straight_left_join_and_an_isolated_newline() {
+    let source = "  plugin-profiling: false\n  connection-throttle: 4000\n  query-plugins: true\n  deprecated-verbose: default\n  shutdown-message: Server closed";
+    let anchor = source.find("\n  query-plugins").unwrap();
+    let end = source.find("\n  shutdown-message").unwrap();
+    let eps = 0.001;
+    for scale in [1., 1.2, 1.25, 1.375, 1.5, 2.] {
+        let mut editor = Editor::new(source);
+        editor.native_scale = scale;
+        editor.advance(vec![]);
+        editor.position(anchor, end);
+        let output = editor.advance(vec![]);
+        assert_eq!(editor.range().primary.index.0, anchor);
+        assert_eq!(editor.range().secondary.index.0, end);
+        let (text, mesh) = rendered(&output, source);
+        let mesh = mesh.expect("отрисовка выделения");
+        let [first, upper, lower] = [1, 2, 3].map(|i| &text.galley.rows[i]);
+        let y_seam = text.pos.y + lower.pos.y;
+        let y_upper = text.pos.y + upper.pos.y;
+        let line_height = lower.pos.y - upper.pos.y;
+        let radius = line_height / 6.;
+        let left = text.pos.x + upper.pos.x;
+        let opaque = color(ISLAND_DARK.editor.selection);
+        let feather = 0.5 / scale;
+        let x_at = |y: f32| {
+            mesh.vertices
+                .iter()
+                .filter(move |v| v.color == opaque && (v.pos.y - y).abs() < eps)
+                .map(|v| v.pos.x)
+        };
+        let left_at = |y| x_at(y).fold(f32::INFINITY, f32::min);
+        assert!(
+            (line_height - 22.).abs() <= feather + eps,
+            "высота строки по IDEA при {scale}"
+        );
+        let lower_radius = (text.galley.rows[4].pos.y - lower.pos.y) / 6.;
+        for y in [y_seam - radius / 4., y_seam, y_seam + lower_radius / 4.] {
+            assert!(
+                (left_at(y) - (left + feather)).abs() < eps,
+                "левый стык не скругляется с обеих сторон при {scale}"
+            );
+        }
+        assert!(
+            left_at(y_upper) > left + radius,
+            "верхний угол query-plugins остаётся внешним"
+        );
+        assert!(
+            left_at(text.pos.y + first.pos.y) > left + first.size.x,
+            "начальный LF остаётся отдельной узкой областью"
+        );
+        let upper_right = left + upper.size.x + first.glyphs[0].advance_width;
+        assert!(
+            x_at(y_seam).any(|x| (x - (upper_right + radius - feather)).abs() < eps),
+            "правый угол query-plugins расширяется к нижней строке при {scale}"
+        );
+        let lower_right = left + lower.size.x;
+        assert!(
+            x_at(y_seam).any(|x| (x - (lower_right - lower_radius - feather)).abs() < eps),
+            "правый угол deprecated-verbose остаётся внешним при {scale}"
+        );
+    }
 }
