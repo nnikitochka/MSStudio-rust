@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Galley, Painter, Pos2, Response, Shape, Stroke, pos2,
-    text::{CCursor, LayoutJob, TextFormat},
+    Painter, Pos2, Response, Shape, Stroke, pos2,
+    text::{LayoutJob, TextFormat},
 };
 use msstudio::{
     hocon::HoconHighlightKind, json::JsonHighlightKind, properties::PropertiesHighlightKind,
@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-use super::{Studio, color};
+use super::{Studio, color, viewport::VisualLine};
 
 fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) -> TextFormat {
     use YamlHighlightKind::*;
@@ -330,8 +330,7 @@ impl Studio {
         response: &Response,
         document: &PreviewText,
         index: usize,
-        visible: Range<usize>,
-        (galley, origin): (&Galley, Pos2),
+        (visual, origin): (&VisualLine, Pos2),
     ) -> bool {
         let Some(analysis) = document.analysis() else {
             return false;
@@ -342,6 +341,7 @@ impl Studio {
         }
         let row = response.rect;
         let rgb = color(self.palette.editor.error);
+        let visible = visual.range();
         let source = &document.text[visible.clone()];
         let y = row.bottom() - 2.;
         for diagnostic in errors {
@@ -353,8 +353,10 @@ impl Studio {
                 continue;
             };
             let position = |byte: usize| {
-                let column = source[..source.floor_char_boundary(byte)].chars().count();
-                origin.x + galley.pos_from_cursor(CCursor::new(column)).left()
+                origin.x
+                    + visual
+                        .local_x(visible.start + source.floor_char_boundary(byte))
+                        .unwrap_or(0.)
             };
             let left = position(range.start);
             let right = position(range.end).max(left + 5.);
@@ -403,6 +405,8 @@ pub(super) fn error_wave(
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::text::CCursor;
+
     use super::*;
     use crate::theme::ISLAND_DARK;
     use msstudio::{

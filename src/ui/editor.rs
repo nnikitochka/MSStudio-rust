@@ -5,7 +5,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     emath::GuiRounding,
     pos2,
-    text::{CCursor, LayoutJob, TextFormat},
+    text::{LayoutJob, TextFormat},
     vec2,
 };
 
@@ -19,13 +19,9 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     project::file_icon,
-    scroll::{self, IslandScrollArea},
+    scroll,
     widgets::{color, section, text, text_width},
 };
-
-// Для огромной однострочной конфигурации держим ограниченный фрагмент,
-// но после поиска он должен охватывать найденную колонку, а не только начало.
-const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 
 mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
@@ -38,30 +34,10 @@ mod indent_guides;
 pub(super) mod links;
 mod selection;
 mod syntax;
+mod viewport;
 use editable::EditorUpdate;
 pub(super) use selection::dnd::takes_escape as drag_takes_escape;
-
-fn display_start(column: usize) -> usize {
-    let index = column.saturating_sub(1);
-    if index >= MAX_VISIBLE_LINE_COLUMNS - msstudio::config_search::MAX_QUERY_CHARS {
-        index.saturating_sub(MAX_VISIBLE_LINE_COLUMNS / 2)
-    } else {
-        0
-    }
-}
-
-fn preview_slice(line: &str, start_column: usize) -> (&str, bool, usize) {
-    let start = line
-        .char_indices()
-        .nth(start_column)
-        .map_or(line.len(), |(byte, _)| byte);
-    let remaining = &line[start..];
-    let end = remaining
-        .char_indices()
-        .nth(MAX_VISIBLE_LINE_COLUMNS)
-        .map_or(remaining.len(), |(byte, _)| byte);
-    (&remaining[..end], end < remaining.len(), start)
-}
+use viewport::{Viewport, VisualLine};
 
 impl Studio {
     pub(super) fn editor(
@@ -372,28 +348,11 @@ impl Studio {
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
-        let gutter = gutter::Gutter::new(ui, rect, active.document.line_count(), &palette.editor);
-        let rect = gutter.content();
-        let text_inset = f32::from(gutter::TEXT_INSET);
+        let viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
+        let gutter = &viewport.gutter;
+        let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
-        let (mut child, mut scroll) = scroll::section(
-            ui,
-            "editor-preview",
-            owner,
-            rect,
-            Layout::top_down(Align::Min),
-            ScrollArea::both().auto_shrink([false, false]),
-            saved_offset,
-        );
-        let cell_width = ui
-            .painter()
-            .layout_no_wrap(
-                "M".into(),
-                FontId::monospace(metrics::BODY_SIZE),
-                color(palette.editor.text),
-            )
-            .size()
-            .x;
+        let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
         let brace_paint = if editor_active && enabled && ui.input(|input| input.focused) {
             brace_paint::BracePaint::new(&active.document, active.caret, &palette.editor)
         } else {
@@ -410,27 +369,16 @@ impl Studio {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
             let (line, column) = active.caret;
-            let y = ((line.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
-                - rect.height() * 0.4)
-                .max(0.);
-            let start = display_start(column);
-            let (source, _, byte) = preview_slice(active.document.line(line - 1), start);
-            let offset = active.document.line_range(line - 1).start + byte;
-            let galley = ui.painter().layout_job(document_layout(
+            let visual = VisualLine::layout(
+                ui.painter(),
                 &active.document,
-                source,
-                offset,
+                line - 1,
+                Some(column),
                 &palette.editor,
                 active.epoch == 0,
-            ));
-            let x = (text_inset
-                + if start == 0 { 0. } else { cell_width + 4. }
-                + galley
-                    .pos_from_cursor(CCursor::new(column.saturating_sub(1) - start))
-                    .left()
-                - rect.width() * 0.4)
-                .max(0.);
-            scroll = scroll.scroll_offset(vec2(x, y));
+            );
+            let x = visual.caret_x(column, cell_width).unwrap_or(0.);
+            scroll = scroll.scroll_offset(viewport.reveal_offset(line - 1, x));
             actions.push(Action::CaretRevealHandled(active.id));
         } else if active.restore_scroll
             && let Some(offset) = saved_offset
@@ -451,209 +399,126 @@ impl Studio {
                 }
             });
         }
-        child.spacing_mut().item_spacing.y = 0.;
-        let output = scroll
-            .content_margin(eframe::egui::Margin {
-                left: 0,
-                right: 0,
-                top: 6,
-                bottom: 0,
-            })
-            .show_island_rows(
-                &mut child,
-                metrics::EDITOR_LINE_HEIGHT,
-                active.document.line_count(),
-                |content, rows| {
-                    gutter.forward_wheel(ui, content);
-                    // Максимальная ширина оценивается по индексу, а шейпинг шрифта
-                    // выполняется только для строк текущего viewport.
-                    let visible_columns = active
-                        .document
-                        .max_line_columns()
-                        .min(MAX_VISIBLE_LINE_COLUMNS);
-                    content.set_min_width(text_inset + cell_width * visible_columns as f32 + 8.);
-                    for index in rows {
-                        let full = active.document.line(index);
-                        let (line, column) = active.caret;
-                        let start_column = if index + 1 == line {
-                            display_start(column)
-                        } else {
-                            0
-                        };
-                        let (source, clipped_right, byte) = preview_slice(full, start_column);
-                        let offset = active.document.line_range(index).start + byte;
-                        let galley = content.painter().layout_job(document_layout(
-                            &active.document,
-                            source,
-                            offset,
-                            &palette.editor,
-                            active.epoch == 0,
-                        ));
-                        let left_skip = if start_column == 0 {
-                            0.
-                        } else {
-                            cell_width + 4.
-                        };
-                        let inset = text_inset + left_skip;
-                        let width = content.available_width().max(inset + galley.size().x + 8.);
-                        let (row, response) = content.allocate_exact_size(
-                            vec2(width, metrics::EDITOR_LINE_HEIGHT),
-                            Sense::click(),
-                        );
-                        let painter = content.painter();
-                        let active_row = editor_active
-                            && content.input(|input| input.focused)
-                            && index + 1 == line;
-                        if active_row {
-                            painter.rect_filled(row, 0, color(palette.editor.current_line));
-                            gutter.highlight(row);
-                        }
-                        gutter.number(index + 1, row.center().y, active_row);
-                        let number_response = ui.interact(
-                            gutter.hit_rect(row),
-                            owner.with(("preview-line-number", index)),
-                            Sense::click(),
-                        );
-                        let origin = row.left_center() + vec2(inset, -galley.size().y * 0.5);
-                        if let Some(guides) = &guide_paint
-                            && start_column == 0
-                        {
-                            let mut shapes = Vec::new();
-                            guides.row(
-                                index,
-                                row.with_min_x(origin.x),
-                                painter.clip_rect(),
-                                &mut shapes,
-                            );
-                            painter.extend(shapes);
-                        }
-                        let find_link = |position| {
-                            links::hit(
-                                &galley,
-                                offset,
-                                active.document.links(),
-                                origin,
-                                painter.clip_rect(),
-                                position,
-                            )
-                        };
-                        if enabled
-                            && response.hovered()
-                            && let Some(position) = response.hover_pos()
-                            && let Some(hit) = find_link(position)
-                        {
-                            links::underline(painter, hit.rect, color(palette.editor.link));
-                            if authoritative {
-                                ui.ctx()
-                                    .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
-                            }
-                        }
-                        let primary_clicked =
-                            response.clicked_by(eframe::egui::PointerButton::Primary);
-                        if authoritative
-                            && (response.is_pointer_button_down_on() || primary_clicked)
-                            && let Some((position, _)) = gesture.press
-                            && let Some(hit) = find_link(position)
-                        {
-                            links::remember_press(
-                                ui.ctx(),
-                                owner,
-                                active.document.text.clone(),
-                                hit.range,
-                                None,
-                                active.caret,
-                            );
-                        }
-                        let opened = authoritative
-                            && primary_clicked
-                            && gesture
-                                .release
-                                .and_then(|(position, _)| find_link(position))
-                                .is_some_and(|hit| {
-                                    links::matching_press(
-                                        ui.ctx(),
-                                        owner,
-                                        &active.document.text,
-                                        hit.range,
-                                    )
-                                    .is_some()
-                                        && links::open(ui.ctx(), &active.document.text, hit.range)
-                                });
-                        if number_response.clicked() {
-                            actions.push(Action::SetCaret(active.id, index + 1, 1));
-                        } else if response.clicked() && !opened {
-                            let col = response.interact_pointer_pos().map_or(1, |position| {
-                                if source.is_empty() || position.x < origin.x {
-                                    1
-                                } else {
-                                    galley.cursor_from_pos(position - origin).index.0 + 1
-                                }
-                            });
-                            actions.push(Action::SetCaret(
-                                active.id,
-                                index + 1,
-                                start_column + col,
-                            ));
-                        }
-                        if start_column != 0 {
-                            painter.text(
-                                pos2(origin.x - 4., row.center().y),
-                                Align2::RIGHT_CENTER,
-                                "…",
-                                FontId::monospace(metrics::BODY_SIZE),
-                                color(palette.editor.comment),
-                            );
-                        }
-                        if clipped_right {
-                            painter.text(
-                                pos2(origin.x + galley.size().x + 4., row.center().y),
-                                Align2::LEFT_CENTER,
-                                "…",
-                                FontId::monospace(metrics::BODY_SIZE),
-                                color(palette.editor.comment),
-                            );
-                        }
-                        painter.galley(origin, galley.clone(), color(palette.editor.text));
-                        if let Some(braces) = &brace_paint {
-                            braces.preview_row(
-                                painter,
-                                &galley,
-                                origin,
-                                offset..offset + source.len(),
-                                row,
-                            );
-                        }
-                        if index + 1 == line
-                            && editor_active
-                            && column > start_column
-                            && column - start_column <= source.chars().count() + 1
-                        {
-                            let x = if source.is_empty() {
-                                origin.x
-                            } else {
-                                origin.x
-                                    + galley
-                                        .pos_from_cursor(CCursor::new(column - start_column - 1))
-                                        .left()
-                            };
-                            painter.line_segment(
-                                [pos2(x, row.top() + 2.), pos2(x, row.bottom() - 2.)],
-                                Stroke::new(1., color(palette.accent)),
-                            );
-                        }
-                        if self.syntax_diagnostics(
-                            painter,
-                            &response.union(number_response),
-                            &active.document,
-                            index,
-                            offset..offset + source.len(),
-                            (&galley, origin),
-                        ) {
-                            gutter.diagnostic(row.center().y);
-                        }
+        let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
+            let (line, column) = active.caret;
+            for index in rows {
+                let visual = VisualLine::layout(
+                    content.painter(),
+                    &active.document,
+                    index,
+                    (index + 1 == line).then_some(column),
+                    &palette.editor,
+                    active.epoch == 0,
+                );
+                let range = visual.range();
+                let galley = &visual.galley;
+                let width = content.available_width().max(visual.width(cell_width));
+                let (row, response) = content
+                    .allocate_exact_size(vec2(width, metrics::EDITOR_LINE_HEIGHT), Sense::click());
+                let painter = content.painter();
+                let active_row =
+                    editor_active && content.input(|input| input.focused) && index + 1 == line;
+                if active_row {
+                    painter.rect_filled(row, 0, color(palette.editor.current_line));
+                    gutter.highlight(row);
+                }
+                gutter.number(index + 1, row.center().y, active_row);
+                let number_response = ui.interact(
+                    gutter.hit_rect(row),
+                    owner.with(("preview-line-number", index)),
+                    Sense::click(),
+                );
+                let origin = visual.origin(row, cell_width);
+                if let Some(guides) = &guide_paint
+                    && visual.first_fragment()
+                {
+                    let mut shapes = Vec::new();
+                    guides.row(
+                        index,
+                        row.with_min_x(origin.x),
+                        painter.clip_rect(),
+                        &mut shapes,
+                    );
+                    painter.extend(shapes);
+                }
+                let find_link = |position| {
+                    links::hit(
+                        galley,
+                        range.start,
+                        active.document.links(),
+                        origin,
+                        painter.clip_rect(),
+                        position,
+                    )
+                };
+                if enabled
+                    && response.hovered()
+                    && let Some(position) = response.hover_pos()
+                    && let Some(hit) = find_link(position)
+                {
+                    links::underline(painter, hit.rect, color(palette.editor.link));
+                    if authoritative {
+                        ui.ctx()
+                            .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
                     }
-                },
-            );
+                }
+                let primary_clicked = response.clicked_by(eframe::egui::PointerButton::Primary);
+                if authoritative
+                    && (response.is_pointer_button_down_on() || primary_clicked)
+                    && let Some((position, _)) = gesture.press
+                    && let Some(hit) = find_link(position)
+                {
+                    links::remember_press(
+                        ui.ctx(),
+                        owner,
+                        active.document.text.clone(),
+                        hit.range,
+                        None,
+                        active.caret,
+                    );
+                }
+                let opened = authoritative
+                    && primary_clicked
+                    && gesture
+                        .release
+                        .and_then(|(position, _)| find_link(position))
+                        .is_some_and(|hit| {
+                            links::matching_press(ui.ctx(), owner, &active.document.text, hit.range)
+                                .is_some()
+                                && links::open(ui.ctx(), &active.document.text, hit.range)
+                        });
+                if number_response.clicked() {
+                    actions.push(Action::SetCaret(active.id, index + 1, 1));
+                } else if response.clicked() && !opened {
+                    let (_, column) =
+                        visual.hit(response.interact_pointer_pos().unwrap_or(origin), origin);
+                    actions.push(Action::SetCaret(active.id, index + 1, column));
+                }
+                visual.paint(painter, origin, row, &palette.editor);
+                if let Some(braces) = &brace_paint {
+                    braces.preview_row(painter, galley, origin, range.clone(), row);
+                }
+                if index + 1 == line
+                    && editor_active
+                    && let Some(local_x) = visual.caret_x(column, cell_width)
+                {
+                    let x = row.left() + local_x;
+                    painter.line_segment(
+                        [pos2(x, row.top() + 2.), pos2(x, row.bottom() - 2.)],
+                        Stroke::new(1., color(palette.accent)),
+                    );
+                }
+                if self.syntax_diagnostics(
+                    painter,
+                    &response.union(number_response),
+                    &active.document,
+                    index,
+                    (&visual, origin),
+                ) {
+                    gutter.diagnostic(row.center().y);
+                }
+            }
+        });
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }
@@ -810,8 +675,10 @@ mod tests {
             workspace::{FileId, TextEncoding},
         };
         use eframe::egui::{
-            Context, Event, Modifiers, OutputCommand, RawInput, UiBuilder, scroll_area::State,
-            text::CCursorRange, text_edit::TextEditState,
+            Context, Event, Modifiers, OutputCommand, RawInput, UiBuilder,
+            scroll_area::State,
+            text::{CCursor, CCursorRange},
+            text_edit::TextEditState,
         };
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
@@ -1280,20 +1147,5 @@ mod tests {
         assert_eq!(job.text, source);
         assert_eq!(job.sections.len(), 1);
         assert_eq!(job.sections[0].format.color, color(palette.text));
-    }
-
-    #[test]
-    fn search_jump_keeps_a_match_far_into_a_long_unicode_line_visible() {
-        let line = format!("{}needle{}", "Ж".repeat(20_000), "я".repeat(20_000));
-        let column = 20_001;
-        let start = display_start(column);
-        let (source, clipped_right, byte_start) = preview_slice(&line, start);
-        assert_eq!(byte_start, start * "Ж".len());
-        assert!(start > 0 && clipped_right);
-        assert_eq!(source.chars().count(), MAX_VISIBLE_LINE_COLUMNS);
-        let relative = column - 1 - start;
-        let byte = source.char_indices().nth(relative).unwrap().0;
-        assert!(source[byte..].starts_with("needle"));
-        assert_eq!(display_start(31), 0);
     }
 }

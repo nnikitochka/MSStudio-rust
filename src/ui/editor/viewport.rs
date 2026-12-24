@@ -1,0 +1,396 @@
+//! Общая геометрия виртуальной текстовой поверхности. Только текущие
+//! строки проходят раскладку; входной документ остаётся заимствованным.
+
+use std::{ops::Range, sync::Arc};
+
+use eframe::egui::{
+    Align, Align2, FontId, Galley, Id, Layout, Margin, Painter, Pos2, Rect, ScrollArea, Ui, Vec2,
+    pos2, scroll_area::ScrollAreaOutput, text::CCursor, vec2,
+};
+
+use crate::{
+    theme::{EditorPalette, metrics},
+    workspace::PreviewText,
+};
+
+use super::{color, document_layout, gutter, scroll, scroll::IslandScrollArea};
+
+/// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
+const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
+const END_PADDING: f32 = 8.;
+
+pub(super) struct Viewport {
+    pub(super) gutter: gutter::Gutter,
+    pub(super) cell_width: f32,
+}
+
+impl Viewport {
+    pub(super) fn new(ui: &Ui, rect: Rect, line_count: usize, palette: &EditorPalette) -> Self {
+        let gutter = gutter::Gutter::new(ui, rect, line_count, palette);
+        let cell_width = ui
+            .painter()
+            .layout_no_wrap(
+                "M".into(),
+                FontId::monospace(metrics::BODY_SIZE),
+                color(palette.text),
+            )
+            .size()
+            .x;
+        Self { gutter, cell_width }
+    }
+
+    pub(super) fn scroller(
+        &self,
+        ui: &mut Ui,
+        role: &'static str,
+        owner: Id,
+        saved_offset: Option<Vec2>,
+    ) -> (Ui, ScrollArea) {
+        scroll::section(
+            ui,
+            role,
+            owner,
+            self.gutter.content(),
+            Layout::top_down(Align::Min),
+            ScrollArea::both().auto_shrink([false, false]),
+            saved_offset,
+        )
+    }
+
+    pub(super) fn show(
+        &self,
+        parent: &Ui,
+        child: &mut Ui,
+        area: ScrollArea,
+        document: &PreviewText,
+        draw_rows: impl FnOnce(&mut Ui, Range<usize>),
+    ) -> ScrollAreaOutput<()> {
+        child.spacing_mut().item_spacing.y = 0.;
+        area.content_margin(Margin {
+            left: 0,
+            right: 0,
+            top: 6,
+            bottom: 0,
+        })
+        .show_island_rows(
+            child,
+            metrics::EDITOR_LINE_HEIGHT,
+            document.line_count(),
+            |ui, rows| {
+                self.gutter.forward_wheel(parent, ui);
+                // Стартовая ширина по индексу документа, без раскладки
+                // невидимых строк. Видимый ряд может расширить её.
+                let columns = document.max_line_columns().min(MAX_VISIBLE_LINE_COLUMNS);
+                ui.set_min_width(text_inset() + self.cell_width * columns as f32 + END_PADDING);
+                draw_rows(ui, rows);
+            },
+        )
+    }
+
+    pub(super) fn reveal_offset(&self, line: usize, visual_x: f32) -> Vec2 {
+        let rect = self.gutter.content();
+        vec2(
+            (visual_x - rect.width() * 0.4).max(0.),
+            (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).max(0.),
+        )
+    }
+}
+
+fn text_inset() -> f32 {
+    f32::from(gutter::TEXT_INSET)
+}
+
+/// Раскладка одной логической строки или окна внутри неё. Галлея —
+/// визуализация, но все адреса в API остаются байтами исходного документа.
+pub(super) struct VisualLine {
+    pub(super) galley: Arc<Galley>,
+    offset: usize,
+    first_column: usize,
+    clipped_right: bool,
+}
+
+impl VisualLine {
+    pub(super) fn layout(
+        painter: &Painter,
+        document: &PreviewText,
+        line: usize,
+        focus_column: Option<usize>,
+        palette: &EditorPalette,
+        demo: bool,
+    ) -> Self {
+        let range = document.line_range(line);
+        let first_column = focus_column.map_or(0, window_start);
+        let (source, clipped_right, byte) = window(&document.text[range.clone()], first_column);
+        let offset = range.start + byte;
+        let galley = painter.layout_job(document_layout(document, source, offset, palette, demo));
+        Self {
+            galley,
+            offset,
+            first_column,
+            clipped_right,
+        }
+    }
+
+    pub(super) fn range(&self) -> Range<usize> {
+        self.offset..self.offset + self.galley.text().len()
+    }
+
+    pub(super) fn first_fragment(&self) -> bool {
+        self.first_column == 0
+    }
+
+    fn inset(&self, cell_width: f32) -> f32 {
+        text_inset()
+            + if self.first_fragment() {
+                0.
+            } else {
+                cell_width + 4.
+            }
+    }
+
+    pub(super) fn width(&self, cell_width: f32) -> f32 {
+        self.inset(cell_width) + self.galley.size().x + END_PADDING
+    }
+
+    pub(super) fn origin(&self, row: Rect, cell_width: f32) -> Pos2 {
+        row.left_center() + vec2(self.inset(cell_width), -self.galley.size().y * 0.5)
+    }
+
+    /// Относительный X по реальным позициям глифов, не по средней ширине.
+    /// Координаты вне окна (или внутри UTF-8 символа) не подменяют конец строки.
+    pub(super) fn local_x(&self, byte: usize) -> Option<f32> {
+        let source = self.galley.text();
+        let byte = byte.checked_sub(self.offset)?;
+        if !source.is_char_boundary(byte) {
+            return None;
+        }
+        let cursor = CCursor::new(source[..byte].chars().count());
+        Some(self.galley.pos_from_cursor(cursor).left())
+    }
+
+    /// Координата для прежнего 1-based caret представления в Workspace.
+    pub(super) fn caret_x(&self, column: usize, cell_width: f32) -> Option<f32> {
+        let index = column.checked_sub(self.first_column + 1)?;
+        byte_at_index(self.galley.text(), index)?;
+        Some(self.inset(cell_width) + self.galley.pos_from_cursor(CCursor::new(index)).left())
+    }
+
+    /// Ближайшая вставочная позиция в показанном фрагменте. За краем
+    /// возвращается граница *окна*, не скрытый конец логической строки.
+    /// Результат: абсолютный байт и 1-based колонка старого Workspace.
+    pub(super) fn hit(&self, pointer: Pos2, origin: Pos2) -> (usize, usize) {
+        let source = self.galley.text();
+        let index = if source.is_empty() || pointer.x < origin.x {
+            0
+        } else {
+            self.galley.cursor_from_pos(pointer - origin).index.0
+        };
+        let (byte, index) = byte_at_index(source, index).map_or_else(
+            || (source.len(), source.chars().count()),
+            |byte| (byte, index),
+        );
+        (self.offset + byte, self.first_column + index + 1)
+    }
+
+    pub(super) fn paint(
+        &self,
+        painter: &Painter,
+        origin: Pos2,
+        row: Rect,
+        palette: &EditorPalette,
+    ) {
+        let ellipsis = |x, align| {
+            painter.text(
+                pos2(x, row.center().y),
+                align,
+                "…",
+                FontId::monospace(metrics::BODY_SIZE),
+                color(palette.comment),
+            );
+        };
+        if !self.first_fragment() {
+            ellipsis(origin.x - 4., Align2::RIGHT_CENTER);
+        }
+        if self.clipped_right {
+            ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
+        }
+        painter.galley(origin, self.galley.clone(), color(palette.text));
+    }
+}
+
+fn byte_at_index(source: &str, index: usize) -> Option<usize> {
+    source
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(source.len()))
+        .nth(index)
+}
+
+fn window_start(column: usize) -> usize {
+    let index = column.saturating_sub(1);
+    if index >= MAX_VISIBLE_LINE_COLUMNS - msstudio::config_search::MAX_QUERY_CHARS {
+        index.saturating_sub(MAX_VISIBLE_LINE_COLUMNS / 2)
+    } else {
+        0
+    }
+}
+
+fn window(line: &str, start_column: usize) -> (&str, bool, usize) {
+    let start = byte_at_index(line, start_column).unwrap_or(line.len());
+    let remaining = &line[start..];
+    let end = byte_at_index(remaining, MAX_VISIBLE_LINE_COLUMNS).unwrap_or(remaining.len());
+    (&remaining[..end], end < remaining.len(), start)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use eframe::egui::{Context, RawInput, Sense, ViewportId};
+
+    use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
+
+    use super::*;
+
+    fn frame(scale: f32, draw: impl FnMut(&mut Ui)) {
+        let context = Context::default();
+        let _studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(580., 340.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        context.run_ui(input, draw).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn shaped_coordinates_are_absolute_bytes_even_with_tabs_and_fallback() {
+        let document = PreviewText::for_path(
+            "# Заголовок\r\nemoji: Ж\t🚀!\r\n".into(),
+            Path::new("test.yml"),
+        );
+        let palette = &ISLAND_DARK.editor;
+        for scale in [1., 1.25, 1.75] {
+            frame(scale, |ui| {
+                let row = Rect::from_min_size(pos2(19.2, 73.6), vec2(220., 22.));
+                let visual = VisualLine::layout(ui.painter(), &document, 1, None, palette, false);
+                let origin = visual.origin(row, 8.);
+                assert_eq!(&document.text[visual.range()], "emoji: Ж\t🚀!");
+                for (column, expected) in document
+                    .line(1)
+                    .char_indices()
+                    .map(|(byte, _)| byte)
+                    .chain(std::iter::once(document.line(1).len()))
+                    .enumerate()
+                {
+                    let byte = visual.range().start + expected;
+                    let x = visual.local_x(byte).unwrap();
+                    assert_eq!(
+                        visual.hit(pos2(origin.x + x, row.center().y), origin),
+                        (byte, column + 1)
+                    );
+                    assert_eq!(visual.caret_x(column + 1, 8.), Some(x + text_inset()));
+                }
+                let russian = document.text.find("Ж").unwrap();
+                assert!(visual.local_x(russian + 1).is_none());
+                let tab = document.text.find('\t').unwrap();
+                assert!(
+                    visual.local_x(tab + 1).unwrap() - visual.local_x(tab).unwrap()
+                        > visual.local_x(tab).unwrap() - visual.local_x(russian).unwrap()
+                );
+                let last = VisualLine::layout(ui.painter(), &document, 2, None, palette, false);
+                let eof = document.text.len();
+                assert_eq!(last.range(), eof..eof);
+                assert_eq!(last.hit(pos2(123., 80.), origin), (eof, 1));
+                assert_eq!(last.local_x(eof), Some(0.));
+                assert_eq!(last.local_x(eof - 1), None);
+            });
+        }
+    }
+
+    #[test]
+    fn search_jump_keeps_a_match_far_into_a_long_unicode_line_visible() {
+        let line = format!("{}needle{}", "Ж".repeat(20_000), "я".repeat(20_000));
+        let document = PreviewText::for_path(format!("# test\n{line}\n"), Path::new("test.txt"));
+        let target_column = 20_001;
+        let window_column = window_start(target_column);
+        frame(1.25, |ui| {
+            let visual = VisualLine::layout(
+                ui.painter(),
+                &document,
+                1,
+                Some(target_column),
+                &ISLAND_DARK.editor,
+                false,
+            );
+            let range = visual.range();
+            let origin = pos2(-819.2, 60.8);
+            let y = origin.y + visual.galley.size().y * 0.5;
+            assert_eq!(
+                range.start,
+                document.line_range(1).start + window_column * "Ж".len()
+            );
+            assert!(!visual.first_fragment() && visual.clipped_right);
+            assert_eq!(
+                visual.galley.text().chars().count(),
+                MAX_VISIBLE_LINE_COLUMNS
+            );
+            let target = document.text.find("needle").unwrap();
+            let x = visual.local_x(target).unwrap();
+            assert_eq!(
+                visual.hit(pos2(origin.x + x, y), origin),
+                (target, target_column)
+            );
+            assert_eq!(visual.hit(pos2(origin.x - 100., y), origin).0, range.start);
+            assert_eq!(
+                visual
+                    .hit(pos2(origin.x + visual.galley.size().x + 100., y), origin)
+                    .0,
+                range.end
+            );
+            assert!(range.end < document.line_range(1).end);
+            assert!(visual.local_x(document.line_range(1).end).is_none());
+            assert!(visual.caret_x(target_column, 8.).is_some());
+        });
+        assert_eq!(window_start(31), 0);
+    }
+
+    #[test]
+    fn viewport_layout_visits_only_visible_rows_at_a_distant_scroll_offset() {
+        let source = format!("# {}\n", "аб".repeat(128)) + &"small: true\n".repeat(30_000);
+        let document = PreviewText::for_path(source, Path::new("test.txt"));
+        let range_start = 26_000;
+        frame(1.25, |ui| {
+            let rect = ui.max_rect().shrink(4.);
+            let viewport = Viewport::new(ui, rect, document.line_count(), &ISLAND_DARK.editor);
+            let gutter = viewport.gutter.hit_rect(rect);
+            let offset = vec2(195., range_start as f32 * metrics::EDITOR_LINE_HEIGHT);
+            let (mut child, area) =
+                viewport.scroller(ui, "test-viewport", Id::unique("large"), None);
+            let output = viewport.show(
+                ui,
+                &mut child,
+                area.scroll_offset(offset),
+                &document,
+                |row_ui, rows| {
+                    assert!(rows.start.abs_diff(range_start) <= 1, "{rows:?}");
+                    assert!(rows.len() < 30, "{rows:?}");
+                    assert!(row_ui.clip_rect().left() >= gutter.right());
+                    for _ in rows {
+                        row_ui.allocate_exact_size(
+                            vec2(800., metrics::EDITOR_LINE_HEIGHT),
+                            Sense::hover(),
+                        );
+                    }
+                },
+            );
+            assert!(output.state.clamped_offset().x > 0.);
+            assert!(output.state.clamped_offset().y > 500_000.);
+            assert_eq!(viewport.gutter.hit_rect(rect), gutter);
+        });
+    }
+}
