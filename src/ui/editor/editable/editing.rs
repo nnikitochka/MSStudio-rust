@@ -22,6 +22,25 @@ impl Commands {
         self.0.is_empty()
     }
 
+    pub fn push_selected_replace(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: String,
+        selection: std::ops::Range<usize>,
+    ) {
+        self.0.insert(
+            0,
+            Command::Replace(Edit {
+                range,
+                text,
+                selection: Selection {
+                    head: selection.start,
+                    anchor: selection.end,
+                },
+            }),
+        );
+    }
+
     pub fn push_replace(&mut self, range: std::ops::Range<usize>, text: String) {
         self.0
             .insert(0, Command::Replace(Edit::replace(range, text)));

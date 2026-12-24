@@ -165,7 +165,8 @@ impl Studio {
         if eframe::egui::Popup::is_any_open(context) {
             return;
         }
-        let editor_escape = editor::find::takes_escape(context, &model.editor);
+        let editor_escape = editor::find::takes_escape(context, &model.editor)
+            || editor::drag_takes_escape(context, &model.editor);
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {

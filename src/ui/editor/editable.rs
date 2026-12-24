@@ -47,6 +47,7 @@ pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
     selection::pointer::release(data, id);
+    selection::dnd::release(data, id);
     selection::expand::release(data, id);
     find::release(data, id);
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-text", id));
@@ -54,6 +55,8 @@ pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
 }
 
 pub(crate) fn release_composition(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
+    // Не продолжаем drag после смены вкладки/блокировки редактора.
+    selection::dnd::release(data, id);
     editing::pairs::release(data, id);
     let ime_id = id.with("ime-preview");
     if let Some(composition) = data.get_temp::<Composition>(ime_id) {
@@ -227,6 +230,12 @@ impl Studio {
     ) -> Option<EditorUpdate> {
         let id = widget_id(active.epoch, active.id, active.generation);
         let enabled = ui.is_enabled();
+        selection::dnd::prepare(
+            ui,
+            id,
+            active,
+            enabled && active.editable && editor_active && !composition_active(ui.ctx(), active),
+        );
         let (rect, mut search) = find::render(
             ui,
             rect,
@@ -390,6 +399,23 @@ impl Studio {
         } else {
             None
         };
+        let mut drop_queued = false;
+        if let Some(drop) = selection::dnd::take_drop(
+            ui,
+            id,
+            active,
+            enabled
+                && receives_input
+                && buffer.mutable
+                && previous.is_none()
+                && preedit.is_none()
+                && search_edit_end.is_none()
+                && !search.rejected,
+            state.cursor.char_range(),
+        ) {
+            editing_keys.push_selected_replace(drop.range, drop.text, drop.selection);
+            drop_queued = true;
+        }
         let keys = if enabled
             && (receives_input
                 || ui.input(|input| {
@@ -565,12 +591,20 @@ impl Studio {
             if changed {
                 edit.response.mark_changed();
             }
+            let drag = selection::dnd::observe(
+                ui,
+                &mut edit,
+                active,
+                state.cursor.char_range(),
+                commands_before,
+                enabled && buffer.mutable && previous.is_none() && preedit.is_none(),
+            );
             let clear_anchor = edit.response.changed()
                 || composing
                 || active.reveal_caret
                 || edit.response.is_pointer_button_down_on()
                 || edit.response.clicked();
-            if enabled && clear_anchor {
+            if enabled && clear_anchor && !drag.owned {
                 ui.ctx()
                     .data_mut(|data| selection::expand::release(data, id));
             }
@@ -596,7 +630,7 @@ impl Studio {
             } else {
                 navigated
             };
-            let pointer_enabled = enabled && previous.is_none() && preedit.is_none();
+            let pointer_enabled = enabled && previous.is_none() && preedit.is_none() && !drag.owned;
             let gutter_caret = if pointer_enabled {
                 selection::pointer::select_gutter(ui, &mut edit, &gutter_click, commands_before)
             } else {
@@ -759,7 +793,8 @@ impl Studio {
                         .pointer
                         .button_pressed(eframe::egui::PointerButton::Primary)
                 });
-            let ordinary_caret = has_focus && !composing;
+            selection::dnd::paint(ui, &edit, drag, color(self.palette.editor.caret));
+            let ordinary_caret = has_focus && !composing && !drag.dragging();
             caret::paint(
                 ui,
                 id,
@@ -950,7 +985,7 @@ impl Studio {
             return Some(EditorUpdate::Rejected(Key::EditorDocumentLimit));
         }
         if let Some(reason) = buffer.rejected {
-            if search_edit_end.is_some() {
+            if search_edit_end.is_some() || drop_queued {
                 // Проверка отклоняет весь атомарный edit до касания буфера.
                 return Some(EditorUpdate::Rejected(reason));
             }

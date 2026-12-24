@@ -1,5 +1,6 @@
 //! Визуальный слой выделения редактора. TextEdit по-прежнему обрабатывает
 //! мышь, клавиатуру, буфер обмена, IME и историю; заменяется только его фигура текста.
+pub(super) mod dnd;
 pub(super) mod expand;
 pub(super) mod keys;
 pub(super) mod pointer;

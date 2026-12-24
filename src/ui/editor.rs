@@ -37,6 +37,7 @@ pub(super) mod links;
 mod selection;
 mod syntax;
 use editable::EditorUpdate;
+pub(super) use selection::dnd::takes_escape as drag_takes_escape;
 
 fn display_start(column: usize) -> usize {
     let index = column.saturating_sub(1);

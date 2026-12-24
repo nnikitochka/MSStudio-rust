@@ -1,5 +1,6 @@
 use super::*;
 mod diagnostic;
+mod dnd;
 use crate::{
     localization::Localization,
     presentation::EditorDocument,

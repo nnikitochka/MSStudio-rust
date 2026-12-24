@@ -19,6 +19,17 @@ pub(in crate::ui::editor) fn release(data: &mut eframe::egui::util::IdTypeMap, i
     data.remove::<Gesture>(id.with("editor-line-selection"));
 }
 
+pub(super) fn recent_double_click(ui: &Ui, widget: Id, pos: Pos2) -> bool {
+    let old = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<Gesture>(widget.with("editor-line-selection")));
+    let time = ui.input(|input| input.time);
+    matches!(old, Some(Gesture::DoubleClick { at, time: previous }) if ui.ctx().options(|options| {
+        time - previous < options.input_options.max_double_click_delay
+            && at.distance(pos) < options.input_options.max_click_dist
+    }))
+}
+
 fn row_range(galley: &Galley, origin: Pos2, at: Pos2) -> CCursorRange {
     let pointer = galley.cursor_from_pos(at - origin + vec2(galley.rect.left(), 0.));
     let start = galley.cursor_begin_of_row(&pointer);
@@ -102,6 +113,12 @@ pub(in crate::ui::editor) fn select(
         let range = (!edit.response.changed() && ui.clip_rect().contains(at))
             .then(|| number_range(&edit.galley, edit.galley_pos, at, document))
             .flatten()?;
+        // Если DnD-кандидат на предыдущем press сохранял выделение,
+        // TextEdit может считать этот диапазон уже отправленным в PRIMARY.
+        // Явный двойной щелчок по числу снова подтверждает весь литерал.
+        if released && edit.state.cursor.char_range() == Some(range) {
+            settle(ui, edit, commands_before, range);
+        }
         return Some(set_range(ui, edit, commands_before, released, range));
     }
     let pos = edit.response.interact_pointer_pos();
