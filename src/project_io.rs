@@ -141,7 +141,7 @@ fn execute(
         }
         ProjectOperation::Open { id, restore } => {
             ProjectCompletion::Opened(repository.and_then(|repo| {
-                let project = repo.refresh_server_cores(repo.open(&id)?, None);
+                let project = repo.refresh_server_artifacts(repo.open(&id)?, None);
                 let mut workspace = scan_project(&project);
                 if let Some(state) = restore {
                     workspace.restore_incomplete =
@@ -185,7 +185,7 @@ fn execute(
                 .last()
                 .ok_or(ProjectError::RootNotFound)?
                 .id();
-            let project = repo.refresh_server_cores(project, Some(root_id));
+            let project = repo.refresh_server_artifacts(project, Some(root_id));
             let root = project
                 .roots()
                 .last()
@@ -422,6 +422,7 @@ mod tests {
         complete(state, repo, effect);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn opening_and_adding_roots_detects_and_persists_core_metadata() {
         use msstudio::projects::{CoreDetection, ServerCoreKind};
@@ -454,6 +455,15 @@ mod tests {
         zip.write_all(b"test class").unwrap();
         drop(zip.finish().unwrap());
 
+        let plugins = root.join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        let mut zip = ZipWriter::new(File::create(plugins.join("renamed.jar")).unwrap());
+        zip.start_file("plugin.yml", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"name: DummyPlugin\nversion: '1.0'\nmain: demo.Plugin\n")
+            .unwrap();
+        drop(zip.finish().unwrap());
+
         let op = ProjectOperation::Open { id, restore: None };
         let ProjectCompletion::Opened(Ok((project, _))) =
             execute(Ok(repo.clone()), recovery.clone(), op)
@@ -464,7 +474,13 @@ mod tests {
             matches!(project.roots()[0].core(), Some(CoreDetection::Detected { core })
             if core.kind == ServerCoreKind::Vanilla)
         );
-        assert_eq!(repo.open(&id).unwrap(), project);
+        assert!(repo.open(&id).unwrap().roots()[0].artifacts().is_none());
+        let artifacts = project.roots()[0].artifacts().unwrap();
+        assert!(artifacts.plugins_complete());
+        assert_eq!(artifacts.plugins()[0].manifests[0].name, "DummyPlugin");
+        let store = fs::read_to_string(root.join(".msstudio/artifacts.json")).unwrap();
+        assert!(store.contains("vanilla") && store.contains("DummyPlugin"));
+        assert!(!store.contains(&*root.to_string_lossy()));
         let op = ProjectOperation::AddRoot {
             project: id,
             name: "proxy".to_owned(),
@@ -480,7 +496,8 @@ mod tests {
             project.roots()[0].core(),
             Some(CoreDetection::Detected { .. })
         ));
-        assert_eq!(repo.open(&id).unwrap(), project);
+        assert!(repo.open(&id).unwrap().roots()[0].artifacts().is_none());
+        assert_eq!(project.roots()[0].artifacts(), Some(artifacts));
         fs::remove_file(jar_path).unwrap();
     }
 
@@ -1122,6 +1139,27 @@ mod tests {
         assert!(!target.exists());
     }
 
+    fn assert_build_files(root: &std::path::Path, files: &[&str]) {
+        let names = |path: &std::path::Path| {
+            let mut names: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let mut expected = files.to_vec();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            expected.push(".msstudio");
+            assert_eq!(
+                names(&root.join(".msstudio")),
+                ["artifacts.json", "artifacts.lock"]
+            );
+        }
+        expected.sort_unstable();
+        assert_eq!(names(root), expected);
+    }
+
     #[test]
     fn yaml_preview_cache_is_bound_to_the_loaded_text_and_restores_fresh_analysis() {
         let sandbox = Sandbox::new();
@@ -1228,7 +1266,15 @@ mod tests {
             fs::read_to_string(root.join("broken.yaml")).unwrap(),
             broken
         );
-        assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+        assert_build_files(
+            &root,
+            &[
+                "good.YML",
+                "broken.yaml",
+                "server.properties",
+                "server.json5",
+            ],
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1944,7 +1990,7 @@ mod tests {
             fs::read_to_string(game.join("server.properties")).unwrap(),
             "port=25565\n"
         );
-        assert_eq!(fs::read_dir(&game).unwrap().count(), 2);
+        assert_build_files(&game, &["server.properties", "plugin.jar"]);
 
         // Пропавший каталог не прячет остальные сборки.
         fs::remove_dir_all(&proxy).unwrap();

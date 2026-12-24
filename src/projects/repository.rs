@@ -2,14 +2,15 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::local_metadata;
 
 use super::{
-    CoreDetection, MAX_ROOTS, Project, ProjectError, ProjectId, ServerRoot, ServerRootId,
-    safe_open, server_core,
+    MAX_ROOTS, Project, ProjectError, ProjectId, ServerRoot, ServerRootId, safe_open,
+    server_artifacts,
 };
 
 const CATALOG_FILE: &str = "projects.json";
@@ -132,66 +133,30 @@ impl ProjectRepository {
                 id: ServerRootId(next_id(id)?),
                 name: name.into(),
                 path,
-                core: None,
+                legacy_core: None,
+                artifacts: None,
             });
             Ok(project.clone())
         })
     }
 
-    /// Передаётся снимок проекта из этой операции открытия. Тяжёлый JAR I/O
-    /// не под блокировкой каталога; запись не может перетереть новый снимок
-    /// другого экземпляра MS Studio или изменить привязку корня.
-    pub fn refresh_server_cores(
+    /// Явное открытие проверяет все сборки. При добавлении JAR читаются
+    /// только у новой сборки, у остальных восстанавливается готовый снимок.
+    /// Каталог проектов, чтение текстов и смена вкладок кэш не затрагивают.
+    pub fn refresh_server_artifacts(
         &self,
         mut project: Project,
         only: Option<ServerRootId>,
     ) -> Project {
-        let mut previous = Vec::new();
         for root in &mut project.roots {
-            if only.is_some_and(|id| id != root.id) {
-                continue;
+            root.legacy_core = None;
+            if only.is_none_or(|id| id == root.id) {
+                root.artifacts = Some(Arc::new(server_artifacts::refresh(&root.path)));
+            } else if root.artifacts.is_none() {
+                root.artifacts = server_artifacts::cached(&root.path).map(Arc::new);
             }
-            let detection = server_core::detect(&root.path);
-            if root.core.as_ref() != Some(&detection) {
-                previous.push((root.id, root.core.replace(detection)));
-            }
-        }
-        // Невозможность записать необязательные метаданные не закрывает
-        // файлы для чтения; рабочий снимок всё равно содержит свежий результат.
-        if !previous.is_empty() {
-            let _ = self.persist_server_cores(&project, &previous);
         }
         project
-    }
-
-    fn persist_server_cores(
-        &self,
-        scanned: &Project,
-        previous: &[(ServerRootId, Option<CoreDetection>)],
-    ) -> Result<(), ProjectError> {
-        let _lock = local_metadata::write_lock(&self.storage, LOCK_FILE).map_err(metadata_error)?;
-        let mut catalog = self.load_locked()?;
-        let current = catalog
-            .projects
-            .iter_mut()
-            .find(|entry| entry.id == scanned.id)
-            .ok_or(ProjectError::ProjectNotFound)?;
-        let mut changed = false;
-        for (root_id, expected) in previous {
-            let root = scanned.root(root_id)?;
-            if let Some(target) = current.roots.iter_mut().find(|entry| entry.id == *root_id)
-                && target.path == root.path
-                && target.core == *expected
-                && target.core != root.core
-            {
-                target.core = root.core.clone();
-                changed = true;
-            }
-        }
-        if changed {
-            self.save(&catalog)?;
-        }
-        Ok(())
     }
 
     fn load(&self) -> Result<Catalog, ProjectError> {
@@ -316,7 +281,7 @@ impl Catalog {
                         .path
                         .components()
                         .any(|part| matches!(part, Component::ParentDir))
-                    || root.core.as_ref().is_some_and(|core| !core.valid())
+                    || root.legacy_core.as_ref().is_some_and(|core| !core.valid())
                     || !paths.insert(&root.path)
                 {
                     return Err(ProjectError::InvalidMetadata);
@@ -341,33 +306,4 @@ fn same_name(a: &str, b: &str) -> bool {
 
 fn next_id(id: u64) -> Result<u64, ProjectError> {
     id.checked_add(1).ok_or(ProjectError::IdExhausted)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::projects::tests::TestArea;
-
-    #[test]
-    fn stale_core_scan_cannot_overwrite_a_newer_result_or_rebound_path() {
-        let area = TestArea::new();
-        let repo = area.repo();
-        let root = area.dir("game");
-        let project = repo.create("test").unwrap();
-        let initial = repo.add_root(&project.id(), "game", &root).unwrap();
-        let root_id = initial.roots()[0].id();
-        let latest = repo.refresh_server_cores(initial.clone(), None);
-        assert_eq!(latest.roots()[0].core(), Some(&CoreDetection::Unknown));
-
-        let mut stale = initial;
-        stale.roots[0].core = Some(CoreDetection::Incomplete);
-        repo.persist_server_cores(&stale, &[(root_id, None)])
-            .unwrap();
-        assert_eq!(repo.open(&latest.id()).unwrap(), latest);
-
-        stale.roots[0].path = area.dir("other");
-        repo.persist_server_cores(&stale, &[(root_id, Some(CoreDetection::Unknown))])
-            .unwrap();
-        assert_eq!(repo.open(&latest.id()).unwrap(), latest);
-    }
 }

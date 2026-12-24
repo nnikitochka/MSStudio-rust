@@ -9,6 +9,8 @@ pub(crate) mod safe_open;
 #[cfg(test)]
 mod tests;
 
+use crate::projects::BUILD_CACHE_DIR;
+
 use directory::{Directory, EntryKind};
 
 /// Перечисляет только интересующие обычные файлы непосредственно в
@@ -19,16 +21,44 @@ pub(crate) fn registered_root_files(
     max_matches: usize,
     matches: impl Fn(&Path) -> bool,
 ) -> io::Result<Vec<PathBuf>> {
-    let mut directory = Directory::open_registered_root(root)?;
+    registered_directory_files(root, None, max_entries, max_matches, matches)
+}
+
+/// Также умеет проверить один явный каталог внутри корня. Отсутствие каталога
+/// не ошибка; ссылка, недоступная папка или обычный файл вместо него — ошибка.
+pub(crate) fn registered_directory_files(
+    root: &Path,
+    child: Option<&OsStr>,
+    max_entries: usize,
+    max_matches: usize,
+    matches: impl Fn(&Path) -> bool,
+) -> io::Result<Vec<PathBuf>> {
+    let root_dir = Directory::open_registered_root(root)?;
+    let mut directory = match child {
+        None => root_dir,
+        Some(name) => {
+            let path = Path::new(name);
+            if !safe_open::valid_relative_path(path) || path.components().count() != 1 {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            match root_dir.open_child(name) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
+        }
+    };
     let mut paths = Vec::new();
-    for index in 0..=max_entries {
-        let Some(entry) = directory.next_entry() else {
-            return Ok(paths);
-        };
+    let mut visited = 0;
+    while let Some(entry) = directory.next_entry() {
         let entry = entry?;
-        if index == max_entries {
+        if child.is_none() && entry.name == BUILD_CACHE_DIR {
+            continue;
+        }
+        if visited == max_entries {
             return Err(io::Error::from(io::ErrorKind::FileTooLarge));
         }
+        visited += 1;
         let path = PathBuf::from(entry.name);
         if matches!(entry.kind, EntryKind::File) && matches(&path) {
             if paths.len() == max_matches {
@@ -37,7 +67,7 @@ pub(crate) fn registered_root_files(
             paths.push(path);
         }
     }
-    unreachable!("проверка бюджета возвращает результат на последней итерации")
+    Ok(paths)
 }
 
 #[derive(Debug)]
@@ -240,6 +270,13 @@ impl Scan {
             let Some(entry) = directory.next_entry() else {
                 break;
             };
+            if depth == 0
+                && entry.as_ref().is_ok_and(|entry| {
+                    matches!(entry.kind, EntryKind::Directory) && entry.name == BUILD_CACHE_DIR
+                })
+            {
+                continue;
+            }
             if self.visited == self.limits.entries {
                 self.report(parent, ScanIssueKind::EntryLimit);
                 self.stopped = true;

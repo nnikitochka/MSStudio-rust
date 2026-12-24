@@ -286,8 +286,9 @@ fn rejects_symlinked_jar_and_replaced_registered_root() {
     assert_eq!(detect(&root), CoreDetection::Incomplete);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn serializes_per_root_revalidates_replaced_jar_and_keeps_catalog_when_unchanged() {
+fn caches_per_root_revalidates_replaced_jar_and_does_not_change_catalog() {
     let area = TestArea::new();
     let repo = area.repo();
     let root = area.dir("root");
@@ -299,32 +300,34 @@ fn serializes_per_root_revalidates_replaced_jar_and_keeps_catalog_when_unchanged
     assert!(repo.open(&id).unwrap().roots()[0].core().is_none());
 
     simple_jar(&path, "net.minecraft.server.Main", "");
-    let project = repo.refresh_server_cores(project, Some(root_id));
     let catalog = repo.storage_path().join("projects.json");
-    assert_eq!(repo.open(&id).unwrap(), project);
-    let stored = fs::read(&catalog).unwrap();
+    let original_catalog = fs::read(&catalog).unwrap();
+    let project = repo.refresh_server_artifacts(project, Some(root_id));
+    let cache = root.join(".msstudio/artifacts.json");
+    let stored = fs::read(&cache).unwrap();
+    assert_eq!(fs::read(&catalog).unwrap(), original_catalog);
     assert!(
         std::str::from_utf8(&stored)
             .unwrap()
             .contains("\"kind\": \"vanilla\"")
     );
 
-    let marker = File::open(&catalog).unwrap();
+    let marker = File::open(&cache).unwrap();
     let before = marker.metadata().unwrap().modified().unwrap();
-    let project = repo.refresh_server_cores(project, None);
-    assert_eq!(fs::read(&catalog).unwrap(), stored);
-    assert_eq!(fs::metadata(&catalog).unwrap().modified().unwrap(), before);
+    let project = repo.refresh_server_artifacts(project, None);
+    assert_eq!(fs::read(&cache).unwrap(), stored);
+    assert_eq!(fs::metadata(&cache).unwrap().modified().unwrap(), before);
 
     simple_jar(&path, "com.velocitypowered.proxy.Velocity", "");
-    let project = repo.refresh_server_cores(project, None);
+    let project = repo.refresh_server_artifacts(project, None);
     let detected = project.roots()[0].core();
     assert!(
         matches!(detected, Some(CoreDetection::Detected { core }) if core.kind == ServerCoreKind::Velocity)
     );
-    assert_eq!(repo.open(&id).unwrap(), project);
+    assert_eq!(fs::read(&catalog).unwrap(), original_catalog);
 
     fs::remove_file(path).unwrap();
-    let project = repo.refresh_server_cores(project, None);
+    let project = repo.refresh_server_artifacts(project, None);
     assert_eq!(project.roots()[0].core(), Some(&CoreDetection::Unknown));
-    assert_eq!(repo.open(&id).unwrap(), project);
+    assert_eq!(fs::read(&catalog).unwrap(), original_catalog);
 }

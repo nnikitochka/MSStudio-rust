@@ -12,8 +12,8 @@ mod signatures;
 #[cfg(test)]
 mod tests;
 
-const MAX_ROOT_ENTRIES: usize = 2048;
-const MAX_JARS: usize = 16;
+pub(super) const MAX_ROOT_ENTRIES: usize = 2048;
+pub(super) const MAX_JARS: usize = 16;
 const MAX_ROOT_READ: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 160;
 
@@ -100,7 +100,7 @@ fn clean_text(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
-fn is_jar(path: &Path) -> bool {
+pub(super) fn is_jar(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
 }

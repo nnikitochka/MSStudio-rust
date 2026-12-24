@@ -420,9 +420,12 @@ impl Presentation {
                 self.maximized_panel = None;
                 self.focus = FocusTarget::Panel(PanelId::Project);
             }
-            ProjectCompletion::Added(Ok((project, root, tree))) => {
+            ProjectCompletion::Added(Ok((mut project, root, tree))) => {
                 if self.workspace.project_id() != Some(project.id()) {
                     return Effect::None;
+                }
+                if let Some(previous) = &session.active {
+                    project.retain_artifact_snapshots(previous);
                 }
                 let previous_partial = self.workspace.partial_roots();
                 self.workspace.append_root(&root, tree.as_ref(), true);

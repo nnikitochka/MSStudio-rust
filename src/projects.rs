@@ -3,25 +3,36 @@
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::project_files::{ProjectTree, safe_open};
 
+mod artifact_stamp;
+mod artifact_zip;
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
 mod images;
 mod recovery;
 mod repository;
+mod server_artifacts;
 mod server_core;
+mod server_plugins;
 mod stored_path;
 #[cfg(test)]
 mod tests;
 
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
+pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
+pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
+pub use server_plugins::{
+    PluginDependency, PluginFileState, PluginLoadOrder, PluginLoadPhase, PluginManifest,
+    PluginPlatform,
+};
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_ROOTS: usize = 16;
@@ -76,8 +87,12 @@ pub struct ServerRoot {
     name: String,
     #[serde(with = "stored_path")]
     path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    core: Option<CoreDetection>,
+    // Читается для совместимости со старым каталогом; данные инспекции
+    // теперь сохраняются вместе, внутри самой переносимой сборки.
+    #[serde(default, rename = "core", skip_serializing)]
+    legacy_core: Option<CoreDetection>,
+    #[serde(skip)]
+    artifacts: Option<Arc<BuildArtifacts>>,
 }
 
 impl ServerRoot {
@@ -94,7 +109,12 @@ impl ServerRoot {
     }
 
     pub fn core(&self) -> Option<&CoreDetection> {
-        self.core.as_ref()
+        self.artifacts().map(BuildArtifacts::core)
+    }
+
+    /// Снимок последней проверки; простой список проектов не запускает её.
+    pub fn artifacts(&self) -> Option<&BuildArtifacts> {
+        self.artifacts.as_deref()
     }
 }
 
@@ -117,6 +137,23 @@ impl Project {
 
     pub fn roots(&self) -> &[ServerRoot] {
         &self.roots
+    }
+
+    /// Не сбрасывать результаты неподвижных сборок при добавлении корня,
+    /// если их диск был доступен только на чтение и мы не создали кэш.
+    pub fn retain_artifact_snapshots(&mut self, previous: &Self) {
+        if self.id != previous.id {
+            return;
+        }
+        for root in &mut self.roots {
+            if let Some(old) = previous
+                .roots
+                .iter()
+                .find(|old| old.id == root.id && old.path == root.path && old.artifacts.is_some())
+            {
+                root.artifacts.clone_from(&old.artifacts);
+            }
+        }
     }
 
     pub fn scan_root(&self, id: &ServerRootId) -> Result<ProjectTree, ProjectError> {
