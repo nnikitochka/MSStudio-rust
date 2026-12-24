@@ -32,6 +32,7 @@ pub(super) mod find;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
+mod keyboard_commands;
 pub(super) mod links;
 mod selection;
 mod syntax;

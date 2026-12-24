@@ -3,7 +3,7 @@
 use super::line_start;
 use crate::workspace::SyntaxFormat;
 
-pub(in crate::ui::editor::editable::editing) struct Context {
+pub(crate) struct Context {
     pub quote: Option<Quote>,
     pub block: bool,
     pub comment: bool,
@@ -16,11 +16,7 @@ impl Context {
     }
 }
 
-pub(in crate::ui::editor::editable::editing) fn caret(
-    source: &str,
-    at: usize,
-    format: SyntaxFormat,
-) -> Context {
+pub(crate) fn caret(source: &str, at: usize, format: SyntaxFormat) -> Context {
     let line = line_start(source, at);
     let mut guard = LiteralGuard::new(format);
     for previous in source[..line].split_inclusive('\n') {
@@ -65,7 +61,7 @@ fn yaml_plain_continuation(source: &str, line: usize, at: usize) -> bool {
 
 /// Проверяется, что именно отслеживаемое закрытие соответствует открывающему,
 /// несмотря на вставленный пользователем текст внутри пары.
-pub(in crate::ui::editor::editable::editing) fn matching_braces(
+pub(crate) fn matching_braces(
     source: &str,
     open: usize,
     close: usize,
@@ -129,7 +125,7 @@ pub(super) struct LiteralGuard {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::ui::editor::editable::editing) struct Quote {
+pub(crate) struct Quote {
     pub byte: u8,
     pub triple: bool,
 }

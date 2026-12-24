@@ -5,37 +5,19 @@ use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 
 mod comment;
 mod enter;
-pub(super) mod lexical;
+pub(crate) mod lexical;
 
-/// Позиции в UTF-8. Активный край не теряется при обратном выделении.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Selection {
-    pub head: usize,
-    pub anchor: usize,
-}
+pub(crate) use msstudio::editor_engine::Selection;
 
-impl Selection {
-    pub fn caret(byte: usize) -> Self {
-        Self {
-            head: byte,
-            anchor: byte,
-        }
-    }
-
-    pub fn sorted(self) -> Range<usize> {
-        self.head.min(self.anchor)..self.head.max(self.anchor)
-    }
-
-    fn map(self, mut map: impl FnMut(usize) -> usize) -> Self {
-        Self {
-            head: map(self.head),
-            anchor: map(self.anchor),
-        }
+fn map_selection(selection: Selection, mut map: impl FnMut(usize) -> usize) -> Selection {
+    Selection {
+        head: map(selection.head),
+        anchor: map(selection.anchor),
     }
 }
 
 #[derive(Debug)]
-pub(super) struct Edit {
+pub(crate) struct Edit {
     pub range: Range<usize>,
     pub text: String,
     pub selection: Selection,
@@ -53,7 +35,7 @@ impl Edit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Indent,
     Unindent,
     Enter,
@@ -65,7 +47,32 @@ pub(super) enum Operation {
 }
 
 impl Operation {
-    pub fn edit(
+    /// Один и тот же план для обоих редакторов. Результат описывает замену
+    /// в исходных байтах UTF-8 и направленное выделение после неё.
+    pub fn plan(
+        self,
+        text: &str,
+        selection: Selection,
+        format: Option<SyntaxFormat>,
+        analyzed: Option<(&str, &SyntaxAnalysis)>,
+    ) -> Option<Edit> {
+        if !text.is_char_boundary(selection.anchor) || !text.is_char_boundary(selection.head) {
+            return None;
+        }
+        let yaml_marker = self == Self::Enter
+            && format == Some(SyntaxFormat::Yaml)
+            && yaml_sequence_marker(text, selection.range().start, analyzed);
+        let analysis = if self == Self::ToggleComment {
+            analyzed
+                .filter(|(source, _)| std::ptr::eq(*source, text) || *source == text)
+                .map(|(_, analysis)| analysis)
+        } else {
+            None
+        };
+        self.edit(text, selection, format, yaml_marker, analysis)
+    }
+
+    fn edit(
         self,
         text: &str,
         selection: Selection,
@@ -77,7 +84,7 @@ impl Operation {
             Some(SyntaxFormat::Yaml | SyntaxFormat::Json | SyntaxFormat::Hocon) => 2,
             _ => 4,
         };
-        let range = selection.sorted();
+        let range = selection.range();
         match self {
             Self::Indent
                 if range.is_empty() || {
@@ -135,8 +142,52 @@ impl Operation {
     }
 }
 
-pub(super) fn copy_range(text: &str, selection: Selection) -> Range<usize> {
-    let range = selection.sorted();
+/// Как в IDEA, при пустом выделении копируем физическую строку,
+/// добавляя LF даже в последней строке файла без перевода строки.
+pub(crate) fn copy_text(text: &str, selection: Selection) -> Option<String> {
+    let range = copy_range(text, selection);
+    if range.is_empty() {
+        return None;
+    }
+    let mut copied = text[range].to_owned();
+    if selection.anchor == selection.head && !copied.ends_with('\n') {
+        copied.push('\n');
+    }
+    Some(copied)
+}
+
+fn yaml_sequence_marker(
+    source: &str,
+    at: usize,
+    analyzed: Option<(&str, &SyntaxAnalysis)>,
+) -> bool {
+    use msstudio::yaml::YamlHighlightKind;
+    let Some((analyzed_source, SyntaxAnalysis::Yaml(analysis))) = analyzed else {
+        return false;
+    };
+    let row = source[..at].rfind('\n').map_or(0, |lf| lf + 1);
+    let Some(relative) = source[row..at]
+        .bytes()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+    else {
+        return false;
+    };
+    let marker = row + relative;
+    if source.as_bytes()[marker] != b'-'
+        || analyzed_source.as_bytes().get(..=marker) != source.as_bytes().get(..=marker)
+    {
+        return false;
+    }
+    let index = analysis
+        .highlights
+        .partition_point(|token| token.range.end <= marker);
+    analysis.highlights.get(index).is_some_and(|token| {
+        token.range == (marker..marker + 1) && token.kind == YamlHighlightKind::Punctuation
+    })
+}
+
+fn copy_range(text: &str, selection: Selection) -> Range<usize> {
+    let range = selection.range();
     if range.is_empty() {
         line_range(text, range)
     } else {
@@ -183,7 +234,7 @@ fn visual_column(text: &str, tab_size: usize) -> usize {
 }
 
 fn indent_lines(text: &str, selection: Selection, width: usize, add: bool) -> Option<Edit> {
-    let lines = line_range(text, selection.sorted());
+    let lines = line_range(text, selection.range());
     if lines.is_empty() {
         return None;
     }
@@ -202,7 +253,7 @@ fn indent_lines(text: &str, selection: Selection, width: usize, add: bool) -> Op
             " ".repeat(column.saturating_sub(width))
         };
         let map = |byte: usize| {
-            if byte == offset && !selection.sorted().is_empty() {
+            if byte == offset && !selection.range().is_empty() {
                 lines.start + result.len()
             } else if byte < offset + prefix {
                 lines.start + result.len() + (byte - offset).min(indent.len())
@@ -240,12 +291,12 @@ fn indent_lines(text: &str, selection: Selection, width: usize, add: bool) -> Op
 }
 
 fn duplicate(text: &str, selection: Selection) -> Edit {
-    let range = selection.sorted();
+    let range = selection.range();
     if !range.is_empty() {
         return Edit {
             range: range.end..range.end,
             text: text[range.clone()].to_owned(),
-            selection: selection.map(|pos| pos + range.len()),
+            selection: map_selection(selection, |pos| pos + range.len()),
         };
     }
     let lines = line_range(text, range);
@@ -264,7 +315,7 @@ fn duplicate(text: &str, selection: Selection) -> Edit {
 }
 
 fn move_lines(text: &str, selection: Selection, down: bool) -> Option<Edit> {
-    let current = line_range(text, selection.sorted());
+    let current = line_range(text, selection.range());
     let adjacent = if down {
         (current.end < text.len()).then(|| line_range(text, current.end..current.end))?
     } else {
@@ -299,6 +350,6 @@ fn move_lines(text: &str, selection: Selection, down: bool) -> Option<Edit> {
     Some(Edit {
         range: left.start..right.end,
         text: replacement,
-        selection: selection.map(map),
+        selection: map_selection(selection, map),
     })
 }

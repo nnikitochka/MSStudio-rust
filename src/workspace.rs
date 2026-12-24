@@ -13,6 +13,7 @@ mod cache;
 #[cfg(test)]
 mod demo;
 mod edit;
+pub(crate) mod editor_commands;
 pub(crate) use edit::experimental::{
     EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
 };

@@ -23,7 +23,7 @@ pub(super) fn toggle(
         ) => format,
         _ => return None,
     };
-    let selected = selection.sorted();
+    let selected = selection.range();
     let lines = line_range(source, selected.clone());
     if multiline_span(analysis, source, &lines) {
         return None;

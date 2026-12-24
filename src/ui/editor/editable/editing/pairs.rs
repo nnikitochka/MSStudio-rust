@@ -1,6 +1,6 @@
 //! Умные пары принадлежат конкретному виджету и подтверждённому снимку текста.
 //! Никакие имеющиеся в файле скобки не считаются автоматически созданными.
-use super::document::{Edit, Selection, lexical};
+use crate::workspace::editor_commands::{Edit, Selection, lexical};
 use crate::workspace::{PreviewText, SyntaxAnalysis, SyntaxFormat, TextSource, word_char};
 use eframe::egui::{Context, Id, util::IdTypeMap};
 use msstudio::{
@@ -116,7 +116,7 @@ impl Pairs {
         text: String,
         document: &PreviewText,
     ) -> Typed {
-        let range = selection.sorted();
+        let range = selection.range();
         let fallback = |text| Typed::edit(Edit::replace(range.clone(), text));
         let Some(format) = document.syntax_format() else {
             return fallback(text);
@@ -214,7 +214,7 @@ impl Pairs {
         selection: Selection,
         format: Option<SyntaxFormat>,
     ) -> Option<Edit> {
-        let range = selection.sorted();
+        let range = selection.range();
         if !range.is_empty() {
             return Some(Edit::replace(range, String::new()));
         }

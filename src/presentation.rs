@@ -8,6 +8,7 @@ mod projects;
 mod search;
 mod session;
 
+pub(crate) use crate::workspace::editor_commands::Operation as EditorOperation;
 pub(crate) use crate::workspace::{
     EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
 };

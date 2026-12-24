@@ -1,6 +1,5 @@
 //! Небольшой адаптер IDEA-команд к нативному TextEdit. Обычный ввод,
 //! IME, мышь, undo/redo и доступность остаются в штатном виджете.
-mod document;
 pub(super) mod pairs;
 
 use eframe::egui::{
@@ -11,8 +10,10 @@ use eframe::egui::{
 };
 
 use super::{EditorBuffer, selection};
-use crate::workspace::{PreviewText, SyntaxFormat};
-use document::{Edit, Operation, Selection};
+use crate::workspace::{
+    PreviewText, SyntaxFormat,
+    editor_commands::{self as document, Edit, Operation, Selection},
+};
 
 #[derive(Default)]
 pub(super) struct Commands(Vec<Command>);
@@ -68,35 +69,7 @@ fn operation(event: &Event, os: OperatingSystem) -> Option<Operation> {
     else {
         return None;
     };
-    let m = modifiers;
-    match key {
-        Key::Tab if !(m.ctrl || m.alt || m.command || m.mac_cmd) => Some(if m.shift {
-            Operation::Unindent
-        } else {
-            Operation::Indent
-        }),
-        Key::Enter if m.is_none() => Some(Operation::Enter),
-        Key::Slash if os != OperatingSystem::Mac && m.ctrl && !(m.alt || m.shift || m.mac_cmd) => {
-            Some(Operation::ToggleComment)
-        }
-        Key::D if os != OperatingSystem::Mac && m.ctrl && !(m.alt || m.shift || m.mac_cmd) => {
-            Some(Operation::Duplicate)
-        }
-        Key::Y if os != OperatingSystem::Mac && m.ctrl && !(m.alt || m.shift || m.mac_cmd) => {
-            Some(Operation::DeleteLine)
-        }
-        Key::ArrowUp | Key::ArrowDown
-            if os == OperatingSystem::Nix
-                && m.alt
-                && m.shift
-                && !(m.ctrl || m.command || m.mac_cmd) =>
-        {
-            Some(Operation::MoveLine {
-                down: *key == Key::ArrowDown,
-            })
-        }
-        _ => None,
-    }
+    crate::ui::editor::keyboard_commands::operation(*key, *modifiers, os)
 }
 
 fn history(event: &Event) -> Option<Command> {
@@ -254,13 +227,7 @@ pub(super) fn take(
 }
 
 pub(in crate::ui::editor) fn copy(ui: &Ui, text: &str, range: CCursorRange) {
-    let empty = range.is_empty();
-    let range = document::copy_range(text, byte_selection(text, range));
-    if !range.is_empty() {
-        let mut copied = text[range].to_owned();
-        if empty && !copied.ends_with('\n') {
-            copied.push('\n');
-        }
+    if let Some(copied) = document::copy_text(text, byte_selection(text, range)) {
         ui.ctx().copy_text(copied);
     }
 }
@@ -355,18 +322,14 @@ pub(super) fn apply(
                 if operation == Operation::Cut {
                     copy(ui, old_text, old_range);
                 }
-                let selected = byte_selection(old_text, old_range);
-                let format = document.syntax_format();
-                let yaml_marker = operation == Operation::Enter
-                    && format == Some(SyntaxFormat::Yaml)
-                    && yaml_sequence_marker(document, old_text, selected.sorted().start);
-                let analysis =
-                    if operation == Operation::ToggleComment && old_text == &*document.text {
-                        document.analysis()
-                    } else {
-                        None
-                    };
-                operation.edit(old_text, selected, format, yaml_marker, analysis)
+                operation.plan(
+                    old_text,
+                    byte_selection(old_text, old_range),
+                    document.syntax_format(),
+                    document
+                        .analysis()
+                        .map(|analysis| (&*document.text, analysis)),
+                )
             }
             Command::Replace(edit) => Some(edit),
             Command::Delete { backwards } => {
@@ -376,7 +339,7 @@ pub(super) fn apply(
                         .pairs
                         .backspace(old_text, selection, document.syntax_format())
                 } else {
-                    let mut range = selection.sorted();
+                    let mut range = selection.range();
                     if range.is_empty() {
                         range.end += old_text[range.end..]
                             .chars()
@@ -403,7 +366,7 @@ pub(super) fn apply(
                     text
                 };
                 Some(Edit::replace(
-                    byte_selection(old_text, old_range).sorted(),
+                    byte_selection(old_text, old_range).range(),
                     text,
                 ))
             }
@@ -450,33 +413,6 @@ pub(super) fn apply(
         state.clone().store(ui.ctx(), id);
     }
     (changed, navigated)
-}
-
-fn yaml_sequence_marker(document: &PreviewText, source: &str, at: usize) -> bool {
-    use crate::workspace::SyntaxAnalysis;
-    use msstudio::yaml::YamlHighlightKind;
-    let row = source[..at].rfind('\n').map_or(0, |lf| lf + 1);
-    let Some(relative) = source[row..at]
-        .bytes()
-        .position(|byte| !matches!(byte, b' ' | b'\t'))
-    else {
-        return false;
-    };
-    let marker = row + relative;
-    if source.as_bytes()[marker] != b'-'
-        || document.text.as_bytes().get(..=marker) != source.as_bytes().get(..=marker)
-    {
-        return false;
-    }
-    let Some(SyntaxAnalysis::Yaml(analysis)) = document.analysis() else {
-        return false;
-    };
-    let index = analysis
-        .highlights
-        .partition_point(|token| token.range.end <= marker);
-    analysis.highlights.get(index).is_some_and(|token| {
-        token.range == (marker..marker + 1) && token.kind == YamlHighlightKind::Punctuation
-    })
 }
 
 fn replace(buffer: &mut EditorBuffer<'_>, edit: Edit) -> Option<CCursorRange> {
