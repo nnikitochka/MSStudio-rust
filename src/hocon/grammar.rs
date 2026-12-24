@@ -2,6 +2,8 @@
 
 use std::{ops::Range, time::Instant};
 
+use crate::syntax::Structure;
+
 use super::{
     HoconDiagnostic, HoconDiagnosticKind, HoconHighlightKind as H,
     lexer::{Kind, Token},
@@ -17,15 +19,21 @@ pub(super) enum Failure {
 
 type Result<T = ()> = std::result::Result<T, Failure>;
 
-pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Result {
+pub(super) fn check(
+    source: &str,
+    tokens: &mut [Token],
+    deadline: Instant,
+) -> Result<Vec<(Range<usize>, bool)>> {
     let mut parser = Parser {
         source,
         tokens,
         position: 0,
         deadline,
         arrays: 0,
+        ranges: Vec::new(),
     };
     parser.newlines();
+    let start = parser.range().start;
     match parser.kind() {
         Some(Kind::OpenObject) => {
             parser.advance()?;
@@ -37,11 +45,12 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         }
         _ => parser.object(false, 0)?,
     }
+    parser.record(start);
     parser.newlines();
     if parser.kind().is_some() {
         return Err(parser.error());
     }
-    Ok(())
+    Ok(parser.ranges)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,9 +67,19 @@ struct Parser<'a> {
     position: usize,
     deadline: Instant,
     arrays: usize,
+    ranges: Vec<(Range<usize>, bool)>,
 }
 
 impl Parser<'_> {
+    fn record(&mut self, start: usize) {
+        let end = self
+            .position
+            .checked_sub(1)
+            .and_then(|index| self.tokens.get(index))
+            .map_or(start, |token| token.end);
+        Structure::record(&mut self.ranges, start..end, false);
+    }
+
     fn object(&mut self, braced: bool, depth: usize) -> Result {
         self.check_depth(depth)?;
         let end = braced.then_some(Kind::CloseObject);
@@ -72,6 +91,7 @@ impl Parser<'_> {
                 }
                 return Ok(());
             }
+            let start = self.range().start;
             if self.include_keyword() {
                 self.include()?;
             } else {
@@ -80,8 +100,10 @@ impl Parser<'_> {
                 match self.kind() {
                     Some(Kind::OpenObject) => {
                         // Без "=" допустим только один объект, не конкатенация.
+                        let object = self.range().start;
                         self.advance()?;
                         self.object(true, depth + 1)?;
+                        self.record(object);
                     }
                     Some(Kind::Colon | Kind::Equals | Kind::Append) => {
                         if self.kind() == Some(Kind::Append) && self.arrays > 0 {
@@ -96,6 +118,7 @@ impl Parser<'_> {
                     _ => return Err(self.error()),
                 }
             }
+            self.record(start);
             self.separate(end)?;
         }
     }
@@ -127,9 +150,11 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result {
+        let start = self.range().start;
         let mut previous = None;
         loop {
             let at = self.range();
+            let quoted = self.kind() == Some(Kind::Quoted);
             let kind = match self.kind() {
                 Some(Kind::OpenObject) => {
                     self.advance()?;
@@ -160,16 +185,23 @@ impl Parser<'_> {
             {
                 return Err(syntax(at));
             }
+            if quoted {
+                Structure::record(&mut self.ranges, at, true);
+            } else {
+                self.record(at.start);
+            }
             previous = Some(kind);
         }
         if previous.is_none() {
             Err(self.error())
         } else {
+            self.record(start);
             Ok(())
         }
     }
 
     fn path(&mut self, style: H) -> Result {
+        let start = self.range().start;
         let mut segment = false;
         let mut previous_end = None;
         let mut last_dot = None;
@@ -180,6 +212,7 @@ impl Parser<'_> {
             }
             self.tokens[self.position].style = Some(style);
             if token.kind == Kind::Quoted {
+                Structure::record(&mut self.ranges, token.range(), true);
                 segment = true; // "" — допустимый пустой элемент.
             } else {
                 for (offset, c) in self.source[token.range()].char_indices() {
@@ -201,6 +234,7 @@ impl Parser<'_> {
         if !segment {
             return Err(last_dot.map_or_else(|| self.error(), syntax));
         }
+        self.record(start);
         Ok(())
     }
 

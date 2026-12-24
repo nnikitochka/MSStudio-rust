@@ -87,6 +87,28 @@ impl SyntaxAnalysis {
         }
     }
 
+    pub(super) fn selection_ranges(&self, offset: usize, visit: impl FnMut(Range<usize>, bool)) {
+        let mut visit = visit;
+        let mut visit = |(range, quoted)| visit(range, quoted);
+        match self {
+            Self::Yaml(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Toml(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Properties(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Json(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Hocon(a) => a.selection_ranges(offset).for_each(&mut visit),
+        }
+    }
+
+    pub(super) fn selection_escapes(&self, offset: usize) -> [Option<Range<usize>>; 2] {
+        match self {
+            Self::Yaml(a) => a.selection_escapes(offset),
+            Self::Toml(a) => a.selection_escapes(offset),
+            Self::Properties(a) => a.selection_escapes(offset),
+            Self::Json(a) => a.selection_escapes(offset),
+            Self::Hocon(a) => a.selection_escapes(offset),
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Self::Yaml(analysis) => analysis.bytes(),

@@ -3,7 +3,11 @@ use crate::{
     localization::Localization,
     presentation::EditorDocument,
     theme::ISLAND_DARK,
-    ui::{Studio, editor::editable::widget_id, widgets::color},
+    ui::{
+        Studio,
+        editor::editable::{EditorUpdate, widget_id},
+        widgets::color,
+    },
     workspace::{FileId, PreviewText, TextEncoding},
 };
 use eframe::egui::{
@@ -53,8 +57,23 @@ impl Editor {
         focused: bool,
         active: bool,
         enabled: bool,
-        mut events: Vec<Event>,
+        events: Vec<Event>,
     ) -> FullOutput {
+        let (output, update) = self.frame_with_update(focused, active, enabled, events);
+        assert!(
+            update.is_none(),
+            "selection changed the underlying document"
+        );
+        output
+    }
+
+    fn frame_with_update(
+        &mut self,
+        focused: bool,
+        active: bool,
+        enabled: bool,
+        mut events: Vec<Event>,
+    ) -> (FullOutput, Option<EditorUpdate>) {
         self.time += 0.02;
         let modifiers = events
             .iter()
@@ -71,7 +90,8 @@ impl Editor {
             .get_mut(&eframe::egui::ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(self.native_scale);
-        self.context.run_ui(
+        let mut update = None;
+        let output = self.context.run_ui(
             RawInput {
                 screen_rect: Some(self.rect),
                 time: Some(self.time),
@@ -81,17 +101,13 @@ impl Editor {
                 ..Default::default()
             },
             |ui| {
-                let render = |ui: &mut Ui| {
-                    assert!(
-                        self.studio
-                            .editable_document(
-                                ui,
-                                self.rect,
-                                &self.document,
-                                active,
-                                &mut Vec::new()
-                            )
-                            .is_none()
+                let mut render = |ui: &mut Ui| {
+                    update = self.studio.editable_document(
+                        ui,
+                        self.rect,
+                        &self.document,
+                        active,
+                        &mut Vec::new(),
                     );
                 };
                 if enabled {
@@ -103,7 +119,8 @@ impl Editor {
                     });
                 }
             },
-        )
+        );
+        (output, update)
     }
 
     fn advance(&mut self, events: Vec<Event>) -> FullOutput {
@@ -725,4 +742,125 @@ fn read_only_text_caret_moves_and_blinks_without_editing() {
     assert!(editor_caret(&moved).is_some());
     assert_eq!(editor.range().primary.index.0, 1);
     rendered(&moved, source);
+}
+
+#[test]
+fn ctrl_w_expands_and_copies_in_event_order_without_moving_the_caret() {
+    let source = "server:\n  name: \"привет мир\"\n  port: 25565\nother: true\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    let anchor = source[..source.find("вет").unwrap()].chars().count();
+    editor.position(anchor, anchor);
+
+    let out = editor.advance(vec![
+        key(Key::W, Modifiers::CTRL),
+        Event::Copy,
+        key(Key::W, Modifiers::CTRL),
+        Event::Copy,
+    ]);
+    let copies: Vec<_> = out
+        .platform_output
+        .commands
+        .into_iter()
+        .filter_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copies, ["привет", "\"привет мир\""]);
+    let id = widget_id(1, FileId::Live(1), 1);
+    assert_eq!(
+        expand::anchor(&editor.context, id, editor.range()).index.0,
+        anchor
+    );
+
+    let mut repeated = key(Key::W, Modifiers::CTRL);
+    if let Event::Key { repeat, .. } = &mut repeated {
+        *repeat = true;
+    }
+    editor.advance(vec![repeated.clone()]);
+    assert_eq!(editor.selected(), "name: \"привет мир\"");
+    for _ in 0..8 {
+        editor.advance(vec![repeated.clone()]);
+    }
+    assert_eq!(editor.selected(), source);
+    editor.advance(vec![repeated]);
+    assert_eq!(editor.selected(), source);
+
+    let shrink = key(Key::W, Modifiers::CTRL | Modifiers::SHIFT);
+    for _ in 0..6 {
+        editor.advance(vec![shrink.clone()]);
+    }
+    assert_eq!(editor.selected(), "привет");
+    editor.advance(vec![shrink.clone()]);
+    editor.advance(vec![shrink]);
+    assert!(editor.range().is_empty());
+    assert_eq!(editor.range().primary.index.0, anchor);
+}
+
+#[test]
+fn ctrl_w_does_not_delete_from_any_editor_focus_or_alternate_modifier() {
+    let source = "alpha: beta\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    for (focused, active, enabled, mods) in [
+        (true, false, true, Modifiers::CTRL),
+        (false, true, true, Modifiers::CTRL),
+        (true, true, false, Modifiers::CTRL),
+        (true, true, true, Modifiers::CTRL | Modifiers::ALT),
+    ] {
+        editor.position(6, 1);
+        editor.frame(focused, active, enabled, vec![key(Key::W, mods)]);
+        assert_eq!(editor.selected(), "lpha:");
+    }
+
+    editor.document.editable = false;
+    editor.position(2, 2);
+    editor.advance(vec![key(Key::W, Modifiers::CTRL)]);
+    assert_eq!(editor.selected(), "alpha");
+}
+
+#[test]
+fn ctrl_w_after_edit_uses_current_text_and_never_reorders_coalesced_edits() {
+    let source = "alpha: old\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    editor.position(10, 7);
+    let (out, update) = editor.frame_with_update(
+        true,
+        true,
+        true,
+        vec![
+            Event::Text("café".to_owned()),
+            key(Key::W, Modifiers::CTRL),
+            Event::Copy,
+        ],
+    );
+    let Some(EditorUpdate::Changed { document, .. }) = update else {
+        panic!("editor did not report the typed change");
+    };
+    assert_eq!(&*document.text, "alpha: café\n");
+    assert!(document.analysis().is_none());
+    assert!(
+        out.platform_output
+            .commands
+            .contains(&OutputCommand::CopyText("café".into()))
+    );
+
+    editor.document.document = document;
+    editor.position(11, 11);
+    let (_, update) = editor.frame_with_update(
+        true,
+        true,
+        true,
+        vec![
+            Event::Text("-one".to_owned()),
+            key(Key::W, Modifiers::CTRL),
+            Event::Text("-two".to_owned()),
+        ],
+    );
+    let Some(EditorUpdate::Changed { document, .. }) = update else {
+        panic!("editor did not report the two typed changes");
+    };
+    assert_eq!(&*document.text, "alpha: café-one-two\n");
 }

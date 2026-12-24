@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::{JsonHighlight, JsonHighlightKind};
-use crate::syntax::{Grammar, HighlightError, disjoint_ranges};
+use crate::syntax::{Grammar, HighlightError, Structure, disjoint_ranges};
 
 // IDEA помечает имя свойства семантически, поверх роли строк/корректных
 // escape. Tree-sitter используется только для этой структурной роли;
@@ -14,19 +14,29 @@ pub(super) fn highlight(
     source: &str,
     lexical: &[JsonHighlight],
     deadline: Instant,
-) -> Result<Vec<JsonHighlight>, HighlightError> {
+) -> Result<(Vec<JsonHighlight>, Structure), HighlightError> {
     let grammar = GRAMMAR
         .get_or_init(|| Grammar::new(tree_sitter_json::LANGUAGE.into(), KEY_QUERY))
         .as_ref()
         .ok_or(HighlightError::Unavailable)?;
-    let mut raw = grammar.captures(source, deadline, |_, node, _| {
+    let (mut raw, mut structure) = grammar.captures(source, deadline, |_, node, _| {
         Some(JsonHighlight {
             range: node.byte_range(),
             kind: JsonHighlightKind::Key,
         })
     })?;
     raw.extend_from_slice(lexical);
-    disjoint_ranges(&raw, priority)
+    structure.set_escapes(
+        raw.iter()
+            .filter(|span| {
+                matches!(
+                    span.kind,
+                    JsonHighlightKind::Escape | JsonHighlightKind::InvalidEscape
+                )
+            })
+            .map(|span| span.range.clone()),
+    );
+    Ok((disjoint_ranges(&raw, priority)?, structure))
 }
 
 fn priority(kind: JsonHighlightKind) -> u8 {

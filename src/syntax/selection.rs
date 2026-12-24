@@ -1,0 +1,162 @@
+//! Компактные диапазоны исходного текста. Используем уже построенное
+//! дерево, не держим Tree-sitter в памяти открытого документа.
+
+use std::{cmp::Reverse, ops::Range, time::Instant};
+
+use tree_sitter::Node;
+
+const MAX_NODES: usize = 16_384;
+const NO_PARENT: u32 = u32::MAX;
+
+#[derive(Debug, Default)]
+pub(crate) struct Structure {
+    nodes: Vec<Span>,
+    escapes: Vec<Range<u32>>,
+}
+
+#[derive(Debug)]
+struct Span {
+    start: u32,
+    end: u32,
+    parent: u32,
+    quoted: bool,
+}
+
+impl Structure {
+    pub(crate) fn record(
+        ranges: &mut Vec<(Range<usize>, bool)>,
+        range: Range<usize>,
+        quoted: bool,
+    ) {
+        if ranges.len() <= MAX_NODES && !range.is_empty() {
+            ranges.push((range, quoted));
+        }
+    }
+
+    pub(crate) fn from_tree(root: Node<'_>, deadline: Instant) -> Self {
+        if root.has_error() {
+            return Self::default();
+        }
+        let mut ranges = Vec::new();
+        let mut escapes = Vec::new();
+        let mut walk = root.walk();
+        loop {
+            let node = walk.node();
+            if Instant::now() >= deadline || ranges.len() + escapes.len() >= MAX_NODES {
+                return Self::default();
+            }
+            if node.kind() == "escape_sequence" {
+                escapes.push(node.byte_range());
+            } else if node.is_named() && node.kind() != "string_content" {
+                let quoted = matches!(
+                    node.kind(),
+                    "string" | "quoted_key" | "single_quote_scalar" | "double_quote_scalar"
+                );
+                ranges.push((node.byte_range(), quoted));
+            }
+            if walk.goto_first_child() {
+                continue;
+            }
+            while !walk.goto_next_sibling() {
+                if !walk.goto_parent() {
+                    let mut structure = Self::from_ranges(ranges);
+                    structure.set_escapes(escapes);
+                    return structure;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn from_ranges(mut ranges: Vec<(Range<usize>, bool)>) -> Self {
+        if ranges.len() > MAX_NODES {
+            return Self::default();
+        }
+        ranges.retain(|(range, _)| !range.is_empty() && range.end <= u32::MAX as usize);
+        ranges.sort_unstable_by_key(|(range, quoted)| (range.start, Reverse(range.end), !quoted));
+        ranges.dedup_by(|a, b| a.0 == b.0);
+        let mut nodes: Vec<Span> = Vec::with_capacity(ranges.len());
+        let mut parent = NO_PARENT;
+        for (range, quoted) in ranges {
+            let start = range.start as u32;
+            let end = range.end as u32;
+            while let Some(previous) = nodes.get(parent as usize) {
+                if previous.end >= end {
+                    break;
+                }
+                if previous.end > start {
+                    // Синтаксические диапазоны образуют дерево. Частичный
+                    // перехлёст не является границей родительского узла.
+                    return Self::default();
+                }
+                parent = previous.parent;
+            }
+            let index = nodes.len() as u32;
+            nodes.push(Span {
+                start,
+                end,
+                parent,
+                quoted,
+            });
+            parent = index;
+        }
+        Self {
+            nodes,
+            escapes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_escapes(&mut self, escapes: impl IntoIterator<Item = Range<usize>>) {
+        // Лексический слой уже ограничивает число диапазонов, здесь
+        // оставляем собственный предел независимо от источника.
+        self.escapes = escapes
+            .into_iter()
+            .filter(|range| !range.is_empty() && range.end <= u32::MAX as usize)
+            .take(MAX_NODES)
+            .map(|range| range.start as u32..range.end as u32)
+            .collect();
+        self.escapes
+            .sort_unstable_by_key(|range| (range.start, range.end));
+        self.escapes.dedup();
+    }
+
+    pub(crate) fn shift(&mut self, offset: usize) {
+        let offset = offset as u32;
+        for node in &mut self.nodes {
+            node.start += offset;
+            node.end += offset;
+        }
+        for range in &mut self.escapes {
+            range.start += offset;
+            range.end += offset;
+        }
+    }
+
+    pub(super) fn at(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
+        let mut index = self
+            .nodes
+            .partition_point(|node| node.start as usize <= offset)
+            .checked_sub(1);
+        std::iter::from_fn(move || {
+            let node = &self.nodes[index?];
+            index = (node.parent != NO_PARENT).then_some(node.parent as usize);
+            Some((node.start as usize..node.end as usize, node.quoted))
+        })
+        .filter(move |(range, _)| range.contains(&offset))
+    }
+
+    pub(super) fn adjacent_escapes(&self, offset: usize) -> [Option<Range<usize>>; 2] {
+        let index = self
+            .escapes
+            .partition_point(|range| range.end as usize <= offset);
+        [
+            index.checked_sub(1).and_then(|i| self.escapes.get(i)),
+            self.escapes.get(index),
+        ]
+        .map(|range| range.map(|range| range.start as usize..range.end as usize))
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Span>()
+            + self.escapes.capacity() * size_of::<Range<u32>>()
+    }
+}

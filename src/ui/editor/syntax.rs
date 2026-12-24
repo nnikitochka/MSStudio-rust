@@ -439,19 +439,18 @@ mod tests {
         let start = contents.find('П').unwrap();
         let end = contents.find('"').unwrap() + 1 + "Привет🚀".len();
         let token_start = start - 1;
-        let analysis = SyntaxAnalysis::Yaml(YamlAnalysis {
-            highlights: vec![
-                YamlHighlight {
-                    range: 0..8,
-                    kind: YamlHighlightKind::Key,
-                },
-                YamlHighlight {
-                    range: token_start..end + 1,
-                    kind: YamlHighlightKind::Quoted,
-                },
-            ],
-            diagnostics: vec![],
-        });
+        let mut fixture = YamlAnalysis::default();
+        fixture.highlights.extend([
+            YamlHighlight {
+                range: 0..8,
+                kind: YamlHighlightKind::Key,
+            },
+            YamlHighlight {
+                range: token_start..end + 1,
+                kind: YamlHighlightKind::Quoted,
+            },
+        ]);
+        let analysis = SyntaxAnalysis::Yaml(fixture);
         let source = &contents[start..end + 2];
         let job = layout_fragment(&analysis, source, start, &ISLAND_DARK.editor);
         assert_eq!(job.text, source);
@@ -515,27 +514,26 @@ mod tests {
         let source = "name = \"Игрок🚀\\n\"";
         let escape = source.find('\\').unwrap();
         let start = source.find('И').unwrap();
-        let analysis = SyntaxAnalysis::Toml(TomlAnalysis {
-            highlights: vec![
-                TomlHighlight {
-                    range: 0..4,
-                    kind: TomlHighlightKind::Key,
-                },
-                TomlHighlight {
-                    range: start - 1..escape,
-                    kind: TomlHighlightKind::String,
-                },
-                TomlHighlight {
-                    range: escape..escape + 2,
-                    kind: TomlHighlightKind::Escape,
-                },
-                TomlHighlight {
-                    range: escape + 2..source.len(),
-                    kind: TomlHighlightKind::String,
-                },
-            ],
-            diagnostics: vec![],
-        });
+        let mut fixture = TomlAnalysis::default();
+        fixture.highlights.extend([
+            TomlHighlight {
+                range: 0..4,
+                kind: TomlHighlightKind::Key,
+            },
+            TomlHighlight {
+                range: start - 1..escape,
+                kind: TomlHighlightKind::String,
+            },
+            TomlHighlight {
+                range: escape..escape + 2,
+                kind: TomlHighlightKind::Escape,
+            },
+            TomlHighlight {
+                range: escape + 2..source.len(),
+                kind: TomlHighlightKind::String,
+            },
+        ]);
+        let analysis = SyntaxAnalysis::Toml(fixture);
         let job = layout_fragment(&analysis, &source[start..], start, &ISLAND_DARK.editor);
         assert_eq!(job.text, &source[start..]);
         assert_eq!(job.sections.len(), 3);

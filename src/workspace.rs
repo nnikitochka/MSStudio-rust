@@ -12,6 +12,8 @@ mod demo;
 mod edit;
 mod image;
 mod project;
+mod selection;
+pub(crate) use selection::word_char;
 mod session;
 pub(crate) use analysis::{
     SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxErrorPosition, SyntaxFormat,

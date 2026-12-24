@@ -44,6 +44,7 @@ pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
     selection::pointer::release(data, id);
+    selection::expand::release(data, id);
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-text", id));
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-preview", id));
 }
@@ -266,6 +267,8 @@ impl Studio {
                     .expect("stored text state")
             });
         if enabled && active.reveal_caret {
+            ui.ctx()
+                .data_mut(|data| selection::expand::release(data, id));
             state
                 .cursor
                 .set_char_range(Some(CCursorRange::one(CCursor::new(caret_index(
@@ -325,6 +328,22 @@ impl Studio {
             Some(restore)
         } else {
             None
+        };
+        let keys = if enabled
+            && (receives_input
+                || ui.input(|input| {
+                    (input.pointer.any_down() || input.pointer.any_released())
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|position| rect.contains(position))
+                })) {
+            selection::keys::take(
+                &child,
+                receives_input && previous.is_none() && preedit.is_none(),
+            )
+        } else {
+            selection::keys::KeyPlan::default()
         };
         let mut transient = None;
         let composition = previous.as_ref().map(|previous| &previous.document);
@@ -387,10 +406,11 @@ impl Studio {
                 plain_galley = Some(galley.clone());
                 galley
             };
-            let navigated = if receives_input && previous.is_none() && preedit.is_none() {
-                selection::navigate(ui, id, &mut state, || layouter(ui, &buffer, rect.width()))
-            } else {
+            let navigated = if keys.before.is_empty() {
                 None
+            } else {
+                let galley = layouter(ui, &buffer, rect.width());
+                selection::navigate(ui, id, &mut state, &galley, &active.document, &keys.before)
             };
             let shapes = selection::paint_start(ui);
             let native_fill = ui.visuals().selection.bg_fill;
@@ -419,6 +439,37 @@ impl Studio {
             if !composing {
                 ui.visuals_mut().selection.bg_fill = native_fill;
             }
+            let clear_anchor = edit.response.changed()
+                || composing
+                || active.reveal_caret
+                || edit.response.is_pointer_button_down_on()
+                || edit.response.clicked();
+            if enabled && clear_anchor {
+                ui.ctx()
+                    .data_mut(|data| selection::expand::release(data, id));
+            }
+            let navigated = if !keys.after.is_empty() && edit.response.has_focus() {
+                let document = layout_snapshot(
+                    &active.document,
+                    composition,
+                    &mut transient,
+                    buffer.as_str(),
+                );
+                let after = selection::navigate(
+                    ui,
+                    id,
+                    &mut edit.state,
+                    &edit.galley,
+                    document,
+                    &keys.after,
+                );
+                if after.is_some() {
+                    edit.cursor_range = edit.state.cursor.char_range();
+                }
+                after.or(navigated)
+            } else {
+                navigated
+            };
             let navigated = if enabled && previous.is_none() && preedit.is_none() {
                 selection::pointer::select(ui, &mut edit, commands_before)
                     .map(|cursor| (cursor, 0.))
@@ -509,6 +560,9 @@ impl Studio {
                 ui.ctx().request_repaint();
             }
             let has_focus = enabled && ui.memory(|memory| memory.has_focus(id));
+            if has_focus {
+                selection::expand::keep(ui.ctx(), id, edit.state.cursor.char_range());
+            }
             let saved_range = state.cursor.char_range();
             let range = if has_focus {
                 edit.state.cursor.char_range()
@@ -548,8 +602,13 @@ impl Studio {
                 ui,
                 id,
                 &edit,
-                range.filter(|_| ordinary_caret).map(|range| range.primary),
-                active.reveal_caret || edit.response.changed() || pointer_pressed,
+                range
+                    .filter(|_| ordinary_caret)
+                    .map(|range| selection::expand::anchor(ui.ctx(), id, range)),
+                active.reveal_caret
+                    || edit.response.changed()
+                    || pointer_pressed
+                    || navigated.is_some(),
                 color(self.palette.editor.caret),
             );
             let mut char_offset = None;
@@ -636,7 +695,8 @@ impl Studio {
         let caret = edit
             .cursor_range
             .map(|range| {
-                let location = edit.galley.layout_from_cursor(range.primary);
+                let caret = selection::expand::anchor(ui.ctx(), id, range);
+                let location = edit.galley.layout_from_cursor(caret);
                 (location.row + 1, location.column.0 + 1)
             })
             .unwrap_or(active.caret);

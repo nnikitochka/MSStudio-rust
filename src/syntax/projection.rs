@@ -152,7 +152,7 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
 
         Some(Self {
             highlights: spans,
-            diagnostics: Vec::new(),
+            ..Self::default()
         })
     }
 }
@@ -187,6 +187,7 @@ mod tests {
                 range: number..before.len(),
                 kind: 1,
             }],
+            ..Analysis::default()
         };
         let projected = analysis
             .project_highlights(before, after, |_| true, |kind| kind)
@@ -227,6 +228,7 @@ mod tests {
                 },
             ],
             diagnostics: vec![],
+            ..Analysis::default()
         };
         let projected = analysis
             .project_highlights(before, after, |_| true, |kind| kind)
@@ -259,6 +261,7 @@ mod tests {
                 kind: 1,
             }],
             diagnostics: vec![],
+            ..Analysis::default()
         };
         let after = "\"x\"k";
         let projected = analysis
@@ -292,6 +295,7 @@ mod tests {
                 kind: 1,
             }],
             diagnostics: vec![],
+            ..Analysis::default()
         };
         for after in ["", "🚀", "😁a"] {
             let projected = analysis
@@ -317,6 +321,7 @@ mod tests {
                 })
                 .collect(),
             diagnostics: vec![],
+            ..Analysis::default()
         };
         let mut after = before.clone();
         after.insert(1, ':');

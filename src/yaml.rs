@@ -62,7 +62,10 @@ pub fn analyze(source: &str) -> YamlAnalysis {
     }
 
     match highlight::highlight(source, Instant::now() + PHASE_BUDGET) {
-        Ok(highlights) => result.highlights = highlights,
+        Ok((highlights, structure)) => {
+            result.highlights = highlights;
+            result.structure = structure;
+        }
         Err(kind) if !result.diagnostics.iter().any(|d| d.kind == kind) => {
             result.diagnostics.push(global_diagnostic(kind));
         }

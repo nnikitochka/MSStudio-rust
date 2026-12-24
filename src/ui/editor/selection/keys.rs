@@ -1,5 +1,5 @@
 //! Отличия клавиш навигации IDEA от стандартного TextEdit.
-use unicode_general_category::{GeneralCategory, get_general_category};
+use crate::workspace::word_char;
 
 use eframe::egui::{
     Event, Galley, Key, Modifiers, Ui,
@@ -42,81 +42,152 @@ fn special(os: OperatingSystem, key: Key, mods: Modifiers) -> bool {
         }
 }
 
-/// Перехватываем только начальную навигацию в сфокусированном редакторе.
-/// Остаток пакета сохраняет порядок: например, Copy после Shift+Home
-/// работает с новым диапазоном, но движение после вставки остаётся TextEdit.
-pub(super) fn take(ui: &Ui) -> Vec<(Key, Modifiers)> {
-    let os = ui.ctx().os();
-    let Some((limit, keys)) = ui.input(|input| {
-        if !input.focused || input.pointer.any_down() || input.pointer.any_released() {
-            return None;
-        }
-        let limit = input.events.iter().position(|event| matches!(event,
-            Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Cut | Event::Copy
-            | Event::MiddleClickPaste { .. } | Event::AccessKitActionRequest(_)
-        ) || matches!(event, Event::Key { pressed: true, .. } if navigation(event).is_none()))
-            .unwrap_or(input.events.len());
-        let prefix = &input.events[..limit];
-        prefix
-            .iter()
-            .filter_map(navigation)
-            .any(|(key, mods)| special(os, key, mods))
-            .then(|| (limit, prefix.iter().filter_map(navigation).collect()))
-    }) else {
-        return Vec::new();
-    };
-    ui.ctx().input_mut(|input| {
-        let mut index = 0;
-        input.events.retain(|event| {
-            let keep = index >= limit || navigation(event).is_none();
-            index += 1;
-            keep
-        });
-    });
-    keys
+#[derive(Clone, Copy)]
+pub(in crate::ui::editor) enum Command {
+    Move(Key, Modifiers),
+    Expand { shrink: bool },
+    Copy,
 }
 
-pub(super) fn apply(
+fn ctrl_w(event: &Event) -> bool {
+    matches!(*event, Event::Key { key: Key::W, pressed: true, modifiers, .. } if modifiers.ctrl)
+}
+
+fn command(event: &Event) -> Option<Command> {
+    if ctrl_w(event)
+        && let Event::Key { modifiers, .. } = event
+    {
+        return (!modifiers.alt && !modifiers.mac_cmd).then_some(Command::Expand {
+            shrink: modifiers.shift,
+        });
+    }
+    if matches!(event, Event::Copy) {
+        return Some(Command::Copy);
+    }
+    navigation(event).map(|(key, modifiers)| Command::Move(key, modifiers))
+}
+
+#[derive(Default)]
+pub(in crate::ui::editor) struct KeyPlan {
+    pub(in crate::ui::editor) before: Vec<Command>,
+    pub(in crate::ui::editor) after: Vec<Command>,
+}
+
+// TextEdit редактирует текст целым пакетом. Извлекаем только безопасную
+// навигацию в начале/конце; Copy выполняется у того диапазона, который
+// действительно существовал в этот момент. Не переставляем команды через
+// ввод, вставку, вырезание или IME. Ни один Ctrl+W не доходит до Unix-delete.
+pub(in crate::ui::editor) fn take(ui: &Ui, allow_navigation: bool) -> KeyPlan {
+    let os = ui.ctx().os();
+    let (begin, end, plan) = ui.input(|input| {
+        if !allow_navigation
+            || !input.focused
+            || input.pointer.any_down()
+            || input.pointer.any_released()
+        {
+            return (0, input.events.len(), KeyPlan::default());
+        }
+        let barrier = |event: &Event| match event {
+            Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::MiddleClickPaste { .. }
+            | Event::AccessKitActionRequest(_) => true,
+            // Пустые уведомления Wayland вне композиции безвредны.
+            Event::Ime(
+                eframe::egui::ImeEvent::Preedit { text, .. } | eframe::egui::ImeEvent::Commit(text),
+            ) => !text.is_empty(),
+            Event::Key { pressed: true, .. } => command(event).is_none() && !ctrl_w(event),
+            _ => false,
+        };
+        let count = input.events.len();
+        let mut barriers = input
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| barrier(event));
+        let first = barriers.next().map(|(index, _)| index);
+        let last = barriers.next_back().map(|(index, _)| index).or(first);
+        let begin = first.unwrap_or(count);
+        let end = last.map_or(count, |index| index + 1);
+        let prefix = &input.events[..begin];
+        let suffix = &input.events[end..];
+        let before = if prefix
+            .iter()
+            .filter_map(command)
+            .any(|command| match command {
+                Command::Expand { .. } => true,
+                Command::Move(key, mods) => special(os, key, mods),
+                Command::Copy => false,
+            }) {
+            prefix.iter().filter_map(command).collect()
+        } else {
+            Vec::new()
+        };
+        let after = if suffix
+            .iter()
+            .filter_map(command)
+            .any(|command| matches!(command, Command::Expand { .. }))
+        {
+            suffix.iter().filter_map(command).collect()
+        } else {
+            Vec::new()
+        };
+        (begin, end, KeyPlan { before, after })
+    });
+    let pre = !plan.before.is_empty();
+    let post = !plan.after.is_empty();
+    ui.ctx().input_mut(|input| {
+        let mut i = 0;
+        input.events.retain(|event| {
+            let from_plan = (pre && i < begin || post && i >= end) && command(event).is_some();
+            i += 1;
+            !from_plan && !ctrl_w(event)
+        });
+    });
+    plan
+}
+
+pub(super) fn apply_motion(
     os: OperatingSystem,
     galley: &Galley,
-    mut range: CCursorRange,
-    keys: &[(Key, Modifiers)],
+    range: &mut CCursorRange,
+    key: Key,
+    mods: Modifiers,
     page: f32,
-) -> (CCursorRange, f32) {
-    let mut view_scroll = 0.;
-    for &(key, mods) in keys {
-        if !special(os, key, mods) {
-            range.on_key_press(os, galley, &mods, key);
-            continue;
-        }
-        let (destination, desired_x) = match key {
-            Key::Home | Key::End => (
-                smart_line_edge(galley, range.primary, key == Key::Home),
-                None,
-            ),
-            Key::PageUp | Key::PageDown => {
-                let delta = if key == Key::PageUp { -page } else { page };
-                view_scroll += delta;
-                let caret = galley.pos_from_cursor(range.primary);
-                let x = range.h_pos.unwrap_or(caret.left());
-                (
-                    galley.cursor_from_pos(eframe::egui::vec2(x, caret.center().y + delta)),
-                    Some(x),
-                )
-            }
-            _ => (
-                word_edge(galley, range.primary, key == Key::ArrowLeft),
-                None,
-            ),
-        };
-        if mods.shift {
-            range.primary = destination;
-        } else {
-            range = CCursorRange::one(destination);
-        }
-        range.h_pos = desired_x;
+) -> f32 {
+    if !special(os, key, mods) {
+        range.on_key_press(os, galley, &mods, key);
+        return 0.;
     }
-    (range, view_scroll)
+    let mut view_scroll = 0.;
+    let (destination, desired_x) = match key {
+        Key::Home | Key::End => (
+            smart_line_edge(galley, range.primary, key == Key::Home),
+            None,
+        ),
+        Key::PageUp | Key::PageDown => {
+            let delta = if key == Key::PageUp { -page } else { page };
+            view_scroll = delta;
+            let caret = galley.pos_from_cursor(range.primary);
+            let x = range.h_pos.unwrap_or(caret.left());
+            (
+                galley.cursor_from_pos(eframe::egui::vec2(x, caret.center().y + delta)),
+                Some(x),
+            )
+        }
+        _ => (
+            word_edge(galley, range.primary, key == Key::ArrowLeft),
+            None,
+        ),
+    };
+    if mods.shift {
+        range.primary = destination;
+    } else {
+        *range = CCursorRange::one(destination);
+    }
+    range.h_pos = desired_x;
+    view_scroll
 }
 
 fn smart_line_edge(galley: &Galley, cursor: CCursor, home: bool) -> CCursor {
@@ -158,21 +229,7 @@ enum CharClass {
 fn class(c: char) -> CharClass {
     if c.is_whitespace() {
         CharClass::Space
-    } else if matches!(
-        get_general_category(c),
-        GeneralCategory::UppercaseLetter
-            | GeneralCategory::LowercaseLetter
-            | GeneralCategory::TitlecaseLetter
-            | GeneralCategory::ModifierLetter
-            | GeneralCategory::OtherLetter
-            | GeneralCategory::LetterNumber
-            | GeneralCategory::DecimalNumber
-            | GeneralCategory::CurrencySymbol
-            | GeneralCategory::ConnectorPunctuation
-            | GeneralCategory::NonspacingMark
-            | GeneralCategory::SpacingMark
-            | GeneralCategory::Format
-    ) {
+    } else if word_char(c) {
         CharClass::Word
     } else {
         CharClass::Punctuation

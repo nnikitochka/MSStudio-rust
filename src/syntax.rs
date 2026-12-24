@@ -3,6 +3,8 @@
 mod numeric;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
+mod selection;
+pub(crate) use selection::Structure;
 
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};
@@ -23,6 +25,7 @@ pub struct Analysis<H, D> {
     pub highlights: Vec<Highlight<H>>,
     /// Диагностика, отсортированная по позиции в тексте.
     pub diagnostics: Vec<Diagnostic<D>>,
+    pub(crate) structure: Structure,
 }
 
 impl<H, D> Default for Analysis<H, D> {
@@ -30,15 +33,26 @@ impl<H, D> Default for Analysis<H, D> {
         Self {
             highlights: Vec::new(),
             diagnostics: Vec::new(),
+            structure: Structure::default(),
         }
     }
 }
 
 impl<H, D> Analysis<H, D> {
+    /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
+    pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
+        self.structure.at(offset)
+    }
+
+    pub fn selection_escapes(&self, offset: usize) -> [Option<Range<usize>>; 2] {
+        self.structure.adjacent_escapes(offset)
+    }
+
     /// Объём выделенной памяти результатов без исходного текста.
     pub fn bytes(&self) -> usize {
         self.highlights.capacity() * size_of::<Highlight<H>>()
             + self.diagnostics.capacity() * size_of::<Diagnostic<D>>()
+            + self.structure.bytes()
     }
 }
 
@@ -78,7 +92,7 @@ impl Grammar {
         source: &str,
         deadline: Instant,
         mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
-    ) -> Result<Vec<Highlight<K>>, HighlightError> {
+    ) -> Result<(Vec<Highlight<K>>, Structure), HighlightError> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.language)
@@ -119,7 +133,7 @@ impl Grammar {
         if cursor.did_exceed_match_limit() || Instant::now() >= deadline {
             return Err(HighlightError::ResourceLimit);
         }
-        Ok(raw)
+        Ok((raw, Structure::from_tree(tree.root_node(), deadline)))
     }
 }
 

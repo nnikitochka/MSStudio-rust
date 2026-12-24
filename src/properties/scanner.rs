@@ -34,9 +34,20 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis
         offset = next;
     }
     scanner.finish_escape()?;
+    scanner.finish_entry(source.len());
     if Instant::now() >= deadline {
         return Err(ResourceLimit);
     }
+    let mut structure = crate::syntax::Structure::from_ranges(scanner.ranges);
+    structure.set_escapes(
+        scanner
+            .result
+            .highlights
+            .iter()
+            .filter(|span| matches!(span.kind, Escape | InvalidEscape))
+            .map(|span| span.range.clone()),
+    );
+    scanner.result.structure = structure;
     Ok(scanner.result)
 }
 
@@ -72,9 +83,32 @@ struct Scanner {
     key_slash: bool,
     escape: PendingEscape,
     result: PropertiesAnalysis,
+    entry: Option<Entry>,
+    ranges: Vec<(Range<usize>, bool)>,
+}
+
+struct Entry {
+    start: usize,
+    key_end: Option<usize>,
+    value_start: Option<usize>,
 }
 
 impl Scanner {
+    fn finish_entry(&mut self, end: usize) {
+        use crate::syntax::Structure;
+        if let Some(entry) = self.entry.take() {
+            Structure::record(&mut self.ranges, entry.start..end, false);
+            Structure::record(
+                &mut self.ranges,
+                entry.start..entry.key_end.unwrap_or(end),
+                false,
+            );
+            if let Some(start) = entry.value_start {
+                Structure::record(&mut self.ranges, start..end, false);
+            }
+        }
+    }
+
     fn line(&mut self, source: &str, line: Range<usize>, next: usize) -> Result<(), ResourceLimit> {
         let content_start = source.as_bytes()[line.clone()]
             .iter()
@@ -89,6 +123,13 @@ impl Scanner {
             return self.span(content_start..line.end, Comment);
         }
 
+        if self.entry.is_none() && content_start < line.end {
+            self.entry = Some(Entry {
+                start: content_start,
+                key_end: None,
+                value_start: None,
+            });
+        }
         let continued = source.as_bytes()[content_start..line.end]
             .iter()
             .rev()
@@ -121,6 +162,7 @@ impl Scanner {
             }
         } else {
             self.finish_escape()?;
+            self.finish_entry(line.end);
             self.field = Field::Start;
             self.key_slash = false;
         }
@@ -132,6 +174,9 @@ impl Scanner {
         let separator = matches!(ch, '=' | ':');
         match self.field {
             Field::Start | Field::Key if !self.key_slash && (separator || field_space) => {
+                if let Some(entry) = &mut self.entry {
+                    entry.key_end = Some(range.start);
+                }
                 self.finish_escape()?;
                 self.field = if separator {
                     self.span(range, Separator)?;
@@ -147,6 +192,9 @@ impl Scanner {
                 self.span(range, Separator)
             }
             Field::BeforeSeparator | Field::AfterSeparator => {
+                if let Some(entry) = &mut self.entry {
+                    entry.value_start = Some(range.start);
+                }
                 self.field = Field::Value;
                 self.field_character(ch, range, Value)
             }

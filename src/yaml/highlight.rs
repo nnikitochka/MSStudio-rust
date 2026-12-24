@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::syntax::{Grammar, disjoint_ranges, is_decimal_literal};
+use crate::syntax::{Grammar, Structure, disjoint_ranges, is_decimal_literal};
 use tree_sitter::Node;
 
 use super::{YamlDiagnosticKind, YamlHighlight, YamlHighlightKind};
@@ -39,13 +39,13 @@ static GRAMMAR: OnceLock<Option<Grammar>> = OnceLock::new();
 pub(super) fn highlight(
     source: &str,
     deadline: Instant,
-) -> Result<Vec<YamlHighlight>, YamlDiagnosticKind> {
+) -> Result<(Vec<YamlHighlight>, Structure), YamlDiagnosticKind> {
     let grammar = GRAMMAR
         .get_or_init(|| Grammar::new(tree_sitter_yaml::LANGUAGE.into(), IDEA_HIGHLIGHTS_QUERY))
         .as_ref()
         .ok_or(YamlDiagnosticKind::Unavailable)?;
 
-    let raw = grammar.captures(source, deadline, |capture_name, node, source| {
+    let (raw, structure) = grammar.captures(source, deadline, |capture_name, node, source| {
         let mut kind = highlight_kind(capture_name, node, source)?;
         let mut range = node.byte_range();
         // IDEA lexes the terminal colon of a %TAG prefix as a separator:
@@ -63,7 +63,7 @@ pub(super) fn highlight(
         }
         Some(YamlHighlight { range, kind })
     })?;
-    Ok(disjoint_ranges(&raw, priority)?)
+    Ok((disjoint_ranges(&raw, priority)?, structure))
 }
 
 fn highlight_kind(capture: &str, node: Node<'_>, source: &str) -> Option<YamlHighlightKind> {

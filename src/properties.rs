@@ -39,11 +39,11 @@ pub fn analyze(source: &str) -> PropertiesAnalysis {
         return result;
     }
     PropertiesAnalysis {
-        highlights: Vec::new(),
         diagnostics: vec![PropertiesDiagnostic {
             range: 0..0,
             kind: PropertiesDiagnosticKind::ResourceLimit,
         }],
+        ..PropertiesAnalysis::default()
     }
 }
 

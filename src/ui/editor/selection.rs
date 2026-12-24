@@ -1,6 +1,7 @@
 //! Визуальный слой выделения редактора. TextEdit по-прежнему обрабатывает
 //! мышь, клавиатуру, буфер обмена, IME и историю; заменяется только его фигура текста.
-mod keys;
+pub(super) mod expand;
+pub(super) mod keys;
 pub(super) mod pointer;
 
 use std::sync::Arc;
@@ -19,25 +20,45 @@ pub(super) fn navigate(
     ui: &Ui,
     id: eframe::egui::Id,
     state: &mut TextEditState,
-    layout: impl FnOnce() -> Arc<Galley>,
+    galley: &Galley,
+    document: &crate::workspace::PreviewText,
+    commands: &[keys::Command],
 ) -> Option<(CCursor, f32)> {
-    let keys = keys::take(ui);
-    if keys.is_empty() {
+    if commands.is_empty() {
         return None;
     }
-    let galley = layout();
     let row = crate::theme::metrics::EDITOR_LINE_HEIGHT;
     let page = (ui.clip_rect().height() / row).floor().max(1.) * row;
-    let (range, scroll) = keys::apply(
-        ui.ctx().os(),
-        &galley,
-        state.cursor.range(&galley).unwrap_or_default(),
-        &keys,
-        page,
-    );
-    state.cursor.set_char_range(Some(range));
-    state.clone().store(ui.ctx(), id);
-    Some((range.primary, scroll))
+    let mut range = state.cursor.range(galley).unwrap_or_default();
+    let mut trace = expand::saved(ui.ctx(), id, range);
+    let mut scroll = 0.;
+    let mut navigated = false;
+    for command in commands {
+        match *command {
+            keys::Command::Move(key, modifiers) => {
+                trace = None;
+                scroll +=
+                    keys::apply_motion(ui.ctx().os(), galley, &mut range, key, modifiers, page);
+                navigated = true;
+            }
+            keys::Command::Expand { shrink } => {
+                navigated |= expand::step(document, &mut range, &mut trace, shrink);
+                scroll = 0.;
+            }
+            keys::Command::Copy if !range.is_empty() => {
+                ui.ctx()
+                    .copy_text(range.slice_str(galley.text()).to_owned());
+            }
+            keys::Command::Copy => {}
+        }
+    }
+    expand::store(ui.ctx(), id, trace);
+    if navigated {
+        state.cursor.set_char_range(Some(range));
+        state.clone().store(ui.ctx(), id);
+        return Some((expand::anchor(ui.ctx(), id, range), scroll));
+    }
+    None
 }
 
 pub(super) fn paint_start(ui: &Ui) -> ShapeIdx {

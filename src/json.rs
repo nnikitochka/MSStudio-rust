@@ -84,12 +84,14 @@ pub fn analyze(source: &str) -> JsonAnalysis {
         });
     }
     match highlight::highlight(body, &lexical, Instant::now() + PHASE_BUDGET) {
-        Ok(mut highlights) => {
+        Ok((mut highlights, mut structure)) => {
             for span in &mut highlights {
                 span.range.start += offset;
                 span.range.end += offset;
             }
             result.highlights = highlights;
+            structure.shift(offset);
+            result.structure = structure;
         }
         Err(error) => result.diagnostics.push(global(error.into())),
     }

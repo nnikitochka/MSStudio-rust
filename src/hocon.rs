@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::syntax::{
     Analysis, Diagnostic, Highlight, HighlightError, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES,
-    PHASE_BUDGET, disjoint_ranges,
+    PHASE_BUDGET, Structure, disjoint_ranges,
 };
 
 pub type HoconAnalysis = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
@@ -54,14 +54,18 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     let mut result = HoconAnalysis::default();
     // Лексическая ошибка имеет более точную позицию, например внутри строки.
     // Показываем первую ошибку, а не вторичные последствия её восстановления.
-    let diagnostic = match (lexical.error, parsed) {
-        (Some(lexical), Err(grammar::Failure::Syntax(grammar)))
+    let (ranges, failure) = match parsed {
+        Ok(ranges) => (ranges, None),
+        Err(failure) => (Vec::new(), Some(failure)),
+    };
+    let diagnostic = match (lexical.error, failure) {
+        (Some(lexical), Some(grammar::Failure::Syntax(grammar)))
             if grammar.range.start < lexical.range.start =>
         {
             Some(grammar)
         }
         (Some(lexical), _) => Some(lexical),
-        (None, Err(grammar::Failure::Syntax(grammar))) => Some(grammar),
+        (None, Some(grammar::Failure::Syntax(grammar))) => Some(grammar),
         (None, _) => None,
     };
     if let Some(error) = diagnostic {
@@ -79,6 +83,19 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             });
         }
     }
+    result.structure = Structure::from_ranges(ranges);
+    result.structure.set_escapes(
+        lexical
+            .spans
+            .iter()
+            .filter(|span| {
+                matches!(
+                    span.kind,
+                    HoconHighlightKind::Escape | HoconHighlightKind::InvalidEscape
+                )
+            })
+            .map(|span| span.range.clone()),
+    );
     match disjoint_ranges(&lexical.spans, priority) {
         Ok(spans) if Instant::now() < deadline => result.highlights = spans,
         Ok(_) | Err(HighlightError::ResourceLimit) => return limited(),
