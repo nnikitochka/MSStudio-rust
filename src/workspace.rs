@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -21,7 +21,7 @@ pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
 };
 pub(crate) use image::{ImageState, LoadedFile, RestoredFile};
-pub(crate) use session::session_path_cost;
+pub(crate) use session::{ROOT_SCROLL_METADATA_COST, TreeScrollRestore, session_path_cost};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum FolderId {
@@ -369,8 +369,8 @@ pub(crate) struct Workspace {
     expanded: BTreeSet<FolderId>,
     selected_node: Option<TreeId>,
     carets: HashMap<FileId, (usize, usize)>,
-    tree_scroll: Option<[u32; 2]>,
-    restore_tree_scroll: bool,
+    tree_scroll_by_root: BTreeMap<ServerRootId, [u32; 2]>,
+    restore_tree_scroll: Option<TreeScrollRestore>,
     editor_scroll: HashMap<FileId, [u32; 2]>,
     restore_editor_scroll: HashSet<FileId>,
     pub(crate) restore_incomplete: bool,
@@ -425,11 +425,10 @@ impl Workspace {
             return false;
         }
         self.active_root = Some(root);
-        // Раскрытые папки принадлежат конкретным корням. Выделение и видимая
-        // прокрутка относятся к выбранной сборке, не переносятся между ними.
+        // Раскрытие и смещение сохраняются у своих корней; выделение
+        // обычной сменой сборки не переносится.
         self.selected_node = None;
-        self.tree_scroll = Some([0, 0]);
-        self.restore_tree_scroll = true;
+        self.restore_tree_scroll = Some(TreeScrollRestore::RootSwitch);
         true
     }
     pub(crate) fn file_ids(&self) -> &[FileId] {

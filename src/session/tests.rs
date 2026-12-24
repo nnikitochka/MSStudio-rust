@@ -80,6 +80,7 @@ fn example(project: &Project) -> SessionState {
             ],
             active: Some(other),
             tree_scroll: Some([8.0, 900.5]),
+            tree_scroll_by_root: BTreeMap::new(),
             panels: PanelState {
                 visible: [true, false, false],
                 project_size: 1900,
@@ -174,6 +175,19 @@ fn validates_identifiers_paths_sizes_uniqueness_and_active_tabs() {
     let mut invalid = state.clone();
     invalid.projects[0].tabs[1].caret = (0, 1);
     assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    for offset in [[-1., 0.], [0., f32::INFINITY]] {
+        let mut invalid = state.clone();
+        invalid.projects[0]
+            .tree_scroll_by_root
+            .insert(server, offset);
+        assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    }
+    let mut invalid = state.clone();
+    let invalid_root = serde_json::from_value(serde_json::json!(0)).unwrap();
+    invalid.projects[0]
+        .tree_scroll_by_root
+        .insert(invalid_root, [1., 2.]);
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
     assert_eq!(repo.load().unwrap(), state);
 }
 
@@ -186,6 +200,16 @@ fn limits_state_items_and_serialized_bytes_before_replacing_previous_file() {
     repo.save(&state).unwrap();
     let mut too_many = state.clone();
     too_many.projects[0].tabs = vec![state.projects[0].tabs[0].clone(); MAX_TABS + 1];
+    assert_eq!(repo.save(&too_many), Err(SessionError::LimitExceeded));
+    let mut too_many = state.clone();
+    too_many.projects[0].tree_scroll_by_root = (1..=MAX_ROOTS + 1)
+        .map(|id| {
+            (
+                serde_json::from_value(serde_json::json!(id)).unwrap(),
+                [1., 2.],
+            )
+        })
+        .collect();
     assert_eq!(repo.save(&too_many), Err(SessionError::LimitExceeded));
     let mut too_large = state.clone();
     let server = project.roots()[0].id();

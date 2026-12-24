@@ -12,6 +12,14 @@ use super::*;
 const EXPANDED_PATH_BUDGET: usize = 512 * 1024;
 // Оставляем запас для общей оболочки JSON и настроек окна/панелей.
 const PROJECT_STATE_BUDGET: usize = 1000 * 1024;
+// Запас на ID, две координаты и оформление JSON.
+pub(crate) const ROOT_SCROLL_METADATA_COST: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeScrollRestore {
+    RootSwitch,
+    Session,
+}
 
 impl Workspace {
     pub(crate) fn epoch(&self) -> u64 {
@@ -19,22 +27,27 @@ impl Workspace {
     }
 
     pub(crate) fn tree_scroll(&self) -> Option<[u32; 2]> {
-        self.tree_scroll
+        self.active_root.map(|root| {
+            self.tree_scroll_by_root
+                .get(&root)
+                .copied()
+                .unwrap_or_default()
+        })
     }
-    pub(crate) fn restore_tree_scroll(&self) -> bool {
+    pub(crate) fn restore_tree_scroll(&self) -> Option<TreeScrollRestore> {
         self.restore_tree_scroll
     }
 
-    pub(crate) fn set_tree_scroll(&mut self, root: Option<ServerRootId>, x: u32, y: u32) -> bool {
-        if root != self.active_root {
+    pub(crate) fn set_tree_scroll(&mut self, root: ServerRootId, x: u32, y: u32) -> bool {
+        if self.active_root != Some(root) {
             return false;
         }
-        self.restore_tree_scroll = false;
-        let offset = Some([x, y]);
-        if self.tree_scroll == offset {
+        self.restore_tree_scroll = None;
+        let offset = [x, y];
+        if self.tree_scroll() == Some(offset) {
             return false;
         }
-        self.tree_scroll = offset;
+        self.tree_scroll_by_root.insert(root, offset);
         true
     }
 
@@ -86,6 +99,7 @@ impl Workspace {
             TreeSelection::ProjectRoot => 0,
         });
         let fixed = 2048
+            + self.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
             + self.tab_metadata_cost()
             + selected_cost
             + active.as_ref().map_or(0, session_path_cost);
@@ -123,7 +137,12 @@ impl Workspace {
                 .take(MAX_TABS)
                 .collect(),
             active,
-            tree_scroll: self.tree_scroll.map(to_saved_scroll),
+            tree_scroll: None,
+            tree_scroll_by_root: self
+                .tree_scroll_by_root
+                .iter()
+                .map(|(&root, &offset)| (root, to_saved_scroll(offset)))
+                .collect(),
             panels: Default::default(),
         })
     }
@@ -238,14 +257,25 @@ impl Workspace {
             self.select_node(selected);
         }
 
-        // Если сохранённый корень больше не зарегистрирован, выбираем первый
-        // доступный и не применяем его чужую прокрутку.
-        self.tree_scroll = if state.active_root.is_some() && state.active_root == self.active_root {
-            state.tree_scroll.map(from_saved_scroll)
-        } else {
-            Some([0, 0])
-        };
-        self.restore_tree_scroll = self.tree_scroll.is_some();
+        // Удалённые сборки не переносят смещение на новый активный корень.
+        self.tree_scroll_by_root = self
+            .server_roots()
+            .filter_map(|(root, _)| {
+                Some((
+                    root,
+                    from_saved_scroll(*state.tree_scroll_by_root.get(&root)?),
+                ))
+            })
+            .collect();
+        // У старого снимка без ID выбранной сборки нет однозначного владельца.
+        if let (Some(root), Some(offset)) = (state.active_root, state.tree_scroll)
+            && self.active_root == Some(root)
+        {
+            self.tree_scroll_by_root
+                .entry(root)
+                .or_insert_with(|| from_saved_scroll(offset));
+        }
+        self.restore_tree_scroll = self.active_root.map(|_| TreeScrollRestore::Session);
 
         // Восстанавливаем порядок и метаданные вкладок, не читая содержимое
         // всех файлов. Реальный снимок нужен пока только активной вкладке.

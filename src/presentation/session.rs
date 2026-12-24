@@ -9,7 +9,10 @@ use msstudio::{
     },
 };
 
-use crate::{localization::Key, workspace::session_path_cost};
+use crate::{
+    localization::Key,
+    workspace::{ROOT_SCROLL_METADATA_COST, session_path_cost},
+};
 
 const HISTORY_BUDGET: usize = 1024 * 1024;
 
@@ -204,7 +207,8 @@ impl Presentation {
 }
 
 fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
-    1024 + state.expanded.iter().map(session_path_cost).sum::<usize>()
+    1024 + state.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
+        + state.expanded.iter().map(session_path_cost).sum::<usize>()
         + state
             .tabs
             .iter()

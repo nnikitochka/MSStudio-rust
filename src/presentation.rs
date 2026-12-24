@@ -116,7 +116,7 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
-    SetTreeScroll(Option<ServerRootId>, u32, u32),
+    SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
     AddServerRoot,
     SetEditorScroll(FileId, u32, u32),

@@ -10,7 +10,7 @@ use crate::{
     localization::Key,
     workspace::{
         FileId, Node, PreviewText, SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxErrorPosition,
-        SyntaxFormat, TabGroup, TreeId, Workspace,
+        SyntaxFormat, TabGroup, TreeId, TreeScrollRestore, Workspace,
     },
 };
 
@@ -164,7 +164,7 @@ pub(crate) struct ProjectModel {
     pub root: Option<ServerRootId>,
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
-    pub restore_scroll: bool,
+    pub restore_scroll: Option<TreeScrollRestore>,
     pub title: Key,
     pub hide: Control,
     pub rows: Vec<ProjectRow>,

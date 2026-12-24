@@ -1,13 +1,13 @@
 //! Переживающее перезапуск состояние рабочей области. Без содержимого файлов.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
 use crate::project_files::safe_open;
-use crate::projects::{MAX_FILE_BYTES, ProjectFileId, ProjectId, ServerRootId};
+use crate::projects::{MAX_FILE_BYTES, MAX_ROOTS, ProjectFileId, ProjectId, ServerRootId};
 
 mod repository;
 #[cfg(test)]
@@ -43,7 +43,11 @@ pub struct ProjectSessionState {
     pub selected: Option<TreeSelection>,
     pub tabs: Vec<TabState>,
     pub active: Option<ProjectFileId>,
+    /// Поле прежних сессий: смещение только явно выбранной сборки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_scroll: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree_scroll_by_root: BTreeMap<ServerRootId, [f32; 2]>,
     pub panels: PanelState,
 }
 
@@ -58,6 +62,7 @@ impl ProjectSessionState {
             tabs: Vec::new(),
             active: None,
             tree_scroll: None,
+            tree_scroll_by_root: BTreeMap::new(),
             panels: PanelState::default(),
         }
     }
@@ -163,11 +168,18 @@ impl SessionState {
 
 impl ProjectSessionState {
     fn validate(&self) -> Result<(), SessionError> {
-        if self.expanded.len() > MAX_EXPANDED || self.tabs.len() > MAX_TABS {
+        if self.expanded.len() > MAX_EXPANDED
+            || self.tabs.len() > MAX_TABS
+            || self.tree_scroll_by_root.len() > MAX_ROOTS
+        {
             return Err(SessionError::LimitExceeded);
         }
         if self.active_root.is_some_and(|root| !root.valid())
             || !valid_scroll(self.tree_scroll)
+            || self
+                .tree_scroll_by_root
+                .iter()
+                .any(|(&root, &offset)| !root.valid() || !valid_scroll(Some(offset)))
             || !self.panels.valid_sizes()
         {
             return Err(SessionError::InvalidState);

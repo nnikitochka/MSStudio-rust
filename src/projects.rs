@@ -24,7 +24,7 @@ pub use repository::ProjectRepository;
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_ROOTS: usize = 16;
+pub(crate) const MAX_ROOTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProjectId(u64);

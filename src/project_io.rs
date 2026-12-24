@@ -1522,7 +1522,10 @@ mod tests {
         action(&mut state, &repo, Action::OpenFile(game_file));
         state.dispatch(Action::SetCaret(game_file, 2, 4));
         state.dispatch(Action::SetEditorScroll(game_file, 5, 90));
+        state.dispatch(Action::SetTreeScroll(roots[0], 7, 42));
         state.dispatch(Action::SelectRoot(roots[1]));
+        assert_eq!(state.model().project.unwrap().scroll, Some([0, 0]));
+        state.dispatch(Action::SetTreeScroll(roots[1], 13, 69));
         let proxy_file = state
             .model()
             .project
@@ -1550,10 +1553,10 @@ mod tests {
                 .iter()
                 .any(|row| row.id == TreeId::File(game_file))
         );
+        assert_eq!(state.model().project.unwrap().scroll, Some([7, 42]));
         state.dispatch(Action::SelectTreeNode(TreeId::File(game_file)));
-        state.dispatch(Action::SetTreeScroll(Some(roots[0]), 7, 42));
         assert_eq!(
-            state.dispatch(Action::SetTreeScroll(Some(roots[1]), 20, 20)),
+            state.dispatch(Action::SetTreeScroll(roots[1], 20, 20)),
             Effect::None
         );
         state.dispatch(Action::ResizePanel(PanelId::Project, 3500));
@@ -1579,7 +1582,11 @@ mod tests {
         assert_eq!(project.active, Some(project.tabs[1].file.clone()));
         assert_eq!(project.expanded.len(), 1);
         assert_eq!(project.active_root, Some(roots[0]));
-        assert_eq!(project.tree_scroll, Some([7., 42.]));
+        assert_eq!(
+            project.tree_scroll_by_root,
+            [(roots[0], [7., 42.]), (roots[1], [13., 69.])].into()
+        );
+        assert_eq!(project.tree_scroll, None);
         assert_eq!(project.panels.visible, [true, false, false]);
         assert_eq!(project.panels.project_size, 3500);
 
@@ -1624,7 +1631,7 @@ mod tests {
         assert_eq!(model.editor.document.as_ref().unwrap().caret, (1, 5));
         assert!(model.editor.document.as_ref().unwrap().restore_scroll);
         assert_eq!(model.project.as_ref().unwrap().scroll, Some([7, 42]));
-        assert!(model.project.as_ref().unwrap().restore_scroll);
+        assert!(model.project.as_ref().unwrap().restore_scroll.is_some());
         assert!(
             model
                 .project
@@ -1635,6 +1642,18 @@ mod tests {
                 .any(|row| row.selected && row.label.as_ref() == "config.yml")
         );
         assert_eq!(restored.session_snapshot(window.clone()), saved);
+        restored.dispatch(Action::SelectRoot(roots[1]));
+        let tree = restored.model().project.unwrap();
+        assert_eq!(tree.scroll, Some([13, 69]));
+        assert!(tree.restore_scroll.is_some());
+        restored.dispatch(Action::SelectRoot(roots[0]));
+        let tree = restored.model().project.unwrap();
+        assert_eq!(tree.scroll, Some([7, 42]));
+        assert!(
+            tree.rows
+                .iter()
+                .any(|row| row.label.as_ref() == "config.yml")
+        );
         // Удалённая вкладка пропускается, оставшаяся и геометрия восстанавливаются.
         fs::remove_file(proxy.join("config.yml")).unwrap();
         let mut partial = Presentation::new(Localization::russian());
@@ -1744,10 +1763,16 @@ mod tests {
         }
         let first = repo.open(&project_id).unwrap().roots()[0].id();
         let foreign = repo.open(&other_id).unwrap().roots()[0].id();
-        for root in [None, Some(foreign)] {
+        for (root, expected) in [
+            (None, [0, 0]),
+            (Some(foreign), [0, 0]),
+            (Some(first), [500, 200]),
+        ] {
             let mut profile = ProjectSessionState::new(project_id);
             profile.active_root = root;
             profile.tree_scroll = Some([500., 200.]);
+            // Устаревший корень не должен попасть в новый снимок даже из карты.
+            profile.tree_scroll_by_root.insert(foreign, [333., 333.]);
             let state = SessionState {
                 last_project: Some(project_id),
                 projects: vec![profile],
@@ -1758,9 +1783,15 @@ mod tests {
             complete(&mut restored, &repo, effect);
             let tree = restored.model().project.unwrap();
             assert_eq!(tree.root, Some(first));
-            assert_eq!(tree.scroll, Some([0, 0]));
+            assert_eq!(tree.scroll, Some(expected));
             assert_eq!(tree.rows.len(), 1);
             assert_eq!(tree.rows[0].label.as_ref(), "a.yml");
+            let profile = restored
+                .session_snapshot(Default::default())
+                .projects
+                .remove(0);
+            assert!(!profile.tree_scroll_by_root.contains_key(&foreign));
+            assert_eq!(profile.tree_scroll, None);
         }
     }
 
