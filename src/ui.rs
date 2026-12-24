@@ -446,6 +446,15 @@ impl Studio {
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
+        if self.pending_edit_exit.is_none()
+            && let Some(target) = self.presentation.experimental_input_target()
+            && let Some(input) = editor::experimental::take_prepaint_input(ui.ctx(), target)
+            && self.apply_candidate_input(ui.ctx(), input)
+        {
+            // Текст уже попадёт в этот кадр. Следующий вызов logic
+            // нужен для штатного планирования автосохранения.
+            ui.ctx().request_repaint();
+        }
 
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
@@ -551,13 +560,7 @@ impl Studio {
                     }
                 }
                 editor::DocumentUpdate::Experimental(Ok(input)) => {
-                    let feedback = self
-                        .presentation
-                        .apply_experimental_input(input, Instant::now());
-                    if let Some(text) = feedback.clipboard {
-                        ui.ctx().copy_text(text);
-                    }
-                    feedback.changed || feedback.error.is_some()
+                    self.apply_candidate_input(ui.ctx(), input)
                 }
                 editor::DocumentUpdate::Experimental(Err(reason)) => {
                     self.presentation.session_notice(reason);
@@ -574,6 +577,20 @@ impl Studio {
             self.project_status(ui, status, &mut actions);
         }
         self.apply_actions(ui.ctx(), actions);
+    }
+
+    fn apply_candidate_input(
+        &mut self,
+        context: &Context,
+        input: crate::presentation::ExperimentalInput,
+    ) -> bool {
+        let feedback = self
+            .presentation
+            .apply_experimental_input(input, Instant::now());
+        if let Some(text) = feedback.clipboard {
+            context.copy_text(text);
+        }
+        feedback.changed || feedback.error.is_some()
     }
 
     fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {
@@ -733,10 +750,10 @@ impl eframe::App for Studio {
 }
 
 #[cfg(test)]
-pub(crate) fn workbench_frame_for_test(
+pub(crate) fn workbench_frames_for_test(
     state: Presentation,
-    events: Vec<eframe::egui::Event>,
-) -> Presentation {
+    frames: impl IntoIterator<Item = Vec<eframe::egui::Event>>,
+) -> (Presentation, eframe::egui::FullOutput) {
     let context = Context::default();
     let mut studio = Studio::with_state(
         &context,
@@ -747,8 +764,10 @@ pub(crate) fn workbench_frame_for_test(
         state,
         ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
     );
-    context
-        .run_ui(
+    let mut output = eframe::egui::FullOutput::default();
+    for events in frames {
+        output.drop_without_applying_deltas();
+        output = context.run_ui(
             eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
                     eframe::egui::Pos2::ZERO,
@@ -758,9 +777,9 @@ pub(crate) fn workbench_frame_for_test(
                 ..Default::default()
             },
             |ui| studio.workbench(ui),
-        )
-        .drop_without_applying_deltas();
-    studio.presentation
+        );
+    }
+    (studio.presentation, output)
 }
 
 #[cfg(test)]

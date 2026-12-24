@@ -19,6 +19,31 @@ impl Presentation {
         self.workspace.configure_experimental_editor(enabled);
     }
 
+    /// Только токен владельца: быстрый ввод не удерживает снимок текста
+    /// перед правкой и не строит старую модель кадра.
+    pub(crate) fn experimental_input_target(&self) -> Option<super::ExperimentalInput> {
+        if !self.experimental_editor
+            || self.focus != FocusTarget::Editor
+            || self.maximized_panel.is_some()
+            || self.show_menu
+            || !self.can_open_search()
+        {
+            return None;
+        }
+        let id = self.workspace.active_file()?;
+        if !self.workspace.can_edit(id) {
+            return None;
+        }
+        let revision = self.workspace.experimental_document(id)?.revision;
+        Some(super::ExperimentalInput {
+            id,
+            epoch: self.workspace.epoch(),
+            generation: self.workspace.edit_generation(id),
+            revision,
+            commands: Vec::new(),
+        })
+    }
+
     pub(crate) fn apply_experimental_input(
         &mut self,
         input: super::ExperimentalInput,

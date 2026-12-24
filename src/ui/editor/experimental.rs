@@ -31,6 +31,7 @@ struct Interaction {
     head: usize,
     dragging: bool,
     preedit: String,
+    preedit_active: bool,
     logical_focus: bool,
     editing_focus: bool,
     owned_last_frame: bool,
@@ -53,6 +54,7 @@ impl Interaction {
         let had_composition = self.owns_composition;
         self.invalid_ime_commit |= had_composition;
         self.owns_composition = false;
+        self.preedit_active = false;
         self.preedit.clear();
         had_composition
     }
@@ -124,6 +126,71 @@ pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
     })
 }
 
+/// Обычный набор клавиш уже принадлежит этой поверхности. Его можно
+/// применить перед построением модели, не раскладывая предыдущий снимок.
+/// Мышь, IME и глобальные команды требуют обычного порядка обработки.
+pub(in crate::ui) fn take_prepaint_input(
+    ctx: &Context,
+    mut target: ExperimentalInput,
+) -> Option<ExperimentalInput> {
+    let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
+    if eframe::egui::Popup::is_any_open(ctx)
+        || !Interaction::lookup(ctx, owner).is_some_and(|state| {
+            state.owned_last_frame && !state.dragging && !state.owns_composition
+        })
+        || ctx.memory(|memory| memory.focused().is_some_and(|id| id != owner))
+    {
+        return None;
+    }
+    let commands = ctx.input_mut(|input| {
+        if input.events.is_empty()
+            || input.events.len() > MAX_PLATFORM_EVENTS
+            || !input.focused
+            || input.viewport().visible() == Some(false)
+            || input.viewport().close_requested()
+            || input.pointer.any_down()
+            || input.modifiers.alt
+            || !input.events.iter().all(is_prepaint_event)
+        {
+            return None;
+        }
+        let mut commands = Vec::new();
+        input.events.retain_mut(|event| {
+            if let Some(command) = keyboard_event(event) {
+                commands.push(command);
+                false
+            } else {
+                true
+            }
+        });
+        (!commands.is_empty()).then_some(commands)
+    })?;
+    target.commands = commands;
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame)));
+    Some(target)
+}
+
+fn is_prepaint_event(event: &Event) -> bool {
+    match event {
+        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
+        Event::ModifiersChanged(mods) => !mods.alt,
+        Event::Key { key, modifiers, .. } => {
+            !modifiers.alt
+                && (key_command(*key, *modifiers).is_some()
+                    || matches!(
+                        key,
+                        Key::ControlLeft | Key::ControlRight | Key::ShiftLeft | Key::ShiftRight
+                    )
+                    || (!modifiers.ctrl
+                        && !modifiers.command
+                        && !modifiers.mac_cmd
+                        && (*key == Key::Space || key.symbol_or_name().len() == 1)))
+        }
+        _ => false,
+    }
+}
+
 pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
     model.active
         && model.document.as_ref().is_some_and(|doc| {
@@ -132,7 +199,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
                     ctx,
                     super::editable::widget_id(doc.epoch, doc.id, doc.generation),
                 )
-                .is_some_and(|state| !state.preedit.is_empty())
+                .is_some_and(|state| state.owns_composition)
         })
 }
 
@@ -194,6 +261,7 @@ impl<'a> Surface<'a> {
             head,
             dragging: false,
             preedit: String::new(),
+            preedit_active: false,
             logical_focus: editor_active,
             editing_focus: editor_active,
             owned_last_frame: false,
@@ -375,7 +443,6 @@ impl<'a> Surface<'a> {
         let mut stale_commit = false;
         if self.enabled {
             ui.input_mut(|input| {
-                let modifiers_now = input.modifiers;
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
                         self.pointer
@@ -424,7 +491,8 @@ impl<'a> Surface<'a> {
                         }
                         _ if !focused => None,
                         Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                            if !text.is_empty() {
+                            self.state.preedit_active = !text.is_empty();
+                            if self.state.preedit_active {
                                 self.state.invalid_ime_commit = false;
                                 self.state.owns_composition = true;
                             }
@@ -438,6 +506,7 @@ impl<'a> Surface<'a> {
                                 && (self.previous_owner || self.state.owns_composition);
                             self.state.preedit.clear();
                             self.state.owns_composition = false;
+                            self.state.preedit_active = false;
                             self.state.invalid_ime_commit = false;
                             if !valid_owner && !text.is_empty() {
                                 stale_commit = true;
@@ -449,31 +518,23 @@ impl<'a> Surface<'a> {
                             key: Key::Escape,
                             pressed: true,
                             ..
-                        } if !self.state.preedit.is_empty() => {
+                        } if self.state.owns_composition => {
                             interrupt_ime |= self.state.cancel_composition();
                             return false;
                         }
-                        Event::Text(_) | Event::Key { .. } if !self.state.preedit.is_empty() => {
+                        Event::Text(_) | Event::Key { .. } if self.state.preedit_active => {
                             return false;
                         }
-                        Event::Paste(text) if !text.is_empty() => {
-                            interrupt_ime |= self.state.cancel_composition();
-                            Some(EditorInput::Insert(std::mem::take(text)))
+                        Event::Cut if self.state.preedit_active => None,
+                        _ => {
+                            let command = keyboard_event(event);
+                            if command.is_some() && self.state.owns_composition {
+                                // Вставка из буфера обмена или новая команда
+                                // после пустого preview отменяет старую IME.
+                                interrupt_ime |= self.state.cancel_composition();
+                            }
+                            command
                         }
-                        Event::Text(text)
-                            if !text.is_empty() && (!modifiers_now.alt || modifiers_now.ctrl) =>
-                        {
-                            Some(EditorInput::Insert(std::mem::take(text)))
-                        }
-                        Event::Copy => Some(EditorInput::Copy),
-                        Event::Cut if self.state.preedit.is_empty() => Some(EditorInput::Cut),
-                        Event::Key {
-                            key,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } => key_command(*key, *modifiers),
-                        _ => None,
                     };
                     let Some(command) = command else {
                         return true;
@@ -492,13 +553,18 @@ impl<'a> Surface<'a> {
         if focused {
             ui.memory_mut(|memory| memory.request_focus(self.state.owner));
             if let Some(rect) = self.caret_rect {
+                let frame = ui.ctx().cumulative_frame_nr();
                 caret::paint_virtual(
                     ui,
                     self.state.owner,
                     self.state.head,
                     rect,
                     self.viewport_rect,
-                    !commands.is_empty(),
+                    !commands.is_empty()
+                        || ui.ctx().data(|data| {
+                            data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
+                                == Some((self.state.owner, frame))
+                        }),
                     color(palette.caret),
                 );
                 paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
@@ -573,6 +639,24 @@ fn ensure_visible(coordinate: f32, scroll: f32, viewport: f32, extent: f32) -> f
         coordinate.max(0.)
     } else {
         scroll.max(coordinate + extent - viewport)
+    }
+}
+
+fn keyboard_event(event: &mut Event) -> Option<EditorInput> {
+    match event {
+        Event::Text(text) if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r") => {
+            Some(EditorInput::Insert(std::mem::take(text)))
+        }
+        Event::Paste(text) if !text.is_empty() => Some(EditorInput::Insert(std::mem::take(text))),
+        Event::Copy => Some(EditorInput::Copy),
+        Event::Cut => Some(EditorInput::Cut),
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => key_command(*key, *modifiers),
+        _ => None,
     }
 }
 
@@ -797,6 +881,88 @@ mod tests {
             route(&ctx, &doc, true, false, vec![commit()]),
             Some(Err(Label::EditorExperimentalInputInterrupted))
         ));
+    }
+
+    #[test]
+    fn paste_after_empty_preedit_cancels_the_old_commit_without_losing_paste() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let preedit = |text: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![preedit("\n入力"), preedit("")]
+            )
+            .is_none()
+        );
+        let paste = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Paste("новый текст".into())],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(
+            matches!(paste.commands.as_slice(), [EditorInput::Insert(text)] if text == "новый текст")
+        );
+        assert!(matches!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![Event::Ime(ImeEvent::Commit("старый".into()))]
+            ),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+    }
+
+    #[test]
+    fn platform_text_from_alt_layout_is_preserved_in_normal_event_path() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let input = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![
+                Event::ModifiersChanged(Modifiers::ALT),
+                Event::Text("€".into()),
+            ],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(input.commands.as_slice(), [EditorInput::Insert(text)] if text == "€"));
+    }
+
+    #[test]
+    fn enter_does_not_duplicate_a_platform_newline() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let input = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![key(Key::Enter, Modifiers::NONE), Event::Text("\n".into())],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(input.commands.as_slice(), [EditorInput::Insert(text)] if text == "\n"));
     }
 
     #[test]
