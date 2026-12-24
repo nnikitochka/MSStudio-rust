@@ -26,6 +26,10 @@ struct Editor {
 
 impl Editor {
     fn new(source: &str) -> Self {
+        Self::for_path(source, "test.yml")
+    }
+
+    fn for_path(source: &str, path: &str) -> Self {
         let context = Context::default();
         context.set_os(OperatingSystem::Nix);
         Self {
@@ -38,10 +42,7 @@ impl Editor {
                 generation: 1,
                 editable: true,
                 encoding: Some(TextEncoding::Lf { bom: false }),
-                document: PreviewText::for_path(
-                    source.to_owned(),
-                    std::path::Path::new("test.yml"),
-                ),
+                document: PreviewText::for_path(source.to_owned(), std::path::Path::new(path)),
                 caret: (1, 1),
                 scroll: None,
                 restore_scroll: false,
@@ -327,6 +328,112 @@ fn pointer_drag_and_clicks_select_char_word_and_one_complete_row() {
         "\n",
         "одна пустая строка, а не все соседние переводы"
     );
+}
+
+fn glyph_point(text: &eframe::egui::epaint::TextShape, source: &str, byte: usize, x: f32) -> Pos2 {
+    let index = source[..byte].chars().count();
+    let left = point(text, index);
+    let right = point(text, index + 1);
+    pos2(left.x + (right.x - left.x) * x, left.y)
+}
+
+fn double_click(editor: &mut Editor, at: Pos2) -> FullOutput {
+    editor.time += 1.;
+    editor.click(at, Modifiers::NONE);
+    editor.advance(vec![button(at, true, Modifiers::NONE)]);
+    editor.advance(vec![button(at, false, Modifiers::NONE)])
+}
+
+#[test]
+fn double_click_selects_whole_parsed_number_in_all_config_formats() {
+    for (path, source, literal) in [
+        ("test.yml", "ключ: -1\n", "-1"),
+        ("test.toml", "n=-12.5e-2\n", "-12.5e-2"),
+        ("test.json", r#"{"ключ":[-1,-12.5e-2]}"#, "-12.5e-2"),
+        ("test.properties", "n=-1   \n", "-1"),
+        ("test.conf", r#"ключ=[-1,-12.5e-2]"#, "-12.5e-2"),
+        ("test.toml", "n=+42\n", "+42"),
+    ] {
+        let mut editor = Editor::for_path(source, path);
+        let baseline = editor.advance(vec![]);
+        let (text, _) = rendered(&baseline, source);
+        let start = source.find(literal).unwrap();
+        let end = start + literal.len() - 1;
+        for (byte, x) in [(start, 0.2), (start, 0.8), (end, 0.2), (end, 0.8)]
+            .into_iter()
+            .chain(literal.find('.').map(|i| (start + i, 0.5)))
+        {
+            let at = glyph_point(text, source, byte, x);
+            let output = double_click(&mut editor, at);
+            assert_eq!(editor.selected(), literal, "{path}: {byte} ({x})");
+            let settled = output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    OutputCommand::TextSelectionSettled(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(settled, [literal], "{path}: {byte} ({x})");
+            let output = editor.advance(vec![Event::Copy]);
+            assert!(output.platform_output.commands.iter().any(
+                |command| matches!(command, OutputCommand::CopyText(text) if text == literal)
+            ));
+        }
+    }
+}
+
+fn click_glyph(editor: &mut Editor, source: &str, glyph: &str, x: f32) {
+    let baseline = editor.advance(vec![]);
+    let (text, _) = rendered(&baseline, source);
+    let at = glyph_point(text, source, source.find(glyph).unwrap(), x);
+    double_click(editor, at);
+}
+
+#[test]
+fn double_click_respects_number_token_boundaries_and_current_analysis() {
+    for (path, source, hit) in [
+        ("test.yml", "s: \"-1\"\n", "1"),
+        ("test.yml", "-1: value\n", "1"),
+        ("test.yml", "# -1\n", "1"),
+        ("test.yml", "tag: plugin-1\n", "1"),
+        ("test.json", "[-1,-2]", ","),
+        ("test.properties", "n=-1   \n", "   "),
+    ] {
+        let mut editor = Editor::for_path(source, path);
+        let mut plain = Editor::for_path(source, "test.txt");
+        for x in [0.2, 0.8] {
+            click_glyph(&mut editor, source, hit, x);
+            click_glyph(&mut plain, source, hit, x);
+            assert_eq!(editor.range(), plain.range(), "{path}: {source} ({x})");
+        }
+    }
+
+    let mut editor = Editor::new("n: -1\n");
+    let source = "# новая строка\nn: -1\n";
+    editor.document.document = editor.document.document.edited(source.into());
+    assert!(editor.document.document.highlight_analysis().is_some());
+    assert!(editor.document.document.analysis().is_none());
+    let mut plain = Editor::for_path(source, "test.txt");
+    for x in [0.2, 0.8] {
+        click_glyph(&mut editor, source, "1", x);
+        click_glyph(&mut plain, source, "1", x);
+        assert_eq!(editor.range(), plain.range());
+    }
+}
+
+#[test]
+fn triple_click_after_numeric_double_click_keeps_the_whole_line() {
+    let source = "n: -1\n";
+    let mut editor = Editor::new(source);
+    let baseline = editor.advance(vec![]);
+    let (text, _) = rendered(&baseline, source);
+    let at = glyph_point(text, source, source.find('-').unwrap(), 0.2);
+    double_click(&mut editor, at);
+    assert_eq!(editor.selected(), "-1");
+    editor.click(at, Modifiers::NONE);
+    assert_eq!(editor.selected(), source);
 }
 
 #[test]

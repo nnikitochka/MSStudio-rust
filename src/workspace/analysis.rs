@@ -109,6 +109,39 @@ impl SyntaxAnalysis {
         }
     }
 
+    /// Диапазоны отсортированы; разрешаем позицию каретки после последнего
+    /// глифа числа. Вызывающий отдельно проверяет попадание в сам глиф.
+    pub(crate) fn number_at(&self, byte: usize) -> Option<Range<usize>> {
+        use msstudio::{
+            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+            yaml::YamlHighlightKind as Y,
+        };
+
+        macro_rules! find {
+            ($analysis:expr, $kind:expr) => {{
+                let spans = &$analysis.highlights;
+                let next = spans.partition_point(|span| span.range.end <= byte);
+                spans
+                    .get(next)
+                    .filter(|span| span.range.start <= byte && span.kind == $kind)
+                    .or_else(|| {
+                        let previous = spans.get(next.checked_sub(1)?)?;
+                        (previous.range.end == byte && previous.kind == $kind).then_some(previous)
+                    })
+                    .map(|span| span.range.clone())
+            }};
+        }
+
+        match self {
+            Self::Yaml(a) => find!(a, Y::Number),
+            Self::Toml(a) => find!(a, T::Number),
+            Self::Properties(a) => find!(a, P::Number),
+            Self::Json(a) => find!(a, J::Number),
+            Self::Hocon(a) => find!(a, H::Number),
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Self::Yaml(analysis) => analysis.bytes(),

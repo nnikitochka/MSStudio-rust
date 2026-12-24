@@ -1,4 +1,5 @@
-//! Дополнение штатного TextEdit: тройной щелчок/drag выбирают целую строку с LF.
+//! Дополнение штатного TextEdit: двойной щелчок выбирает числовой токен,
+//! тройной щелчок/drag — целую строку с LF.
 use eframe::egui::{
     Galley, Id, OutputCommand, PointerButton, Pos2, Ui,
     text::{CCursor, CCursorRange},
@@ -24,10 +25,49 @@ fn row_range(galley: &Galley, origin: Pos2, at: Pos2) -> CCursorRange {
     CCursorRange::two(start, end + usize::from(row.ends_with_newline))
 }
 
+fn number_range(
+    galley: &Galley,
+    origin: Pos2,
+    at: Pos2,
+    document: &crate::workspace::PreviewText,
+) -> Option<CCursorRange> {
+    let analysis = document.analysis()?;
+    let pos = at - origin + vec2(galley.rect.left(), 0.);
+    let cursor = galley.cursor_from_pos(pos);
+    let location = galley.layout_from_cursor(cursor);
+    if location.row >= document.line_count() {
+        return None;
+    }
+    let line = document.line_range(location.row);
+    let source = &document.text[line.clone()];
+    let column = location.column.0;
+    let byte = line.start
+        + source
+            .char_indices()
+            .nth(column)
+            .map_or(source.len(), |(i, _)| i);
+    let number = analysis.number_at(byte)?;
+    let start = number.start.checked_sub(line.start)?;
+    let literal = source.get(start..number.end.checked_sub(line.start)?)?;
+    // Properties включает конечные пробелы в цветовой диапазон значения,
+    // но они не являются частью числа при щелчке.
+    let literal = literal.trim_end_matches([' ', '\t', '\x0c']);
+    let row_start = cursor.index.0 - column;
+    let start = CCursor::new(row_start + source[..start].chars().count());
+    let end = start + literal.chars().count();
+    let left = galley.pos_from_cursor(start);
+    let right = galley.pos_from_cursor(end);
+    // Ближайшая позиция каретки может попасть на границу соседней запятой
+    // или пробела. Подтверждаем попадание в отрисованную ячейку числа.
+    (left.top() <= pos.y && pos.y < left.bottom() && left.left() <= pos.x && pos.x < right.left())
+        .then_some(CCursorRange::two(start, end))
+}
+
 pub(in crate::ui::editor) fn select(
     ui: &Ui,
     edit: &mut TextEditOutput,
     commands_before: usize,
+    document: &crate::workspace::PreviewText,
 ) -> Option<CCursor> {
     let id = edit.response.id;
     let key = id.with("editor-line-selection");
@@ -48,7 +88,11 @@ pub(in crate::ui::editor) fn select(
     {
         ui.ctx()
             .data_mut(|data| data.insert_temp(key, Gesture::DoubleClick { at, time }));
-        return None;
+        // Если в том же пакете был ввод, снимок уже не относится к галлее.
+        let range = (!edit.response.changed() && ui.clip_rect().contains(at))
+            .then(|| number_range(&edit.galley, edit.galley_pos, at, document))
+            .flatten()?;
+        return Some(set_range(ui, edit, commands_before, released, range));
     }
     let pos = edit.response.interact_pointer_pos();
     let galley = &edit.galley;
@@ -96,13 +140,24 @@ pub(in crate::ui::editor) fn select(
     } else {
         return None;
     };
+    Some(set_range(ui, edit, commands_before, released, range))
+}
+
+fn set_range(
+    ui: &Ui,
+    edit: &mut TextEditOutput,
+    commands_before: usize,
+    released: bool,
+    range: CCursorRange,
+) -> CCursor {
+    let id = edit.response.id;
     if edit.state.cursor.char_range() != Some(range) {
         edit.state.cursor.set_char_range(Some(range));
         edit.state.clone().store(ui.ctx(), id);
         edit.cursor_range = Some(range);
         if released {
             ui.ctx().request_repaint();
-            // PRIMARY — тот же диапазон с LF, что позже прочитает команда Copy.
+            // PRIMARY — тот же диапазон, что позже прочитает команда Copy.
             // Убираем лишь уведомление, добавленное этим TextEdit.
             ui.output_mut(|output| {
                 if let Some(relative) = output.commands[commands_before..]
@@ -113,11 +168,11 @@ pub(in crate::ui::editor) fn select(
                 }
                 if !range.is_empty() {
                     output.commands.push(OutputCommand::TextSelectionSettled(
-                        range.slice_str(galley.text()).to_owned(),
+                        range.slice_str(edit.galley.text()).to_owned(),
                     ));
                 }
             });
         }
     }
-    Some(range.primary)
+    range.primary
 }

@@ -471,7 +471,7 @@ impl Studio {
                 navigated
             };
             let navigated = if enabled && previous.is_none() && preedit.is_none() {
-                selection::pointer::select(ui, &mut edit, commands_before)
+                selection::pointer::select(ui, &mut edit, commands_before, &active.document)
                     .map(|cursor| (cursor, 0.))
                     .or(navigated)
             } else {
