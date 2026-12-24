@@ -17,7 +17,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     project::file_icon,
-    scroll,
+    scroll::{self, IslandScrollArea},
     widgets::{IconButton, color, interactive, section, text, text_width},
 };
 
@@ -97,7 +97,7 @@ impl Studio {
         // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
         // области сохраняют собственную обработку направления прокрутки.
         tab_ui.style_mut().always_scroll_the_only_direction = true;
-        tab_scroll.show(&mut tab_ui, |ui| {
+        tab_scroll.show_file_tabs(&mut tab_ui, |ui| {
             for tab in &model.tabs {
                 let rect = self.editor_tab(ui, tab, model.active, actions);
                 // Выбранная вкладка становится видимой только при смене
@@ -355,7 +355,7 @@ impl Studio {
                 top: 6,
                 bottom: 0,
             })
-            .show_rows(
+            .show_island_rows(
                 &mut child,
                 metrics::EDITOR_LINE_HEIGHT,
                 active.document.line_count(),

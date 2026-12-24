@@ -19,7 +19,11 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, PreviewText, TextEncoding},
 };
 
-use super::{PREVIEW_TEXT_INSET, Studio, color, links, scroll, syntax};
+use super::{
+    PREVIEW_TEXT_INSET, Studio, color, links,
+    scroll::{self, IslandScrollArea},
+    syntax,
+};
 
 pub(crate) enum EditorUpdate {
     Changed {
@@ -349,7 +353,7 @@ impl Studio {
         } else {
             Id::unique("frozen-editor-text")
         };
-        let output = scroll.show(&mut child, |ui| {
+        let output = scroll.show_island(&mut child, |ui| {
             let mut edit = TextEdit::multiline(&mut buffer)
                 .code_editor()
                 .id(render_id)

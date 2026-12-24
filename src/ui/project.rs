@@ -12,6 +12,7 @@ use crate::{
 use super::{
     Studio,
     icons::{Icon, glyph},
+    scroll::IslandScrollArea,
     widgets::{color, control_action, interactive, text},
 };
 
@@ -179,7 +180,7 @@ impl Studio {
         if let Some(offset) = offset {
             scroll = scroll.scroll_offset(offset);
         }
-        let output = scroll.show_viewport(&mut child, |ui, viewport| {
+        let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let height = metrics::TREE_ROW_HEIGHT;
             let padding = metrics::TREE_VERTICAL_INSET;
             let origin = ui.max_rect().top();

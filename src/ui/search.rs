@@ -14,6 +14,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     project::file_icon,
+    scroll::IslandScrollArea,
     widgets::{color, interactive, section, text, text_width},
 };
 
@@ -290,7 +291,7 @@ impl Studio {
             .animated(false)
             .auto_shrink([false, false])
             .max_height(bounds.height())
-            .show_viewport(&mut list, |ui, viewport| {
+            .show_island_viewport(&mut list, |ui, viewport| {
                 let heading_height = if model.heading.is_some() { SECTION } else { 0. };
                 let origin = ui.max_rect().top();
                 ui.set_height(heading_height + model.rows.len() as f32 * row_height);

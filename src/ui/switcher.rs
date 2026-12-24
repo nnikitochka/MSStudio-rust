@@ -10,7 +10,7 @@ use crate::{
 use super::{
     Studio,
     project::file_icon,
-    scroll,
+    scroll::{self, IslandScrollArea},
     widgets::{color, interactive, island, text},
 };
 
@@ -194,7 +194,7 @@ impl Studio {
         let selected = follow
             .then(|| entries.iter().position(|entry| entry.selected))
             .flatten();
-        area.show_rows(
+        area.show_island_rows(
             &mut child,
             metrics::TREE_ROW_HEIGHT,
             entries.len(),

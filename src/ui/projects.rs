@@ -8,7 +8,7 @@ use crate::{
     theme::metrics,
 };
 
-use super::{Studio, widgets::color, window::modal_chrome_contains};
+use super::{Studio, scroll::IslandScrollArea, widgets::color, window::modal_chrome_contains};
 
 impl Studio {
     pub(super) fn project_manager(
@@ -45,7 +45,7 @@ impl Studio {
                 }
                 ScrollArea::vertical()
                     .max_height((ui.ctx().content_rect().height() - 130.).max(120.))
-                    .show(ui, |ui| {
+                    .show_island(ui, |ui| {
                         ui.add_enabled_ui(model.busy.is_none(), |ui| {
                             if model.add_root_only {
                                 self.root_form(ui, &model, &mut actions);
@@ -58,7 +58,7 @@ impl Studio {
                             ScrollArea::vertical()
                                 .id_salt("saved-projects")
                                 .max_height(130.)
-                                .show(ui, |ui| {
+                                .show_island(ui, |ui| {
                                     for project in model.projects {
                                         let active = model
                                             .active
@@ -117,7 +117,7 @@ impl Studio {
                                 ScrollArea::vertical()
                                     .id_salt("server-roots")
                                     .max_height(105.)
-                                    .show(ui, |ui| {
+                                    .show_island(ui, |ui| {
                                         for root in project.roots() {
                                             ui.label(root.name());
                                             ui.weak(root.path().display().to_string());

@@ -28,6 +28,11 @@ pub(crate) struct Palette {
     pub danger: u32,
     pub success: u32,
     pub warning: u32,
+    pub scroll_thumb: u32,
+    pub scroll_thumb_hover: u32,
+    pub scroll_track_hover: u32,
+    pub tab_scroll_thumb: u32,
+    pub tab_scroll_thumb_hover: u32,
     #[cfg(test)]
     pub language: u32,
     pub editor: EditorPalette,
@@ -100,6 +105,12 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     danger: 0xa63640,
     success: 0x73bd79,
     warning: 0xe7b570,
+    // RGBA: ManyIslandsDark ScrollBar.Transparent и ScrollBarPainter для вкладок.
+    scroll_thumb: 0x80808059,
+    scroll_thumb_hover: 0x8080808c,
+    scroll_track_hover: 0x8080801a,
+    tab_scroll_thumb: 0x434344ff,
+    tab_scroll_thumb_hover: 0x535455ff,
     #[cfg(test)]
     language: 0xa78cea,
     tree: TreePalette {
@@ -180,6 +191,12 @@ pub(crate) mod metrics {
     pub const PROJECT_HEADER_LABEL_INSET: f32 = 12.;
     pub const PROJECT_HEADER_TOOLBAR_INSET: f32 = 8.;
     pub const PROJECT_HEADER_BUTTON_SIZE: f32 = 22.;
+    // Бегунок MacScrollBarUI: 7 px заливки, без учёта едва видимого контура.
+    pub const SCROLLBAR_WIDTH: f32 = 7.;
+    pub const SCROLLBAR_EDGE_INSET: f32 = 2.;
+    // JBTabsImpl: полоса 5 px, нижний отступ бегунка 2 px до наведения.
+    pub const TAB_SCROLLBAR_IDLE_WIDTH: f32 = 3.;
+    pub const TAB_SCROLLBAR_HOVER_WIDTH: f32 = 5.;
     pub const TAB_HEIGHT: f32 = 28.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;

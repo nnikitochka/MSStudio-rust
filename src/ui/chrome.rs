@@ -15,6 +15,7 @@ use crate::{
 use super::{
     Studio,
     icons::{Icon, glyph},
+    scroll::IslandScrollArea,
     widgets::{color, control_response, text, text_width, toolbar_cell},
     window::resize_inset,
 };
@@ -205,7 +206,8 @@ impl Studio {
                 Popup::menu(&response).show(|ui| {
                     ui.set_min_width(160.);
                     ui.set_max_width(260.);
-                    ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    let area = ScrollArea::vertical().max_height(280.);
+                    area.show_island(ui, |ui| {
                         for (index, root) in model.roots.iter().enumerate() {
                             if !slots.iter().any(|(visible, _)| *visible == index)
                                 && ui

@@ -14,7 +14,8 @@ use msstudio::image_preview::ImagePreview;
 use crate::{localization::Key, presentation::EditorImage, theme::metrics, workspace::FileId};
 
 use super::super::{
-    Studio, scroll,
+    Studio,
+    scroll::{self, IslandScrollArea},
     widgets::{color, section},
 };
 
@@ -246,7 +247,7 @@ impl Studio {
             if let Some(offset) = target_offset.or_else(|| restore.then(|| view_state.pan.get())) {
                 scroll = scroll.scroll_offset(offset);
             }
-            let output = scroll.show(&mut view, |ui| {
+            let output = scroll.show_island(&mut view, |ui| {
                 let (outer, _) = ui.allocate_exact_size(extent, Sense::hover());
                 let image = Rect::from_center_size(outer.center(), scaled);
                 if enabled {
