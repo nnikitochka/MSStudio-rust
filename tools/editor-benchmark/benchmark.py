@@ -123,6 +123,30 @@ def memory(pid):
     data = dict(re.findall(r"^(Pss|Rss|Private_Dirty):\s+(\d+) kB$", path.read_text(), re.M))
     return {key: round(int(value) / 1024, 2) for key, value in data.items()}
 
+def memory_breakdown(pid):
+    """Агрегаты /proc только тестового процесса; не сохраняем имена файлов и адреса."""
+    groups = {}
+    kind = "other"
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        if re.match(r"^[0-9a-f]+-[0-9a-f]+ ", line):
+            parts = line.split(None, 5)
+            path = parts[5] if len(parts) == 6 else ""
+            if path == "[heap]":
+                kind = "heap"
+            elif not path or path.startswith("[anon"):
+                kind = "anonymous"
+            elif path.startswith("/dev/"):
+                kind = "device"
+            elif path.startswith("/"):
+                kind = "file"
+            else:
+                kind = "other"
+        elif match := re.match(r"^(Pss|Rss|Private_Dirty):\s+(\d+) kB$", line):
+            bucket = groups.setdefault(kind, {})
+            bucket[match[1]] = bucket.get(match[1], 0) + int(match[2])
+    return groups
+
+
 def cpu_ticks(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()
     return int(fields[11]) + int(fields[12])
@@ -206,6 +230,8 @@ def measure(args, case, run):
             highlighted = pixels.count(key_color) > 40
             # При отключённой из-за лимита подсветке не путать одиночную
             # открывающую скобку JSON с первой строкой ключа.
+            if args.require_stable_highlight and name in ("yaml-small", "yaml-rich", "json-small"):
+                assert highlighted, "Нет ожидаемой подсветки ключей в исходном кадре"
             ink = key_color if highlighted else text_color
             spotted = [(x + i % w, y + i // w) for i in range(w * h)
                        if pixels[4*i:4*i+3] == ink]
@@ -228,14 +254,32 @@ def measure(args, case, run):
             roi = (first_x + 18, first_y, 95, 10)
             delays = []
             edits = []
+            diagnostic_captured = False
             changes = source.replace(b'name00000', b'zname00000', 1)
+            highlight_after_insert = []
             for _ in range(args.edits):
                 before = window.pixels(*roi)
                 t0 = clock()
                 key(44)  # evdev KEY_Z; раскладка изолированного KWin
-                until(lambda: window.pixels(*roi) != before, "знак виден в кадре")
+                def changed_row():
+                    frame = window.pixels(*roi)
+                    return frame if frame != before else None
+                frame = until(changed_row, "знак виден в кадре")
                 delays.append((clock() - t0) * 1000)
-                edits.append(memory(app.pid)["Pss"])
+                if highlighted:
+                    visible = key_color in frame
+                    highlight_after_insert.append(visible)
+                    if args.require_stable_highlight:
+                        assert key_color in before and visible, "Подсветка ключа исчезла при вводе"
+                sample = memory(app.pid)
+                edits.append(sample)
+                if (args.memory_alert is not None
+                    and sample["Pss"] >= args.memory_alert and not diagnostic_captured):
+                    (work / "memory-at-threshold.json").write_text(json.dumps({
+                        "sample_mib": sample, "insert": len(edits),
+                        "groups_kib": memory_breakdown(app.pid),
+                    }, indent=2))
+                    diagnostic_captured = True
                 until(lambda: file.read_bytes() == changes, "введённый знак сохранён")
                 edited = window.pixels(*roi)
                 key(14)
@@ -252,14 +296,25 @@ def measure(args, case, run):
                 scroll.append((clock() - t0) * 1000)
                 time.sleep(.25)
             assert file.read_bytes() == source
+            final_memory = None
+            if args.post_idle:
+                time.sleep(args.post_idle)
+                final_memory = memory(app.pid)
+                assert file.read_bytes() == source
             text = (work / "app.log").read_text()
             assert "WGPU_BACKEND=Vulkan" in text and "1180x760 scale=1" in text, text
+            match = re.search(r"^EDITOR_BACKEND=(.*)$", text, re.M)
+            backend = match[1] if match else None
+            if args.expect_editor_backend:
+                assert backend == args.expect_editor_backend, f"Неверный backend: {backend!r}"
             return dict(case=name, run=run, bytes=len(source), lines=source.count(b"\n")+1,
                         ready_ms=startup, open_ms=opening, highlighted=highlighted,
+                        editor_backend=backend, highlight_after_insert=highlight_after_insert,
                         input_ms=delays, scroll_ms=scroll,
                         idle_sec=quiet, idle_cpu_ticks=ticks, ticks_per_sec=os.sysconf("SC_CLK_TCK"),
                         unopened_mib=unopened_mem,
-                        idle_mib=idle_mem, input_pss_mib=edits)
+                        idle_mib=idle_mem, input_pss_mib=[sample["Pss"] for sample in edits],
+                        input_mib=edits, post_idle_mib=final_memory)
         finally:
             try:
                 if kbd is not None:
@@ -288,6 +343,14 @@ def main():
     parser.add_argument("--edits", type=int, default=6)
     parser.add_argument("--idle", type=float, default=3.)
     parser.add_argument("--editor-arg", action="append", default=[], help="Аргумент сравниваемой сборки")
+    parser.add_argument("--expect-editor-backend", choices=("experimental", "textedit"),
+                        help="Проверить метку режима в диагностическом логе")
+    parser.add_argument("--require-stable-highlight", action="store_true",
+                        help="Проверить цвет ключа в первом изменившемся кадре")
+    parser.add_argument("--post-idle", type=float, default=0,
+                        help="Дополнительный замер памяти после правок в покое (сек.)")
+    parser.add_argument("--memory-alert", type=float,
+                        help="При первом PSS >= порога (МиБ) собрать агрегат smaps")
     parser.add_argument("--cases", nargs="+", choices=[case[0] for case in CASES])
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -296,6 +359,10 @@ def main():
     for executable in (args.binary, args.input):
         if not executable.is_file() or not os.access(executable, os.X_OK):
             parser.error(f"не найден исполняемый файл: {executable}")
+    if not 0 <= args.post_idle <= 30 or (
+        args.memory_alert is not None and not 0 < args.memory_alert <= 16_384
+    ):
+        parser.error("Допустимы 0–30 с дополнительного простоя и порог 0–16384 МиБ")
     args.binary = args.binary.resolve()
     args.input = args.input.resolve()
     args.work = args.work.resolve()
@@ -346,7 +413,7 @@ def main():
         session = sp.Popen(cmd, env=env, start_new_session=True)
         try:
             code = session.wait(timeout=max(90, len(args.cases or CASES) * args.runs *
-                                           (12 + args.idle + args.edits * 2)))
+                                           (12 + args.idle + args.edits * 2 + args.post_idle)))
             if code:
                 parser.exit(code, "Нативный прогон не завершён; проверь лог выше и app.log в --work.\n")
         except sp.TimeoutExpired:
