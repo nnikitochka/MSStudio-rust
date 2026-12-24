@@ -317,14 +317,11 @@ impl Workspace {
                         if value.is_empty() {
                             continue;
                         }
-                        let value = if value.contains('\r') {
-                            Cow::Owned(value.replace("\r\n", "\n").replace('\r', "\n"))
-                        } else {
-                            Cow::Borrowed(value.as_str())
-                        };
-                        editor
-                            .buffer
-                            .dispatch_guarded(revision, Command::Insert(&value), guard)
+                        normalize_input(&value).and_then(|value| {
+                            editor
+                                .buffer
+                                .dispatch_guarded(revision, Command::Insert(&value), guard)
+                        })
                     }
                     other => {
                         editor
@@ -382,6 +379,42 @@ impl Workspace {
         self.edits.states.insert(input.id, state);
         feedback
     }
+}
+
+/// CRLF сокращается максимум вдвое. Проверяем предел сначала для сырого
+/// ввода, затем для точной нормализованной длины до выделения новой строки.
+/// Дальнейшие ограничения итогового документа проверяет транзакция.
+fn normalize_input(text: &str) -> Result<Cow<'_, str>, EditError> {
+    if text.len() > MAX_EDIT_BYTES * 2 {
+        return Err(EditError::FileTooLarge);
+    }
+    if !text.contains('\r') {
+        return if text.len() <= MAX_EDIT_BYTES {
+            Ok(Cow::Borrowed(text))
+        } else {
+            Err(EditError::FileTooLarge)
+        };
+    }
+
+    let crlf = text
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| *pair == b"\r\n")
+        .count();
+    let len = text.len() - crlf;
+    if len > MAX_EDIT_BYTES {
+        return Err(EditError::FileTooLarge);
+    }
+
+    let mut normalized = String::with_capacity(len);
+    let mut start = 0;
+    for (offset, _) in text.match_indices('\r') {
+        normalized.push_str(&text[start..offset]);
+        normalized.push('\n');
+        start = offset + 1 + usize::from(text.as_bytes().get(offset + 1) == Some(&b'\n'));
+    }
+    normalized.push_str(&text[start..]);
+    Ok(Cow::Owned(normalized))
 }
 
 fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usize {

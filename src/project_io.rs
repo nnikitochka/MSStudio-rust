@@ -808,6 +808,74 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn experimental_large_raw_input_is_rejected_before_normalization_or_history() {
+        use crate::presentation::EditorInput as E;
+        use msstudio::editor_engine::EditError;
+        let mut f = EditingFixture::new();
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let size = msstudio::projects::MAX_FILE_BYTES as usize;
+        let input = experimental_batch(&f.state, vec![E::SelectAll]);
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        let (revision, primary) = {
+            let document = f
+                .state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .experimental
+                .unwrap();
+            (document.revision, document.primary)
+        };
+
+        // Сырые байты больше двукратного предела, затем другой случай:
+        // размер сырого ввода допустим, но одиночные CR не уменьшают объём.
+        for value in ["\r\n".repeat(size + 1), "\r".repeat(size + 1)] {
+            let input = experimental_batch(&f.state, vec![E::Insert(value), E::Delete]);
+            let result = f.state.apply_experimental_input(input, now);
+            assert_eq!(result.error, Some(EditError::FileTooLarge));
+            assert!(!result.changed);
+            assert!(result.clipboard.is_none());
+            let document = f.state.model().editor.document.unwrap();
+            assert_eq!(document.document.text.as_ref(), "value: old\n");
+            let experimental = document.experimental.unwrap();
+            assert_eq!(experimental.revision, revision);
+            assert_eq!(experimental.primary, primary);
+            assert!(f.state.next_save(now, true).0.is_none());
+            assert!(!f.state.edit_pending(&[f.file]));
+        }
+
+        let undo = experimental_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_experimental_input(undo, now).changed);
+        let input = experimental_batch(
+            &f.state,
+            vec![E::Insert("ключ: ё\r\n\rследующее: да\r\n".into())],
+        );
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        assert_eq!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "ключ: ё\n\nследующее: да\n"
+        );
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            "\u{feff}ключ: ё\r\n\r\nследующее: да\r\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn experimental_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
