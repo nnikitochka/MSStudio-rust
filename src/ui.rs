@@ -54,6 +54,28 @@ pub(crate) struct Studio {
     image_texture: editor::image::ImageTextureCache,
 }
 
+/// Winit ставит текст печатной клавиши сразу после Key даже при чистом
+/// Alt. Поглощаем только пару Alt+1 и её символ, а не произвольный ввод.
+fn consume_project_shortcut(input: &mut eframe::egui::InputState) -> bool {
+    use eframe::egui::Event;
+
+    let mut consumed = false;
+    let mut after_shortcut = false;
+    input.events.retain(|event| {
+        let shortcut = matches!(event, Event::Key {
+            key: KeyboardKey::Num1,
+            pressed: true,
+            modifiers,
+            ..
+        } if *modifiers == Modifiers::ALT);
+        let paired_text = after_shortcut && matches!(event, Event::Text(text) if text == "1");
+        after_shortcut = shortcut;
+        consumed |= shortcut;
+        !shortcut && !paired_text
+    });
+    consumed
+}
+
 impl Studio {
     pub(crate) fn new(
         context: &Context,
@@ -192,6 +214,10 @@ impl Studio {
                 return;
             }
 
+            if consume_project_shortcut(input) {
+                actions.push(Action::ActivatePanel(PanelId::Project));
+            }
+
             // Сначала специфичные комбинации: matches_logically игнорирует лишние Shift/Alt.
             for (modifier, key, action) in [
                 (
@@ -213,11 +239,6 @@ impl Studio {
                     Modifiers::CTRL,
                     KeyboardKey::Tab,
                     Action::ShowSwitcher(true),
-                ),
-                (
-                    Modifiers::ALT,
-                    KeyboardKey::Num1,
-                    Action::ActivatePanel(PanelId::Project),
                 ),
                 (
                     Modifiers::ALT,
@@ -943,6 +964,73 @@ mod tests {
             }
         ));
         assert_eq!(document(&studio), Some(FileId::Commands));
+    }
+
+    #[test]
+    fn alt_one_consumes_only_adjacent_text_for_focus_shortcut() {
+        let press = |modifiers| Event::Key {
+            key: KeyboardKey::Num1,
+            physical_key: Some(KeyboardKey::Num1),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let text = || Event::Text("1".into());
+        let paste = Event::Paste("1".into());
+        let ime = Event::Ime(eframe::egui::ImeEvent::Commit("1".into()));
+        let context = Context::default();
+        let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let alt_gr = press(Modifiers::CTRL | Modifiers::ALT);
+        let alt_shift = press(Modifiers::SHIFT | Modifiers::ALT);
+        let output = context.run_ui(
+            RawInput {
+                events: vec![
+                    text(),
+                    press(Modifiers::ALT),
+                    text(),
+                    text(),
+                    alt_gr.clone(),
+                    text(),
+                    alt_shift.clone(),
+                    text(),
+                    press(Modifiers::ALT),
+                    paste.clone(),
+                    text(),
+                    ime.clone(),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let mut actions = Vec::new();
+                studio.shortcuts(ui.ctx(), &studio.presentation.model(), &mut actions);
+                assert!(matches!(
+                    actions.as_slice(),
+                    [Action::ActivatePanel(PanelId::Project)]
+                ));
+                let mut events = ui.input(|input| input.events.clone());
+                // egui вычисляет repeat из предыдущих прижатий того же Key.
+                for event in &mut events {
+                    if let Event::Key { repeat, .. } = event {
+                        *repeat = false;
+                    }
+                }
+                assert_eq!(
+                    events,
+                    vec![
+                        text(),
+                        text(),
+                        alt_gr.clone(),
+                        text(),
+                        alt_shift.clone(),
+                        text(),
+                        paste.clone(),
+                        text(),
+                        ime.clone(),
+                    ]
+                );
+            },
+        );
+        output.drop_without_applying_deltas();
     }
 
     #[test]
