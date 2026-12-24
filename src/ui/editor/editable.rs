@@ -22,7 +22,7 @@ use crate::{
 use super::{
     PREVIEW_TEXT_INSET, Studio, color, links,
     scroll::{self, IslandScrollArea},
-    syntax,
+    selection, syntax,
 };
 
 pub(crate) enum EditorUpdate {
@@ -43,6 +43,7 @@ pub(crate) fn widget_id(epoch: u64, file: crate::workspace::FileId, generation: 
 pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
+    selection::pointer::release(data, id);
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-text", id));
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-preview", id));
 }
@@ -230,10 +231,17 @@ impl Studio {
             saved_offset,
         );
         if !enabled {
-            ui.ctx().data_mut(|data| release_composition(data, id));
+            ui.ctx().data_mut(|data| {
+                release_composition(data, id);
+                selection::pointer::release(data, id);
+            });
         }
         // Цвет курсора не меняется в простое и не запрашивает новые кадры.
         child.visuals_mut().text_cursor.blink = false;
+        child.visuals_mut().text_cursor.stroke = eframe::egui::Stroke::new(
+            metrics::EDITOR_CARET_WIDTH,
+            color(self.palette.editor.caret),
+        );
         let ime_id = id.with("ime-preview");
         let previous = ui
             .ctx()
@@ -274,8 +282,14 @@ impl Studio {
             state.clone().store(ui.ctx(), id);
             actions.push(Action::CaretRevealHandled(active.id));
         }
-        if enabled && editor_active {
-            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+        if enabled {
+            ui.ctx().memory_mut(|memory| {
+                if editor_active {
+                    memory.request_focus(id);
+                } else {
+                    memory.surrender_focus(id);
+                }
+            });
         }
         let receives_input = enabled && ui.ctx().memory(|memory| memory.has_focus(id));
         let (committed, preedit) = if receives_input {
@@ -311,16 +325,6 @@ impl Studio {
         };
         let mut transient = None;
         let composition = previous.as_ref().map(|previous| &previous.document);
-        let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
-            let document = layout_snapshot(
-                &active.document,
-                composition,
-                &mut transient,
-                buffer.as_str(),
-            );
-            let job = editable_layout(document, &self.palette.editor);
-            ui.fonts_mut(|fonts| fonts.layout_job(job))
-        };
         if enabled && active.reveal_caret {
             let y = ((active.caret.0.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
                 - rect.height() * 0.4)
@@ -354,6 +358,26 @@ impl Studio {
             Id::unique("frozen-editor-text")
         };
         let output = scroll.show_island(&mut child, |ui| {
+            let mut plain_galley = None;
+            let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
+                let document = layout_snapshot(
+                    &active.document,
+                    composition,
+                    &mut transient,
+                    buffer.as_str(),
+                );
+                let job = editable_layout(document, &self.palette.editor);
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                plain_galley = Some(galley.clone());
+                galley
+            };
+            let navigated = if receives_input && previous.is_none() && preedit.is_none() {
+                selection::navigate(ui, id, &mut state, || layouter(ui, &buffer, rect.width()))
+            } else {
+                None
+            };
+            let shapes = selection::paint_start(ui);
+            let commands_before = ui.ctx().output(|output| output.commands.len());
             let mut edit = TextEdit::multiline(&mut buffer)
                 .code_editor()
                 .id(render_id)
@@ -372,6 +396,28 @@ impl Studio {
                 .desired_width(rect.width())
                 .layouter(&mut layouter)
                 .show(ui);
+            let navigated = if enabled && previous.is_none() && preedit.is_none() {
+                selection::pointer::select(ui, &mut edit, commands_before)
+                    .map(|cursor| (cursor, 0.))
+                    .or(navigated)
+            } else {
+                navigated
+            };
+            if let Some((cursor, page_scroll)) = navigated {
+                if page_scroll == 0. {
+                    ui.scroll_to_rect(
+                        edit.galley
+                            .pos_from_cursor(cursor)
+                            .translate(edit.galley_pos.to_vec2()),
+                        None,
+                    );
+                } else {
+                    ui.scroll_with_delta_animation(
+                        eframe::egui::vec2(0., -page_scroll),
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
             let origin = edit.galley_pos;
             let clip = ui.clip_rect();
             let painter = ui.painter();
@@ -433,10 +479,41 @@ impl Studio {
             {
                 // Ctrl+клик переходит по адресу, но не меняет прежнее
                 // выделение, положение каретки или содержимое документа.
+                edit.cursor_range = press.selection;
                 edit.state.cursor.set_char_range(press.selection);
                 edit.state.clone().store(ui.ctx(), id);
                 link_caret = Some(press.caret);
                 ui.ctx().request_repaint();
+            }
+            let has_focus = enabled && ui.memory(|memory| memory.has_focus(id));
+            let saved_range = state.cursor.char_range();
+            let range = if has_focus {
+                edit.state.cursor.char_range()
+            } else {
+                // TextEdit сворачивает собственный диапазон без фокуса. Для
+                // неактивного документа оставляем прежнее выделение.
+                if enabled && !edit.response.changed() {
+                    edit.state.cursor.set_char_range(saved_range);
+                    edit.state.clone().store(ui.ctx(), id);
+                }
+                saved_range
+            };
+            if previous.is_none()
+                && preedit.is_none()
+                && let Some(range) = range.filter(|range| !range.is_empty())
+                && let Some(plain) = plain_galley.take()
+            {
+                let palette = &self.palette.editor;
+                let active = has_focus && ui.input(|input| input.focused);
+                let fill = color(if active {
+                    palette.selection
+                } else {
+                    palette.inactive_selection
+                });
+                let newline_width = ui.fonts_mut(|fonts| {
+                    fonts.glyph_width(&FontId::monospace(metrics::BODY_SIZE), 'M')
+                });
+                selection::replace_paint(ui, shapes, &edit, plain, range, fill, newline_width);
             }
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
@@ -501,7 +578,7 @@ impl Studio {
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }
-        if enabled && edit.response.clicked() {
+        if enabled && (edit.response.clicked() || edit.response.is_pointer_button_down_on()) {
             actions.push(Action::FocusEditor);
         }
         if enabled

@@ -29,6 +29,7 @@ const PREVIEW_TEXT_INSET: f32 = 51.;
 pub(super) mod editable;
 pub(super) mod image;
 pub(super) mod links;
+mod selection;
 mod syntax;
 use editable::EditorUpdate;
 

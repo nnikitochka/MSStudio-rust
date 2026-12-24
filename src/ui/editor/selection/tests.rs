@@ -1,0 +1,422 @@
+use super::*;
+use crate::{
+    localization::Localization,
+    presentation::EditorDocument,
+    theme::ISLAND_DARK,
+    ui::{Studio, editor::editable::widget_id, widgets::color},
+    workspace::{FileId, PreviewText, TextEncoding},
+};
+use eframe::egui::{
+    Context, Event, FullOutput, Key, Modifiers, OutputCommand, PointerButton, RawInput, UiBuilder,
+    os::OperatingSystem,
+};
+
+struct Editor {
+    context: Context,
+    studio: Studio,
+    rect: Rect,
+    document: EditorDocument,
+    time: f64,
+}
+
+impl Editor {
+    fn new(source: &str) -> Self {
+        let context = Context::default();
+        context.set_os(OperatingSystem::Nix);
+        Self {
+            studio: Studio::demo(&context, Localization::russian(), false, false, false),
+            context,
+            rect: Rect::from_min_size(pos2(0., 0.), vec2(640., 400.)),
+            document: EditorDocument {
+                epoch: 1,
+                id: FileId::Live(1),
+                generation: 1,
+                editable: true,
+                encoding: Some(TextEncoding::Lf { bom: false }),
+                document: PreviewText::for_path(
+                    source.to_owned(),
+                    std::path::Path::new("test.yml"),
+                ),
+                caret: (1, 1),
+                scroll: None,
+                restore_scroll: false,
+                reveal_caret: false,
+            },
+            time: 0.,
+        }
+    }
+
+    fn frame(
+        &mut self,
+        focused: bool,
+        active: bool,
+        enabled: bool,
+        mut events: Vec<Event>,
+    ) -> FullOutput {
+        self.time += 0.02;
+        let modifiers = events
+            .iter()
+            .find_map(|event| match event {
+                Event::PointerButton { modifiers, .. } | Event::Key { modifiers, .. } => {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        self.context.run_ui(
+            RawInput {
+                screen_rect: Some(self.rect),
+                time: Some(self.time),
+                focused,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let render = |ui: &mut Ui| {
+                    assert!(
+                        self.studio
+                            .editable_document(
+                                ui,
+                                self.rect,
+                                &self.document,
+                                active,
+                                &mut Vec::new()
+                            )
+                            .is_none()
+                    );
+                };
+                if enabled {
+                    render(ui)
+                } else {
+                    ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                        ui.set_opacity(1.);
+                        render(ui);
+                    });
+                }
+            },
+        )
+    }
+
+    fn advance(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame(true, true, true, events)
+    }
+
+    fn range(&self) -> CCursorRange {
+        TextEditState::load(&self.context, widget_id(1, FileId::Live(1), 1))
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+    }
+
+    fn position(&mut self, primary: usize, anchor: usize) {
+        let id = widget_id(1, FileId::Live(1), 1);
+        let mut state = TextEditState::load(&self.context, id).unwrap();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(anchor),
+            CCursor::new(primary),
+        )));
+        state.store(&self.context, id);
+    }
+
+    fn selected(&self) -> &str {
+        self.range().slice_str(&self.document.document.text)
+    }
+
+    fn click(&mut self, pos: Pos2, modifiers: Modifiers) {
+        self.advance(vec![Event::PointerMoved(pos), button(pos, true, modifiers)]);
+        self.advance(vec![button(pos, false, modifiers)]);
+    }
+}
+
+fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn find_text<'a>(
+    shape: &'a Shape,
+    source: &str,
+) -> Option<(&'a eframe::egui::epaint::TextShape, Option<&'a Mesh>)> {
+    match shape {
+        Shape::Text(text) if text.galley.text() == source => Some((text, None)),
+        Shape::Vec(shapes) => shapes
+            .iter()
+            .find_map(|shape| find_text(shape, source))
+            .map(|(text, mesh)| {
+                let mesh = mesh.or_else(|| {
+                    shapes.iter().find_map(|shape| match shape {
+                        Shape::Mesh(mesh) => Some(mesh.as_ref()),
+                        _ => None,
+                    })
+                });
+                (text, mesh)
+            }),
+        _ => None,
+    }
+}
+
+fn rendered<'a>(
+    output: &'a FullOutput,
+    source: &str,
+) -> (&'a eframe::egui::epaint::TextShape, Option<&'a Mesh>) {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| find_text(&shape.shape, source))
+        .expect("текст редактора")
+}
+
+fn point(text: &eframe::egui::epaint::TextShape, index: usize) -> Pos2 {
+    let rect = text.galley.pos_from_cursor(CCursor::new(index));
+    text.pos + vec2(rect.left(), rect.center().y)
+}
+
+#[test]
+fn islands_selection_keeps_glyph_colors_and_range_when_unfocused() {
+    let source = "key: 42\nname: привет\n";
+    let mut editor = Editor::new(source);
+    let baseline = editor.advance(vec![]);
+    let (baseline, _) = rendered(&baseline, source);
+    editor.position(13, 1);
+    for (window_focused, panel_focused, enabled, expected) in [
+        (true, true, true, ISLAND_DARK.editor.selection),
+        (false, true, true, ISLAND_DARK.editor.inactive_selection),
+        (true, false, true, ISLAND_DARK.editor.inactive_selection),
+        (true, true, false, ISLAND_DARK.editor.inactive_selection),
+        (true, true, true, ISLAND_DARK.editor.selection),
+    ] {
+        let output = editor.frame(window_focused, panel_focused, enabled, vec![]);
+        let (text, mesh) = rendered(&output, source);
+        assert_eq!(text.galley.rows.len(), baseline.galley.rows.len());
+        for (row, old) in text.galley.rows.iter().zip(&baseline.galley.rows) {
+            assert!(
+                row.visuals
+                    .mesh
+                    .vertices
+                    .iter()
+                    .map(|v| (v.pos, v.color))
+                    .eq(old.visuals.mesh.vertices.iter().map(|v| (v.pos, v.color))),
+                "исходные глифы и цвета не заменены (window={window_focused}, panel={panel_focused}, enabled={enabled})"
+            );
+        }
+        let expected = color(expected).gamma_multiply(text.opacity_factor);
+        assert!(
+            mesh.unwrap()
+                .vertices
+                .iter()
+                .any(|vertex| vertex.color == expected)
+        );
+        assert_eq!(editor.range().primary.index.0, 13);
+        assert_eq!(editor.range().secondary.index.0, 1);
+    }
+}
+
+#[test]
+fn extended_selection_preserves_anchor_and_uses_smart_line_edges_and_words() {
+    let source = "  привет: alpha_2  \n🙂след\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    editor.position(5, 5);
+    let shift = Modifiers::SHIFT;
+    editor.advance(vec![key(Key::Home, shift)]);
+    assert_eq!(editor.selected(), "при");
+    editor.advance(vec![key(Key::Home, shift)]);
+    assert_eq!(editor.selected(), "  при");
+    editor.advance(vec![key(Key::End, shift)]);
+    assert_eq!(editor.selected(), "вет: alpha_2");
+    editor.advance(vec![key(Key::End, shift)]);
+    assert_eq!(editor.selected(), "вет: alpha_2  ");
+    assert_eq!(editor.range().secondary.index.0, 5);
+
+    editor.position(2, 2);
+    let ctrl_shift = Modifiers::CTRL | shift;
+    editor.advance(vec![key(Key::ArrowRight, ctrl_shift)]);
+    assert_eq!(editor.selected(), "привет");
+    editor.advance(vec![key(Key::ArrowRight, ctrl_shift)]);
+    assert_eq!(editor.selected(), "привет:");
+    editor.advance(vec![key(Key::ArrowLeft, ctrl_shift)]);
+    assert_eq!(editor.selected(), "привет");
+    editor.advance(vec![key(Key::End, ctrl_shift)]);
+    assert_eq!(editor.selected(), &source[2..]);
+    editor.advance(vec![key(Key::A, Modifiers::COMMAND)]);
+    let output = editor.advance(vec![Event::Copy]);
+    assert!(
+        output
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, OutputCommand::CopyText(text) if text == source))
+    );
+}
+
+#[test]
+fn pointer_drag_and_clicks_select_char_word_and_one_complete_row() {
+    let source = "alpha привет наш\n\n\ntail\n";
+    let mut editor = Editor::new(source);
+    let output = editor.advance(vec![]);
+    let (text, _) = rendered(&output, source);
+    let first = point(text, 1);
+    let second = point(text, 10);
+    editor.advance(vec![
+        Event::PointerMoved(first),
+        button(first, true, Modifiers::NONE),
+    ]);
+    editor.advance(vec![Event::PointerMoved(second)]);
+    editor.advance(vec![button(second, false, Modifiers::NONE)]);
+    assert_eq!(editor.selected(), "lpha прив");
+    editor.click(point(text, 0), Modifiers::SHIFT);
+    assert_eq!(editor.selected(), "a");
+    assert_eq!(editor.range().primary.index.0, 0);
+
+    editor.time += 1.;
+    let word = point(text, 9);
+    editor.click(word, Modifiers::NONE);
+    editor.click(word, Modifiers::NONE);
+    assert_eq!(editor.selected(), "привет");
+    editor.click(word, Modifiers::NONE);
+    assert_eq!(editor.selected(), "alpha привет наш\n");
+
+    editor.time += 1.;
+    let blank = point(text, "alpha привет наш\n".chars().count()) + vec2(1., 0.);
+    for _ in 0..3 {
+        editor.click(blank, Modifiers::NONE);
+    }
+    assert_eq!(
+        editor.selected(),
+        "\n",
+        "одна пустая строка, а не все соседние переводы"
+    );
+}
+
+#[test]
+fn triple_press_drag_keeps_each_line_ending_in_both_directions() {
+    let source = "first\nsecond\nthird\nlast";
+    let mut editor = Editor::new(source);
+    let output = editor.advance(vec![]);
+    let (text, _) = rendered(&output, source);
+    let anchor = point(text, 8);
+    for (target, expected) in [
+        (point(text, 1), "first\nsecond\n"),
+        (point(text, 15), "second\nthird\n"),
+    ] {
+        editor.time += 1.;
+        editor.click(anchor, Modifiers::NONE);
+        editor.click(anchor, Modifiers::NONE);
+        editor.advance(vec![button(anchor, true, Modifiers::NONE)]);
+        editor.advance(vec![Event::PointerMoved(target)]);
+        editor.advance(vec![button(target, false, Modifiers::NONE)]);
+        assert_eq!(editor.selected(), expected);
+        assert!(
+            editor
+                .advance(vec![Event::Copy])
+                .platform_output
+                .commands
+                .iter()
+                .any(
+                    |command| matches!(command, OutputCommand::CopyText(text) if text == expected)
+                )
+        );
+    }
+}
+
+#[test]
+fn word_selection_keeps_combining_marks_and_stops_at_neighbor_line() {
+    let source = "  серве\u{301}р_1\n  ключ";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    editor.position(2, 2);
+    let mods = Modifiers::CTRL | Modifiers::SHIFT;
+    editor.advance(vec![key(Key::ArrowRight, mods)]);
+    assert_eq!(editor.selected(), "серве\u{301}р_1");
+    editor.advance(vec![key(Key::ArrowRight, mods)]);
+    assert_eq!(editor.selected(), "серве\u{301}р_1\n");
+    editor.advance(vec![key(Key::ArrowLeft, mods)]);
+    assert_eq!(editor.selected(), "серве\u{301}р_1");
+    editor.position(5, 5);
+    let output = editor.advance(vec![key(Key::Home, Modifiers::SHIFT), Event::Copy]);
+    assert!(
+        output
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, OutputCommand::CopyText(text) if text == "сер"))
+    );
+}
+
+#[test]
+fn shift_page_moves_a_viewport_without_losing_anchor_or_column() {
+    let source = (0..100)
+        .map(|row| format!("key{row:02}: value\n"))
+        .collect::<String>();
+    let mut editor = Editor::new(&source);
+    let output = editor.advance(vec![]);
+    let (text, _) = rendered(&output, &source);
+    editor.position(3, 3);
+    editor.advance(vec![key(Key::PageDown, Modifiers::SHIFT)]);
+    let range = editor.range();
+    let target = text.galley.layout_from_cursor(range.primary);
+    assert!(
+        (18..=22).contains(&target.row),
+        "viewport row {}",
+        target.row
+    );
+    assert_eq!(target.column.0, 3);
+    assert_eq!(range.secondary.index.0, 3);
+    editor.advance(vec![key(Key::PageUp, Modifiers::SHIFT)]);
+    assert_eq!(editor.range().primary.index.0, 3);
+    assert!(editor.selected().is_empty());
+}
+
+#[test]
+fn newline_selection_draws_one_m_cell_with_rounded_edges() {
+    let source = "а\nб";
+    let mut editor = Editor::new(source);
+    let output = editor.advance(vec![]);
+    let (text, _) = rendered(&output, source);
+    let expected_cell = text.galley.rows[0].size.x;
+    editor.position(2, 1);
+    let output = editor.advance(vec![]);
+    let (text, mesh) = rendered(&output, source);
+    let mesh = mesh.expect("перевод строки получает собственную заливку");
+    let left = point(text, 1).x;
+    let top = text.pos.y + text.galley.rows[0].rect().top();
+    let center = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.color == color(ISLAND_DARK.editor.selection))
+        .collect::<Vec<_>>();
+    let right = center
+        .iter()
+        .map(|v| v.pos.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (right - left - expected_cell).abs() <= 1.0,
+        "{right} {left} {expected_cell}"
+    );
+    let first_at_top = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.color == color(ISLAND_DARK.editor.selection) && (v.pos.y - top).abs() < 0.01)
+        .map(|v| v.pos.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        first_at_top > left + 2. && first_at_top.is_finite(),
+        "внешний угол скруглён, {first_at_top} {left}"
+    );
+}

@@ -61,6 +61,9 @@ pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
     pub current_line: u32,
+    pub selection: u32,
+    pub inactive_selection: u32,
+    pub caret: u32,
     pub keyword: u32,
     pub string: u32,
     pub number: u32,
@@ -133,6 +136,10 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         text: 0xbcbec4,
         gutter: 0x4b5059,
         current_line: 0x1f2024,
+        // Islands Dark наследует выделение Darcula без замены цвета глифов.
+        selection: 0x214283,
+        inactive_selection: 0x4c4f56,
+        caret: 0xced0d6,
         keyword: 0xcf8e6d,
         string: 0x6aab73,
         number: 0x2aacb8,
@@ -201,4 +208,6 @@ pub(crate) mod metrics {
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;
     pub const EDITOR_LINE_HEIGHT: f32 = 19.;
+    // IU-262: editor.caret.width; масштаб задаёт egui.
+    pub const EDITOR_CARET_WIDTH: f32 = 2.;
 }
