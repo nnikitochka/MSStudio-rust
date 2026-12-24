@@ -53,16 +53,16 @@ pub(super) fn replace_paint(
     start: ShapeIdx,
     edit: &TextEditOutput,
     original: Arc<Galley>,
-    range: CCursorRange,
+    range: Option<CCursorRange>,
     fill: Color32,
     newline_width: f32,
 ) {
-    if range.is_empty() {
+    let native_painted_selection = !Arc::ptr_eq(&edit.galley, &original);
+    if range.is_none() && !native_painted_selection {
         return;
     }
     let ppp = ui.pixels_per_point();
     let opacity = ui.opacity();
-    let native_painted_selection = !Arc::ptr_eq(&edit.galley, &original);
     ui.ctx().graphics_mut(|layers| {
         let list = layers.entry(ui.layer_id());
         for index in start.0..list.next_idx().0 {
@@ -80,20 +80,21 @@ pub(super) fn replace_paint(
                     // Глифы возвращены до применения прозрачности painter.
                     text.opacity_factor *= opacity;
                 }
-                let fill = fill.gamma_multiply(opacity);
-                let mesh = selection_mesh(
-                    &original,
-                    range,
-                    text.pos,
-                    shape.clip_rect,
-                    fill,
-                    newline_width,
-                    ppp,
-                );
-                shape.shape = if mesh.is_empty() {
-                    Shape::Text(text)
-                } else {
+                let mesh = range.map(|range| {
+                    selection_mesh(
+                        &original,
+                        range,
+                        text.pos,
+                        shape.clip_rect,
+                        fill.gamma_multiply(opacity),
+                        newline_width,
+                        ppp,
+                    )
+                });
+                shape.shape = if let Some(mesh) = mesh.filter(|mesh| !mesh.is_empty()) {
                     Shape::Vec(vec![Shape::mesh(mesh), Shape::Text(text)])
+                } else {
+                    Shape::Text(text)
                 };
                 found = true;
             });
@@ -194,7 +195,7 @@ fn corner(edge: f32, adjacent: Option<Rect>, left: bool, radius: f32, width: f32
             0.
         } else if delta.abs() < radius * 2. {
             delta / 2.
-        } else if adjacent.left() < edge && edge < adjacent.right() {
+        } else if adjacent.left() + EDGE_EPSILON < edge && edge < adjacent.right() - EDGE_EPSILON {
             -radius
         } else {
             radius
@@ -203,34 +204,17 @@ fn corner(edge: f32, adjacent: Option<Rect>, left: bool, radius: f32, width: f32
     radius.min(width / 2.)
 }
 
-/// Строим небольшие полосы между уровнями квадратичных дуг. В отличие от
-/// convex_polygon, такой mesh поддерживает и вогнутые ступени без швов между строк.
+/// Как в SelectionLinePainter IDEA: высота всех квадратичных дуг — H/6,
+/// даже когда горизонтальный радиус на узкой ступени сокращён. Знак определяет
+/// выпуклый или вогнутый угол; полосы стыкуются по общей границе без зазора.
 fn add_row(mesh: &mut Mesh, rect: Rect, corners: Corners, color: Color32, feather: f32) {
-    let mut levels = [0.; 18];
-    levels[1] = rect.height();
-    for (i, radius) in [
-        corners.upper_left,
-        corners.upper_right,
-        corners.lower_left,
-        corners.lower_right,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for step in 1..=4 {
-            // Отсчёт вдоль квадратичной дуги с контрольной точкой в углу.
-            let depth = radius.abs() * (step as f32 / 4.).powi(2);
-            levels[2 + 4 * i + step - 1] = if i < 2 { depth } else { rect.height() - depth };
-        }
-    }
-    levels.sort_unstable_by(f32::total_cmp);
-    let bend = |radius: f32, depth: f32| {
-        if depth >= radius.abs() {
-            0.
-        } else {
-            radius * (1. - (depth / radius.abs()).sqrt()).powi(2)
-        }
-    };
+    const CURVE_STEPS: usize = 8;
+    let run = rect.height() / 6.;
+    let offsets = (0..=CURVE_STEPS).map(|step| run * (step as f32 / CURVE_STEPS as f32).powi(2));
+    let levels = offsets
+        .clone()
+        .chain(offsets.rev().map(|depth| rect.height() - depth));
+    let bend = |offset: f32, depth: f32| offset * (1. - (depth / run).min(1.).sqrt()).powi(2);
     let mut previous = None;
     let mut previous_depth = -1.;
     for depth in levels {

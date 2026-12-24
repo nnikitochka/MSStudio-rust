@@ -420,3 +420,154 @@ fn newline_selection_draws_one_m_cell_with_rounded_edges() {
         "внешний угол скруглён, {first_at_top} {left}"
     );
 }
+
+#[test]
+fn held_drag_keeps_one_rounded_selection_through_empty_ime_events() {
+    let source = "alpha: 12345\nkey: red\nvalue: output";
+    let mut editor = Editor::new(source);
+    let initial = editor.advance(vec![]);
+    let (baseline, _) = rendered(&initial, source);
+    let anchor = point(baseline, 1);
+    editor.advance(vec![
+        Event::PointerMoved(anchor),
+        button(anchor, true, Modifiers::NONE),
+    ]);
+    for (index, empty_preedit) in [
+        (6, false),
+        (9, true),
+        (15, false),
+        (15, true),
+        (26, false),
+        (16, true),
+        (8, false),
+        (1, false),
+        (0, true),
+        (0, false),
+    ] {
+        let target = point(baseline, index);
+        let mut events = vec![Event::PointerMoved(target)];
+        if empty_preedit {
+            let reset = if index % 2 == 0 {
+                eframe::egui::ImeEvent::Commit(String::new())
+            } else {
+                eframe::egui::ImeEvent::Preedit {
+                    text: String::new(),
+                    active_range_chars: None,
+                }
+            };
+            events.push(Event::Ime(reset));
+        }
+        let output = editor.advance(events);
+        let range = editor.range();
+        assert_eq!(range.primary.index.0, index);
+        assert_eq!(range.secondary.index.0, 1, "якорь не перемещается");
+        let (text, mesh) = rendered(&output, source);
+        if index == 1 {
+            assert!(mesh.is_none(), "проход через якорь обнуляет диапазон");
+        } else {
+            let mesh = mesh.expect("под мышью всегда рисуется только скруглённое выделение");
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|vertex| vertex.color == color(ISLAND_DARK.editor.selection))
+            );
+        }
+        let stationary = editor.advance(vec![]);
+        assert_eq!(
+            rendered(&stationary, source).1,
+            mesh,
+            "удержание не меняет форму"
+        );
+        assert_eq!(editor.range(), range);
+        for (row, original) in text.galley.rows.iter().zip(&baseline.galley.rows) {
+            assert_eq!(
+                row.visuals.mesh, original.visuals.mesh,
+                "нативная заливка не встраивается в глифы"
+            );
+        }
+    }
+    let offscreen = pos2(anchor.x, editor.rect.bottom() + 16.);
+    let output = editor.advance(vec![Event::PointerMoved(offscreen)]);
+    assert_eq!(editor.range().primary.index.0, source.chars().count());
+    assert_eq!(editor.range().secondary.index.0, 1);
+    let held = rendered(&output, source)
+        .1
+        .expect("видимая часть выделения");
+    let released = editor.advance(vec![button(offscreen, false, Modifiers::NONE)]);
+    assert_eq!(rendered(&released, source).1, Some(held));
+}
+
+#[test]
+fn real_ime_preview_and_empty_cancellation_do_not_persist() {
+    use eframe::egui::ImeEvent;
+    let source = "abc";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    for cancel in [
+        ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        },
+        ImeEvent::Commit(String::new()),
+    ] {
+        editor.position(2, 1);
+        let before = editor.range();
+        let preview = editor.advance(vec![Event::Ime(ImeEvent::Preedit {
+            text: "字".to_owned(),
+            active_range_chars: Some(0..1),
+        })]);
+        assert!(super::super::editable::composition_active(
+            &editor.context,
+            &editor.document
+        ));
+        assert!(
+            rendered(&preview, "a字c").1.is_none(),
+            "IME рисует штатное подчёркивание"
+        );
+        // frame() требует отсутствия EditorUpdate, то есть автосохранения нет.
+        editor.advance(vec![Event::Ime(cancel)]);
+        assert!(!super::super::editable::composition_active(
+            &editor.context,
+            &editor.document
+        ));
+        assert_eq!(editor.range(), before);
+        let restored = editor.advance(vec![]);
+        assert!(rendered(&restored, source).1.is_some());
+    }
+}
+
+#[test]
+fn narrow_idea_steps_keep_full_vertical_run_and_continuous_seam() {
+    // Малый перепад 2px даёт по 1px внешнего/внутреннего X-радиуса.
+    // Высота обеих дуг такая же, как при широком внешнем угле: 4px.
+    let upper = Rect::from_min_max(pos2(0., 0.), pos2(20., 24.));
+    let lower = Rect::from_min_max(pos2(0., 24.), pos2(18., 48.));
+    let mut mesh = Mesh::default();
+    for (rect, above, below) in [(upper, None, Some(lower)), (lower, Some(upper), None)] {
+        let corner_at = |edge, neighbor, left| corner(edge, neighbor, left, 4., rect.width());
+        add_row(
+            &mut mesh,
+            rect,
+            Corners {
+                upper_left: corner_at(rect.left(), above, true),
+                upper_right: corner_at(rect.right(), above, false),
+                lower_left: corner_at(rect.left(), below, true),
+                lower_right: corner_at(rect.right(), below, false),
+            },
+            Color32::BLUE,
+            0.,
+        );
+    }
+    let right = |y: f32| {
+        mesh.vertices
+            .iter()
+            .filter(|vertex| (vertex.pos.y - y).abs() < 0.001 && vertex.color == Color32::BLUE)
+            .map(|vertex| vertex.pos.x)
+            .fold(0., f32::max)
+    };
+    assert_eq!(right(20.), 20.);
+    assert_eq!(right(23.), 19.75);
+    assert_eq!(right(24.), 19.);
+    assert_eq!(right(25.), 18.25);
+    assert_eq!(right(28.), 18.);
+}

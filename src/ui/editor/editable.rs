@@ -297,12 +297,21 @@ impl Studio {
                 let mut committed = false;
                 let mut preedit = None;
                 for event in &input.events {
+                    let has_composition = preedit.unwrap_or(previous.is_some());
+                    // Wayland может присылать пустые обновления при движении
+                    // каретки; как и TextEdit, игнорируем их вне композиции.
                     match event {
-                        Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                            preedit = Some(!text.is_empty())
+                        Event::Ime(ImeEvent::Preedit { text, .. })
+                            if !matches!(text.as_str(), "\n" | "\r")
+                                && (has_composition || !text.is_empty()) =>
+                        {
+                            preedit = Some(!text.is_empty());
                         }
-                        Event::Ime(ImeEvent::Commit(_)) => {
-                            committed = true;
+                        Event::Ime(ImeEvent::Commit(text))
+                            if !matches!(text.as_str(), "\n" | "\r")
+                                && (has_composition || !text.is_empty()) =>
+                        {
+                            committed |= !text.is_empty();
                             preedit = Some(false);
                         }
                         _ => {}
@@ -325,6 +334,7 @@ impl Studio {
         };
         let mut transient = None;
         let composition = previous.as_ref().map(|previous| &previous.document);
+        let composing = preedit.unwrap_or(composition.is_some());
         if enabled && active.reveal_caret {
             let y = ((active.caret.0.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
                 - rect.height() * 0.4)
@@ -377,6 +387,10 @@ impl Studio {
                 None
             };
             let shapes = selection::paint_start(ui);
+            let native_fill = ui.visuals().selection.bg_fill;
+            if !composing {
+                ui.visuals_mut().selection.bg_fill = eframe::egui::Color32::TRANSPARENT;
+            }
             let commands_before = ui.ctx().output(|output| output.commands.len());
             let mut edit = TextEdit::multiline(&mut buffer)
                 .code_editor()
@@ -396,6 +410,9 @@ impl Studio {
                 .desired_width(rect.width())
                 .layouter(&mut layouter)
                 .show(ui);
+            if !composing {
+                ui.visuals_mut().selection.bg_fill = native_fill;
+            }
             let navigated = if enabled && previous.is_none() && preedit.is_none() {
                 selection::pointer::select(ui, &mut edit, commands_before)
                     .map(|cursor| (cursor, 0.))
@@ -498,11 +515,8 @@ impl Studio {
                 }
                 saved_range
             };
-            if previous.is_none()
-                && preedit.is_none()
-                && let Some(range) = range.filter(|range| !range.is_empty())
-                && let Some(plain) = plain_galley.take()
-            {
+            if !composing && let Some(plain) = plain_galley {
+                let range = range.filter(|range| !range.is_empty());
                 let palette = &self.palette.editor;
                 let active = has_focus && ui.input(|input| input.focused);
                 let fill = color(if active {
@@ -510,8 +524,10 @@ impl Studio {
                 } else {
                     palette.inactive_selection
                 });
-                let newline_width = ui.fonts_mut(|fonts| {
-                    fonts.glyph_width(&FontId::monospace(metrics::BODY_SIZE), 'M')
+                let newline_width = range.map_or(0., |_| {
+                    ui.fonts_mut(|fonts| {
+                        fonts.glyph_width(&FontId::monospace(metrics::BODY_SIZE), 'M')
+                    })
                 });
                 selection::replace_paint(ui, shapes, &edit, plain, range, fill, newline_width);
             }
@@ -653,6 +669,7 @@ impl Studio {
             ui.ctx().data_mut(|data| data.remove::<Composition>(ime_id));
             if !committed {
                 previous.committed_state.clone().store(ui.ctx(), id);
+                ui.ctx().request_repaint();
                 return None;
             }
         }
