@@ -252,7 +252,7 @@ impl Studio {
         let gutter_click = ui.interact(
             gutter.hit_rect(rect),
             id.with("editor-gutter-click"),
-            eframe::egui::Sense::click(),
+            eframe::egui::Sense::click_and_drag(),
         );
         let rect = gutter.content();
         let (mut child, mut scroll) = scroll::section(
@@ -436,6 +436,7 @@ impl Studio {
         } else {
             Id::unique("frozen-editor-text")
         };
+        let mut gutter_selected = false;
         let output = scroll.show_island(&mut child, |content| {
             gutter.forward_wheel(ui, content);
             let ui = content;
@@ -576,29 +577,33 @@ impl Studio {
             } else {
                 navigated
             };
-            let navigated = if enabled && previous.is_none() && preedit.is_none() {
+            let pointer_enabled = enabled && previous.is_none() && preedit.is_none();
+            let gutter_caret = if pointer_enabled {
+                selection::pointer::select_gutter(ui, &mut edit, &gutter_click, commands_before)
+            } else {
+                None
+            };
+            let navigated = if let Some(cursor) = gutter_caret {
+                gutter_selected = true;
+                ui.ctx()
+                    .data_mut(|data| selection::expand::release(data, id));
+                edit.response.request_focus();
+                let target = edit
+                    .galley
+                    .pos_from_cursor(cursor)
+                    .translate(edit.galley_pos.to_vec2());
+                // Ведём каретку по Y, при этом не сбрасываем горизонтальный
+                // offset документа на первый столбец вслед за концом строки.
+                let x = ui.clip_rect().center().x;
+                ui.scroll_to_rect(target.with_min_x(x).with_max_x(x), None);
+                None
+            } else if pointer_enabled {
                 selection::pointer::select(ui, &mut edit, commands_before, &active.document)
                     .map(|cursor| (cursor, 0.))
                     .or(navigated)
             } else {
                 navigated
             };
-            if enabled
-                && !composing
-                && gutter_click.clicked_by(eframe::egui::PointerButton::Primary)
-                && let Some(position) = gutter_click.interact_pointer_pos()
-            {
-                let cursor = edit
-                    .galley
-                    .cursor_from_pos(eframe::egui::vec2(-1., position.y - edit.galley_pos.y));
-                edit.cursor_range = Some(CCursorRange::one(cursor));
-                edit.state.cursor.set_char_range(edit.cursor_range);
-                edit.state.clone().store(ui.ctx(), id);
-                ui.ctx()
-                    .data_mut(|data| selection::expand::release(data, id));
-                edit.response.request_focus();
-                ui.ctx().request_repaint();
-            }
             if let Some((cursor, page_scroll)) = navigated {
                 if page_scroll == 0. {
                     ui.scroll_to_rect(
@@ -746,6 +751,12 @@ impl Studio {
                 active.reveal_caret
                     || edit.response.changed()
                     || pointer_pressed
+                    || (gutter_selected
+                        && ui.input(|input| {
+                            input
+                                .pointer
+                                .button_pressed(eframe::egui::PointerButton::Primary)
+                        }))
                     || navigated.is_some(),
                 color(self.palette.editor.caret),
             );
@@ -821,7 +832,7 @@ impl Studio {
         if enabled
             && (edit.response.clicked()
                 || edit.response.is_pointer_button_down_on()
-                || gutter_click.clicked_by(eframe::egui::PointerButton::Primary))
+                || gutter_selected)
         {
             actions.push(Action::FocusEditor);
         }

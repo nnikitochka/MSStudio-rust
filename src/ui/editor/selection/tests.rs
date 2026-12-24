@@ -1245,3 +1245,5 @@ fn editor_pasted_newline_precedes_tab_and_divergent_edit_invalidates_redo() {
     keyboard_edit(&mut editor, vec![key(Key::Z, cmd | Modifiers::SHIFT)]);
     assert_eq!(&*editor.document.document.text, "a\nb\nb");
 }
+
+mod gutter;

@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn click_a_line_number_moves_caret_to_the_same_visible_row() {
+    fn click_a_line_number_uses_mode_specific_caret() {
         for preview in [false, true] {
             let mut editor = Editor::new("abcdef\n".repeat(12), preview, 1.);
             let first = editor.frame(vec![]);
@@ -349,7 +349,7 @@ mod tests {
                     },
                 ]);
             }
-            assert_eq!(editor.active.caret, (4, 1));
+            assert_eq!(editor.active.caret, (if preview { 4 } else { 5 }, 1));
         }
     }
 
