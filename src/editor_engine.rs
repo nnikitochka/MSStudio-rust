@@ -1,0 +1,462 @@
+//! Модель одного открытого документа. Ни UI, ни I/O, ни незавершённая IME
+//! композиция не входят в текст и историю.
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use unicode_segmentation::GraphemeCursor;
+
+use crate::projects::{MAX_FILE_BYTES, validate_text};
+
+mod history;
+mod line_index;
+mod selection;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use history::{Delta, Entry, History};
+use line_index::LineIndex;
+pub use selection::{Selection, SelectionSet};
+use snapshot::Content;
+pub use snapshot::DocumentSnapshot;
+
+const MAX_TEXT_BYTES: usize = MAX_FILE_BYTES as usize;
+const MAX_REPLACEMENTS: usize = 32_768;
+static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
+
+/// Привязка операции к одному открытию и снимку текста. Отмена создаёт
+/// новую ревизию, даже если исходные байты совпали.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Revision {
+    document: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextLimit {
+    encoded_bytes: usize,
+    crlf: bool,
+    bom: bool,
+}
+
+impl TextLimit {
+    /// Лимит применяем к байтам на диске; в модели только UTF-8 с LF, без
+    /// BOM-префикса, снятого при декодировании файла.
+    pub const fn new(encoded_bytes: usize, crlf: bool, bom: bool) -> Self {
+        Self {
+            encoded_bytes,
+            crlf,
+            bom,
+        }
+    }
+
+    fn permits(self, len: usize, newlines: usize) -> bool {
+        len <= MAX_TEXT_BYTES
+            && len + if self.crlf { newlines } else { 0 } + if self.bom { 3 } else { 0 }
+                <= self.encoded_bytes.min(MAX_TEXT_BYTES)
+    }
+}
+
+impl Default for TextLimit {
+    fn default() -> Self {
+        Self::new(MAX_TEXT_BYTES, false, false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditError {
+    StaleRevision,
+    RevisionExhausted,
+    InvalidBoundary,
+    InvalidSelection,
+    InvalidText,
+    FileTooLarge,
+    ConflictingEdits,
+    TooManyEdits,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditOutcome {
+    Unchanged,
+    SelectionChanged,
+    TextChanged,
+}
+
+/// Диапазон в исходном снимке, а не после применения предыдущих правок.
+pub struct Replacement<'a> {
+    pub range: Range<usize>,
+    pub text: &'a str,
+}
+
+/// Команда выполняется сразу над состоянием после предыдущей команды.
+/// Временная строка IME сюда не передаётся, только подтверждённый текст.
+#[derive(Clone, Copy, Debug)]
+pub enum Command<'a> {
+    Insert(&'a str),
+    Backspace,
+    Delete,
+    Undo,
+    Redo,
+}
+
+struct PlannedEdit<'a> {
+    before: Range<usize>,
+    after: Range<usize>,
+    value: &'a str,
+}
+
+/// Основное изменяемое содержимое, индекс строк и ограниченная история
+/// дельт. Чтение для UI не выделяет копию текста.
+pub struct EditorBuffer {
+    current: DocumentSnapshot,
+    limit: TextLimit,
+    selections: SelectionSet,
+    history: History,
+}
+
+impl EditorBuffer {
+    pub fn new(text: String, limit: TextLimit) -> Result<Self, EditError> {
+        validate_fragment(&text)?;
+        let lines = LineIndex::new(&text);
+        if !limit.permits(text.len(), lines.len() - 1) {
+            return Err(EditError::FileTooLarge);
+        }
+        let document = NEXT_DOCUMENT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| EditError::RevisionExhausted)?;
+        Ok(Self {
+            current: DocumentSnapshot {
+                revision: Revision {
+                    document,
+                    sequence: 0,
+                },
+                content: Arc::new(Content { text, lines }),
+            },
+            limit,
+            selections: SelectionSet::one(Selection::caret(0)),
+            history: History::default(),
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        self.current.text()
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.current.revision()
+    }
+
+    /// UI может заимствовать текущий снимок, а worker — дешёво его клонировать.
+    pub fn view(&self) -> &DocumentSnapshot {
+        &self.current
+    }
+
+    /// Оценка резидентной памяти текущего содержимого, выделений и истории.
+    /// Самостоятельно удерживаемые старые снимки сюда не входят.
+    pub fn retained_bytes(&self) -> usize {
+        self.current.content.text.capacity()
+            + self.current.content.lines.heap_bytes()
+            + size_of::<Content>()
+            + self.selections.heap_bytes()
+            + self.history.heap_bytes()
+    }
+
+    pub fn history_bytes(&self) -> usize {
+        self.history.heap_bytes()
+    }
+
+    pub fn selections(&self) -> &SelectionSet {
+        &self.selections
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.current.line_count()
+    }
+
+    /// От нуля, без завершающего LF; после последнего LF есть пустая строка.
+    pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
+        self.current.line_range(line)
+    }
+
+    pub fn line_at(&self, byte: usize) -> Option<usize> {
+        self.current.line_at(byte)
+    }
+
+    /// Проверка токена охраняет текст. Отложенная операция, зависящая от
+    /// выделения, также должна проверить совпадение исходного выделения.
+    pub fn set_selections(
+        &mut self,
+        expected: Revision,
+        selections: &[Selection],
+        primary: usize,
+    ) -> Result<EditOutcome, EditError> {
+        self.check_revision(expected)?;
+        let selections = SelectionSet::checked(selections, primary, |byte| {
+            self.text().is_char_boundary(byte)
+        })?;
+        Ok(self.select(selections))
+    }
+
+    fn select(&mut self, selections: SelectionSet) -> EditOutcome {
+        if self.selections == selections {
+            return EditOutcome::Unchanged;
+        }
+        self.selections = selections;
+        EditOutcome::SelectionChanged
+    }
+
+    fn check_revision(&self, expected: Revision) -> Result<(), EditError> {
+        (self.revision() == expected)
+            .then_some(())
+            .ok_or(EditError::StaleRevision)
+    }
+
+    fn next_sequence(&self) -> Result<u64, EditError> {
+        self.revision()
+            .sequence
+            .checked_add(1)
+            .ok_or(EditError::RevisionExhausted)
+    }
+
+    /// Атомарно проверяет диапазоны с порядком по возрастанию, лимит текста,
+    /// итоговые каретки и идентичность снимка. Ничего не меняет при отказе.
+    pub fn apply(
+        &mut self,
+        expected: Revision,
+        edits: &[Replacement<'_>],
+        selections_after: &[Selection],
+        primary: usize,
+    ) -> Result<EditOutcome, EditError> {
+        self.check_revision(expected)?;
+        if edits.len() > MAX_REPLACEMENTS {
+            return Err(EditError::TooManyEdits);
+        }
+        let mut plan = Vec::with_capacity(edits.len());
+        let mut head = 0;
+        let mut output = 0;
+        let mut newlines = self.line_count() - 1;
+        let mut previous_start = None;
+        for edit in edits {
+            let range = &edit.range;
+            if range.start < head || previous_start == Some(range.start) {
+                return Err(EditError::ConflictingEdits);
+            }
+            let removed = self
+                .text()
+                .get(range.clone())
+                .ok_or(EditError::InvalidBoundary)?;
+            validate_fragment(edit.text)?;
+            let start = output + range.start - head;
+            output = start + edit.text.len();
+            if output > MAX_TEXT_BYTES {
+                return Err(EditError::FileTooLarge);
+            }
+            head = range.end;
+            previous_start = Some(range.start);
+            if removed != edit.text {
+                newlines = newlines - self.current.content.lines.count_newlines(range)
+                    + edit.text.bytes().filter(|&byte| byte == b'\n').count();
+                plan.push(PlannedEdit {
+                    before: range.clone(),
+                    after: start..output,
+                    value: edit.text,
+                });
+            }
+        }
+        let new_len = output + self.text().len() - head;
+        if !self.limit.permits(new_len, newlines) {
+            return Err(EditError::FileTooLarge);
+        }
+        let next = SelectionSet::checked(selections_after, primary, |byte| {
+            if byte > new_len {
+                return false;
+            }
+            let index = plan.partition_point(|edit| edit.after.start <= byte);
+            let Some(edit) = index.checked_sub(1).map(|index| &plan[index]) else {
+                return self.text().is_char_boundary(byte);
+            };
+            if byte <= edit.after.end {
+                edit.value.is_char_boundary(byte - edit.after.start)
+            } else {
+                self.text()
+                    .is_char_boundary(edit.before.end + byte - edit.after.end)
+            }
+        })?;
+        if plan.is_empty()
+            || (plan.len() > 1
+                && new_len == self.text().len()
+                && unchanged_text(self.text(), &plan))
+        {
+            return Ok(self.select(next));
+        }
+        let sequence = self.next_sequence()?;
+        let entry = Entry {
+            changes: plan
+                .into_iter()
+                .map(|edit| Delta {
+                    before: edit.before.start,
+                    after: edit.after.start,
+                    deleted: self.text()[edit.before].into(),
+                    inserted: edit.value.into(),
+                })
+                .collect(),
+            before: self.selections.clone(),
+            after: next.clone(),
+            before_len: self.text().len(),
+            after_len: new_len,
+        };
+        self.current
+            .replace(sequence, entry.changes.iter().map(Delta::forward), new_len);
+        self.selections = next;
+        self.history.push(entry);
+        Ok(EditOutcome::TextChanged)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        expected: Revision,
+        command: Command<'_>,
+    ) -> Result<EditOutcome, EditError> {
+        self.check_revision(expected)?;
+        let targets = match command {
+            Command::Undo => return self.undo(false),
+            Command::Redo => return self.undo(true),
+            Command::Insert(_) => self.selections.clone(),
+            Command::Backspace | Command::Delete => {
+                let backward = matches!(command, Command::Backspace);
+                let expand = |&selected: &Selection| {
+                    if selected.is_caret() {
+                        let range = adjacent_grapheme(self.text(), selected.head, backward);
+                        Selection {
+                            anchor: range.start,
+                            head: range.end,
+                        }
+                    } else {
+                        selected
+                    }
+                };
+                if let [first] = self.selections.ranges() {
+                    SelectionSet::one(expand(first))
+                } else {
+                    // Несколько кареток внутри одной графемы могут дать
+                    // один диапазон удаления.
+                    let selections: Vec<_> = self.selections.ranges().iter().map(expand).collect();
+                    SelectionSet::normalize(&selections, self.selections.primary_index())
+                }
+            }
+        };
+        let value = match command {
+            Command::Insert(value) => value,
+            _ => "",
+        };
+        if value.len() > MAX_TEXT_BYTES {
+            return Err(EditError::FileTooLarge);
+        }
+        if let [target] = targets.ranges() {
+            let range = target.range();
+            let next = Selection::caret(range.start + value.len());
+            return self.apply(expected, &[Replacement { range, text: value }], &[next], 0);
+        }
+        let mut removed = 0;
+        let mut inserted = 0;
+        let mut edits = Vec::with_capacity(targets.ranges().len());
+        let mut selections = Vec::with_capacity(targets.ranges().len());
+        for selection in targets.ranges() {
+            let range = selection.range();
+            inserted += value.len();
+            selections.push(Selection::caret(range.start - removed + inserted));
+            removed += range.len();
+            edits.push(Replacement { range, text: value });
+        }
+        self.apply(expected, &edits, &selections, targets.primary_index())
+    }
+
+    fn undo(&mut self, redo: bool) -> Result<EditOutcome, EditError> {
+        if if redo {
+            self.history.redo.is_empty()
+        } else {
+            self.history.undo.is_empty()
+        } {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let sequence = self.next_sequence()?;
+        if redo {
+            let entry = self.history.redo.pop().expect("есть отменённая правка");
+            self.current.replace(
+                sequence,
+                entry.changes.iter().map(Delta::forward),
+                entry.after_len,
+            );
+            self.selections = entry.after.clone();
+            self.history.undo.push_back(entry);
+        } else {
+            let entry = self.history.undo.pop_back().expect("есть правка");
+            self.current.replace(
+                sequence,
+                entry.changes.iter().map(Delta::inverse),
+                entry.before_len,
+            );
+            self.selections = entry.before.clone();
+            self.history.redo.push(entry);
+        }
+        Ok(EditOutcome::TextChanged)
+    }
+}
+
+// Разные сплайсы в совокупности могут оставить байты без изменений.
+// При равной длине и одной замене сравнение уже сделано при подготовке.
+fn unchanged_text(original: &str, plan: &[PlannedEdit<'_>]) -> bool {
+    let source = original.as_bytes();
+    let mut before_end = 0;
+    let mut after_end = 0;
+    for edit in plan {
+        if (before_end != after_end
+            && source[before_end..edit.before.start] != source[after_end..edit.after.start])
+            || source[edit.after.clone()] != *edit.value.as_bytes()
+        {
+            return false;
+        }
+        before_end = edit.before.end;
+        after_end = edit.after.end;
+    }
+    debug_assert_eq!(before_end, after_end);
+    true
+}
+
+fn validate_fragment(text: &str) -> Result<(), EditError> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(EditError::FileTooLarge);
+    }
+    if text.contains('\r') || validate_text(text).is_err() {
+        return Err(EditError::InvalidText);
+    }
+    Ok(())
+}
+
+fn adjacent_grapheme(text: &str, byte: usize, backward: bool) -> Range<usize> {
+    let cursor = || GraphemeCursor::new(byte, text.len(), true);
+    // Весь существующий текст доступен как один непрерывный фрагмент.
+    let boundary = cursor().is_boundary(text, 0).expect("полный UTF-8 текст");
+    let start = if backward || !boundary {
+        cursor()
+            .prev_boundary(text, 0)
+            .expect("полный UTF-8 текст")
+            .unwrap_or(byte)
+    } else {
+        byte
+    };
+    let end = if !backward || !boundary {
+        cursor()
+            .next_boundary(text, 0)
+            .expect("полный UTF-8 текст")
+            .unwrap_or(byte)
+    } else {
+        byte
+    };
+    start..end
+}

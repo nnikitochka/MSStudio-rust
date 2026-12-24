@@ -1,4 +1,5 @@
 pub mod config_search;
+pub mod editor_engine;
 pub mod hocon;
 pub mod image_preview;
 pub mod json;
