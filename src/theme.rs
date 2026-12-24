@@ -22,6 +22,11 @@ pub(crate) struct Palette {
     pub inactive_tab_border: u32,
     pub tab: u32,
     pub tab_border: u32,
+    pub tab_dimmed_text: u32,
+    pub tab_close_icon: u32,
+    pub tab_close_icon_hover: u32,
+    pub tab_close_hover_background: u32,
+    pub tab_dirty_marker: u32,
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
@@ -101,6 +106,12 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     inactive_tab_border: 0x40434a,
     tab: 0x233558,
     tab_border: 0x2e4d89,
+    // EditorTabs: 70% текста над editor-bg по формуле ColorUtil.blendColorsInRgb.
+    tab_dimmed_text: 0xafb1b6,
+    tab_close_icon: 0x6f737a,
+    tab_close_icon_hover: 0x868a91,
+    tab_close_hover_background: 0xf0f1f221,
+    tab_dirty_marker: 0x548af7,
     accent: 0x3871e1,
     on_accent: 0xffffff,
     danger: 0xa63640,
@@ -205,9 +216,23 @@ pub(crate) mod metrics {
     pub const SCROLLBAR_WIDTH: f32 = 7.;
     pub const SCROLLBAR_EDGE_INSET: f32 = 2.;
     // JBTabsImpl: полоса 5 px, нижний отступ бегунка 2 px до наведения.
+    pub const TAB_SCROLLBAR_TOP_INSET: i8 = 1;
     pub const TAB_SCROLLBAR_IDLE_WIDTH: f32 = 3.;
     pub const TAB_SCROLLBAR_HOVER_WIDTH: f32 = 5.;
+    // EditorTabLabel: 28 − (−6) − (−6) = 40, плюс верхний отступ ряда 1.
     pub const TAB_HEIGHT: f32 = 28.;
+    pub const TAB_LABEL_PADDING_Y: f32 = 6.;
+    pub const TAB_LABEL_HEIGHT: f32 = TAB_HEIGHT + 2. * TAB_LABEL_PADDING_Y;
+    pub const TAB_HEADER_HEIGHT: f32 = TAB_LABEL_HEIGHT + TAB_SCROLLBAR_TOP_INSET as f32;
+    pub const TAB_FIRST_OFFSET: f32 = 3.;
+    pub const TAB_SPACING: f32 = -1.;
+    pub const TAB_CARD_INSET: f32 = 4.;
+    pub const TAB_CARD_RADIUS: f32 = 6.;
+    pub const TAB_LABEL_INSET: f32 = 8.;
+    pub const TAB_LABEL_CONTENT_LEFT: f32 = 4.;
+    pub const TAB_LABEL_CONTENT_RIGHT: f32 = 2.;
+    pub const TAB_ICON_SIZE: f32 = 16.;
+    pub const TAB_ICON_TEXT_GAP: f32 = 4.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;
     // IDEA IU-262: ceil((ascent 14 + descent 4) × spacing 1,2) для Mono NL 13.

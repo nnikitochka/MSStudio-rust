@@ -1,7 +1,7 @@
 //! Верхняя плавающая полоса файловых вкладок, независимо от полос остальных панелей.
 
 use eframe::egui::{
-    Color32, Id, Margin, PointerButton, Rect, Role, ScrollArea, Sense, Ui, WidgetInfo,
+    Color32, Id, PointerButton, Rect, Role, ScrollArea, Sense, Ui, WidgetInfo,
     scroll_area::{ScrollAreaOutput, ScrollBarVisibility},
     style::ScrollAnimation,
     util::IdTypeMap,
@@ -98,7 +98,10 @@ impl Bar {
             .round()
             .max(2. * thickness);
         (length < header.width()).then_some(Self {
-            track: Rect::from_min_size(header.min + vec2(0., 1.), vec2(header.width(), thickness)),
+            track: Rect::from_min_size(
+                header.min + vec2(0., f32::from(metrics::TAB_SCROLLBAR_TOP_INSET)),
+                vec2(header.width(), thickness),
+            ),
             length,
             max_offset: content - viewport,
         })
@@ -142,7 +145,6 @@ pub(in crate::ui) fn show<R>(
     // Нижняя полоса отключена вместе с её зоной ввода. Верхняя передаёт только дельту.
     let output = area
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-        .content_margin(Margin::ZERO)
         .animated(false)
         .show_viewport(ui, |ui, viewport| {
             let result = contents(ui);

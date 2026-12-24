@@ -1,8 +1,10 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Align2, Button, FontId, Id, Layout, PointerButton, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, Ui, pos2,
+    Align, Align2, Button, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Role,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    emath::GuiRounding,
+    pos2,
     text::{CCursor, LayoutJob, TextFormat},
     vec2,
 };
@@ -18,7 +20,7 @@ use super::{
     icons::{Icon, glyph},
     project::file_icon,
     scroll::{self, IslandScrollArea},
-    widgets::{IconButton, color, interactive, section, text, text_width},
+    widgets::{color, section, text, text_width},
 };
 
 // Для огромной однострочной конфигурации держим ограниченный фрагмент,
@@ -64,8 +66,12 @@ impl Studio {
         model: &EditorModel,
         actions: &mut Vec<Action>,
     ) -> Option<EditorUpdate> {
-        let tab_header = rect.with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT - 4.0);
-        let tabs = tab_header.shrink2(vec2(5., 0.));
+        // ScrollArea округляет начало содержимого до физического пикселя.
+        // Та же точка отсчёта для верхней полосы сохраняет зазор на дробном масштабе.
+        let tab_top = rect.top().round_to_pixels(ui.pixels_per_point()).round_ui();
+        let tab_header = rect
+            .with_min_y(tab_top)
+            .with_max_y(tab_top + metrics::TAB_HEADER_HEIGHT);
         let reveal_tab = if ui.is_enabled() {
             let selected = model.tabs.iter().find(|tab| tab.selected).map(|tab| tab.id);
             ui.ctx().data_mut(|data| {
@@ -91,15 +97,22 @@ impl Studio {
             ui,
             "editor-tabs",
             model.epoch,
-            tabs,
-            Layout::left_to_right(Align::Center),
-            ScrollArea::horizontal().auto_shrink([false, false]),
+            tab_header,
+            Layout::left_to_right(Align::Min),
+            ScrollArea::horizontal()
+                .auto_shrink([false, false])
+                .content_margin(Margin {
+                    top: metrics::TAB_SCROLLBAR_TOP_INSET,
+                    ..Margin::ZERO
+                }),
             None,
         );
         // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
         // области сохраняют собственную обработку направления прокрутки.
         tab_ui.style_mut().always_scroll_the_only_direction = true;
         scroll::tabs::show(&mut tab_ui, tab_scroll, ui, tab_header, model.epoch, |ui| {
+            ui.add_space(metrics::TAB_FIRST_OFFSET);
+            ui.spacing_mut().item_spacing.x = metrics::TAB_SPACING;
             for tab in &model.tabs {
                 let rect = self.editor_tab(ui, tab, model.active, actions);
                 // Выбранная вкладка становится видимой только при смене
@@ -111,12 +124,11 @@ impl Studio {
                         eframe::egui::style::ScrollAnimation::none(),
                     );
                 }
-                ui.add_space(4.);
             }
         });
 
         let body = Rect::from_min_max(
-            pos2(rect.left() + 1., tabs.bottom()),
+            pos2(rect.left() + 1., tab_header.bottom()),
             pos2(rect.right() - 1., rect.bottom() - 2.),
         );
         let body_response = ui.interact(body, ui.make_persistent_id("editor-body"), Sense::click());
@@ -177,94 +189,148 @@ impl Studio {
     ) -> Rect {
         let palette = self.palette;
         let id = tab.id;
-        let width = text_width(ui.painter(), &tab.name, metrics::BODY_SIZE)
-            + 60.
-            + if tab.dirty { 11. } else { 0. };
-        let (rect, container) =
-            ui.allocate_exact_size(vec2(width, metrics::TAB_HEIGHT), Sense::hover());
-        let close = rect.with_min_x(rect.right() - 29.);
-        // Закрытие вкладки имеет отдельную область ввода, не совпадающую с выбором.
-        let body = rect.with_max_x(close.left());
-        let select = interactive(ui, ("tab", id), body, &tab.name);
-        if tab.selected || select.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                metrics::CONTROL_RADIUS,
-                color(if tab.selected {
-                    if editor_active {
-                        palette.tab
-                    } else {
-                        palette.inactive_tab
-                    }
-                } else {
-                    palette.tab_hover
-                }),
-            );
+        let label_start = metrics::TAB_LABEL_INSET + metrics::TAB_LABEL_CONTENT_LEFT;
+        let text_start = label_start + metrics::TAB_ICON_SIZE + metrics::TAB_ICON_TEXT_GAP;
+        let width = text_start
+            + text_width(ui.painter(), &tab.name, metrics::BODY_SIZE)
+            + metrics::TAB_LABEL_CONTENT_RIGHT
+            + metrics::TAB_ICON_SIZE
+            + metrics::TAB_LABEL_INSET;
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(width, metrics::TAB_LABEL_HEIGHT), Sense::hover());
+        let card = rect.shrink2(vec2(metrics::TAB_CARD_INSET, metrics::TAB_LABEL_PADDING_Y));
+        let close_center =
+            rect.right_center() - vec2(metrics::TAB_LABEL_INSET + metrics::TAB_ICON_SIZE / 2., 0.);
+        let close = Rect::from_center_size(
+            close_center,
+            vec2(metrics::TAB_ICON_SIZE, metrics::TAB_ICON_SIZE),
+        );
+        let close_label = self
+            .localization
+            .text(tab.close_label)
+            .replace("{file}", &tab.name);
+
+        // У кнопки закрытия приоритет в её зоне. Остальная строка включает
+        // и поля TabLabel снизу и сбоку, но не верхний трек.
+        let hit = rect.with_min_y(card.top());
+        let container = ui.interact(hit, ui.make_persistent_id(("tab-menu", id)), Sense::hover());
+        let select = ui.interact(hit, ui.make_persistent_id(("tab", id)), Sense::click());
+        select.widget_info(|| {
+            WidgetInfo::selected(Role::Tab, ui.is_enabled(), tab.selected, &*tab.name)
+        });
+        let close = ui.interact(
+            close.with_min_y(hit.top()).with_max_y(hit.bottom()),
+            ui.make_persistent_id(("close-tab", id)),
+            Sense::click(),
+        );
+        close.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &close_label));
+
+        let hovered = select.hovered() || close.hovered() || container.context_menu_opened();
+        let fill = match (tab.selected, editor_active, hovered) {
+            (true, true, _) => Some(palette.tab),
+            (_, _, true) => Some(palette.tab_hover),
+            (true, false, false) => Some(palette.inactive_tab),
+            (false, _, false) => None,
+        };
+        if let Some(fill) = fill {
+            ui.painter()
+                .rect_filled(card, metrics::TAB_CARD_RADIUS, color(fill));
         }
         if tab.selected {
+            let border = if editor_active {
+                palette.tab_border
+            } else {
+                palette.inactive_tab_border
+            };
             ui.painter().rect_stroke(
-                rect,
-                metrics::CONTROL_RADIUS,
-                Stroke::new(
-                    1.0,
-                    color(if editor_active {
-                        palette.tab_border
-                    } else {
-                        palette.inactive_tab_border
-                    }),
-                ),
+                card,
+                metrics::TAB_CARD_RADIUS,
+                Stroke::new(1.0, color(border)),
                 StrokeKind::Inside,
             );
         }
 
+        let dimmed = !tab.selected && !hovered;
+        let mut icon_painter = ui.painter().clone();
+        if dimmed {
+            icon_painter.multiply_opacity(0.75);
+        }
         file_icon(
-            ui.painter(),
+            &icon_painter,
             tab.kind,
-            rect.left_center() + vec2(16., 0.),
+            rect.left_center() + vec2(label_start + metrics::TAB_ICON_SIZE / 2., 0.),
             palette,
         );
         text(
             ui.painter(),
-            rect.left_center() + vec2(29., 0.),
+            rect.left_center() + vec2(text_start, 0.),
             Align2::LEFT_CENTER,
             &tab.name,
             metrics::BODY_SIZE,
-            if tab.selected {
-                palette.primary
+            if dimmed {
+                palette.tab_dimmed_text
+            } else if tab.selected && !editor_active {
+                palette.on_accent
             } else {
-                palette.muted
+                palette.primary
             },
         );
 
-        if tab.dirty {
-            ui.painter().circle_filled(
-                pos2(close.left() - 9., close.center().y),
-                2.8,
-                color(palette.accent),
-            );
+        if tab.dirty && !close.hovered() {
+            ui.painter()
+                .circle_filled(close_center, 3., color(palette.tab_dirty_marker));
+        } else if tab.selected || hovered {
+            let rgb = if close.hovered() {
+                let [r, g, b, a] = palette.tab_close_hover_background.to_be_bytes();
+                ui.painter().circle_filled(
+                    close_center,
+                    metrics::TAB_ICON_SIZE / 2.,
+                    Color32::from_rgba_unmultiplied(r, g, b, a),
+                );
+                palette.tab_close_icon_hover
+            } else {
+                palette.tab_close_icon
+            };
+            for dy in [-1., 1.] {
+                let leg = vec2(3.2, dy * 3.2);
+                ui.painter().line_segment(
+                    [close_center - leg, close_center + leg],
+                    Stroke::new(1., color(rgb)),
+                );
+            }
         }
-
-        let label = self
-            .localization
-            .text(tab.close_label)
-            .replace("{file}", &tab.name);
-        let close_response =
-            IconButton::new(Icon::X)
-                .side(12.)
-                .show(ui, ("close-tab", id), close, &label, palette);
-        let shift_close =
-            select.clicked_by(PointerButton::Primary) && ui.input(|input| input.modifiers.shift);
-        if close_response.clicked()
-            || close_response.clicked_by(PointerButton::Middle)
+        let modifiers = ui.input(|input| input.modifiers);
+        let close = close.on_hover_text(close_label);
+        if close.clicked() {
+            if modifiers.alt {
+                if let Some(others) = tab.context.iter().find(|item| {
+                    matches!(item.label, crate::localization::Key::TabMenuCloseOthers)
+                        && item.enabled
+                }) {
+                    actions.push(others.action);
+                }
+            } else {
+                actions.push(tab.close_action);
+            }
+        } else if close.clicked_by(PointerButton::Middle)
             || select.clicked_by(PointerButton::Middle)
-            || shift_close
+            || (select.clicked() && modifiers.shift)
         {
             actions.push(tab.close_action);
-        } else if select.double_clicked() {
-            actions.push(tab.select_action);
-            actions.push(tab.maximize_action);
-        } else if select.clicked() {
-            actions.push(tab.select_action);
+        } else if modifiers.is_none() {
+            // Выбор на нажатии, в том числе когда кадр доставил оба события;
+            // после двух кликов редактор также выполняет отдельное действие.
+            let primary_press =
+                ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
+            if (select.is_pointer_button_down_on() && primary_press)
+                || (select.clicked()
+                    && (primary_press || !select.clicked_by(PointerButton::Primary)))
+            {
+                actions.push(tab.select_action);
+            }
+            if select.double_clicked() {
+                actions.push(tab.maximize_action);
+            }
         }
 
         // ПКМ адресован вкладке под мышью, даже если выбрана другая вкладка.
@@ -959,6 +1025,168 @@ mod tests {
         model.tabs[0].selected = true;
         wheel(&model, true, strip, -3.);
         assert_eq!(offset(), 0.);
+    }
+
+    #[test]
+    fn file_tab_cards_leave_the_top_bar_lane_clear() {
+        use crate::{localization::Localization, workspace::FileId};
+        use eframe::egui::{
+            Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput,
+            Shape, TouchPhase, ViewportId, scroll_area::State,
+        };
+
+        for scale in [1., 1.25] {
+            let context = Context::default();
+            let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            let mut model = studio.presentation.model().editor;
+            let sample = &model.tabs[0];
+            let (close_label, commands) = (sample.close_label, sample.context);
+            model.active = true;
+            model.document = None;
+            model.tabs = (0..20)
+                .map(|index| {
+                    let id = FileId::Live(index);
+                    EditorTab {
+                        id,
+                        generation: 1,
+                        name: format!("tab-{index:02}-long-name.yml").into(),
+                        kind: crate::workspace::FileKind::Yaml,
+                        selected: index == 0,
+                        dirty: false,
+                        select_action: Action::OpenFile(id),
+                        close_label,
+                        close_action: Action::CloseFile(id),
+                        context: commands,
+                        maximize_action: Action::Unavailable,
+                    }
+                })
+                .collect();
+            let rect = Rect::from_min_size(pos2(20.25, 30.25), vec2(600., 400.));
+            let mut time = 0.;
+            let mut frame = |mut events: Vec<Event>| {
+                let modifiers = events
+                    .iter()
+                    .find_map(|event| match event {
+                        Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(Modifiers::NONE);
+                events.insert(0, Event::ModifiersChanged(modifiers));
+                let mut actions = Vec::new();
+                time += 0.35;
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(640., 450.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let output = context.run_ui(input, |ui| {
+                    let _ = studio.editor(ui, rect, &model, &mut actions);
+                });
+                (output, actions)
+            };
+            let filled = |output: &FullOutput, rgb| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Rect(shape) if shape.fill == color(rgb) => Some(shape.rect),
+                        _ => None,
+                    })
+            };
+            let button = |pos, pressed, button, modifiers| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            };
+            let press =
+                |pos, pressed| button(pos, pressed, PointerButton::Primary, Modifiers::NONE);
+
+            let (output, _) = frame(vec![]);
+            let selected = filled(&output, studio.palette.tab).unwrap();
+            let over_tab = pos2(selected.right() + 20., selected.center().y);
+            frame(vec![Event::PointerMoved(over_tab)]);
+            let (output, _) = frame(vec![]);
+            let hovered = filled(&output, studio.palette.tab_hover).unwrap();
+            let thumb = filled(&output, studio.palette.tab_scroll_thumb >> 8).unwrap();
+            let over_thumb = thumb.center();
+            let (output, _) = frame(vec![Event::PointerMoved(over_thumb)]);
+            let hot_thumb = filled(&output, studio.palette.tab_scroll_thumb_hover >> 8).unwrap();
+            assert_eq!(filled(&output, studio.palette.tab), Some(selected));
+            assert_eq!(hot_thumb.height(), metrics::TAB_SCROLLBAR_HOVER_WIDTH);
+            assert_eq!(selected.top() - hot_thumb.bottom(), 1., "масштаб {scale}");
+            assert_eq!(hovered.top() - hot_thumb.bottom(), 1., "масштаб {scale}");
+            assert_eq!(hovered.left() - selected.right(), 7., "масштаб {scale}");
+            assert_eq!(
+                selected.left() - rect.left().round_to_pixels(scale).round_ui(),
+                7.,
+                "масштаб {scale}"
+            );
+            assert_eq!(selected.height(), metrics::TAB_HEIGHT);
+            assert!(selected.bottom() <= rect.top() + metrics::TAB_HEADER_HEIGHT);
+
+            assert!(frame(vec![press(over_thumb, true)]).1.is_empty());
+            assert!(frame(vec![press(over_thumb, false)]).1.is_empty());
+            frame(vec![Event::PointerMoved(over_tab)]);
+            assert_eq!(
+                frame(vec![press(over_tab, true)]).1,
+                [Action::OpenFile(FileId::Live(1))]
+            );
+            assert!(frame(vec![press(over_tab, false)]).1.is_empty());
+            let close = pos2(hovered.right() - 12., hovered.center().y);
+            frame(vec![Event::PointerMoved(close)]);
+            assert!(frame(vec![press(close, true)]).1.is_empty());
+            assert_eq!(
+                frame(vec![press(close, false)]).1,
+                [Action::CloseFile(FileId::Live(1))]
+            );
+
+            // У полей ISLANDS под карточкой та же зона кнопки; модифицированный
+            // клик закрывает вкладку, не выбирая её на нажатии.
+            let close_bottom = pos2(close.x, hovered.bottom() + 2.);
+            frame(vec![Event::PointerMoved(close_bottom)]);
+            assert!(frame(vec![press(close_bottom, true)]).1.is_empty());
+            assert_eq!(
+                frame(vec![press(close_bottom, false)]).1,
+                [Action::CloseFile(FileId::Live(1))]
+            );
+            frame(vec![Event::PointerMoved(over_tab)]);
+            for (key, modifiers) in [
+                (PointerButton::Primary, Modifiers::SHIFT),
+                (PointerButton::Middle, Modifiers::NONE),
+            ] {
+                assert!(
+                    frame(vec![button(over_tab, true, key, modifiers)])
+                        .1
+                        .is_empty()
+                );
+                assert_eq!(
+                    frame(vec![button(over_tab, false, key, modifiers)]).1,
+                    [Action::CloseFile(FileId::Live(1))]
+                );
+            }
+
+            let id = scroll::state_id("editor-tabs", model.epoch);
+            let offset = || State::load(&context, id).unwrap().clamped_offset().x;
+            assert_eq!(offset(), 0.);
+            frame(vec![Event::PointerMoved(over_thumb)]);
+            let (_, actions) = frame(vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -40.),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+                source: MouseWheelSource::Wheel,
+            }]);
+            frame(vec![]);
+            assert!(offset() > 0., "колесо работает и над бегунком");
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]
