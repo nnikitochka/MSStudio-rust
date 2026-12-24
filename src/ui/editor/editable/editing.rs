@@ -20,11 +20,17 @@ impl Commands {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub fn push_replace(&mut self, range: std::ops::Range<usize>, text: String) {
+        self.0
+            .insert(0, Command::Replace(Edit::replace(range, text)));
+    }
 }
 
 enum Command {
     Operation(Operation),
     Insert(String),
+    Replace(Edit),
     Undo { redo: bool },
     Copy,
     Navigate(selection::keys::Command),
@@ -162,7 +168,8 @@ pub(super) fn take(ui: &Ui, allow: bool, mutable: bool) -> Commands {
         selection::keys::command(event).map(Command::Navigate)
     };
     let custom = |event: &Event| {
-        mutable && operation(event, os).is_some() || copy_or_cut(event, mutable).is_some()
+        mutable && (operation(event, os).is_some() || history(event).is_some())
+            || copy_or_cut(event, mutable).is_some()
     };
     ui.ctx().input_mut(|input| {
         let stable =
@@ -251,14 +258,26 @@ pub(super) fn apply(
                 let undoer = undo.get_or_insert_with(|| state.undoer());
                 let current = (old_range, old_text.to_owned());
                 let entry = if redo {
-                    undoer.redo(&current)
+                    undoer.redo(&current).cloned()
                 } else {
-                    undoer.undo(&current)
+                    let mut checkpoint = current.clone();
+                    loop {
+                        let Some(entry) = undoer.undo(&checkpoint).cloned() else {
+                            break None;
+                        };
+                        if entry.1 != current.1 || !undoer.has_undo(&entry) {
+                            break Some(entry);
+                        }
+                        // Поиск мог передвинуть каретку после записи undo.
+                        // Переход между двумя диапазонами одного текста
+                        // не считается самостоятельным изменением файла.
+                        checkpoint = entry;
+                    }
                 };
                 if let Some((range, text)) = entry {
-                    changed |= text != &current.1;
-                    buffer.text = std::borrow::Cow::Owned(text.clone());
-                    state.cursor.set_char_range(Some(*range));
+                    changed |= text != current.1;
+                    buffer.text = std::borrow::Cow::Owned(text);
+                    state.cursor.set_char_range(Some(range));
                     navigated = Some((range.primary, 0.));
                     ui.ctx()
                         .data_mut(|data| selection::expand::release(data, id));
@@ -276,6 +295,7 @@ pub(super) fn apply(
                     && yaml_sequence_marker(document, old_text, selected.sorted().start);
                 operation.edit(old_text, selected, format, yaml_marker)
             }
+            Command::Replace(edit) => Some(edit),
             Command::Insert(text) => {
                 let text = if text.contains('\r') {
                     text.replace("\r\n", "\n").replace('\r', "\n")

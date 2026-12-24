@@ -29,6 +29,7 @@ const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 
 mod caret;
 pub(super) mod editable;
+pub(super) mod find;
 mod gutter;
 pub(super) mod image;
 pub(super) mod links;

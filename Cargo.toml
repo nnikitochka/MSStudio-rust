@@ -8,6 +8,7 @@ publish = false
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links", "wayland", "x11"] }
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
+regex = "=1.13.2"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 saphyr = { version = "=0.4.1", default-features = false }
 saphyr-parser = "=0.4.1"

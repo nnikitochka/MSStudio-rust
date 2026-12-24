@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    Studio, caret, color, gutter, links,
+    Studio, caret, color, find, gutter, links,
     scroll::{self, IslandScrollArea},
     selection, syntax,
 };
@@ -47,6 +47,7 @@ pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
     data.remove::<Composition>(id.with("ime-preview"));
     selection::pointer::release(data, id);
     selection::expand::release(data, id);
+    find::release(data, id);
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-text", id));
     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id("editor-preview", id));
 }
@@ -221,6 +222,14 @@ impl Studio {
     ) -> Option<EditorUpdate> {
         let id = widget_id(active.epoch, active.id, active.generation);
         let enabled = ui.is_enabled();
+        let (rect, mut search) = find::render(
+            ui,
+            rect,
+            active,
+            editor_active,
+            self.localization,
+            self.palette,
+        );
         let saved_offset = active
             .scroll
             .map(|[x, y]| eframe::egui::vec2(x as f32, y as f32));
@@ -295,7 +304,7 @@ impl Studio {
         }
         if enabled {
             ui.ctx().memory_mut(|memory| {
-                if editor_active {
+                if editor_active && !search.field_focus {
                     memory.request_focus(id);
                 } else {
                     memory.surrender_focus(id);
@@ -343,7 +352,7 @@ impl Studio {
         } else {
             None
         };
-        let editing_keys = if receives_input {
+        let mut editing_keys = if receives_input {
             editing::take(
                 &child,
                 previous.is_none() && preedit.is_none(),
@@ -351,6 +360,17 @@ impl Studio {
             )
         } else {
             editing::Commands::default()
+        };
+        let search_edit_end = if enabled
+            && previous.is_none()
+            && preedit.is_none()
+            && let Some(edit) = search.edit.take()
+        {
+            let end = edit.resume;
+            editing_keys.push_replace(edit.range, edit.text);
+            Some(end)
+        } else {
+            None
         };
         let keys = if enabled
             && (receives_input
@@ -442,8 +462,31 @@ impl Studio {
                     },
                 )
             };
+            let found_caret = if !changed
+                && !composing
+                && let Some(target) = &search.jump
+            {
+                let start = CCursor::new(active.document.text[..target.start].chars().count());
+                let (range, byte) = if search.select_jump {
+                    let end = CCursor::new(
+                        start.index.0 + active.document.text[target.clone()].chars().count(),
+                    );
+                    (CCursorRange::two(start, end), target.end)
+                } else {
+                    (CCursorRange::one(start), target.start)
+                };
+                state.cursor.set_char_range(Some(range));
+                state.clone().store(ui.ctx(), id);
+                ui.ctx()
+                    .data_mut(|data| selection::expand::release(data, id));
+                let (line, column) = active.document.line_column(byte);
+                actions.push(Action::SetCaret(active.id, line, column));
+                (!search.select_jump).then_some((range.primary, 0.))
+            } else {
+                None
+            };
             let navigated = if keys.before.is_empty() {
-                edited_caret
+                edited_caret.or(found_caret)
             } else {
                 // На смешанном вводе навигация работает уже с изменённым снимком.
                 let document = layout_snapshot(
@@ -455,7 +498,7 @@ impl Studio {
                 let job = editable_layout(document, &self.palette.editor);
                 let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                 selection::navigate(ui, id, &mut state, &galley, document, &keys.before)
-                    .or(edited_caret)
+                    .or(edited_caret.or(found_caret))
             };
             let mut plain_galley = None;
             let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
@@ -471,6 +514,7 @@ impl Studio {
                 galley
             };
             let current_line = ui.painter().add(Shape::Noop);
+            let search_shapes = ui.painter().add(Shape::Noop);
             let shapes = selection::paint_start(ui);
             let native_fill = ui.visuals().selection.bg_fill;
             if !composing {
@@ -578,6 +622,22 @@ impl Studio {
                 .rows
                 .partition_point(|row| row.rect().bottom() + origin.y < clip.top());
             let same_text = buffer.as_str() == &*active.document.text;
+            if same_text
+                && !composing
+                && let Some(matches) = search.ranges(&active.document.text)
+            {
+                painter.set(
+                    search_shapes,
+                    find::mark(
+                        clip,
+                        origin,
+                        &edit.galley,
+                        &active.document,
+                        matches,
+                        &self.palette.editor,
+                    ),
+                );
+            }
             let analyzed = same_text && active.document.analysis().is_some();
             let links_current = enabled && analyzed && previous.is_none() && preedit.is_none();
             let find_link = |position| {
@@ -789,7 +849,14 @@ impl Studio {
             })
             .unwrap_or(active.caret);
 
+        if search.rejected {
+            return Some(EditorUpdate::Rejected(Key::EditorDocumentLimit));
+        }
         if let Some(reason) = buffer.rejected {
+            if search_edit_end.is_some() {
+                // Проверка отклоняет весь атомарный edit до касания буфера.
+                return Some(EditorUpdate::Rejected(reason));
+            }
             let mut state = eframe::egui::text_edit::TextEditState::default();
             state.set_undoer(bounded_undo(&active.document.text));
             state
@@ -854,6 +921,9 @@ impl Studio {
             }
         }
         if enabled && edit.response.changed() && *buffer.text != *active.document.text {
+            if let Some(end) = search_edit_end {
+                find::resume(ui.ctx(), id, end);
+            }
             let document = layout_snapshot(
                 &active.document,
                 composition,

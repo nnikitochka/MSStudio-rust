@@ -165,6 +165,7 @@ impl Studio {
         if eframe::egui::Popup::is_any_open(context) {
             return;
         }
+        let editor_escape = editor::find::takes_escape(context, &model.editor);
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {
@@ -254,6 +255,9 @@ impl Studio {
                 (Modifiers::ALT, KeyboardKey::ArrowRight, Action::NextFile),
                 (Modifiers::NONE, KeyboardKey::Escape, Action::Escape),
             ] {
+                if editor_escape && key == KeyboardKey::Escape && modifier == Modifiers::NONE {
+                    continue;
+                }
                 if input.consume_key(modifier, key) {
                     actions.push(action);
                 }
