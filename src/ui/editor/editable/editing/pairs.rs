@@ -1,13 +1,13 @@
 //! Умные пары принадлежат конкретному виджету и подтверждённому снимку текста.
 //! Никакие имеющиеся в файле скобки не считаются автоматически созданными.
 use super::document::{Edit, Selection, lexical};
-use crate::workspace::{PreviewText, SyntaxAnalysis, SyntaxFormat, word_char};
+use crate::workspace::{PreviewText, SyntaxAnalysis, SyntaxFormat, TextSource, word_char};
 use eframe::egui::{Context, Id, util::IdTypeMap};
 use msstudio::{
     hocon::HoconHighlightKind as H, json::JsonHighlightKind as J, toml::TomlHighlightKind as T,
     yaml::YamlHighlightKind as Y,
 };
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 const MAX_PENDING: usize = 64;
 
@@ -26,7 +26,7 @@ pub(in crate::ui::editor::editable) struct Pairs {
 
 #[derive(Clone)]
 struct Stored {
-    expected: Arc<str>,
+    expected: TextSource,
     pairs: Pairs,
 }
 
@@ -38,10 +38,12 @@ pub(in crate::ui::editor::editable) fn release(data: &mut IdTypeMap, id: Id) {
     data.remove::<Stored>(memory_id(id));
 }
 
-pub(in crate::ui::editor::editable) fn load(ctx: &Context, id: Id, source: &Arc<str>) -> Pairs {
+pub(in crate::ui::editor::editable) fn load(ctx: &Context, id: Id, source: &TextSource) -> Pairs {
     let stored = ctx.data_mut(|data| data.get_temp::<Stored>(memory_id(id)));
     stored
-        .filter(|stored| Arc::ptr_eq(&stored.expected, source) || stored.expected == *source)
+        .filter(|stored| {
+            stored.expected.same_identity(source) || stored.expected.as_ref() == source.as_ref()
+        })
         .map_or_else(Pairs::default, |stored| stored.pairs)
 }
 
@@ -54,7 +56,7 @@ impl Pairs {
         self.generated.clear();
     }
 
-    pub fn persist(&self, ctx: &Context, id: Id, expected: Arc<str>) {
+    pub fn persist(&self, ctx: &Context, id: Id, expected: TextSource) {
         ctx.data_mut(|data| {
             if self.is_empty() {
                 release(data, id);

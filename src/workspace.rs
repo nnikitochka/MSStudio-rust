@@ -3,13 +3,19 @@ use std::{
     sync::Arc,
 };
 
-use msstudio::projects::{ProjectFileId, ProjectId, ServerRootId};
+use msstudio::{
+    editor_engine::DocumentSnapshot,
+    projects::{ProjectFileId, ProjectId, ServerRootId},
+};
 
 mod analysis;
 mod cache;
 #[cfg(test)]
 mod demo;
 mod edit;
+pub(crate) use edit::experimental::{
+    EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
+};
 pub(crate) mod guides;
 mod image;
 mod project;
@@ -157,15 +163,95 @@ enum AnalysisSnapshot {
     Projected(Arc<SyntaxSnapshot>),
 }
 
-/// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
+/// В обычном режиме источник остаётся прежней общей строкой.
 #[derive(Clone)]
-pub(crate) struct PreviewText {
-    pub text: Arc<str>,
-    starts: Arc<[u32]>,
+pub(crate) enum TextSource {
+    Legacy(Arc<str>),
+    Experimental(DocumentSnapshot),
+}
+
+impl std::ops::Deref for TextSource {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Legacy(text) => text,
+            Self::Experimental(snapshot) => snapshot.text(),
+        }
+    }
+}
+
+impl AsRef<str> for TextSource {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl std::fmt::Debug for TextSource {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("TextSource")
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for TextSource {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&**self, out)
+    }
+}
+
+impl TextSource {
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Legacy(a), Self::Legacy(b)) => Arc::ptr_eq(a, b),
+            (Self::Experimental(a), Self::Experimental(b)) => a.revision() == b.revision(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn shared_str(&self) -> Arc<str> {
+        match self {
+            Self::Legacy(text) => text.clone(),
+            Self::Experimental(snapshot) => snapshot.text().into(),
+        }
+    }
+
+    fn shares_str(&self, bytes: &Arc<str>) -> bool {
+        matches!(self, Self::Legacy(text) if Arc::ptr_eq(text, bytes))
+    }
+}
+
+/// Синтаксические метаданные не владеют снимком текста.
+#[derive(Clone, Default)]
+struct PreviewMetadata {
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
     first_error: Option<SyntaxErrorPosition>,
     syntax_format: Option<SyntaxFormat>,
+}
+
+impl PreviewMetadata {
+    fn bytes(&self) -> usize {
+        match &self.analysis {
+            Some(
+                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
+            ) => {
+                snapshot.analysis.bytes()
+                    + std::mem::size_of_val(snapshot.links.as_ref())
+                    + snapshot.indent_guides.bytes()
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Границы строк считаются один раз, а не при каждой отрисовке длинного файла.
+#[derive(Clone)]
+pub(crate) struct PreviewText {
+    pub text: TextSource,
+    starts: Option<Arc<[u32]>>,
+    metadata: PreviewMetadata,
 }
 
 impl PreviewText {
@@ -187,12 +273,12 @@ impl PreviewText {
             .max()
             .unwrap_or(0);
         Self {
-            text,
-            starts: starts.into(),
-            max_line_columns,
-            analysis: None,
-            first_error: None,
-            syntax_format: None,
+            text: TextSource::Legacy(text),
+            starts: Some(starts.into()),
+            metadata: PreviewMetadata {
+                max_line_columns,
+                ..PreviewMetadata::default()
+            },
         }
     }
 
@@ -204,34 +290,60 @@ impl PreviewText {
     }
 
     pub(crate) fn for_path_arc(text: Arc<str>, path: &std::path::Path) -> Self {
-        let mut document = Self::new_arc(text);
-        if let Some(analysis) = SyntaxAnalysis::for_path(&document.text, path) {
+        Self::new_arc(text).analyze(path)
+    }
+
+    fn experimental(snapshot: DocumentSnapshot, metadata: PreviewMetadata) -> Self {
+        Self {
+            text: TextSource::Experimental(snapshot),
+            starts: None,
+            metadata,
+        }
+    }
+
+    pub(crate) fn for_engine_snapshot(snapshot: DocumentSnapshot, path: &std::path::Path) -> Self {
+        let max_line_columns = snapshot
+            .text()
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        Self::experimental(
+            snapshot,
+            PreviewMetadata {
+                max_line_columns,
+                ..PreviewMetadata::default()
+            },
+        )
+        .analyze(path)
+    }
+
+    fn analyze(mut self, path: &std::path::Path) -> Self {
+        if let Some(analysis) = SyntaxAnalysis::for_path(&self.text, path) {
             // Координаты первой ошибки считаются на worker даже у длинной
             // строки, а не при каждом кадре строки состояния.
-            document.first_error = analysis
+            self.metadata.first_error = analysis
                 .diagnostics()
                 .find(|diagnostic| diagnostic.kind.is_error())
                 .map(|diagnostic| {
-                    let (line, column) = document.line_column(diagnostic.range.start);
+                    let (line, column) = self.line_column(diagnostic.range.start);
                     SyntaxErrorPosition {
                         kind: diagnostic.kind,
                         line,
                         column,
                     }
                 });
-            document.syntax_format = Some(analysis.format());
-            document.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
-                analysis,
-                &document.text,
-                true,
+            self.metadata.syntax_format = Some(analysis.format());
+            self.metadata.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
+                analysis, &self.text, true,
             )));
         }
-        document
+        self
     }
 
     /// Диагностика доступна только от анализатора именно этого текста.
     pub(crate) fn analysis(&self) -> Option<&SyntaxAnalysis> {
-        match &self.analysis {
+        match &self.metadata.analysis {
             Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(&snapshot.analysis),
             _ => None,
         }
@@ -261,7 +373,7 @@ impl PreviewText {
 
     /// Только актуальный структурный анализ может определять направляющие.
     pub(crate) fn indent_guides(&self) -> Option<&guides::IndentGuides> {
-        match &self.analysis {
+        match &self.metadata.analysis {
             Some(AnalysisSnapshot::Authoritative(snapshot))
                 if !snapshot.indent_guides.is_empty() =>
             {
@@ -273,7 +385,7 @@ impl PreviewText {
 
     /// Подсветка остаётся при вводе, даже пока проверяется новая версия.
     pub(crate) fn highlight_analysis(&self) -> Option<&SyntaxAnalysis> {
-        match &self.analysis {
+        match &self.metadata.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => Some(&snapshot.analysis),
@@ -283,15 +395,15 @@ impl PreviewText {
 
     /// Формат не зависит от того, успела ли подсветка проанализировать правку.
     pub(crate) fn syntax_format(&self) -> Option<SyntaxFormat> {
-        self.syntax_format
+        self.metadata.syntax_format
     }
 
     /// Не обращается к парсерам. Каждый последовательный ввод переносит
     /// диапазоны с предыдущего снимка, включая уже временную подсветку.
     pub(crate) fn edited(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
-        document.syntax_format = self.syntax_format;
-        document.analysis = self
+        document.metadata.syntax_format = self.metadata.syntax_format;
+        document.metadata.analysis = self
             .highlight_analysis()
             .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))
             .map(|analysis| {
@@ -301,7 +413,7 @@ impl PreviewText {
     }
 
     pub(crate) fn links(&self) -> &[std::ops::Range<usize>] {
-        match &self.analysis {
+        match &self.metadata.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => &snapshot.links,
@@ -310,23 +422,33 @@ impl PreviewText {
     }
 
     pub(crate) fn drop_projection(&mut self) {
-        if matches!(self.analysis, Some(AnalysisSnapshot::Projected(_))) {
-            self.analysis = None;
+        if matches!(self.metadata.analysis, Some(AnalysisSnapshot::Projected(_))) {
+            self.metadata.analysis = None;
         }
     }
 
     pub(crate) fn first_error(&self) -> Option<SyntaxErrorPosition> {
-        self.first_error
+        self.metadata.first_error
     }
 
     pub(crate) fn line_count(&self) -> usize {
-        self.starts.len()
+        match &self.text {
+            TextSource::Legacy(_) => self
+                .starts
+                .as_ref()
+                .expect("индекс обычного предпросмотра")
+                .len(),
+            TextSource::Experimental(snapshot) => snapshot.line_count(),
+        }
     }
 
     pub(crate) fn line_range(&self, index: usize) -> std::ops::Range<usize> {
-        let start = self.starts[index] as usize;
-        let end = self
-            .starts
+        if let TextSource::Experimental(snapshot) = &self.text {
+            return snapshot.line_range(index).expect("индекс строки документа");
+        }
+        let starts = self.starts.as_ref().expect("индекс обычного предпросмотра");
+        let start = starts[index] as usize;
+        let end = starts
             .get(index + 1)
             .map_or(self.text.len(), |&i| i as usize);
         let raw = &self.text[start..end];
@@ -341,7 +463,14 @@ impl PreviewText {
     }
 
     pub(crate) fn line_index(&self, byte: usize) -> usize {
+        if let TextSource::Experimental(snapshot) = &self.text {
+            return snapshot
+                .line_at(byte.min(self.text.len()))
+                .expect("смещение в документе");
+        }
         self.starts
+            .as_ref()
+            .expect("индекс обычного предпросмотра")
             .partition_point(|&start| start as usize <= byte.min(self.text.len()))
             .saturating_sub(1)
     }
@@ -355,19 +484,20 @@ impl PreviewText {
     }
 
     pub(crate) fn pathological_editor_size(&self) -> bool {
-        self.line_count() > 25_000 || self.max_line_columns > 65_536
+        self.line_count() > 25_000 || self.metadata.max_line_columns > 65_536
     }
 
     pub(crate) fn max_line_columns(&self) -> usize {
-        self.max_line_columns
+        self.metadata.max_line_columns
     }
 
     pub(crate) fn bytes(&self) -> usize {
         self.text.len()
-            + self.starts.len() * size_of::<u32>()
-            + self.highlight_analysis().map_or(0, SyntaxAnalysis::bytes)
-            + std::mem::size_of_val(self.links())
-            + self.indent_guides().map_or(0, guides::IndentGuides::bytes)
+            + self
+                .starts
+                .as_ref()
+                .map_or(0, |starts| std::mem::size_of_val(starts.as_ref()))
+            + self.metadata.bytes()
     }
 }
 
@@ -417,6 +547,7 @@ pub(crate) struct Workspace {
     file_order: Vec<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
+    experimental_editor: bool,
     images: HashMap<FileId, image::ImageState>,
     edits: edit::Documents,
     cache: cache::DocumentCache,
@@ -496,18 +627,38 @@ impl Workspace {
         self.files.get(&id)
     }
     pub(crate) fn document(&self, id: FileId) -> Option<PreviewText> {
-        self.previews.get(&id).cloned()
+        self.previews
+            .get(&id)
+            .cloned()
+            .or_else(|| self.edits.experimental_preview(id))
     }
     pub(crate) fn has_preview(&self, id: FileId) -> bool {
-        self.previews.contains_key(&id)
+        self.previews.contains_key(&id) || self.edits.has_experiment(id)
+    }
+
+    pub(super) fn preview_storage_bytes(&self, id: FileId) -> Option<usize> {
+        if let Some(preview) = self.previews.get(&id) {
+            Some(preview.bytes() + self.document_extra_bytes(id, preview))
+        } else {
+            self.edits.experimental_bytes(id)
+        }
     }
 
     fn preview_bytes_except(&self, id: FileId) -> usize {
         self.previews
-            .iter()
-            .filter(|(file, _)| **file != id)
-            .map(|(&file, preview)| preview.bytes() + self.document_extra_bytes(file, preview))
+            .keys()
+            .copied()
+            .chain(self.edits.experimental_files())
+            .filter(|&file| file != id)
+            .filter_map(|file| self.preview_storage_bytes(file))
             .sum()
+    }
+
+    pub(crate) fn configure_experimental_editor(&mut self, enabled: bool) {
+        self.experimental_editor = enabled;
+        if enabled {
+            self.enable_resident_experiments();
+        }
     }
 
     fn release_closed_previews(&mut self) {
@@ -563,13 +714,17 @@ impl Workspace {
             self.recent_files.retain(|&id| id != file);
             self.recent_files.insert(0, file);
             self.recent_files.truncate(MAX_RECENT_FILES);
+            if self.edits.has_experiment(file) {
+                let (line, column) = self.caret(file);
+                self.set_caret(file, line, column);
+            }
         }
     }
 
     pub(crate) fn open(&mut self, file: FileId) -> bool {
         if !self.open_files.contains(&file) {
             if !self.can_open_tab(file)
-                || (!self.previews.contains_key(&file) && !self.images.contains_key(&file))
+                || (!self.has_preview(file) && !self.images.contains_key(&file))
             {
                 return false;
             }
@@ -642,12 +797,21 @@ impl Workspace {
         if self.active_file != Some(file) {
             return false;
         }
-        let Some(preview) = self.previews.get(&file) else {
+        let Some(preview) = self.document(file) else {
             return false;
         };
         let line = line.clamp(1, preview.line_count());
-        let width = preview.line(line - 1).chars().count();
+        let range = preview.line_range(line - 1);
+        let source = &preview.text[range.clone()];
+        let width = source.chars().count();
         let target = (line, column.clamp(1, width + 1));
+        if self.edits.has_experiment(file) {
+            let at = source
+                .char_indices()
+                .nth(target.1 - 1)
+                .map_or(range.end, |(pos, _)| range.start + pos);
+            self.edits.sync_experimental_caret(file, at);
+        }
         if target == self.caret(file) {
             return false;
         }

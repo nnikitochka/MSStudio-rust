@@ -8,6 +8,9 @@ mod projects;
 mod search;
 mod session;
 
+pub(crate) use crate::workspace::{
+    EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
+};
 pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
@@ -166,6 +169,7 @@ pub(crate) enum Effect {
 
 pub(crate) struct Presentation {
     workspace: Workspace,
+    experimental_editor: bool,
     projects: projects::Projects,
     session: session::Session,
     visible: [bool; 3],
@@ -195,6 +199,7 @@ impl Presentation {
     pub(crate) fn new(localization: Localization) -> Self {
         Self {
             workspace: Workspace::default(),
+            experimental_editor: false,
             projects: projects::Projects::default(),
             session: session::Session::default(),
             visible: [true, true, false],

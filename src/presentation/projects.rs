@@ -386,6 +386,8 @@ impl Presentation {
                     (workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan)
                 };
                 self.workspace = workspace;
+                self.workspace
+                    .configure_experimental_editor(self.experimental_editor);
                 self.switcher = None;
                 self.search = None;
                 self.search_worker.cancel();
@@ -407,6 +409,8 @@ impl Presentation {
                 session.picked_path = None;
                 session.notice = Some(Key::ProjectCreated);
                 self.workspace = workspace;
+                self.workspace
+                    .configure_experimental_editor(self.experimental_editor);
                 self.switcher = None;
                 self.search = None;
                 self.search_worker.cancel();

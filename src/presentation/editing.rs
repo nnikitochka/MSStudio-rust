@@ -14,6 +14,39 @@ pub(crate) enum EditExit {
 }
 
 impl Presentation {
+    pub(crate) fn configure_experimental_editor(&mut self, enabled: bool) {
+        self.experimental_editor = enabled;
+        self.workspace.configure_experimental_editor(enabled);
+    }
+
+    pub(crate) fn apply_experimental_input(
+        &mut self,
+        input: super::ExperimentalInput,
+        now: Instant,
+    ) -> super::ExperimentalFeedback {
+        if self.project_busy()
+            || self.project_is_modal()
+            || self.search.is_some()
+            || self.switcher.is_some()
+        {
+            return super::ExperimentalFeedback::default();
+        }
+        let feedback = self.workspace.apply_experimental_input(input, now);
+        if feedback.changed {
+            self.set_focus(FocusTarget::Editor);
+            self.session_changed();
+        }
+        if let Some(error) = feedback.error {
+            use msstudio::editor_engine::EditError;
+            self.session_notice(match error {
+                EditError::InvalidText => Key::ProjectInvalidText,
+                EditError::StaleRevision => Key::EditorExperimentalInputInterrupted,
+                _ => Key::EditorDocumentLimit,
+            });
+        }
+        feedback
+    }
+
     pub(crate) fn edit_action_files(&self, action: Action) -> Option<Vec<FileId>> {
         let open = self.workspace.open_files();
         let files = match action {

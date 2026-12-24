@@ -16,6 +16,7 @@ fn main() -> eframe::Result {
     let localization = Localization::russian();
     let smoke = std::env::args_os().any(|arg| arg == "--smoke");
     let empty_window = std::env::args_os().any(|arg| arg == "--empty-window");
+    let experimental_editor = std::env::args_os().any(|arg| arg == "--experimental-editor");
     let diagnostics = smoke || std::env::args_os().any(|arg| arg == "--gpu-info");
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -54,6 +55,14 @@ fn main() -> eframe::Result {
                 eprintln!("WGPU_ADAPTER={}", info.name);
                 eprintln!("WGPU_BACKEND={:?}", info.backend);
                 eprintln!("WGPU_DRIVER={} {}", info.driver, info.driver_info);
+                eprintln!(
+                    "EDITOR_BACKEND={}",
+                    if experimental_editor {
+                        "experimental"
+                    } else {
+                        "textedit"
+                    }
+                );
             }
             Ok(Box::new(Studio::new(
                 &context.egui_ctx,
@@ -61,6 +70,7 @@ fn main() -> eframe::Result {
                 smoke,
                 empty_window,
                 diagnostics,
+                experimental_editor,
             )))
         }),
     );

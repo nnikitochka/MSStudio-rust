@@ -19,7 +19,7 @@ use crate::{
     localization::{Key, Localization},
     presentation::EditorDocument,
     theme::{Palette, metrics},
-    workspace::MAX_EDIT_BYTES,
+    workspace::{MAX_EDIT_BYTES, TextSource},
 };
 
 use super::{color, editable::widget_id, section};
@@ -40,7 +40,7 @@ enum Mode {
 
 #[derive(Clone)]
 struct Snapshot {
-    source: Arc<str>,
+    source: TextSource,
     query: String,
     options: Options,
     matches: Arc<Matches>,
@@ -70,16 +70,19 @@ pub(super) struct EditorFind {
 }
 
 impl EditorFind {
-    pub fn ranges<'a>(&'a self, text: &Arc<str>) -> Option<(&'a [Range<usize>], Option<usize>)> {
+    pub fn ranges<'a>(&'a self, text: &TextSource) -> Option<(&'a [Range<usize>], Option<usize>)> {
         let snapshot = self.snapshot.as_ref()?;
-        Arc::ptr_eq(&snapshot.source, text).then_some((&snapshot.matches.ranges, self.current))
+        snapshot
+            .source
+            .same_identity(text)
+            .then_some((&snapshot.matches.ranges, self.current))
     }
 }
 
 impl State {
-    fn refresh(&mut self, source: &Arc<str>, caret: usize) -> bool {
+    fn refresh(&mut self, source: &TextSource, caret: usize) -> bool {
         if self.snapshot.as_ref().is_some_and(|snapshot| {
-            Arc::ptr_eq(source, &snapshot.source)
+            source.same_identity(&snapshot.source)
                 && self.query == snapshot.query
                 && self.options == snapshot.options
         }) {
@@ -560,7 +563,7 @@ pub(super) fn render(
     }
     let needs_refresh = |state: &State| {
         !state.snapshot.as_ref().is_some_and(|snapshot| {
-            Arc::ptr_eq(&snapshot.source, &doc.document.text)
+            snapshot.source.same_identity(&doc.document.text)
                 && snapshot.query == state.query
                 && snapshot.options == state.options
         })

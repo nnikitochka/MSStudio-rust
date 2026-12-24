@@ -33,6 +33,8 @@ pub(super) struct Entry {
     pub(super) after: SelectionSet,
     pub(super) before_len: usize,
     pub(super) after_len: usize,
+    pub(super) before_lines: usize,
+    pub(super) after_lines: usize,
 }
 
 impl Entry {

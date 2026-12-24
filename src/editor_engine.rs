@@ -78,6 +78,7 @@ pub enum EditError {
     FileTooLarge,
     ConflictingEdits,
     TooManyEdits,
+    BudgetRejected,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +86,14 @@ pub enum EditOutcome {
     Unchanged,
     SelectionChanged,
     TextChanged,
+}
+
+/// Оценка результата до изменения текста, выделения или undo. Нужна
+/// рабочей области для общих лимитов резидентных документов.
+pub struct EditImpact {
+    pub lines: usize,
+    pub max_edited_line_columns: usize,
+    pub upper_retained_bytes: usize,
 }
 
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
@@ -232,6 +241,17 @@ impl EditorBuffer {
         selections_after: &[Selection],
         primary: usize,
     ) -> Result<EditOutcome, EditError> {
+        self.apply_guarded(expected, edits, selections_after, primary, |_| true)
+    }
+
+    pub fn apply_guarded(
+        &mut self,
+        expected: Revision,
+        edits: &[Replacement<'_>],
+        selections_after: &[Selection],
+        primary: usize,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
         self.check_revision(expected)?;
         if edits.len() > MAX_REPLACEMENTS {
             return Err(EditError::TooManyEdits);
@@ -295,6 +315,19 @@ impl EditorBuffer {
             return Ok(self.select(next));
         }
         let sequence = self.next_sequence()?;
+        let future_lines = newlines + 1;
+        let delta_bytes = plan
+            .iter()
+            .map(|edit| edit.before.len() + edit.value.len() + size_of::<Delta>())
+            .sum::<usize>();
+        if !guard(self.impact(
+            new_len,
+            future_lines,
+            self.max_edited_line(&plan),
+            delta_bytes,
+        )) {
+            return Err(EditError::BudgetRejected);
+        }
         let entry = Entry {
             changes: plan
                 .into_iter()
@@ -309,6 +342,8 @@ impl EditorBuffer {
             after: next.clone(),
             before_len: self.text().len(),
             after_len: new_len,
+            before_lines: self.line_count(),
+            after_lines: future_lines,
         };
         self.current
             .replace(sequence, entry.changes.iter().map(Delta::forward), new_len);
@@ -322,10 +357,19 @@ impl EditorBuffer {
         expected: Revision,
         command: Command<'_>,
     ) -> Result<EditOutcome, EditError> {
+        self.dispatch_guarded(expected, command, |_| true)
+    }
+
+    pub fn dispatch_guarded(
+        &mut self,
+        expected: Revision,
+        command: Command<'_>,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
         self.check_revision(expected)?;
         let targets = match command {
-            Command::Undo => return self.undo(false),
-            Command::Redo => return self.undo(true),
+            Command::Undo => return self.undo(false, guard),
+            Command::Redo => return self.undo(true, guard),
             Command::Insert(_) => self.selections.clone(),
             Command::Backspace | Command::Delete => {
                 let backward = matches!(command, Command::Backspace);
@@ -360,7 +404,13 @@ impl EditorBuffer {
         if let [target] = targets.ranges() {
             let range = target.range();
             let next = Selection::caret(range.start + value.len());
-            return self.apply(expected, &[Replacement { range, text: value }], &[next], 0);
+            return self.apply_guarded(
+                expected,
+                &[Replacement { range, text: value }],
+                &[next],
+                0,
+                guard,
+            );
         }
         let mut removed = 0;
         let mut inserted = 0;
@@ -373,16 +423,101 @@ impl EditorBuffer {
             removed += range.len();
             edits.push(Replacement { range, text: value });
         }
-        self.apply(expected, &edits, &selections, targets.primary_index())
+        self.apply_guarded(
+            expected,
+            &edits,
+            &selections,
+            targets.primary_index(),
+            guard,
+        )
     }
 
-    fn undo(&mut self, redo: bool) -> Result<EditOutcome, EditError> {
-        if if redo {
-            self.history.redo.is_empty()
+    fn impact(
+        &self,
+        new_len: usize,
+        lines: usize,
+        max_edited_line_columns: usize,
+        delta_bytes: usize,
+    ) -> EditImpact {
+        // Резервируем как старые allocations, так и верхнюю оценку новых
+        // ёмкостей String и Vec, включая смену снимка/рост истории.
+        EditImpact {
+            lines,
+            max_edited_line_columns,
+            upper_retained_bytes: self.retained_bytes()
+                + 2 * new_len
+                + 2 * lines * size_of::<u32>()
+                + delta_bytes
+                + 128 * 1024,
+        }
+    }
+
+    fn max_edited_line(&self, plan: &[PlannedEdit<'_>]) -> usize {
+        fn append(columns: &mut usize, maximum: &mut usize, text: &str) {
+            for (index, line) in text.split('\n').enumerate() {
+                if index > 0 {
+                    *columns = 0;
+                }
+                *columns += line.chars().count();
+                *maximum = (*maximum).max(*columns);
+            }
+        }
+        let mut maximum = 0;
+        let mut columns = 0;
+        let mut cursor = 0;
+        let mut end = None;
+        for edit in plan {
+            let start = self
+                .line_range(self.current.content.lines.line_at(edit.before.start))
+                .expect("строка сплайса")
+                .start;
+            if end.is_none_or(|end| start > end) {
+                if let Some(end) = end {
+                    append(&mut columns, &mut maximum, &self.text()[cursor..end]);
+                }
+                columns = 0;
+                cursor = start;
+            }
+            append(
+                &mut columns,
+                &mut maximum,
+                &self.text()[cursor..edit.before.start],
+            );
+            append(&mut columns, &mut maximum, edit.value);
+            cursor = edit.before.end;
+            end = self
+                .line_range(self.current.content.lines.line_at(cursor))
+                .map(|line| line.end);
+        }
+        if let Some(end) = end {
+            append(&mut columns, &mut maximum, &self.text()[cursor..end]);
+        }
+        maximum
+    }
+
+    fn undo(
+        &mut self,
+        redo: bool,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let target = if redo {
+            self.history
+                .redo
+                .last()
+                .map(|entry| (entry.after_len, entry.after_lines))
         } else {
-            self.history.undo.is_empty()
-        } {
+            self.history
+                .undo
+                .back()
+                .map(|entry| (entry.before_len, entry.before_lines))
+        };
+        let Some((len, lines)) = target else {
             return Ok(EditOutcome::Unchanged);
+        };
+        // Отмена и повтор восстанавливают уже принятый текст; проверяем
+        // резидентный бюджет заново, поскольку другие вкладки могли вырасти.
+        if !guard(self.impact(len, lines, 0, 0)) {
+            return Err(EditError::BudgetRejected);
         }
         let sequence = self.next_sequence()?;
         if redo {

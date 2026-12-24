@@ -11,7 +11,7 @@ pub(crate) enum LoadedFile {
 }
 
 pub(crate) enum RestoredFile {
-    Text(LoadedDocument),
+    Text(Box<LoadedDocument>),
     Image(ImagePreviewFormat),
 }
 

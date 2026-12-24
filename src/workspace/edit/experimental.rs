@@ -1,0 +1,432 @@
+//! Явно включаемый ввод использует тот же журнал и те же ограничения
+//! рабочей области, но единственный текст хранит модель редактора.
+use std::{borrow::Cow, sync::Arc, time::Instant};
+
+use msstudio::editor_engine::{
+    Command, EditError, EditOutcome, EditorBuffer, Revision, Selection, TextLimit,
+};
+use unicode_segmentation::GraphemeCursor;
+
+use super::{Documents, EditState, MAX_EDIT_BYTES, TextEncoding};
+use crate::workspace::{
+    AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxSnapshot, Workspace,
+};
+
+const MAX_COMMANDS: usize = 4096;
+const MAX_LINES: usize = 25_000;
+// Опытный viewport пока раскладывает не более этого числа колонок.
+// Файлы с более длинной строкой не переводим с обычного редактора.
+const MAX_LINE_COLUMNS: usize = 8192;
+
+pub(crate) struct ExperimentalDocument {
+    pub revision: Revision,
+    pub primary: Selection,
+}
+
+pub(crate) struct ExperimentalInput {
+    pub id: FileId,
+    pub epoch: u64,
+    pub generation: u64,
+    pub revision: Revision,
+    pub commands: Vec<EditorInput>,
+}
+
+pub(crate) enum EditorInput {
+    SetCaret { byte: usize, extend: bool },
+    Move { direction: EditorMove, extend: bool },
+    Insert(String),
+    Backspace,
+    Delete,
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    SelectAll,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EditorMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    DocumentStart,
+    DocumentEnd,
+}
+
+#[derive(Default)]
+pub(crate) struct ExperimentalFeedback {
+    pub clipboard: Option<String>,
+    pub changed: bool,
+    pub error: Option<EditError>,
+}
+
+pub(super) struct ExperimentalState {
+    pub(super) buffer: EditorBuffer,
+    pub(super) metadata: PreviewMetadata,
+}
+
+impl ExperimentalState {
+    pub(super) fn new(preview: &PreviewText, limit: TextLimit) -> Option<Self> {
+        if preview.max_line_columns() > MAX_LINE_COLUMNS {
+            return None;
+        }
+        Some(Self {
+            buffer: EditorBuffer::new(preview.text.to_string(), limit).ok()?,
+            metadata: preview.metadata.clone(),
+        })
+    }
+
+    fn preview(&self) -> PreviewText {
+        PreviewText::experimental(self.buffer.view().clone(), self.metadata.clone())
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.buffer.retained_bytes() + self.metadata.bytes()
+    }
+
+    fn select(&mut self, byte: usize, extend: bool) -> Result<EditOutcome, EditError> {
+        let selection = Selection {
+            anchor: if extend {
+                self.buffer.selections().primary().anchor
+            } else {
+                byte
+            },
+            head: byte,
+        };
+        self.buffer
+            .set_selections(self.buffer.revision(), &[selection], 0)
+    }
+
+    fn line_column(&self) -> (usize, usize) {
+        let head = self.buffer.selections().primary().head;
+        let line = self
+            .buffer
+            .line_at(head)
+            .expect("положение каретки проверено движком");
+        let range = self
+            .buffer
+            .line_range(line)
+            .expect("каретка внутри документа");
+        (
+            line + 1,
+            self.buffer.text()[range.start..head.min(range.end)]
+                .chars()
+                .count()
+                + 1,
+        )
+    }
+}
+
+impl EditState {
+    pub(super) fn disk_snapshot_bytes(&self) -> usize {
+        self.base.len()
+            + self.written.as_ref().map_or(0, |draft| {
+                if Arc::ptr_eq(&self.base, draft) {
+                    0
+                } else {
+                    draft.len()
+                }
+            })
+    }
+}
+
+impl Documents {
+    pub(in crate::workspace) fn has_experiment(&self, id: FileId) -> bool {
+        self.states
+            .get(&id)
+            .is_some_and(|state| state.experimental.is_some())
+    }
+
+    pub(in crate::workspace) fn experimental_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.states
+            .iter()
+            .filter_map(|(&id, state)| state.experimental.is_some().then_some(id))
+    }
+
+    pub(in crate::workspace) fn experimental_preview(&self, id: FileId) -> Option<PreviewText> {
+        Some(self.states.get(&id)?.experimental.as_ref()?.preview())
+    }
+
+    pub(in crate::workspace) fn experimental_bytes(&self, id: FileId) -> Option<usize> {
+        let state = self.states.get(&id)?;
+        Some(state.experimental.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+    }
+
+    pub(in crate::workspace) fn sync_experimental_caret(&mut self, id: FileId, byte: usize) {
+        if let Some(editor) = self
+            .states
+            .get_mut(&id)
+            .and_then(|state| state.experimental.as_mut())
+            && editor.buffer.selections().primary().head != byte
+        {
+            let _ = editor.select(byte, false);
+        }
+    }
+}
+
+impl Workspace {
+    pub(crate) fn experimental_document(&self, id: FileId) -> Option<ExperimentalDocument> {
+        let editor = self.edits.states.get(&id)?.experimental.as_ref()?;
+        Some(ExperimentalDocument {
+            revision: editor.buffer.revision(),
+            primary: editor.buffer.selections().primary(),
+        })
+    }
+
+    pub(in crate::workspace) fn enable_resident_experiments(&mut self) {
+        // Worker восстановления мог загрузить активный файл до передачи
+        // флага процесса новой рабочей области.
+        let ids: Vec<_> = self.previews.keys().copied().collect();
+        for id in ids {
+            let (Some(state), Some(preview)) = (self.edits.states.get(&id), self.previews.get(&id))
+            else {
+                continue;
+            };
+            if !state.editable() || preview.pathological_editor_size() {
+                continue;
+            }
+            let limit = match state.encoding {
+                TextEncoding::Lf { bom } => TextLimit::new(MAX_EDIT_BYTES, false, bom),
+                TextEncoding::Crlf { bom } => TextLimit::new(MAX_EDIT_BYTES, true, bom),
+                TextEncoding::Mixed => continue,
+            };
+            let Some(candidate) = ExperimentalState::new(preview, limit) else {
+                continue;
+            };
+            let needed = candidate.retained_bytes() + state.disk_snapshot_bytes();
+            if !self.reserve_preview(id, needed) {
+                continue;
+            }
+            let state = self
+                .edits
+                .states
+                .get_mut(&id)
+                .expect("кандидат не вытесняется");
+            state.raw = None;
+            state.experimental = Some(Box::new(candidate));
+            self.previews.remove(&id);
+        }
+        if let Some(active) = self.active_file {
+            let (line, column) = self.caret(active);
+            self.set_caret(active, line, column);
+        }
+    }
+
+    pub(crate) fn apply_experimental_input(
+        &mut self,
+        input: ExperimentalInput,
+        now: Instant,
+    ) -> ExperimentalFeedback {
+        let mut feedback = ExperimentalFeedback::default();
+        if self.epoch != input.epoch
+            || self.active_file != Some(input.id)
+            || self.edit_generation(input.id) != input.generation
+            || input.commands.len() > MAX_COMMANDS
+        {
+            return feedback;
+        }
+        // Забираем ровно состояние текущего файла: reserve может вытеснить
+        // другие чистые вкладки, но проверяется до изменения текста/undo.
+        let Some(mut state) = self.edits.states.remove(&input.id) else {
+            return feedback;
+        };
+        let editable = state.editable();
+        let disk_bytes = state.disk_snapshot_bytes();
+        let mut text_changed = false;
+        if state
+            .experimental
+            .as_ref()
+            .is_some_and(|editor| editor.buffer.revision() != input.revision)
+        {
+            feedback.error = Some(EditError::StaleRevision);
+        }
+        if let Some(editor) = state.experimental.as_mut()
+            && editable
+            && editor.buffer.revision() == input.revision
+        {
+            // Для конфигов сохраняем прежний снимок ровно на этот пакет
+            // ради штатной проекции цветов. Не удерживаем его в Workspace
+            // и не копируем текст при вводе в обычный файл без анализа.
+            let before = editor.metadata.analysis.as_ref().map(|_| editor.preview());
+            for event in input.commands {
+                let revision = editor.buffer.revision();
+                let mut clipboard_on_change = None;
+                let mut max_columns = 0;
+                let command_for_input = |event| match event {
+                    EditorInput::Backspace => Command::Backspace,
+                    EditorInput::Delete | EditorInput::Cut => Command::Delete,
+                    EditorInput::Undo => Command::Undo,
+                    EditorInput::Redo => Command::Redo,
+                    _ => unreachable!("не текстовая команда"),
+                };
+                let metadata_bytes = editor.metadata.bytes();
+                let guard = |impact: msstudio::editor_engine::EditImpact| {
+                    max_columns = impact.max_edited_line_columns;
+                    impact.lines <= MAX_LINES
+                        && max_columns <= MAX_LINE_COLUMNS
+                        && self.reserve_preview(
+                            input.id,
+                            impact.upper_retained_bytes + disk_bytes + metadata_bytes,
+                        )
+                };
+                let outcome = match event {
+                    EditorInput::SetCaret { byte, extend } => {
+                        // Hit-test измерен для отрисованной версии. После
+                        // текстовой команды не переносим координату наугад:
+                        // следующий ввод не должен попасть в другое место.
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        editor.select(byte, extend)
+                    }
+                    EditorInput::Move { direction, extend } => {
+                        let head = move_caret(&editor.buffer, direction, extend);
+                        editor.select(head, extend)
+                    }
+                    EditorInput::SelectAll => {
+                        let end = editor.buffer.text().len();
+                        editor.buffer.set_selections(
+                            revision,
+                            &[Selection {
+                                anchor: 0,
+                                head: end,
+                            }],
+                            0,
+                        )
+                    }
+                    EditorInput::Copy | EditorInput::Cut => {
+                        let selected = editor.buffer.selections().primary().range();
+                        if selected.is_empty() {
+                            continue;
+                        }
+                        let value = editor.buffer.text()[selected].to_owned();
+                        if matches!(event, EditorInput::Copy) {
+                            feedback.clipboard = Some(value);
+                            continue;
+                        }
+                        clipboard_on_change = Some(value);
+                        editor
+                            .buffer
+                            .dispatch_guarded(revision, Command::Delete, guard)
+                    }
+                    EditorInput::Insert(value) => {
+                        if value.is_empty() {
+                            continue;
+                        }
+                        let value = if value.contains('\r') {
+                            Cow::Owned(value.replace("\r\n", "\n").replace('\r', "\n"))
+                        } else {
+                            Cow::Borrowed(value.as_str())
+                        };
+                        editor
+                            .buffer
+                            .dispatch_guarded(revision, Command::Insert(&value), guard)
+                    }
+                    other => {
+                        editor
+                            .buffer
+                            .dispatch_guarded(revision, command_for_input(other), guard)
+                    }
+                };
+                match outcome {
+                    Ok(EditOutcome::Unchanged) => {}
+                    Ok(EditOutcome::SelectionChanged) => feedback.changed = true,
+                    Ok(EditOutcome::TextChanged) => {
+                        feedback.changed = true;
+                        text_changed = true;
+                        // Старые диапазоны не прикладываем к новому документу.
+                        // Worker вернёт анализ только для актуальной ревизии.
+                        editor.metadata.max_line_columns =
+                            editor.metadata.max_line_columns.max(max_columns);
+                        editor.metadata.first_error = None;
+                        editor.metadata.analysis = None;
+                        if let Some(value) = clipboard_on_change {
+                            feedback.clipboard = Some(value);
+                        }
+                    }
+                    Err(error) => {
+                        feedback.error = Some(error);
+                        // Не отправляем прочие команды пакета к неожиданному
+                        // выделению/тексту после отказа.
+                        break;
+                    }
+                }
+            }
+            if text_changed
+                && let Some(before) = before
+                && let Some(analysis) = before.highlight_analysis().and_then(|analysis| {
+                    analysis.project_highlights(&before.text, editor.buffer.text())
+                })
+            {
+                let snapshot = SyntaxSnapshot::new(analysis, editor.buffer.text(), false);
+                let mut metadata = editor.metadata.clone();
+                metadata.analysis = Some(AnalysisSnapshot::Projected(snapshot));
+                if self.reserve_preview(
+                    input.id,
+                    editor.buffer.retained_bytes() + disk_bytes + metadata.bytes(),
+                ) {
+                    editor.metadata = metadata;
+                }
+            }
+            if feedback.changed {
+                self.carets.insert(input.id, editor.line_column());
+            }
+        }
+        if text_changed {
+            state.begin_revision(now);
+        }
+        self.edits.states.insert(input.id, state);
+        feedback
+    }
+}
+
+fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usize {
+    let selection = buffer.selections().primary();
+    let range = selection.range();
+    let at = selection.head;
+    let text = buffer.text();
+    match direction {
+        EditorMove::DocumentStart => 0,
+        EditorMove::DocumentEnd => text.len(),
+        EditorMove::Left | EditorMove::Right => {
+            let left = matches!(direction, EditorMove::Left);
+            if !extend && !range.is_empty() {
+                return if left { range.start } else { range.end };
+            }
+            let mut cursor = GraphemeCursor::new(at, text.len(), true);
+            if left {
+                cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(at)
+            } else {
+                cursor.next_boundary(text, 0).ok().flatten().unwrap_or(at)
+            }
+        }
+        direction => {
+            let index = buffer.line_at(at).expect("действительная каретка");
+            let line = buffer.line_range(index).expect("строка существует");
+            match direction {
+                EditorMove::Home => line.start,
+                EditorMove::End => line.end,
+                EditorMove::Up | EditorMove::Down => {
+                    let neighbor = if matches!(direction, EditorMove::Up) {
+                        index.checked_sub(1)
+                    } else {
+                        Some(index + 1)
+                    };
+                    let Some(target) = neighbor.and_then(|i| buffer.line_range(i)) else {
+                        return at;
+                    };
+                    let column = text[line.start..at.min(line.end)].chars().count();
+                    text[target.clone()]
+                        .char_indices()
+                        .nth(column)
+                        .map_or(target.end, |(pos, _)| target.start + pos)
+                }
+                _ => unreachable!("горизонтальное движение разобрано отдельно"),
+            }
+        }
+    }
+}

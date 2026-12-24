@@ -1,7 +1,9 @@
 //! Отображение уже найденных ссылок. Сетевых операций здесь нет;
 //! OpenUrl передаётся нативной оболочке только после явного клика.
 
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
+
+use crate::workspace::TextSource;
 
 use eframe::egui::{
     Color32, Context, Event, Galley, Id, OpenUrl, Painter, PointerButton, Pos2, Rect, Stroke, pos2,
@@ -156,7 +158,7 @@ pub(super) fn underline(painter: &Painter, rect: Rect, blue: Color32) {
 #[derive(Clone)]
 pub(super) struct PressedLink {
     owner: Id,
-    text: Arc<str>,
+    text: TextSource,
     range: Range<usize>,
     pub selection: Option<CCursorRange>,
     pub caret: (usize, usize),
@@ -200,7 +202,7 @@ fn press_id() -> Id {
 pub(super) fn remember_press(
     context: &Context,
     owner: Id,
-    text: Arc<str>,
+    text: TextSource,
     range: &Range<usize>,
     selection: Option<CCursorRange>,
     caret: (usize, usize),
@@ -222,14 +224,14 @@ pub(super) fn remember_press(
 pub(super) fn matching_press(
     context: &Context,
     owner: Id,
-    text: &Arc<str>,
+    text: &TextSource,
     range: &Range<usize>,
 ) -> Option<PressedLink> {
     context
         .data_mut(|data| data.get_temp::<PressedLink>(press_id()))
         .filter(|press| {
             // Между нажатием и отпусканием документ не должен измениться.
-            press.owner == owner && Arc::ptr_eq(&press.text, text) && press.range == *range
+            press.owner == owner && press.text.same_identity(text) && press.range == *range
         })
 }
 

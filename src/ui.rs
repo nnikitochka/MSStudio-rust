@@ -83,6 +83,7 @@ impl Studio {
         smoke: bool,
         empty_window: bool,
         diagnostics: bool,
+        experimental_editor: bool,
     ) -> Self {
         let mut studio = Self::with_state(
             context,
@@ -93,6 +94,9 @@ impl Studio {
             Presentation::new(localization),
             ProjectIo::new(msstudio::projects::ProjectRepository::default_local()),
         );
+        studio
+            .presentation
+            .configure_experimental_editor(experimental_editor);
         // Одноразовые smoke/empty-window не читают и не пишут пользовательскую
         // сессию. Обычный интерактивный --gpu-info лишь добавляет диагностику.
         if !smoke && !empty_window {
@@ -166,7 +170,8 @@ impl Studio {
             return;
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
-            || editor::drag_takes_escape(context, &model.editor);
+            || editor::drag_takes_escape(context, &model.editor)
+            || editor::experimental::takes_escape(context, &model.editor);
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {
@@ -497,15 +502,19 @@ impl Studio {
             self.apply_actions(ui.ctx(), actions);
             return;
         }
-        if let Some(edit) = self.draw_workbench(ui, &layout, &model, &mut actions) {
-            match edit {
-                editor::editable::EditorUpdate::Changed {
+        let update = self.draw_workbench(ui, &layout, &model, &mut actions);
+        // Новый документ может применить правку в исходном буфере, когда
+        // временный снимок отрисованного кадра уже освобождён.
+        drop(model);
+        if let Some(edit) = update {
+            let repaint = match edit {
+                editor::DocumentUpdate::TextEdit(editor::editable::EditorUpdate::Changed {
                     id,
                     epoch,
                     generation,
                     document,
                     caret,
-                } => {
+                }) => {
                     if self.presentation.update_document(
                         id,
                         epoch,
@@ -515,12 +524,31 @@ impl Studio {
                     ) {
                         actions.insert(0, Action::SetCaret(id, caret.0, caret.1));
                     }
+                    true
                 }
-                editor::editable::EditorUpdate::Rejected(reason) => {
+                editor::DocumentUpdate::TextEdit(editor::editable::EditorUpdate::Rejected(
+                    reason,
+                )) => {
                     self.presentation.session_notice(reason);
+                    true
                 }
+                editor::DocumentUpdate::Experimental(Ok(input)) => {
+                    let feedback = self
+                        .presentation
+                        .apply_experimental_input(input, Instant::now());
+                    if let Some(text) = feedback.clipboard {
+                        ui.ctx().copy_text(text);
+                    }
+                    feedback.changed || feedback.error.is_some()
+                }
+                editor::DocumentUpdate::Experimental(Err(reason)) => {
+                    self.presentation.session_notice(reason);
+                    true
+                }
+            };
+            if repaint {
+                ui.ctx().request_repaint();
             }
-            ui.ctx().request_repaint();
         }
         self.panel_dividers(ui, &layout, &mut actions);
         self.resize_window(ui, layout.window);
@@ -543,7 +571,7 @@ impl Studio {
         layout: &WorkbenchLayout,
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
-    ) -> Option<editor::editable::EditorUpdate> {
+    ) -> Option<editor::DocumentUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
         self.rails(
             ui,

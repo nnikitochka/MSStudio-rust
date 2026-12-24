@@ -15,8 +15,7 @@ use msstudio::projects::{
 use crate::{
     presentation::{ProjectCompletion, ProjectOperation},
     workspace::{
-        LoadedDocument, LoadedFile, PreviewText, RestoredFile, SaveJob, SavePhase, SaveResult,
-        Workspace,
+        LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
     },
 };
 
@@ -119,6 +118,7 @@ impl ProjectIo {
                 job: job.clone(),
                 result: Err(ProjectError::Io(std::io::ErrorKind::Other)),
                 analysis: None,
+                encoded: None,
             },
             Err(TryRecvError::Empty) => return None,
         };
@@ -231,15 +231,17 @@ fn classify_file(
             // незаметно уступить место картинке. В отсутствие всего хранилища
             // всё ещё доступен безопасный просмотр изображения.
             if let Some(draft) = store.recover(project, source, None)? {
-                return Ok(RestoredFile::Text(LoadedDocument::conflict(
+                return Ok(RestoredFile::Text(Box::new(LoadedDocument::conflict(
                     draft,
                     source.relative_path(),
-                )));
+                ))));
             }
         }
         return Ok(RestoredFile::Image(format));
     }
-    read_document(project, recovery, source).map(RestoredFile::Text)
+    read_document(project, recovery, source)
+        .map(Box::new)
+        .map(RestoredFile::Text)
 }
 
 fn load_file(
@@ -253,7 +255,7 @@ fn load_file(
         .map_err(ImagePreviewError::Project)?;
     let recovery = recovery.as_ref().map_err(|error| *error);
     match classify_file(&project, recovery, source).map_err(ImagePreviewError::Project)? {
-        RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
+        RestoredFile::Text(document) => Ok(LoadedFile::Text(*document)),
         RestoredFile::Image(_) => match project.read_image(source) {
             Ok(image) => Ok(LoadedFile::Image(image)),
             // Сигнатура BMP/GIF может встретиться и в текстовом файле;
@@ -289,28 +291,28 @@ fn execute_save(
     recovery: Result<RecoveryRepository, ProjectError>,
     job: SaveJob,
 ) -> SaveResult {
+    let encoded = job.encoded();
     let result = repository.and_then(|repository| {
         let project = repository.open(&job.project)?;
         let recovery = recovery?;
+        let raw = encoded.as_deref().ok_or(ProjectError::InvalidText)?;
         match job.phase {
             SavePhase::Record => recovery.record_draft(
                 &project,
                 &job.source,
                 &job.baseline,
-                &job.raw,
+                raw,
                 job.previous.as_deref(),
             ),
-            SavePhase::Commit => {
-                recovery.commit_draft(&project, &job.source, &job.baseline, &job.raw)
-            }
+            SavePhase::Commit => recovery.commit_draft(&project, &job.source, &job.baseline, raw),
         }
     });
-    let analysis = (job.phase == SavePhase::Record)
-        .then(|| PreviewText::for_path_arc(job.source_text.clone(), job.source.relative_path()));
+    let analysis = (job.phase == SavePhase::Record).then(|| job.analyze());
     SaveResult {
         job,
         result,
         analysis,
+        encoded,
     }
 }
 
@@ -368,7 +370,7 @@ mod tests {
     use crate::{
         localization::Localization,
         presentation::{Action, Effect, Presentation, ProjectAction, SearchAction},
-        workspace::{SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxFormat, TreeId},
+        workspace::{PreviewText, SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxFormat, TreeId},
     };
     use std::{
         fs,
@@ -547,6 +549,210 @@ mod tests {
             };
             workspace
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn experimental_batch(
+        state: &Presentation,
+        commands: Vec<crate::presentation::EditorInput>,
+    ) -> crate::presentation::ExperimentalInput {
+        let doc = state.model().editor.document.expect("тестовый файл");
+        crate::presentation::ExperimentalInput {
+            id: doc.id,
+            epoch: doc.epoch,
+            generation: doc.generation,
+            revision: doc.experimental.expect("опытный режим включён").revision,
+            commands,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_editor_preserves_order_bom_crlf_and_late_record() {
+        use crate::presentation::EditorInput as E;
+        let mut f = EditingFixture::new();
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .experimental
+                .is_none()
+        );
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let stale = experimental_batch(&f.state, vec![E::SelectAll, E::Insert("stale".into())]);
+        let input = experimental_batch(
+            &f.state,
+            vec![
+                E::SelectAll,
+                E::Insert("значение: ё🚀\r\n".into()),
+                E::Backspace,
+                E::Insert("\n".into()),
+            ],
+        );
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        assert!(!f.state.apply_experimental_input(stale, now).changed);
+        let first = f.state.next_save(now, true).0.expect("запись черновика");
+        assert_eq!(first.phase, SavePhase::Record);
+        let target = f.root.join("config.yml");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}value: old\r\n"
+        );
+        let input = experimental_batch(
+            &f.state,
+            vec![
+                E::SelectAll,
+                E::Insert("значение: более новое\n".into()),
+                E::Undo,
+                E::Redo,
+            ],
+        );
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        f.save(first).unwrap();
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .analysis()
+                .is_none()
+        );
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .highlight_analysis()
+                .is_some()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}value: old\r\n"
+        );
+        let record = f.state.next_save(now, true).0.expect("новый черновик");
+        assert_eq!(record.phase, SavePhase::Record);
+        assert_eq!(
+            record.previous.as_deref(),
+            Some("\u{feff}значение: ё🚀\r\n")
+        );
+        f.save(record).unwrap();
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .analysis()
+                .is_some()
+        );
+        let commit = f
+            .state
+            .next_save(now, true)
+            .0
+            .expect("подтверждённый новый черновик");
+        assert_eq!(commit.phase, SavePhase::Commit);
+        f.save(commit).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}значение: более новое\r\n"
+        );
+        assert!(!f.state.edit_pending(&[f.file]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_editor_blocks_invalid_input_and_preserves_external_changes() {
+        use crate::presentation::EditorInput as E;
+        let mut f = EditingFixture::new();
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let target = f.root.join("config.yml");
+        let input = experimental_batch(&f.state, vec![E::Insert("x".repeat(8193))]);
+        let failure = f.state.apply_experimental_input(input, now);
+        assert_eq!(
+            failure.error,
+            Some(msstudio::editor_engine::EditError::BudgetRejected)
+        );
+        assert!(!failure.changed);
+        let input = experimental_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_experimental_input(input, now).changed);
+        assert!(!f.state.edit_pending(&[f.file]));
+        let input = experimental_batch(
+            &f.state,
+            vec![
+                E::Insert("x".into()),
+                E::SetCaret {
+                    byte: 0,
+                    extend: false,
+                },
+                E::Insert("ignored".into()),
+            ],
+        );
+        let mixed = f.state.apply_experimental_input(input, now);
+        assert!(mixed.changed);
+        assert_eq!(
+            mixed.error,
+            Some(msstudio::editor_engine::EditError::StaleRevision)
+        );
+        assert_eq!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "xvalue: old\n"
+        );
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        fs::write(&target, "внешняя правка\r\n").unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(f.save(commit), Err(ProjectError::SaveConflict));
+        assert_eq!(f.state.edit_blockers(&[f.file]), (true, true));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "внешняя правка\r\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_reopen_rejects_late_save_result_from_old_generation() {
+        use crate::presentation::EditorInput as E;
+        let mut f = EditingFixture::new();
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let input = experimental_batch(&f.state, vec![E::Insert("one".into())]);
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        let record = f.state.next_save(now, true).0.unwrap();
+        let delayed = SaveResult {
+            encoded: record.encoded(),
+            analysis: Some(record.analyze()),
+            job: record.clone(),
+            result: Ok(()),
+        };
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        action(&mut f.state, &f.repo, Action::CloseFile(f.file));
+        action(&mut f.state, &f.repo, Action::OpenFile(f.file));
+        let input = experimental_batch(&f.state, vec![E::Insert("two".into())]);
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        assert!(!f.state.finish_save(delayed));
+        let record = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        assert!(record.previous.is_none());
+        assert_eq!(
+            record.encoded().as_deref(),
+            Some("\u{feff}twoonevalue: old\r\n")
+        );
     }
 
     #[cfg(target_os = "linux")]

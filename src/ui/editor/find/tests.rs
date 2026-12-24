@@ -29,6 +29,7 @@ impl Harness {
             id: FileId::Plugin,
             generation: 1,
             editable,
+            experimental: None,
             encoding: Some(TextEncoding::Lf { bom: false }),
             document: PreviewText::new(text.to_owned()),
             caret: (1, 1),
@@ -179,7 +180,7 @@ fn find_bars_keep_file_state_and_navigate_by_real_egui_keys() {
     assert_eq!(h.state().current, Some(0));
     h.key(KeyboardKey::F3, Modifiers::SHIFT);
     assert_eq!(h.state().current, Some(1));
-    assert!(Arc::ptr_eq(&source, &h.doc.document.text));
+    assert!(source.same_identity(&h.doc.document.text));
 
     let old_doc = RcDoc::replace(&mut h.doc, FileId::Commands, "не искать в другом файле");
     h.frame(vec![], Modifiers::NONE);
@@ -199,7 +200,7 @@ fn find_bars_keep_file_state_and_navigate_by_real_egui_keys() {
     );
     assert!(h.state().mode.is_none());
     assert!(h.context.memory(|mem| mem.has_focus(h.widget())));
-    assert!(Arc::ptr_eq(&source, &h.doc.document.text));
+    assert!(source.same_identity(&h.doc.document.text));
 }
 
 struct RcDoc;
@@ -210,6 +211,7 @@ impl RcDoc {
             generation: doc.generation,
             id,
             editable: doc.editable,
+            experimental: None,
             encoding: doc.encoding,
             document: PreviewText::new(text.into()),
             caret: (1, 1),

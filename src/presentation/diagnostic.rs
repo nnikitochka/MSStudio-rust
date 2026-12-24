@@ -142,10 +142,7 @@ mod tests {
             Effect::Changed
         );
         assert_eq!(state.workspace.caret(file), first);
-        assert!(Arc::ptr_eq(
-            &old,
-            &state.workspace.document(file).unwrap().text
-        ));
+        assert!(old.same_identity(&state.workspace.document(file).unwrap().text));
         assert!(state.next_save(Instant::now(), true).0.is_none());
 
         state.workspace.open(FileId::Plugin);

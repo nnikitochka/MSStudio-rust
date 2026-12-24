@@ -142,7 +142,7 @@ impl Workspace {
     pub(super) fn retain_open_cache(&mut self) {
         self.cache
             .lru
-            .retain(|file| self.previews.contains_key(file));
+            .retain(|file| self.previews.contains_key(file) || self.edits.has_experiment(*file));
         self.cache
             .deferred
             .retain(|file, _| self.open_files.contains(file));
@@ -152,7 +152,9 @@ impl Workspace {
     /// вместить новый документ прежние резидентные данные не исчезают.
     pub(super) fn reserve_preview(&mut self, id: FileId, new_bytes: usize) -> bool {
         let mut bytes = self.preview_bytes_except(id).saturating_add(new_bytes);
-        let mut count = self.previews.len() + usize::from(!self.has_preview(id));
+        let mut count = self.previews.len()
+            + self.edits.experimental_files().count()
+            + usize::from(!self.has_preview(id));
         if bytes <= MAX_PREVIEW_BYTES && count <= SOFT_RESIDENT_FILES {
             return true;
         }
@@ -169,11 +171,10 @@ impl Workspace {
             {
                 continue;
             }
-            let Some(preview) = self.previews.get(&candidate) else {
+            let Some(cost) = self.preview_storage_bytes(candidate) else {
                 continue;
             };
-            bytes = bytes
-                .saturating_sub(preview.bytes() + self.document_extra_bytes(candidate, preview));
+            bytes = bytes.saturating_sub(cost);
             count -= 1;
             victims.push(candidate);
         }

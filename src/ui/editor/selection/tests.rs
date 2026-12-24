@@ -43,6 +43,7 @@ impl Editor {
                 id: FileId::Live(1),
                 generation: 1,
                 editable: true,
+                experimental: None,
                 encoding: Some(TextEncoding::Lf { bom: false }),
                 document: PreviewText::for_path(source.to_owned(), std::path::Path::new(path)),
                 caret: (1, 1),

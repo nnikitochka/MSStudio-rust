@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, EditorDocument, EditorModel, EditorTab},
+    presentation::{Action, EditorDocument, EditorModel, EditorTab, ExperimentalInput},
     theme::{EditorPalette, metrics},
     workspace::PreviewText,
 };
@@ -27,6 +27,7 @@ mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
 pub(super) mod editable;
+pub(super) mod experimental;
 pub(super) mod find;
 mod gutter;
 pub(super) mod image;
@@ -39,6 +40,11 @@ use editable::EditorUpdate;
 pub(super) use selection::dnd::takes_escape as drag_takes_escape;
 use viewport::{Viewport, VisualLine};
 
+pub(super) enum DocumentUpdate {
+    TextEdit(EditorUpdate),
+    Experimental(Result<ExperimentalInput, crate::localization::Key>),
+}
+
 impl Studio {
     pub(super) fn editor(
         &self,
@@ -46,7 +52,7 @@ impl Studio {
         rect: Rect,
         model: &EditorModel,
         actions: &mut Vec<Action>,
-    ) -> Option<EditorUpdate> {
+    ) -> Option<DocumentUpdate> {
         // ScrollArea округляет начало содержимого до физического пикселя.
         // Та же точка отсчёта для верхней полосы сохраняет зазор на дробном масштабе.
         let tab_top = rect.top().round_to_pixels(ui.pixels_per_point()).round_ui();
@@ -145,10 +151,14 @@ impl Studio {
             return None;
         }
         match &model.document {
+            Some(active) if active.experimental.is_some() => self
+                .virtual_document(ui, body, active, model.active, actions)
+                .map(DocumentUpdate::Experimental),
             Some(active)
                 if active.generation != 0 && !active.document.pathological_editor_size() =>
             {
                 self.editable_document(ui, body, active, model.active, actions)
+                    .map(DocumentUpdate::TextEdit)
             }
             Some(active) => {
                 self.preview_document(ui, body, active, model.active, actions);
@@ -340,6 +350,17 @@ impl Studio {
         editor_active: bool,
         actions: &mut Vec<Action>,
     ) {
+        let _ = self.virtual_document(ui, rect, active, editor_active, actions);
+    }
+
+    fn virtual_document(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        active: &EditorDocument,
+        editor_active: bool,
+        actions: &mut Vec<Action>,
+    ) -> Option<Result<ExperimentalInput, crate::localization::Key>> {
         let palette = self.palette;
         let owner = editable::widget_id(active.epoch, active.id, active.generation);
         let gesture = links::gesture(ui.ctx());
@@ -350,6 +371,8 @@ impl Studio {
         }
         let viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
         let gutter = &viewport.gutter;
+        let mut experiment =
+            experimental::Surface::new(ui, active, owner, rect, gutter.content(), editor_active);
         let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
@@ -385,7 +408,33 @@ impl Studio {
         {
             scroll = scroll.scroll_offset(offset);
         }
-        if enabled && editor_active && !eframe::egui::Popup::is_any_open(ui.ctx()) {
+        if !active.restore_scroll
+            && !active.reveal_caret
+            && let Some(surface) = &experiment
+            && surface.needs_reveal()
+        {
+            let (line, column) = active.caret;
+            let visual = VisualLine::layout(
+                ui.painter(),
+                &active.document,
+                line - 1,
+                Some(column),
+                &palette.editor,
+                false,
+            );
+            if let Some(x) = visual.caret_x(column, cell_width) {
+                scroll = scroll.scroll_offset(surface.reveal_offset(
+                    x,
+                    line - 1,
+                    saved_offset.unwrap_or_default(),
+                ));
+            }
+        }
+        if experiment.is_none()
+            && enabled
+            && editor_active
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+        {
             ui.input_mut(|input| {
                 if input.focused {
                     input.events.retain(|event| {
@@ -401,6 +450,11 @@ impl Studio {
         }
         let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
             let (line, column) = active.caret;
+            let sense = if experiment.is_some() {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            };
             for index in rows {
                 let visual = VisualLine::layout(
                     content.painter(),
@@ -413,8 +467,8 @@ impl Studio {
                 let range = visual.range();
                 let galley = &visual.galley;
                 let width = content.available_width().max(visual.width(cell_width));
-                let (row, response) = content
-                    .allocate_exact_size(vec2(width, metrics::EDITOR_LINE_HEIGHT), Sense::click());
+                let (row, response) =
+                    content.allocate_exact_size(vec2(width, metrics::EDITOR_LINE_HEIGHT), sense);
                 let painter = content.painter();
                 let active_row =
                     editor_active && content.input(|input| input.focused) && index + 1 == line;
@@ -426,7 +480,7 @@ impl Studio {
                 let number_response = ui.interact(
                     gutter.hit_rect(row),
                     owner.with(("preview-line-number", index)),
-                    Sense::click(),
+                    sense,
                 );
                 let origin = visual.origin(row, cell_width);
                 if let Some(guides) = &guide_paint
@@ -487,7 +541,27 @@ impl Studio {
                                 .is_some()
                                 && links::open(ui.ctx(), &active.document.text, hit.range)
                         });
-                if number_response.clicked() {
+                if let Some(surface) = &mut experiment {
+                    surface.collect_row_hits(
+                        content,
+                        &visual,
+                        origin,
+                        &response,
+                        &number_response,
+                        index,
+                    );
+                    surface.paint_selection(
+                        content,
+                        &visual,
+                        (origin, row),
+                        index,
+                        cell_width,
+                        &palette.editor,
+                    );
+                    if index + 1 == line {
+                        surface.set_caret_rect(&visual, origin, row);
+                    }
+                } else if number_response.clicked() {
                     actions.push(Action::SetCaret(active.id, index + 1, 1));
                 } else if response.clicked() && !opened {
                     let (_, column) =
@@ -498,7 +572,8 @@ impl Studio {
                 if let Some(braces) = &brace_paint {
                     braces.preview_row(painter, galley, origin, range.clone(), row);
                 }
-                if index + 1 == line
+                if experiment.is_none()
+                    && index + 1 == line
                     && editor_active
                     && let Some(local_x) = visual.caret_x(column, cell_width)
                 {
@@ -527,6 +602,7 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
+        experiment.and_then(|surface| surface.finish(ui, &palette.editor))
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {
@@ -691,6 +767,7 @@ mod tests {
             id: FileId::Live(9),
             generation: 1,
             editable: true,
+            experimental: None,
             encoding: Some(TextEncoding::Lf { bom: false }),
             document: PreviewText::for_path(source, std::path::Path::new("test.yml")),
             caret: (35, 44),

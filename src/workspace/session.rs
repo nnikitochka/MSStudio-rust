@@ -315,7 +315,7 @@ impl Workspace {
             && let Some(source) = self.files.get(&id).and_then(|meta| meta.source.clone())
         {
             let accepted = match read(&source) {
-                Ok(super::RestoredFile::Text(document)) => self.insert_loaded(id, document),
+                Ok(super::RestoredFile::Text(document)) => self.insert_loaded(id, *document),
                 Ok(super::RestoredFile::Image(format)) => self.insert_image_marker(id, format),
                 Err(error) => {
                     self.fail_deferred_load(id, DeferredError::Read(error.into()));

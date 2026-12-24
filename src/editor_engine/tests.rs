@@ -509,3 +509,33 @@ fn multi_edit_and_inverse_do_not_mutate_shared_snapshots() {
     assert_eq!(buffer.text(), edited.text());
     assert_lines(&buffer);
 }
+
+#[test]
+fn guard_sees_joined_line_and_rejects_before_text_or_history_change() {
+    let mut buffer = buffer("éé\n🐈\nz");
+    let r = buffer.revision();
+    set(&mut buffer, &[Selection::caret("éé".len())], 0);
+    assert_eq!(
+        buffer.dispatch_guarded(r, Command::Delete, |impact| {
+            assert_eq!(impact.lines, 2);
+            assert_eq!(impact.max_edited_line_columns, 3);
+            false
+        }),
+        Err(EditError::BudgetRejected)
+    );
+    assert_eq!(buffer.revision(), r);
+    assert_eq!(buffer.text(), "éé\n🐈\nz");
+    assert_eq!(buffer.selections().primary(), Selection::caret(4));
+    assert_eq!(run(&mut buffer, Command::Undo), EditOutcome::Unchanged);
+    assert_eq!(run(&mut buffer, Command::Delete), EditOutcome::TextChanged);
+    assert_eq!(
+        buffer.dispatch_guarded(buffer.revision(), Command::Undo, |impact| {
+            assert_eq!(impact.lines, 3);
+            false
+        }),
+        Err(EditError::BudgetRejected)
+    );
+    assert_eq!(buffer.text(), "éé🐈\nz");
+    assert_eq!(run(&mut buffer, Command::Undo), EditOutcome::TextChanged);
+    assert_eq!(buffer.text(), "éé\n🐈\nz");
+}

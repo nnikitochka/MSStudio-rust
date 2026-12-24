@@ -66,6 +66,52 @@ pub(super) fn paint(
     restart: bool,
     color: Color32,
 ) {
+    let origin = edit.galley_pos - vec2(edit.galley.rect.left(), 0.);
+    let geometry = cursor.map(|cursor| {
+        let anchor = origin + edit.galley.pos_from_cursor(cursor).min.to_vec2();
+        Geometry {
+            cursor,
+            anchor,
+            left: origin.x,
+            clip: edit.text_clip_rect.expand(1.),
+        }
+    });
+    paint_geometry(ui, widget, geometry, restart, color);
+}
+
+pub(super) fn paint_virtual(
+    ui: &Ui,
+    widget: Id,
+    byte: usize,
+    rect: Rect,
+    clip: Rect,
+    restart: bool,
+    color: Color32,
+) {
+    paint_geometry(
+        ui,
+        widget.with("virtual-caret"),
+        Some(Geometry {
+            // Здесь CCursor используется только как ключ такта: этот
+            // индекс не передаётся галлее или документу.
+            cursor: CCursor::new(byte),
+            anchor: rect.min,
+            left: clip.left(),
+            clip,
+        }),
+        restart,
+        color,
+    );
+}
+
+struct Geometry {
+    cursor: CCursor,
+    anchor: Pos2,
+    left: f32,
+    clip: Rect,
+}
+
+fn paint_geometry(ui: &Ui, widget: Id, geometry: Option<Geometry>, restart: bool, color: Color32) {
     // Только одна текущая каретка на рабочую область. Возвращение после
     // изображения или неотрисованной вкладки начинает новый видимый такт.
     let state_id = Id::unique("config-editor-caret");
@@ -76,7 +122,7 @@ pub(super) fn paint(
             input.events.contains(&Event::WindowFocused(true)),
         )
     });
-    let Some(cursor) = cursor.filter(|_| focused) else {
+    let Some(geometry) = geometry.filter(|_| focused) else {
         ui.ctx().data_mut(|data| data.remove::<Blink>(state_id));
         return;
     };
@@ -85,7 +131,7 @@ pub(super) fn paint(
         let blink = Blink::observe(
             data.get_temp(state_id),
             widget,
-            cursor,
+            geometry.cursor,
             frame,
             now,
             restart || gained_focus,
@@ -94,10 +140,8 @@ pub(super) fn paint(
         blink
     });
 
-    let origin = edit.galley_pos - vec2(edit.galley.rect.left(), 0.);
-    let anchor = origin + edit.galley.pos_from_cursor(cursor).min.to_vec2();
-    let bar = bar_rect(anchor, origin.x, ui.pixels_per_point());
-    let painter = ui.painter_at(edit.text_clip_rect.expand(1.));
+    let bar = bar_rect(geometry.anchor, geometry.left, ui.pixels_per_point());
+    let painter = ui.painter_at(geometry.clip);
     if painter.clip_rect().intersects(bar) {
         let (visible, delay) = blink.phase(now);
         if visible {

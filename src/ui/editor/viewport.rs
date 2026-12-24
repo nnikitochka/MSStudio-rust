@@ -18,6 +18,7 @@ use super::{color, document_layout, gutter, scroll, scroll::IslandScrollArea};
 /// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 const END_PADDING: f32 = 8.;
+pub(super) const CONTENT_TOP: i8 = 6;
 
 pub(super) struct Viewport {
     pub(super) gutter: gutter::Gutter,
@@ -69,7 +70,7 @@ impl Viewport {
         area.content_margin(Margin {
             left: 0,
             right: 0,
-            top: 6,
+            top: CONTENT_TOP,
             bottom: 0,
         })
         .show_island_rows(

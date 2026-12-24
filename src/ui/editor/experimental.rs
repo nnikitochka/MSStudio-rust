@@ -1,0 +1,768 @@
+//! Ввод экспериментальной виртуальной поверхности. GUI передаёт команды
+//! владельцу документа, а не хранит текст, undo или рабочую копию.
+
+use eframe::egui::{
+    Context, Event, FontId, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect,
+    Response, Stroke, Ui, Vec2, output::IMEOutput, pos2, vec2,
+};
+
+use crate::{
+    localization::Key as Label,
+    presentation::{EditorDocument, EditorInput, EditorModel, EditorMove, ExperimentalInput},
+    theme::{EditorPalette, metrics},
+};
+
+use super::{
+    caret, color,
+    viewport::{CONTENT_TOP, VisualLine},
+};
+
+const MAX_PLATFORM_EVENTS: usize = 4096;
+const MAX_PREEDIT_VISIBLE: usize = 2048;
+
+#[derive(Clone)]
+struct Interaction {
+    owner: Id,
+    frame: u64,
+    head: usize,
+    dragging: bool,
+    preedit: String,
+    logical_focus: bool,
+    editing_focus: bool,
+    owned_last_frame: bool,
+    invalid_ime_commit: bool,
+    owns_composition: bool,
+}
+
+impl Interaction {
+    fn lookup(ctx: &Context, owner: Id) -> Option<Self> {
+        Self::previous(ctx).filter(|previous| {
+            previous.owner == owner && ctx.cumulative_frame_nr().saturating_sub(previous.frame) <= 1
+        })
+    }
+
+    fn previous(ctx: &Context) -> Option<Self> {
+        ctx.data(|data| data.get_temp::<Self>(Id::unique("experimental-editor-interaction")))
+    }
+
+    fn cancel_composition(&mut self) -> bool {
+        let had_composition = self.owns_composition;
+        self.invalid_ime_commit |= had_composition;
+        self.owns_composition = false;
+        self.preedit.clear();
+        had_composition
+    }
+
+    fn store(self, ctx: &Context) {
+        ctx.data_mut(|data| data.insert_temp(Id::unique("experimental-editor-interaction"), self));
+    }
+}
+
+pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
+    model.active
+        && model.document.as_ref().is_some_and(|doc| {
+            doc.experimental.is_some()
+                && Interaction::lookup(
+                    ctx,
+                    super::editable::widget_id(doc.epoch, doc.id, doc.generation),
+                )
+                .is_some_and(|state| !state.preedit.is_empty())
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerKind {
+    Press,
+    Move,
+}
+
+struct PointerHit {
+    pos: Pos2,
+    kind: PointerKind,
+    byte: Option<usize>,
+}
+
+/// На кадр держим только несколько точек hit test, не дополнительную
+/// раскладку или текст. События остаются в своём исходном порядке.
+pub(super) struct Surface<'a> {
+    active: &'a EditorDocument,
+    state: Interaction,
+    old_head: usize,
+    pointer: Vec<PointerHit>,
+    caret_rect: Option<Rect>,
+    enabled: bool,
+    focused: bool,
+    viewport_rect: Rect,
+    previous_owner: bool,
+    overflow: bool,
+    interrupt_previous: bool,
+}
+
+impl<'a> Surface<'a> {
+    pub(super) fn new(
+        ui: &Ui,
+        active: &'a EditorDocument,
+        owner: Id,
+        document_rect: Rect,
+        viewport_rect: Rect,
+        editor_active: bool,
+    ) -> Option<Self> {
+        let head = active.experimental.as_ref()?.primary.head;
+        let saved = Interaction::previous(ui.ctx());
+        let previous = saved.as_ref().filter(|previous| {
+            previous.owner == owner
+                && ui
+                    .ctx()
+                    .cumulative_frame_nr()
+                    .saturating_sub(previous.frame)
+                    <= 1
+        });
+        let previous_owner = previous.is_some_and(|state| state.owned_last_frame);
+        let interrupt_previous = previous.is_none()
+            && saved
+                .as_ref()
+                .is_some_and(|state| state.owns_composition || state.invalid_ime_commit);
+        let mut state = previous.cloned().unwrap_or(Interaction {
+            owner,
+            frame: ui.ctx().cumulative_frame_nr(),
+            head,
+            dragging: false,
+            preedit: String::new(),
+            logical_focus: editor_active,
+            editing_focus: editor_active,
+            owned_last_frame: false,
+            invalid_ime_commit: interrupt_previous,
+            owns_composition: false,
+        });
+        let (window_focused, pointer, overflow) = ui.input(|input| {
+            let focused = input.focused && input.viewport().visible() != Some(false);
+            if input.events.len() > MAX_PLATFORM_EVENTS {
+                return (focused, Vec::new(), true);
+            }
+            let mut down = state.dragging;
+            let mut hits = Vec::new();
+            for event in &input.events {
+                let (pos, kind) = match *event {
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        ..
+                    } => {
+                        down = pressed;
+                        if !pressed {
+                            continue;
+                        }
+                        (pos, PointerKind::Press)
+                    }
+                    Event::PointerMoved(pos) if down => (pos, PointerKind::Move),
+                    _ => continue,
+                };
+                if document_rect.contains(pos) {
+                    hits.push(PointerHit {
+                        pos,
+                        kind,
+                        byte: None,
+                    });
+                }
+            }
+            (focused, hits, false)
+        });
+        let enabled = ui.is_enabled()
+            && window_focused
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            && active.editable;
+        let focused = enabled && editor_active && (state.editing_focus || !state.logical_focus);
+        state.logical_focus = editor_active;
+        if !focused {
+            state.cancel_composition();
+            state.dragging = false;
+        }
+        let old_head = state.head;
+        state.head = head;
+        state.frame = ui.ctx().cumulative_frame_nr();
+        Some(Self {
+            active,
+            state,
+            old_head,
+            pointer,
+            caret_rect: None,
+            enabled,
+            focused,
+            viewport_rect,
+            previous_owner,
+            overflow,
+            interrupt_previous,
+        })
+    }
+
+    pub(super) fn needs_reveal(&self) -> bool {
+        self.focused && self.state.head != self.old_head
+    }
+
+    pub(super) fn reveal_offset(&self, x: f32, visual_row: usize, old: Vec2) -> Vec2 {
+        let y = f32::from(CONTENT_TOP) + visual_row as f32 * metrics::EDITOR_LINE_HEIGHT;
+        vec2(
+            ensure_visible(x, old.x, self.viewport_rect.width(), 8.),
+            ensure_visible(
+                y,
+                old.y,
+                self.viewport_rect.height(),
+                metrics::EDITOR_LINE_HEIGHT,
+            ),
+        )
+    }
+
+    pub(super) fn collect_row_hits(
+        &mut self,
+        ui: &Ui,
+        visual: &VisualLine,
+        origin: Pos2,
+        row: &Response,
+        number: &Response,
+        index: usize,
+    ) {
+        if self.enabled {
+            let owns_press = |response: &Response| {
+                response.is_pointer_button_down_on()
+                    || response.clicked_by(PointerButton::Primary)
+                    || response.drag_started_by(PointerButton::Primary)
+            };
+            let text_area = row.rect.intersect(ui.clip_rect());
+            for hit in &mut self.pointer {
+                if text_area.contains(hit.pos) && (hit.kind == PointerKind::Move || owns_press(row))
+                {
+                    hit.byte = Some(visual.hit(hit.pos, origin).0);
+                } else if number.rect.contains(hit.pos)
+                    && (hit.kind == PointerKind::Move || owns_press(number))
+                {
+                    hit.byte = Some(self.active.document.line_range(index).start);
+                }
+            }
+        }
+    }
+
+    pub(super) fn paint_selection(
+        &self,
+        ui: &Ui,
+        visual: &VisualLine,
+        (origin, row): (Pos2, Rect),
+        index: usize,
+        cell_width: f32,
+        palette: &EditorPalette,
+    ) {
+        let selected = self
+            .active
+            .experimental
+            .as_ref()
+            .expect("virtual document")
+            .primary
+            .range();
+        let fragment = visual.range();
+        let start = selected.start.max(fragment.start);
+        let end = selected.end.min(fragment.end);
+        if start > end {
+            return;
+        }
+        let line = self.active.document.line_range(index);
+        let newline = fragment.end == line.end
+            && selected.start <= end
+            && selected.end > end
+            && index + 1 < self.active.document.line_count();
+        if start == end && !newline {
+            return;
+        }
+        let (Some(left), Some(right)) = (visual.local_x(start), visual.local_x(end)) else {
+            return;
+        };
+        let rect = row
+            .with_min_x(origin.x + left)
+            .with_max_x(origin.x + right + if newline { cell_width } else { 0. });
+        let rgb = if self.focused {
+            palette.selection
+        } else {
+            palette.inactive_selection
+        };
+        ui.painter().rect_filled(rect, 0., color(rgb));
+    }
+
+    pub(super) fn set_caret_rect(&mut self, visual: &VisualLine, origin: Pos2, row: Rect) {
+        self.caret_rect = visual.local_x(self.state.head).map(|local_x| {
+            Rect::from_min_size(
+                pos2(origin.x + local_x, row.top()),
+                vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+            )
+        });
+    }
+
+    pub(super) fn finish(
+        mut self,
+        ui: &Ui,
+        palette: &EditorPalette,
+    ) -> Option<Result<ExperimentalInput, Label>> {
+        let mut focused = self.focused;
+        let mut interrupt_ime = self.interrupt_previous;
+        let mut commands = Vec::new();
+        if self.focused && self.overflow {
+            return Some(Err(Label::EditorExperimentalInputInterrupted));
+        }
+        let mut stale_commit = false;
+        if self.enabled {
+            ui.input_mut(|input| {
+                let modifiers_now = input.modifiers;
+                input.events.retain_mut(|event| {
+                    let hit = |pos, kind| {
+                        self.pointer
+                            .iter()
+                            .find(|hit| hit.pos == pos && hit.kind == kind)
+                            .and_then(|hit| hit.byte)
+                    };
+                    let command = match event {
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => {
+                            let byte = hit(*pos, PointerKind::Press);
+                            focused = byte.is_some();
+                            self.state.dragging = focused;
+                            interrupt_ime |= self.state.cancel_composition();
+                            byte.map(|byte| EditorInput::SetCaret {
+                                byte,
+                                extend: modifiers.shift,
+                            })
+                        }
+                        Event::PointerMoved(pos) if self.state.dragging => {
+                            hit(*pos, PointerKind::Move)
+                                .map(|byte| EditorInput::SetCaret { byte, extend: true })
+                        }
+                        Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        } => {
+                            self.state.dragging = false;
+                            None
+                        }
+                        Event::WindowFocused(false) => {
+                            focused = false;
+                            self.state.dragging = false;
+                            interrupt_ime |= self.state.cancel_composition();
+                            None
+                        }
+                        Event::WindowFocused(true) => {
+                            focused = self.focused;
+                            None
+                        }
+                        _ if !focused => None,
+                        Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                            if !text.is_empty() {
+                                self.state.invalid_ime_commit = false;
+                                self.state.owns_composition = true;
+                            }
+                            let preview = first_preedit_line(text);
+                            self.state.preedit.clear();
+                            self.state.preedit.push_str(preview);
+                            return false;
+                        }
+                        Event::Ime(ImeEvent::Commit(text)) => {
+                            let valid_owner = !self.state.invalid_ime_commit
+                                && (self.previous_owner || self.state.owns_composition);
+                            self.state.preedit.clear();
+                            self.state.owns_composition = false;
+                            self.state.invalid_ime_commit = false;
+                            if !valid_owner && !text.is_empty() {
+                                stale_commit = true;
+                                return false;
+                            }
+                            (!text.is_empty()).then(|| EditorInput::Insert(std::mem::take(text)))
+                        }
+                        Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            ..
+                        } if !self.state.preedit.is_empty() => {
+                            interrupt_ime |= self.state.cancel_composition();
+                            return false;
+                        }
+                        Event::Text(_) | Event::Key { .. } if !self.state.preedit.is_empty() => {
+                            return false;
+                        }
+                        Event::Paste(text) if !text.is_empty() => {
+                            interrupt_ime |= self.state.cancel_composition();
+                            Some(EditorInput::Insert(std::mem::take(text)))
+                        }
+                        Event::Text(text)
+                            if !text.is_empty() && (!modifiers_now.alt || modifiers_now.ctrl) =>
+                        {
+                            Some(EditorInput::Insert(std::mem::take(text)))
+                        }
+                        Event::Copy => Some(EditorInput::Copy),
+                        Event::Cut if self.state.preedit.is_empty() => Some(EditorInput::Cut),
+                        Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => key_command(*key, *modifiers),
+                        _ => None,
+                    };
+                    let Some(command) = command else {
+                        return true;
+                    };
+                    commands.push(command);
+                    // Физические события мыши видны самим egui-контролам;
+                    // события ввода принадлежат только этой поверхности.
+                    matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_))
+                });
+            });
+        }
+        if self.enabled || !self.state.logical_focus {
+            self.state.editing_focus = focused;
+        }
+        self.state.owned_last_frame = focused;
+        if focused {
+            ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+            if let Some(rect) = self.caret_rect {
+                caret::paint_virtual(
+                    ui,
+                    self.state.owner,
+                    self.state.head,
+                    rect,
+                    self.viewport_rect,
+                    !commands.is_empty(),
+                    color(palette.caret),
+                );
+                paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
+                let global = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                ui.output_mut(|output| {
+                    output.ime = Some(IMEOutput {
+                        purpose: IMEPurpose::Normal,
+                        rect: global * self.viewport_rect,
+                        cursor_rect: global * rect,
+                        should_interrupt_composition: interrupt_ime,
+                    });
+                });
+            }
+        } else if ui.is_enabled() {
+            ui.memory_mut(|memory| memory.surrender_focus(self.state.owner));
+        }
+        self.state.store(ui.ctx());
+        if stale_commit {
+            return Some(Err(Label::EditorExperimentalInputInterrupted));
+        }
+        if commands.is_empty() {
+            return None;
+        }
+        let revision = self
+            .active
+            .experimental
+            .as_ref()
+            .expect("virtual document")
+            .revision;
+        Some(Ok(ExperimentalInput {
+            id: self.active.id,
+            epoch: self.active.epoch,
+            generation: self.active.generation,
+            revision,
+            commands,
+        }))
+    }
+}
+
+fn first_preedit_line(text: &str) -> &str {
+    let line = text.lines().next().unwrap_or_default();
+    &line[..line.floor_char_boundary(MAX_PREEDIT_VISIBLE.min(line.len()))]
+}
+
+fn paint_preedit(ui: &Ui, caret: Rect, clip: Rect, preview: &str, palette: &EditorPalette) {
+    if preview.is_empty() || !clip.intersects(caret) {
+        return;
+    }
+    let painter = ui.painter_at(clip);
+    let galley = painter.layout_no_wrap(
+        preview.to_owned(),
+        FontId::monospace(metrics::BODY_SIZE),
+        color(palette.text),
+    );
+    let origin = pos2(caret.left(), caret.center().y - galley.size().y * 0.5);
+    let rect = Rect::from_min_size(origin, galley.size());
+    painter.rect_filled(rect, 0., color(palette.current_line));
+    painter.galley(origin, galley, color(palette.text));
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1., color(palette.caret)),
+    );
+}
+
+/// Скролл меняется только при выходе каретки за viewport, а не
+/// после каждой клавиши или при обычной ручной прокрутке.
+fn ensure_visible(coordinate: f32, scroll: f32, viewport: f32, extent: f32) -> f32 {
+    if coordinate < scroll {
+        coordinate.max(0.)
+    } else {
+        scroll.max(coordinate + extent - viewport)
+    }
+}
+
+fn key_command(key: Key, mods: Modifiers) -> Option<EditorInput> {
+    if mods.alt {
+        return None;
+    }
+    if mods.command || mods.ctrl || mods.mac_cmd {
+        return match (key, mods.shift) {
+            (Key::Z, false) => Some(EditorInput::Undo),
+            (Key::Z, true) => Some(EditorInput::Redo),
+            (Key::A, false) => Some(EditorInput::SelectAll),
+            (Key::Home, extend) => Some(EditorInput::Move {
+                direction: EditorMove::DocumentStart,
+                extend,
+            }),
+            (Key::End, extend) => Some(EditorInput::Move {
+                direction: EditorMove::DocumentEnd,
+                extend,
+            }),
+            _ => None,
+        };
+    }
+    let direction = match key {
+        Key::ArrowLeft => EditorMove::Left,
+        Key::ArrowRight => EditorMove::Right,
+        Key::ArrowUp => EditorMove::Up,
+        Key::ArrowDown => EditorMove::Down,
+        Key::Home => EditorMove::Home,
+        Key::End => EditorMove::End,
+        Key::Backspace => return Some(EditorInput::Backspace),
+        Key::Delete => return Some(EditorInput::Delete),
+        Key::Enter if !mods.shift => return Some(EditorInput::Insert("\n".into())),
+        _ => return None,
+    };
+    Some(EditorInput::Move {
+        direction,
+        extend: mods.shift,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use eframe::egui::{RawInput, UiBuilder};
+    use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
+
+    use crate::{
+        presentation::ExperimentalDocument,
+        theme::ISLAND_DARK,
+        workspace::{FileId, PreviewText, TextEncoding},
+    };
+
+    use super::*;
+
+    fn fixture() -> EditorDocument {
+        let buffer = EditorBuffer::new("x = 'Ж'\n".into(), TextLimit::default()).unwrap();
+        EditorDocument {
+            epoch: 1,
+            id: FileId::Live(7),
+            generation: 1,
+            editable: true,
+            experimental: Some(ExperimentalDocument {
+                revision: buffer.revision(),
+                primary: Selection::caret(0),
+            }),
+            encoding: Some(TextEncoding::Lf { bom: false }),
+            document: PreviewText::for_path(buffer.text().to_owned(), Path::new("test.toml")),
+            caret: (1, 1),
+            scroll: None,
+            restore_scroll: false,
+            reveal_caret: false,
+        }
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn route(
+        ctx: &Context,
+        document: &EditorDocument,
+        active: bool,
+        frozen: bool,
+        events: Vec<Event>,
+    ) -> Option<Result<ExperimentalInput, Label>> {
+        let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+        let mut batch = None;
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let disable = if frozen {
+                    UiBuilder::new().disabled()
+                } else {
+                    UiBuilder::new()
+                };
+                ui.scope_builder(disable, |child| {
+                    let owner = super::super::editable::widget_id(
+                        document.epoch,
+                        document.id,
+                        document.generation,
+                    );
+                    let mut surface =
+                        Surface::new(child, document, owner, rect, rect, active).unwrap();
+                    // Имитируем уже подтверждённое попадание после виртуальной
+                    // раскладки; сами границы проверяются тестами viewport.
+                    for hit in &mut surface.pointer {
+                        hit.byte = Some(2);
+                    }
+                    batch = surface.finish(child, &ISLAND_DARK.editor);
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+        batch
+    }
+
+    #[test]
+    fn keeps_click_keys_unicode_paste_and_clipboard_in_order() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let click = Event::PointerButton {
+            pos: pos2(100., 110.),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let batch = route(
+            &ctx,
+            &doc,
+            false,
+            false,
+            vec![
+                Event::Text("не редактору".into()),
+                click,
+                Event::Text("Ж".into()),
+                key(Key::ArrowLeft, Modifiers::SHIFT),
+                Event::Copy,
+                Event::Paste("🚀".into()),
+                key(Key::Z, Modifiers::COMMAND),
+                key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT),
+                key(Key::Home, Modifiers::COMMAND),
+                key(Key::End, Modifiers::COMMAND | Modifiers::SHIFT),
+            ],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert_eq!(batch.id, doc.id);
+        assert_eq!(batch.revision, doc.experimental.as_ref().unwrap().revision);
+        assert!(matches!(batch.commands.as_slice(), [
+            EditorInput::SetCaret { byte: 2, extend: false },
+            EditorInput::Insert(first),
+            EditorInput::Move { direction: EditorMove::Left, extend: true },
+            EditorInput::Copy,
+            EditorInput::Insert(paste),
+            EditorInput::Undo,
+            EditorInput::Redo,
+            EditorInput::Move { direction: EditorMove::DocumentStart, extend: false },
+            EditorInput::Move { direction: EditorMove::DocumentEnd, extend: true },
+        ] if first == "Ж" && paste == "🚀"));
+    }
+
+    #[test]
+    fn ime_preedit_cancel_and_modal_do_not_mutate_or_route_stale_commit() {
+        let ctx = Context::default();
+        let mut doc = fixture();
+        let preedit = || {
+            Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: None,
+            })
+        };
+        let commit = || Event::Ime(ImeEvent::Commit("完成".into()));
+        assert!(route(&ctx, &doc, true, false, vec![preedit()]).is_none());
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![key(Key::Escape, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            route(&ctx, &doc, true, false, vec![commit()]),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+        let applied = route(&ctx, &doc, true, false, vec![preedit(), commit()])
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(
+            matches!(applied.commands.as_slice(), [EditorInput::Insert(text)] if text == "完成")
+        );
+        assert!(route(&ctx, &doc, true, false, vec![preedit()]).is_none());
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                true,
+                vec![commit(), Event::Text("x".into())]
+            )
+            .is_none()
+        );
+        doc.generation += 1;
+        assert!(route(&ctx, &doc, true, false, vec![]).is_none());
+        assert!(matches!(
+            route(&ctx, &doc, true, false, vec![commit()]),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+    }
+
+    #[test]
+    fn oversized_event_batch_is_explicitly_refused_and_outside_click_loses_keyboard() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let click = Event::PointerButton {
+            pos: pos2(20., 25.),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(matches!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![Event::Text("x".into()); MAX_PLATFORM_EVENTS + 1]
+            ),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![click, Event::Text("x".into())]
+            )
+            .is_none()
+        );
+        assert!(route(&ctx, &doc, true, false, vec![Event::Text("x".into())]).is_none());
+    }
+}

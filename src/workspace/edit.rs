@@ -5,9 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use msstudio::projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft, validate_text};
+use msstudio::{
+    editor_engine::{DocumentSnapshot, TextLimit},
+    projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft, validate_text},
+};
 
 use super::{FileId, PreviewText, Workspace};
+
+pub(super) mod experimental;
+use experimental::ExperimentalState;
 
 pub(crate) const MAX_EDIT_BYTES: usize = msstudio::projects::MAX_FILE_BYTES as usize;
 const SAVE_DELAY: Duration = Duration::from_millis(250);
@@ -56,11 +62,15 @@ impl TextEncoding {
     }
 
     fn encode(self, text: Arc<str>) -> Option<Arc<str>> {
-        if text.contains('\r') || validate_text(&text).is_err() {
+        self.encode_with(&text, || text.clone())
+    }
+
+    fn encode_with(self, text: &str, unmodified: impl FnOnce() -> Arc<str>) -> Option<Arc<str>> {
+        if text.contains('\r') || validate_text(text).is_err() {
             return None;
         }
         let (bom, crlf) = match self {
-            Self::Lf { bom: false } => return (text.len() <= MAX_EDIT_BYTES).then_some(text),
+            Self::Lf { bom: false } => return (text.len() <= MAX_EDIT_BYTES).then(unmodified),
             Self::Lf { bom: true } => (true, false),
             Self::Crlf { bom } => (bom, true),
             Self::Mixed => return None,
@@ -89,7 +99,7 @@ impl TextEncoding {
                 }
             }
         } else {
-            raw.push_str(&text);
+            raw.push_str(text);
         }
         Some(raw.into())
     }
@@ -129,7 +139,9 @@ impl LoadedDocument {
             preview,
             state: EditState {
                 base,
-                raw,
+                raw: Some(raw),
+                experimental: None,
+                written_revision: recovered_draft.then_some(1),
                 encoding,
                 revision: u64::from(recovered_draft),
                 saved_revision: 0,
@@ -152,7 +164,9 @@ impl LoadedDocument {
             preview: PreviewText::for_path_arc(source, path),
             state: EditState {
                 base: baseline,
-                raw: raw.clone(),
+                raw: Some(raw.clone()),
+                experimental: None,
+                written_revision: Some(0),
                 encoding,
                 revision: 0,
                 saved_revision: 0,
@@ -169,7 +183,9 @@ impl LoadedDocument {
 
 struct EditState {
     base: Arc<str>,
-    raw: Arc<str>,
+    raw: Option<Arc<str>>,
+    experimental: Option<Box<ExperimentalState>>,
+    written_revision: Option<u64>,
     encoding: TextEncoding,
     revision: u64,
     saved_revision: u64,
@@ -199,16 +215,32 @@ impl EditState {
             && (self.failure.is_none() || self.dirty())
     }
 
+    fn durable(&self) -> bool {
+        if self.experimental.is_some() {
+            self.written_revision == Some(self.revision) && self.written.is_some()
+        } else {
+            self.written.is_some() && self.written == self.raw
+        }
+    }
+
+    fn begin_revision(&mut self, now: Instant) {
+        self.revision = self.revision.wrapping_add(1);
+        self.failure = None;
+        self.recovered = false;
+        let since = *self.since.get_or_insert(now);
+        self.due = Some((now + SAVE_DELAY).min(since + SAVE_MAX_DELAY));
+    }
+
     fn bytes_extra(&self, preview: &PreviewText) -> usize {
         let mut bytes = 0;
-        for (index, chunk) in [Some(&self.base), Some(&self.raw), self.written.as_ref()]
+        for (index, chunk) in [Some(&self.base), self.raw.as_ref(), self.written.as_ref()]
             .into_iter()
             .enumerate()
         {
             if let Some(chunk) = chunk
-                && !Arc::ptr_eq(chunk, &preview.text)
+                && !preview.text.shares_str(chunk)
                 && !(index > 0 && Arc::ptr_eq(chunk, &self.base))
-                && !(index == 2 && Arc::ptr_eq(chunk, &self.raw))
+                && !(index == 2 && self.raw.as_ref().is_some_and(|raw| Arc::ptr_eq(chunk, raw)))
             {
                 bytes += chunk.len();
             }
@@ -228,19 +260,59 @@ pub(crate) struct SaveJob {
     pub epoch: u64,
     pub project: ProjectId,
     pub file: FileId,
+    pub generation: u64,
     pub source: ProjectFileId,
     pub revision: u64,
     pub phase: SavePhase,
     pub baseline: Arc<str>,
-    pub raw: Arc<str>,
     pub previous: Option<Arc<str>>,
-    pub source_text: Arc<str>,
+    payload: SavePayload,
+}
+
+#[derive(Clone)]
+enum SavePayload {
+    Legacy {
+        raw: Arc<str>,
+        source: Arc<str>,
+    },
+    Experimental {
+        snapshot: DocumentSnapshot,
+        encoding: TextEncoding,
+        recorded: Option<Arc<str>>,
+    },
+}
+
+impl SaveJob {
+    pub(crate) fn encoded(&self) -> Option<Arc<str>> {
+        match &self.payload {
+            SavePayload::Legacy { raw, .. } => Some(raw.clone()),
+            SavePayload::Experimental {
+                snapshot,
+                encoding,
+                recorded,
+            } => recorded
+                .clone()
+                .or_else(|| encoding.encode_with(snapshot.text(), || snapshot.text().into())),
+        }
+    }
+
+    pub(crate) fn analyze(&self) -> PreviewText {
+        match &self.payload {
+            SavePayload::Legacy { source, .. } => {
+                PreviewText::for_path_arc(source.clone(), self.source.relative_path())
+            }
+            SavePayload::Experimental { snapshot, .. } => {
+                PreviewText::for_engine_snapshot(snapshot.clone(), self.source.relative_path())
+            }
+        }
+    }
 }
 
 pub(crate) struct SaveResult {
     pub job: SaveJob,
     pub result: Result<(), ProjectError>,
     pub analysis: Option<PreviewText>,
+    pub encoded: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,14 +334,35 @@ pub(super) struct Documents {
 
 impl Workspace {
     pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
-        let bytes = document.preview.bytes() + document.state.bytes_extra(&document.preview);
+        if self.experimental_editor
+            && document.state.editable()
+            && !document.preview.pathological_editor_size()
+        {
+            let limit = match document.state.encoding {
+                TextEncoding::Lf { bom } => TextLimit::new(MAX_EDIT_BYTES, false, bom),
+                TextEncoding::Crlf { bom } => TextLimit::new(MAX_EDIT_BYTES, true, bom),
+                TextEncoding::Mixed => unreachable!("смешанный формат неизменяем"),
+            };
+            if let Some(candidate) = ExperimentalState::new(&document.preview, limit) {
+                document.state.experimental = Some(Box::new(candidate));
+                document.state.raw = None;
+            }
+        }
+        let bytes = document.state.experimental.as_ref().map_or_else(
+            || document.preview.bytes() + document.state.bytes_extra(&document.preview),
+            |candidate| candidate.retained_bytes() + document.state.disk_snapshot_bytes(),
+        );
         if !self.can_open_tab(id)
             || !self.can_refresh_from_disk(id)
             || !self.reserve_preview(id, bytes)
         {
             return false;
         }
-        self.previews.insert(id, document.preview);
+        if document.state.experimental.is_none() {
+            self.previews.insert(id, document.preview);
+        } else {
+            self.previews.remove(&id);
+        }
         self.edits.generation = self.edits.generation.wrapping_add(1);
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
@@ -326,8 +419,7 @@ impl Workspace {
     pub(crate) fn can_edit(&self, id: FileId) -> bool {
         self.edits.states.get(&id).is_some_and(EditState::editable)
             && self
-                .previews
-                .get(&id)
+                .document(id)
                 .is_some_and(|doc| !doc.pathological_editor_size())
     }
 
@@ -349,13 +441,12 @@ impl Workspace {
         if let Some(error) = state.failure {
             return EditStatus::Failure {
                 error,
-                durable: state.written.as_ref() == Some(&state.raw),
+                durable: state.durable(),
             };
         }
         if self
-            .previews
-            .get(&id)
-            .is_some_and(PreviewText::pathological_editor_size)
+            .document(id)
+            .is_some_and(|preview| preview.pathological_editor_size())
         {
             EditStatus::Large
         } else if state.encoding == TextEncoding::Mixed {
@@ -383,7 +474,7 @@ impl Workspace {
             || self
                 .previews
                 .get(&id)
-                .is_none_or(|old| old.text == preview.text)
+                .is_none_or(|old| *old.text == *preview.text)
             || preview.analysis().is_some()
         {
             return false;
@@ -391,7 +482,7 @@ impl Workspace {
         let Some(state) = self.edits.states.get(&id).filter(|state| state.editable()) else {
             return false;
         };
-        let Some(raw) = state.encoding.encode(preview.text.clone()) else {
+        let Some(raw) = state.encoding.encode(preview.text.shared_str()) else {
             return false;
         };
         if preview.pathological_editor_size() {
@@ -408,12 +499,8 @@ impl Workspace {
             }
         }
         let state = self.edits.states.get_mut(&id).expect("known editor");
-        state.raw = raw;
-        state.revision = state.revision.wrapping_add(1);
-        state.failure = None;
-        state.recovered = false;
-        let since = *state.since.get_or_insert(now);
-        state.due = Some((now + SAVE_DELAY).min(since + SAVE_MAX_DELAY));
+        state.raw = Some(raw);
+        state.begin_revision(now);
         self.previews.insert(id, preview);
         true
     }
@@ -436,7 +523,7 @@ impl Workspace {
             if !state.dirty() || state.failure.is_some() {
                 continue;
             }
-            let phase = if state.written.as_ref() != Some(&state.raw) {
+            let phase = if !state.durable() {
                 SavePhase::Record
             } else if flush || state.due.is_none_or(|due| now >= due) {
                 SavePhase::Commit
@@ -451,21 +538,38 @@ impl Workspace {
             let Some(source) = self.files.get(&file).and_then(|meta| meta.source.clone()) else {
                 continue;
             };
-            let Some(preview) = self.previews.get(&file) else {
-                continue;
+            let payload = if let Some(candidate) = state.experimental.as_ref() {
+                SavePayload::Experimental {
+                    snapshot: candidate.buffer.view().clone(),
+                    encoding: state.encoding,
+                    recorded: if phase == SavePhase::Commit {
+                        state.written.clone()
+                    } else {
+                        None
+                    },
+                }
+            } else {
+                let (Some(raw), Some(preview)) = (state.raw.as_ref(), self.previews.get(&file))
+                else {
+                    continue;
+                };
+                SavePayload::Legacy {
+                    raw: raw.clone(),
+                    source: preview.text.shared_str(),
+                }
             };
             return (
                 Some(SaveJob {
                     epoch: self.epoch,
                     project,
                     file,
+                    generation: state.generation,
                     source,
                     revision: state.revision,
                     phase,
                     baseline: state.base.clone(),
-                    raw: state.raw.clone(),
                     previous: state.written.clone(),
-                    source_text: preview.text.clone(),
+                    payload,
                 }),
                 wake,
             );
@@ -478,6 +582,7 @@ impl Workspace {
             job,
             result,
             analysis,
+            encoded,
         } = result;
         if self.project != Some(job.project) || self.epoch != job.epoch {
             return false;
@@ -485,12 +590,19 @@ impl Workspace {
         let Some(state) = self.edits.states.get_mut(&job.file) else {
             return false;
         };
+        if state.generation != job.generation {
+            return false;
+        }
         let latest = state.revision == job.revision;
-        match (job.phase, result) {
-            (SavePhase::Record, Ok(())) => state.written = Some(job.raw),
-            (SavePhase::Commit, Ok(())) => {
-                state.base = job.raw;
+        match (job.phase, result, encoded) {
+            (SavePhase::Record, Ok(()), Some(raw)) => {
+                state.written = Some(raw);
+                state.written_revision = Some(job.revision);
+            }
+            (SavePhase::Commit, Ok(()), Some(raw)) => {
+                state.base = raw;
                 state.written = None;
+                state.written_revision = None;
                 state.saved_revision = job.revision;
                 if latest {
                     state.due = None;
@@ -498,13 +610,37 @@ impl Workspace {
                     state.recovered = false;
                 }
             }
-            (_, Err(error)) if latest => state.failure = Some(error),
-            (_, Err(_)) => {}
+            (_, Err(error), _) if latest => state.failure = Some(error),
+            (_, Ok(()), None) if latest => state.failure = Some(ProjectError::InvalidText),
+            _ => {}
         }
         if latest && let Some(preview) = analysis {
-            let bytes = preview.bytes() + self.document_extra_bytes(job.file, &preview);
+            let bytes = state.experimental.as_ref().map_or_else(
+                || preview.bytes() + state.bytes_extra(&preview),
+                |candidate| {
+                    candidate.buffer.retained_bytes()
+                        + preview.metadata.bytes()
+                        + state.disk_snapshot_bytes()
+                },
+            );
             if self.reserve_preview(job.file, bytes) {
-                self.previews.insert(job.file, preview);
+                if let Some(candidate) = self
+                    .edits
+                    .states
+                    .get_mut(&job.file)
+                    .and_then(|state| state.experimental.as_mut())
+                {
+                    if candidate.buffer.view().revision()
+                        == match &preview.text {
+                            super::TextSource::Experimental(snapshot) => snapshot.revision(),
+                            super::TextSource::Legacy(_) => return true,
+                        }
+                    {
+                        candidate.metadata = preview.metadata;
+                    }
+                } else {
+                    self.previews.insert(job.file, preview);
+                }
             }
         }
         true
@@ -531,7 +667,7 @@ impl Workspace {
                 && state.dirty()
             {
                 failure |= state.failure.is_some();
-                can_leave &= state.written.as_ref() == Some(&state.raw);
+                can_leave &= state.durable();
             }
         }
         (failure, can_leave)

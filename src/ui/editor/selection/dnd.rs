@@ -1,8 +1,6 @@
 //! Перетаскивание выделенного текста только внутри одного документа.
 mod operation;
 
-use std::sync::Arc;
-
 use eframe::egui::{
     Color32, CursorIcon, Event, Galley, Id, Key, Modifiers, OutputCommand, PointerButton, Pos2,
     Stroke, Ui, pos2,
@@ -14,12 +12,13 @@ use eframe::egui::{
 use crate::{
     presentation::{EditorDocument, EditorModel},
     ui::editor::{editable::widget_id, links},
+    workspace::TextSource,
 };
 pub(in crate::ui::editor) use operation::DropPlan;
 
 #[derive(Clone)]
 struct Drag {
-    source: Arc<str>,
+    source: TextSource,
     range: CCursorRange,
     press: Pos2,
     frame: u64,
@@ -29,7 +28,7 @@ struct Drag {
 
 #[derive(Clone)]
 struct Pending {
-    source: Arc<str>,
+    source: TextSource,
     range: CCursorRange,
     frame: u64,
     plan: DropPlan,
@@ -62,7 +61,7 @@ pub(in crate::ui) fn takes_escape(context: &eframe::egui::Context, editor: &Edit
         return false;
     };
     let id = widget_id(document.epoch, document.id, document.generation);
-    editor.active && context.data_mut(|data| matches!(data.get_temp::<State>(state_id(id)), Some(State::Held(drag)) if Arc::ptr_eq(&drag.source, &document.document.text)))
+    editor.active && context.data_mut(|data| matches!(data.get_temp::<State>(state_id(id)), Some(State::Held(drag)) if drag.source.same_identity(&document.document.text)))
 }
 
 fn load(ui: &Ui, widget: Id) -> Option<State> {
@@ -125,7 +124,7 @@ pub(in crate::ui::editor) fn prepare(
     };
     if !allowed
         || !focused
-        || !Arc::ptr_eq(source, &document.document.text)
+        || !source.same_identity(&document.document.text)
         || frame.saturating_sub(previous_frame) > 1
     {
         clear(ui, widget);
@@ -162,7 +161,7 @@ pub(in crate::ui::editor) fn take_drop(
     }
     clear(ui, widget);
     if allowed
-        && Arc::ptr_eq(&drop.source, &document.document.text)
+        && drop.source.same_identity(&document.document.text)
         && selection == Some(drop.range)
         && ui.input(|input| input.focused && !input.pointer.any_pressed())
     {
@@ -313,7 +312,7 @@ pub(in crate::ui::editor) fn observe(
     let was_held = matches!(&old, Some(State::Held(_)));
     if ambiguous || (was_held && press.is_some()) {
         if let Some(State::Held(drag)) = old
-            && Arc::ptr_eq(&drag.source, &document.document.text)
+            && drag.source.same_identity(&document.document.text)
         {
             clear(ui, widget);
             set_selection(ui, edit, drag.range, commands_before);
@@ -329,7 +328,7 @@ pub(in crate::ui::editor) fn observe(
         |point| ui.clip_rect().contains(point) && edit.response.interact_rect.contains(point);
     let mut drag = match old {
         Some(State::Held(drag))
-            if Arc::ptr_eq(&drag.source, &document.document.text)
+            if drag.source.same_identity(&document.document.text)
                 && current_frame.saturating_sub(drag.frame) <= 1 =>
         {
             Some(drag)
