@@ -1,5 +1,5 @@
 //! Отличия клавиш навигации IDEA от стандартного TextEdit.
-use crate::{presentation::DiagnosticDirection, workspace::word_char};
+use crate::{presentation::DiagnosticDirection, workspace::navigation};
 
 use eframe::egui::{
     Event, Galley, Key, Modifiers, Ui,
@@ -242,49 +242,16 @@ fn smart_line_edge(galley: &Galley, cursor: CCursor, home: bool) -> CCursor {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum CharClass {
-    Word,
-    Punctuation,
-    Space,
-}
-
-fn class(c: char) -> CharClass {
-    if c.is_whitespace() {
-        CharClass::Space
-    } else if word_char(c) {
-        CharClass::Word
-    } else {
-        CharClass::Punctuation
-    }
-}
-
 fn word_edge(galley: &Galley, cursor: CCursor, backward: bool) -> CCursor {
     let text = galley.text();
     let byte = text
         .char_indices()
         .nth(cursor.index.0)
         .map_or(text.len(), |(byte, _)| byte);
-    fn count(chars: impl Iterator<Item = char>) -> usize {
-        let mut chars = chars.peekable();
-        let mut n = 0;
-        while chars.next_if(|c| class(*c) == CharClass::Space).is_some() {
-            n += 1;
-        }
-        if let Some(first) = chars.next() {
-            n += 1 + chars.take_while(|c| class(*c) == class(first)).count();
-        }
-        n
-    }
-    // DEFAULT: вперёд ограничиваем ближайшим началом следующей строки,
-    // назад — концом предыдущей. У самой границы отдельный шаг выбирает LF.
+    let target = navigation::word_edge(text, byte, backward);
     if backward {
-        let previous_end = text[..byte].rfind('\n').unwrap_or(0);
-        cursor - count(text[previous_end..byte].chars().rev())
+        cursor - text[target..byte].chars().count()
     } else {
-        let next_start = text[byte..]
-            .find('\n')
-            .map_or(text.len(), |index| byte + index + 1);
-        cursor + count(text[byte..next_start].chars())
+        cursor + text[byte..target].chars().count()
     }
 }

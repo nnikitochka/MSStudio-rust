@@ -19,6 +19,7 @@ pub(crate) use edit::experimental::{
 };
 pub(crate) mod guides;
 mod image;
+pub(crate) mod navigation;
 mod project;
 mod selection;
 pub(crate) use selection::word_char;

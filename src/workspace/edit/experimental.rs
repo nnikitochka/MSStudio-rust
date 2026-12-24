@@ -3,13 +3,16 @@
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use msstudio::editor_engine::{
-    Command, EditError, EditOutcome, EditorBuffer, Revision, Selection, TextLimit,
+    Command, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement, Revision, Selection,
+    TextLimit,
 };
 use unicode_segmentation::GraphemeCursor;
 
 use super::{Documents, EditState, MAX_EDIT_BYTES, TextEncoding};
 use crate::workspace::{
     AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxSnapshot, Workspace,
+    editor_commands::{self, Operation},
+    navigation,
 };
 
 const MAX_COMMANDS: usize = 4096;
@@ -33,6 +36,9 @@ pub(crate) struct ExperimentalInput {
 
 pub(crate) enum EditorInput {
     SetCaret { byte: usize, extend: bool },
+    SetSelection { anchor: usize, head: usize },
+    PublishSelection,
+    Operation(Operation),
     Move { direction: EditorMove, extend: bool },
     Insert(String),
     Backspace,
@@ -48,6 +54,8 @@ pub(crate) enum EditorInput {
 pub(crate) enum EditorMove {
     Left,
     Right,
+    WordLeft,
+    WordRight,
     Up,
     Down,
     Home,
@@ -59,6 +67,7 @@ pub(crate) enum EditorMove {
 #[derive(Default)]
 pub(crate) struct ExperimentalFeedback {
     pub clipboard: Option<String>,
+    pub primary: Option<String>,
     pub changed: bool,
     pub error: Option<EditError>,
 }
@@ -98,6 +107,41 @@ impl ExperimentalState {
         };
         self.buffer
             .set_selections(self.buffer.revision(), &[selection], 0)
+    }
+
+    fn apply_operation(
+        &mut self,
+        operation: Operation,
+        before: Option<&PreviewText>,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let analyzed = match &self.metadata.analysis {
+            // Даже ResourceLimit с нулём цветовых спанов является точным
+            // результатом анализа: не подменяем его лексическим fallback.
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => {
+                Some((self.buffer.text(), &snapshot.analysis))
+            }
+            _ => before
+                .and_then(|before| before.analysis().map(|analysis| (&*before.text, analysis))),
+        };
+        let Some(edit) = operation.plan(
+            self.buffer.text(),
+            self.buffer.selections().primary(),
+            self.metadata.syntax_format,
+            analyzed,
+        ) else {
+            return Ok(EditOutcome::Unchanged);
+        };
+        self.buffer.apply_guarded(
+            self.buffer.revision(),
+            &[Replacement {
+                range: edit.range,
+                text: &edit.text,
+            }],
+            &[edit.selection],
+            0,
+            guard,
+        )
     }
 
     fn line_column(&self) -> (usize, usize) {
@@ -267,7 +311,7 @@ impl Workspace {
                 let mut max_columns = 0;
                 let command_for_input = |event| match event {
                     EditorInput::Backspace => Command::Backspace,
-                    EditorInput::Delete | EditorInput::Cut => Command::Delete,
+                    EditorInput::Delete => Command::Delete,
                     EditorInput::Undo => Command::Undo,
                     EditorInput::Redo => Command::Redo,
                     _ => unreachable!("не текстовая команда"),
@@ -293,6 +337,22 @@ impl Workspace {
                         }
                         editor.select(byte, extend)
                     }
+                    EditorInput::SetSelection { anchor, head } => {
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        editor
+                            .buffer
+                            .set_selections(revision, &[Selection { anchor, head }], 0)
+                    }
+                    EditorInput::PublishSelection => {
+                        let range = editor.buffer.selections().primary().range();
+                        if !range.is_empty() {
+                            feedback.primary = Some(editor.buffer.text()[range].to_owned());
+                        }
+                        continue;
+                    }
                     EditorInput::Move { direction, extend } => {
                         let head = move_caret(&editor.buffer, direction, extend);
                         editor.select(head, extend)
@@ -308,20 +368,24 @@ impl Workspace {
                             0,
                         )
                     }
-                    EditorInput::Copy | EditorInput::Cut => {
-                        let selected = editor.buffer.selections().primary().range();
-                        if selected.is_empty() {
-                            continue;
-                        }
-                        let value = editor.buffer.text()[selected].to_owned();
-                        if matches!(event, EditorInput::Copy) {
+                    EditorInput::Copy => {
+                        if let Some(value) = editor_commands::copy_text(
+                            editor.buffer.text(),
+                            editor.buffer.selections().primary(),
+                        ) {
                             feedback.clipboard = Some(value);
-                            continue;
                         }
-                        clipboard_on_change = Some(value);
-                        editor
-                            .buffer
-                            .dispatch_guarded(revision, Command::Delete, guard)
+                        continue;
+                    }
+                    EditorInput::Cut | EditorInput::Operation(Operation::Cut) => {
+                        clipboard_on_change = editor_commands::copy_text(
+                            editor.buffer.text(),
+                            editor.buffer.selections().primary(),
+                        );
+                        editor.apply_operation(Operation::Cut, before.as_ref(), guard)
+                    }
+                    EditorInput::Operation(operation) => {
+                        editor.apply_operation(operation, before.as_ref(), guard)
                     }
                     EditorInput::Insert(value) => {
                         if value.is_empty() {
@@ -435,6 +499,9 @@ fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usi
     match direction {
         EditorMove::DocumentStart => 0,
         EditorMove::DocumentEnd => text.len(),
+        EditorMove::WordLeft | EditorMove::WordRight => {
+            navigation::word_edge(text, at, matches!(direction, EditorMove::WordLeft))
+        }
         EditorMove::Left | EditorMove::Right => {
             let left = matches!(direction, EditorMove::Left);
             if !extend && !range.is_empty() {
@@ -451,8 +518,12 @@ fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usi
             let index = buffer.line_at(at).expect("действительная каретка");
             let line = buffer.line_range(index).expect("строка существует");
             match direction {
-                EditorMove::Home => line.start,
-                EditorMove::End => line.end,
+                EditorMove::Home | EditorMove::End => navigation::smart_line_edge(
+                    text,
+                    line,
+                    at,
+                    matches!(direction, EditorMove::Home),
+                ),
                 EditorMove::Up | EditorMove::Down => {
                     let neighbor = if matches!(direction, EditorMove::Up) {
                         index.checked_sub(1)
@@ -482,7 +553,7 @@ mod tests {
 
     #[test]
     fn zero_spans_do_not_force_copy_on_edit_or_keep_stale_diagnostics() {
-        let mut source = String::new();
+        let mut source = "# stays\n".to_owned();
         // Больше 16 384 цветовых токенов, но в пределах лимитов
         // редактирования по байтам, строкам и ширине каждой строки.
         for index in 0..12_000 {
@@ -506,12 +577,29 @@ mod tests {
             preview.text.as_ptr()
         };
         let revision = workspace.experimental_document(id).unwrap().revision;
+        let unproven_comment = ExperimentalInput {
+            id,
+            epoch: workspace.epoch(),
+            generation: workspace.edit_generation(id),
+            revision,
+            commands: vec![EditorInput::Operation(Operation::ToggleComment)],
+        };
+        let refused = workspace.apply_experimental_input(unproven_comment, Instant::now());
+        assert!(!refused.changed && refused.error.is_none());
+        assert_eq!(
+            workspace.experimental_document(id).unwrap().revision,
+            revision
+        );
         let input = ExperimentalInput {
             id,
             epoch: workspace.epoch(),
             generation: workspace.edit_generation(id),
             revision,
             commands: vec![
+                EditorInput::SetCaret {
+                    byte: "# stays\n".len(),
+                    extend: false,
+                },
                 EditorInput::Move {
                     direction: EditorMove::Right,
                     extend: true,
@@ -522,7 +610,7 @@ mod tests {
         let result = workspace.apply_experimental_input(input, Instant::now());
         assert!(result.changed && result.error.is_none());
         let preview = workspace.document(id).unwrap();
-        assert!(preview.text.starts_with("xey_0: 42"));
+        assert!(preview.text.starts_with("# stays\nxey_0: 42"));
         // Замена одного байта не увеличивает ёмкость String. Если бы
         // удерживали старый снимок, Arc заставил бы создать другой буфер.
         assert_eq!(preview.text.as_ptr(), source_address);
@@ -536,3 +624,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod command_tests;

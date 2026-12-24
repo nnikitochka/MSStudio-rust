@@ -551,14 +551,7 @@ impl Studio {
                         &number_response,
                         index,
                     );
-                    surface.paint_selection(
-                        content,
-                        &visual,
-                        (origin, row),
-                        index,
-                        cell_width,
-                        &palette.editor,
-                    );
+                    surface.paint_selection(content, &visual, (origin, row), index, cell_width);
                     if index + 1 == line {
                         surface.set_caret_rect(&visual, origin, row);
                     }
@@ -593,6 +586,10 @@ impl Studio {
                 ) {
                     gutter.diagnostic(row.center().y);
                 }
+            }
+            if let Some(surface) = &experiment {
+                surface.finish_selection(content, cell_width, &palette.editor);
+                surface.auto_scroll(content);
             }
         });
         if gesture.release.is_some() {

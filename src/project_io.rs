@@ -568,6 +568,91 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn experimental_shared_command_and_undo_preserve_exact_bom_crlf_on_disk() {
+        use crate::presentation::{EditorInput as E, EditorOperation as Op};
+        use msstudio::editor_engine::Selection;
+        let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
+        let target = "\u{feff}  title: ё🚀\r\n  second: x\r\nlast: 42\r\n";
+        let mut f = EditingFixture::for_file("config.yml", original);
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let initial = Selection {
+            anchor: "title: ё🚀\nsecond: x\n".len(),
+            head: 0,
+        };
+        let input = experimental_batch(
+            &f.state,
+            vec![
+                E::SetSelection {
+                    anchor: initial.anchor,
+                    head: initial.head,
+                },
+                E::Operation(Op::Indent),
+                E::PublishSelection,
+            ],
+        );
+        let feedback = f.state.apply_experimental_input(input, now);
+        assert!(feedback.changed && feedback.error.is_none());
+        assert_eq!(
+            feedback.primary.as_deref(),
+            Some("  title: ё🚀\n  second: x\n")
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            original
+        );
+        let selection = f
+            .state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .experimental
+            .unwrap()
+            .primary;
+        assert_eq!(
+            selection,
+            Selection {
+                anchor: initial.anchor + 4,
+                head: 0
+            }
+        );
+        let record = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(commit.phase, SavePhase::Commit);
+        f.save(commit).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            target
+        );
+
+        let input = experimental_batch(&f.state, vec![E::Undo]);
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        let selection = f
+            .state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .experimental
+            .unwrap()
+            .primary;
+        assert_eq!(selection, initial);
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            original
+        );
+        assert!(!f.state.edit_pending(&[f.file]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn experimental_editor_preserves_order_bom_crlf_and_late_record() {
         use crate::presentation::{EditorInput as E, EditorMove};
         let original = "\u{feff}value: old\r\nlater: 42\r\n";

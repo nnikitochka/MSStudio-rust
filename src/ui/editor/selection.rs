@@ -208,16 +208,39 @@ fn selection_mesh(
         }
         let above = index.checked_sub(1).and_then(row_rect);
         let below = row_rect(index + 1);
-        let radius = rect.height() / 6.;
-        let corners = Corners {
-            upper_left: corner(rect.left(), above, true, radius, rect.width()),
-            upper_right: corner(rect.right(), above, false, radius, rect.width()),
-            lower_left: corner(rect.left(), below, true, radius, rect.width()),
-            lower_right: corner(rect.right(), below, false, radius, rect.width()),
-        };
-        add_row(&mut mesh, rect, corners, color, 0.5 / pixels_per_point);
+        add_rounded_row(&mut mesh, rect, above, below, color, pixels_per_point);
     }
     mesh
+}
+
+pub(super) fn rounded_row_mesh(
+    rect: Rect,
+    above: Option<Rect>,
+    below: Option<Rect>,
+    color: Color32,
+    pixels_per_point: f32,
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    add_rounded_row(&mut mesh, rect, above, below, color, pixels_per_point);
+    mesh
+}
+
+fn add_rounded_row(
+    mesh: &mut Mesh,
+    rect: Rect,
+    above: Option<Rect>,
+    below: Option<Rect>,
+    color: Color32,
+    pixels_per_point: f32,
+) {
+    let radius = rect.height() / 6.;
+    let corners = Corners {
+        upper_left: corner(rect.left(), above, true, radius, rect.width()),
+        upper_right: corner(rect.right(), above, false, radius, rect.width()),
+        lower_left: corner(rect.left(), below, true, radius, rect.width()),
+        lower_right: corner(rect.right(), below, false, radius, rect.width()),
+    };
+    add_row(mesh, rect, corners, color, 0.5 / pixels_per_point);
 }
 
 struct Corners {

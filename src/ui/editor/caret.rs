@@ -83,7 +83,7 @@ pub(super) fn paint_virtual(
     ui: &Ui,
     widget: Id,
     byte: usize,
-    rect: Rect,
+    (rect, left): (Rect, f32),
     clip: Rect,
     restart: bool,
     color: Color32,
@@ -96,7 +96,7 @@ pub(super) fn paint_virtual(
             // индекс не передаётся галлее или документу.
             cursor: CCursor::new(byte),
             anchor: rect.min,
-            left: clip.left(),
+            left,
             clip,
         }),
         restart,

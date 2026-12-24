@@ -590,6 +590,9 @@ impl Studio {
         if let Some(text) = feedback.clipboard {
             context.copy_text(text);
         }
+        if let Some(text) = feedback.primary {
+            context.send_cmd(eframe::egui::OutputCommand::TextSelectionSettled(text));
+        }
         feedback.changed || feedback.error.is_some()
     }
 

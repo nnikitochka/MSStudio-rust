@@ -120,7 +120,19 @@ impl VisualLine {
         demo: bool,
     ) -> Self {
         let range = document.line_range(line);
+        // Полную строку в пределах лимита никогда не прячем из-за
+        // смещения каретки в конец (в том числе в editable candidate).
         let first_column = focus_column.map_or(0, window_start);
+        let first_column = if first_column != 0
+            && document.text[range.clone()]
+                .chars()
+                .nth(MAX_VISIBLE_LINE_COLUMNS)
+                .is_none()
+        {
+            0
+        } else {
+            first_column
+        };
         let (source, clipped_right, byte) = window(&document.text[range.clone()], first_column);
         let offset = range.start + byte;
         let galley = painter.layout_job(document_layout(document, source, offset, palette, demo));
