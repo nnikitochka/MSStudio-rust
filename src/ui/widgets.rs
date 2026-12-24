@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Role, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    Stroke, Ui, UiBuilder, WidgetInfo,
 };
 
 use crate::{
@@ -85,14 +85,10 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
 }
 
 pub(super) fn island(ui: &Ui, rect: Rect, palette: &Palette) {
+    // У обычной темы контур совпадает с заливкой острова. Внутренний
+    // контур цветом окна расширил бы зазор на 1 px с каждой стороны.
     ui.painter()
         .rect_filled(rect, metrics::ISLAND_RADIUS, color(palette.island));
-    ui.painter().rect_stroke(
-        rect,
-        metrics::ISLAND_RADIUS,
-        Stroke::new(1.0, color(palette.border)),
-        StrokeKind::Inside,
-    );
 }
 
 pub(super) fn section(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, layout: Layout) -> Ui {

@@ -547,18 +547,17 @@ impl Studio {
             &model.rails,
             actions,
         );
-        if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
+        for rect in layout.island_surfaces() {
             island(ui, rect, self.palette);
+        }
+        if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
             self.project_panel(ui, rect, panel, actions);
         }
-        island(ui, layout.editor, self.palette);
         let update = self.editor(ui, layout.editor, &model.editor, actions);
         if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
-            island(ui, rect, self.palette);
             self.details_panel(ui, rect, panel, actions);
         }
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
-            island(ui, rect, self.palette);
             self.console(ui, rect, panel, actions);
         }
         // Во время того же кадра модель ещё содержит предыдущую проверку.

@@ -1,4 +1,4 @@
-use eframe::egui::{CursorIcon, Rect, Sense, Ui, pos2};
+use eframe::egui::{CursorIcon, PointerButton, Rect, Sense, Ui, pos2, vec2};
 
 use crate::{
     presentation::{Action, PanelId, WorkbenchModel},
@@ -32,7 +32,13 @@ struct PanelDivider {
 }
 
 impl PanelDivider {
-    fn new(panel: PanelId, hit: Rect, current_size: f32, total_size: f32, max_size: f32) -> Self {
+    fn new(panel: PanelId, gap: Rect, current_size: f32, total_size: f32, max_size: f32) -> Self {
+        let size = if panel == PanelId::Terminal {
+            vec2(gap.width(), metrics::SPLITTER_MOUSE_ZONE)
+        } else {
+            vec2(metrics::SPLITTER_MOUSE_ZONE, gap.height())
+        };
+        let hit = Rect::from_center_size(gap.center(), size);
         Self {
             panel,
             hit,
@@ -47,6 +53,22 @@ impl PanelDivider {
             CursorIcon::ResizeVertical
         } else {
             CursorIcon::ResizeHorizontal
+        }
+    }
+
+    fn interact(self, ui: &mut Ui) -> Option<Action> {
+        let response = ui
+            .interact(
+                self.hit,
+                ui.make_persistent_id(("panel-divider", self.panel)),
+                Sense::drag(),
+            )
+            .on_hover_and_drag_cursor(self.direction());
+        if response.dragged_by(PointerButton::Primary) && !response.drag_started() {
+            // Суммарное смещение не подходит: доля панели обновляется на каждом кадре.
+            self.action(response.drag_delta())
+        } else {
+            None
         }
     }
 
@@ -215,6 +237,29 @@ impl WorkbenchLayout {
             dividers,
         }
     }
+
+    pub(super) fn island_surfaces(&self) -> impl Iterator<Item = Rect> {
+        let above_terminal = self.terminal.is_some();
+        let between = |mut rect: Rect, right: bool| {
+            // Закрашиваем только внутренние стыки, оставляя наружные отступы,
+            // клип содержимого и зону перетаскивания на прежних местах.
+            if right {
+                rect.max.x += metrics::ISLAND_TRAILING_EDGE;
+            }
+            if above_terminal {
+                rect.max.y += metrics::ISLAND_TRAILING_EDGE;
+            }
+            rect
+        };
+        [
+            self.project.map(|rect| between(rect, true)),
+            Some(between(self.editor, self.details.is_some())),
+            self.details.map(|rect| between(rect, false)),
+            self.terminal,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 fn fraction_size(extent: f32, basis_points: u16, max: f32) -> f32 {
@@ -229,20 +274,12 @@ impl Studio {
         layout: &WorkbenchLayout,
         actions: &mut Vec<Action>,
     ) {
-        for divider in &layout.dividers {
-            let response = ui
-                .interact(
-                    divider.hit,
-                    ui.make_persistent_id(("panel-divider", divider.panel)),
-                    Sense::drag(),
-                )
-                .on_hover_and_drag_cursor(divider.direction());
-            if response.dragged_by(eframe::egui::PointerButton::Primary) && !response.drag_started()
-            {
-                // In egui 0.38 drag_delta is the delta of this frame (total_drag_delta is separate).
-                actions.extend(divider.action(response.drag_delta()));
-            }
-        }
+        actions.extend(
+            layout
+                .dividers
+                .iter()
+                .filter_map(|divider| divider.interact(ui)),
+        );
     }
 }
 
@@ -250,7 +287,8 @@ impl Studio {
 mod tests {
     use super::*;
     use crate::presentation::Presentation;
-    use eframe::egui::vec2;
+    use crate::{theme::ISLAND_DARK, ui::widgets::island};
+    use eframe::egui::{Context, Event, Modifiers, RawInput, Shape, Stroke};
 
     fn window() -> Rect {
         Rect::from_min_size(pos2(0., 0.), vec2(680., 420.))
@@ -269,8 +307,116 @@ mod tests {
         assert!((layout.editor.left() - project.right() - metrics::ISLAND_GAP).abs() < 0.01);
         assert!((details.left() - layout.editor.right() - metrics::ISLAND_GAP).abs() < 0.01);
         assert!((terminal.top() - layout.editor.bottom() - metrics::ISLAND_GAP).abs() < 0.01);
+        assert_eq!(metrics::ISLAND_GAP, 6.);
+        for divider in &layout.dividers {
+            let thickness = if divider.panel == PanelId::Terminal {
+                divider.hit.height()
+            } else {
+                divider.hit.width()
+            };
+            assert!((thickness - 6.).abs() < 0.01);
+        }
         for rect in [project, layout.editor, details, terminal, layout.status] {
             assert!(layout.window.contains_rect(rect));
+        }
+    }
+
+    #[test]
+    fn island_fill_reaches_layout_edges_without_extra_border() {
+        let ctx = Context::default();
+        let layout = WorkbenchLayout::new(window(), &Presentation::default().model());
+        let islands: Vec<_> = layout.island_surfaces().collect();
+        assert_eq!(islands.len(), 3);
+        assert!((islands[1].left() - islands[0].right() - 5.).abs() < 0.01);
+        assert!((islands[2].top() - islands[1].bottom() - 5.).abs() < 0.01);
+        assert_eq!(islands[2], layout.terminal.unwrap());
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            for &rect in &islands {
+                island(ui, rect, &ISLAND_DARK);
+            }
+        });
+        let backgrounds: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if islands.contains(&rect.rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backgrounds.len(), islands.len());
+        for shape in backgrounds {
+            assert_eq!(shape.stroke, Stroke::NONE);
+        }
+    }
+
+    #[test]
+    fn divider_drag_keeps_native_resize_cursor_and_moves_both_axes() {
+        for (panel, movement, cursor) in [
+            (
+                PanelId::Project,
+                vec2(20., 0.),
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                PanelId::Terminal,
+                vec2(0., -20.),
+                CursorIcon::ResizeVertical,
+            ),
+        ] {
+            let ctx = Context::default();
+            let mut state = Presentation::default();
+            let old = WorkbenchLayout::new(window(), &state.model());
+            let start = old
+                .dividers
+                .iter()
+                .find(|d| d.panel == panel)
+                .unwrap()
+                .hit
+                .center();
+            let original_size = if panel == PanelId::Terminal {
+                old.terminal.unwrap().height()
+            } else {
+                old.project.unwrap().width()
+            };
+            let mut frame = |events: Vec<Event>| {
+                let mut actions = Vec::new();
+                let output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(window()),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let layout = WorkbenchLayout::new(window(), &state.model());
+                        actions.extend(
+                            layout
+                                .dividers
+                                .iter()
+                                .filter_map(|divider| divider.interact(ui)),
+                        );
+                    },
+                );
+                for action in actions {
+                    state.dispatch(action);
+                }
+                output.platform_output.cursor_icon
+            };
+            frame(vec![]);
+            assert_eq!(frame(vec![Event::PointerMoved(start)]), cursor);
+            frame(vec![Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert_eq!(frame(vec![Event::PointerMoved(start + movement)]), cursor);
+            let after = WorkbenchLayout::new(window(), &state.model());
+            let new_size = if panel == PanelId::Terminal {
+                after.terminal.unwrap().height()
+            } else {
+                after.project.unwrap().width()
+            };
+            assert!((new_size - original_size - 20.).abs() < 0.1);
         }
     }
 

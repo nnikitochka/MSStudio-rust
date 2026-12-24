@@ -4,7 +4,6 @@ pub(crate) struct Palette {
     pub window: u32,
     pub island: u32,
     pub alternate: u32,
-    pub border: u32,
     pub outline: u32,
     pub primary: u32,
     pub muted: u32,
@@ -82,7 +81,6 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     window: 0x26282c,
     island: 0x191a1c,
     alternate: 0x212326,
-    border: 0x26282c,
     outline: 0x33353b,
     primary: 0xd1d3d9,
     muted: 0x9fa2a8,
@@ -162,8 +160,13 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
 pub(crate) mod metrics {
     pub const ISLAND_RADIUS: f32 = 10.;
     pub const CONTROL_RADIUS: f32 = 6.;
+    // Islands закрашивает по 3 px фона окна с каждой стороны стыка.
     pub const ISLAND_GAP: f32 = 6.;
     pub const ISLAND_INSET: f32 = ISLAND_GAP * 0.5;
+    // В IDEA линия цветом острова лежит на первом пикселе фона справа/снизу.
+    pub const ISLAND_TRAILING_EDGE: f32 = 1.;
+    // ToolWindowPane: dividerWidth=0, registry ide.splitter.mouseZone=6.
+    pub const SPLITTER_MOUSE_ZONE: f32 = 6.;
     pub const SPLITTER_MIN: f32 = 30.;
     pub const HEADER_HEIGHT: f32 = 40.;
     pub const PANE_HEADER_HEIGHT: f32 = 41.;
