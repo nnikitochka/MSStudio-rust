@@ -1653,6 +1653,83 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_parent_remembers_hidden_descendants_through_root_switch_and_restart() {
+        use crate::workspace::TreeMovement;
+        use msstudio::session::{SessionRepository, WindowState};
+
+        let sandbox = Sandbox::new();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        for name in ["game", "proxy"] {
+            let root = sandbox.0.join(name);
+            let folder = root.join("outer/middle/inner");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("config.yml"), "test: true\n").unwrap();
+            repo.add_root(&project_id, name, &root).unwrap();
+        }
+        let project = repo.open(&project_id).unwrap();
+        let [game, proxy] = project.roots() else {
+            panic!("expected two registered roots");
+        };
+
+        // Действия берутся из той же модели строк, которую использует дерево UI.
+        let row = |state: &Presentation, label: &str| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|row| row.label.as_ref() == label)
+        };
+        let disclosure = |state: &mut Presentation, label: &str| {
+            let action = row(state, label).unwrap().disclosure_action.unwrap();
+            state.dispatch(action);
+        };
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        for label in ["outer", "middle", "inner"] {
+            disclosure(&mut state, label);
+        }
+        assert!(row(&state, "config.yml").is_some());
+
+        let outer = row(&state, "outer").unwrap();
+        state.dispatch(outer.select_action);
+        state.dispatch(Action::MoveTreeSelection(TreeMovement::Left));
+        assert!(row(&state, "middle").is_none());
+        state.dispatch(Action::MoveTreeSelection(TreeMovement::Right));
+        assert!(row(&state, "config.yml").is_some());
+        // Двойной щелчок по строке тоже меняет состояние только родителя.
+        state.dispatch(outer.activate_action);
+        assert!(row(&state, "middle").is_none());
+
+        // Одинаковый относительный путь в другой сборке не наследует раскрытие.
+        state.dispatch(Action::SelectRoot(proxy.id()));
+        disclosure(&mut state, "outer");
+        assert!(row(&state, "middle").is_some());
+        assert!(row(&state, "inner").is_none());
+        state.dispatch(Action::SelectRoot(game.id()));
+        assert!(row(&state, "middle").is_none());
+
+        // Перенумерация узлов после сканирования не меняет идентичность папки.
+        let session = SessionRepository::new(sandbox.0.join("session"));
+        session
+            .save(&state.session_snapshot(WindowState::default()))
+            .unwrap();
+        fs::create_dir(sandbox.0.join("game/aaa-first")).unwrap();
+        let mut reopened = Presentation::new(Localization::russian());
+        let effect = reopened.load_session(session.load().unwrap());
+        complete(&mut reopened, &repo, effect);
+        assert!(row(&reopened, "middle").is_none());
+        disclosure(&mut reopened, "outer");
+        assert!(row(&reopened, "config.yml").is_some());
+        reopened.dispatch(Action::SelectRoot(proxy.id()));
+        assert!(row(&reopened, "middle").is_some());
+        assert!(row(&reopened, "inner").is_none());
+    }
+
+    #[test]
     fn old_or_stale_session_root_falls_back_to_first_registered_root() {
         use msstudio::session::{ProjectSessionState, SessionState};
         let sandbox = Sandbox::new();
