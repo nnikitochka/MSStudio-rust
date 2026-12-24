@@ -87,6 +87,16 @@ impl SyntaxAnalysis {
         }
     }
 
+    pub(super) fn has_highlight_spans(&self) -> bool {
+        match self {
+            Self::Yaml(analysis) => !analysis.highlights.is_empty(),
+            Self::Toml(analysis) => !analysis.highlights.is_empty(),
+            Self::Properties(analysis) => !analysis.highlights.is_empty(),
+            Self::Json(analysis) => !analysis.highlights.is_empty(),
+            Self::Hocon(analysis) => !analysis.highlights.is_empty(),
+        }
+    }
+
     pub(super) fn selection_ranges(&self, offset: usize, visit: impl FnMut(Range<usize>, bool)) {
         let mut visit = visit;
         let mut visit = |(range, quoted)| visit(range, quoted);

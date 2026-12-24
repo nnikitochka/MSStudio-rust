@@ -569,8 +569,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn experimental_editor_preserves_order_bom_crlf_and_late_record() {
-        use crate::presentation::EditorInput as E;
-        let mut f = EditingFixture::new();
+        use crate::presentation::{EditorInput as E, EditorMove};
+        let original = "\u{feff}value: old\r\nlater: 42\r\n";
+        let mut f = EditingFixture::for_file("config.yml", original);
         assert!(
             f.state
                 .model()
@@ -586,7 +587,14 @@ mod tests {
         let input = experimental_batch(
             &f.state,
             vec![
-                E::SelectAll,
+                E::Move {
+                    direction: EditorMove::DocumentStart,
+                    extend: false,
+                },
+                E::Move {
+                    direction: EditorMove::Down,
+                    extend: true,
+                },
                 E::Insert("значение: ё🚀\r\n".into()),
                 E::Backspace,
                 E::Insert("\n".into()),
@@ -597,14 +605,18 @@ mod tests {
         let first = f.state.next_save(now, true).0.expect("запись черновика");
         assert_eq!(first.phase, SavePhase::Record);
         let target = f.root.join("config.yml");
-        assert_eq!(
-            fs::read_to_string(&target).unwrap(),
-            "\u{feff}value: old\r\n"
-        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
         let input = experimental_batch(
             &f.state,
             vec![
-                E::SelectAll,
+                E::Move {
+                    direction: EditorMove::DocumentStart,
+                    extend: false,
+                },
+                E::Move {
+                    direction: EditorMove::Down,
+                    extend: true,
+                },
                 E::Insert("значение: более новое\n".into()),
                 E::Undo,
                 E::Redo,
@@ -612,35 +624,26 @@ mod tests {
         );
         assert!(f.state.apply_experimental_input(input, now).changed);
         f.save(first).unwrap();
-        assert!(
-            f.state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .document
-                .analysis()
-                .is_none()
-        );
-        assert!(
-            f.state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .document
-                .highlight_analysis()
-                .is_some()
-        );
-        assert_eq!(
-            fs::read_to_string(&target).unwrap(),
-            "\u{feff}value: old\r\n"
-        );
+        {
+            // Полностью заменённая строка не обязана иметь временные
+            // цвета, но реальный числовой токен нетронутой строки должен
+            // пережить обе правки и устаревший результат анализа.
+            let document = f.state.model().editor.document.unwrap().document;
+            assert!(document.analysis().is_none());
+            let number = document.text.find("42").unwrap();
+            assert_eq!(
+                document
+                    .highlight_analysis()
+                    .and_then(|analysis| analysis.number_at(number)),
+                Some(number..number + 2)
+            );
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
         let record = f.state.next_save(now, true).0.expect("новый черновик");
         assert_eq!(record.phase, SavePhase::Record);
         assert_eq!(
             record.previous.as_deref(),
-            Some("\u{feff}значение: ё🚀\r\n")
+            Some("\u{feff}значение: ё🚀\r\nlater: 42\r\n")
         );
         f.save(record).unwrap();
         assert!(
@@ -662,7 +665,7 @@ mod tests {
         f.save(commit).unwrap();
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
-            "\u{feff}значение: более новое\r\n"
+            "\u{feff}значение: более новое\r\nlater: 42\r\n"
         );
         assert!(!f.state.edit_pending(&[f.file]));
     }

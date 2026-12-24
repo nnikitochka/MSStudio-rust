@@ -247,10 +247,20 @@ impl Workspace {
             && editable
             && editor.buffer.revision() == input.revision
         {
-            // Для конфигов сохраняем прежний снимок ровно на этот пакет
-            // ради штатной проекции цветов. Не удерживаем его в Workspace
-            // и не копируем текст при вводе в обычный файл без анализа.
-            let before = editor.metadata.analysis.as_ref().map(|_| editor.preview());
+            // Прежний снимок нужен на пакет только для переноса реальных
+            // цветовых диапазонов. Например, при ResourceLimit их может
+            // вообще не быть; тогда не вынуждаем ядро копировать документ.
+            let before = editor
+                .metadata
+                .analysis
+                .as_ref()
+                .filter(|snapshot| match snapshot {
+                    AnalysisSnapshot::Authoritative(snapshot)
+                    | AnalysisSnapshot::Projected(snapshot) => {
+                        snapshot.analysis.has_highlight_spans()
+                    }
+                })
+                .map(|_| editor.preview());
             for event in input.commands {
                 let revision = editor.buffer.revision();
                 let mut clipboard_on_change = None;
@@ -461,5 +471,68 @@ fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usi
                 _ => unreachable!("горизонтальное движение разобрано отдельно"),
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::workspace::{LoadedDocument, SyntaxDiagnosticKind, SyntaxFormat};
+    use std::{fmt::Write, path::Path};
+
+    #[test]
+    fn zero_spans_do_not_force_copy_on_edit_or_keep_stale_diagnostics() {
+        let mut source = String::new();
+        // Больше 16 384 цветовых токенов, но в пределах лимитов
+        // редактирования по байтам, строкам и ширине каждой строки.
+        for index in 0..12_000 {
+            writeln!(source, "key_{index}: 42").unwrap();
+        }
+        let mut workspace = Workspace::demo();
+        workspace.configure_experimental_editor(true);
+        let id = FileId::PluginDescriptor;
+        let document = LoadedDocument::new(source, Ok(None), Path::new("plugin.yml"));
+        assert!(workspace.insert_loaded(id, document));
+
+        let source_address = {
+            let preview = workspace.document(id).unwrap();
+            let analysis = preview.analysis().unwrap();
+            assert!(!analysis.has_highlight_spans());
+            assert!(
+                analysis
+                    .diagnostics()
+                    .any(|diagnostic| diagnostic.kind == SyntaxDiagnosticKind::ResourceLimit)
+            );
+            preview.text.as_ptr()
+        };
+        let revision = workspace.experimental_document(id).unwrap().revision;
+        let input = ExperimentalInput {
+            id,
+            epoch: workspace.epoch(),
+            generation: workspace.edit_generation(id),
+            revision,
+            commands: vec![
+                EditorInput::Move {
+                    direction: EditorMove::Right,
+                    extend: true,
+                },
+                EditorInput::Insert("x".into()),
+            ],
+        };
+        let result = workspace.apply_experimental_input(input, Instant::now());
+        assert!(result.changed && result.error.is_none());
+        let preview = workspace.document(id).unwrap();
+        assert!(preview.text.starts_with("xey_0: 42"));
+        // Замена одного байта не увеличивает ёмкость String. Если бы
+        // удерживали старый снимок, Arc заставил бы создать другой буфер.
+        assert_eq!(preview.text.as_ptr(), source_address);
+        assert!(preview.analysis().is_none());
+        assert!(preview.highlight_analysis().is_none());
+        assert!(preview.first_error().is_none());
+        assert_eq!(preview.syntax_format(), Some(SyntaxFormat::Yaml));
+        assert_ne!(
+            workspace.experimental_document(id).unwrap().revision,
+            revision
+        );
     }
 }
