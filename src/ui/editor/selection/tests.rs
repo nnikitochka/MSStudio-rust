@@ -642,3 +642,87 @@ fn screenshot_selection_has_one_straight_left_join_and_an_isolated_newline() {
         );
     }
 }
+
+fn editor_caret(output: &FullOutput) -> Option<&eframe::egui::epaint::PathShape> {
+    let fill = color(ISLAND_DARK.editor.caret);
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            Shape::Path(path) if path.fill == fill => Some(path),
+            _ => None,
+        })
+}
+
+#[test]
+fn editor_caret_blinks_only_with_focus_and_restarts_at_new_position() {
+    let source = "key: 42\nname: привет\n";
+    let mut editor = Editor::new(source);
+    editor.native_scale = 1.25;
+    let initial = editor.advance(vec![]);
+    let anchor = point(rendered(&initial, source).0, 0).x;
+    let first = editor_caret(&initial).expect("каретка сразу видима");
+    assert_eq!(
+        first.points.iter().map(|p| p.x).reduce(f32::min),
+        Some(anchor)
+    );
+
+    editor.time += 0.51;
+    let hidden = editor.advance(vec![]);
+    assert!(editor_caret(&hidden).is_none());
+    editor.time += 0.50;
+    let shown = editor.advance(vec![]);
+    assert!(editor_caret(&shown).is_some());
+    editor.time += 0.5;
+    let moved = editor.advance(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    let glyph = point(rendered(&moved, source).0, 1).x;
+    let path = editor_caret(&moved).expect("движение будит каретку");
+    let left = path.points.iter().map(|p| p.x).reduce(f32::min).unwrap();
+    assert!((left - (glyph - 0.8)).abs() < 0.001);
+
+    for (window_focused, panel_focused, enabled) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        editor.time += 0.7;
+        assert!(
+            editor_caret(&editor.frame(window_focused, panel_focused, enabled, vec![])).is_none()
+        );
+        assert!(editor_caret(&editor.advance(vec![])).is_some());
+    }
+}
+
+#[test]
+fn only_caret_blinks_while_selected_words_are_unchanged() {
+    let source = "key: 42\nname: test\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    editor.position(13, 1);
+    let shown = editor.advance(vec![]);
+    assert!(editor_caret(&shown).is_some());
+    let first = rendered(&shown, source).1.unwrap();
+    editor.time += 0.51;
+    let hidden = editor.advance(vec![]);
+    assert!(editor_caret(&hidden).is_none());
+    let second = rendered(&hidden, source).1.unwrap();
+    assert_eq!(first.indices, second.indices);
+    assert_eq!(first.vertices, second.vertices);
+}
+
+#[test]
+fn read_only_text_caret_moves_and_blinks_without_editing() {
+    let source = "ключ: 42\n";
+    let mut editor = Editor::new(source);
+    editor.document.editable = false;
+    assert!(editor_caret(&editor.advance(vec![])).is_some());
+    editor.time += 0.51;
+    assert!(editor_caret(&editor.advance(vec![])).is_none());
+    let moved = editor.advance(vec![
+        key(Key::ArrowRight, Modifiers::NONE),
+        Event::Text("locked".into()),
+    ]);
+    assert!(editor_caret(&moved).is_some());
+    assert_eq!(editor.range().primary.index.0, 1);
+    rendered(&moved, source);
+}

@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    PREVIEW_TEXT_INSET, Studio, color, links,
+    PREVIEW_TEXT_INSET, Studio, caret, color, links,
     scroll::{self, IslandScrollArea},
     selection, syntax,
 };
@@ -236,12 +236,6 @@ impl Studio {
                 selection::pointer::release(data, id);
             });
         }
-        // Цвет курсора не меняется в простое и не запрашивает новые кадры.
-        child.visuals_mut().text_cursor.blink = false;
-        child.visuals_mut().text_cursor.stroke = eframe::egui::Stroke::new(
-            metrics::EDITOR_CARET_WIDTH,
-            color(self.palette.editor.caret),
-        );
         let ime_id = id.with("ime-preview");
         let previous = ui
             .ctx()
@@ -335,6 +329,18 @@ impl Studio {
         let mut transient = None;
         let composition = previous.as_ref().map(|previous| &previous.document);
         let composing = preedit.unwrap_or(composition.is_some());
+        // Обычную каретку рисуем после окончательного выбора диапазона.
+        // Виджету оставляем его курсор только для настоящего IME preedit.
+        let native_cursor = &mut child.visuals_mut().text_cursor;
+        native_cursor.blink = false;
+        native_cursor.stroke = if composing {
+            eframe::egui::Stroke::new(
+                metrics::EDITOR_CARET_WIDTH,
+                color(self.palette.editor.caret),
+            )
+        } else {
+            eframe::egui::Stroke::NONE
+        };
         if enabled && active.reveal_caret {
             let y = ((active.caret.0.saturating_sub(1)) as f32 * metrics::EDITOR_LINE_HEIGHT
                 - rect.height() * 0.4)
@@ -531,6 +537,21 @@ impl Studio {
                 });
                 selection::replace_paint(ui, shapes, &edit, plain, range, fill, newline_width);
             }
+            let pointer_pressed = edit.response.is_pointer_button_down_on()
+                && ui.input(|input| {
+                    input
+                        .pointer
+                        .button_pressed(eframe::egui::PointerButton::Primary)
+                });
+            let ordinary_caret = has_focus && !composing;
+            caret::paint(
+                ui,
+                id,
+                &edit,
+                range.filter(|_| ordinary_caret).map(|range| range.primary),
+                active.reveal_caret || edit.response.changed() || pointer_pressed,
+                color(self.palette.editor.caret),
+            );
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
             for (index, row) in &mut labels {

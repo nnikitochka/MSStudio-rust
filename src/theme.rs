@@ -212,4 +212,6 @@ pub(crate) mod metrics {
     pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.
     pub const EDITOR_CARET_WIDTH: f32 = 2.;
+    // IU-262: штатная каретка без Full line height — ascent 14 + descent 4.
+    pub const EDITOR_CARET_HEIGHT: f32 = 18.;
 }

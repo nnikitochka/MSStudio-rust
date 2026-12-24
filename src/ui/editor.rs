@@ -26,6 +26,7 @@ use super::{
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 const PREVIEW_TEXT_INSET: f32 = 51.;
 
+mod caret;
 pub(super) mod editable;
 pub(super) mod image;
 pub(super) mod links;
