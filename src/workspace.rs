@@ -154,6 +154,7 @@ pub(crate) struct PreviewText {
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
     first_error: Option<SyntaxErrorPosition>,
+    syntax_format: Option<SyntaxFormat>,
 }
 
 impl PreviewText {
@@ -180,6 +181,7 @@ impl PreviewText {
             max_line_columns,
             analysis: None,
             first_error: None,
+            syntax_format: None,
         }
     }
 
@@ -206,6 +208,7 @@ impl PreviewText {
                         column,
                     }
                 });
+            document.syntax_format = Some(analysis.format());
             document.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
                 analysis,
                 &document.text,
@@ -232,10 +235,16 @@ impl PreviewText {
         }
     }
 
+    /// Формат не зависит от того, успела ли подсветка проанализировать правку.
+    pub(crate) fn syntax_format(&self) -> Option<SyntaxFormat> {
+        self.syntax_format
+    }
+
     /// Не обращается к парсерам. Каждый последовательный ввод переносит
     /// диапазоны с предыдущего снимка, включая уже временную подсветку.
     pub(crate) fn edited(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
+        document.syntax_format = self.syntax_format;
         document.analysis = self
             .highlight_analysis()
             .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))

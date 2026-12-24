@@ -971,3 +971,277 @@ fn ctrl_w_after_edit_uses_current_text_and_never_reorders_coalesced_edits() {
     };
     assert_eq!(&*document.text, "alpha: café-one-two\n");
 }
+
+fn keyboard_edit(editor: &mut Editor, events: Vec<Event>) -> FullOutput {
+    let (output, update) = editor.frame_with_update(true, true, true, events);
+    match update {
+        Some(EditorUpdate::Changed {
+            document, caret, ..
+        }) => {
+            editor.document.document = document;
+            editor.document.caret = caret;
+        }
+        Some(EditorUpdate::Rejected(_)) => panic!("исправная правка была отклонена"),
+        None => (),
+    }
+    output
+}
+
+#[test]
+fn editor_tab_indents_logical_lines_without_deleting_text() {
+    let source = "alpha: 1\nёж: 2\nlast: 3\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    let stop = "alpha: 1\nёж: 2\n".chars().count();
+    editor.position(0, stop);
+    keyboard_edit(&mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(
+        &*editor.document.document.text,
+        "  alpha: 1\n  ёж: 2\nlast: 3\n"
+    );
+    assert_eq!(editor.range().primary.index.0, 0);
+    assert_eq!(editor.range().secondary.index.0, stop + 4);
+    assert_eq!(editor.selected(), "  alpha: 1\n  ёж: 2\n");
+    keyboard_edit(&mut editor, vec![key(Key::Tab, Modifiers::SHIFT)]);
+    assert_eq!(&*editor.document.document.text, source);
+    assert_eq!(editor.range().primary.index.0, 0);
+    assert_eq!(editor.range().secondary.index.0, stop);
+}
+
+#[test]
+fn editor_edit_command_is_one_undo_step_and_redo_preserves_selection_direction() {
+    let mut editor = Editor::new("x: 🚀\ny: old\n");
+    editor.advance(vec![]);
+    editor.position(1, 5);
+    keyboard_edit(&mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(&*editor.document.document.text, "  x: 🚀\ny: old\n");
+    assert_eq!(editor.range().primary.index.0, 3);
+    assert_eq!(editor.range().secondary.index.0, 7);
+    keyboard_edit(
+        &mut editor,
+        vec![key(Key::Z, Modifiers::CTRL | Modifiers::COMMAND)],
+    );
+    assert_eq!(&*editor.document.document.text, "x: 🚀\ny: old\n");
+    assert_eq!(editor.range().primary.index.0, 1);
+    assert_eq!(editor.range().secondary.index.0, 5);
+    keyboard_edit(
+        &mut editor,
+        vec![key(
+            Key::Z,
+            Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
+        )],
+    );
+    assert_eq!(&*editor.document.document.text, "  x: 🚀\ny: old\n");
+}
+
+#[test]
+fn editor_shortcuts_keep_text_paste_and_navigation_in_input_order() {
+    let mut editor = Editor::new("");
+    editor.advance(vec![]);
+    keyboard_edit(
+        &mut editor,
+        vec![
+            key(Key::A, Modifiers::NONE),
+            Event::Text("a".to_owned()),
+            key(Key::Tab, Modifiers::NONE),
+            Event::Paste("🐈".to_owned()),
+            key(Key::ArrowLeft, Modifiers::NONE),
+            Event::Text("й".to_owned()),
+            key(Key::Enter, Modifiers::NONE),
+            Event::Text("z".to_owned()),
+        ],
+    );
+    assert_eq!(&*editor.document.document.text, "a й\nz🐈");
+}
+
+#[test]
+fn editor_line_shortcuts_copy_duplicate_move_and_delete() {
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    let mut editor = Editor::new("первый\nвторой\nтретий");
+    editor.advance(vec![]);
+    editor.position(2, 2);
+    let output = keyboard_edit(&mut editor, vec![Event::Copy]);
+    assert!(
+        output
+            .platform_output
+            .commands
+            .contains(&OutputCommand::CopyText("первый\n".into()))
+    );
+    keyboard_edit(&mut editor, vec![key(Key::D, mods)]);
+    assert_eq!(
+        &*editor.document.document.text,
+        "первый\nпервый\nвторой\nтретий"
+    );
+    assert_eq!(editor.range().primary.index.0, 9);
+    keyboard_edit(
+        &mut editor,
+        vec![key(Key::ArrowDown, Modifiers::SHIFT | Modifiers::ALT)],
+    );
+    assert_eq!(
+        &*editor.document.document.text,
+        "первый\nвторой\nпервый\nтретий"
+    );
+    assert_eq!(editor.range().primary.index.0, 16);
+    keyboard_edit(&mut editor, vec![key(Key::Y, mods)]);
+    assert_eq!(&*editor.document.document.text, "первый\nвторой\nтретий");
+    let output = keyboard_edit(&mut editor, vec![Event::Cut]);
+    assert!(
+        output
+            .platform_output
+            .commands
+            .contains(&OutputCommand::CopyText("третий\n".into()))
+    );
+    assert_eq!(&*editor.document.document.text, "первый\nвторой\n");
+}
+
+#[test]
+fn editor_edit_shortcuts_do_not_touch_frozen_read_only_or_ime_text() {
+    let mut editor = Editor::new("x: old\n");
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    editor.advance(vec![]);
+    editor.position(6, 3);
+    let shortcuts = [
+        key(Key::Tab, Modifiers::NONE),
+        key(Key::D, mods),
+        key(Key::Y, mods),
+    ];
+    let (_, frozen) = editor.frame_with_update(true, true, false, shortcuts.to_vec());
+    assert!(frozen.is_none(), "замороженный редактор изменил текст");
+    editor.document.editable = false;
+    let (_, read_only) = editor.frame_with_update(true, true, true, shortcuts.to_vec());
+    assert!(read_only.is_none(), "read-only изменил текст");
+    assert_eq!(editor.selected(), "old");
+    editor.document.editable = true;
+    let (_, ime) = editor.frame_with_update(
+        true,
+        true,
+        true,
+        vec![
+            Event::Ime(eframe::egui::ImeEvent::Preedit {
+                text: "中".into(),
+                active_range_chars: None,
+            }),
+            key(Key::Tab, Modifiers::NONE),
+        ],
+    );
+    match ime {
+        None => (),
+        Some(EditorUpdate::Changed { document, .. }) => panic!(
+            "незавершённый IME-ввод отправлен на диск: {:?}",
+            document.text
+        ),
+        Some(EditorUpdate::Rejected(_)) => panic!("незавершённый IME-ввод отклонён"),
+    }
+    assert_eq!(&*editor.document.document.text, "x: old\n");
+}
+
+#[test]
+fn editor_enter_matches_local_config_fixtures_and_preserves_literal_data() {
+    let cases = [
+        ("config.yml", "top:\n  - hello^", "top:\n  - hello\n  - ^"),
+        ("config.yml", "top:\n  - item1\n  - ^", "top:\n  - item1\n^"),
+        ("config.yml", "top:\n  - key:^", "top:\n  - key:\n      ^"),
+        ("config.yml", "top:\n  key: |^", "top:\n  key: |\n    ^"),
+        (
+            "config.yml",
+            "motd: &desc |\n  текст\n    - ^",
+            "motd: &desc |\n  текст\n    - \n    ^",
+        ),
+        (
+            "config.yml",
+            "motd: |\n  - hello^",
+            "motd: |\n  - hello\n  ^",
+        ),
+        (
+            "config.yml",
+            "motd: |\n  # fallback:^",
+            "motd: |\n  # fallback:\n  ^",
+        ),
+        (
+            "config.yml",
+            "motd: 'start\n  - ^end'",
+            "motd: 'start\n  - \n  ^end'",
+        ),
+        ("config.json", "{^}", "{\n  ^\n}"),
+        (
+            "config.json",
+            "  \"name\": \"x{^\"",
+            "  \"name\": \"x{\n  ^\"",
+        ),
+        (
+            "config.toml",
+            "[table]^\nitems = []",
+            "[table]\n^\nitems = []",
+        ),
+        ("config.toml", "items = [^", "items = [\n    ^"),
+        (
+            "config.toml",
+            "v = '''\n  data [^\n'''",
+            "v = '''\n  data [\n  ^\n'''",
+        ),
+        (
+            "config.properties",
+            "xxx.yyy=zz^ttt",
+            "xxx.yyy=zz\\\n  ^ttt",
+        ),
+        (
+            "config.properties",
+            "# co^mm\nxxx.yyy=zzzzzzz",
+            "# co\n# ^mm\nxxx.yyy=zzzzzzz",
+        ),
+        (
+            "config.properties",
+            "xxx.yyy=zzzzzzz\\^",
+            "xxx.yyy=zzzzzzz\\\n  ^",
+        ),
+        ("config.properties", "xxx.y^yy=zzttt", "xxx.y\n^yy=zzttt"),
+        (
+            "config.properties",
+            "xxx.yyy=zzzzzzz^",
+            "xxx.yyy=zzzzzzz\n^",
+        ),
+        ("config.conf", "a {^", "a {\n  ^"),
+        (
+            "config.conf",
+            "v = \"\"\"\n  data [^\n\"\"\"",
+            "v = \"\"\"\n  data [\n  ^\n\"\"\"",
+        ),
+    ];
+    for (path, before, after) in cases {
+        let (left, right) = before.split_once('^').expect("маркер каретки");
+        let (expected_left, expected_right) = after.split_once('^').expect("маркер каретки");
+        let mut editor = Editor::for_path(&format!("{left}{right}"), path);
+        editor.advance(vec![]);
+        editor.position(left.chars().count(), left.chars().count());
+        keyboard_edit(&mut editor, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(
+            &*editor.document.document.text,
+            format!("{expected_left}{expected_right}"),
+            "{path}: {before:?}"
+        );
+        assert_eq!(
+            editor.range().primary.index.0,
+            expected_left.chars().count(),
+            "{path}: {before:?}"
+        );
+    }
+}
+
+#[test]
+fn editor_pasted_newline_precedes_tab_and_divergent_edit_invalidates_redo() {
+    let mut editor = Editor::new("ab");
+    editor.advance(vec![]);
+    editor.position(1, 1);
+    keyboard_edit(
+        &mut editor,
+        vec![Event::Paste("\n".into()), key(Key::Tab, Modifiers::NONE)],
+    );
+    assert_eq!(&*editor.document.document.text, "a\n  b");
+    let cmd = Modifiers::CTRL | Modifiers::COMMAND;
+    keyboard_edit(&mut editor, vec![key(Key::Z, cmd)]);
+    assert_eq!(&*editor.document.document.text, "a\nb");
+    keyboard_edit(&mut editor, vec![key(Key::D, cmd)]);
+    assert_eq!(&*editor.document.document.text, "a\nb\nb");
+    keyboard_edit(&mut editor, vec![key(Key::Z, cmd | Modifiers::SHIFT)]);
+    assert_eq!(&*editor.document.document.text, "a\nb\nb");
+}

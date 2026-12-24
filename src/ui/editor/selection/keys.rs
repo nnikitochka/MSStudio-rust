@@ -53,7 +53,7 @@ fn ctrl_w(event: &Event) -> bool {
     matches!(*event, Event::Key { key: Key::W, pressed: true, modifiers, .. } if modifiers.ctrl)
 }
 
-fn command(event: &Event) -> Option<Command> {
+pub(in crate::ui::editor) fn command(event: &Event) -> Option<Command> {
     if ctrl_w(event)
         && let Event::Key { modifiers, .. } = event
     {

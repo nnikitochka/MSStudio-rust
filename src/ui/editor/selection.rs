@@ -45,11 +45,7 @@ pub(super) fn navigate(
                 navigated |= expand::step(document, &mut range, &mut trace, shrink);
                 scroll = 0.;
             }
-            keys::Command::Copy if !range.is_empty() => {
-                ui.ctx()
-                    .copy_text(range.slice_str(galley.text()).to_owned());
-            }
-            keys::Command::Copy => {}
+            keys::Command::Copy => super::editable::editing::copy(ui, galley.text(), range),
         }
     }
     expand::store(ui.ctx(), id, trace);

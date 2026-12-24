@@ -1,5 +1,7 @@
 //! TextEdit отвечает за системный ввод, IME, выделение и undo/redo.
 //! Изменённый текст передаётся модели, а не записывается из виджета.
+pub(super) mod editing;
+
 use std::borrow::Cow;
 
 use eframe::egui::epaint::text::CharIndex;
@@ -341,6 +343,15 @@ impl Studio {
         } else {
             None
         };
+        let editing_keys = if receives_input {
+            editing::take(
+                &child,
+                previous.is_none() && preedit.is_none(),
+                buffer.mutable,
+            )
+        } else {
+            editing::Commands::default()
+        };
         let keys = if enabled
             && (receives_input
                 || ui.input(|input| {
@@ -408,6 +419,44 @@ impl Studio {
         let output = scroll.show_island(&mut child, |content| {
             gutter.forward_wheel(ui, content);
             let ui = content;
+            let (changed, edited_caret) = if editing_keys.is_empty() {
+                (false, None)
+            } else {
+                editing::apply(
+                    ui,
+                    id,
+                    &mut state,
+                    &mut buffer,
+                    &active.document,
+                    editing_keys,
+                    |state, buffer, command| {
+                        let document = layout_snapshot(
+                            &active.document,
+                            composition,
+                            &mut transient,
+                            buffer.as_str(),
+                        );
+                        let job = editable_layout(document, &self.palette.editor);
+                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        selection::navigate(ui, id, state, &galley, document, &[command])
+                    },
+                )
+            };
+            let navigated = if keys.before.is_empty() {
+                edited_caret
+            } else {
+                // На смешанном вводе навигация работает уже с изменённым снимком.
+                let document = layout_snapshot(
+                    &active.document,
+                    composition,
+                    &mut transient,
+                    buffer.as_str(),
+                );
+                let job = editable_layout(document, &self.palette.editor);
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                selection::navigate(ui, id, &mut state, &galley, document, &keys.before)
+                    .or(edited_caret)
+            };
             let mut plain_galley = None;
             let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
                 let document = layout_snapshot(
@@ -420,12 +469,6 @@ impl Studio {
                 let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                 plain_galley = Some(galley.clone());
                 galley
-            };
-            let navigated = if keys.before.is_empty() {
-                None
-            } else {
-                let galley = layouter(ui, &buffer, rect.width());
-                selection::navigate(ui, id, &mut state, &galley, &active.document, &keys.before)
             };
             let current_line = ui.painter().add(Shape::Noop);
             let shapes = selection::paint_start(ui);
@@ -454,6 +497,9 @@ impl Studio {
                 .show(ui);
             if !composing {
                 ui.visuals_mut().selection.bg_fill = native_fill;
+            }
+            if changed {
+                edit.response.mark_changed();
             }
             let clear_anchor = edit.response.changed()
                 || composing
@@ -757,10 +803,21 @@ impl Studio {
             ui.ctx().data_mut(|data| data.remove::<Composition>(ime_id));
             return Some(EditorUpdate::Rejected(reason));
         }
-        if enabled
-            && edit.response.has_focus()
-            && (preedit == Some(true) || previous.is_some() && preedit.is_none())
-        {
+        if enabled && (preedit == Some(true) || previous.is_some() && preedit.is_none()) {
+            // Tab и переключение фокуса могут совпасть с preedit в одном кадре.
+            // Нельзя считать потерю фокуса подтверждением временного текста.
+            if !edit.response.has_focus() {
+                ui.ctx().data_mut(|data| data.remove::<Composition>(ime_id));
+                if let Some(restore) = previous
+                    .as_ref()
+                    .map(|old| old.committed_state.clone())
+                    .or(composition_restore)
+                {
+                    restore.store(ui.ctx(), id);
+                }
+                ui.ctx().request_repaint();
+                return None;
+            }
             // Незавершённый IME-ввод никогда не отправляется в автосохранение.
             if matches!(buffer.text, Cow::Owned(_)) {
                 let document = layout_snapshot(
