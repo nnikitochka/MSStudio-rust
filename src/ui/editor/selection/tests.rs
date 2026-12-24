@@ -1247,3 +1247,171 @@ fn editor_pasted_newline_precedes_tab_and_divergent_edit_invalidates_redo() {
 }
 
 mod gutter;
+
+#[test]
+fn editor_comment_toggles_mixed_selected_lines_reversibly() {
+    let source = "  path: café\n#old\n\nlast: 2\n";
+    for path in ["test.yml", "test.toml", "test.properties", "test.conf"] {
+        let mut editor = Editor::for_path(source, path);
+        editor.advance(vec![]);
+        let before = "  path: café\n#old\n\n".chars().count();
+        let after = "#  path: café\n##old\n#\n".chars().count();
+        let command = key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND);
+        editor.position(0, before);
+        keyboard_edit(&mut editor, vec![command.clone()]);
+        assert_eq!(
+            &*editor.document.document.text, "#  path: café\n##old\n#\nlast: 2\n",
+            "{path}"
+        );
+        assert_eq!(editor.range().primary.index.0, 0);
+        assert_eq!(editor.range().secondary.index.0, after);
+        // Самостоятельная проекция ещё не содержит токенов нового комментария.
+        assert!(editor.document.document.analysis().is_none());
+        keyboard_edit(&mut editor, vec![command]);
+        assert_eq!(&*editor.document.document.text, source, "{path}");
+        assert_eq!(editor.range().primary.index.0, 0);
+        assert_eq!(editor.range().secondary.index.0, before);
+        keyboard_edit(
+            &mut editor,
+            vec![key(Key::Z, Modifiers::CTRL | Modifiers::COMMAND)],
+        );
+        assert_eq!(
+            &*editor.document.document.text,
+            "#  path: café\n##old\n#\nlast: 2\n"
+        );
+        keyboard_edit(
+            &mut editor,
+            vec![key(
+                Key::Z,
+                Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
+            )],
+        );
+        assert_eq!(&*editor.document.document.text, source);
+    }
+}
+
+#[test]
+fn editor_comment_uses_local_idea_prefixes_and_caret_rules() {
+    let cases = [
+        (
+            "config.properties",
+            "aa=bb\n^cc=dd\nvv=dd",
+            "aa=bb\n#cc=dd\n^vv=dd",
+        ),
+        (
+            "config.properties",
+            "aa=bb\n^#cc=dd\nvv=dd",
+            "aa=bb\ncc=dd\n^vv=dd",
+        ),
+        ("config.properties", "! ^a comment", " ^a comment"),
+        (
+            "config.properties",
+            "#comment\\\n^key=x",
+            "#comment\\\n#^key=x",
+        ),
+        (
+            "config.yml",
+            "  ^path: ok\nsecond: x",
+            "#  path: ok\nse^cond: x",
+        ),
+        ("config.yml", "^", "#^"),
+        ("config.yml", "a: 1\n  ^", "a: 1\n#  ^"),
+        ("config.toml", "a=1\n^b=42", "a=1\n#^b=42"),
+        ("config.conf", "  ^// enabled: true", "  ^ enabled: true"),
+    ];
+    for (path, before, after) in cases {
+        let (left, right) = before.split_once('^').expect("маркер каретки");
+        let (expected_left, expected_right) = after.split_once('^').expect("маркер каретки");
+        let mut editor = Editor::for_path(&format!("{left}{right}"), path);
+        editor.advance(vec![]);
+        editor.position(left.chars().count(), left.chars().count());
+        keyboard_edit(
+            &mut editor,
+            vec![key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND)],
+        );
+        assert_eq!(
+            &*editor.document.document.text,
+            format!("{expected_left}{expected_right}"),
+            "{path}: {before:?}"
+        );
+        assert_eq!(
+            editor.range().primary.index.0,
+            expected_left.chars().count(),
+            "{path}: {before:?}"
+        );
+    }
+}
+
+#[test]
+fn editor_comment_leaves_literal_continuations_and_strict_json_unchanged() {
+    let cases = [
+        ("test.yml", "root: |\n  текст\n    #literal\nend: 1"),
+        ("test.yml", "root: &tag >-\n  #literal\nend: 1"),
+        ("test.yml", "root: 'long\n  #literal'\nend: 1"),
+        ("test.yml", "x: [a,'line\n  #literal']"),
+        ("test.yml", "x: {\"key\":\"line\n  #literal\"}"),
+        ("test.yml", "x: [abc:#foo,\"line\n  #literal\"]"),
+        ("test.toml", "v = '''\n  #literal\n'''\nend = 1"),
+        ("test.toml", "v = \"\"\"\n  #literal\n\"\"\"\nend = 1"),
+        ("test.conf", "v = \"\"\"\n  //literal\n\"\"\"\nend = 1"),
+        ("test.properties", "key=foo\\\n  #literal\nend=1"),
+        ("test.properties", "key=foo\\\n  !literal\nend=1"),
+        ("test.json", "{ \"a\": 1 }"),
+        ("test.txt", "#plain text"),
+    ];
+    for (path, source) in cases {
+        let mut editor = Editor::for_path(source, path);
+        editor.advance(vec![]);
+        editor.position(source.chars().count(), 0);
+        let command = key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND);
+        editor.advance(vec![command.clone()]);
+        assert_eq!(&*editor.document.document.text, source, "{path}");
+        // Повтор на проекции не имеет права считать префикс доказанным токеном.
+        editor.document.document = editor.document.document.edited(source.into());
+        let index = source
+            .find("literal")
+            .map_or(0, |index| source[..index].chars().count());
+        editor.position(index, index);
+        editor.advance(vec![command]);
+        assert_eq!(&*editor.document.document.text, source, "{path}");
+    }
+}
+
+#[test]
+fn editor_comment_respects_read_only_and_frozen_editor() {
+    let mut editor = Editor::new("x: old\n");
+    editor.advance(vec![]);
+    editor.position(6, 3);
+    let command = key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND);
+    editor.frame(true, true, false, vec![command.clone()]);
+    editor.document.editable = false;
+    editor.advance(vec![command]);
+    assert_eq!(editor.selected(), "old");
+}
+
+#[test]
+fn editor_comment_handles_selected_trailing_blank_and_yaml_plain_apostrophe() {
+    let source = "#a=b\n\n";
+    let mut editor = Editor::for_path(source, "test.properties");
+    editor.advance(vec![]);
+    editor.position(source.chars().count(), 0);
+    keyboard_edit(
+        &mut editor,
+        vec![key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND)],
+    );
+    assert_eq!(&*editor.document.document.text, "a=b\n\n");
+
+    let source = "motd: Thanks 'friend\nnext: ok\n";
+    let mut editor = Editor::new(source);
+    editor.advance(vec![]);
+    let start = "motd: Thanks 'friend\n".chars().count();
+    editor.position(start, start);
+    keyboard_edit(
+        &mut editor,
+        vec![key(Key::Slash, Modifiers::CTRL | Modifiers::COMMAND)],
+    );
+    assert_eq!(
+        &*editor.document.document.text,
+        "motd: Thanks 'friend\n#next: ok\n"
+    );
+}

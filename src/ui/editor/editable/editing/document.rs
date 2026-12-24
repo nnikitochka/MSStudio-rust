@@ -1,8 +1,9 @@
 //! Операции над логическими строками, независимые от UI и синтаксического дерева.
 use std::ops::Range;
 
-use crate::workspace::SyntaxFormat;
+use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 
+mod comment;
 mod enter;
 
 /// Позиции в UTF-8. Активный край не теряется при обратном выделении.
@@ -57,6 +58,7 @@ pub(super) enum Operation {
     Enter,
     Duplicate,
     DeleteLine,
+    ToggleComment,
     MoveLine { down: bool },
     Cut,
 }
@@ -68,6 +70,7 @@ impl Operation {
         selection: Selection,
         format: Option<SyntaxFormat>,
         yaml_marker: bool,
+        analysis: Option<&SyntaxAnalysis>,
     ) -> Option<Edit> {
         let width = match format {
             Some(SyntaxFormat::Yaml | SyntaxFormat::Json | SyntaxFormat::Hocon) => 2,
@@ -88,6 +91,7 @@ impl Operation {
             Self::Indent | Self::Unindent => {
                 indent_lines(text, selection, width, self == Self::Indent)
             }
+            Self::ToggleComment => comment::toggle(text, selection, format, analysis),
             Self::Enter => Some(enter::edit(text, range, format, width, yaml_marker)),
             Self::Duplicate => Some(duplicate(text, selection)),
             Self::DeleteLine | Self::Cut => {

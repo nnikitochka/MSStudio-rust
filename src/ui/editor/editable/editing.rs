@@ -54,6 +54,9 @@ fn operation(event: &Event, os: OperatingSystem) -> Option<Operation> {
             Operation::Indent
         }),
         Key::Enter if m.is_none() => Some(Operation::Enter),
+        Key::Slash if os != OperatingSystem::Mac && m.ctrl && !(m.alt || m.shift || m.mac_cmd) => {
+            Some(Operation::ToggleComment)
+        }
         Key::D if os != OperatingSystem::Mac && m.ctrl && !(m.alt || m.shift || m.mac_cmd) => {
             Some(Operation::Duplicate)
         }
@@ -293,7 +296,13 @@ pub(super) fn apply(
                 let yaml_marker = operation == Operation::Enter
                     && format == Some(SyntaxFormat::Yaml)
                     && yaml_sequence_marker(document, old_text, selected.sorted().start);
-                operation.edit(old_text, selected, format, yaml_marker)
+                let analysis =
+                    if operation == Operation::ToggleComment && old_text == &*document.text {
+                        document.analysis()
+                    } else {
+                        None
+                    };
+                operation.edit(old_text, selected, format, yaml_marker, analysis)
             }
             Command::Replace(edit) => Some(edit),
             Command::Insert(text) => {
