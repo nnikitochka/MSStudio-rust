@@ -5,6 +5,7 @@ use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 
 mod comment;
 mod enter;
+pub(super) mod lexical;
 
 /// Позиции в UTF-8. Активный край не теряется при обратном выделении.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

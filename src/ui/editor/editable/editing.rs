@@ -1,6 +1,7 @@
 //! Небольшой адаптер IDEA-команд к нативному TextEdit. Обычный ввод,
 //! IME, мышь, undo/redo и доступность остаются в штатном виджете.
 mod document;
+pub(super) mod pairs;
 
 use eframe::egui::{
     Event, Id, Key, TextBuffer, Ui,
@@ -30,6 +31,8 @@ impl Commands {
 enum Command {
     Operation(Operation),
     Insert(String),
+    Type(String),
+    Delete { backwards: bool },
     Replace(Edit),
     Undo { redo: bool },
     Copy,
@@ -132,7 +135,8 @@ fn harmless(event: &Event, os: OperatingSystem) -> bool {
             // Символьная клавиша здесь лишь уведомление, фактический символ
             // winit передаёт отдельным Event::Text.
             blocked(event, os)
-                || key.name().chars().count() == 1
+                || (key.symbol_or_name().chars().count() == 1
+                    || matches!(key, Key::Space | Key::Quote))
                     && (!modifiers.command || matches!(key, Key::C | Key::X | Key::V))
         }
         Event::Ime(_)
@@ -145,13 +149,39 @@ fn harmless(event: &Event, os: OperatingSystem) -> bool {
 
 /// Забираем только префикс перед первой нативной операцией, порядок которой
 /// нельзя воспроизвести без дублирования TextEdit. Остаток остаётся виджету.
-pub(super) fn take(ui: &Ui, allow: bool, mutable: bool) -> Commands {
+pub(super) fn take(
+    ui: &Ui,
+    allow: bool,
+    mutable: bool,
+    format: Option<SyntaxFormat>,
+    has_pairs: bool,
+) -> Commands {
     let os = ui.ctx().os();
+    let deletion = |event: &Event| match *event {
+        Event::Key {
+            key: Key::Backspace,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.is_none() => Some(true),
+        Event::Key {
+            key: Key::Delete,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.is_none() => Some(false),
+        _ => None,
+    };
+    let typed_pair =
+        |event: &Event| matches!(event, Event::Text(text) if pairs::trigger(text, format));
     let command = |event: &Event| {
         if let Some(command) = copy_or_cut(event, mutable) {
             return Some(command);
         }
         if mutable {
+            if let Some(backwards) = deletion(event) {
+                return Some(Command::Delete { backwards });
+            }
             if let Some(operation) = operation(event, os) {
                 return Some(Command::Operation(operation));
             }
@@ -163,18 +193,23 @@ pub(super) fn take(ui: &Ui, allow: bool, mutable: bool) -> Commands {
                     return Some(Command::Insert(text.clone()));
                 }
                 Event::Text(text) if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r") => {
-                    return Some(Command::Insert(text.clone()));
+                    return Some(Command::Type(text.clone()));
                 }
                 _ => {}
             }
         }
         selection::keys::command(event).map(Command::Navigate)
     };
-    let custom = |event: &Event| {
-        mutable && (operation(event, os).is_some() || history(event).is_some())
-            || copy_or_cut(event, mutable).is_some()
-    };
     ui.ctx().input_mut(|input| {
+        let pair_frame = has_pairs || input.events.iter().any(typed_pair);
+        let custom = |event: &Event| {
+            mutable
+                && (operation(event, os).is_some()
+                    || history(event).is_some()
+                    || typed_pair(event)
+                    || pair_frame && deletion(event) == Some(true))
+                || copy_or_cut(event, mutable).is_some()
+        };
         let stable =
             allow && input.focused && !input.pointer.any_down() && !input.pointer.any_released();
         let mut end = 0;
@@ -247,10 +282,19 @@ pub(super) fn apply(
     let mut navigated = None;
     for command in commands.0 {
         let old_range = state.cursor.char_range().unwrap_or_default();
-        let old_text = buffer.as_str();
+        let old_text = buffer.text.as_ref();
+        let mut generated = None;
         let edit = match command {
             Command::Navigate(nav) => {
                 navigated = navigate(state, buffer, nav).or(navigated);
+                if let Some(range) = state.cursor.char_range() {
+                    let selection = byte_selection(buffer.text.as_ref(), range);
+                    buffer.pairs.retain_selection(
+                        buffer.text.as_ref(),
+                        selection.head,
+                        selection.anchor,
+                    );
+                }
                 continue;
             }
             Command::Copy => {
@@ -279,6 +323,7 @@ pub(super) fn apply(
                 };
                 if let Some((range, text)) = entry {
                     changed |= text != current.1;
+                    buffer.pairs.clear();
                     buffer.text = std::borrow::Cow::Owned(text);
                     state.cursor.set_char_range(Some(range));
                     navigated = Some((range.primary, 0.));
@@ -305,7 +350,34 @@ pub(super) fn apply(
                 operation.edit(old_text, selected, format, yaml_marker, analysis)
             }
             Command::Replace(edit) => Some(edit),
-            Command::Insert(text) => {
+            Command::Delete { backwards } => {
+                let selection = byte_selection(old_text, old_range);
+                if backwards {
+                    buffer
+                        .pairs
+                        .backspace(old_text, selection, document.syntax_format())
+                } else {
+                    let mut range = selection.sorted();
+                    if range.is_empty() {
+                        range.end += old_text[range.end..]
+                            .chars()
+                            .next()
+                            .map_or(0, char::len_utf8);
+                    }
+                    (!range.is_empty()).then(|| Edit::replace(range, String::new()))
+                }
+            }
+            Command::Type(text) if pairs::trigger(&text, document.syntax_format()) => {
+                let typed = buffer.pairs.type_text(
+                    old_text,
+                    byte_selection(old_text, old_range),
+                    text,
+                    document,
+                );
+                generated = typed.generated;
+                Some(typed.edit)
+            }
+            Command::Type(text) | Command::Insert(text) => {
                 let text = if text.contains('\r') {
                     text.replace("\r\n", "\n").replace('\r', "\n")
                 } else {
@@ -318,6 +390,15 @@ pub(super) fn apply(
             }
         };
         let Some(edit) = edit else { continue };
+        if edit.range.is_empty() && edit.text.is_empty() {
+            // Overtype — только каретка, без копирования документа и undo.
+            let new_range = cursor_range(old_text, edit.selection);
+            state.cursor.set_char_range(Some(new_range));
+            navigated = Some((new_range.primary, 0.));
+            ui.ctx()
+                .data_mut(|data| selection::expand::release(data, id));
+            continue;
+        }
         let before = old_text.to_owned();
         let Some(new_range) = replace(buffer, edit) else {
             break;
@@ -325,6 +406,9 @@ pub(super) fn apply(
         let undoer = undo.get_or_insert_with(|| state.undoer());
         if before != buffer.as_str() {
             changed = true;
+            if let Some(pair) = generated {
+                buffer.pairs.register(pair);
+            }
             undoer.add_undo(&(old_range, before));
             let newest = (new_range, buffer.as_str().to_owned());
             // feed_state забывает redo при смене ветки; add_undo этого не делает.
@@ -332,6 +416,10 @@ pub(super) fn apply(
             undoer.add_undo(&newest);
         }
         state.cursor.set_char_range(Some(new_range));
+        let selection = byte_selection(buffer.text.as_ref(), new_range);
+        buffer
+            .pairs
+            .retain_selection(buffer.text.as_ref(), selection.head, selection.anchor);
         navigated = Some((new_range.primary, 0.));
         ui.ctx()
             .data_mut(|data| selection::expand::release(data, id));
@@ -405,6 +493,7 @@ fn replace(buffer: &mut EditorBuffer<'_>, edit: Edit) -> Option<CCursorRange> {
         buffer.rejected = Some(Label::EditorDocumentLimit);
         return None;
     }
+    buffer.pairs.edited(edit.range.clone(), edit.text.len());
     buffer.text.to_mut().replace_range(edit.range, &edit.text);
     Some(cursor_range(buffer.as_str(), edit.selection))
 }

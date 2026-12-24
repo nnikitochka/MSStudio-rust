@@ -1,5 +1,6 @@
 //! Ctrl+/ следует обычному line-comment действию IDEA, не редактируя
 //! строки, входящие в многострочные значения.
+use super::lexical::{LiteralGuard, marker};
 use super::{Edit, Range, Selection, line_end, line_range, line_start};
 use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 use msstudio::{
@@ -138,23 +139,6 @@ pub(super) fn toggle(
     })
 }
 
-fn marker(format: SyntaxFormat, row: &str) -> Option<(usize, usize)> {
-    let start = row
-        .bytes()
-        .take_while(|&b| {
-            matches!(b, b' ' | b'\t') || format == SyntaxFormat::Properties && b == 0x0c
-        })
-        .count();
-    let content = &row[start..];
-    if content.starts_with('#') || format == SyntaxFormat::Properties && content.starts_with('!') {
-        Some((start, 1))
-    } else if format == SyntaxFormat::Hocon && content.starts_with("//") {
-        Some((start, 2))
-    } else {
-        None
-    }
-}
-
 // Актуальный анализ дополнительно подтверждает, что это синтаксический
 // комментарий, а не случайные '#' или '!' внутри значения.
 fn real_comment(analysis: Option<&SyntaxAnalysis>, at: usize, len: usize) -> bool {
@@ -192,137 +176,6 @@ fn multiline_span(analysis: Option<&SyntaxAnalysis>, source: &str, lines: &Range
         Some(SyntaxAnalysis::Toml(doc)) => contains!(doc, T::String | T::Key),
         Some(SyntaxAnalysis::Hocon(doc)) => contains!(doc, H::String | H::Key),
         _ => false,
-    }
-}
-
-/// Консервативная однопроходная проверка физического ряда, в том числе
-/// пока worker ещё не обновил синтаксические токены после обычного ввода.
-struct LiteralGuard {
-    format: SyntaxFormat,
-    quote: Option<Quote>,
-    yaml_block: Option<usize>,
-    continued_property: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Quote {
-    byte: u8,
-    triple: bool,
-}
-
-impl LiteralGuard {
-    fn new(format: SyntaxFormat) -> Self {
-        Self {
-            format,
-            quote: None,
-            yaml_block: None,
-            continued_property: false,
-        }
-    }
-
-    fn observe(&mut self, line: &str) -> bool {
-        if self.format == SyntaxFormat::Properties {
-            let before = self.continued_property;
-            let comment = !before && marker(self.format, line).is_some();
-            self.continued_property =
-                !comment && line.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 1;
-            return before || self.continued_property;
-        }
-        let indent = super::indent_bytes(line);
-        if let Some(header_indent) = self.yaml_block {
-            if line.trim().is_empty() || indent > header_indent {
-                return true;
-            }
-            self.yaml_block = None;
-        }
-        let before = self.quote.is_some();
-        let bytes = line.as_bytes();
-        let yaml = self.format == SyntaxFormat::Yaml;
-        let mut i = 0;
-        let mut node_start = true;
-        while i < bytes.len() {
-            let byte = bytes[i];
-            if let Some(quote) = self.quote {
-                if byte == b'\\'
-                    && quote.byte == b'"'
-                    && !(quote.triple && self.format == SyntaxFormat::Hocon)
-                {
-                    i += 2;
-                    continue;
-                }
-                if byte == quote.byte {
-                    if quote.triple {
-                        let count = bytes[i..].iter().take_while(|&&next| next == byte).count();
-                        if count >= 3 {
-                            self.quote = None;
-                        }
-                        i += count;
-                        continue;
-                    }
-                    if yaml && byte == b'\'' && bytes.get(i + 1) == Some(&byte) {
-                        i += 2;
-                        continue;
-                    }
-                    self.quote = None;
-                    node_start = false;
-                }
-                i += 1;
-                continue;
-            }
-            let token_start =
-                i == 0 || bytes[i - 1].is_ascii_whitespace() || b":,?[-{".contains(&bytes[i - 1]);
-            if (byte == b'#' && (!yaml || i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                || (self.format == SyntaxFormat::Hocon && bytes[i..].starts_with(b"//"))
-            {
-                break;
-            }
-            if (byte == b'"' || byte == b'\'' && self.format != SyntaxFormat::Hocon)
-                && (!yaml || node_start)
-            {
-                let triple = !yaml && bytes[i..].starts_with(&[byte; 3]);
-                self.quote = Some(Quote { byte, triple });
-                i += if triple { 3 } else { 1 };
-                continue;
-            }
-            // Допускаем anchors/tags перед индикатором. Непонятный случай
-            // считаем литеральным, а не превращаем случайно часть строки в код.
-            if yaml && token_start && matches!(byte, b'|' | b'>') {
-                let suffix = &bytes[i + 1..];
-                let end = suffix
-                    .iter()
-                    .position(|byte| byte.is_ascii_whitespace())
-                    .unwrap_or(suffix.len());
-                if suffix[..end]
-                    .iter()
-                    .all(|byte| matches!(byte, b'+' | b'-' | b'1'..=b'9'))
-                {
-                    let tail = &line[i + 1 + end..];
-                    if tail.trim().is_empty() || tail.trim_start().starts_with('#') {
-                        self.yaml_block = Some(indent);
-                        return true;
-                    }
-                }
-            }
-            if yaml && !byte.is_ascii_whitespace() {
-                if node_start && matches!(byte, b'&' | b'!') {
-                    // Anchor/tag — префикс узла, разрешает затем quoted scalar.
-                    i += 1;
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                let boundary = bytes
-                    .get(i + 1)
-                    .is_none_or(|byte| byte.is_ascii_whitespace());
-                // В flow-коллекциях пробелы между ключом, запятой и
-                // quoted scalar необязательны. Не пропускаем такой literal.
-                node_start = matches!(byte, b'[' | b'{' | b',' | b':')
-                    || node_start && matches!(byte, b'-' | b'?') && boundary;
-            }
-            i += 1;
-        }
-        before || self.quote.is_some()
     }
 }
 

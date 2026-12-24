@@ -1416,3 +1416,285 @@ fn editor_comment_handles_selected_trailing_blank_and_yaml_plain_apostrophe() {
         "motd: Thanks 'friend\n#next: ok\n"
     );
 }
+
+fn pair_text(editor: &mut Editor, text: &str) {
+    keyboard_edit(editor, vec![Event::Text(text.into())]);
+}
+
+#[test]
+fn editor_generated_pairs_close_and_overtype_without_file_change() {
+    for (path, old, left, right) in [
+        ("config.yml", "root: ", "[", "]"),
+        ("config.yml", "root: ", "'", "'"),
+        ("config.yml", "root: ", "\"", "\""),
+        ("config.toml", "root = ", "{", "}"),
+        ("config.toml", "root = ", "'", "'"),
+        ("config.json", "", "{", "}"),
+        ("config.json", "{\"root\": ", "\"", "\""),
+        ("config.conf", "root = ", "[", "]"),
+        ("config.conf", "root = ", "\"", "\""),
+    ] {
+        let mut editor = Editor::for_path(old, path);
+        editor.advance(vec![]);
+        editor.position(old.chars().count(), old.chars().count());
+        pair_text(&mut editor, left);
+        let expected = format!("{old}{left}{right}");
+        assert_eq!(&*editor.document.document.text, expected, "{path}");
+        assert_eq!(editor.range().primary.index.0, old.chars().count() + 1);
+        editor.advance(vec![Event::Text(right.into())]);
+        assert_eq!(editor.range().primary.index.0, old.chars().count() + 2);
+    }
+}
+
+#[test]
+fn editor_pairs_track_native_unicode_paste_and_nested_rapid_input() {
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    keyboard_edit(
+        &mut editor,
+        vec![
+            Event::Text("[".into()),
+            Event::Text("{".into()),
+            Event::Text("}".into()),
+            Event::Text("]".into()),
+        ],
+    );
+    assert_eq!(&*editor.document.document.text, "[{}]");
+    assert_eq!(editor.range().primary.index.0, 4);
+    let mut editor = Editor::for_path("root: ", "config.yml");
+    editor.advance(vec![]);
+    editor.position(6, 6);
+    pair_text(&mut editor, "\"");
+    pair_text(&mut editor, "ёж");
+    keyboard_edit(&mut editor, vec![Event::Paste("🐈".into())]);
+    assert_eq!(&*editor.document.document.text, "root: \"ёж🐈\"");
+    editor.advance(vec![Event::Text("\"".into())]);
+    assert_eq!(editor.range().primary.index.0, 11);
+}
+
+#[test]
+fn editor_backspace_removes_only_generated_empty_pairs() {
+    let backspace = key(Key::Backspace, Modifiers::NONE);
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    keyboard_edit(
+        &mut editor,
+        vec![Event::Text("{".into()), Event::Text("{".into())],
+    );
+    assert_eq!(&*editor.document.document.text, "{{}}");
+    keyboard_edit(&mut editor, vec![backspace.clone()]);
+    assert_eq!(&*editor.document.document.text, "{}");
+    keyboard_edit(&mut editor, vec![backspace.clone()]);
+    assert_eq!(&*editor.document.document.text, "");
+    for stored in ["{}", "[]", "\"\""] {
+        let mut editor = Editor::for_path(stored, "config.json");
+        editor.advance(vec![]);
+        editor.position(1, 1);
+        keyboard_edit(&mut editor, vec![backspace.clone()]);
+        assert_eq!(&*editor.document.document.text, &stored[1..], "{stored}");
+    }
+    let mut editor = Editor::for_path("[]", "config.json");
+    editor.advance(vec![]);
+    editor.position(1, 1);
+    pair_text(&mut editor, "]");
+    assert_eq!(&*editor.document.document.text, "[]]");
+}
+
+#[test]
+fn editor_pairs_escape_quote_and_balance_inner_content() {
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    pair_text(&mut editor, "\"");
+    pair_text(&mut editor, "\\");
+    pair_text(&mut editor, "\"");
+    assert_eq!(&*editor.document.document.text, "\"\\\"\"");
+    editor.advance(vec![Event::Text("\"".into())]);
+    assert_eq!(editor.range().primary.index.0, 4);
+
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    pair_text(&mut editor, "[");
+    keyboard_edit(&mut editor, vec![Event::Paste("[".into())]);
+    pair_text(&mut editor, "]");
+    assert_eq!(&*editor.document.document.text, "[[]]");
+    editor.advance(vec![Event::Text("]".into())]);
+    assert_eq!(editor.range().primary.index.0, 4);
+}
+
+#[test]
+fn editor_pairs_preserve_reverse_unicode_surround_selection() {
+    for (source, end) in [("root: café", 10), ("root: 'café'", 12)] {
+        let mut editor = Editor::new(source);
+        editor.advance(vec![]);
+        editor.position(6, end);
+        pair_text(&mut editor, "\"");
+        assert_eq!(&*editor.document.document.text, "root: \"café\"");
+        assert_eq!(editor.selected(), "café");
+        assert_eq!(editor.range().primary.index.0, 7);
+        assert_eq!(editor.range().secondary.index.0, 11);
+    }
+}
+
+#[test]
+fn editor_pairs_do_not_autocomplete_literal_comments_or_unsupported_formats() {
+    for (path, before, input, after) in [
+        ("config.yml", "motd: hello ^", "[", "motd: hello [^"),
+        (
+            "config.yml",
+            "title: Hello\n  ^world",
+            "{",
+            "title: Hello\n  {^world",
+        ),
+        ("config.yml", "motd: https:^", "[", "motd: https:[^"),
+        (
+            "config.yml",
+            "motd: |\n  текст ^",
+            "\"",
+            "motd: |\n  текст \"^",
+        ),
+        ("config.yml", "root: ^\"", "\"", "root: \"^\""),
+        (
+            "config.yml",
+            "x: [abc:#foo,\"line\n  #literal^\"]",
+            "[",
+            "x: [abc:#foo,\"line\n  #literal[^\"]",
+        ),
+        ("config.yml", "# comment ^", "{", "# comment {^"),
+        (
+            "config.toml",
+            "v = '''\n  literal ^\n'''",
+            "{",
+            "v = '''\n  literal {^\n'''",
+        ),
+        ("config.toml", "v = \"\"^", "\"", "v = \"\"\"^"),
+        (
+            "config.json",
+            "{\"name\":\"literal ^\"}",
+            "[",
+            "{\"name\":\"literal [^\"}",
+        ),
+        ("config.json", "^", "'", "'^"),
+        (
+            "config.conf",
+            "root = \"\"\"\n  literal ^\n\"\"\"",
+            "[",
+            "root = \"\"\"\n  literal [^\n\"\"\"",
+        ),
+        ("config.conf", "root = $^", "{", "root = ${^"),
+        ("config.properties", "root=^", "[", "root=[^"),
+        ("plain.txt", "^", "{", "{^"),
+    ] {
+        let (left, right) = before.split_once('^').expect("маркер");
+        let (expected_left, expected_right) = after.split_once('^').expect("маркер");
+        let source = format!("{left}{right}");
+        for projected in [false, true] {
+            let mut editor = Editor::for_path(&source, path);
+            if projected {
+                editor.document.document = editor.document.document.edited(source.clone().into());
+            }
+            editor.advance(vec![]);
+            editor.position(left.chars().count(), left.chars().count());
+            pair_text(&mut editor, input);
+            assert_eq!(
+                &*editor.document.document.text,
+                format!("{expected_left}{expected_right}"),
+                "{path}: {before:?} projected={projected}"
+            );
+            assert_eq!(
+                editor.range().primary.index.0,
+                expected_left.chars().count(),
+                "{path}: {before:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn editor_pair_provenance_clears_on_navigation_undo_and_external_snapshot() {
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    pair_text(&mut editor, "[");
+    editor.advance(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    editor.advance(vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+    keyboard_edit(&mut editor, vec![key(Key::Backspace, Modifiers::NONE)]);
+    assert_eq!(&*editor.document.document.text, "]");
+
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    pair_text(&mut editor, "[");
+    let cmd = Modifiers::CTRL | Modifiers::COMMAND;
+    keyboard_edit(&mut editor, vec![key(Key::Z, cmd)]);
+    assert_eq!(&*editor.document.document.text, "");
+    keyboard_edit(&mut editor, vec![key(Key::Z, cmd | Modifiers::SHIFT)]);
+    assert_eq!(&*editor.document.document.text, "[]");
+    pair_text(&mut editor, "]");
+    assert_eq!(&*editor.document.document.text, "[]]");
+
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    pair_text(&mut editor, "[");
+    editor.document.document =
+        PreviewText::for_path("[1]".into(), std::path::Path::new("config.json"));
+    editor.position(2, 2);
+    pair_text(&mut editor, "]");
+    assert_eq!(&*editor.document.document.text, "[1]]");
+}
+
+#[test]
+fn editor_pair_rules_are_inactive_in_paste_ime_viewer_and_modal() {
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    keyboard_edit(&mut editor, vec![Event::Paste("[".into())]);
+    assert_eq!(&*editor.document.document.text, "[");
+    keyboard_edit(&mut editor, vec![Event::Paste("{}".into())]);
+    assert_eq!(&*editor.document.document.text, "[{}");
+    editor.frame(true, true, false, vec![Event::Text("[".into())]);
+    editor.document.editable = false;
+    editor.advance(vec![Event::Text("[".into())]);
+    assert_eq!(&*editor.document.document.text, "[{}");
+    editor.document.editable = true;
+    editor.frame(
+        true,
+        true,
+        true,
+        vec![Event::Ime(eframe::egui::ImeEvent::Preedit {
+            text: "{".into(),
+            active_range_chars: None,
+        })],
+    );
+    keyboard_edit(
+        &mut editor,
+        vec![Event::Ime(eframe::egui::ImeEvent::Commit("{".into()))],
+    );
+    assert_eq!(&*editor.document.document.text, "[{}{");
+}
+
+#[test]
+fn editor_pairs_accept_real_winit_key_and_text_order() {
+    let mut editor = Editor::for_path("", "config.json");
+    editor.advance(vec![]);
+    keyboard_edit(
+        &mut editor,
+        vec![
+            key(Key::OpenBracket, Modifiers::NONE),
+            Event::Text("[".into()),
+            key(Key::Space, Modifiers::NONE),
+            Event::Text(" ".into()),
+            key(Key::OpenCurlyBracket, Modifiers::SHIFT),
+            Event::Text("{".into()),
+            key(Key::Quote, Modifiers::SHIFT),
+            Event::Text("\"".into()),
+        ],
+    );
+    assert_eq!(&*editor.document.document.text, "[ {\"\"}]");
+    assert_eq!(editor.range().primary.index.0, 4);
+    editor.advance(vec![
+        key(Key::Quote, Modifiers::SHIFT),
+        Event::Text("\"".into()),
+        key(Key::CloseCurlyBracket, Modifiers::SHIFT),
+        Event::Text("}".into()),
+        key(Key::CloseBracket, Modifiers::NONE),
+        Event::Text("]".into()),
+    ]);
+    assert_eq!(editor.range().primary.index.0, 7);
+}

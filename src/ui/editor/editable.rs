@@ -43,6 +43,7 @@ pub(crate) fn widget_id(epoch: u64, file: crate::workspace::FileId, generation: 
 }
 
 pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
+    editing::pairs::release(data, id);
     data.remove::<eframe::egui::text_edit::TextEditState>(id);
     data.remove::<Composition>(id.with("ime-preview"));
     selection::pointer::release(data, id);
@@ -53,6 +54,7 @@ pub(crate) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
 }
 
 pub(crate) fn release_composition(data: &mut eframe::egui::util::IdTypeMap, id: Id) {
+    editing::pairs::release(data, id);
     let ime_id = id.with("ime-preview");
     if let Some(composition) = data.get_temp::<Composition>(ime_id) {
         // У egui диапазон IME хранится отдельно от выделения. При смене
@@ -78,6 +80,7 @@ struct EditorBuffer<'a> {
     mutable: bool,
     encoding: Option<TextEncoding>,
     rejected: Option<Key>,
+    pairs: editing::pairs::Pairs,
 }
 
 impl TextBuffer for EditorBuffer<'_> {
@@ -120,6 +123,7 @@ impl TextBuffer for EditorBuffer<'_> {
             return 0;
         }
         let byte = self.byte_index_from_char_index(char_index).0;
+        self.pairs.edited(byte..byte, text.len());
         self.text.to_mut().insert_str(byte, &text);
         text.chars().count()
     }
@@ -129,6 +133,7 @@ impl TextBuffer for EditorBuffer<'_> {
         }
         let start = self.byte_index_from_char_index(range.start).0;
         let end = self.byte_index_from_char_index(range.end).0;
+        self.pairs.edited(start..end, 0);
         self.text.to_mut().replace_range(start..end, "");
     }
 }
@@ -273,6 +278,7 @@ impl Studio {
             mutable: active.editable && enabled,
             encoding: active.encoding,
             rejected: None,
+            pairs: editing::pairs::load(ui.ctx(), id, &active.document.text),
         };
         let mut state =
             eframe::egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_else(|| {
@@ -352,11 +358,22 @@ impl Studio {
         } else {
             None
         };
+        if !receives_input
+            || !buffer.mutable
+            || previous.is_some()
+            || preedit.is_some()
+            || active.reveal_caret
+            || ui.input(|input| input.pointer.any_down() || input.pointer.any_released())
+        {
+            buffer.pairs.clear();
+        }
         let mut editing_keys = if receives_input {
             editing::take(
                 &child,
                 previous.is_none() && preedit.is_none(),
                 buffer.mutable,
+                active.document.syntax_format(),
+                !buffer.pairs.is_empty(),
             )
         } else {
             editing::Commands::default()
@@ -367,6 +384,7 @@ impl Studio {
             && let Some(edit) = search.edit.take()
         {
             let end = edit.resume;
+            buffer.pairs.clear();
             editing_keys.push_replace(edit.range, edit.text);
             Some(end)
         } else {
@@ -886,6 +904,35 @@ impl Studio {
         if enabled && (active.restore_scroll || active.scroll != Some(offset)) {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
+        if enabled
+            && receives_input
+            && edit.response.has_focus()
+            && !buffer.pairs.is_empty()
+            && buffer.rejected.is_none()
+            && !search.rejected
+            && previous.is_none()
+            && preedit.is_none()
+            && let Some(range) = edit.cursor_range
+        {
+            let head = buffer.byte_index_from_char_index(range.primary.index).0;
+            let anchor = buffer.byte_index_from_char_index(range.secondary.index).0;
+            buffer
+                .pairs
+                .retain_selection(buffer.text.as_ref(), head, anchor);
+            if !buffer.pairs.is_empty() {
+                let snapshot = layout_snapshot(
+                    &active.document,
+                    composition,
+                    &mut transient,
+                    buffer.as_str(),
+                );
+                buffer.pairs.persist(ui.ctx(), id, snapshot.text.clone());
+            } else {
+                ui.ctx().data_mut(|data| editing::pairs::release(data, id));
+            }
+        } else {
+            ui.ctx().data_mut(|data| editing::pairs::release(data, id));
+        }
         if let Some(caret) = link_caret {
             actions.push(Action::SetCaret(active.id, caret.0, caret.1));
             return None;
@@ -1006,6 +1053,7 @@ mod tests {
             mutable: true,
             encoding: Some(TextEncoding::Lf { bom: false }),
             rejected: None,
+            pairs: editing::pairs::Pairs::default(),
         };
         assert_eq!(buffer.insert_text("цвет\u{1b}[0m", CharIndex(0)), 0);
         assert!(matches!(buffer.rejected, Some(Key::ProjectInvalidText)));
@@ -1019,6 +1067,7 @@ mod tests {
             mutable: true,
             encoding: Some(TextEncoding::Crlf { bom: true }),
             rejected: None,
+            pairs: editing::pairs::Pairs::default(),
         };
         assert_eq!(buffer.insert_text("Ё\r\n😀", CharIndex(0)), 3);
         assert_eq!(buffer.as_str(), "Ё\n😀");
