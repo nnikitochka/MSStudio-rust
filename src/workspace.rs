@@ -10,6 +10,7 @@ mod cache;
 #[cfg(test)]
 mod demo;
 mod edit;
+pub(crate) mod guides;
 mod image;
 mod project;
 mod selection;
@@ -131,12 +132,22 @@ pub(crate) struct FileMetadata {
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
+    indent_guides: guides::IndentGuides,
 }
 
 impl SyntaxSnapshot {
-    fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
+    fn new(analysis: SyntaxAnalysis, text: &str, authoritative: bool) -> Arc<Self> {
         let links = analysis.detect_links(text).into_boxed_slice();
-        Arc::new(Self { analysis, links })
+        let indent_guides = if authoritative {
+            guides::IndentGuides::build(&analysis, text)
+        } else {
+            guides::IndentGuides::default()
+        };
+        Arc::new(Self {
+            analysis,
+            links,
+            indent_guides,
+        })
     }
 }
 
@@ -212,6 +223,7 @@ impl PreviewText {
             document.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
                 analysis,
                 &document.text,
+                true,
             )));
         }
         document
@@ -221,6 +233,18 @@ impl PreviewText {
     pub(crate) fn analysis(&self) -> Option<&SyntaxAnalysis> {
         match &self.analysis {
             Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(&snapshot.analysis),
+            _ => None,
+        }
+    }
+
+    /// Только актуальный структурный анализ может определять направляющие.
+    pub(crate) fn indent_guides(&self) -> Option<&guides::IndentGuides> {
+        match &self.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot))
+                if !snapshot.indent_guides.is_empty() =>
+            {
+                Some(&snapshot.indent_guides)
+            }
             _ => None,
         }
     }
@@ -249,7 +273,7 @@ impl PreviewText {
             .highlight_analysis()
             .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))
             .map(|analysis| {
-                AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, &document.text))
+                AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, &document.text, false))
             });
         document
     }
@@ -321,6 +345,7 @@ impl PreviewText {
             + self.starts.len() * size_of::<u32>()
             + self.highlight_analysis().map_or(0, SyntaxAnalysis::bytes)
             + std::mem::size_of_val(self.links())
+            + self.indent_guides().map_or(0, guides::IndentGuides::bytes)
     }
 }
 

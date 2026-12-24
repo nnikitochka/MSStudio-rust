@@ -12,6 +12,7 @@ const NO_PARENT: u32 = u32::MAX;
 pub(crate) struct Structure {
     nodes: Vec<Span>,
     escapes: Vec<Range<u32>>,
+    multiline_plain: Vec<Range<u32>>,
 }
 
 #[derive(Debug)]
@@ -39,11 +40,18 @@ impl Structure {
         }
         let mut ranges = Vec::new();
         let mut escapes = Vec::new();
+        let mut multiline_plain = Vec::new();
         let mut walk = root.walk();
         loop {
             let node = walk.node();
             if Instant::now() >= deadline || ranges.len() + escapes.len() >= MAX_NODES {
                 return Self::default();
+            }
+            if matches!(node.kind(), "plain_scalar" | "block_scalar")
+                && node.start_position().row < node.end_position().row
+            {
+                let range = node.byte_range();
+                multiline_plain.push(range.start as u32..range.end as u32);
             }
             if node.kind() == "escape_sequence" {
                 escapes.push(node.byte_range());
@@ -61,6 +69,7 @@ impl Structure {
                 if !walk.goto_parent() {
                     let mut structure = Self::from_ranges(ranges);
                     structure.set_escapes(escapes);
+                    structure.multiline_plain = multiline_plain;
                     return structure;
                 }
             }
@@ -102,6 +111,7 @@ impl Structure {
         Self {
             nodes,
             escapes: Vec::new(),
+            multiline_plain: Vec::new(),
         }
     }
 
@@ -125,7 +135,7 @@ impl Structure {
             node.start += offset;
             node.end += offset;
         }
-        for range in &mut self.escapes {
+        for range in self.escapes.iter_mut().chain(&mut self.multiline_plain) {
             range.start += offset;
             range.end += offset;
         }
@@ -155,8 +165,24 @@ impl Structure {
         .map(|range| range.map(|range| range.start as usize..range.end as usize))
     }
 
+    pub(super) fn has_nodes(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
+    pub(super) fn protected_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.nodes
+            .iter()
+            .filter(|node| node.quoted)
+            .map(|node| node.start as usize..node.end as usize)
+            .chain(
+                self.multiline_plain
+                    .iter()
+                    .map(|range| range.start as usize..range.end as usize),
+            )
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Span>()
-            + self.escapes.capacity() * size_of::<Range<u32>>()
+            + (self.escapes.capacity() + self.multiline_plain.capacity()) * size_of::<Range<u32>>()
     }
 }

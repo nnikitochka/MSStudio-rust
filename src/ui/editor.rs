@@ -32,6 +32,7 @@ pub(super) mod editable;
 pub(super) mod find;
 mod gutter;
 pub(super) mod image;
+mod indent_guides;
 pub(super) mod links;
 mod selection;
 mod syntax;
@@ -390,6 +391,13 @@ impl Studio {
             )
             .size()
             .x;
+        let guide_paint = indent_guides::GuidePaint::new(
+            ui,
+            &active.document,
+            cell_width,
+            (editor_active && enabled && ui.input(|input| input.focused)).then_some(active.caret),
+            &palette.editor,
+        );
         if enabled && active.reveal_caret {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
@@ -499,6 +507,18 @@ impl Studio {
                             Sense::click(),
                         );
                         let origin = row.left_center() + vec2(inset, -galley.size().y * 0.5);
+                        if let Some(guides) = &guide_paint
+                            && start_column == 0
+                        {
+                            let mut shapes = Vec::new();
+                            guides.row(
+                                index,
+                                row.with_min_x(origin.x),
+                                painter.clip_rect(),
+                                &mut shapes,
+                            );
+                            painter.extend(shapes);
+                        }
                         let find_link = |position| {
                             links::hit(
                                 &galley,

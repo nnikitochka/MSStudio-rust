@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    Studio, caret, color, find, gutter, links,
+    Studio, caret, color, find, gutter, indent_guides, links,
     scroll::{self, IslandScrollArea},
     selection, syntax,
 };
@@ -515,6 +515,7 @@ impl Studio {
                 galley
             };
             let current_line = ui.painter().add(Shape::Noop);
+            let guides_layer = ui.painter().add(Shape::Noop);
             let search_shapes = ui.painter().add(Shape::Noop);
             let shapes = selection::paint_start(ui);
             let native_fill = ui.visuals().selection.bg_fill;
@@ -764,12 +765,47 @@ impl Studio {
                 .filter(|_| has_focus && ui.input(|input| input.focused))
                 .map(|range| selection::expand::anchor(ui.ctx(), id, range))
                 .map(|cursor| edit.galley.layout_from_cursor(cursor).row);
+            let guide_paint = if same_text && !composing {
+                let cell = ui.fonts_mut(|fonts| {
+                    fonts.glyph_width(&FontId::monospace(metrics::BODY_SIZE), ' ')
+                });
+                let caret = range
+                    .filter(|_| ordinary_caret && ui.input(|input| input.focused))
+                    .map(|range| selection::expand::anchor(ui.ctx(), id, range))
+                    .map(|cursor| {
+                        let position = edit.galley.layout_from_cursor(cursor);
+                        (position.row + 1, position.column.0 + 1)
+                    });
+                indent_guides::GuidePaint::new(
+                    ui,
+                    &active.document,
+                    cell,
+                    caret,
+                    &self.palette.editor,
+                )
+            } else {
+                None
+            };
+            let mut guide_shapes = Vec::new();
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
             for (index, row) in &mut labels {
                 let row_rect = row.rect().translate(origin.to_vec2());
                 if row_rect.top() > clip.bottom() {
                     break;
+                }
+                if let Some(guides) = &guide_paint {
+                    let bottom = edit
+                        .galley
+                        .rows
+                        .get(index + 1)
+                        .map_or_else(|| row_rect.bottom(), |next| origin.y + next.pos.y);
+                    guides.row(
+                        index,
+                        row_rect.with_min_x(origin.x).with_max_y(bottom),
+                        clip,
+                        &mut guide_shapes,
+                    );
                 }
                 let active_row = caret_row == Some(index);
                 if active_row {
@@ -814,6 +850,9 @@ impl Studio {
                     }
                 }
                 char_offset = None;
+            }
+            if !guide_shapes.is_empty() {
+                painter.set(guides_layer, Shape::Vec(guide_shapes));
             }
             edit
         });

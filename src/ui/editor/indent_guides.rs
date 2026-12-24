@@ -1,0 +1,189 @@
+//! Направляющая живёт под выделением/глифами и в том же viewport, что текст.
+
+use eframe::egui::{Color32, Rect, Shape, Ui, pos2};
+
+use crate::{
+    theme::EditorPalette,
+    workspace::{PreviewText, guides::IndentGuides},
+};
+
+use super::color;
+
+pub(super) struct GuidePaint<'a> {
+    guides: &'a IndentGuides,
+    caret: Option<(u32, u32)>,
+    cell: f32,
+    scale: f32,
+    normal: Color32,
+    selected: Color32,
+}
+
+impl<'a> GuidePaint<'a> {
+    pub(super) fn new(
+        ui: &Ui,
+        document: &'a PreviewText,
+        cell: f32,
+        caret: Option<(usize, usize)>,
+        palette: &EditorPalette,
+    ) -> Option<Self> {
+        let guides = document.indent_guides()?;
+        let caret = caret.and_then(|(line, column)| {
+            let line = line.checked_sub(1)?;
+            let column = column.checked_sub(1)?;
+            if line >= document.line_count() {
+                return None;
+            }
+            guides
+                .caret_column(line, column, document.line(line))
+                .map(|column| (line as u32, column))
+        });
+        Some(Self {
+            guides,
+            caret,
+            cell,
+            scale: ui.pixels_per_point(),
+            normal: color(palette.gutter_divider),
+            selected: color(palette.guide_active),
+        })
+    }
+
+    pub(super) fn row(&self, index: usize, rect: Rect, clip: Rect, shapes: &mut Vec<Shape>) {
+        let mut guides = self.guides.at(index).peekable();
+        if guides.peek().is_none() {
+            return;
+        }
+        // Не пересекаем реальный глиф на пустой/комментированной строке,
+        // чей логический отступ выведен из соседей. У совсем пустой
+        // строки виртуальное свободное пространство допустимо.
+        let snap = |value: f32| (value * self.scale).round() / self.scale;
+        let thickness = self.scale.round().max(1.) / self.scale;
+        let top = snap(rect.top()).max(clip.top());
+        let bottom = snap(rect.bottom()).min(clip.bottom());
+        if top >= bottom {
+            return;
+        }
+        // row.left() — начало текста, а не поля номеров.
+        for guide in guides {
+            if !self.guides.can_draw(index, guide.column) {
+                continue;
+            }
+            let x = snap(rect.left() + guide.column as f32 * self.cell - 2.);
+            if x + thickness <= clip.left() || x >= clip.right() {
+                continue;
+            }
+            let selected = self.caret.is_some_and(|(line, column)| {
+                guide.header <= line && line < guide.end && column == guide.column
+            });
+            shapes.push(Shape::rect_filled(
+                Rect::from_min_max(pos2(x, top), pos2(x + thickness, bottom)),
+                0.,
+                if selected { self.selected } else { self.normal },
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        localization::Localization,
+        presentation::EditorDocument,
+        theme::ISLAND_DARK,
+        ui::Studio,
+        workspace::{FileId, TextEncoding},
+    };
+    use eframe::egui::{Context, FullOutput, RawInput, ViewportId, vec2};
+
+    fn geometry(output: &FullOutput, fill: Color32) -> Vec<(Rect, Rect)> {
+        fn visit(shape: &Shape, fill: Color32, clip: Rect, out: &mut Vec<(Rect, Rect)>) {
+            match shape {
+                Shape::Rect(shape) if shape.fill == fill => out.push((shape.rect, clip)),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, fill, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, fill, clipped.clip_rect, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn guides_are_below_text_clipped_to_editor_and_active_at_indent_column() {
+        let source = "root:\n  child:\n    value: 1\n    # comment\n    other: 2\n  end: true";
+        let rect = Rect::from_min_size(pos2(13., 29.), vec2(460., 260.));
+        for preview in [false, true] {
+            for scale in [1_f32, 1.25, 2.] {
+                let context = Context::default();
+                let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+                let document = EditorDocument {
+                    epoch: 1,
+                    id: FileId::Live(1),
+                    generation: 1,
+                    editable: true,
+                    encoding: Some(TextEncoding::Lf { bom: false }),
+                    document: PreviewText::for_path(
+                        source.into(),
+                        std::path::Path::new("test.yml"),
+                    ),
+                    caret: (2, 3),
+                    scroll: None,
+                    restore_scroll: false,
+                    reveal_caret: false,
+                };
+                let frame = |active: bool| {
+                    let mut raw = RawInput {
+                        screen_rect: Some(rect.expand(20.)),
+                        focused: true,
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    context.run_ui(raw, |ui| {
+                        let mut actions = Vec::new();
+                        if preview {
+                            studio.preview_document(ui, rect, &document, active, &mut actions);
+                        } else {
+                            assert!(
+                                studio
+                                    .editable_document(ui, rect, &document, active, &mut actions)
+                                    .is_none()
+                            );
+                        }
+                    })
+                };
+                let output = frame(true);
+                let shapes = geometry(&output, color(ISLAND_DARK.editor.guide_active));
+                assert_eq!(shapes.len(), 3, "preview={preview}, scale={scale}");
+                let x = shapes[0].0.left();
+                for (guide, clip) in shapes {
+                    assert_eq!(guide.left(), x);
+                    assert!((guide.width() * scale - scale.round()).abs() < 0.01);
+                    assert!(guide.left() >= clip.left());
+                    assert!(guide.top() >= rect.top() && guide.bottom() <= rect.bottom());
+                    assert!(clip.left() > rect.left());
+                }
+                let inactive = frame(false);
+                assert!(geometry(&inactive, color(ISLAND_DARK.editor.guide_active)).is_empty());
+                // Обычная направляющая и разделитель используют одну роль
+                // схемы IDEA. Полноразмерное поле не принимаем за guide.
+                let normal = geometry(&inactive, color(ISLAND_DARK.editor.gutter_divider));
+                assert_eq!(
+                    normal
+                        .iter()
+                        .filter(|(r, _)| r.height() < rect.height())
+                        .count(),
+                    3
+                );
+            }
+        }
+    }
+}

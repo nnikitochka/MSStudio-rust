@@ -44,6 +44,17 @@ impl<H, D> Analysis<H, D> {
         self.structure.at(offset)
     }
 
+    /// Структура существует только для полностью разобранного снимка.
+    pub fn has_structure(&self) -> bool {
+        self.structure.has_nodes()
+    }
+
+    /// Строки и многострочные скаляры — один токен, их внутренние
+    /// переводы строк не могут образовывать новые структурные уровни.
+    pub fn protected_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.structure.protected_scalar_ranges()
+    }
+
     pub fn selection_escapes(&self, offset: usize) -> [Option<Range<usize>>; 2] {
         self.structure.adjacent_escapes(offset)
     }
