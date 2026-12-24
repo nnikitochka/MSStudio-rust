@@ -71,6 +71,18 @@ pub fn analyze(source: &str) -> YamlAnalysis {
         }
         Err(_) => {}
     }
+    if result.has_structure()
+        && !result.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.kind,
+                YamlDiagnosticKind::ResourceLimit
+                    | YamlDiagnosticKind::Unavailable
+                    | YamlDiagnosticKind::Syntax
+            )
+        })
+    {
+        result.index_braces(source, YamlHighlightKind::Punctuation);
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);

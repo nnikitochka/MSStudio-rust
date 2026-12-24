@@ -72,6 +72,27 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         result.diagnostics.push(error);
     }
 
+    use lexer::Kind as TokenKind;
+    // Подстановка маркируется грамматикой отдельной ролью, которую
+    // disjoint ranges затем объединяет с именем/возможными кавычками.
+    // Берём лексические границы токенов до объединения, включая ${...}.
+    result.braces = crate::syntax::BraceIndex::build(lexical.tokens.iter().filter_map(|token| {
+        let (offset, symbol) = match token.kind {
+            TokenKind::OpenObject => (token.start, b'{'),
+            TokenKind::CloseObject => (token.start, b'}'),
+            TokenKind::OpenArray => (token.start, b'['),
+            TokenKind::CloseArray => (token.start, b']'),
+            TokenKind::Substitution => (token.start + 1, b'{'),
+            TokenKind::OpenParen if token.style == Some(HoconHighlightKind::Punctuation) => {
+                (token.start, b'(')
+            }
+            TokenKind::CloseParen if token.style == Some(HoconHighlightKind::Punctuation) => {
+                (token.start, b')')
+            }
+            _ => return None,
+        };
+        Some((offset, symbol))
+    }));
     for token in lexical.tokens {
         if let Some(kind) = token.style {
             if lexical.spans.len() == MAX_HIGHLIGHTS {
@@ -100,6 +121,7 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         Ok(spans) if Instant::now() < deadline => result.highlights = spans,
         Ok(_) | Err(HighlightError::ResourceLimit) => return limited(),
         Err(HighlightError::Unavailable) => {
+            result.braces = crate::syntax::BraceIndex::default();
             result.diagnostics.insert(
                 0,
                 HoconDiagnostic {

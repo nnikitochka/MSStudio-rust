@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    Studio, caret, color, find, gutter, indent_guides, links,
+    Studio, brace_paint, caret, color, find, gutter, indent_guides, links,
     scroll::{self, IslandScrollArea},
     selection, syntax,
 };
@@ -795,6 +795,25 @@ impl Studio {
                 });
             selection::dnd::paint(ui, &edit, drag, color(self.palette.editor.caret));
             let ordinary_caret = has_focus && !composing && !drag.dragging();
+            if same_text
+                && ordinary_caret
+                && ui.input(|input| input.focused)
+                && let Some(range) = range.filter(|range| range.is_empty())
+            {
+                let caret = edit.galley.layout_from_cursor(range.primary);
+                if let Some(braces) = brace_paint::BracePaint::new(
+                    &active.document,
+                    (caret.row + 1, caret.column.0 + 1),
+                    &self.palette.editor,
+                ) {
+                    braces.editable(
+                        &painter.with_clip_rect(clip.intersect(edit.text_clip_rect)),
+                        &edit.galley,
+                        edit.galley_pos - eframe::egui::vec2(edit.galley.rect.left(), 0.),
+                        search.ranges(&active.document.text),
+                    );
+                }
+            }
             caret::paint(
                 ui,
                 id,

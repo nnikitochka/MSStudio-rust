@@ -95,6 +95,14 @@ pub fn analyze(source: &str) -> JsonAnalysis {
         }
         Err(error) => result.diagnostics.push(global(error.into())),
     }
+    if !result.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.kind,
+            JsonDiagnosticKind::ResourceLimit | JsonDiagnosticKind::Unavailable
+        )
+    }) {
+        result.index_braces(source, JsonHighlightKind::Punctuation);
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);

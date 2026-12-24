@@ -34,6 +34,11 @@ fn font_definitions() -> egui::FontDefinitions {
             egui::FontFamily::Monospace,
             include_bytes!("../../assets/fonts/JetBrainsMonoNL-Regular.ttf").as_slice(),
         ),
+        (
+            super::editor::BOLD_BRACE_FONT,
+            egui::FontFamily::Name(super::editor::BOLD_BRACE_FONT.into()),
+            include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf").as_slice(),
+        ),
     ] {
         fonts.font_data.insert(
             name.to_owned(),

@@ -237,6 +237,28 @@ impl PreviewText {
         }
     }
 
+    /// Соседняя реальная скобка только из актуального анализа.
+    pub(crate) fn adjacent_brace(
+        &self,
+        line: usize,
+        column: usize,
+    ) -> Option<(usize, Option<usize>)> {
+        let analysis = self.analysis()?;
+        let line = line.checked_sub(1)?;
+        let column = column.checked_sub(1)?;
+        if line >= self.line_count() || column > 65_536 {
+            return None;
+        }
+        let range = self.line_range(line);
+        let source = &self.text[range.clone()];
+        let byte = range.start
+            + source
+                .char_indices()
+                .nth(column)
+                .map_or(source.len(), |(offset, _)| offset);
+        analysis.adjacent_brace(byte)
+    }
+
     /// Только актуальный структурный анализ может определять направляющие.
     pub(crate) fn indent_guides(&self) -> Option<&guides::IndentGuides> {
         match &self.analysis {

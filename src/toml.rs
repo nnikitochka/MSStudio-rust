@@ -106,6 +106,14 @@ pub fn analyze(source: &str) -> TomlAnalysis {
             }
         }
     }
+    if !result.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.kind,
+            TomlDiagnosticKind::ResourceLimit | TomlDiagnosticKind::Unavailable
+        )
+    }) {
+        result.index_braces(source, TomlHighlightKind::Punctuation);
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);

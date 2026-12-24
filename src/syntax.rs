@@ -1,5 +1,7 @@
 //! Общие модели и ограниченный Tree-sitter query для анализаторов конфигов.
 
+mod braces;
+pub(crate) use braces::BraceIndex;
 mod numeric;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
@@ -26,6 +28,7 @@ pub struct Analysis<H, D> {
     /// Диагностика, отсортированная по позиции в тексте.
     pub diagnostics: Vec<Diagnostic<D>>,
     pub(crate) structure: Structure,
+    pub(crate) braces: BraceIndex,
 }
 
 impl<H, D> Default for Analysis<H, D> {
@@ -34,6 +37,7 @@ impl<H, D> Default for Analysis<H, D> {
             highlights: Vec::new(),
             diagnostics: Vec::new(),
             structure: Structure::default(),
+            braces: BraceIndex::default(),
         }
     }
 }
@@ -59,11 +63,35 @@ impl<H, D> Analysis<H, D> {
         self.structure.adjacent_escapes(offset)
     }
 
+    /// Реальная скобка, соседняя с кареткой, и её противоположная позиция.
+    pub fn adjacent_brace(&self, caret: usize) -> Option<(usize, Option<usize>)> {
+        self.braces.adjacent(caret)
+    }
+
     /// Объём выделенной памяти результатов без исходного текста.
     pub fn bytes(&self) -> usize {
         self.highlights.capacity() * size_of::<Highlight<H>>()
             + self.diagnostics.capacity() * size_of::<Diagnostic<D>>()
             + self.structure.bytes()
+            + self.braces.bytes()
+    }
+}
+
+impl<H: Copy + Eq, D> Analysis<H, D> {
+    pub(crate) fn index_braces(&mut self, source: &str, punctuation: H) {
+        self.braces = BraceIndex::build(
+            self.highlights
+                .iter()
+                .filter(|token| token.kind == punctuation)
+                .flat_map(|token| {
+                    source[token.range.clone()].bytes().enumerate().filter_map(
+                        move |(offset, symbol)| {
+                            matches!(symbol, b'[' | b']' | b'{' | b'}')
+                                .then_some((token.range.start + offset, symbol))
+                        },
+                    )
+                }),
+        );
     }
 }
 

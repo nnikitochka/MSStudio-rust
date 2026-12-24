@@ -27,6 +27,8 @@ use super::{
 // но после поиска он должен охватывать найденную колонку, а не только начало.
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
 
+mod brace_paint;
+pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
 pub(super) mod editable;
 pub(super) mod find;
@@ -392,6 +394,11 @@ impl Studio {
             )
             .size()
             .x;
+        let brace_paint = if editor_active && enabled && ui.input(|input| input.focused) {
+            brace_paint::BracePaint::new(&active.document, active.caret, &palette.editor)
+        } else {
+            None
+        };
         let guide_paint = indent_guides::GuidePaint::new(
             ui,
             &active.document,
@@ -606,6 +613,16 @@ impl Studio {
                                 color(palette.editor.comment),
                             );
                         }
+                        painter.galley(origin, galley.clone(), color(palette.editor.text));
+                        if let Some(braces) = &brace_paint {
+                            braces.preview_row(
+                                painter,
+                                &galley,
+                                origin,
+                                offset..offset + source.len(),
+                                row,
+                            );
+                        }
                         if index + 1 == line
                             && editor_active
                             && column > start_column
@@ -634,7 +651,6 @@ impl Studio {
                         ) {
                             gutter.diagnostic(row.center().y);
                         }
-                        painter.galley(origin, galley, color(palette.editor.text));
                     }
                 },
             );

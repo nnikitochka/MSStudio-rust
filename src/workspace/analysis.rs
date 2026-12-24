@@ -142,6 +142,16 @@ impl SyntaxAnalysis {
         }
     }
 
+    pub(super) fn adjacent_brace(&self, caret: usize) -> Option<(usize, Option<usize>)> {
+        match self {
+            Self::Yaml(a) => a.adjacent_brace(caret),
+            Self::Json(a) => a.adjacent_brace(caret),
+            Self::Toml(a) => a.adjacent_brace(caret),
+            Self::Hocon(a) => a.adjacent_brace(caret),
+            Self::Properties(_) => None,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Self::Yaml(analysis) => analysis.bytes(),
