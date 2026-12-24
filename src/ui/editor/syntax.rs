@@ -3,9 +3,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Galley, Painter, Response, Shape, Stroke, pos2,
+    Galley, Painter, Pos2, Response, Shape, Stroke, pos2,
     text::{CCursor, LayoutJob, TextFormat},
-    vec2,
 };
 use msstudio::{
     hocon::HoconHighlightKind, json::JsonHighlightKind, properties::PropertiesHighlightKind,
@@ -20,7 +19,7 @@ use crate::{
     },
 };
 
-use super::{PREVIEW_TEXT_INSET, Studio, color};
+use super::{Studio, color};
 
 fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) -> TextFormat {
     use YamlHighlightKind::*;
@@ -332,19 +331,17 @@ impl Studio {
         document: &PreviewText,
         index: usize,
         visible: Range<usize>,
-        galley: &Galley,
-    ) {
+        (galley, origin): (&Galley, Pos2),
+    ) -> bool {
         let Some(analysis) = document.analysis() else {
-            return;
+            return false;
         };
         let mut errors = errors_on_line(document, index).peekable();
         if errors.peek().is_none() {
-            return;
+            return false;
         }
         let row = response.rect;
         let rgb = color(self.palette.editor.error);
-        painter.circle_filled(row.left_center() + vec2(11., 0.), 3., rgb);
-        let origin = row.left_center() + vec2(PREVIEW_TEXT_INSET, -galley.size().y * 0.5);
         let source = &document.text[visible.clone()];
         let y = row.bottom() - 2.;
         for diagnostic in errors {
@@ -375,6 +372,7 @@ impl Studio {
                 ));
             }
         });
+        true
     }
 }
 

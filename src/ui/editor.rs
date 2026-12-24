@@ -26,10 +26,10 @@ use super::{
 // Для огромной однострочной конфигурации держим ограниченный фрагмент,
 // но после поиска он должен охватывать найденную колонку, а не только начало.
 const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
-const PREVIEW_TEXT_INSET: f32 = 51.;
 
 mod caret;
 pub(super) mod editable;
+mod gutter;
 pub(super) mod image;
 pub(super) mod links;
 mod selection;
@@ -367,6 +367,9 @@ impl Studio {
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
+        let gutter = gutter::Gutter::new(ui, rect, active.document.line_count(), &palette.editor);
+        let rect = gutter.content();
+        let text_inset = f32::from(gutter::TEXT_INSET);
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = scroll::section(
             ui,
@@ -403,7 +406,8 @@ impl Studio {
                 &palette.editor,
                 active.epoch == 0,
             ));
-            let x = (PREVIEW_TEXT_INSET
+            let x = (text_inset
+                + if start == 0 { 0. } else { cell_width + 4. }
                 + galley
                     .pos_from_cursor(CCursor::new(column.saturating_sub(1) - start))
                     .left()
@@ -416,6 +420,7 @@ impl Studio {
         {
             scroll = scroll.scroll_offset(offset);
         }
+        child.spacing_mut().item_spacing.y = 0.;
         let output = scroll
             .content_margin(eframe::egui::Margin {
                 left: 0,
@@ -427,14 +432,15 @@ impl Studio {
                 &mut child,
                 metrics::EDITOR_LINE_HEIGHT,
                 active.document.line_count(),
-                |ui, rows| {
+                |content, rows| {
+                    gutter.forward_wheel(ui, content);
                     // Максимальная ширина оценивается по индексу, а шейпинг шрифта
                     // выполняется только для строк текущего viewport.
                     let visible_columns = active
                         .document
                         .max_line_columns()
                         .min(MAX_VISIBLE_LINE_COLUMNS);
-                    ui.set_min_width(PREVIEW_TEXT_INSET + cell_width * visible_columns as f32 + 8.);
+                    content.set_min_width(text_inset + cell_width * visible_columns as f32 + 8.);
                     for index in rows {
                         let full = active.document.line(index);
                         let (line, column) = active.caret;
@@ -445,33 +451,39 @@ impl Studio {
                         };
                         let (source, clipped_right, byte) = preview_slice(full, start_column);
                         let offset = active.document.line_range(index).start + byte;
-                        let galley = ui.painter().layout_job(document_layout(
+                        let galley = content.painter().layout_job(document_layout(
                             &active.document,
                             source,
                             offset,
                             &palette.editor,
                             active.epoch == 0,
                         ));
-                        let width = ui
-                            .available_width()
-                            .max(PREVIEW_TEXT_INSET + galley.size().x + 8.);
-                        let (row, response) = ui.allocate_exact_size(
+                        let left_skip = if start_column == 0 {
+                            0.
+                        } else {
+                            cell_width + 4.
+                        };
+                        let inset = text_inset + left_skip;
+                        let width = content.available_width().max(inset + galley.size().x + 8.);
+                        let (row, response) = content.allocate_exact_size(
                             vec2(width, metrics::EDITOR_LINE_HEIGHT),
                             Sense::click(),
                         );
-                        let painter = ui.painter();
-                        if index + 1 == line {
+                        let painter = content.painter();
+                        let active_row = editor_active
+                            && content.input(|input| input.focused)
+                            && index + 1 == line;
+                        if active_row {
                             painter.rect_filled(row, 0, color(palette.editor.current_line));
+                            gutter.highlight(row);
                         }
-                        painter.text(
-                            row.left_center() + vec2(32., 0.),
-                            Align2::RIGHT_CENTER,
-                            (index + 1).to_string(),
-                            FontId::monospace(metrics::BODY_SIZE),
-                            color(palette.editor.gutter),
+                        gutter.number(index + 1, row.center().y, active_row);
+                        let number_response = ui.interact(
+                            gutter.hit_rect(row),
+                            owner.with(("preview-line-number", index)),
+                            Sense::click(),
                         );
-                        let origin =
-                            row.left_center() + vec2(PREVIEW_TEXT_INSET, -galley.size().y * 0.5);
+                        let origin = row.left_center() + vec2(inset, -galley.size().y * 0.5);
                         let find_link = |position| {
                             links::hit(
                                 &galley,
@@ -524,7 +536,9 @@ impl Studio {
                                     .is_some()
                                         && links::open(ui.ctx(), &active.document.text, hit.range)
                                 });
-                        if response.clicked() && !opened {
+                        if number_response.clicked() {
+                            actions.push(Action::SetCaret(active.id, index + 1, 1));
+                        } else if response.clicked() && !opened {
                             let col = response.interact_pointer_pos().map_or(1, |position| {
                                 if source.is_empty() || position.x < origin.x {
                                     1
@@ -574,14 +588,16 @@ impl Studio {
                                 Stroke::new(1., color(palette.accent)),
                             );
                         }
-                        self.syntax_diagnostics(
+                        if self.syntax_diagnostics(
                             painter,
-                            &response,
+                            &response.union(number_response),
                             &active.document,
                             index,
                             offset..offset + source.len(),
-                            &galley,
-                        );
+                            (&galley, origin),
+                        ) {
+                            gutter.diagnostic(row.center().y);
+                        }
                         painter.galley(origin, galley, color(palette.editor.text));
                     }
                 },

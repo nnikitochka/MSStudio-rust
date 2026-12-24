@@ -64,6 +64,8 @@ pub(crate) struct TreePalette {
 pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
+    pub gutter_active: u32,
+    pub gutter_divider: u32,
     pub current_line: u32,
     pub selection: u32,
     pub inactive_selection: u32,
@@ -144,6 +146,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     editor: EditorPalette {
         text: 0xbcbec4,
         gutter: 0x4b5059,
+        gutter_active: 0xa1a3ab,
+        gutter_divider: 0x323438,
         current_line: 0x1f2024,
         // Islands Dark наследует выделение Darcula без замены цвета глифов.
         selection: 0x214283,

@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use eframe::egui::epaint::text::CharIndex;
 use eframe::egui::{
-    Align, Align2, Event, FontId, Frame, Id, ImeEvent, Layout, Margin, Rect, ScrollArea,
-    TextBuffer, TextEdit, Ui, pos2,
+    Align, Event, FontId, Frame, Id, ImeEvent, Layout, Margin, Rect, ScrollArea, Shape, TextBuffer,
+    TextEdit, Ui,
     text::{CCursor, CCursorRange, LayoutJob, TextFormat},
     util::undoer::{Settings, Undoer},
 };
@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    PREVIEW_TEXT_INSET, Studio, caret, color, links,
+    Studio, caret, color, gutter, links,
     scroll::{self, IslandScrollArea},
     selection, syntax,
 };
@@ -222,15 +222,6 @@ impl Studio {
         let saved_offset = active
             .scroll
             .map(|[x, y]| eframe::egui::vec2(x as f32, y as f32));
-        let (mut child, mut scroll) = scroll::section(
-            ui,
-            "editor-text",
-            id,
-            rect,
-            Layout::top_down(Align::Min),
-            ScrollArea::both().auto_shrink([false, false]),
-            saved_offset,
-        );
         if !enabled {
             ui.ctx().data_mut(|data| {
                 release_composition(data, id);
@@ -241,6 +232,27 @@ impl Studio {
         let previous = ui
             .ctx()
             .data_mut(|data| data.get_temp::<Composition>(ime_id));
+        let line_count = previous.as_ref().map_or_else(
+            || active.document.line_count(),
+            |comp| comp.document.line_count(),
+        );
+        let gutter = gutter::Gutter::new(ui, rect, line_count, &self.palette.editor);
+        let editor_rect = rect;
+        let gutter_click = ui.interact(
+            gutter.hit_rect(rect),
+            id.with("editor-gutter-click"),
+            eframe::egui::Sense::click(),
+        );
+        let rect = gutter.content();
+        let (mut child, mut scroll) = scroll::section(
+            ui,
+            "editor-text",
+            id,
+            rect,
+            Layout::top_down(Align::Min),
+            ScrollArea::both().auto_shrink([false, false]),
+            saved_offset,
+        );
         let mut buffer = EditorBuffer {
             text: if let Some(comp) = &previous {
                 Cow::Borrowed(&comp.document.text)
@@ -336,7 +348,7 @@ impl Studio {
                         && input
                             .pointer
                             .interact_pos()
-                            .is_some_and(|position| rect.contains(position))
+                            .is_some_and(|position| editor_rect.contains(position))
                 })) {
             selection::keys::take(
                 &child,
@@ -373,7 +385,8 @@ impl Studio {
                 )
                 .size()
                 .x;
-            let x = (PREVIEW_TEXT_INSET + cell * active.caret.1.saturating_sub(1) as f32
+            let x = (f32::from(gutter::TEXT_INSET)
+                + cell * active.caret.1.saturating_sub(1) as f32
                 - rect.width() * 0.4)
                 .max(0.);
             scroll = scroll.scroll_offset(eframe::egui::vec2(x, y));
@@ -392,7 +405,9 @@ impl Studio {
         } else {
             Id::unique("frozen-editor-text")
         };
-        let output = scroll.show_island(&mut child, |ui| {
+        let output = scroll.show_island(&mut child, |content| {
+            gutter.forward_wheel(ui, content);
+            let ui = content;
             let mut plain_galley = None;
             let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, _: f32| {
                 let document = layout_snapshot(
@@ -412,6 +427,7 @@ impl Studio {
                 let galley = layouter(ui, &buffer, rect.width());
                 selection::navigate(ui, id, &mut state, &galley, &active.document, &keys.before)
             };
+            let current_line = ui.painter().add(Shape::Noop);
             let shapes = selection::paint_start(ui);
             let native_fill = ui.visuals().selection.bg_fill;
             if !composing {
@@ -423,7 +439,7 @@ impl Studio {
                 .id(render_id)
                 .interactive(enabled)
                 .frame(Frame::NONE.inner_margin(Margin {
-                    left: PREVIEW_TEXT_INSET as i8,
+                    left: gutter::TEXT_INSET,
                     right: 7,
                     top: 6,
                     bottom: 3,
@@ -477,6 +493,22 @@ impl Studio {
             } else {
                 navigated
             };
+            if enabled
+                && !composing
+                && gutter_click.clicked_by(eframe::egui::PointerButton::Primary)
+                && let Some(position) = gutter_click.interact_pointer_pos()
+            {
+                let cursor = edit
+                    .galley
+                    .cursor_from_pos(eframe::egui::vec2(-1., position.y - edit.galley_pos.y));
+                edit.cursor_range = Some(CCursorRange::one(cursor));
+                edit.state.cursor.set_char_range(edit.cursor_range);
+                edit.state.clone().store(ui.ctx(), id);
+                ui.ctx()
+                    .data_mut(|data| selection::expand::release(data, id));
+                edit.response.request_focus();
+                ui.ctx().request_repaint();
+            }
             if let Some((cursor, page_scroll)) = navigated {
                 if page_scroll == 0. {
                     ui.scroll_to_rect(
@@ -611,6 +643,10 @@ impl Studio {
                     || navigated.is_some(),
                 color(self.palette.editor.caret),
             );
+            let caret_row = range
+                .filter(|_| has_focus && ui.input(|input| input.focused))
+                .map(|range| selection::expand::anchor(ui.ctx(), id, range))
+                .map(|cursor| edit.galley.layout_from_cursor(cursor).row);
             let mut char_offset = None;
             let mut labels = edit.galley.rows.iter().enumerate().skip(first);
             for (index, row) in &mut labels {
@@ -618,13 +654,19 @@ impl Studio {
                 if row_rect.top() > clip.bottom() {
                     break;
                 }
-                painter.text(
-                    pos2(origin.x - PREVIEW_TEXT_INSET + 32., row_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    (index + 1).to_string(),
-                    FontId::monospace(metrics::BODY_SIZE),
-                    color(self.palette.editor.gutter),
-                );
+                let active_row = caret_row == Some(index);
+                if active_row {
+                    gutter.highlight(row_rect);
+                    painter.set(
+                        current_line,
+                        Shape::rect_filled(
+                            row_rect.with_min_x(clip.left()).with_max_x(clip.right()),
+                            0.,
+                            color(self.palette.editor.current_line),
+                        ),
+                    );
+                }
+                gutter.number(index + 1, row_rect.center().y, active_row);
                 if analyzed && index < active.document.line_count() {
                     let line = active.document.line_range(index);
                     for diagnostic in syntax::errors_on_line(&active.document, index) {
@@ -651,11 +693,7 @@ impl Studio {
                         let error = color(self.palette.editor.error);
                         let y = row_rect.bottom() - 2.;
                         syntax::error_wave(painter, left, right, y, error);
-                        painter.circle_filled(
-                            pos2(origin.x - PREVIEW_TEXT_INSET + 11., row_rect.center().y),
-                            3.,
-                            error,
-                        );
+                        gutter.diagnostic(row_rect.center().y);
                     }
                 }
                 char_offset = None;
@@ -674,7 +712,11 @@ impl Studio {
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }
-        if enabled && (edit.response.clicked() || edit.response.is_pointer_button_down_on()) {
+        if enabled
+            && (edit.response.clicked()
+                || edit.response.is_pointer_button_down_on()
+                || gutter_click.clicked_by(eframe::egui::PointerButton::Primary))
+        {
             actions.push(Action::FocusEditor);
         }
         if enabled
