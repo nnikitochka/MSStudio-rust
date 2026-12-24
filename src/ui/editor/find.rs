@@ -416,7 +416,9 @@ fn controls(
         ui.add_enabled_ui(enabled, |ui| {
             ui.put(
                 bounds,
-                Button::new(RichText::new(label).size(metrics::BODY_SIZE)).selected(checked),
+                Button::new(RichText::new(label).size(metrics::BODY_SIZE))
+                    .wrap_mode(eframe::egui::TextWrapMode::Extend)
+                    .selected(checked),
             )
             .on_hover_text(language.text(title))
         })
