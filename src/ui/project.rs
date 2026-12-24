@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use eframe::egui::{
-    Align, Align2, FontFamily, FontId, Id, IdSalt, Layout, Pos2, Rect, ScrollArea, Sense, Ui,
-    UiBuilder, pos2, scroll_area::State, vec2,
+    Align, Align2, Color32, FontFamily, FontId, Id, IdSalt, Layout, Painter, Pos2, Rect,
+    ScrollArea, Ui, UiBuilder, epaint::Galley, pos2, scroll_area::State, vec2,
 };
 
 use crate::{
@@ -78,6 +80,76 @@ impl RowGeometry {
             + metrics::TREE_RENDERER_TEXT_BORDER * 2.
             + text_width
     }
+}
+
+struct RowWidthKey {
+    label: Arc<str>,
+    depth: usize,
+    bold: bool,
+}
+
+#[derive(Clone)]
+struct TreeWidth {
+    scale: u32,
+    rows: Arc<[RowWidthKey]>,
+    width: f32,
+}
+
+impl TreeWidth {
+    fn measure(ui: &Ui, rows: &[ProjectRow], color: Color32) -> f32 {
+        let id = Id::unique("project-tree-intrinsic-width");
+        let scale = ui.pixels_per_point().to_bits();
+        let cached = ui.ctx().data(|data| data.get_temp::<Self>(id));
+        if let Some(cached) = cached
+            && cached.scale == scale
+            && cached.rows.len() == rows.len()
+            && cached.rows.iter().zip(rows).all(|(key, row)| {
+                Arc::ptr_eq(&key.label, &row.label)
+                    && key.depth == row.depth
+                    && key.bold == bold_label(row)
+            })
+        {
+            return cached.width;
+        }
+
+        // Меряем раскрытое дерево, не только прорисованные строки. При
+        // перетаскивании, прокрутке и выборе строки ширина переиспользуется.
+        let mut width = 0_f32;
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let bold = bold_label(row);
+                let label = layout_label(ui.painter(), &row.label, bold, color);
+                width = width.max(RowGeometry::width(row.depth, label.size().x));
+                RowWidthKey {
+                    label: row.label.clone(),
+                    depth: row.depth,
+                    bold,
+                }
+            })
+            .collect();
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, Self { scale, rows, width }));
+        width
+    }
+}
+
+fn bold_label(row: &ProjectRow) -> bool {
+    matches!(row.item, TreeItem::Folder { kind, .. } if kind.emphasized())
+}
+
+fn layout_label(painter: &Painter, label: &str, bold: bool, color: Color32) -> Arc<Galley> {
+    // По IDEA модуль и Gradle source set выделяются жирным, остальные строки обычные.
+    let family = if bold {
+        FontFamily::Name("inter-reference-bold".into())
+    } else {
+        FontFamily::Proportional
+    };
+    painter.layout_no_wrap(
+        label.to_owned(),
+        FontId::new(metrics::BODY_SIZE, family),
+        color,
+    )
 }
 
 impl Studio {
@@ -192,8 +264,12 @@ impl Studio {
             offset.y = offset.y.min((content_height - body.height()).max(0.));
             scroll = scroll.scroll_offset(offset);
         }
+        let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
+            // Округление viewport до физпикселей не должно добавлять ложное
+            // переполнение: ScrollArea сравнивает ширину с исходным размером.
+            ui.set_min_width(content_width);
             ui.set_height(content_height);
             // При навигации с клавиатуры новый выбор может быть за пределами
             // видимой области; прокручиваем к нему без построения всех строк.
@@ -208,7 +284,7 @@ impl Studio {
                 );
             }
             // Если дерево стало короче, старый Y ещё не ограничен ScrollArea.
-            // Измеряем ширину последних доступных строк уже в этом кадре.
+            // Берём последние доступные строки уже в этом кадре.
             let visible_top = viewport
                 .min
                 .y
@@ -249,23 +325,19 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let label = model.label.as_ref();
-        // По IDEA модуль и Gradle source set выделяются жирным, остальные строки обычные.
-        let family = if matches!(model.item, TreeItem::Folder { kind, .. } if kind.emphasized()) {
-            FontFamily::Name("inter-reference-bold".into())
-        } else {
-            FontFamily::Proportional
-        };
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            FontId::new(metrics::BODY_SIZE, family),
+        let galley = layout_label(
+            ui.painter(),
+            label,
+            bold_label(model),
             color(self.palette.primary),
         );
         let label_width = galley.size().x;
-        let width = ui
-            .available_width()
-            .max(RowGeometry::width(model.depth, label_width));
-        let (row, _) =
-            ui.allocate_exact_size(vec2(width, metrics::TREE_ROW_HEIGHT), Sense::hover());
+        let (_, row) = ui.allocate_space(vec2(0., metrics::TREE_ROW_HEIGHT));
+        // Пустая часть строки остаётся кликабельной, но не расширяет контент.
+        let right = viewport
+            .right()
+            .max(row.left() + RowGeometry::width(model.depth, label_width));
+        let row = row.with_max_x(right);
         let geometry = RowGeometry::new(
             row,
             viewport,
@@ -562,6 +634,149 @@ mod tests {
             [Action::SetTreeScroll(proxy, 0, 650)]
         );
         assert_eq!(offset(proxy), vec2(0., 650.));
+    }
+
+    #[test]
+    fn resizing_tree_does_not_invent_or_drop_horizontal_overflow() {
+        use crate::{
+            localization::Localization,
+            presentation::{PanelId, Presentation},
+            ui::layout::WorkbenchLayout,
+            workspace::FileId,
+        };
+        use eframe::egui::{Color32, Context, Event, Modifiers, PointerButton, RawInput, Shape};
+
+        for overflow in [false, true] {
+            let context = Context::default();
+            let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            let mut state = Presentation::default();
+            state.dispatch(Action::ResizePanel(PanelId::Project, 2000));
+            let mut panel = studio.presentation.model().project.unwrap();
+            let command = panel.rows[0].context;
+            panel.epoch = 46;
+            panel.root = Some(serde_json::from_value(serde_json::json!(1)).unwrap());
+            panel.rows = (0..100)
+                .map(|id| ProjectRow {
+                    id: TreeId::File(FileId::Live(id)),
+                    label: if overflow && id == 99 {
+                        "long-file-name-".repeat(10).into()
+                    } else {
+                        "short.yml".into()
+                    },
+                    depth: 0,
+                    item: TreeItem::File(FileKind::Text),
+                    selected: false,
+                    select_action: Action::Unavailable,
+                    activate_action: Action::Unavailable,
+                    disclosure_action: None,
+                    context: command,
+                })
+                .collect();
+            panel.scroll = Some([if overflow { 37 } else { 0 }, 0]);
+            panel.restore_scroll = Some(TreeScrollRestore::Session);
+            let state_id = Id::unique(("project-tree", panel.epoch, panel.root))
+                .with(IdSalt::new("tree-viewport"));
+            let window = Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(
+                    1100. + 2. * (metrics::RAIL_WIDTH + metrics::ISLAND_INSET),
+                    600.,
+                ),
+            );
+            let initial = WorkbenchLayout::new(window, &state.model())
+                .project
+                .unwrap();
+            let start = initial.right_center() + vec2(metrics::ISLAND_GAP / 2., 0.);
+            let [r, g, b, a] = studio.palette.scroll_thumb.to_be_bytes();
+            let scrollbar_fill = Color32::from_rgba_unmultiplied(r, g, b, a);
+            let mut time = 0.;
+            let mut frame = |state: &mut Presentation, panel: &ProjectModel, events| {
+                let mut actions = Vec::new();
+                let mut input = RawInput {
+                    screen_rect: Some(window),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.25);
+                time += 0.25;
+                let layout = WorkbenchLayout::new(window, &state.model());
+                let rect = layout.project.unwrap();
+                let out = context.run_ui(input, |ui| {
+                    studio.project_panel(ui, rect, panel, &mut actions);
+                    studio.panel_dividers(ui, &layout, &mut actions);
+                });
+                for action in actions {
+                    if matches!(action, Action::ResizePanel(..)) {
+                        state.dispatch(action);
+                    }
+                }
+                let bar = out.shapes.iter().any(|entry| {
+                    matches!(&entry.shape, Shape::Rect(shape)
+                        if shape.fill == scrollbar_fill && shape.rect.width() > shape.rect.height())
+                });
+                out.drop_without_applying_deltas();
+                (rect.width(), bar)
+            };
+            frame(&mut state, &panel, vec![]);
+            panel.restore_scroll = None;
+            frame(&mut state, &panel, vec![Event::PointerMoved(start)]);
+            frame(
+                &mut state,
+                &panel,
+                vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            for dx in 1..=16 {
+                let (width, bar) = frame(
+                    &mut state,
+                    &panel,
+                    vec![Event::PointerMoved(start + vec2(dx as f32, 0.))],
+                );
+                assert_eq!(
+                    bar, overflow,
+                    "overflow={overflow}, width={width}, drag={dx}"
+                );
+                assert_eq!(
+                    State::load(&context, state_id).unwrap().clamped_offset().x,
+                    if overflow { 37. } else { 0. },
+                );
+            }
+            assert!(
+                WorkbenchLayout::new(window, &state.model())
+                    .project
+                    .unwrap()
+                    .width()
+                    > initial.width() + 10.
+            );
+            if overflow {
+                // Сворачивание ветви убирает из проекции единственное длинное имя.
+                panel.rows.pop();
+                frame(
+                    &mut state,
+                    &panel,
+                    vec![Event::PointerButton {
+                        pos: start + vec2(16., 0.),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                assert!(!frame(&mut state, &panel, vec![]).1);
+                assert_eq!(
+                    State::load(&context, state_id).unwrap().clamped_offset().x,
+                    0.
+                );
+            }
+        }
     }
 
     #[test]
