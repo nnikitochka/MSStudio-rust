@@ -503,6 +503,8 @@ impl Studio {
             return;
         }
         let update = self.draw_workbench(ui, &layout, &model, &mut actions);
+        let has_other_tabs = model.editor.tabs.len() > 1;
+        let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
         // временный снимок отрисованного кадра уже освобождён.
         drop(model);
@@ -531,6 +533,22 @@ impl Studio {
                 )) => {
                     self.presentation.session_notice(reason);
                     true
+                }
+                editor::DocumentUpdate::Experimental(Ok(input))
+                    if main_menu_open
+                        || editor::experimental::loses_input_owner(
+                            &actions,
+                            input.id,
+                            has_other_tabs,
+                        ) =>
+                {
+                    if editor::experimental::has_document_input(&input) {
+                        self.presentation
+                            .session_notice(Key::EditorExperimentalInputInterrupted);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 editor::DocumentUpdate::Experimental(Ok(input)) => {
                     let feedback = self
@@ -712,6 +730,37 @@ impl eframe::App for Studio {
             eprintln!("{}", self.localization.text(Key::SessionSaveError));
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn workbench_frame_for_test(
+    state: Presentation,
+    events: Vec<eframe::egui::Event>,
+) -> Presentation {
+    let context = Context::default();
+    let mut studio = Studio::with_state(
+        &context,
+        Localization::russian(),
+        false,
+        false,
+        false,
+        state,
+        ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
+    );
+    context
+        .run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(1180., 760.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| studio.workbench(ui),
+        )
+        .drop_without_applying_deltas();
+    studio.presentation
 }
 
 #[cfg(test)]

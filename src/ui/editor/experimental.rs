@@ -8,8 +8,12 @@ use eframe::egui::{
 
 use crate::{
     localization::Key as Label,
-    presentation::{EditorDocument, EditorInput, EditorModel, EditorMove, ExperimentalInput},
+    presentation::{
+        Action, EditorDocument, EditorInput, EditorModel, EditorMove, ExperimentalInput,
+        WindowAction,
+    },
     theme::{EditorPalette, metrics},
+    workspace::FileId,
 };
 
 use super::{
@@ -56,6 +60,68 @@ impl Interaction {
     fn store(self, ctx: &Context) {
         ctx.data_mut(|data| data.insert_temp(Id::unique("experimental-editor-interaction"), self));
     }
+}
+
+/// Глобальные комбинации и другие панели уже могли удалить событие
+/// переключения из пакета ввода. Не угадываем, какие клавиши после него
+/// были адресованы новому файлу: прекращаем ввод на старом снимке.
+pub(in crate::ui) fn loses_input_owner(
+    queued: &[Action],
+    file: FileId,
+    has_other_tabs: bool,
+) -> bool {
+    queued.iter().any(|action| match *action {
+        Action::NextFile | Action::PreviousFile => has_other_tabs,
+        Action::OpenFile(other) => other != file,
+        Action::CloseFile(closed) | Action::SetCaret(closed, ..) => closed == file,
+        Action::OpenFileAt(..)
+        | Action::NavigateDiagnostic(..)
+        | Action::CloseFocusedContent
+        | Action::CloseFileGroup(..)
+        | Action::SelectRoot(_)
+        | Action::AddServerRoot
+        | Action::ManageProjects
+        | Action::OpenSearch
+        | Action::ToggleMenu
+        | Action::CloseMenu
+        | Action::Escape
+        | Action::ShowSwitcher(_)
+        | Action::ConfirmSwitcher
+        | Action::ChooseSwitcher(_)
+        | Action::FocusPanel(_)
+        | Action::ActivatePanel(_)
+        | Action::TogglePanel(_)
+        | Action::TogglePanelMaximized(_)
+        | Action::ToggleAllPanels
+        | Action::HidePanel(_)
+        | Action::HideActivePanel
+        | Action::RevealFile(_)
+        | Action::SelectTreeNode(_)
+        | Action::ActivateTreeNode(_)
+        | Action::ActivateSelectedTreeNode
+        | Action::ToggleFolder(_)
+        | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
+        Action::Unavailable
+        | Action::ResizePanel(..)
+        | Action::FocusEditor
+        | Action::SetTreeScroll(..)
+        | Action::SetEditorScroll(..)
+        | Action::MoveTreeSelection(_)
+        | Action::CaretRevealHandled(_)
+        | Action::RetrySave(_)
+        | Action::DismissProjectNotice
+        | Action::MoveSwitcher(_)
+        | Action::Window(WindowAction::ToggleMaximize) => false,
+    })
+}
+
+pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
+    input.commands.iter().any(|command| {
+        !matches!(
+            command,
+            EditorInput::SetCaret { .. } | EditorInput::Move { .. }
+        )
+    })
 }
 
 pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {

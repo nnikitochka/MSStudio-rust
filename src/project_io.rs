@@ -724,6 +724,90 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn experimental_same_frame_tab_shortcut_cannot_edit_either_file() {
+        use eframe::egui::{Event, Key, Modifiers};
+
+        let mut f = EditingFixture::new();
+        let original = "\u{feff}value: old\r\n";
+        let other_original = "value: second\r\n";
+        fs::write(f.root.join("second.yml"), other_original).unwrap();
+        action(&mut f.state, &f.repo, Action::ManageProjects);
+        project_action(&mut f.state, &f.repo, ProjectAction::Open(f.project_id));
+        let id_for = |state: &Presentation, label: &str| {
+            let model = state.model();
+            let TreeId::File(id) = model
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .find(|row| row.label.as_ref() == label)
+                .unwrap()
+                .id
+            else {
+                panic!("обычный файл")
+            };
+            id
+        };
+        let first = id_for(&f.state, "config.yml");
+        let second = id_for(&f.state, "second.yml");
+        action(&mut f.state, &f.repo, Action::OpenFile(second));
+        action(&mut f.state, &f.repo, Action::OpenFile(first));
+        f.state.configure_experimental_editor(true);
+        assert!(f.state.model().editor.active);
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .experimental
+                .is_some()
+        );
+        let keys = vec![
+            Event::ModifiersChanged(Modifiers::ALT),
+            Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            },
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::Text("не попадёт в старый файл".into()),
+        ];
+        f.state = crate::ui::workbench_frame_for_test(f.state, keys);
+        let after = f.state.model().editor.document.unwrap();
+        assert_eq!(after.id, second, "смена вкладки всё равно выполняется");
+        assert_eq!(after.document.text.as_ref(), "value: second\n");
+        assert!(
+            f.state
+                .next_save(std::time::Instant::now(), true)
+                .0
+                .is_none()
+        );
+        assert!(matches!(
+            f.state.project_status(),
+            Some((
+                crate::localization::Key::EditorExperimentalInputInterrupted,
+                _
+            ))
+        ));
+        action(&mut f.state, &f.repo, Action::OpenFile(first));
+        let after = f.state.model().editor.document.unwrap();
+        assert_eq!(after.id, first);
+        assert_eq!(after.document.text.as_ref(), "value: old\n");
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("second.yml")).unwrap(),
+            other_original
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn experimental_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
