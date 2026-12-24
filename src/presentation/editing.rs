@@ -19,6 +19,10 @@ impl Presentation {
         self.workspace.configure_experimental_editor(enabled);
     }
 
+    pub(crate) fn end_experimental_typing(&mut self) {
+        self.workspace.end_experimental_typing();
+    }
+
     /// Только токен владельца: быстрый ввод не удерживает снимок текста
     /// перед правкой и не строит старую модель кадра.
     pub(crate) fn experimental_input_target(&self) -> Option<super::ExperimentalInput> {
@@ -51,12 +55,17 @@ impl Presentation {
     ) -> super::ExperimentalFeedback {
         if self.project_busy()
             || self.project_is_modal()
+            || self.show_menu
             || self.search.is_some()
             || self.switcher.is_some()
         {
             return super::ExperimentalFeedback::default();
         }
+        let id = input.id;
         let feedback = self.workspace.apply_experimental_input(input, now);
+        if feedback.reveal_caret {
+            self.reveal_caret = Some(id);
+        }
         if feedback.changed {
             self.set_focus(FocusTarget::Editor);
             self.session_changed();

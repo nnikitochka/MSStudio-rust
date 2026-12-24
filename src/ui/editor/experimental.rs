@@ -21,6 +21,7 @@ use super::{
     viewport::{CONTENT_TOP, VisualLine},
 };
 
+pub(super) mod find_input;
 mod pointer;
 mod selection_rows;
 
@@ -130,9 +131,24 @@ pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
             EditorInput::SetCaret { .. }
                 | EditorInput::SetSelection { .. }
                 | EditorInput::Move { .. }
+                | EditorInput::Diagnostic(_)
+                | EditorInput::FindJump { .. }
+                | EditorInput::EndTyping
                 | EditorInput::PublishSelection
         )
     })
+}
+
+pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &ExperimentalInput) -> bool {
+    let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
+    !eframe::egui::Popup::is_any_open(ctx)
+        && Interaction::lookup(ctx, owner).is_some_and(|state| state.owned_last_frame)
+        && ctx.memory(|memory| memory.focused().is_none_or(|id| id == owner))
+        && ctx.input(|input| input.focused && input.viewport().visible() != Some(false))
+}
+
+pub(super) fn composition_active(ctx: &Context, owner: Id) -> bool {
+    Interaction::lookup(ctx, owner).is_some_and(|state| state.owns_composition)
 }
 
 /// Обычный набор клавиш уже принадлежит этой поверхности. Его можно
@@ -143,11 +159,9 @@ pub(in crate::ui) fn take_prepaint_input(
     mut target: ExperimentalInput,
 ) -> Option<ExperimentalInput> {
     let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
-    if eframe::egui::Popup::is_any_open(ctx)
-        || !Interaction::lookup(ctx, owner).is_some_and(|state| {
-            state.owned_last_frame && !state.gesture.dragging() && !state.owns_composition
-        })
-        || ctx.memory(|memory| memory.focused().is_some_and(|id| id != owner))
+    if !typing_has_owner(ctx, &target)
+        || !Interaction::lookup(ctx, owner)
+            .is_some_and(|state| !state.gesture.dragging() && !state.owns_composition)
     {
         return None;
     }
@@ -247,6 +261,7 @@ impl<'a> Surface<'a> {
         document_rect: Rect,
         viewport_rect: Rect,
         editor_active: bool,
+        field_focus: bool,
     ) -> Option<Self> {
         let model = active.experimental.as_ref()?;
         let head = model.primary.head;
@@ -340,7 +355,12 @@ impl<'a> Surface<'a> {
             && window_focused
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && active.editable;
-        let focused = enabled && editor_active && (state.editing_focus || !state.logical_focus);
+        let focused = enabled
+            && editor_active
+            && !field_focus
+            && (state.editing_focus
+                || !state.logical_focus
+                || ui.memory(|memory| memory.has_focus(owner)));
         state.logical_focus = editor_active;
         if !focused {
             state.cancel_composition();
@@ -550,6 +570,9 @@ impl<'a> Surface<'a> {
         let mut focused = self.focused;
         let mut interrupt_ime = self.interrupt_previous;
         let mut commands = Vec::new();
+        if self.previous_owner && !self.focused && self.enabled {
+            commands.push(EditorInput::EndTyping);
+        }
         if self.focused && self.overflow {
             return Some(Err(Label::EditorExperimentalInputInterrupted));
         }
@@ -581,6 +604,7 @@ impl<'a> Surface<'a> {
                             ..
                         } => {
                             let target = hit(*pos, PointerKind::Press);
+                            let was_focused = focused;
                             focused = target.is_some();
                             interrupt_ime |= self.state.cancel_composition();
                             if let Some(target) = target {
@@ -594,7 +618,7 @@ impl<'a> Surface<'a> {
                                 ))
                             } else {
                                 self.state.gesture.cancel();
-                                None
+                                was_focused.then_some(EditorInput::EndTyping)
                             }
                         }
                         Event::PointerMoved(pos) if self.state.gesture.dragging() => {
@@ -616,11 +640,16 @@ impl<'a> Surface<'a> {
                             publish |= self.state.gesture.release(*pos, time, distance);
                             command
                         }
+                        Event::PointerButton { pressed: true, .. } if focused => {
+                            interrupt_ime |= self.state.cancel_composition();
+                            Some(EditorInput::EndTyping)
+                        }
                         Event::WindowFocused(false) => {
+                            let was_focused = focused;
                             focused = false;
                             self.state.gesture.cancel();
                             interrupt_ime |= self.state.cancel_composition();
-                            None
+                            was_focused.then_some(EditorInput::EndTyping)
                         }
                         Event::WindowFocused(true) => {
                             focused = self.focused;
@@ -630,6 +659,9 @@ impl<'a> Surface<'a> {
                         Event::Ime(ImeEvent::Preedit { text, .. }) => {
                             self.state.preedit_active = !text.is_empty();
                             if self.state.preedit_active {
+                                if !self.state.owns_composition {
+                                    commands.push(EditorInput::EndTyping);
+                                }
                                 self.state.invalid_ime_commit = false;
                                 self.state.owns_composition = true;
                             }
@@ -641,6 +673,7 @@ impl<'a> Surface<'a> {
                         Event::Ime(ImeEvent::Commit(text)) => {
                             let valid_owner = !self.state.invalid_ime_commit
                                 && (self.previous_owner || self.state.owns_composition);
+                            let had_composition = self.state.owns_composition;
                             self.state.preedit.clear();
                             self.state.owns_composition = false;
                             self.state.preedit_active = false;
@@ -648,6 +681,11 @@ impl<'a> Surface<'a> {
                             if !valid_owner && !text.is_empty() {
                                 stale_commit = true;
                                 return false;
+                            }
+                            if !text.is_empty() && !had_composition {
+                                // Некоторые IME сразу подтверждают текст без
+                                // Preedit; это тоже завершение серии автопар.
+                                commands.push(EditorInput::EndTyping);
                             }
                             (!text.is_empty()).then(|| EditorInput::Insert(std::mem::take(text)))
                         }
@@ -819,7 +857,7 @@ fn ensure_visible(coordinate: f32, scroll: f32, viewport: f32, extent: f32) -> f
 fn keyboard_event(event: &mut Event, os: eframe::egui::os::OperatingSystem) -> Option<EditorInput> {
     match event {
         Event::Text(text) if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r") => {
-            Some(EditorInput::Insert(std::mem::take(text)))
+            Some(EditorInput::Type(std::mem::take(text)))
         }
         Event::Paste(text) if !text.is_empty() => Some(EditorInput::Insert(std::mem::take(text))),
         Event::Copy => Some(EditorInput::Copy),
@@ -850,6 +888,9 @@ fn key_command(
     mods: Modifiers,
     os: eframe::egui::os::OperatingSystem,
 ) -> Option<EditorInput> {
+    if let Some(direction) = super::selection::keys::diagnostic_key(key, mods) {
+        return Some(EditorInput::Diagnostic(direction));
+    }
     if let Some(operation) = super::keyboard_commands::operation(key, mods, os) {
         return Some(EditorInput::Operation(operation));
     }
@@ -974,7 +1015,7 @@ mod tests {
                         document.generation,
                     );
                     let mut surface =
-                        Surface::new(child, document, owner, rect, rect, active).unwrap();
+                        Surface::new(child, document, owner, rect, rect, active, false).unwrap();
                     // Имитируем уже подтверждённое попадание после виртуальной
                     // раскладки; сами границы проверяются тестами viewport.
                     for hit in &mut surface.pointer {
@@ -1023,7 +1064,7 @@ mod tests {
         assert_eq!(batch.revision, doc.experimental.as_ref().unwrap().revision);
         assert!(matches!(batch.commands.as_slice(), [
             EditorInput::SetCaret { byte: 2, extend: false },
-            EditorInput::Insert(first),
+            EditorInput::Type(first),
             EditorInput::Move { direction: EditorMove::Left, extend: true },
             EditorInput::Copy,
             EditorInput::Insert(paste),
@@ -1046,7 +1087,15 @@ mod tests {
             })
         };
         let commit = || Event::Ime(ImeEvent::Commit("完成".into()));
-        assert!(route(&ctx, &doc, true, false, vec![preedit()]).is_none());
+        assert!(matches!(
+            route(&ctx, &doc, true, false, vec![preedit()])
+                .unwrap()
+                .ok()
+                .unwrap()
+                .commands
+                .as_slice(),
+            [EditorInput::EndTyping]
+        ));
         assert!(
             route(
                 &ctx,
@@ -1066,9 +1115,17 @@ mod tests {
             .ok()
             .unwrap();
         assert!(
-            matches!(applied.commands.as_slice(), [EditorInput::Insert(text)] if text == "完成")
+            matches!(applied.commands.as_slice(), [EditorInput::EndTyping, EditorInput::Insert(text)] if text == "完成")
         );
-        assert!(route(&ctx, &doc, true, false, vec![preedit()]).is_none());
+        assert!(matches!(
+            route(&ctx, &doc, true, false, vec![preedit()])
+                .unwrap()
+                .ok()
+                .unwrap()
+                .commands
+                .as_slice(),
+            [EditorInput::EndTyping]
+        ));
         assert!(
             route(
                 &ctx,
@@ -1085,6 +1142,26 @@ mod tests {
             route(&ctx, &doc, true, false, vec![commit()]),
             Some(Err(Label::EditorExperimentalInputInterrupted))
         ));
+    }
+
+    #[test]
+    fn commit_without_preedit_ends_pair_provenance_before_insertion() {
+        let ctx = Context::default();
+        let doc = fixture();
+        assert!(route(&ctx, &doc, true, false, vec![]).is_none());
+        let batch = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Commit("完成".into()))],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(
+            matches!(batch.commands.as_slice(), [EditorInput::EndTyping, EditorInput::Insert(text)] if text == "完成")
+        );
     }
 
     #[test]
@@ -1105,7 +1182,9 @@ mod tests {
                 false,
                 vec![preedit("\n入力"), preedit("")]
             )
-            .is_none()
+            .unwrap()
+            .ok()
+            .is_some_and(|batch| matches!(batch.commands.as_slice(), [EditorInput::EndTyping]))
         );
         let paste = route(
             &ctx,
@@ -1149,7 +1228,7 @@ mod tests {
         .unwrap()
         .ok()
         .unwrap();
-        assert!(matches!(input.commands.as_slice(), [EditorInput::Insert(text)] if text == "€"));
+        assert!(matches!(input.commands.as_slice(), [EditorInput::Type(text)] if text == "€"));
     }
 
     #[test]
@@ -1182,7 +1261,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
         let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
         ctx.run_ui(RawInput::default(), |ui| {
-            let mut surface = Surface::new(ui, &doc, owner, rect, rect, true).unwrap();
+            let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let at = pos2(100., 180.);
             surface.pointer.push(PointerHit {
                 pos: at,
@@ -1240,7 +1319,7 @@ mod tests {
         let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
         ctx.run_ui(RawInput::default(), |ui| {
-            let mut surface = Surface::new(ui, &doc, owner, rect, rect, true).unwrap();
+            let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             surface.state.skip_reveal = true;
             surface.state.owned_last_frame = true;
             surface.state.store(ui.ctx());
@@ -1252,7 +1331,7 @@ mod tests {
             ui.ctx().data_mut(|data| {
                 data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame))
             });
-            let surface = Surface::new(ui, &doc, owner, rect, rect, true).unwrap();
+            let surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             assert!(surface.needs_reveal());
             assert!(
                 surface
@@ -1284,16 +1363,20 @@ mod tests {
             ),
             Some(Err(Label::EditorExperimentalInputInterrupted))
         ));
-        assert!(
-            route(
-                &ctx,
-                &doc,
-                true,
-                false,
-                vec![click, Event::Text("x".into())]
-            )
-            .is_none()
-        );
+        let batch = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![click, Event::Text("x".into())],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            batch.commands.as_slice(),
+            [EditorInput::EndTyping]
+        ));
         assert!(route(&ctx, &doc, true, false, vec![Event::Text("x".into())]).is_none());
     }
 }

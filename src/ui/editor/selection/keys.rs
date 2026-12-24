@@ -56,7 +56,7 @@ fn ctrl_w(event: &Event) -> bool {
 
 pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDirection> {
     let Event::Key {
-        key: Key::F2,
+        key,
         pressed: true,
         modifiers,
         ..
@@ -64,13 +64,23 @@ pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDire
     else {
         return None;
     };
-    (!modifiers.alt && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd).then_some(
-        if modifiers.shift {
+    diagnostic_key(*key, *modifiers)
+}
+
+pub(in crate::ui::editor) fn diagnostic_key(
+    key: Key,
+    modifiers: Modifiers,
+) -> Option<DiagnosticDirection> {
+    (key == Key::F2
+        && !modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd)
+        .then_some(if modifiers.shift {
             DiagnosticDirection::Previous
         } else {
             DiagnosticDirection::Next
-        },
-    )
+        })
 }
 
 pub(in crate::ui::editor) fn command(event: &Event) -> Option<Command> {

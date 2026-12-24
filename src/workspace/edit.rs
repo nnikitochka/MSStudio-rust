@@ -618,8 +618,7 @@ impl Workspace {
             let bytes = state.experimental.as_ref().map_or_else(
                 || preview.bytes() + state.bytes_extra(&preview),
                 |candidate| {
-                    candidate.buffer.retained_bytes()
-                        + preview.metadata.bytes()
+                    candidate.retained_with_metadata(&preview.metadata)
                         + state.disk_snapshot_bytes()
                 },
             );

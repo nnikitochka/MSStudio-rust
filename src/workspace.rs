@@ -708,6 +708,7 @@ impl Workspace {
 
     fn set_active(&mut self, file: Option<FileId>) {
         if self.active_file != file {
+            self.end_experimental_typing();
             self.release_active_image();
         }
         self.active_file = file;

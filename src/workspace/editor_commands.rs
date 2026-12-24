@@ -4,8 +4,10 @@ use std::ops::Range;
 use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 
 mod comment;
+pub(crate) mod diagnostic;
 mod enter;
 pub(crate) mod lexical;
+pub(crate) mod pairs;
 
 pub(crate) use msstudio::editor_engine::Selection;
 

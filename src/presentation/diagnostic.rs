@@ -45,41 +45,12 @@ pub(crate) fn target_byte(
     caret: usize,
     direction: DiagnosticDirection,
 ) -> Option<usize> {
-    let offsets = document
-        .analysis()?
-        .diagnostics()
-        .filter(|diagnostic| diagnostic.kind.is_error())
-        .map(|diagnostic| {
-            document
-                .text
-                .floor_char_boundary(diagnostic.range.start.min(document.text.len()))
-        });
-    select_offset(offsets, caret, direction)
-}
-
-fn select_offset(
-    offsets: impl Iterator<Item = usize>,
-    caret: usize,
-    direction: DiagnosticDirection,
-) -> Option<usize> {
-    let (mut closest, mut wrap) = (None, None);
-    let forward = direction == DiagnosticDirection::Next;
-    let choose = |old: Option<usize>, value: usize| {
-        Some(old.map_or(value, |old| {
-            if forward {
-                old.min(value)
-            } else {
-                old.max(value)
-            }
-        }))
-    };
-    for offset in offsets {
-        wrap = choose(wrap, offset);
-        if (forward && offset > caret) || (!forward && offset < caret) {
-            closest = choose(closest, offset);
-        }
-    }
-    closest.or(wrap)
+    crate::workspace::editor_commands::diagnostic::target_byte(
+        &document.text,
+        document.analysis(),
+        caret,
+        direction,
+    )
 }
 
 #[cfg(test)]
@@ -93,20 +64,6 @@ mod tests {
         presentation::{Action, Effect},
         workspace::LoadedDocument,
     };
-
-    #[test]
-    fn closest_strictly_in_direction_with_cyclic_wrap_and_duplicate_offsets() {
-        let stops = [19, 3, 10, 10, 0];
-        let select = |at, direction| select_offset(stops.into_iter(), at, direction);
-        use DiagnosticDirection::*;
-        assert_eq!(select(10, Next), Some(19));
-        assert_eq!(select(19, Next), Some(0));
-        assert_eq!(select(10, Previous), Some(3));
-        assert_eq!(select(0, Previous), Some(19));
-        assert_eq!(select_offset([10].into_iter(), 10, Next), Some(10));
-        assert_eq!(select_offset([10].into_iter(), 10, Previous), Some(10));
-        assert_eq!(select_offset([].into_iter(), 10, Next), None);
-    }
 
     #[test]
     fn active_read_only_text_can_cycle_and_preserves_bytes_and_save_state() {

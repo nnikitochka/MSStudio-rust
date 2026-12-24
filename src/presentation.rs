@@ -8,7 +8,9 @@ mod projects;
 mod search;
 mod session;
 
-pub(crate) use crate::workspace::editor_commands::Operation as EditorOperation;
+pub(crate) use crate::workspace::editor_commands::{
+    Operation as EditorOperation, diagnostic::DiagnosticDirection,
+};
 pub(crate) use crate::workspace::{
     EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
 };
@@ -106,12 +108,6 @@ pub(crate) enum WindowAction {
     Minimize,
     ToggleMaximize,
     Close,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum DiagnosticDirection {
-    Next,
-    Previous,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

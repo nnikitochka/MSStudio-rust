@@ -3,13 +3,13 @@ use std::path::Path;
 use super::{EditorInput as E, EditorMove as M, Operation as Op, *};
 use crate::workspace::LoadedDocument;
 
-struct Fixture {
-    workspace: Workspace,
-    file: FileId,
+pub(super) struct Fixture {
+    pub(super) workspace: Workspace,
+    pub(super) file: FileId,
 }
 
 impl Fixture {
-    fn new(path: &str, text: &str) -> Self {
+    pub(super) fn new(path: &str, text: &str) -> Self {
         let mut workspace = Workspace::demo();
         workspace.configure_experimental_editor(true);
         let file = FileId::PluginDescriptor;
@@ -20,7 +20,7 @@ impl Fixture {
         Self { workspace, file }
     }
 
-    fn input(&self, commands: Vec<E>) -> ExperimentalInput {
+    pub(super) fn input(&self, commands: Vec<E>) -> ExperimentalInput {
         ExperimentalInput {
             id: self.file,
             epoch: self.workspace.epoch(),
@@ -30,7 +30,7 @@ impl Fixture {
         }
     }
 
-    fn run(&mut self, commands: Vec<E>) -> ExperimentalFeedback {
+    pub(super) fn run(&mut self, commands: Vec<E>) -> ExperimentalFeedback {
         let input = self.input(commands);
         let result = self
             .workspace
@@ -39,7 +39,7 @@ impl Fixture {
         result
     }
 
-    fn select(&mut self, selection: Selection) {
+    pub(super) fn select(&mut self, selection: Selection) {
         self.run(vec![E::SetSelection {
             anchor: selection.anchor,
             head: selection.head,
@@ -50,7 +50,7 @@ impl Fixture {
         self.run(vec![E::Operation(op)])
     }
 
-    fn snapshot(&self) -> (String, Selection) {
+    pub(super) fn snapshot(&self) -> (String, Selection) {
         (
             self.workspace.document(self.file).unwrap().text.to_string(),
             self.workspace
@@ -60,7 +60,7 @@ impl Fixture {
         )
     }
 
-    fn revision(&self) -> Revision {
+    pub(super) fn revision(&self) -> Revision {
         self.workspace
             .experimental_document(self.file)
             .unwrap()

@@ -446,8 +446,18 @@ impl Studio {
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
+        let target = self.presentation.experimental_input_target();
+        if self.pending_edit_exit.is_some()
+            || !target
+                .as_ref()
+                .is_some_and(|target| editor::experimental::typing_has_owner(ui.ctx(), target))
+        {
+            // Потеря владельца (включая окно/поиск/диалог) завершает
+            // серию автопар без изменения текста и истории.
+            self.presentation.end_experimental_typing();
+        }
         if self.pending_edit_exit.is_none()
-            && let Some(target) = self.presentation.experimental_input_target()
+            && let Some(target) = target
             && let Some(input) = editor::experimental::take_prepaint_input(ui.ctx(), target)
             && self.apply_candidate_input(ui.ctx(), input)
         {
@@ -551,6 +561,7 @@ impl Studio {
                             has_other_tabs,
                         ) =>
                 {
+                    self.presentation.end_experimental_typing();
                     if editor::experimental::has_document_input(&input) {
                         self.presentation
                             .session_notice(Key::EditorExperimentalInputInterrupted);
@@ -584,9 +595,17 @@ impl Studio {
         context: &Context,
         input: crate::presentation::ExperimentalInput,
     ) -> bool {
+        // Find продвигается только после принятой правки, не после
+        // отклонённого или устаревшего намерения UI.
+        let owner = editor::editable::widget_id(input.epoch, input.id, input.generation);
         let feedback = self
             .presentation
             .apply_experimental_input(input, Instant::now());
+        if feedback.error.is_none()
+            && let Some(byte) = feedback.find_resume
+        {
+            editor::find::resume(context, owner, byte);
+        }
         if let Some(text) = feedback.clipboard {
             context.copy_text(text);
         }

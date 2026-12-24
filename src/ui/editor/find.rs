@@ -26,7 +26,7 @@ use super::{color, editable::widget_id, section};
 
 use query::{Matches, Options, QUERY_LIMIT, REPLACEMENT_LIMIT};
 
-pub(super) use paint::mark;
+pub(super) use paint::{mark, mark_row};
 pub(super) use query::Edit;
 
 const ROW: f32 = 31.;
@@ -38,9 +38,36 @@ enum Mode {
     Replace,
 }
 
+// Поиск не должен удерживать рабочий буфер собственного редактора:
+// его ревизия уникальна даже после undo.
+#[derive(Clone)]
+enum SourceIdentity {
+    Legacy(TextSource),
+    Experimental(msstudio::editor_engine::Revision),
+}
+
+impl SourceIdentity {
+    fn new(source: &TextSource) -> Self {
+        match source {
+            TextSource::Legacy(_) => Self::Legacy(source.clone()),
+            TextSource::Experimental(snapshot) => Self::Experimental(snapshot.revision()),
+        }
+    }
+
+    fn matches(&self, source: &TextSource) -> bool {
+        match (self, source) {
+            (Self::Legacy(old), TextSource::Legacy(_)) => old.same_identity(source),
+            (Self::Experimental(old), TextSource::Experimental(snapshot)) => {
+                *old == snapshot.revision()
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Snapshot {
-    source: TextSource,
+    source: SourceIdentity,
     query: String,
     options: Options,
     matches: Arc<Matches>,
@@ -74,7 +101,7 @@ impl EditorFind {
         let snapshot = self.snapshot.as_ref()?;
         snapshot
             .source
-            .same_identity(text)
+            .matches(text)
             .then_some((&snapshot.matches.ranges, self.current))
     }
 }
@@ -82,7 +109,7 @@ impl EditorFind {
 impl State {
     fn refresh(&mut self, source: &TextSource, caret: usize) -> bool {
         if self.snapshot.as_ref().is_some_and(|snapshot| {
-            source.same_identity(&snapshot.source)
+            snapshot.source.matches(source)
                 && self.query == snapshot.query
                 && self.options == snapshot.options
         }) {
@@ -91,7 +118,7 @@ impl State {
         let matches = Arc::new(Matches::collect(source, &self.query, self.options));
         self.current = matches.near(self.resume.take().unwrap_or(caret));
         self.snapshot = Some(Snapshot {
-            source: source.clone(),
+            source: SourceIdentity::new(source),
             query: self.query.clone(),
             options: self.options,
             matches,
@@ -126,7 +153,7 @@ pub(super) fn release(data: &mut IdTypeMap, widget: Id) {
     }
 }
 
-pub(super) fn resume(context: &Context, widget: Id, byte: usize) {
+pub(in crate::ui) fn resume(context: &Context, widget: Id, byte: usize) {
     context.data_mut(|data| {
         if let Some(mut state) = data.get_temp::<State>(state_id(widget)) {
             state.resume = Some(byte);
@@ -164,6 +191,12 @@ fn initial_caret<'a>(
     doc: &'a EditorDocument,
 ) -> (usize, Option<&'a str>) {
     let text = &doc.document.text;
+    if let Some(model) = &doc.experimental {
+        let start = model.primary.anchor.min(model.primary.head);
+        let end = model.primary.anchor.max(model.primary.head);
+        let selected = text.get(start..end).filter(|selected| !selected.is_empty());
+        return (start, selected);
+    }
     if let Some(range) =
         TextEditState::load(context, widget).and_then(|state| state.cursor.char_range())
     {
@@ -523,12 +556,21 @@ pub(super) fn render(
 ) -> (Rect, EditorFind) {
     let widget = widget_id(doc.epoch, doc.id, doc.generation);
     let id = state_id(widget);
-    let enabled = ui.is_enabled() && editor_active && !eframe::egui::Popup::is_any_open(ui.ctx());
+    let enabled = ui.is_enabled()
+        && editor_active
+        && !eframe::egui::Popup::is_any_open(ui.ctx())
+        && (doc.experimental.is_none()
+            || ui.input(|input| input.focused && input.viewport().visible() != Some(false)));
     let mut state = ui
         .ctx()
         .data_mut(|data| data.get_temp::<State>(id))
         .unwrap_or_default();
-    let open = if enabled && !super::editable::composition_active(ui.ctx(), doc) {
+    let composing_document = if doc.experimental.is_some() {
+        super::experimental::composition_active(ui.ctx(), widget)
+    } else {
+        super::editable::composition_active(ui.ctx(), doc)
+    };
+    let open = if enabled && !composing_document {
         open_shortcut(ui)
     } else {
         None
@@ -563,7 +605,7 @@ pub(super) fn render(
     }
     let needs_refresh = |state: &State| {
         !state.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.source.same_identity(&doc.document.text)
+            snapshot.source.matches(&doc.document.text)
                 && snapshot.query == state.query
                 && snapshot.options == state.options
         })
@@ -586,11 +628,13 @@ pub(super) fn render(
         ui.memory_mut(|mem| mem.request_focus(query_id));
         selection(ui, query_id, &state.query);
     }
-    let composing = enabled && observe_ime(ui, [query_id, replace_id], &mut state);
+    let body_composing = doc.experimental.is_some() && composing_document;
+    let composing =
+        enabled && !body_composing && observe_ime(ui, [query_id, replace_id], &mut state);
     let previous_field = ui
         .memory(|mem| mem.focused())
         .filter(|id| *id == query_id || *id == replace_id);
-    let keyboard = if enabled {
+    let keyboard = if enabled && !body_composing {
         keyboard(ui, query_id, replace_id, composing)
     } else {
         Intent::default()
@@ -604,8 +648,17 @@ pub(super) fn render(
         ROW
     };
     let bar = body.with_max_y((body.top() + bar_height).min(body.bottom()));
-    let mut buttons = controls(ui, bar, widget, &mut state, language, theme);
-    if !enabled {
+    let mut buttons = if body_composing {
+        // Пока IME принадлежит документу, поле поиска не может забрать
+        // его отложенный Commit при смешанном клике/вводе.
+        ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
+            controls(ui, bar, widget, &mut state, language, theme)
+        })
+        .inner
+    } else {
+        controls(ui, bar, widget, &mut state, language, theme)
+    };
+    if !enabled || body_composing {
         buttons = Intent::default();
     } else if (buttons.move_back.is_some() || buttons.replace.is_some())
         && let Some(previous_field) = previous_field

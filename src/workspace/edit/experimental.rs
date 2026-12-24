@@ -1,6 +1,6 @@
 //! Явно включаемый ввод использует тот же журнал и те же ограничения
 //! рабочей области, но единственный текст хранит модель редактора.
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{borrow::Cow, ops::Range, sync::Arc, time::Instant};
 
 use msstudio::editor_engine::{
     Command, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement, Revision, Selection,
@@ -10,8 +10,13 @@ use unicode_segmentation::GraphemeCursor;
 
 use super::{Documents, EditState, MAX_EDIT_BYTES, TextEncoding};
 use crate::workspace::{
-    AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxSnapshot, Workspace,
-    editor_commands::{self, Operation},
+    AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxAnalysis, SyntaxSnapshot,
+    Workspace,
+    editor_commands::{
+        self, Operation,
+        diagnostic::{self, DiagnosticDirection},
+        pairs::{self, Pairs},
+    },
     navigation,
 };
 
@@ -38,9 +43,14 @@ pub(crate) enum EditorInput {
     SetCaret { byte: usize, extend: bool },
     SetSelection { anchor: usize, head: usize },
     PublishSelection,
+    EndTyping,
     Operation(Operation),
+    Diagnostic(DiagnosticDirection),
+    FindJump { range: Range<usize>, select: bool },
+    ReplaceRange { range: Range<usize>, text: String },
     Move { direction: EditorMove, extend: bool },
     Insert(String),
+    Type(String),
     Backspace,
     Delete,
     Undo,
@@ -69,12 +79,16 @@ pub(crate) struct ExperimentalFeedback {
     pub clipboard: Option<String>,
     pub primary: Option<String>,
     pub changed: bool,
+    pub text_changed: bool,
+    pub find_resume: Option<usize>,
+    pub reveal_caret: bool,
     pub error: Option<EditError>,
 }
 
 pub(super) struct ExperimentalState {
     pub(super) buffer: EditorBuffer,
     pub(super) metadata: PreviewMetadata,
+    pairs: Pairs,
 }
 
 impl ExperimentalState {
@@ -85,6 +99,7 @@ impl ExperimentalState {
         Some(Self {
             buffer: EditorBuffer::new(preview.text.to_string(), limit).ok()?,
             metadata: preview.metadata.clone(),
+            pairs: Pairs::default(),
         })
     }
 
@@ -93,7 +108,24 @@ impl ExperimentalState {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.buffer.retained_bytes() + self.metadata.bytes()
+        self.retained_with_metadata(&self.metadata)
+    }
+
+    pub(super) fn retained_with_metadata(&self, metadata: &PreviewMetadata) -> usize {
+        self.buffer.retained_bytes() + metadata.bytes() + self.pairs.heap_bytes()
+    }
+
+    fn analysis(&self) -> Option<&SyntaxAnalysis> {
+        match &self.metadata.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(&snapshot.analysis),
+            _ => None,
+        }
+    }
+
+    fn retain_pairs(&mut self) {
+        let selection = self.buffer.selections().primary();
+        self.pairs
+            .retain_selection(self.buffer.text(), selection.head, selection.anchor);
     }
 
     fn select(&mut self, byte: usize, extend: bool) -> Result<EditOutcome, EditError> {
@@ -132,16 +164,161 @@ impl ExperimentalState {
         ) else {
             return Ok(EditOutcome::Unchanged);
         };
-        self.buffer.apply_guarded(
-            self.buffer.revision(),
-            &[Replacement {
-                range: edit.range,
-                text: &edit.text,
-            }],
-            &[edit.selection],
-            0,
+        self.replace_tracked(edit.range, &edit.text, edit.selection, guard)
+    }
+
+    /// Отражаем только принятую байтовую замену. При отказе ядро/история/
+    /// происхождение пар остаются неизменными.
+    fn replace_tracked(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let outcome = apply_splice(&mut self.buffer, range.clone(), text, selection, guard)?;
+        if outcome == EditOutcome::TextChanged {
+            self.pairs.edited(range, text.len());
+        }
+        Ok(outcome)
+    }
+
+    fn insert(
+        &mut self,
+        value: &str,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let value = normalize_input(value)?;
+        let range = self.buffer.selections().primary().range();
+        let selection = Selection::caret(range.start + value.len());
+        self.replace_tracked(range, &value, selection, guard)
+    }
+
+    fn type_text(
+        &mut self,
+        value: String,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let format = self.metadata.syntax_format;
+        if !pairs::trigger(&value, format) {
+            return self.insert(&value, guard);
+        }
+        // Только односимвольный триггер может потребить provenance при
+        // overtype. Рабочая копия ограничена 64 парами, не размером текста.
+        let mut next = self.pairs.clone();
+        let typed = next.type_text(
+            self.buffer.text(),
+            self.buffer.selections().primary(),
+            value,
+            format,
+            self.analysis()
+                .map(|analysis| (self.buffer.text(), analysis)),
+        );
+        let edit = typed.edit;
+        let outcome = apply_splice(
+            &mut self.buffer,
+            edit.range.clone(),
+            &edit.text,
+            edit.selection,
             guard,
-        )
+        )?;
+        if outcome == EditOutcome::TextChanged {
+            next.edited(edit.range, edit.text.len());
+            if let Some(generated) = typed.generated {
+                next.register(generated);
+            }
+        }
+        self.pairs = next;
+        Ok(outcome)
+    }
+
+    fn delete(
+        &mut self,
+        backward: bool,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        if backward
+            && let Some(edit) = self.pairs.paired_backspace(
+                self.buffer.text(),
+                self.buffer.selections().primary(),
+                self.metadata.syntax_format,
+            )
+        {
+            return self.replace_tracked(edit.range, &edit.text, edit.selection, guard);
+        }
+        // Обычное удаление по графемам остаётся в ядре. Для текущей одной
+        // каретки это одна замена: новый head — начало удалённого диапазона.
+        let before = self.buffer.text().len();
+        let outcome = self.buffer.dispatch_guarded(
+            self.buffer.revision(),
+            if backward {
+                Command::Backspace
+            } else {
+                Command::Delete
+            },
+            guard,
+        )?;
+        if outcome == EditOutcome::TextChanged && !self.pairs.is_empty() {
+            let start = self.buffer.selections().primary().head;
+            let removed = before - self.buffer.text().len();
+            self.pairs.edited(start..start + removed, 0);
+        }
+        Ok(outcome)
+    }
+
+    fn diagnostic(
+        &mut self,
+        direction: DiagnosticDirection,
+    ) -> Result<Option<EditOutcome>, EditError> {
+        let caret = self.buffer.selections().primary().head;
+        let Some(target) =
+            diagnostic::target_byte(self.buffer.text(), self.analysis(), caret, direction)
+        else {
+            return Ok(None);
+        };
+        // Повтор единственной ошибки раскрывает её, но не уничтожает выборку.
+        if target == caret {
+            return Ok(Some(EditOutcome::Unchanged));
+        }
+        self.select(target, false).map(Some)
+    }
+
+    fn find_jump(&mut self, range: Range<usize>, select: bool) -> Result<EditOutcome, EditError> {
+        self.buffer
+            .text()
+            .get(range.clone())
+            .ok_or(EditError::InvalidBoundary)?;
+        let outcome = self.buffer.set_selections(
+            self.buffer.revision(),
+            &[Selection {
+                anchor: range.start,
+                head: if select { range.end } else { range.start },
+            }],
+            0,
+        )?;
+        self.pairs.clear();
+        Ok(outcome)
+    }
+
+    fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        self.buffer
+            .text()
+            .get(range.clone())
+            .ok_or(EditError::InvalidBoundary)?;
+        // План поиска уже описан в нормализованных байтах. Скрытая
+        // нормализация изменила бы рассчитанную позицию следующего совпадения.
+        if text.len() > MAX_EDIT_BYTES {
+            return Err(EditError::FileTooLarge);
+        }
+        let selection = Selection::caret(range.start + text.len());
+        let outcome = self.replace_tracked(range, text, selection, guard)?;
+        self.pairs.clear();
+        Ok(outcome)
     }
 
     fn line_column(&self) -> (usize, usize) {
@@ -162,6 +339,22 @@ impl ExperimentalState {
                 + 1,
         )
     }
+}
+
+fn apply_splice(
+    buffer: &mut EditorBuffer,
+    range: Range<usize>,
+    text: &str,
+    selection: Selection,
+    guard: impl FnOnce(EditImpact) -> bool,
+) -> Result<EditOutcome, EditError> {
+    buffer.apply_guarded(
+        buffer.revision(),
+        &[Replacement { range, text }],
+        &[selection],
+        0,
+        guard,
+    )
 }
 
 impl EditState {
@@ -204,14 +397,28 @@ impl Documents {
             .states
             .get_mut(&id)
             .and_then(|state| state.experimental.as_mut())
-            && editor.buffer.selections().primary().head != byte
         {
-            let _ = editor.select(byte, false);
+            editor.pairs.clear();
+            if editor.buffer.selections().primary().head != byte {
+                let _ = editor.select(byte, false);
+            }
         }
     }
 }
 
 impl Workspace {
+    /// Не оставляем происхождение скобок после передачи ввода другой панели,
+    /// вкладке или оконному/IME контексту.
+    pub(crate) fn end_experimental_typing(&mut self) {
+        if let Some(editor) = self
+            .active_file
+            .and_then(|id| self.edits.states.get_mut(&id))
+            .and_then(|state| state.experimental.as_mut())
+        {
+            editor.pairs.clear();
+        }
+    }
+
     pub(crate) fn experimental_document(&self, id: FileId) -> Option<ExperimentalDocument> {
         let editor = self.edits.states.get(&id)?.experimental.as_ref()?;
         Some(ExperimentalDocument {
@@ -309,14 +516,7 @@ impl Workspace {
                 let revision = editor.buffer.revision();
                 let mut clipboard_on_change = None;
                 let mut max_columns = 0;
-                let command_for_input = |event| match event {
-                    EditorInput::Backspace => Command::Backspace,
-                    EditorInput::Delete => Command::Delete,
-                    EditorInput::Undo => Command::Undo,
-                    EditorInput::Redo => Command::Redo,
-                    _ => unreachable!("не текстовая команда"),
-                };
-                let metadata_bytes = editor.metadata.bytes();
+                let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
                 let guard = |impact: msstudio::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
                     impact.lines <= MAX_LINES
@@ -335,16 +535,66 @@ impl Workspace {
                             feedback.error = Some(EditError::StaleRevision);
                             break;
                         }
-                        editor.select(byte, extend)
+                        let outcome = editor.select(byte, extend);
+                        if outcome.is_ok() {
+                            editor.pairs.clear();
+                        }
+                        outcome
                     }
                     EditorInput::SetSelection { anchor, head } => {
                         if input.revision != revision {
                             feedback.error = Some(EditError::StaleRevision);
                             break;
                         }
-                        editor
-                            .buffer
-                            .set_selections(revision, &[Selection { anchor, head }], 0)
+                        let outcome = editor.buffer.set_selections(
+                            revision,
+                            &[Selection { anchor, head }],
+                            0,
+                        );
+                        if outcome.is_ok() {
+                            editor.pairs.clear();
+                        }
+                        outcome
+                    }
+                    EditorInput::EndTyping => {
+                        editor.pairs.clear();
+                        continue;
+                    }
+                    EditorInput::Diagnostic(direction) => {
+                        editor.diagnostic(direction).map(|outcome| {
+                            if outcome.is_some() {
+                                feedback.reveal_caret = true;
+                                feedback.changed = true;
+                            }
+                            outcome.unwrap_or(EditOutcome::Unchanged)
+                        })
+                    }
+                    EditorInput::FindJump { range, select } => {
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        let outcome = editor.find_jump(range, select);
+                        if outcome.is_ok() {
+                            feedback.reveal_caret = true;
+                            feedback.changed = true;
+                        }
+                        outcome
+                    }
+                    EditorInput::ReplaceRange { range, text } => {
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        let outcome = editor.replace_range(range, &text, guard);
+                        if outcome.is_ok() {
+                            feedback.reveal_caret = true;
+                            feedback.changed = true;
+                        }
+                        if outcome == Ok(EditOutcome::TextChanged) {
+                            feedback.find_resume = Some(editor.buffer.selections().primary().head);
+                        }
+                        outcome
                     }
                     EditorInput::PublishSelection => {
                         let range = editor.buffer.selections().primary().range();
@@ -391,18 +641,35 @@ impl Workspace {
                         if value.is_empty() {
                             continue;
                         }
-                        normalize_input(&value).and_then(|value| {
-                            editor
-                                .buffer
-                                .dispatch_guarded(revision, Command::Insert(&value), guard)
-                        })
+                        editor.insert(&value, guard)
                     }
-                    other => {
-                        editor
-                            .buffer
-                            .dispatch_guarded(revision, command_for_input(other), guard)
+                    EditorInput::Type(value) => {
+                        if value.is_empty() {
+                            continue;
+                        }
+                        editor.type_text(value, guard)
+                    }
+                    EditorInput::Backspace => editor.delete(true, guard),
+                    EditorInput::Delete => editor.delete(false, guard),
+                    EditorInput::Undo | EditorInput::Redo => {
+                        let outcome = editor.buffer.dispatch_guarded(
+                            revision,
+                            if matches!(event, EditorInput::Undo) {
+                                Command::Undo
+                            } else {
+                                Command::Redo
+                            },
+                            guard,
+                        );
+                        if outcome.is_ok() {
+                            editor.pairs.clear();
+                        }
+                        outcome
                     }
                 };
+                if outcome.is_ok() {
+                    editor.retain_pairs();
+                }
                 match outcome {
                     Ok(EditOutcome::Unchanged) => {}
                     Ok(EditOutcome::SelectionChanged) => feedback.changed = true,
@@ -438,7 +705,7 @@ impl Workspace {
                 metadata.analysis = Some(AnalysisSnapshot::Projected(snapshot));
                 if self.reserve_preview(
                     input.id,
-                    editor.buffer.retained_bytes() + disk_bytes + metadata.bytes(),
+                    editor.retained_with_metadata(&metadata) + disk_bytes,
                 ) {
                     editor.metadata = metadata;
                 }
@@ -449,6 +716,7 @@ impl Workspace {
         }
         if text_changed {
             state.begin_revision(now);
+            feedback.text_changed = true;
         }
         self.edits.states.insert(input.id, state);
         feedback
@@ -627,3 +895,6 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod command_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod pair_and_navigation_tests;

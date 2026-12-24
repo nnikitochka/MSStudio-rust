@@ -1022,6 +1022,161 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn experimental_find_routes_same_frame_query_and_restores_selected_result() {
+        use eframe::egui::{Event, Key, Modifiers};
+        let mut f = EditingFixture::for_file("config.yml", "\u{feff}value: old old\r\n");
+        f.state.configure_experimental_editor(true);
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let (state, output) = crate::ui::workbench_frames_for_test(
+            f.state,
+            [
+                vec![],
+                vec![key(Key::F, ctrl), Event::Text("old".into())],
+                vec![],
+                vec![key(Key::Enter, Modifiers::NONE)],
+                vec![],
+                vec![key(Key::Escape, Modifiers::NONE)],
+                vec![],
+                vec![Event::Text("new".into())],
+            ],
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "value: old new\n"
+        );
+        assert!(state.next_save(std::time::Instant::now(), true).0.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_find_replace_one_and_all_from_actual_toolbar() {
+        use eframe::egui::{Event, Key, Modifiers, PointerButton, pos2};
+
+        let mut f = EditingFixture::for_file("config.yml", "\u{feff}value: old old old\r\n");
+        f.state.configure_experimental_editor(true);
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let y = crate::theme::metrics::HEADER_HEIGHT
+            + crate::theme::metrics::ISLAND_INSET
+            + crate::theme::metrics::TAB_HEADER_HEIGHT
+            + 45.;
+        let mouse = |x, pressed| Event::PointerButton {
+            pos: pos2(x, y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (state, output) = crate::ui::workbench_frames_for_test(
+            f.state,
+            [
+                vec![],
+                vec![key(Key::R, ctrl), Event::Text("old".into())],
+                vec![],
+                vec![Event::PointerMoved(pos2(600., y))],
+                vec![mouse(600., true)],
+                vec![mouse(600., false)],
+                vec![Event::Text("new".into())],
+                vec![],
+                vec![key(Key::Enter, Modifiers::NONE)],
+                vec![],
+                vec![Event::PointerMoved(pos2(1080., y))],
+                vec![mouse(1080., true)],
+                vec![mouse(1080., false)],
+                vec![],
+                vec![key(Key::Escape, Modifiers::NONE)],
+                vec![],
+                vec![key(Key::Z, ctrl)],
+            ],
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "value: new old old\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_find_replace_autosaves_bom_crlf_and_undo_restores_exact_disk_bytes() {
+        use crate::presentation::EditorInput as E;
+        let mut f = EditingFixture::new();
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let target = f.root.join("config.yml");
+        let original = "\u{feff}value: old\r\n";
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        let range = "value: ".len().."value: old".len();
+        let jump = experimental_batch(
+            &f.state,
+            vec![E::FindJump {
+                range: range.clone(),
+                select: true,
+            }],
+        );
+        let feedback = f.state.apply_experimental_input(jump, now);
+        assert!(feedback.reveal_caret && !feedback.text_changed);
+        assert!(f.state.next_save(now, true).0.is_none());
+
+        let replace = experimental_batch(
+            &f.state,
+            vec![E::ReplaceRange {
+                range,
+                text: "ёж🚀\nsecond: ok".into(),
+            }],
+        );
+        let feedback = f.state.apply_experimental_input(replace, now);
+        assert!(feedback.text_changed && feedback.error.is_none());
+        let record = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(commit.phase, SavePhase::Commit);
+        f.save(commit).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\u{feff}value: ёж🚀\r\nsecond: ok\r\n"
+        );
+
+        let undo = experimental_batch(&f.state, vec![E::Undo]);
+        assert!(f.state.apply_experimental_input(undo, now).text_changed);
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn experimental_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();

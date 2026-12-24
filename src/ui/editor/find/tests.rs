@@ -354,3 +354,45 @@ fn opening_find_and_typing_in_one_frame_edits_only_the_query() {
     );
     assert_eq!(h.source(), source);
 }
+
+#[test]
+fn candidate_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges() {
+    use msstudio::editor_engine::{EditorBuffer, Replacement, Selection, TextLimit};
+    let mut buffer = EditorBuffer::new("one one".to_owned(), TextLimit::default()).unwrap();
+    let mut state = State {
+        query: "one".into(),
+        ..Default::default()
+    };
+    let original = buffer.text().as_ptr();
+    {
+        let source = TextSource::Experimental(buffer.view().clone());
+        assert!(state.refresh(&source, 0));
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().matches.ranges,
+            [0..3, 4..7]
+        );
+        assert!(!state.refresh(&source, 0));
+    }
+    let old_revision = buffer.revision();
+    buffer
+        .apply(
+            old_revision,
+            &[Replacement {
+                range: 0..3,
+                text: "two",
+            }],
+            &[Selection::caret(3)],
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        buffer.text().as_ptr(),
+        original,
+        "поиск не удерживает Arc рабочего текста"
+    );
+    let source = TextSource::Experimental(buffer.view().clone());
+    assert!(state.refresh(&source, 0));
+    let ranges = &state.snapshot.as_ref().unwrap().matches.ranges;
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 4..7);
+}

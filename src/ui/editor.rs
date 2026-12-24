@@ -370,10 +370,25 @@ impl Studio {
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
+        // Один и тот же Find/Replace для обоих редактируемых поверхностей.
+        // Виртуальный preview больших файлов сохраняет прежний режим.
+        let (rect, search) = if active.experimental.is_some() {
+            find::render(ui, rect, active, editor_active, self.localization, palette)
+        } else {
+            (rect, find::EditorFind::default())
+        };
         let viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
         let gutter = &viewport.gutter;
-        let mut experiment =
-            experimental::Surface::new(ui, active, owner, rect, gutter.content(), editor_active);
+        let mut experiment = experimental::Surface::new(
+            ui,
+            active,
+            owner,
+            rect,
+            gutter.content(),
+            editor_active,
+            search.field_focus,
+        );
+        let matches = search.ranges(&active.document.text);
         let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
@@ -496,6 +511,22 @@ impl Studio {
                     );
                     painter.extend(shapes);
                 }
+                if let Some(matches) = matches
+                    && let Some(shaped_row) = galley.rows.first()
+                {
+                    let mut shapes = Vec::new();
+                    find::mark_row(
+                        painter.clip_rect(),
+                        origin,
+                        shaped_row,
+                        &active.document,
+                        range.clone(),
+                        matches,
+                        &palette.editor,
+                        &mut shapes,
+                    );
+                    painter.extend(shapes);
+                }
                 let find_link = |position| {
                     links::hit(
                         galley,
@@ -600,7 +631,10 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        experiment.and_then(|surface| surface.finish(ui, &palette.editor))
+        experiment.and_then(|surface| {
+            let input = surface.finish(ui, &palette.editor);
+            experimental::find_input::merge(active, search, input)
+        })
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {
