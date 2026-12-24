@@ -8,50 +8,30 @@ use eframe::egui::{
 
 use crate::theme::{ISLAND_DARK, metrics};
 
-#[derive(Clone, Copy)]
-enum BarKind {
-    Pane,
-    Tabs,
-}
+pub(super) mod tabs;
 
 /// ScrollArea берёт цвета из общего набора виджетов. Меняем их только на
 /// время отрисовки его полосы, не затрагивая содержимое, соседние элементы и id.
-fn with_bar_style<R>(ui: &mut Ui, kind: BarKind, show: impl FnOnce(&mut Ui, Arc<Style>) -> R) -> R {
+fn with_bar_style<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui, Arc<Style>) -> R) -> R {
     let content_style = ui.style().clone();
-    let tabs = matches!(kind, BarKind::Tabs);
     let style = ui.style_mut();
     let bar = &mut style.spacing.scroll;
     bar.floating = true;
     bar.floating_allocated_width = 0.;
     bar.foreground_color = false;
-    bar.bar_width = if tabs {
-        metrics::TAB_SCROLLBAR_HOVER_WIDTH
-    } else {
-        metrics::SCROLLBAR_WIDTH
-    };
-    bar.floating_width = if tabs {
-        metrics::TAB_SCROLLBAR_IDLE_WIDTH
-    } else {
-        metrics::SCROLLBAR_WIDTH
-    };
-    bar.bar_outer_margin = if tabs {
-        0.
-    } else {
-        metrics::SCROLLBAR_EDGE_INSET
-    };
-    bar.dormant_handle_opacity = if tabs { 0. } else { 1. };
+    bar.bar_width = metrics::SCROLLBAR_WIDTH;
+    bar.floating_width = metrics::SCROLLBAR_WIDTH;
+    bar.bar_outer_margin = metrics::SCROLLBAR_EDGE_INSET;
+    bar.dormant_handle_opacity = 1.;
     bar.active_handle_opacity = 1.;
     bar.interact_handle_opacity = 1.;
     bar.dormant_background_opacity = 0.;
     bar.active_background_opacity = 0.;
-    bar.interact_background_opacity = if tabs { 0. } else { 1. };
+    bar.interact_background_opacity = 1.;
 
     let palette = &ISLAND_DARK;
-    let (idle, hover, radius) = if tabs {
-        (palette.tab_scroll_thumb, palette.tab_scroll_thumb_hover, 3)
-    } else {
-        (palette.scroll_thumb, palette.scroll_thumb_hover, 4)
-    };
+    let idle = palette.scroll_thumb;
+    let hover = palette.scroll_thumb_hover;
     let rgba = |value: u32| {
         let [r, g, b, a] = value.to_be_bytes();
         Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -64,7 +44,7 @@ fn with_bar_style<R>(ui: &mut Ui, kind: BarKind, show: impl FnOnce(&mut Ui, Arc<
         (&mut widgets.active, hover),
     ] {
         widget.bg_fill = rgba(fill);
-        widget.corner_radius = CornerRadius::same(radius);
+        widget.corner_radius = CornerRadius::same(4);
     }
 
     let result = show(ui, content_style.clone());
@@ -92,12 +72,6 @@ pub(super) trait IslandScrollArea {
         count: usize,
         contents: impl FnOnce(&mut Ui, Range<usize>) -> R,
     ) -> ScrollAreaOutput<R>;
-
-    fn show_file_tabs<R>(
-        self,
-        ui: &mut Ui,
-        contents: impl FnOnce(&mut Ui) -> R,
-    ) -> ScrollAreaOutput<R>;
 }
 
 impl IslandScrollArea for ScrollArea {
@@ -114,7 +88,7 @@ impl IslandScrollArea for ScrollArea {
         ui: &mut Ui,
         contents: impl FnOnce(&mut Ui, Rect) -> R,
     ) -> ScrollAreaOutput<R> {
-        with_bar_style(ui, BarKind::Pane, |ui, style| {
+        with_bar_style(ui, |ui, style| {
             self.show_viewport(ui, |ui, viewport| {
                 ui.set_style(style);
                 contents(ui, viewport)
@@ -129,23 +103,10 @@ impl IslandScrollArea for ScrollArea {
         count: usize,
         contents: impl FnOnce(&mut Ui, Range<usize>) -> R,
     ) -> ScrollAreaOutput<R> {
-        with_bar_style(ui, BarKind::Pane, |ui, style| {
+        with_bar_style(ui, |ui, style| {
             self.show_rows(ui, height, count, |ui, rows| {
                 ui.set_style(style);
                 contents(ui, rows)
-            })
-        })
-    }
-
-    fn show_file_tabs<R>(
-        self,
-        ui: &mut Ui,
-        contents: impl FnOnce(&mut Ui) -> R,
-    ) -> ScrollAreaOutput<R> {
-        with_bar_style(ui, BarKind::Tabs, |ui, style| {
-            self.show(ui, |ui| {
-                ui.set_style(style);
-                contents(ui)
             })
         })
     }

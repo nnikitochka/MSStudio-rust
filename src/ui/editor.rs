@@ -64,9 +64,8 @@ impl Studio {
         model: &EditorModel,
         actions: &mut Vec<Action>,
     ) -> Option<EditorUpdate> {
-        let tabs = rect
-            .with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT - 4.0)
-            .shrink2(vec2(5., 0.));
+        let tab_header = rect.with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT - 4.0);
+        let tabs = tab_header.shrink2(vec2(5., 0.));
         let reveal_tab = if ui.is_enabled() {
             let selected = model.tabs.iter().find(|tab| tab.selected).map(|tab| tab.id);
             ui.ctx().data_mut(|data| {
@@ -80,6 +79,7 @@ impl Studio {
                         "editor-tabs",
                         epoch,
                     ));
+                    scroll::tabs::clear(data, epoch);
                 }
                 data.insert_temp(id, selection);
                 previous != Some(selection)
@@ -99,7 +99,7 @@ impl Studio {
         // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
         // области сохраняют собственную обработку направления прокрутки.
         tab_ui.style_mut().always_scroll_the_only_direction = true;
-        tab_scroll.show_file_tabs(&mut tab_ui, |ui| {
+        scroll::tabs::show(&mut tab_ui, tab_scroll, ui, tab_header, model.epoch, |ui| {
             for tab in &model.tabs {
                 let rect = self.editor_tab(ui, tab, model.active, actions);
                 // Выбранная вкладка становится видимой только при смене
