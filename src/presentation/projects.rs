@@ -1,14 +1,14 @@
 //! Пользовательские намерения, форма и состояние операций над проектами.
 //! Доступ к файловой системе выполняет отдельный адаптер project_io.
 
-use std::{io::ErrorKind, path::PathBuf};
+use std::{io::ErrorKind, path::PathBuf, sync::Arc};
 
 use msstudio::{
     image_preview::ImagePreviewError,
     project_files::ProjectTree,
     projects::{
-        PreparedDelete, PreparedMove, Project, ProjectError, ProjectFileId, ProjectId, RootBinding,
-        ServerRoot, ServerRootId,
+        PreparedCopy, PreparedDelete, PreparedMove, Project, ProjectError, ProjectFileId,
+        ProjectId, RootBinding, ServerRoot, ServerRootId,
     },
     session::ProjectSessionState,
 };
@@ -21,6 +21,8 @@ use crate::{
 use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
 
 mod deletion;
+mod file_copy;
+pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
 mod movement;
 mod path_display;
 pub(crate) use deletion::{
@@ -112,6 +114,11 @@ pub(crate) enum ProjectOperation {
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
+    PrepareCopy(Box<CopyTask>),
+    PasteFile {
+        clipboard: Arc<PreparedCopy>,
+        task: Box<PasteTask>,
+    },
     PrepareMove(Box<MoveTask>),
     MoveFile {
         task: Box<MoveTask>,
@@ -179,6 +186,11 @@ pub(crate) enum ProjectCompletion {
         result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
+    CopyPrepared {
+        task: Box<CopyTask>,
+        result: Result<Arc<PreparedCopy>, ProjectError>,
+    },
+    Pasted(PasteUpdate),
     MovePrepared {
         task: Box<MoveTask>,
         result: Result<Box<PreparedMove>, ProjectError>,
@@ -233,6 +245,8 @@ pub(super) struct Projects {
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
+    file_clipboard: Option<(u64, Arc<PreparedCopy>)>,
+    copy_pending: Option<file_copy::CopyPending>,
     delete: deletion::DeleteState,
     movement: movement::MoveState,
     move_notice: Option<(ProjectId, Key)>,
@@ -283,6 +297,8 @@ impl Projects {
                 Key::ProjectReadingFile
             }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+            ProjectOperation::PrepareCopy(_) => Key::ProjectCopyChecking,
+            ProjectOperation::PasteFile { .. } => Key::ProjectCopyPasting,
             ProjectOperation::PrepareMove(_) => Key::ProjectMoveChecking,
             ProjectOperation::MoveFile { .. } => Key::ProjectMoveMoving,
             ProjectOperation::PrepareDelete(_) => Key::ProjectDeleteChecking,
@@ -884,6 +900,11 @@ impl Presentation {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         }
         let completion = match completion {
+            ProjectCompletion::CopyPrepared { task, result } => {
+                return self.complete_copy_prepare(task, result);
+            }
+            ProjectCompletion::Pasted(update) => return self.complete_paste(update),
+            ProjectCompletion::Failed if self.copy_worker_failed() => return Effect::Changed,
             ProjectCompletion::MovePrepared { task, result } => {
                 return self.complete_move_prepare(task, result);
             }
@@ -919,7 +940,9 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
-            ProjectCompletion::MovePrepared { .. }
+            ProjectCompletion::CopyPrepared { .. }
+            | ProjectCompletion::Pasted(_)
+            | ProjectCompletion::MovePrepared { .. }
             | ProjectCompletion::Moved(_)
             | ProjectCompletion::DeletePrepared { .. }
             | ProjectCompletion::Deleted(_) => {
@@ -927,6 +950,7 @@ impl Presentation {
             }
             ProjectCompletion::Listed(Ok(list)) => session.list = list,
             ProjectCompletion::Opened(Ok((project, workspace))) => {
+                session.file_clipboard = None;
                 session.delete_notice = None;
                 session.move_notice = None;
                 session.remember(project);
@@ -955,6 +979,7 @@ impl Presentation {
                 }
             }
             ProjectCompletion::Created(Ok((project, workspace))) => {
+                session.file_clipboard = None;
                 session.delete_notice = None;
                 session.move_notice = None;
                 session.remember(project);
@@ -1343,5 +1368,11 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::MoveHasDraft => Key::ProjectMoveHasDraft,
         ProjectError::MoveDraftUnverifiable => Key::ProjectMoveDraftUnverifiable,
         ProjectError::MoveUnavailable => Key::ProjectMoveUnavailable,
+        ProjectError::CopyInvalid => Key::ProjectCopyInvalid,
+        ProjectError::CopyChanged => Key::ProjectCopyChanged,
+        ProjectError::CopyExists => Key::ProjectCopyExists,
+        ProjectError::CopyHasDraft => Key::ProjectCopyHasDraft,
+        ProjectError::CopyDraftUnverifiable => Key::ProjectCopyDraftUnverifiable,
+        ProjectError::CopyUnavailable => Key::ProjectCopyUnavailable,
     }
 }

@@ -18,11 +18,11 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
-    DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
+    CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel,
-    MoveUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
-    RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
+    MoveUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -173,6 +173,9 @@ pub(crate) enum Action {
     OpenSearch,
     RevealFile(FileId),
     CopyFilePath(FileId, FilePathKind),
+    CopyTreeFile(FileId),
+    PasteTreeFile(Option<TreeId>),
+    SelectTreeRoot,
     OpenFileExternally(FileId, ExternalOpenTarget),
     CloseFile(FileId),
     CloseFocusedContent,
@@ -683,6 +686,10 @@ impl Presentation {
                     self.set_focus(FocusTarget::Editor)
                 }
             }
+            Action::SelectTreeRoot => {
+                let changed = self.workspace.clear_tree_selection();
+                self.focus_panel(PanelId::Project) || changed
+            }
             Action::SelectTreeNode(node) => {
                 let changed = self.workspace.select_node(node);
                 self.focus_panel(PanelId::Project) || changed
@@ -733,6 +740,8 @@ impl Presentation {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed
             }
+            Action::CopyTreeFile(file) => return self.request_file_copy(file),
+            Action::PasteTreeFile(target) => return self.request_paste(target),
             Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
             Action::OpenFileExternally(file, target) => {
                 return self.request_external_open(file, target);

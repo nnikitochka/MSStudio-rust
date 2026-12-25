@@ -12,7 +12,7 @@ use super::{BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ServerRootId}
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix;
+pub(super) mod unix;
 #[cfg(test)]
 #[path = "import/unix_tests.rs"]
 mod unix_tests;

@@ -494,6 +494,15 @@ impl Studio {
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
+        let file_shortcuts = self.pending_edit_exit.is_none()
+            && !project::drag::captured(ui.ctx())
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            && self.presentation.file_keyboard_focus();
+        let (copy, paste) = project::clipboard::take(ui.ctx(), file_shortcuts);
+        if copy || paste {
+            let actions = self.presentation.tree_clipboard_actions(copy, paste);
+            self.apply_actions(ui.ctx(), actions);
+        }
         let target = (!project::drag::captured(ui.ctx()))
             .then(|| self.presentation.experimental_input_target())
             .flatten();

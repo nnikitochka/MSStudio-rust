@@ -866,6 +866,10 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn clear_tree_selection(&mut self) -> bool {
+        self.selected_node.take().is_some()
+    }
+
     pub(crate) fn selected_node(&self) -> Option<TreeId> {
         self.selected_node
     }

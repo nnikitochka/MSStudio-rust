@@ -76,7 +76,9 @@ impl Presentation {
         !matches!(self.projects.movement, MoveState::Idle)
     }
     pub(crate) fn file_mutation_running(&self) -> bool {
-        self.delete_moving() || matches!(self.projects.movement, MoveState::Moving(_))
+        self.delete_moving()
+            || self.paste_running()
+            || matches!(self.projects.movement, MoveState::Moving(_))
     }
     pub(crate) fn move_progress(&self) -> Option<Key> {
         match self.projects.movement {

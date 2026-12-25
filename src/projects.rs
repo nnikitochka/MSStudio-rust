@@ -15,6 +15,7 @@ mod deletion;
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
+mod file_copy;
 mod file_entry;
 mod images;
 mod import;
@@ -33,6 +34,7 @@ mod trash;
 pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
 };
+pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use import::{ImportConflicts, ImportMode};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
@@ -375,6 +377,12 @@ pub enum ProjectError {
     MoveHasDraft,
     MoveDraftUnverifiable,
     MoveUnavailable,
+    CopyInvalid,
+    CopyChanged,
+    CopyExists,
+    CopyHasDraft,
+    CopyDraftUnverifiable,
+    CopyUnavailable,
 }
 
 impl From<io::Error> for ProjectError {

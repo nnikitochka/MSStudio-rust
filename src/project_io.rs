@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod deletion;
+mod file_copy;
 mod movement;
 
 pub(crate) struct ProjectIo {
@@ -217,6 +218,10 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::PrepareCopy(task) => file_copy::prepare(repository, recovery, task),
+        ProjectOperation::PasteFile { clipboard, task } => {
+            file_copy::paste(repository, recovery, clipboard, task)
+        }
         ProjectOperation::PrepareMove(task) => movement::prepare(repository, recovery, task),
         ProjectOperation::MoveFile { task, prepared } => {
             movement::execute(repository, recovery, task, *prepared)
@@ -716,12 +721,17 @@ mod tests {
                 ProjectMenuEntry::Command(absolute),
                 ProjectMenuEntry::Separator,
                 ProjectMenuEntry::Command(delete),
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(copy_file),
+                ProjectMenuEntry::Command(paste_file),
             ] = menu.as_slice()
             else {
                 panic!("expected available file menu");
             };
             assert!(delete.enabled);
             assert!(matches!(delete.action, Action::PrepareDelete(_)));
+            assert!(copy_file.enabled && matches!(copy_file.action, Action::CopyTreeFile(_)));
+            assert!(!paste_file.enabled);
             for command in [name, relative] {
                 assert_eq!(
                     state.dispatch(command.action),
@@ -3925,5 +3935,103 @@ mod tests {
             "source"
         );
         assert!(!relocated.join("dest/x.txt").exists());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
+        use crate::{
+            localization::Key,
+            presentation::{ProjectMenuEntry, project_root_paste_menu, project_row_menu},
+        };
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        let proxy = sandbox.0.join("proxy");
+        fs::create_dir_all(game.join("empty")).unwrap();
+        fs::create_dir_all(proxy.join("folder")).unwrap();
+        fs::write(game.join("same.txt"), "source").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("copy").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let project = repo.add_root(&project.id(), "Proxy", &proxy).unwrap();
+        let proxy_id = project.roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let source = panel
+            .rows
+            .iter()
+            .find(|row| row.label.as_ref() == "same.txt")
+            .unwrap();
+        let TreeId::File(source_id) = source.id else {
+            panic!("source");
+        };
+        let empty = panel
+            .rows
+            .iter()
+            .find(|row| row.label.as_ref() == "empty")
+            .unwrap();
+        let TreeId::Folder(empty_id) = empty.id else {
+            panic!("folder");
+        };
+        action(&mut state, &repo, Action::OpenFile(source_id));
+        action(&mut state, &repo, source.select_action);
+        assert!(state.file_keyboard_focus());
+        let keys = state.tree_clipboard_actions(true, false);
+        assert_eq!(keys, [Action::CopyTreeFile(source_id)]);
+        action(&mut state, &repo, keys[0]);
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectCopyReady, true))
+        ));
+        let commands = project_row_menu(&state, empty);
+        let paste = commands
+            .iter()
+            .find_map(|entry| match entry {
+                ProjectMenuEntry::Command(c)
+                    if c.enabled
+                        && c.action == Action::PasteTreeFile(Some(TreeId::Folder(empty_id))) =>
+                {
+                    Some(c.action)
+                }
+                _ => None,
+            })
+            .expect("paste into empty folder");
+        action(&mut state, &repo, paste);
+        assert_eq!(
+            fs::read_to_string(game.join("empty/same.txt")).unwrap(),
+            "source"
+        );
+        assert_eq!(fs::read_to_string(game.join("same.txt")).unwrap(), "source");
+        assert!(
+            state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .any(|tab| tab.id == source_id)
+        );
+        action(&mut state, &repo, Action::SelectRoot(proxy_id));
+        action(&mut state, &repo, Action::SelectTreeRoot);
+        let paste = project_root_paste_menu(&state).unwrap();
+        assert!(paste.enabled);
+        assert_eq!(paste.action, Action::PasteTreeFile(None));
+        action(&mut state, &repo, paste.action);
+        assert_eq!(
+            fs::read_to_string(proxy.join("same.txt")).unwrap(),
+            "source"
+        );
+        action(&mut state, &repo, Action::SelectTreeRoot);
+        let keys = state.tree_clipboard_actions(false, true);
+        action(&mut state, &repo, keys[0]);
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectCopyExists, true))
+        ));
+        assert_eq!(
+            fs::read_to_string(proxy.join("same.txt")).unwrap(),
+            "source"
+        );
+        assert_eq!(repo.open(&project.id()).unwrap(), project);
     }
 }

@@ -46,6 +46,7 @@ impl Action {
                 | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)
                 | Self::Escape
+                | Self::SelectTreeRoot
                 | Self::SelectTreeNode(_)
                 | Self::ActivateTreeNode(_)
                 | Self::ActivateSelectedTreeNode

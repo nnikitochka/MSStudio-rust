@@ -185,16 +185,26 @@ pub(crate) enum ProjectMenuEntry {
 pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMenuEntry> {
     use ProjectMenuEntry::{Command, Separator, Submenu};
     let TreeId::File(id) = row.id else {
-        return row.disclosure_label().map_or_else(Vec::new, |label| {
+        let mut entries = row.disclosure_label().map_or_else(Vec::new, |label| {
             vec![Command(ContextCommand::new(label, row.activate_action))]
         });
+        if state.file_tree_enabled() {
+            if !entries.is_empty() {
+                entries.push(Separator);
+            }
+            entries.push(Command(
+                ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(Some(row.id)))
+                    .enabled(state.file_paste_available(Some(row.id))),
+            ));
+        }
+        return entries;
     };
     let has_source = state.registered_file(id).is_some();
     let can_open_externally = has_source && state.external_open_available();
     let copy = |key, kind| {
         Command(ContextCommand::new(key, Action::CopyFilePath(id, kind)).enabled(has_source))
     };
-    vec![
+    let mut entries = vec![
         Command(
             ContextCommand::new(Key::TreeOpen, row.activate_action).enabled(!state.project_busy()),
         ),
@@ -222,7 +232,27 @@ pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<Pr
             ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
                 .enabled(state.delete_available(id)),
         ),
-    ]
+    ];
+    if has_source && state.file_tree_enabled() {
+        entries.push(Separator);
+        entries.push(Command(
+            ContextCommand::new(Key::TreeCopyFile, Action::CopyTreeFile(id))
+                .enabled(state.file_copy_available(id)),
+        ));
+        entries.push(Command(
+            ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(Some(row.id)))
+                .enabled(state.file_paste_available(Some(row.id))),
+        ));
+    }
+    entries
+}
+
+/// Контекст свободного места дерева адресован корню, не прежней строке.
+pub(crate) fn project_root_paste_menu(state: &Presentation) -> Option<ContextCommand> {
+    state.file_tree_enabled().then(|| {
+        ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(None))
+            .enabled(state.file_paste_available(None))
+    })
 }
 
 #[derive(Clone, Copy)]

@@ -8,7 +8,7 @@ use eframe::egui::{
 use crate::{
     presentation::{
         Action, ContextCommand, FileKind, ProjectMenuEntry, ProjectModel, ProjectRow, TreeItem,
-        project_row_menu,
+        project_root_paste_menu, project_row_menu,
     },
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
@@ -21,6 +21,7 @@ use super::{
     widgets::{color, control_action, interactive, text},
 };
 
+pub(super) mod clipboard;
 pub(super) mod drag;
 mod glyphs;
 
@@ -435,6 +436,27 @@ impl Studio {
                     .request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
+        if enabled
+            && !drag::captured(ui.ctx())
+            && let Some(command) = project_root_paste_menu(&self.presentation)
+        {
+            let content_end = output.inner_rect.top() + padding + panel.rows.len() as f32 * height
+                - output.state.clamped_offset().y;
+            let blank = viewport.with_min_y(content_end.max(viewport.top()));
+            if blank.is_positive() {
+                let response = ui.interact(
+                    blank,
+                    ui.make_persistent_id(("project-root-blank", panel.epoch, panel.root)),
+                    eframe::egui::Sense::click(),
+                );
+                if response.clicked() || response.secondary_clicked() {
+                    actions.push(Action::SelectTreeRoot);
+                }
+                response.context_menu(|ui| {
+                    self.project_menu_command(ui, command, actions);
+                });
+            }
+        }
         if let Some(view) = drop_view.filter(|_| !drag::captured(ui.ctx())) {
             view.show(ui.ctx());
             if self.file_drop_position.is_some_and(|position| {
@@ -571,7 +593,9 @@ impl Studio {
         } else if response.clicked() || response.secondary_clicked() {
             actions.push(model.select_action);
         }
-        if !model.has_context_menu() || drag::captured(ui.ctx()) {
+        if (!model.has_context_menu() && !self.presentation.file_tree_enabled())
+            || drag::captured(ui.ctx())
+        {
             return (hovered, row, response.is_pointer_button_down_on());
         }
         response.context_menu(|ui| {

@@ -33,7 +33,7 @@ impl Identity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Stamp {
+pub(in crate::projects) struct Stamp {
     identity: Identity,
     size: i64,
     permissions: Mode,
@@ -44,7 +44,7 @@ pub(super) struct Stamp {
 
 impl Stamp {
     #[allow(clippy::unnecessary_cast)]
-    pub(super) fn of(stat: &Stat) -> Self {
+    pub(in crate::projects) fn of(stat: &Stat) -> Self {
         Self {
             identity: Identity::of(stat),
             size: stat.st_size as i64,
@@ -53,6 +53,11 @@ impl Stamp {
             modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
             changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::projects) fn permissions(self) -> Mode {
+        self.permissions
     }
 
     fn matches_after_rename(self, stat: &Stat) -> bool {
@@ -153,7 +158,7 @@ enum Temporary {
     Preserve,
 }
 
-pub(super) struct StagedFile<'a> {
+pub(in crate::projects) struct StagedFile<'a> {
     dir: &'a OwnedFd,
     temporary: OsString,
     cleanup: Temporary,
@@ -162,7 +167,7 @@ pub(super) struct StagedFile<'a> {
 }
 
 impl<'a> StagedFile<'a> {
-    pub(super) fn copy(
+    pub(in crate::projects) fn copy(
         dir: &'a OwnedFd,
         input: &mut File,
         stat: &Stat,
@@ -206,7 +211,7 @@ impl<'a> StagedFile<'a> {
         }
     }
 
-    pub(super) fn install(
+    pub(in crate::projects) fn install(
         &mut self,
         name: &OsStr,
         previous: Option<Stamp>,
@@ -233,13 +238,9 @@ impl<'a> StagedFile<'a> {
             self.rename(&self.temporary, name, RenameFlags::EXCHANGE)?;
             self.cleanup = Temporary::Preserve;
         } else {
-            self.rename(&self.temporary, name, RenameFlags::NOREPLACE)
-                .map_err(|error| match error {
-                    ProjectError::Io(io::ErrorKind::AlreadyExists) => {
-                        ProjectError::ImportDestinationChanged
-                    }
-                    error => error,
-                })?;
+            if let Err(error) = self.rename(&self.temporary, name, RenameFlags::NOREPLACE) {
+                return Err(self.noreplace_failure(name, &fd, error));
+            }
             self.cleanup = Temporary::Absent;
         }
 
@@ -292,6 +293,37 @@ impl<'a> StagedFile<'a> {
             self.published = Some(Stamp::of(&changed));
         }
         Ok(())
+    }
+
+    /// Даже error от NOREPLACE не доказывает отсутствие публикации
+    /// (например NFS/FUSE). Обычный отказ — только при сохранённом
+    /// staging inode и доказанном состоянии имени назначения.
+    fn noreplace_failure(
+        &mut self,
+        name: &OsStr,
+        fd: &OwnedFd,
+        error: ProjectError,
+    ) -> ProjectError {
+        let intact = fs::fstat(fd)
+            .ok()
+            .is_some_and(|stat| Stamp::of(&stat) == self.staged)
+            && stamp_at(self.dir, &self.temporary).ok().flatten() == Some(self.staged);
+        let destination = stat_at(self.dir, name);
+        let exists_error = error == ProjectError::Io(io::ErrorKind::AlreadyExists);
+        if intact
+            && (matches!(destination, Ok(None))
+                || (exists_error && matches!(destination, Ok(Some(_)))))
+        {
+            if exists_error {
+                ProjectError::ImportDestinationChanged
+            } else {
+                error
+            }
+        } else {
+            // Не удаляем staging и не объявляем гарантированный отказ.
+            self.cleanup = Temporary::Preserve;
+            ProjectError::ImportRollbackFailed
+        }
     }
 
     fn fail_install(&mut self, name: &OsStr, error: ProjectError) -> ProjectError {
@@ -475,4 +507,40 @@ pub(super) fn install_batch(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod publication_tests {
+    use super::*;
+    use crate::projects::tests::TestArea;
+
+    #[test]
+    fn ambiguous_noreplace_error_preserves_published_copy_and_reports_uncertain() {
+        let area = TestArea::new();
+        let directory = area.dir("target");
+        let source = area.dir("source").join("x");
+        std::fs::write(&source, "bytes").unwrap();
+        let (mut input, stat) = open_source(&source).unwrap();
+        let dir = open_target(&directory, None).unwrap();
+        let mut staged = StagedFile::copy(&dir, &mut input, &stat).unwrap();
+        let fd = fs::openat(
+            &dir,
+            &staged.temporary,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        // Rename happened but the caller observes an I/O failure.
+        fs::renameat_with(&dir, &staged.temporary, &dir, "x", RenameFlags::NOREPLACE).unwrap();
+        assert_eq!(
+            staged.noreplace_failure(OsStr::new("x"), &fd, ProjectError::Io(io::ErrorKind::Other)),
+            ProjectError::ImportRollbackFailed
+        );
+        drop(staged);
+        assert_eq!(
+            std::fs::read_to_string(directory.join("x")).unwrap(),
+            "bytes"
+        );
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "bytes");
+    }
 }

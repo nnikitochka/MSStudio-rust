@@ -1,0 +1,379 @@
+//! Egui-winit transforms Ctrl+C/V press into Copy/Paste; an empty OS
+//! clipboard produces no Paste at all. The V release fallback is internal
+//! only and never modifies the OS clipboard or editor events.
+use eframe::egui::{Context, Event, Id, Key, Modifiers};
+
+#[derive(Clone, Copy, Default)]
+struct ShortcutState {
+    paste_seen: bool,
+    block_release: bool,
+    plain_v: bool,
+    ctrl_seen: bool,
+    ctrl_down: bool,
+}
+fn ctrl(modifiers: Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.alt && !modifiers.shift
+}
+
+fn consume(
+    events: &mut Vec<Event>,
+    modifiers: Modifiers,
+    state: &mut ShortcutState,
+) -> (bool, bool) {
+    let mut copy = false;
+    let mut paste = false;
+    events.retain(|event| match event {
+        Event::Copy => {
+            copy = true;
+            state.ctrl_seen |= ctrl(modifiers) || state.ctrl_down;
+            false
+        }
+        Event::Paste(_) | Event::PasteImage(_) => {
+            state.block_release = false;
+            if !state.paste_seen {
+                paste = true;
+            }
+            state.ctrl_seen |= ctrl(modifiers) || state.ctrl_down;
+            state.paste_seen |= state.ctrl_seen;
+            false
+        }
+        Event::Key {
+            key: Key::C,
+            pressed: true,
+            modifiers,
+            ..
+        } if ctrl(*modifiers) => {
+            copy = true;
+            false
+        }
+        Event::Key {
+            key: Key::V,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            if ctrl(*modifiers) {
+                state.block_release = false;
+                if !state.paste_seen {
+                    paste = true;
+                }
+                state.paste_seen = true;
+                state.ctrl_seen = true;
+                state.plain_v = false;
+                false
+            } else {
+                state.plain_v = true;
+                state.ctrl_seen = false;
+                true
+            }
+        }
+        Event::Key {
+            key: Key::V,
+            pressed: false,
+            modifiers,
+            ..
+        } => {
+            let eligible = state.ctrl_seen && !state.plain_v && !state.block_release;
+            let handled = state.block_release || state.paste_seen || eligible;
+            if eligible && !state.paste_seen {
+                paste = true;
+            }
+            state.paste_seen = false;
+            state.block_release = false;
+            state.plain_v = false;
+            state.ctrl_down = ctrl(*modifiers);
+            state.ctrl_seen = eligible && state.ctrl_down;
+            !handled
+        }
+        Event::ModifiersChanged(mods) => {
+            let down = ctrl(*mods);
+            if down && !state.ctrl_down {
+                // Новая Ctrl-комбинация наблюдалась владельцем дерева.
+                state.ctrl_seen = true;
+                state.block_release = false;
+                state.paste_seen = false;
+                state.plain_v = false;
+            }
+            state.ctrl_down = down;
+            true
+        }
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !ctrl(*modifiers) && !matches!(key, Key::ControlLeft | Key::ControlRight) => {
+            state.ctrl_seen = false;
+            true
+        }
+        Event::WindowFocused(false) => {
+            *state = ShortcutState::default();
+            true
+        }
+        _ => true,
+    });
+    state.ctrl_down = ctrl(modifiers);
+    (copy, paste)
+}
+
+pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool) {
+    let id = Id::unique("project-file-clipboard-shortcut");
+    let mut state = ctx
+        .data(|d| d.get_temp::<ShortcutState>(id))
+        .unwrap_or_default();
+    if !tree_focused {
+        // Track the chord without consuming *any* editor/modal input.
+        // Ctrl held across an ownership change is not a new tree Ctrl+V.
+        state = ctx.input(|input| {
+            let mut blocked = state.block_release || state.paste_seen || state.ctrl_down;
+            for event in &input.raw.events {
+                match event {
+                    Event::Paste(_) | Event::PasteImage(_) => blocked = true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if ctrl(*modifiers) => blocked = true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed: false,
+                        ..
+                    } => blocked = false,
+                    Event::ModifiersChanged(mods) if ctrl(*mods) => blocked = true,
+                    _ => {}
+                }
+            }
+            let ctrl_down = ctrl(input.modifiers);
+            ShortcutState {
+                block_release: blocked || ctrl_down,
+                ctrl_down,
+                ..Default::default()
+            }
+        });
+        ctx.data_mut(|d| {
+            if state.block_release || state.ctrl_down {
+                d.insert_temp(id, state);
+            } else {
+                d.remove::<ShortcutState>(id);
+            }
+        });
+        return (false, false);
+    }
+    let result = ctx.input_mut(|input| {
+        // Semantic focus describes the previous painted frame. If current
+        // input can change focus or selected row, never mutate an old target
+        // before editor/tree process that input. Leave text events intact.
+        let ambiguous = !input.focused
+            || input.raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerButton { .. }
+                        | Event::WindowFocused(false)
+                        | Event::Key {
+                            key: Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight
+                                | Key::Home
+                                | Key::End
+                                | Key::Enter
+                                | Key::Escape
+                                | Key::Tab
+                                | Key::F4
+                                | Key::F12
+                                | Key::Num1,
+                            pressed: true,
+                            ..
+                        }
+                )
+            });
+        if ambiguous {
+            // A swallowed native V press can still deliver a later release.
+            // Suppress that fallback, not a future explicit Paste event.
+            let blocked = input.focused
+                && (state.paste_seen
+                    || state.ctrl_seen
+                    || ctrl(input.modifiers)
+                    || input.raw.events.iter().any(|event| match event {
+                        Event::Paste(_) | Event::PasteImage(_) => true,
+                        Event::ModifiersChanged(mods) => ctrl(*mods),
+                        _ => false,
+                    }));
+            state = ShortcutState {
+                block_release: blocked || state.block_release,
+                ctrl_down: ctrl(input.modifiers),
+                ..Default::default()
+            };
+            return (false, false);
+        }
+        consume(&mut input.events, input.modifiers, &mut state)
+    });
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn v_release(modifiers: Modifiers) -> Event {
+        Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }
+    }
+    #[test]
+    fn empty_clipboard_release_and_nonempty_press_release_are_single_paste() {
+        let mut state = ShortcutState::default();
+        let mods = Modifiers::CTRL;
+        assert_eq!(
+            consume(&mut vec![Event::Copy], mods, &mut state),
+            (true, false)
+        );
+        assert_eq!(
+            consume(&mut vec![v_release(mods)], mods, &mut state),
+            (false, true)
+        );
+        assert_eq!(
+            consume(
+                &mut vec![Event::Paste("ordinary text".into())],
+                mods,
+                &mut state
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            consume(&mut vec![v_release(mods)], mods, &mut state),
+            (false, false)
+        );
+        assert_eq!(
+            consume(
+                &mut vec![
+                    Event::ModifiersChanged(mods),
+                    Event::ModifiersChanged(Modifiers::NONE),
+                    v_release(Modifiers::NONE)
+                ],
+                Modifiers::NONE,
+                &mut state
+            ),
+            (false, true)
+        );
+    }
+    #[test]
+    fn ambiguous_click_and_text_paste_in_one_frame_never_mutate_old_tree_target() {
+        use eframe::egui::{PointerButton, RawInput, pos2};
+        let ctx = Context::default();
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![
+                    Event::PointerButton {
+                        pos: pos2(200., 100.),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Paste("editor text".into()),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), true), (false, false));
+                assert!(ui.ctx().input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::Paste(text) if text == "editor text"))
+                }));
+            },
+        );
+        out.drop_without_applying_deltas();
+        // Stale followup V release cannot paste into old tree even if focus
+        // stayed there; editor retains real Paste when tree focus is false.
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![v_release(Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), true), (false, false));
+            },
+        );
+        out.drop_without_applying_deltas();
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![Event::Copy, Event::Paste("still text".into())],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), false), (false, false));
+                assert!(
+                    ui.ctx()
+                        .input(|input| input.events.iter().any(|e| matches!(e, Event::Copy)))
+                );
+                assert!(ui.ctx().input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::Paste(text) if text == "still text"))
+                }));
+            },
+        );
+        out.drop_without_applying_deltas();
+    }
+    #[test]
+    fn editor_paste_release_after_focus_transfer_is_not_a_file_paste() {
+        use eframe::egui::RawInput;
+        let ctx = Context::default();
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![
+                    Event::ModifiersChanged(Modifiers::CTRL),
+                    Event::Paste("editor".into()),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), false), (false, false));
+                assert!(ui.ctx().input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Paste(t) if t == "editor"))
+                }));
+            },
+        );
+        out.drop_without_applying_deltas();
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![v_release(Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), true), (false, false));
+            },
+        );
+        out.drop_without_applying_deltas();
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: vec![
+                    Event::ModifiersChanged(Modifiers::NONE),
+                    Event::ModifiersChanged(Modifiers::CTRL),
+                    v_release(Modifiers::CTRL),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(take(ui.ctx(), true), (false, true));
+            },
+        );
+        out.drop_without_applying_deltas();
+    }
+}
