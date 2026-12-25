@@ -332,6 +332,7 @@ fn measure(
 
 pub const DURATION_BATCH: usize = 4;
 pub type LogDurationResult = (LogIdentity, Result<Option<Duration>, LogError>);
+type DurationObservation<'a> = (&'a LogEntry, bool, Result<Option<Duration>, LogError>);
 
 impl LogsRepository<'_> {
     /// One viewport-sized batch. Persistent hits revalidate metadata without
@@ -370,16 +371,15 @@ impl LogsRepository<'_> {
             Ok(())
         };
         // An early row may have rotated while the last rows were decoded.
-        let verify =
-            |observations: &mut [(&LogEntry, bool, Result<Option<Duration>, LogError>)]| {
-                for (entry, _, result) in observations {
-                    if result.is_ok()
-                        && let Err(error) = revalidate(entry)
-                    {
-                        *result = Err(error);
-                    }
+        let verify = |observations: &mut [DurationObservation<'_>]| {
+            for (entry, _, result) in observations {
+                if result.is_ok()
+                    && let Err(error) = revalidate(entry)
+                {
+                    *result = Err(error);
                 }
-            };
+            }
+        };
         verify(&mut observations);
         self.check(scope)?;
         cancelled(cancel)?;

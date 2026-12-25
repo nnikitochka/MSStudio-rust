@@ -367,18 +367,20 @@ mod tests {
         assert!(fs::metadata(&cache).unwrap().len() < MAX_BYTES as u64);
         assert_eq!(DurationCache::load(storage).lookup(&scope, b), Some(value));
         // At the entry cap, drop oldest records rather than growing without a limit.
-        let mut bounded = DurationCache::default();
         let key = Key::new(&scope, a).unwrap();
-        bounded.records = (0..MAX_RECORDS)
-            .map(|i| {
-                let mut key = key.clone();
-                key.relative = format!("logs/{}.log", i).into();
-                Record {
-                    key,
-                    value: Value::Unknown,
-                }
-            })
-            .collect();
+        let mut bounded = DurationCache {
+            records: (0..MAX_RECORDS)
+                .map(|i| {
+                    let mut key = key.clone();
+                    key.relative = format!("logs/{}.log", i).into();
+                    Record {
+                        key,
+                        value: Value::Unknown,
+                    }
+                })
+                .collect(),
+            ..DurationCache::default()
+        };
         bounded.insert(&scope, a, value);
         assert_eq!(bounded.records.len(), MAX_RECORDS);
         assert_eq!(bounded.records[0].key.relative, Path::new("logs/1.log"));
