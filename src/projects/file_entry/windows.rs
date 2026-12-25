@@ -11,14 +11,16 @@ use std::{
     os::windows::{
         ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
+        io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    ExtendedFileIdType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OpenFileById,
 };
 
 pub(in crate::projects) const SHARE_ALL: u32 =
@@ -151,6 +153,45 @@ pub(in crate::projects) fn actual_name(file: &File) -> io::Result<OsString> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
+/// A pathname handle opened in a descendant blocks an NTFS directory rename
+/// even when it shares DELETE. Open the already verified object by its ID for
+/// modal proofs and bounded undo history instead: this retains the inode (no
+/// ABA/reuse) without pinning its parent namespace. Actual mutations still use
+/// short-lived pinned parent and checked pathname handles.
+pub(in crate::projects) fn identity_guard(file: &File) -> io::Result<File> {
+    let before = file_identity(file)?;
+    let id = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: ExtendedFileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 {
+                Identifier: before.id,
+            },
+        },
+    };
+    // SAFETY: File is a live volume hint; descriptor is initialized and flags
+    // forbid following a reparse point. API returns an independently owned handle.
+    let raw = unsafe {
+        OpenFileById(
+            file.as_raw_handle(),
+            &id,
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            std::ptr::null(),
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = unsafe { File::from_raw_handle(raw) };
+    if file_identity(&guard)? != before || file_identity(file)? != before {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    revision(&guard)?;
+    Ok(guard)
+}
+
 pub(in crate::projects) fn metadata_handle(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -158,7 +199,7 @@ pub(in crate::projects) fn metadata_handle(path: &Path) -> io::Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     revision(&file)?;
-    Ok(file)
+    identity_guard(&file)
 }
 
 pub(in crate::projects) fn named(dir: &PinnedDir, name: &OsStr) -> io::Result<Option<File>> {
@@ -239,10 +280,18 @@ impl<'a> Source<'a> {
                 == Some(self.stamp.file)
     }
     pub(in crate::projects) fn pin(self) -> io::Result<FileStamp> {
+        let parent_guard = identity_guard(self.parent.handle())?;
+        let file_guard = identity_guard(&self.file)?;
+        if identity(&parent_guard)? != self.stamp.parent
+            || revision(&file_guard)? != self.stamp.file
+            || !self.unchanged()
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
         Ok(FileStamp {
             stamp: self.stamp,
-            parent_guard: metadata_handle(self.parent.path())?,
-            file_guard: self.file,
+            parent_guard,
+            file_guard,
         })
     }
     pub(in crate::projects) fn mutation_handle(&self) -> io::Result<File> {
@@ -294,4 +343,33 @@ pub(in crate::projects) fn physical_slot(
     })
     .transpose()?;
     Ok((identity(parent.handle())?.physical(), file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::tests::TestArea;
+    use std::fs;
+    #[test]
+    fn windows_prepared_identity_does_not_pin_directory_name() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let parent = area.dir("root/parent");
+        fs::write(parent.join("x"), b"safe").unwrap();
+        let proof = Source::open(&root, Path::new("parent/x"))
+            .unwrap()
+            .pin()
+            .unwrap();
+        fs::rename(&parent, root.join("renamed")).unwrap();
+        assert_eq!(fs::read(root.join("renamed/x")).unwrap(), b"safe");
+        assert_eq!(identity(&proof.parent_guard).unwrap(), proof.stamp.parent);
+        assert_eq!(
+            identity(&proof.file_guard).unwrap(),
+            proof.stamp.file.identity
+        );
+        assert!(Source::open(&root, Path::new("parent/x")).is_err());
+        fs::rename(&root, root.with_file_name("moved-root")).unwrap();
+        // Move back while by-ID guards are still alive, keeping TestArea cleanup local.
+        fs::rename(root.with_file_name("moved-root"), &root).unwrap();
+    }
 }

@@ -2,8 +2,8 @@
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::windows::{PinnedDir, rename_file};
 use crate::projects::file_entry::platform::{
-    FileStamp, Identity, Source, SourceStamp, actual_name, identity, metadata_handle, named,
-    revision,
+    FileStamp, Identity, Source, SourceStamp, actual_name, identity, identity_guard,
+    metadata_handle, named, revision,
 };
 use crate::projects::file_entry::same_name;
 use std::{ffi::OsStr, fs::File, io, path::Path};
@@ -140,10 +140,7 @@ pub(super) fn execute(
         return Err(MoveFailure::Uncertain);
     }
     let parent_guard = metadata_handle(dest.path()).map_err(|_| MoveFailure::Uncertain)?;
-    let file_guard = named(&dest, name)
-        .ok()
-        .flatten()
-        .ok_or(MoveFailure::Uncertain)?;
+    let file_guard = identity_guard(&handle).map_err(|_| MoveFailure::Uncertain)?;
     let destination_guard =
         metadata_handle(source.parent.path()).map_err(|_| MoveFailure::Uncertain)?;
     Ok(MoveStamp {
