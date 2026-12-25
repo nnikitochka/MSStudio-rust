@@ -33,6 +33,8 @@ pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
     log_pending: Option<(u64, Receiver<LogResult>)>,
+    log_watcher: Option<msstudio::projects::LogWatcher>,
+    watch_scope: Option<msstudio::projects::LogScope>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -46,6 +48,8 @@ impl ProjectIo {
             repository,
             pending: None,
             log_pending: None,
+            log_watcher: None,
+            watch_scope: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
@@ -89,6 +93,33 @@ impl ProjectIo {
         }
     }
 
+    pub(crate) fn poll_log_watch(
+        &mut self,
+        context: &Context,
+        scope: Option<msstudio::projects::LogScope>,
+    ) -> Option<msstudio::projects::WatchEvent> {
+        use msstudio::projects::{LogWatcher, WatchEvent};
+        if self.watch_scope != scope {
+            self.watch_scope = scope.clone();
+            if scope.is_some() && self.log_watcher.is_none() {
+                let wake = context.clone();
+                match LogWatcher::new(move || wake.request_repaint()) {
+                    Ok(watcher) => self.log_watcher = Some(watcher),
+                    Err(_) => {
+                        return scope.map(|scope| WatchEvent {
+                            scope,
+                            available: false,
+                        });
+                    }
+                }
+            }
+            if let Some(watcher) = &mut self.log_watcher {
+                watcher.sync(scope);
+            }
+        }
+        self.log_watcher.as_ref().and_then(LogWatcher::take)
+    }
+
     pub(crate) fn logs_pending(&self) -> bool {
         self.log_pending.is_some()
     }
@@ -112,14 +143,29 @@ impl ProjectIo {
                             .map(LogResult::List),
                         LogOperation::Open {
                             scope,
-                            entry,
+                            relative,
                             previous,
+                            hit,
                         } => repository
-                            .open(scope, entry.relative, previous, &request.cancel)
+                            .open_hit(scope, relative, previous, hit.as_deref(), &request.cancel)
                             .map(|(handle, page)| LogResult::Open(handle, page)),
-                        LogOperation::Page { handle, offset } => repository
-                            .page(&handle, offset, &request.cancel)
-                            .map(LogResult::Page),
+                        LogOperation::Search {
+                            scope,
+                            listing,
+                            query,
+                        } => repository
+                            .search(&scope, &listing, query, &request.cancel)
+                            .map(LogResult::Search),
+                        LogOperation::Page {
+                            handle,
+                            offset,
+                            preceding,
+                        } => if preceding {
+                            repository.previous_page(&handle, offset, &request.cancel)
+                        } else {
+                            repository.page(&handle, offset, &request.cancel)
+                        }
+                        .map(LogResult::Page),
                     }
                 }))
                 .unwrap_or(Err(LogError::Invalid))

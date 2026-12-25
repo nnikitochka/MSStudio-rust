@@ -561,3 +561,60 @@ fn editor_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges() {
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0], 4..7);
 }
+
+#[test]
+fn log_uses_shared_find_only_open_and_close_without_replace() {
+    let ctx = Context::default();
+    let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+    let source: Arc<str> = "Alpha alpha beta".into();
+    let widget = log_widget(77);
+    let frame = |events: Vec<Event>, mods: Modifiers| {
+        let mut mark_count = 0;
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(AREA),
+                events: std::iter::once(Event::ModifiersChanged(mods))
+                    .chain(events)
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| {
+                let (_, view) = render_log(
+                    ui,
+                    AREA,
+                    LogFindTarget {
+                        id: 77,
+                        text: &source,
+                        editor_active: true,
+                        seed: None,
+                    },
+                    Localization::russian(),
+                    &crate::theme::ISLAND_DARK,
+                );
+                mark_count = view.marks.as_ref().map_or(0, |m| m.ranges().len());
+            },
+        )
+        .drop_without_applying_deltas();
+        mark_count
+    };
+    let get = || ctx.data(|d| d.get_temp::<State>(state_id(widget)));
+    assert_eq!(frame(vec![], Modifiers::NONE), 0);
+    assert!(get().is_none());
+    frame(vec![key_press(KeyboardKey::R, CTRL)], CTRL);
+    assert!(get().is_none());
+    frame(vec![key_press(KeyboardKey::F, CTRL)], CTRL);
+    assert_eq!(get().unwrap().mode, Some(Mode::Find));
+    frame(vec![Event::Text("alpha".into())], Modifiers::NONE);
+    assert_eq!(frame(vec![], Modifiers::NONE), 2);
+    frame(vec![key_press(KeyboardKey::R, CTRL)], CTRL);
+    assert_eq!(get().unwrap().mode, Some(Mode::Find));
+    frame(
+        vec![key_press(KeyboardKey::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(get().unwrap().mode, None);
+    assert_eq!(source.as_ref(), "Alpha alpha beta");
+    retain_log_viewer(&ctx, Some(77));
+    retain_log_viewer(&ctx, None);
+    assert!(get().is_none());
+}

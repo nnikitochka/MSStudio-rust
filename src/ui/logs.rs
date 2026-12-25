@@ -6,13 +6,14 @@ use eframe::egui::{
 
 use super::{
     Studio,
+    editor::find,
     icons::{Icon, glyph},
     scroll::{self, IslandScrollArea},
     widgets::{color, control_response, header_divider, section, text, text_width},
 };
 use crate::{
     localization::Key,
-    presentation::{Action, LogViewerModel, LogsModel, PanelId},
+    presentation::{Action, LogQueryEdit, LogViewerModel, LogsModel, PanelId},
     theme::metrics,
 };
 
@@ -23,6 +24,7 @@ impl Studio {
         rect: Rect,
         model: &LogsModel,
         actions: &mut Vec<Action>,
+        query_edits: &mut Vec<LogQueryEdit>,
     ) {
         let header = rect
             .with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT)
@@ -32,8 +34,7 @@ impl Studio {
             pos2(header.right() - 16., header.center().y),
             vec2(button, button),
         );
-        let more = hide.translate(vec2(-button, 0.));
-        let title_rect = header.with_max_x(more.left());
+        let title_rect = header.with_max_x(hide.left());
         let title = ui.interact(
             title_rect,
             ui.make_persistent_id("logs-header"),
@@ -56,38 +57,6 @@ impl Studio {
                 self.palette.muted
             },
         );
-        let menu = control_response(
-            ui,
-            "logs-more",
-            more,
-            self.localization.text(Key::ToolbarMore),
-            model.has_scope,
-        );
-        if menu.hovered() {
-            ui.painter()
-                .rect_filled(more, 4., color(self.palette.hover));
-        }
-        glyph(
-            ui.painter(),
-            Icon::More,
-            more.center(),
-            16.,
-            self.palette.icon,
-        );
-        if model.has_scope {
-            egui::Popup::menu(&menu).show(|ui| {
-                if ui
-                    .add_enabled(
-                        !model.busy,
-                        egui::Button::new(self.localization.text(Key::LogsRefresh)),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::RefreshLogs);
-                    ui.close();
-                }
-            });
-        }
         let hide_response = control_response(
             ui,
             "logs-hide",
@@ -110,7 +79,9 @@ impl Studio {
             actions.push(Action::HidePanel(PanelId::Logs));
         }
         header_divider(ui, header, self.palette);
-        let body = rect.with_min_y(header.bottom());
+        let body = rect
+            .with_min_y((header.bottom() + 6.).min(rect.bottom()))
+            .shrink2(vec2(5., 0.));
         let mut child = section(ui, "logs-body", body, Layout::top_down(Align::Min));
         child.spacing_mut().item_spacing.y = 4.;
         if !model.has_scope {
@@ -122,14 +93,16 @@ impl Studio {
         let query_id = Id::unique("logs-filter");
         let prior = child
             .ctx()
-            .data(|data| data.get_temp::<(u64, String)>(query_id));
+            .data(|data| data.get_temp::<(u64, std::sync::Arc<str>)>(query_id));
         let reset = prior
             .as_ref()
-            .is_none_or(|(generation, _)| *generation != model.generation);
-        let mut query = prior
-            .filter(|(generation, _)| *generation == model.generation)
-            .map(|(_, value)| value)
-            .unwrap_or_default();
+            .is_none_or(|(scope, query)| *scope != model.scope_generation || query != &model.query);
+        if reset {
+            child.ctx().data_mut(|data| {
+                data.insert_temp(query_id, (model.scope_generation, model.query.clone()))
+            });
+        }
+        let mut query = model.query.to_string();
         let navigation: Option<isize> = if child.is_enabled()
             && model.active
             && !model.busy
@@ -157,10 +130,12 @@ impl Studio {
                 .hint_text(self.localization.text(Key::LogsFilter))
                 .char_limit(256),
         );
-        if response.changed() || reset {
-            child
-                .ctx()
-                .data_mut(|data| data.insert_temp(query_id, (model.generation, query.clone())));
+        let query_changed = response.changed();
+        if query_changed && child.is_enabled() {
+            query_edits.push(LogQueryEdit {
+                scope_generation: model.scope_generation,
+                text: query.clone(),
+            });
         }
         if response.clicked() {
             actions.push(Action::FocusPanel(PanelId::Logs));
@@ -191,6 +166,29 @@ impl Studio {
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
+        if model.watch_available == Some(false) {
+            child.weak(self.localization.text(Key::LogsWatchUnavailable));
+        }
+        if model.search_pending && !query.is_empty() {
+            child.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(self.localization.text(Key::LogsSearchRunning));
+            });
+        } else if model.search_error && !query.is_empty() {
+            child.weak(self.localization.text(Key::LogsSearchError));
+        } else if model.search_stale && !query.is_empty() {
+            child.weak(self.localization.text(Key::LogsSearchStale));
+        }
+        if let Some(result) = &model.content
+            && (result.limited || result.failed > 0)
+        {
+            let label = self
+                .localization
+                .text(Key::LogsSearchPartial)
+                .replace("{checked}", &result.searched.to_string())
+                .replace("{failed}", &result.failed.to_string());
+            child.weak(label);
+        }
         let Some(listing) = &model.listing else {
             return;
         };
@@ -203,17 +201,27 @@ impl Studio {
         if listing.limited {
             child.weak(self.localization.text(Key::LogsListLimit));
         }
-        let lower = query.to_lowercase();
-        let filtered: Vec<_> = listing
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| lower.is_empty() || r.name.to_lowercase().contains(&lower))
-            .map(|(i, _)| i)
-            .collect();
+        let filtered = if query_changed {
+            model.name_rows(&query)
+        } else {
+            model.filtered_rows()
+        };
+        let submit = matches!(navigation, Some(0))
+            && (!query.is_empty())
+            && (query_changed
+                || model.search_stale
+                || model.search_error
+                || (filtered.is_empty() && (model.search_pending || model.content.is_none())));
+        if submit {
+            actions.push(Action::SearchLogs);
+        }
         if filtered.is_empty() {
             child.centered_and_justified(|ui| {
-                ui.weak(self.localization.text(Key::LogsEmpty));
+                ui.weak(self.localization.text(if model.search_pending {
+                    Key::LogsSearchRunning
+                } else {
+                    Key::LogsEmpty
+                }));
             });
             return;
         }
@@ -225,6 +233,8 @@ impl Studio {
             && model.active
             && !model.busy
             && !egui::Popup::is_any_open(child.ctx())
+            && !query_changed
+            && !submit
             && let Some(direction) = navigation
         {
             if direction == 0 {
@@ -313,8 +323,25 @@ impl Studio {
                 }
                 let double = response.double_clicked();
                 let clicked = response.clicked();
-                response.on_hover_text(entry.name.as_ref());
-                if !model.busy {
+                if let Some(hit) = model.hit(i) {
+                    text(
+                        &painter,
+                        pos2(row.right() - 8., row.center().y),
+                        Align2::RIGHT_CENTER,
+                        self.localization.text(Key::LogsContentHit),
+                        12.,
+                        self.palette.muted,
+                    );
+                    response.on_hover_text(format!(
+                        "{} · {} {}",
+                        entry.name,
+                        hit.offset(),
+                        self.localization.text(Key::LogsBytes)
+                    ));
+                } else {
+                    response.on_hover_text(entry.name.as_ref());
+                }
+                if !model.busy && !query_changed {
                     if double {
                         actions.push(Action::OpenLog(model.generation, i));
                     } else if clicked {
@@ -437,7 +464,10 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let mut child = section(ui, "log-viewer", rect, Layout::top_down(Align::Min));
-        child.label(self.localization.text(Key::LogsReadOnly));
+        child.horizontal(|ui| {
+            ui.label(self.localization.text(Key::LogsReadOnly));
+            ui.weak(self.localization.text(Key::LogsFindPageScope));
+        });
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
@@ -450,12 +480,6 @@ impl Studio {
         let Some(page) = &model.page else {
             return;
         };
-        let query_id = Id::unique("log-page-query");
-        let prior = child.ctx().data(|d| d.get_temp::<(u64, String)>(query_id));
-        let mut query = prior
-            .filter(|(id, _)| *id == model.id)
-            .map(|(_, q)| q)
-            .unwrap_or_default();
         child.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -486,27 +510,28 @@ impl Studio {
         if page.lossy {
             child.weak(self.localization.text(Key::LogsLossy));
         }
-        let search = child.add_sized(
-            vec2(child.available_width(), 24.),
-            TextEdit::singleline(&mut query)
-                .hint_text(self.localization.text(Key::LogsPageFilter))
-                .id(query_id.with("input"))
-                .char_limit(256),
+        // A shared native Find bar owns page text only; initially hidden.
+        // Search/clipboard use the same visible snapshot (styling can strip control codes).
+        let visible = page.text.clone();
+        let body = child.available_rect_before_wrap();
+        let (body, find) = find::render_log(
+            &mut child,
+            body,
+            find::LogFindTarget {
+                id: model.id,
+                text: &visible,
+                editor_active,
+                seed: model.seed_query.as_deref(),
+            },
+            self.localization,
+            self.palette,
         );
-        if search.changed() {
-            child
-                .ctx()
-                .data_mut(|d| d.insert_temp(query_id, (model.id, query.clone())));
-        }
-        if child.is_enabled()
-            && editor_active
-            && child.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
-        {
-            search.request_focus();
-        }
-        if child.is_enabled() && !editor_active && search.has_focus() {
-            search.surrender_focus();
-        }
+        let mut child = section(
+            &mut child,
+            "log-page-text",
+            body,
+            Layout::top_down(Align::Min),
+        );
         let cache_id = Id::unique("log-page-galley");
         let ppp = child.pixels_per_point().to_bits();
         let cached = child
@@ -515,8 +540,8 @@ impl Studio {
             .filter(|cache| {
                 cache.id == model.id
                     && cache.offset == page.offset
-                    && cache.query == query
                     && cache.ppp == ppp
+                    && same_marks(cache.marks.as_ref(), find.marks.as_ref())
             });
         let cached = cached.unwrap_or_else(|| {
             let format = TextFormat {
@@ -526,34 +551,33 @@ impl Studio {
                 ..Default::default()
             };
             let mut job = LayoutJob::default();
-            let mut count = 0usize;
-            if !query.is_empty() {
-                let mut last = 0;
-                for (index, matched) in page.text.match_indices(&query) {
-                    count += 1;
-                    if count > 1024 {
+            let mut last = 0;
+            if let Some(marks) = &find.marks {
+                for (index, range) in marks.ranges().iter().enumerate() {
+                    if index >= 1024 && Some(index) != marks.current() {
                         continue;
                     }
-                    if last != index {
-                        job.append(&page.text[last..index], 0., format.clone());
+                    if range.start > last {
+                        job.append(&visible[last..range.start], 0., format.clone());
                     }
                     let mut hit = format.clone();
-                    hit.background = color(self.palette.selection);
-                    job.append(matched, 0., hit);
-                    last = index + matched.len();
+                    hit.background = color(if Some(index) == marks.current() {
+                        self.palette.selection
+                    } else {
+                        self.palette.editor.find_result
+                    });
+                    job.append(&visible[range.clone()], 0., hit);
+                    last = range.end;
                 }
-                job.append(&page.text[last..], 0., format);
-            } else {
-                job.append(page.text.as_ref(), 0., format);
             }
+            job.append(&visible[last..], 0., format);
             job.wrap.max_width = f32::INFINITY;
             let galley = child.fonts_mut(|fonts| fonts.layout_job(job));
             let cached = PageGalley {
                 id: model.id,
                 offset: page.offset,
-                query: query.clone(),
+                marks: find.marks.clone(),
                 ppp,
-                count,
                 galley,
             };
             child
@@ -561,13 +585,6 @@ impl Studio {
                 .data_mut(|data| data.insert_temp(cache_id, cached.clone()));
             cached
         });
-        if !query.is_empty() {
-            child.weak(format!(
-                "{} {}",
-                self.localization.text(Key::LogsMatches),
-                cached.count
-            ));
-        }
         // Пять визуальных строк воздуха как в IDEA, не добавляем фиктивных
         // строк в выделяемый текст. Страница/selection ограничены 64 KiB.
         let scroll_id = Id::unique("log-visible-page");
@@ -588,6 +605,15 @@ impl Studio {
         if reset_scroll {
             area = area.vertical_scroll_offset(0.).horizontal_scroll_offset(0.);
         }
+        if let Some(range) = find.jump
+            && visible.is_char_boundary(range.start)
+        {
+            let cursor = egui::text::CCursor::new(visible[..range.start].chars().count());
+            let point = cached.galley.pos_from_cursor(cursor).center();
+            area = area
+                .vertical_scroll_offset((point.y - child.available_height() / 3.).max(0.))
+                .horizontal_scroll_offset((point.x - child.available_width() / 3.).max(0.));
+        }
         area.show_island(&mut child, |ui| {
             ui.add(
                 egui::Label::new(cached.galley)
@@ -602,12 +628,19 @@ impl Studio {
 struct PageGalley {
     id: u64,
     offset: u64,
-    query: String,
+    marks: Option<find::LogMarks>,
     ppp: u32,
-    count: usize,
     galley: std::sync::Arc<egui::Galley>,
 }
 
 pub(super) fn clear_viewer_cache(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
+}
+
+fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    }
 }
