@@ -256,6 +256,15 @@ fn resolve_core(
     let bundled = core.evidence == CoreEvidence::BundledDistribution;
     let entries = read(&file, &mut budget, bundled)?;
     let (entries, version) = if bundled {
+        // Нельзя считать внутренний конфиг приоритетным, если bootstrap JAR
+        // тоже содержит возможный конфиг логгера: classpath не исследуем.
+        if CONFIGS
+            .iter()
+            .chain(UNSUPPORTED)
+            .any(|key| entries.contains_key(key))
+        {
+            return None;
+        }
         let declaration = declared_version(entries.get(VERSIONS)?, &core)?;
         // Paperclip/Leaper может хранить только патч. Берём уже существующий
         // локальный результат, только если байты подтверждены SHA-256 launcher.

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
-use super::{LoggerColor, LoggerProfileSource, Palette, Severity, SeverityStyle, SeverityTarget};
+use super::{LoggerColor, LoggerProfileSource, Palette, SeverityStyle, SeverityTarget};
 
 const MAX_XML_NODES: u32 = 4096;
 const MAX_APPENDERS: usize = 64;
@@ -48,6 +48,27 @@ fn kind<'a, 'input: 'a>(node: Node<'a, 'input>) -> &'a str {
 
 fn log4j_console(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("Console") || kind.eq_ignore_ascii_case("TerminalConsole")
+}
+
+fn non_console_log4j(kind: &str) -> bool {
+    matches_ignore_case(
+        kind,
+        &[
+            "File",
+            "RollingFile",
+            "RandomAccessFile",
+            "RollingRandomAccessFile",
+            "Queue",
+            "Null",
+        ],
+    )
+}
+
+fn non_console_logback(class: &str) -> bool {
+    matches!(
+        class,
+        "ch.qos.logback.core.FileAppender" | "ch.qos.logback.core.rolling.RollingFileAppender"
+    )
 }
 
 fn ref_names<'a, 'input: 'a>(node: Node<'a, 'input>) -> impl Iterator<Item = &'a str> {
@@ -98,8 +119,13 @@ fn reachable<'a, 'input: 'a>(
                     pending.push(next);
                 }
             }
+        } else if !match logger {
+            Logger::Log4j => non_console_log4j(kind(node)),
+            Logger::Logback => non_console_logback(node.attribute("class")?),
+        } {
+            // Custom appender может перенаправить вывод в другую консоль.
+            return None;
         }
-        // File, RollingFile и GUI Queue — сознательно не источники палитры.
     }
     Some(found)
 }
@@ -341,43 +367,94 @@ pub(super) fn log4j_properties(text: &str) -> Option<Palette> {
             found.push(ok.then_some(pattern).flatten().and_then(|pattern| {
                 log4j_pattern(pattern, appender.eq_ignore_ascii_case("TerminalConsole"))
             }));
+        } else if !non_console_log4j(appender) {
+            return None;
         }
     }
     same(found.into_iter())
 }
 
-/// Ищем ровно один именованный converter в PatternLayout, не принимаем
-/// escaped %% и не подменяем другие слова со схожим префиксом.
-fn converter(pattern: &str, names: &[&str]) -> Option<(usize, usize)> {
+/// Пропускаем литералы и аргументы конвертера. Строка "%highlight" внутри
+/// regex/conditional/option не доказывает, что converter красит вывод.
+fn walk(
+    pattern: &str,
+    mut visit: impl FnMut(&str, usize, usize, &str) -> Option<()>,
+) -> Option<()> {
     let bytes = pattern.as_bytes();
     let mut i = 0;
-    let mut found = None;
     while i < bytes.len() {
-        if bytes[i] != b'%' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        if bytes.get(i) == Some(&b'%') {
-            i += 1;
-            continue;
-        }
-        while bytes
-            .get(i)
-            .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-'))
-        {
-            i += 1;
-        }
-        let name = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            i += 1;
-        }
-        if names.contains(&&pattern[name..i]) && found.replace((start, i)).is_some() {
-            return None;
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\'' | b'"' => i += quoted(&bytes[i..])?,
+            b'{' | b'(' => {
+                let (_, after) = group(&pattern[i..], (bytes[i], closing(bytes[i])?))?;
+                i = bytes.len() - after.len();
+            }
+            b'}' | b')' => return None,
+            b'%' => {
+                let start = i;
+                i += 1;
+                if bytes.get(i) == Some(&b'%') {
+                    i += 1;
+                    continue;
+                }
+                while bytes
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+                {
+                    i += 1;
+                }
+                let name = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                    i += 1;
+                }
+                if name == i {
+                    continue;
+                }
+                let end = i;
+                while let Some(open @ (b'{' | b'(')) = bytes.get(i).copied() {
+                    let (_, after) = group(&pattern[i..], (open, closing(open)?))?;
+                    i = bytes.len() - after.len();
+                }
+                visit(&pattern[name..end], start, end, &pattern[end..i])?;
+            }
+            _ => i += 1,
         }
     }
+    Some(())
+}
+
+fn converter(pattern: &str, names: &[&str]) -> Option<(usize, usize)> {
+    let mut found = None;
+    walk(pattern, |name, start, end, _| {
+        if names.contains(&name) && found.replace((start, end)).is_some() {
+            return None;
+        }
+        Some(())
+    })?;
     found
+}
+
+fn closing(open: u8) -> Option<u8> {
+    match open {
+        b'{' => Some(b'}'),
+        b'(' => Some(b')'),
+        _ => None,
+    }
+}
+
+fn quoted(bytes: &[u8]) -> Option<usize> {
+    let quote = *bytes.first()?;
+    let mut i = 1;
+    while let Some(&c) = bytes.get(i) {
+        i += 1;
+        if c == b'\\' {
+            i += 1;
+        } else if c == quote {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn group(text: &str, delimiter: (u8, u8)) -> Option<(&str, &str)> {
@@ -385,33 +462,64 @@ fn group(text: &str, delimiter: (u8, u8)) -> Option<(&str, &str)> {
     if *bytes.first()? != delimiter.0 {
         return None;
     }
+    let mut expected = [0; MAX_PATTERN_DEPTH];
+    expected[0] = delimiter.1;
     let mut depth = 1;
-    let mut escaped = false;
-    for (i, &c) in bytes.iter().enumerate().skip(1) {
-        if escaped {
-            escaped = false;
-        } else if c == b'\\' {
-            escaped = true;
-        } else if c == delimiter.0 {
-            depth += 1;
-            if depth > MAX_PATTERN_DEPTH {
-                return None;
+    let mut i = 1;
+    while let Some(&c) = bytes.get(i) {
+        match c {
+            b'\\' => i += 2,
+            b'\'' | b'"' => i += quoted(&bytes[i..])?,
+            b'{' | b'(' => {
+                *expected.get_mut(depth)? = closing(c)?;
+                depth += 1;
+                i += 1;
             }
-        } else if c == delimiter.1 {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&text[1..i], &text[i + 1..]));
+            b'}' | b')' => {
+                depth -= 1;
+                if expected[depth] != c {
+                    return None;
+                }
+                if depth == 0 {
+                    return Some((&text[1..i], &text[i + 1..]));
+                }
+                i += 1;
             }
+            _ => i += 1,
         }
     }
     None
 }
 
 fn target(before: &str, inside: &str, after: &str) -> Option<SeverityTarget> {
-    // Последовательность %level/%msg также может включать формат ширины.
-    // Дубликаты не дают доказать нужный диапазон.
-    let has_level = converter(inside, &["p", "level", "le"]).is_some();
-    let has_message = converter(inside, &["m", "msg", "message"]).is_some();
+    // Только форматы, в которых позиция уровня/сообщения непосредственно
+    // определена. Не выдумываем диапазон при условном или nested converter.
+    let mut has_level = false;
+    let mut has_message = false;
+    walk(inside, |name, _, _, options| {
+        match name {
+            "p" | "level" | "le" => {
+                if has_level || !matches!(options, "" | "{lowerCase=true}" | "{lowerCase=false}") {
+                    return None;
+                }
+                has_level = true;
+            }
+            "m" | "msg" | "message" => {
+                if has_message || !matches!(options, "" | "{nolookups}") {
+                    return None;
+                }
+                has_message = true;
+            }
+            "d" | "date" | "t" | "thread" | "threadName" | "c" | "logger" | "n" | "throwable"
+            | "ex" | "exception" | "xEx" | "xThrowable" | "xException" => {
+                if options.contains('%') {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
     match (has_level, has_message) {
         (true, true) => Some(
             if before.trim().is_empty() && matches!(after.trim(), "" | "%n") {
@@ -484,7 +592,9 @@ fn log4j_options(options: Option<&str>, target: SeverityTarget) -> Option<Palett
             }
             seen_no_console = true;
         } else {
-            let level = Severity::parse(key)? as usize;
+            let level = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+                .into_iter()
+                .position(|level| key.eq_ignore_ascii_case(level))?;
             if overrides[level].replace(style(value)?).is_some() {
                 return None;
             }
@@ -516,7 +626,7 @@ fn style(expression: &str) -> Option<SeverityStyle> {
         any = true;
         let token = token.to_ascii_lowercase();
         match token.as_str() {
-            "normal" | "reset" => style = SeverityStyle::default(),
+            "normal" => style = SeverityStyle::default(),
             "bold" | "bright" => style.bold = true,
             "dim" => style.dim = true,
             "underline" => style.underline = true,
@@ -524,7 +634,6 @@ fn style(expression: &str) -> Option<SeverityStyle> {
             // Статический лог не мигает и не скрывает читаемый текст.
             "blink" | "hidden" => {}
             "default" | "fg_default" => style.foreground = None,
-            "bg_default" => style.background = None,
             token => {
                 if let Some(color) = token.strip_prefix("bg_") {
                     style.background = Some(color_value(color)?);

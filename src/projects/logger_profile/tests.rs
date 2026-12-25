@@ -149,6 +149,10 @@ fn terminal_profile_reads_only_connected_console_and_rejects_conflict() {
     assert!(config::log4j_xml(&different).is_none());
     let disconnected = PAPER_XML.replace("<AppenderRef ref=\"TTY\"/>", "");
     assert!(config::log4j_xml(&disconnected).is_none());
+    let custom = PAPER_XML
+        .replace("<Queue name=\"GUI\">", "<CustomAppender name=\"GUI\">")
+        .replace("</Queue>", "</CustomAppender>");
+    assert!(config::log4j_xml(&custom).is_none());
     assert!(config::log4j_xml(&xml_console("%highlightError{%p %msg}")).is_none());
 }
 
@@ -214,6 +218,16 @@ fn unresolved_configs_or_non_header_text_remain_ordinary() {
         "%highlight{%p %msg}{WARN=${sys:warnStyle}}",
         "%highlight{%p %msg}{disableAnsi=true}",
         "%highlight{%p %msg}{WARN=rainbow}",
+        "%highlight{%p %msg}{WARNING=red}",
+        "%highlight{%p %msg}{FINE=green}",
+        "%highlight{%p %msg}{WARN=RESET red}",
+        "%highlight{%p %msg}{WARN=red BG_DEFAULT}",
+        "%replace{%msg}{literal}{%highlight{%level}{WARN=red}}",
+        "%notEmpty{%highlight{%p %msg}}",
+        "'%highlight{%p}{WARN=yellow}'",
+        "%highlight{%p %replace{%msg}{x}{y}}",
+        "%highlight{%p %level %msg}",
+        "%highlight{%p{WARN=custom} %msg}",
         "%%highlight{%p %msg}{WARN=yellow}",
         "%highlight{%p %msg}{STYLE=logback, WARN=yellow}",
         "%highlight{%p %msg",
@@ -306,10 +320,6 @@ fn paper_uses_only_digest_verified_local_version_declared_by_launcher() {
             ("io/papermc/paperclip/Main.class", b"test marker"),
             ("META-INF/main-class", b"org.bukkit.craftbukkit.Main"),
             ("META-INF/versions.list", declared.as_bytes()),
-            (
-                "log4j2.xml",
-                xml_console("%highlight{%p}{WARN=red}").as_bytes(),
-            ),
         ],
     );
     let cancel = AtomicBool::new(false);
@@ -321,6 +331,38 @@ fn paper_uses_only_digest_verified_local_version_declared_by_launcher() {
     assert_eq!(profile.source_jar(), Some(Path::new(rel)));
     assert!(profile.is_current(&scope));
     assert_eq!(fs::read(&version).unwrap(), bytes);
+
+    let boot = root.join("boot.jar");
+    let original = fs::read(&boot).unwrap();
+    write_jar(
+        &boot,
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nMain-Class: io.papermc.paperclip.Main\n\n",
+            ),
+            ("io/papermc/paperclip/Main.class", b"test marker"),
+            ("META-INF/main-class", b"org.bukkit.craftbukkit.Main"),
+            ("META-INF/versions.list", declared.as_bytes()),
+            (
+                "log4j2.xml",
+                xml_console("%highlight{%p}{WARN=red}").as_bytes(),
+            ),
+        ],
+    );
+    assert_eq!(
+        LoggerProfile::load(&repository, &scope, &cancel)
+            .unwrap()
+            .source(),
+        LoggerProfileSource::AppFallback
+    );
+    fs::write(&boot, original).unwrap();
+    let profile = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
+    assert_eq!(
+        profile.source(),
+        LoggerProfileSource::TerminalConsoleAppender
+    );
+
     write_jar(
         &version,
         &[(
