@@ -548,6 +548,8 @@ pub(crate) struct Workspace {
     roots: Vec<Node>,
     files: HashMap<FileId, FileMetadata>,
     file_order: Vec<FileId>,
+    // Вкладки, отсутствующие в актуальном снимке (включая восстановление).
+    retained_files: HashSet<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
     experimental_editor: bool,
@@ -676,6 +678,14 @@ impl Workspace {
     }
 
     fn release_closed_previews(&mut self) {
+        self.retained_files.retain(|file| {
+            if self.open_files.contains(file) {
+                true
+            } else {
+                self.files.remove(file);
+                false
+            }
+        });
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
@@ -726,9 +736,11 @@ impl Workspace {
         self.active_file = file;
         if let Some(file) = file {
             self.touch_resident(file);
-            self.recent_files.retain(|&id| id != file);
-            self.recent_files.insert(0, file);
-            self.recent_files.truncate(MAX_RECENT_FILES);
+            if !self.retained_files.contains(&file) {
+                self.recent_files.retain(|&id| id != file);
+                self.recent_files.insert(0, file);
+                self.recent_files.truncate(MAX_RECENT_FILES);
+            }
             if let Some(position) = self.edits.experimental_caret(file) {
                 let (line, column) = self.caret(file);
                 // В резидентном редакторе уже есть диапазон и внутренняя
