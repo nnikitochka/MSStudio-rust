@@ -40,10 +40,25 @@ fn font_definitions() -> egui::FontDefinitions {
             include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf").as_slice(),
         ),
     ] {
-        fonts.font_data.insert(
-            name.to_owned(),
-            std::sync::Arc::new(egui::FontData::from_static(bytes)),
-        );
+        let data = egui::FontData::from_static(bytes);
+        #[cfg(windows)]
+        let data = data.tweak(egui::epaint::text::FontTweak {
+            // При 100% DPI сохраняем исходные начертания и advances, но
+            // привязываем контуры к пиксельной сетке. Один atlas-вариант
+            // на glyph вместо четырёх дробных горизонтальных смещений.
+            hinting_target: egui::epaint::text::HintingTarget::Smooth(
+                egui::epaint::text::SmoothHinting {
+                    preserve_linear_metrics: false,
+                    symmetric_rendering: false,
+                    ..Default::default()
+                },
+            ),
+            subpixel_binning: Some(false),
+            ..Default::default()
+        });
+        fonts
+            .font_data
+            .insert(name.to_owned(), std::sync::Arc::new(data));
         fonts
             .families
             .entry(family)
@@ -330,6 +345,18 @@ mod tests {
             definitions.families[&egui::FontFamily::Monospace][0],
             "jetbrains-mono-reference"
         );
+        #[cfg(windows)]
+        for name in [
+            "inter-reference",
+            "inter-reference-bold",
+            "jetbrains-mono-reference",
+            crate::ui::editor::BOLD_BRACE_FONT,
+        ] {
+            let tweak = &definitions.font_data[name].tweak;
+            assert_eq!(tweak.subpixel_binning, Some(false));
+            assert!(matches!(tweak.hinting_target,
+                egui::epaint::text::HintingTarget::Smooth(hint) if !hint.preserve_linear_metrics));
+        }
         let context = egui::Context::default();
         context.set_fonts(definitions);
         context
