@@ -218,7 +218,8 @@ impl Studio {
                 row_height
             }
         };
-        let total = padding * 2. + panel.rows.iter().map(height).sum::<f32>();
+        let bottom_inset = crate::ui::scroll::tree_bottom_inset(body.height(), row_height);
+        let total = padding + bottom_inset + panel.rows.iter().map(height).sum::<f32>();
         let selection = panel.rows.iter().find_map(|r| match r {
             PluginRow::Tree { row, .. } if row.selected => Some(row.id),
             _ => None,

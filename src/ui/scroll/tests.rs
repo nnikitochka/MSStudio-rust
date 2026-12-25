@@ -50,6 +50,17 @@ fn thickness(rect: Rect) -> f32 {
 }
 
 #[test]
+fn per_panel_bottom_insets_follow_reference_and_short_viewports() {
+    assert_eq!(super::editor_bottom_inset(500.), 110);
+    assert_eq!(super::editor_bottom_inset(64.), 42);
+    assert_eq!(super::editor_bottom_inset(15.), 0);
+    assert_eq!(super::tree_bottom_inset(500., 24.), 28.);
+    assert_eq!(super::tree_bottom_inset(35., 24.), 11.);
+    assert_eq!(super::tree_bottom_inset(20., 24.), 0.);
+    assert_eq!(super::panel_bottom_margin().bottom, 12);
+}
+
+#[test]
 fn island_bars_paint_both_axes_without_taking_space() {
     let ctx = Context::default();
     let idle = Color32::from_rgba_unmultiplied(128, 128, 128, 89);

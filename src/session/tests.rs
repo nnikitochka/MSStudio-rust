@@ -93,9 +93,8 @@ fn example(project: &Project) -> SessionState {
             project_size: 120,
             terminal_size: 5300,
             details_size: 190,
-            plugins_size: DEFAULT_SIDE_WIDTH,
-            plugins_visible: false,
-            plugins_restore_visible: false,
+            logs: Default::default(),
+            plugins: Default::default(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
@@ -405,4 +404,36 @@ fn old_session_json_without_active_root_is_still_loadable() {
     let mut expected = state;
     expected.projects[0].active_root = None;
     assert_eq!(repo.load().unwrap(), expected);
+}
+
+#[test]
+fn logs_panel_is_independent_of_retired_details_and_roundtrips() {
+    let mut state = SessionState::default();
+    state.panels.visible = [false, false, true];
+    state.panels.logs = SidePanelState {
+        visible: true,
+        width: 391,
+        restore_visible: true,
+    };
+    state.panels.focus = Some(SessionPanel::Logs);
+    state.panels.maximized = Some(SessionPanel::Logs);
+    state.panels.restore = Some(([false, false, true], Some(SessionPanel::Logs)));
+    state.retire_file_details();
+    assert_eq!(state.panels.visible, [false, false, false]);
+    assert!(state.panels.logs.visible);
+    assert_eq!(state.panels.logs.width, 391);
+    assert_eq!(
+        state.panels.restore,
+        Some(([false, false, false], Some(SessionPanel::Logs)))
+    );
+    assert_eq!(state.panels.focus, Some(SessionPanel::Logs));
+    let bytes = serde_json::to_vec(&state).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<SessionState>(&bytes).unwrap(),
+        state
+    );
+    let mut legacy = serde_json::to_value(state).unwrap();
+    legacy["panels"].as_object_mut().unwrap().remove("logs");
+    let reopened: SessionState = serde_json::from_value(legacy).unwrap();
+    assert!(!reopened.panels.logs.visible);
 }

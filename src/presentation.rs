@@ -3,6 +3,7 @@
 
 pub(crate) mod diagnostic;
 mod editing;
+mod logs;
 mod panels;
 mod plugins;
 mod projects;
@@ -17,6 +18,7 @@ pub(crate) use crate::workspace::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove,
 };
 pub(crate) use editing::EditExit;
+pub(crate) use logs::{LogOperation, LogRequest, LogResult, LogViewerModel, LogsModel};
 use msstudio::{
     config_search::SearchWorker,
     projects::ServerRootId,
@@ -51,17 +53,19 @@ use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, Workspa
 pub(crate) enum PanelId {
     Project,
     Terminal,
+    Logs,
     Plugins,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Terminal, Self::Plugins];
+    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Terminal, Self::Logs, Self::Plugins];
 
     const fn index(self) -> usize {
         match self {
             Self::Project => 0,
             Self::Terminal => 1,
-            Self::Plugins => 2,
+            Self::Logs => 2,
+            Self::Plugins => 3,
         }
     }
 }
@@ -76,6 +80,7 @@ pub(crate) enum FocusTarget {
 pub(crate) struct PanelSizes {
     /// Предпочтительные ширины в логических единицах, без временного сжатия.
     pub project_width: u16,
+    pub logs_width: u16,
     pub plugins_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
@@ -85,6 +90,7 @@ impl Default for PanelSizes {
     fn default() -> Self {
         Self {
             project_width: DEFAULT_SIDE_WIDTH,
+            logs_width: DEFAULT_SIDE_WIDTH,
             plugins_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
         }
@@ -95,6 +101,7 @@ impl PanelSizes {
     fn resize(&mut self, panel: PanelId, value: u16) -> bool {
         let (size, limit) = match panel {
             PanelId::Project => (&mut self.project_width, MAX_SIDE_WIDTH),
+            PanelId::Logs => (&mut self.logs_width, MAX_SIDE_WIDTH),
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
         };
@@ -166,6 +173,12 @@ pub(crate) enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     OpenRunSettings(ServerRootId),
+    RefreshLogs,
+    SelectLog(u64, usize),
+    OpenLog(u64, usize),
+    ActivateLog(u64),
+    CloseLog(u64),
+    PageLog(u64, bool),
     RunServer(ServerRootId),
     RerunServer(ServerRootId, msstudio::terminal::TabId),
     StopServer(msstudio::terminal::TabId),
@@ -245,9 +258,10 @@ pub(crate) enum Effect {
 pub(crate) struct Presentation {
     workspace: Workspace,
     projects: projects::Projects,
+    logs: logs::LogsState,
     session: session::Session,
-    visible: [bool; 3],
-    restore_panels: Option<([bool; 3], Option<PanelId>)>,
+    visible: [bool; 4],
+    restore_panels: Option<([bool; 4], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     plugin_selection: Option<plugins::PluginTarget>,
@@ -286,8 +300,9 @@ impl Presentation {
         Self {
             workspace: Workspace::default(),
             projects: projects::Projects::default(),
+            logs: logs::LogsState::default(),
             session: session::Session::default(),
-            visible: [true, true, false],
+            visible: [true, true, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -452,6 +467,9 @@ impl Presentation {
     }
 
     fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
+        if !self.project_busy() {
+            self.logs.blur();
+        }
         self.pending_caret = None;
         self.reveal_caret = None;
         if self.workspace.can_refresh_from_disk(file)
@@ -517,7 +535,7 @@ impl Presentation {
         match panel {
             PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
-            PanelId::Terminal => {}
+            PanelId::Terminal | PanelId::Logs => {}
         }
         self.visible[panel.index()] = true;
         self.focus_panel(panel) || changed
@@ -540,7 +558,7 @@ impl Presentation {
     fn toggle_all_panels(&mut self) -> bool {
         if self.visible.iter().any(|&visible| visible) {
             self.restore_panels = Some((self.visible, self.maximized_panel));
-            self.visible = [false; 3];
+            self.visible = [false; 4];
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
@@ -554,15 +572,16 @@ impl Presentation {
     }
 
     fn open_file(&mut self, file: FileId) -> Effect {
-        if self.project_busy() {
+        if self.project_busy() || self.workspace.file(file).is_none() {
             return Effect::None;
         }
+        let blurred = self.logs.blur();
         if self.workspace.has_preview(file)
             || self.workspace.image_tab(file).is_some()
             || self.workspace.open_files().contains(&file)
         {
             let changed = self.workspace.open(file);
-            return if self.set_focus(FocusTarget::Editor) || changed {
+            return if self.set_focus(FocusTarget::Editor) || changed || blurred {
                 Effect::Changed
             } else {
                 Effect::None
@@ -819,6 +838,12 @@ impl Presentation {
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
+            Action::RefreshLogs => return self.refresh_logs(),
+            Action::SelectLog(generation, row) => return self.select_log(generation, row, false),
+            Action::OpenLog(generation, row) => return self.select_log(generation, row, true),
+            Action::ActivateLog(id) => self.activate_log(id),
+            Action::CloseLog(id) => self.close_log(id),
+            Action::PageLog(id, forward) => self.page_log(id, forward),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;
@@ -916,6 +941,7 @@ impl Presentation {
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
+                FocusTarget::Editor if self.logs.active() => self.logs.close(),
                 FocusTarget::Editor => self
                     .workspace
                     .active_file()
@@ -926,14 +952,14 @@ impl Presentation {
                 if self.project_busy() {
                     return Effect::None;
                 }
-                let changed = self.workspace.adjacent_file(true);
+                let changed = self.logs.blur() | self.workspace.adjacent_file(true);
                 self.set_focus(FocusTarget::Editor) || changed
             }
             Action::PreviousFile => {
                 if self.project_busy() {
                     return Effect::None;
                 }
-                let changed = self.workspace.adjacent_file(false);
+                let changed = self.logs.blur() | self.workspace.adjacent_file(false);
                 self.set_focus(FocusTarget::Editor) || changed
             }
             Action::ShowSwitcher(forward) => self.show_switcher(forward),

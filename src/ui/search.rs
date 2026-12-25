@@ -288,6 +288,7 @@ impl Studio {
             ROW
         };
         ScrollArea::vertical()
+            .content_margin(super::scroll::panel_bottom_margin())
             .animated(false)
             .auto_shrink([false, false])
             .max_height(bounds.height())

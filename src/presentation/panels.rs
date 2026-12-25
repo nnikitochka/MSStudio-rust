@@ -25,6 +25,7 @@ pub(crate) enum Icon {
     ChevronRight,
     Plus,
     Folder,
+    LogFolder,
     File,
     Image,
     Package,
@@ -137,6 +138,7 @@ pub(crate) struct ToolbarModel {
 }
 
 pub(crate) struct RailsModel {
+    pub logs: Control,
     pub project: Control,
     pub plugins: Control,
     pub terminal: Control,
@@ -422,6 +424,7 @@ pub(crate) struct EditorDeferred {
 }
 
 pub(crate) struct EditorModel {
+    pub log: Option<super::LogViewerModel>,
     pub epoch: u64,
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
@@ -543,6 +546,7 @@ pub(crate) struct WorkbenchModel {
     pub menu: Option<MenuModel>,
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
+    pub logs: Option<super::LogsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
     pub status: StatusModel,
@@ -554,11 +558,15 @@ pub(crate) struct WorkbenchModel {
 
 impl WorkbenchModel {
     pub(super) fn from_state(state: &Presentation) -> Self {
-        let active = state
-            .workspace
-            .active_file()
-            .and_then(|id| state.workspace.file(id));
-        let image = state.workspace.active_file().and_then(|id| {
+        let logs_active = state.logs.active();
+        let current_file = if logs_active {
+            None
+        } else {
+            state.workspace.active_file()
+        };
+        let log = state.logs.viewer_model();
+        let active = current_file.and_then(|id| state.workspace.file(id));
+        let image = current_file.and_then(|id| {
             let tab = state.workspace.image_tab(id)?;
             let (data, notice) = match tab {
                 crate::workspace::ImageState::Pending | crate::workspace::ImageState::Loading => {
@@ -578,7 +586,7 @@ impl WorkbenchModel {
                 notice,
             })
         });
-        let deferred = state.workspace.active_file().and_then(|id| {
+        let deferred = current_file.and_then(|id| {
             use crate::workspace::{DeferredError, DeferredState};
             let tab = state.workspace.deferred_tab(id)?;
             let notice = match tab.state {
@@ -660,6 +668,7 @@ impl WorkbenchModel {
                 ],
             },
             rails: RailsModel {
+                logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
                 project: Control::panel(Key::ProjectToggle, Icon::Folder, PanelId::Project, state),
                 plugins: Control::panel(Key::PluginsToggle, Icon::Package, PanelId::Plugins, state),
                 terminal: Control::panel(
@@ -673,6 +682,11 @@ impl WorkbenchModel {
             plugins: state
                 .panel_visible(PanelId::Plugins)
                 .then(|| state.plugins_model()),
+            logs: state.panel_visible(PanelId::Logs).then(|| {
+                state
+                    .logs
+                    .model(state.focus == FocusTarget::Panel(PanelId::Logs))
+            }),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
                 collect_rows(
@@ -726,6 +740,7 @@ impl WorkbenchModel {
                 }
             }),
             editor: EditorModel {
+                log: log.clone(),
                 epoch: state.workspace.epoch(),
                 tabs: open_files
                     .iter()
@@ -737,7 +752,7 @@ impl WorkbenchModel {
                             generation: state.workspace.edit_generation(id),
                             name: meta.name.clone(),
                             kind: meta.kind,
-                            selected: state.workspace.active_file() == Some(id),
+                            selected: current_file == Some(id),
                             dirty: state.workspace.tab_has_pending_data(id),
                             select_action: Action::OpenFile(id),
                             close_label: Key::CloseEditorTab,
@@ -769,7 +784,7 @@ impl WorkbenchModel {
                         })
                     })
                     .collect(),
-                document: state.workspace.active_file().and_then(|id| {
+                document: current_file.and_then(|id| {
                     Some(EditorDocument {
                         epoch: state.workspace.epoch(),
                         scroll: state.workspace.editor_scroll(id),
@@ -813,48 +828,43 @@ impl WorkbenchModel {
             status: StatusModel {
                 project: project_name.clone(),
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
-                file_name: active.map(|doc| doc.name.clone()),
-                file_action: state.workspace.active_file().map(Action::RevealFile),
+                file_name: if logs_active {
+                    log.as_ref().map(|viewer| viewer.name.clone())
+                } else {
+                    active.map(|doc| doc.name.clone())
+                },
+                file_action: current_file.map(Action::RevealFile),
                 language: active.map(|doc| doc.language),
-                caret: state
-                    .workspace
-                    .active_file()
+                caret: current_file
                     .filter(|&id| state.workspace.has_preview(id))
                     .map(|id| state.workspace.caret(id)),
                 image_view,
                 deferred_view,
                 image_dimensions,
-                syntax: state
-                    .workspace
-                    .active_file()
+                syntax: current_file
                     .and_then(|id| state.workspace.document(id))
                     .and_then(|document| SyntaxStatus::from_document(&document)),
-                line_ending: match state
-                    .workspace
-                    .active_file()
-                    .and_then(|id| state.workspace.edit_encoding(id))
-                {
+                line_ending: match current_file.and_then(|id| state.workspace.edit_encoding(id)) {
                     Some(crate::workspace::TextEncoding::Crlf { .. }) => Key::EditorCrlf,
                     Some(crate::workspace::TextEncoding::Mixed) => Key::EditorMixedEndingsShort,
                     _ => Key::StatusLineEnding,
                 },
-                notice: state
-                    .workspace
-                    .active_file()
-                    .map_or(Key::StatusPreview, |id| {
+                notice: if logs_active {
+                    Key::LogsReadOnly
+                } else {
+                    current_file.map_or(Key::StatusPreview, |id| {
                         image_notice.unwrap_or_else(|| {
                             super::editing::status_label(state.workspace.edit_status(id))
                         })
-                    }),
-                save_error: state.workspace.active_file().is_some_and(|id| {
+                    })
+                },
+                save_error: current_file.is_some_and(|id| {
                     matches!(
                         state.workspace.edit_status(id),
                         crate::workspace::EditStatus::Failure { .. }
                     )
                 }),
-                retry_save: state
-                    .workspace
-                    .active_file()
+                retry_save: current_file
                     .filter(|&id| {
                         state.workspace.edit_dirty(id)
                             && matches!(
@@ -863,11 +873,7 @@ impl WorkbenchModel {
                             )
                     })
                     .map(Action::RetrySave),
-                encoding: match state
-                    .workspace
-                    .active_file()
-                    .and_then(|id| state.workspace.edit_encoding(id))
-                {
+                encoding: match current_file.and_then(|id| state.workspace.edit_encoding(id)) {
                     Some(
                         crate::workspace::TextEncoding::Crlf { bom: true }
                         | crate::workspace::TextEncoding::Lf { bom: true },
@@ -890,7 +896,8 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
     let show_project = state.panel_visible(PanelId::Project);
     let show_terminal = state.panel_visible(PanelId::Terminal);
     let show_plugins = state.panel_visible(PanelId::Plugins);
-    let any_visible = show_project || show_terminal || show_plugins;
+    let any_visible =
+        show_project || show_terminal || show_plugins || state.panel_visible(PanelId::Logs);
     MenuModel {
         items: [
             MenuItem {
@@ -986,6 +993,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
         tools: [
             (PanelId::Project, Key::ProjectTitle),
             (PanelId::Terminal, Key::TerminalTitle),
+            (PanelId::Logs, Key::LogsTitle),
             (PanelId::Plugins, Key::PluginsTitle),
         ]
         .into_iter()

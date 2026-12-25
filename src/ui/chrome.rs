@@ -414,6 +414,7 @@ impl Studio {
         &self,
         ui: &mut Ui,
         left: Rect,
+        right: Rect,
         model: &RailsModel,
         actions: &mut Vec<Action>,
     ) {
@@ -422,6 +423,7 @@ impl Studio {
             Rect::from_center_size(pos2(left.center().x, left.top() + size.y * 0.5), size);
         let terminal =
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
+        let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
         for (id, rect, control) in [
             ("project-tool", project, model.project),
             (
@@ -430,6 +432,7 @@ impl Studio {
                 model.plugins,
             ),
             ("terminal-tool", terminal, model.terminal),
+            ("logs-tool", logs, model.logs),
         ] {
             actions.extend(self.rail_button(ui, id, rect, control));
         }

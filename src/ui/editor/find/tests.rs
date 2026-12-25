@@ -202,15 +202,22 @@ fn search_reveal_paints_eof_inside_bounds_on_its_first_frame() {
             };
             let first_y = eof_y(&first);
             let viewport_top = 44.;
-            let content_height =
-                (middle + 2) as f32 * crate::theme::metrics::EDITOR_LINE_HEIGHT + 6.;
-            let max_offset = (content_height - (area.height() - viewport_top)).max(0.);
-            assert_eq!(h.doc.scroll.unwrap()[1], max_offset.round() as u32);
+            let line_height = crate::theme::metrics::EDITOR_LINE_HEIGHT;
+            let viewport_height = area.height() - viewport_top;
+            let max_offset = crate::ui::editor::viewport::max_scroll_y(
+                (middle + 2) as f32 * line_height,
+                viewport_height,
+            );
+            let expected =
+                ((middle + 1) as f32 * line_height - viewport_height * 0.4).clamp(0., max_offset);
+            assert_eq!(h.doc.scroll.unwrap()[1], expected.round() as u32);
             assert!(first_y <= area.bottom() + 1.);
             if middle == 180 {
+                let tail = f32::from(crate::ui::scroll::editor_bottom_inset(viewport_height));
                 assert!(
-                    first_y >= area.bottom() - crate::theme::metrics::EDITOR_LINE_HEIGHT,
-                    "первый кадр вышел за конец файла: {first_y}"
+                    first_y >= area.bottom() - tail - line_height - 1.
+                        && first_y <= area.bottom() - crate::theme::metrics::SCROLLBAR_WIDTH + 1.,
+                    "последняя строка должна быть видна над полосой: {first_y}"
                 );
             }
             first.drop_without_applying_deltas();

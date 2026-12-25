@@ -51,6 +51,9 @@ impl Studio {
         model: &EditorModel,
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
+        if model.log.as_ref().is_none_or(|log| !log.active) {
+            super::logs::clear_viewer_cache(ui.ctx());
+        }
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());
         }
@@ -64,9 +67,18 @@ impl Studio {
             let selected = model.tabs.iter().find(|tab| tab.selected).map(|tab| tab.id);
             ui.ctx().data_mut(|data| {
                 let id = Id::unique("editor-tabs-last-selection");
-                let selection = (model.epoch, selected);
-                let previous = data.get_temp::<(u64, Option<crate::workspace::FileId>)>(id);
-                if let Some((epoch, _)) = previous
+                let selection = (
+                    model.epoch,
+                    selected,
+                    model
+                        .log
+                        .as_ref()
+                        .filter(|log| log.active)
+                        .map(|log| log.id),
+                );
+                let previous =
+                    data.get_temp::<(u64, Option<crate::workspace::FileId>, Option<u64>)>(id);
+                if let Some((epoch, _, _)) = previous
                     && epoch != model.epoch
                 {
                     data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
@@ -125,6 +137,16 @@ impl Studio {
                     );
                 }
             }
+            if let Some(log) = &model.log {
+                let rect = self.log_tab(ui, log, model.active, actions);
+                if reveal_tab && log.active {
+                    ui.scroll_to_rect_animation(
+                        rect,
+                        None,
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
         });
 
         if let Some(owner) = markdown_owner {
@@ -172,6 +194,13 @@ impl Studio {
         let body_response = ui.interact(body, ui.make_persistent_id("editor-body"), Sense::click());
         if body_response.clicked() {
             actions.push(model.focus_action);
+        }
+        if let Some(log) = &model.log
+            && log.active
+        {
+            header_divider(ui, header, self.palette);
+            self.log_viewer(ui, body, log, model.active, actions);
+            return None;
         }
         if let Some(image) = &model.image {
             header_divider(ui, header, self.palette);
@@ -596,7 +625,10 @@ impl Studio {
                     (g.top(line - 1)
                         + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
                         - viewport.gutter.content().height() * 0.4)
-                        .clamp(0., (g.total() - viewport.gutter.content().height()).max(0.)),
+                        .clamp(
+                            0.,
+                            viewport::max_scroll_y(g.total(), viewport.gutter.content().height()),
+                        ),
                 )
             } else {
                 viewport.reveal_offset(line - 1, x, active.document.line_count())
@@ -1202,6 +1234,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
         let (_, document) = test_fixture::editor("first: needle\n", "first.yml", true);
         let mut model = EditorModel {
+            log: None,
             epoch: document.epoch,
             tabs: vec![],
             document: Some(document),

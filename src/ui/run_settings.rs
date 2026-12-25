@@ -310,6 +310,7 @@ impl Studio {
                     let height =
                         (ui.ctx().content_rect().height() - 280.).clamp(60., 8. * row_height);
                     ScrollArea::vertical()
+                        .content_margin(super::scroll::panel_bottom_margin())
                         .id_salt("args-scroll")
                         .max_height(height)
                         .min_scrolled_height(height)

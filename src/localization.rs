@@ -23,6 +23,26 @@ macro_rules! keys {
 }
 
 keys! {
+    LogsTitle => "logs.title",
+    LogsHide => "logs.hide",
+    LogsRefresh => "logs.refresh",
+    LogsFilter => "logs.filter",
+    LogsLoading => "logs.loading",
+    LogsNoRoot => "logs.no_root",
+    LogsMissing => "logs.missing",
+    LogsEmpty => "logs.empty",
+    LogsListLimit => "logs.list_limit",
+    LogsReadOnly => "logs.read_only",
+    LogsPrevious => "logs.previous",
+    LogsNext => "logs.next",
+    LogsBytes => "logs.bytes",
+    LogsLossy => "logs.lossy",
+    LogsPageFilter => "logs.page_filter",
+    LogsMatches => "logs.matches",
+    LogsError => "logs.error",
+    LogsChanged => "logs.changed",
+    LogsInvalidArchive => "logs.invalid_archive",
+    LogsArchiveLimit => "logs.archive_limit",
     WindowTitle => "app.window.title",
     WindowError => "app.startup.window_error",
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

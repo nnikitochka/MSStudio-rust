@@ -88,9 +88,16 @@ impl Presentation {
             project_size: self.sizes.project_width,
             terminal_size: self.sizes.terminal_ratio,
             details_size: msstudio::session::DEFAULT_SIDE_WIDTH,
-            plugins_size: self.sizes.plugins_width,
-            plugins_visible: self.visible[2],
-            plugins_restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
+            logs: msstudio::session::SidePanelState {
+                visible: self.visible[2],
+                width: self.sizes.logs_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
+            },
+            plugins: msstudio::session::SidePanelState {
+                visible: self.visible[3],
+                width: self.sizes.plugins_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
+            },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.map(to_saved_panel),
             focus: match self.focus {
@@ -109,14 +116,16 @@ impl Presentation {
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
         self.visible = [
-            state.visible[0] && !state.plugins_visible,
+            state.visible[0] && !state.plugins.visible,
             state.visible[1],
-            state.plugins_visible,
+            state.logs.visible,
+            state.plugins.visible,
         ];
         self.sizes = PanelSizes::default();
         self.sizes.resize(PanelId::Project, state.project_size);
-        self.sizes.resize(PanelId::Plugins, state.plugins_size);
+        self.sizes.resize(PanelId::Plugins, state.plugins.width);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
+        self.sizes.resize(PanelId::Logs, state.logs.width);
         self.maximized_panel = state
             .maximized
             .and_then(from_saved_panel)
@@ -132,9 +141,10 @@ impl Presentation {
         }
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
             let visible = [
-                visible[0] && !state.plugins_restore_visible,
+                visible[0] && !state.plugins.restore_visible,
                 visible[1],
-                state.plugins_restore_visible,
+                state.logs.restore_visible,
+                state.plugins.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -259,6 +269,7 @@ fn to_saved_panel(panel: PanelId) -> SessionPanel {
     match panel {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
+        PanelId::Logs => SessionPanel::Logs,
         PanelId::Plugins => SessionPanel::Plugins,
     }
 }
@@ -266,6 +277,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
     match panel {
         SessionPanel::Project => Some(PanelId::Project),
         SessionPanel::Terminal => Some(PanelId::Terminal),
+        SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Details => None,
     }

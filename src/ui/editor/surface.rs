@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     caret, color, markdown,
-    viewport::{CONTENT_TOP, VisualLine},
+    viewport::{CONTENT_TOP, VisualLine, caret_bottom_clearance, max_scroll_y},
 };
 
 mod comment_link;
@@ -170,6 +170,10 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
+        | Action::OpenLog(..)
+        | Action::ActivateLog(_)
+        | Action::CloseLog(_)
+        | Action::SelectLog(..)
         | Action::OpenRunSettings(_)
         | Action::OpenMaterials(_)
         | Action::RunServer(_)
@@ -214,6 +218,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
+        | Action::RefreshLogs
+        | Action::PageLog(..)
         | Action::StopServer(_)
         | Action::ResizePanel(..)
         | Action::FocusEditor
@@ -818,7 +824,7 @@ impl<'a> Surface<'a> {
                 y,
                 old.y,
                 self.viewport_rect.height(),
-                metrics::EDITOR_LINE_HEIGHT,
+                metrics::EDITOR_LINE_HEIGHT + caret_bottom_clearance(self.viewport_rect.height()),
             ),
         )
     }
@@ -831,12 +837,12 @@ impl<'a> Surface<'a> {
         self.markdown = view;
         self.markdown_geometry = geometry;
     }
-    fn content_height(&self) -> f32 {
-        f32::from(CONTENT_TOP)
-            + self.markdown_geometry.as_ref().map_or_else(
-                || self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT,
-                |g| g.lock().unwrap().total(),
-            )
+    fn max_scroll_y(&self) -> f32 {
+        let rows_height = self.markdown_geometry.as_ref().map_or_else(
+            || self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT,
+            |g| g.lock().unwrap().total(),
+        );
+        max_scroll_y(rows_height, self.viewport_rect.height())
     }
     pub(super) fn reveal_line_offset(
         &self,
@@ -857,7 +863,8 @@ impl<'a> Surface<'a> {
                     y,
                     old.y,
                     self.viewport_rect.height(),
-                    local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height()),
+                    local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height())
+                        + caret_bottom_clearance(self.viewport_rect.height()),
                 ),
             )
         } else {
@@ -1265,8 +1272,7 @@ impl<'a> Surface<'a> {
                 .scroll
                 .unwrap_or_default()
                 .map(|offset| offset as f32);
-            let height = self.content_height();
-            text_drag::auto_scroll(ui, self.viewport_rect, vec2(x, y), height);
+            text_drag::auto_scroll(ui, self.viewport_rect, vec2(x, y), self.max_scroll_y());
             return;
         }
         let Some(pos) = self.auto_drag.filter(|_| self.focused) else {
@@ -1278,7 +1284,7 @@ impl<'a> Surface<'a> {
             pos.y - self.viewport_rect.bottom()
         };
         let old = self.active.scroll.map_or(0., |[_, y]| y as f32);
-        let max = (self.content_height() - self.viewport_rect.height()).max(0.);
+        let max = self.max_scroll_y();
         if overflow < 0. && old <= 0. || overflow > 0. && old >= max - 1. {
             return;
         }

@@ -54,7 +54,7 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
         }
         Icon::ChevronDown => path(&[(6., 8.), (10., 12.), (14., 8.)]),
         Icon::ChevronRight => path(&[(8., 6.), (12., 10.), (8., 14.)]),
-        Icon::Folder => {
+        Icon::Folder | Icon::LogFolder => {
             path(&[
                 (3.5, 15.5),
                 (3.5, 5.3),
@@ -65,6 +65,11 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 (3.5, 15.5),
             ]);
             path(&[(3.5, 8.8), (16.5, 8.8)]);
+            if matches!(icon, Icon::LogFolder) {
+                for y in [10.5, 12.4, 14.3] {
+                    path(&[(8., y), (14.5, y)]);
+                }
+            }
         }
         Icon::File => {
             path(&[

@@ -18,6 +18,7 @@ mod editor;
 mod file_drop;
 mod icons;
 mod layout;
+mod logs;
 mod materials;
 mod modal_action;
 mod naming;
@@ -470,6 +471,9 @@ impl Studio {
             let was_focused = self.presentation.terminal_focus();
             let effect = self.presentation.dispatch(action);
             self.apply_effect(context, effect);
+            if self.presentation.sync_logs() {
+                context.request_repaint();
+            }
             let visible = self.presentation.terminal_visible();
             let focused = self.presentation.terminal_focus();
             if was_focused && !focused {
@@ -524,6 +528,21 @@ impl Studio {
         if let Some(result) = self.project_io.take_completed() {
             let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
+        }
+        // Scope must reflect a new project/relink completion in this same
+        // frame before accepting a log result or painting the workspace.
+        if self.presentation.sync_logs() {
+            context.request_repaint();
+        }
+        if let Some((serial, result)) = self.project_io.take_log_completed()
+            && self.presentation.complete_log(serial, result)
+        {
+            context.request_repaint();
+        }
+        if !self.project_io.logs_pending()
+            && let Some(request) = self.presentation.take_log_request()
+        {
+            self.project_io.submit_log(context, request);
         }
     }
 
@@ -1041,7 +1060,13 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<editor::DocumentUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
-        self.rails(ui, layout.left_rail, &model.rails, actions);
+        self.rails(
+            ui,
+            layout.left_rail,
+            layout.right_rail,
+            &model.rails,
+            actions,
+        );
         for rect in layout.island_surfaces() {
             island(ui, rect, self.palette);
         }
@@ -1052,6 +1077,9 @@ impl Studio {
             if let (Some(rect), Some(panel)) = (layout.project, &model.plugins) {
                 self.plugins_panel(ui, rect, panel, actions);
             }
+        }
+        if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
+            self.logs_panel(ui, rect, panel, actions);
         }
         let update = if project::drag::captured(ui.ctx()) {
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
