@@ -129,6 +129,13 @@ impl Selection {
         }
     }
 
+    /// The moving endpoint, retaining drag direction and half-cell side even
+    /// when the selection is empty or reversed. Embedders can advance it
+    /// after history rotation without reconstructing the selection range.
+    pub fn endpoint(&self) -> (Point, Side) {
+        (self.region.end.point, self.region.end.side)
+    }
+
     /// Update the end of the selection.
     pub fn update(&mut self, point: Point, side: Side) {
         self.region.end = Anchor::new(point, side);

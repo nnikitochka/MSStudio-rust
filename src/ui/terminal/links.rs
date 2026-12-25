@@ -210,6 +210,7 @@ mod tests {
             mode: Mode::NONE,
             scroll_offset: 0,
             history_size: 0,
+            selection_line: None,
             background: black,
             cursor: None,
             cells: (0..10)

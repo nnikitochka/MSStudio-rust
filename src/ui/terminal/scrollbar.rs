@@ -356,6 +356,7 @@ mod tests {
             mode: Mode::MOUSE_MODE,
             scroll_offset,
             history_size,
+            selection_line: None,
             background: RGB { r: 0, g: 0, b: 0 },
             cells: Vec::new(),
             cursor: None,

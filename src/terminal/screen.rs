@@ -245,6 +245,8 @@ pub struct Screen {
     pub mode: TermMode,
     pub scroll_offset: usize,
     pub history_size: usize,
+    /// Абсолютная физическая строка движущегося конца выделения.
+    pub selection_line: Option<i32>,
     pub background: Rgb,
     pub cells: Vec<CellView>,
     pub cursor: Option<CursorView>,
@@ -343,6 +345,7 @@ pub(super) fn capture<T: alacritty_terminal::event::EventListener>(
         mode: content.mode,
         scroll_offset: content.display_offset,
         history_size: term.grid().history_size(),
+        selection_line: term.selection.as_ref().map(|s| s.endpoint().0.line.0),
         background,
         cells,
         cursor,
