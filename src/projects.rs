@@ -49,8 +49,8 @@ pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,
 };
 pub use logs::{
-    LOG_PAGE_BYTES, LogEntry, LogError, LogHit, LogIdentity, LogListing, LogPage, LogScope,
-    LogSearchResult, LogsRepository, MAX_QUERY_CHARS, OpenLog,
+    DURATION_BATCH, LOG_PAGE_BYTES, LogDurationResult, LogEntry, LogError, LogHit, LogIdentity,
+    LogListing, LogPage, LogScope, LogSearchResult, LogsRepository, MAX_QUERY_CHARS, OpenLog,
 };
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};

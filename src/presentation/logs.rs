@@ -2,8 +2,8 @@
 use super::{Effect, FocusTarget, PanelId, Presentation};
 use crate::localization::Key;
 use msstudio::projects::{
-    LogEntry, LogError, LogHit, LogIdentity, LogListing, LogScope, LogSearchResult, LoggerProfile,
-    MAX_QUERY_CHARS, OpenLog, WatchEvent,
+    DURATION_BATCH, LogDurationResult, LogEntry, LogError, LogHit, LogIdentity, LogListing,
+    LogScope, LogSearchResult, LoggerProfile, MAX_QUERY_CHARS, OpenLog, WatchEvent,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -34,7 +34,7 @@ pub(crate) enum LogOperation {
     List(LogScope),
     Duration {
         scope: LogScope,
-        entry: LogEntry,
+        entries: Vec<LogEntry>,
     },
     Search {
         scope: LogScope,
@@ -82,7 +82,7 @@ pub(crate) struct LogRequest {
 }
 pub(crate) enum LogResult {
     List(LogListing),
-    Duration(Option<Duration>),
+    Duration(Vec<LogDurationResult>),
     Search(LogSearchResult),
     Open(Arc<OpenLog>, DisplayLogPage),
     Page(DisplayLogPage),
@@ -204,7 +204,7 @@ struct Pending {
     serial: u64,
     cancel: Arc<AtomicBool>,
     kind: Kind,
-    duration_identity: Option<LogIdentity>,
+    duration_identities: Vec<LogIdentity>,
 }
 
 #[derive(Default)]
@@ -271,9 +271,12 @@ impl LogsState {
             serial: self.serial,
             cancel: cancel.clone(),
             kind: operation.kind(),
-            duration_identity: match &operation {
-                LogOperation::Duration { entry, .. } => entry.identity.clone(),
-                _ => None,
+            duration_identities: match &operation {
+                LogOperation::Duration { entries, .. } => entries
+                    .iter()
+                    .filter_map(|entry| entry.identity.clone())
+                    .collect(),
+                _ => Vec::new(),
             },
         });
         self.queued = Some(LogRequest {
@@ -432,24 +435,33 @@ impl LogsState {
     fn duration_available(&self) -> bool {
         self.shown && self.inflight.is_none() && self.search_due.is_none() && !self.list_dirty
     }
-    fn measure_duration(&mut self, generation: u64, row: usize) -> bool {
+    fn measure_durations(&mut self, generation: u64, rows: &[usize]) -> bool {
         if !self.duration_available() {
             return false;
         }
-        let Some(entry) = self.entry(generation, row).cloned() else {
-            return false;
-        };
         let Some(scope) = self.scope.clone() else {
             return false;
         };
-        if entry
-            .identity
-            .as_ref()
-            .is_none_or(|id| self.durations.contains_key(id) || self.duration_quiet.contains(id))
-        {
+        let mut entries: Vec<LogEntry> = Vec::new();
+        for &row in rows.iter().take(DURATION_BATCH) {
+            let Some(entry) = self.entry(generation, row) else {
+                continue;
+            };
+            if entry.identity.as_ref().is_none_or(|id| {
+                self.durations.contains_key(id)
+                    || self.duration_quiet.contains(id)
+                    || entries
+                        .iter()
+                        .any(|entry| entry.identity.as_ref() == Some(id))
+            }) {
+                continue;
+            }
+            entries.push(entry.clone());
+        }
+        if entries.is_empty() {
             return false;
         }
-        self.request(LogOperation::Duration { scope, entry });
+        self.request(LogOperation::Duration { scope, entries });
         true
     }
     fn entry(&self, generation: u64, row: usize) -> Option<&LogEntry> {
@@ -551,7 +563,7 @@ impl LogsState {
             return false;
         };
         let kind = p.kind;
-        let duration_identity = p.duration_identity.clone();
+        let duration_identities = p.duration_identities.clone();
         self.inflight = None;
         match result {
             LogResult::List(listing) => {
@@ -610,10 +622,21 @@ impl LogsState {
                     self.listing = Some(Arc::new(listing));
                 }
             }
-            LogResult::Duration(result) => {
-                if let Some(identity) = duration_identity {
-                    Arc::make_mut(&mut self.durations)
-                        .insert(identity, DurationOutcome::Verified(result));
+            LogResult::Duration(results) => {
+                let outcomes = Arc::make_mut(&mut self.durations);
+                for (identity, result) in results {
+                    if !duration_identities.contains(&identity) {
+                        continue;
+                    }
+                    match result {
+                        Ok(duration) => {
+                            outcomes.insert(identity, DurationOutcome::Verified(duration));
+                        }
+                        Err(LogError::Cancelled) => {}
+                        Err(_) => {
+                            outcomes.insert(identity, DurationOutcome::Unverified);
+                        }
+                    }
                 }
             }
             LogResult::Search(result) => {
@@ -648,11 +671,11 @@ impl LogsState {
             }
             LogResult::Failed(error) => match kind {
                 Kind::Duration => {
-                    if error != LogError::Cancelled
-                        && let Some(identity) = duration_identity
-                    {
-                        Arc::make_mut(&mut self.durations)
-                            .insert(identity, DurationOutcome::Unverified);
+                    if error != LogError::Cancelled {
+                        let outcomes = Arc::make_mut(&mut self.durations);
+                        for identity in duration_identities {
+                            outcomes.insert(identity, DurationOutcome::Unverified);
+                        }
                     }
                 }
                 Kind::Search => self.search_error = true,
@@ -799,9 +822,9 @@ impl Presentation {
             Effect::None
         }
     }
-    pub(super) fn measure_log_duration(&mut self, generation: u64, row: usize) -> Effect {
+    pub(super) fn measure_log_durations(&mut self, generation: u64, rows: &[usize]) -> Effect {
         self.sync_logs();
-        if self.logs.measure_duration(generation, row) {
+        if self.logs.measure_durations(generation, rows) {
             Effect::Changed
         } else {
             Effect::None
@@ -909,11 +932,17 @@ mod tests {
         let generation = state.generation;
         assert!(state.queued.is_none()); // Listing itself never starts a scan.
         assert!(state.model(true).wants_duration(row_a));
-        assert!(state.measure_duration(generation, row_a));
+        assert!(state.measure_durations(generation, &[row_a]));
         let duration = state.queued.take().unwrap();
         assert!(matches!(duration.operation, LogOperation::Duration { .. }));
+        let observed = |request: &LogRequest, value| {
+            let LogOperation::Duration { entries, .. } = &request.operation else {
+                panic!("duration")
+            };
+            LogResult::Duration(vec![(entries[0].identity.clone().unwrap(), Ok(value))])
+        };
         assert!(!state.model(true).busy);
-        assert!(!state.measure_duration(generation, row_b));
+        assert!(!state.measure_durations(generation, &[row_b]));
         assert!(state.query(LogQueryEdit {
             scope_generation: state.scope_generation,
             text: "query".into()
@@ -921,18 +950,18 @@ mod tests {
         assert!(duration.cancel.load(Ordering::Relaxed));
         assert!(!state.complete(
             duration.serial,
-            LogResult::Duration(Some(Duration::from_secs(2)))
+            observed(&duration, Some(Duration::from_secs(2)))
         ));
         assert!(state.query(LogQueryEdit {
             scope_generation: state.scope_generation,
             text: "".into()
         }));
-        assert!(state.measure_duration(generation, row_a));
+        assert!(state.measure_durations(generation, &[row_a]));
         let duration = state.queued.take().unwrap();
         state.selected = Some(row_b);
         assert!(state.complete(
             duration.serial,
-            LogResult::Duration(Some(Duration::from_secs(60)))
+            observed(&duration, Some(Duration::from_secs(60)))
         ));
         assert_eq!(state.generation, generation);
         assert_eq!(state.selected, Some(row_b));
@@ -941,9 +970,9 @@ mod tests {
             Some(Duration::from_secs(60))
         );
         assert!(!state.model(true).wants_duration(row_a));
-        assert!(state.measure_duration(generation, row_b));
+        assert!(state.measure_durations(generation, &[row_b]));
         let duration = state.queued.take().unwrap();
-        assert!(state.complete(duration.serial, LogResult::Duration(None)));
+        assert!(state.complete(duration.serial, observed(&duration, None)));
         assert!(!state.model(true).wants_duration(row_b));
         // Both positive and proved negative survive hide/reopen of same scope.
         state.sync(Some(scope.clone()), false);
@@ -991,13 +1020,13 @@ mod tests {
         state.tick(Instant::now() + DURATION_QUIET);
         assert!(state.model(true).wants_duration(row(&state, "a.log")));
         assert!(!state.model(true).wants_duration(row(&state, "b.log")));
-        assert!(state.measure_duration(state.generation, row(&state, "a.log")));
+        assert!(state.measure_durations(state.generation, &[row(&state, "a.log")]));
         let duration = state.queued.take().unwrap();
         assert!(state.open(state.generation, row(&state, "b.log")));
         assert!(duration.cancel.load(Ordering::Relaxed));
         assert!(!state.complete(
             duration.serial,
-            LogResult::Duration(Some(Duration::from_secs(3)))
+            observed(&duration, Some(Duration::from_secs(3)))
         ));
         let open = state.queued.take().unwrap();
         state.sync(None, false);

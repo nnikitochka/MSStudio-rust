@@ -316,10 +316,10 @@ fn measure(
                     line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
                     first_line = false;
                 }
-                if let Some(stamp) = header(line.trim_ascii_end()) {
-                    if stamp.and_then(|stamp| interval.add(stamp)).is_none() {
-                        return Ok(None);
-                    }
+                if let Some(stamp) = header(line.trim_ascii_end())
+                    && stamp.and_then(|stamp| interval.add(stamp)).is_none()
+                {
+                    return Ok(None);
                 }
                 used = 0;
             }
@@ -330,7 +330,83 @@ fn measure(
     }
 }
 
+pub const DURATION_BATCH: usize = 4;
+pub type LogDurationResult = (LogIdentity, Result<Option<Duration>, LogError>);
+
 impl LogsRepository<'_> {
+    /// One viewport-sized batch. Persistent hits revalidate metadata without
+    /// reading contents; all verified misses are written together at most once.
+    pub fn durations(
+        &self,
+        scope: &LogScope,
+        entries: &[LogEntry],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<LogDurationResult>, LogError> {
+        self.check(scope)?;
+        cancelled(cancel)?;
+        let storage = self.projects.storage_path();
+        let cache = super::duration_cache::DurationCache::load(storage);
+        let mut observations = Vec::new();
+        for entry in entries.iter().take(DURATION_BATCH) {
+            cancelled(cancel)?;
+            if entry.identity.is_none() {
+                continue;
+            }
+            let cached = cache.lookup(scope, entry);
+            let result = cached.map_or_else(|| self.duration(scope, entry, cancel), Ok);
+            observations.push((entry, cached.is_none(), result));
+        }
+        // Avoid holding two decoded cache aggregates during the atomic merge.
+        drop(cache);
+        let revalidate = |entry: &LogEntry| -> Result<(), LogError> {
+            let expected = &entry.identity.as_ref().ok_or(LogError::Invalid)?.0;
+            let source = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+            let current = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+            if FileStamp::for_file(&source)? != *expected
+                || FileStamp::for_file(&current)? != *expected
+            {
+                return Err(LogError::Changed);
+            }
+            Ok(())
+        };
+        // An early row may have rotated while the last rows were decoded.
+        let verify =
+            |observations: &mut [(&LogEntry, bool, Result<Option<Duration>, LogError>)]| {
+                for (entry, _, result) in observations {
+                    if result.is_ok()
+                        && let Err(error) = revalidate(entry)
+                    {
+                        *result = Err(error);
+                    }
+                }
+            };
+        verify(&mut observations);
+        self.check(scope)?;
+        cancelled(cancel)?;
+        let updates: Vec<_> = observations
+            .iter()
+            .filter_map(|(entry, missed, result)| {
+                if *missed {
+                    result.as_ref().ok().map(|value| (*entry, *value))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !updates.is_empty() {
+            super::duration_cache::DurationCache::store(storage, scope, &updates);
+            // A best-effort fsync/merge could itself have taken time. Don't
+            // publish an obsolete row against the currently displayed list.
+            verify(&mut observations);
+        }
+        self.check(scope)?;
+        cancelled(cancel)?;
+        Ok(observations
+            .into_iter()
+            .filter_map(|(entry, _, result)| Some((entry.identity.clone()?, result)))
+            .collect())
+    }
+
     /// A positive sample is tied to both the listed and re-opened physical
     /// stamp. No archive spool, no mtime-derived time, no partial success.
     pub fn duration(
@@ -387,8 +463,8 @@ impl LogsRepository<'_> {
 mod tests {
     use super::*;
 
-    fn sample(bytes: &[u8]) -> Option<Duration> {
-        measure(&mut &bytes[..], MAX_BYTES, &AtomicBool::new(false)).unwrap()
+    fn sample(mut bytes: &[u8]) -> Option<Duration> {
+        measure(&mut bytes, MAX_BYTES, &AtomicBool::new(false)).unwrap()
     }
 
     #[test]

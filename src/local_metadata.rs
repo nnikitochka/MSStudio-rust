@@ -82,6 +82,29 @@ pub(crate) fn write_lock(directory: &Path, lock_name: &str) -> io::Result<File> 
     Ok(lock)
 }
 
+/// Best-effort cache lock. Unlike catalog writes, derived caches are allowed
+/// to miss when a second process is busy; interactive work must not wait.
+pub(crate) fn try_cache_lock(
+    directory: &Path,
+    lock_name: &str,
+    write: bool,
+) -> io::Result<Option<File>> {
+    if write {
+        fs::create_dir_all(directory)?;
+    }
+    let lock = match open_lock(directory, lock_name, write) {
+        Ok(lock) => lock,
+        Err(error) if !write && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if write {
+        lock.try_lock().map_err(io::Error::other)?;
+    } else {
+        lock.try_lock_shared().map_err(io::Error::other)?;
+    }
+    Ok(Some(lock))
+}
+
 pub(crate) fn read_bytes(
     directory: &Path,
     file_name: &str,

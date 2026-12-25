@@ -299,17 +299,19 @@ impl Studio {
             area = area.vertical_scroll_offset(offset);
         }
         child.spacing_mut().item_spacing.y = 0.;
-        let mut duration_candidate = None;
+        let mut duration_candidates = [0; msstudio::projects::DURATION_BATCH];
+        let mut duration_count = 0;
         area.show_island_rows(&mut child, height, filtered.len(), |ui, range| {
             for position in range {
                 let i = filtered[position];
                 let entry = &listing.rows[i];
-                if duration_candidate.is_none()
+                if duration_count < duration_candidates.len()
                     && ui.is_enabled()
                     && !query_changed
                     && model.wants_duration(i)
                 {
-                    duration_candidate = Some(i);
+                    duration_candidates[duration_count] = i;
+                    duration_count += 1;
                 }
                 let (row, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
@@ -438,9 +440,13 @@ impl Studio {
                 }
             }
         });
-        // Request only the first unresolved visible row, after real user actions.
-        if let Some(i) = duration_candidate {
-            actions.push(Action::MeasureLogDuration(model.generation, i));
+        // Small visible batch, after real user actions. One cache write at most.
+        if duration_count > 0 {
+            actions.push(Action::MeasureLogDurations(
+                model.generation,
+                duration_candidates,
+                duration_count,
+            ));
         }
     }
 

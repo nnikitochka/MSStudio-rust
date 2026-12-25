@@ -220,8 +220,8 @@ impl ProjectIo {
                         LogOperation::List(scope) => repository
                             .list(&scope, &request.cancel)
                             .map(LogResult::List),
-                        LogOperation::Duration { scope, entry } => repository
-                            .duration(&scope, &entry, &request.cancel)
+                        LogOperation::Duration { scope, entries } => repository
+                            .durations(&scope, &entries, &request.cancel)
                             .map(LogResult::Duration),
                         LogOperation::Open {
                             scope,

@@ -14,8 +14,10 @@ use super::{ProjectError, ProjectRepository, artifact_stamp::FileStamp};
 use crate::project_files::safe_open;
 
 mod duration;
+mod duration_cache;
 mod search;
 pub use super::directory_watch::WatchScope as LogScope;
+pub use duration::{DURATION_BATCH, LogDurationResult};
 pub use search::{LogHit, LogSearchResult, MAX_QUERY_CHARS};
 
 pub const MAX_LOGS: usize = 4096;
