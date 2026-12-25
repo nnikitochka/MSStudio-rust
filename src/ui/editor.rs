@@ -483,7 +483,11 @@ impl Studio {
                 active.epoch == 0,
             );
             let x = visual.caret_x(column, cell_width).unwrap_or(0.);
-            scroll = scroll.scroll_offset(viewport.reveal_offset(line - 1, x));
+            scroll = scroll.scroll_offset(viewport.reveal_offset(
+                line - 1,
+                x,
+                active.document.line_count(),
+            ));
             actions.push(Action::CaretRevealHandled(active.id));
         } else if (active.restore_scroll
             || editor_surface

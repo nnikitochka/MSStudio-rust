@@ -19,6 +19,8 @@ use super::{color, document_layout, gutter, scroll, scroll::IslandScrollArea};
 const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
 const END_PADDING: f32 = 8.;
 pub(super) const CONTENT_TOP: i8 = 6;
+// Та же минимальная высота, что у ScrollArea даже в очень узком окне.
+const MIN_SCROLL_HEIGHT: f32 = 64.;
 
 pub(super) struct Viewport {
     pub(super) gutter: gutter::Gutter,
@@ -62,7 +64,9 @@ impl Viewport {
             owner,
             self.gutter.content(),
             Layout::top_down(Align::Min),
-            ScrollArea::both().auto_shrink([false, false]),
+            ScrollArea::both()
+                .auto_shrink([false, false])
+                .min_scrolled_height(MIN_SCROLL_HEIGHT),
             saved_offset,
         )
     }
@@ -107,11 +111,16 @@ impl Viewport {
         )
     }
 
-    pub(super) fn reveal_offset(&self, line: usize, visual_x: f32) -> Vec2 {
+    pub(super) fn reveal_offset(&self, line: usize, visual_x: f32, line_count: usize) -> Vec2 {
         let rect = self.gutter.content();
+        // ScrollArea ограничивает offset только после раскладки. У конца файла
+        // заранее ограничиваем reveal, чтобы даже первый кадр не вышел за EOF.
+        let content_height =
+            line_count as f32 * metrics::EDITOR_LINE_HEIGHT + f32::from(CONTENT_TOP);
+        let max_y = (content_height - rect.height().max(MIN_SCROLL_HEIGHT)).max(0.);
         vec2(
             (visual_x - rect.width() * 0.4).max(0.),
-            (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).max(0.),
+            (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).clamp(0., max_y),
         )
     }
 }

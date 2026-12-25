@@ -1,5 +1,5 @@
 use crate::ui::editor::test_fixture;
-use eframe::egui::{Modifiers, PointerButton, RawInput, pos2};
+use eframe::egui::{FullOutput, Modifiers, PointerButton, RawInput, Shape, pos2};
 use msstudio::editor_engine::Selection;
 
 use super::*;
@@ -41,31 +41,39 @@ impl Harness {
         widget_id(self.doc.epoch, self.doc.id, self.doc.generation)
     }
 
-    fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
+    fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+        self.draw_frame(AREA, events, modifiers)
+            .drop_without_applying_deltas();
+    }
+
+    fn draw_frame(
+        &mut self,
+        area: Rect,
+        mut events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> FullOutput {
         events.insert(0, Event::ModifiersChanged(modifiers));
         let mut result = None;
         let mut actions = Vec::new();
-        self.context
-            .run_ui(
-                RawInput {
-                    screen_rect: Some(AREA),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    result = self
-                        .studio
-                        .virtual_document(ui, AREA, &self.doc, true, &mut actions);
-                    test_fixture::apply(
-                        ui.ctx(),
-                        &mut self.workspace,
-                        &mut self.doc,
-                        result.take(),
-                        std::mem::take(&mut actions),
-                    );
-                },
-            )
-            .drop_without_applying_deltas();
+        self.context.run_ui(
+            RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                result = self
+                    .studio
+                    .virtual_document(ui, area, &self.doc, true, &mut actions);
+                test_fixture::apply(
+                    ui.ctx(),
+                    &mut self.workspace,
+                    &mut self.doc,
+                    result.take(),
+                    std::mem::take(&mut actions),
+                );
+            },
+        )
     }
 
     fn state(&self) -> State {
@@ -150,6 +158,73 @@ fn key_press(key: KeyboardKey, modifiers: Modifiers) -> Event {
         physical_key: None,
         pressed: true,
         repeat: false,
+    }
+}
+
+#[test]
+fn search_reveal_paints_eof_inside_bounds_on_its_first_frame() {
+    for middle in [0, 180] {
+        let source = format!("needle_start\n{}needle_end", "filler\n".repeat(middle));
+        let mut h = Harness::new(&source, true);
+        h.key(KeyboardKey::F, CTRL);
+        h.text("needle");
+        assert_eq!(h.doc.caret.0, 1);
+        for height in [300., 400., 150.] {
+            let area = AREA.with_max_y(height);
+            // Сначала непосредственно событие перехода, затем тот кадр,
+            // на котором Workspace передаёт флаг reveal_caret в редактор.
+            h.draw_frame(
+                area,
+                vec![key_press(KeyboardKey::F3, Modifiers::NONE)],
+                Modifiers::NONE,
+            )
+            .drop_without_applying_deltas();
+            assert_eq!(h.doc.caret.0, middle + 2);
+            let release = Event::Key {
+                key: KeyboardKey::F3,
+                modifiers: Modifiers::NONE,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+            };
+            let first = h.draw_frame(area, vec![release], Modifiers::NONE);
+            let eof_y = |output: &FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Text(text) if text.galley.text() == "needle_end" => {
+                            Some(text.pos.y + text.galley.size().y)
+                        }
+                        _ => None,
+                    })
+                    .expect("последняя строка должна быть отрисована уже в первом кадре reveal")
+            };
+            let first_y = eof_y(&first);
+            let viewport_top = 44.;
+            let content_height =
+                (middle + 2) as f32 * crate::theme::metrics::EDITOR_LINE_HEIGHT + 6.;
+            let max_offset = (content_height - (area.height() - viewport_top)).max(0.);
+            assert_eq!(h.doc.scroll.unwrap()[1], max_offset.round() as u32);
+            assert!(first_y <= area.bottom() + 1.);
+            if middle == 180 {
+                assert!(
+                    first_y >= area.bottom() - crate::theme::metrics::EDITOR_LINE_HEIGHT,
+                    "первый кадр вышел за конец файла: {first_y}"
+                );
+            }
+            first.drop_without_applying_deltas();
+            let stable = h.draw_frame(area, vec![], Modifiers::NONE);
+            assert!(
+                (first_y - eof_y(&stable)).abs() <= 1.,
+                "после первого кадра не должно быть обратного скачка"
+            );
+            stable.drop_without_applying_deltas();
+            h.key(KeyboardKey::F3, Modifiers::SHIFT);
+            assert_eq!(h.doc.caret.0, 1);
+            assert_eq!(h.doc.scroll.unwrap()[1], 0);
+        }
+        assert_eq!(h.source(), source);
     }
 }
 
