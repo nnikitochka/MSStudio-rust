@@ -21,6 +21,7 @@ mod images;
 mod import;
 mod materials;
 mod movement;
+mod naming;
 mod recovery;
 mod repository;
 mod root_management;
@@ -40,6 +41,10 @@ pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCop
 pub use import::{ImportConflicts, ImportMode};
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
+pub use naming::{
+    EntryKind, NameChange, NameEditing, NameFailure, NameInput, NameIntent, NameRequest,
+    NamedEntry, PrefixChange, PreparedName, valid_entry_name,
+};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
@@ -394,6 +399,14 @@ pub enum ProjectError {
     UndoUnavailable,
     UndoHasDraft,
     UndoDraftUnverifiable,
+    NameInvalid,
+    NameChanged,
+    NameExists,
+    NameRegisteredRoot,
+    NamePrivateStorage,
+    NameHasDraft,
+    NameUnverifiable,
+    NameUnavailable,
 }
 
 impl From<io::Error> for ProjectError {

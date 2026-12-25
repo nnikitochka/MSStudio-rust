@@ -299,84 +299,86 @@ impl Studio {
         Popup::context_menu(response)
             .style(idea_menu_style)
             .show(|ui| {
-                let entries = project_row_menu(&self.presentation, model);
-                let width = limit_width(
-                    ui,
-                    entries.iter().fold(0.0_f32, |width, entry| {
-                        width.max(match entry {
-                            ProjectMenuEntry::Command(c) => command_width(
-                                ui,
-                                self.localization.text(c.label),
-                                c.shortcut,
-                                false,
-                            ),
-                            ProjectMenuEntry::Submenu { label, .. } => {
-                                command_width(ui, self.localization.text(*label), None, true)
-                            }
-                            ProjectMenuEntry::Separator => 0.,
-                        })
-                    }),
-                );
-                ui.set_width(width);
-                for entry in entries {
-                    match entry {
-                        ProjectMenuEntry::Separator => separator(ui, width),
-                        ProjectMenuEntry::Command(c) => {
-                            if self.idea_command(ui, width, c, actions) {
-                                break;
-                            }
-                        }
-                        ProjectMenuEntry::Submenu {
-                            label,
-                            enabled,
-                            children,
-                        } => {
-                            let response = self.idea_menu_row(
-                                ui,
-                                width,
-                                MenuRow {
-                                    label: self.localization.text(label),
-                                    icon: None,
-                                    enabled,
-                                    trailing: Trailing::Arrow,
-                                },
-                            );
-                            if enabled {
-                                SubMenu::new()
-                                    .config(
-                                        MenuConfig::new().style(idea_menu_style).submenu_gap(0.),
-                                    )
-                                    .show(ui, &response, |ui| {
-                                        let child_width = limit_width(
-                                            ui,
-                                            children.iter().fold(0.0_f32, |width, c| {
-                                                width.max(command_width(
-                                                    ui,
-                                                    self.localization.text(c.label),
-                                                    c.shortcut,
-                                                    false,
-                                                ))
-                                            }),
-                                        );
-                                        ui.set_width(child_width);
-                                        for command in children {
-                                            if self.idea_command(ui, child_width, command, actions)
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    });
-                            }
-                        }
+                self.project_menu_entries(ui, project_row_menu(&self.presentation, model), actions);
+            });
+    }
+
+    fn project_menu_entries(
+        &self,
+        ui: &mut Ui,
+        entries: Vec<ProjectMenuEntry>,
+        actions: &mut Vec<Action>,
+    ) {
+        let width = limit_width(
+            ui,
+            entries.iter().fold(0.0_f32, |width, entry| {
+                width.max(match entry {
+                    ProjectMenuEntry::Command(c) => {
+                        command_width(ui, self.localization.text(c.label), c.shortcut, false)
+                    }
+                    ProjectMenuEntry::Submenu { label, .. } => {
+                        command_width(ui, self.localization.text(*label), None, true)
+                    }
+                    ProjectMenuEntry::Separator => 0.,
+                })
+            }),
+        );
+        ui.set_width(width);
+        for entry in entries {
+            match entry {
+                ProjectMenuEntry::Separator => separator(ui, width),
+                ProjectMenuEntry::Command(c) => {
+                    if self.idea_command(ui, width, c, actions) {
+                        break;
                     }
                 }
-            });
+                ProjectMenuEntry::Submenu {
+                    label,
+                    enabled,
+                    children,
+                } => {
+                    let response = self.idea_menu_row(
+                        ui,
+                        width,
+                        MenuRow {
+                            label: self.localization.text(label),
+                            icon: None,
+                            enabled,
+                            trailing: Trailing::Arrow,
+                        },
+                    );
+                    if enabled {
+                        SubMenu::new()
+                            .config(MenuConfig::new().style(idea_menu_style).submenu_gap(0.))
+                            .show(ui, &response, |ui| {
+                                let child_width = limit_width(
+                                    ui,
+                                    children.iter().fold(0.0_f32, |width, c| {
+                                        width.max(command_width(
+                                            ui,
+                                            self.localization.text(c.label),
+                                            c.shortcut,
+                                            false,
+                                        ))
+                                    }),
+                                );
+                                ui.set_width(child_width);
+                                for command in children {
+                                    if self.idea_command(ui, child_width, command, actions) {
+                                        break;
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn project_blank_menu(
         &self,
         response: &Response,
-        command: ContextCommand,
+        entries: Vec<ProjectMenuEntry>,
         actions: &mut Vec<Action>,
     ) {
         if response.secondary_clicked() {
@@ -385,17 +387,7 @@ impl Studio {
         Popup::context_menu(response)
             .style(idea_menu_style)
             .show(|ui| {
-                let width = limit_width(
-                    ui,
-                    command_width(
-                        ui,
-                        self.localization.text(command.label),
-                        command.shortcut,
-                        false,
-                    ),
-                );
-                ui.set_width(width);
-                self.idea_command(ui, width, command, actions);
+                self.project_menu_entries(ui, entries, actions);
             });
     }
 

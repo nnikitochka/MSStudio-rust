@@ -193,6 +193,36 @@ pub(in crate::ui) fn take_context_keys(ctx: &Context, tree_focused: bool) -> (bo
     })
 }
 
+/// Shift+F6 — только однозначный владелец файлового дерева.
+pub(in crate::ui) fn take_rename_key(ctx: &Context, tree_focused: bool) -> bool {
+    if !tree_focused {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        if ambiguous_owner(input) {
+            return false;
+        }
+        let mut rename = false;
+        input.events.retain(|event| {
+            if let Event::Key {
+                key: Key::F6,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+                && *modifiers == Modifiers::SHIFT
+            {
+                rename |= !repeat;
+                false
+            } else {
+                true
+            }
+        });
+        rename
+    })
+}
+
 /// Абсолютный путь внутри открытого chooser. Не отнимает сочетание
 /// у закрывающегося popup или другого владельца ввода.
 pub(super) fn take_picker_absolute(ctx: &Context, popup_focused: bool) -> bool {
@@ -325,6 +355,7 @@ mod tests {
         let events = vec![
             key(Key::C, Modifiers::CTRL | Modifiers::SHIFT),
             key(Key::Delete, Modifiers::NONE),
+            key(Key::F6, Modifiers::SHIFT),
         ];
         let out = ctx.run_ui(
             RawInput {
@@ -335,8 +366,10 @@ mod tests {
             |ui| {
                 assert!(!take_picker_absolute(ui.ctx(), false));
                 assert_eq!(take_context_keys(ui.ctx(), false), (false, false));
-                assert_eq!(ui.ctx().input(|i| i.events.len()), 2);
+                assert!(!take_rename_key(ui.ctx(), false));
+                assert_eq!(ui.ctx().input(|i| i.events.len()), 3);
                 assert_eq!(take_context_keys(ui.ctx(), true), (true, true));
+                assert!(take_rename_key(ui.ctx(), true));
             },
         );
         out.drop_without_applying_deltas();
@@ -358,6 +391,7 @@ mod tests {
             },
             |ui| {
                 assert!(!take_picker_absolute(ui.ctx(), true));
+                assert!(!take_rename_key(ui.ctx(), true));
                 assert_eq!(take_context_keys(ui.ctx(), true), (false, false));
                 assert!(ui.ctx().input(|i| i.events.iter().any(|e| matches!(
                     e,

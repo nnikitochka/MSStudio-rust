@@ -62,13 +62,18 @@ pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, 
     let source = source_open(root, from)?;
     let destination_guard = open_destination(root, to)?;
     let destination = identity(&destination_guard).map_err(|_| ProjectError::MoveUnavailable)?;
-    if source.stamp.parent.physical() == destination.physical() {
+    let target_name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
+    let same_parent = source.stamp.parent.physical() == destination.physical();
+    if same_parent == (source.name == target_name) {
         return Err(ProjectError::MoveInvalid);
+    }
+    if from.parent() == to.parent() && source.stamp.parent != destination {
+        return Err(ProjectError::MoveChanged);
     }
     if source.stamp.parent.mount != destination.mount {
         return Err(ProjectError::MoveCrossMount);
     }
-    absent(&destination_guard, source.name)?;
+    absent(&destination_guard, target_name)?;
     if !source.unchanged() {
         return Err(ProjectError::MoveChanged);
     }
@@ -89,8 +94,8 @@ pub(super) fn execute(
     to: &Path,
     stamp: &MoveStamp,
 ) -> Result<MoveStamp, MoveFailure> {
-    execute_checked(root, from, to, stamp, |from, name, to| {
-        fs::renameat_with(from, name, to, name, RenameFlags::NOREPLACE)
+    execute_checked(root, from, to, stamp, |from, old, to, new| {
+        fs::renameat_with(from, old, to, new, RenameFlags::NOREPLACE)
     })
 }
 
@@ -99,9 +104,10 @@ fn execute_checked(
     from: &Path,
     to: &Path,
     stamp: &MoveStamp,
-    rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd) -> rustix::io::Result<()>,
+    rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd, &OsStr) -> rustix::io::Result<()>,
 ) -> Result<MoveStamp, MoveFailure> {
     let source = source_open(root, from).map_err(|_| ProjectError::MoveChanged)?;
+    let target_name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
     let destination = open_destination(root, to).map_err(|_| ProjectError::MoveChanged)?;
     let dest_current = || {
         open_destination(root, to)
@@ -122,13 +128,13 @@ fn execute_checked(
     {
         return Err(ProjectError::MoveChanged.into());
     }
-    absent(&destination, source.name)?;
-    if let Err(e) = rename(&source.parent, source.name, &destination) {
+    absent(&destination, target_name)?;
+    if let Err(e) = rename(&source.parent, source.name, &destination, target_name) {
         // Даже ошибочный syscall может уже изменить имена (NFS/FUSE).
         // Отказ только если подтверждённый исходник всё ещё на месте,
         // обе папки актуальны и назначения нет (или EEXIST без потери).
         if source.unchanged() && dest_current() {
-            if absent(&destination, source.name).is_ok() {
+            if absent(&destination, target_name).is_ok() {
                 return Err(if e == rustix::io::Errno::XDEV {
                     ProjectError::MoveCrossMount
                 } else {
@@ -142,7 +148,7 @@ fn execute_checked(
         }
         return Err(MoveFailure::Uncertain);
     }
-    let moved = revision(&destination, source.name).ok();
+    let moved = revision(&destination, target_name).ok();
     let original_absent = || absent(&source.parent, source.name).is_ok();
     let verified = moved.is_some_and(|m| {
         stamp.source.stamp.file.matches_after_move(m)
@@ -155,12 +161,12 @@ fn execute_checked(
         // новый исходник. При сомнении сохраняем все имеющиеся записи.
         if let Some(moved) = moved
             && moved.identity == stamp.source.stamp.file.identity
-            && revision(&destination, source.name).ok() == Some(moved)
+            && revision(&destination, target_name).ok() == Some(moved)
             && source.parent_current()
             && original_absent()
             && fs::renameat_with(
                 &destination,
-                source.name,
+                target_name,
                 &source.parent,
                 source.name,
                 RenameFlags::NOREPLACE,
@@ -209,8 +215,8 @@ mod tests {
         let from = Path::new("x");
         let to = Path::new("dest/x");
         let stamp = prepare(&root, from, to).unwrap();
-        let result = execute_checked(&root, from, to, &stamp, |from, name, to| {
-            fs::renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?;
+        let result = execute_checked(&root, from, to, &stamp, |from, name, to, target| {
+            fs::renameat_with(from, name, to, target, RenameFlags::NOREPLACE)?;
             Err(rustix::io::Errno::IO)
         });
         assert_eq!(result, Err(MoveFailure::Uncertain));
@@ -227,10 +233,10 @@ mod tests {
         let from = Path::new("x");
         let to = Path::new("dest/x");
         let stamp = prepare(&root, from, to).unwrap();
-        let result = execute_checked(&root, from, to, &stamp, |from, name, to| {
+        let result = execute_checked(&root, from, to, &stamp, |from, name, to, target| {
             stdfs::rename(root.join("x"), root.join("kept")).unwrap();
             stdfs::write(root.join("x"), "new").unwrap();
-            fs::renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?;
+            fs::renameat_with(from, name, to, target, RenameFlags::NOREPLACE)?;
             stdfs::write(root.join("x"), "third").unwrap();
             Ok(())
         });
@@ -252,9 +258,9 @@ mod tests {
         let from = Path::new("x");
         let to = Path::new("dest/x");
         let stamp = prepare(&root, from, to).unwrap();
-        let result = execute_checked(&root, from, to, &stamp, |from, name, to| {
+        let result = execute_checked(&root, from, to, &stamp, |from, name, to, target| {
             stdfs::write(root.join("x"), "different length").unwrap();
-            fs::renameat_with(from, name, to, name, RenameFlags::NOREPLACE)
+            fs::renameat_with(from, name, to, target, RenameFlags::NOREPLACE)
         });
         assert_eq!(result, Err(MoveFailure::Refused(ProjectError::MoveChanged)));
         assert_eq!(

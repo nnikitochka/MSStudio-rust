@@ -19,6 +19,7 @@ mod file_drop;
 mod icons;
 mod layout;
 mod materials;
+mod naming;
 mod project;
 mod projects;
 mod save;
@@ -499,6 +500,7 @@ impl Studio {
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.file_keyboard_focus();
+        let rename = project::clipboard::take_rename_key(ui.ctx(), file_shortcuts);
         let (absolute, delete) = project::clipboard::take_context_keys(ui.ctx(), file_shortcuts);
         let (copy, paste, undo) = project::clipboard::take(ui.ctx(), file_shortcuts);
         if copy || paste || undo {
@@ -513,6 +515,9 @@ impl Studio {
                 ui.ctx(),
                 self.presentation.tree_context_shortcuts(absolute, delete),
             );
+        }
+        if rename && let Some(action) = self.presentation.rename_shortcut() {
+            self.apply_actions(ui.ctx(), vec![action]);
         }
         let target = (!project::drag::captured(ui.ctx()))
             .then(|| self.presentation.experimental_input_target())
@@ -551,6 +556,16 @@ impl Studio {
             self.edit_exit_modal(ui);
             return;
         }
+        if let Some(naming) = self.presentation.name_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            for action in self.name_modal(ui, naming) {
+                let effect = self.presentation.dispatch_name(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        naming::clear_name_focus(ui.ctx());
         if let Some(picker) = self.presentation.tree_path_picker_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             let actions = self.tree_path_popup(ui, picker);

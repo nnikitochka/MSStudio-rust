@@ -18,6 +18,7 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UndoKind {
     Copy,
+    Create,
     Move,
     Delete,
 }
@@ -105,6 +106,18 @@ impl UndoReceipt {
             affected,
             proof: Proof::Copy(stamp),
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn created(
+        expected: Project,
+        binding: RootBinding,
+        file: ProjectFileId,
+        stamp: FileStamp,
+        affected: Vec<ProjectFileId>,
+    ) -> Self {
+        let mut receipt = Self::copied(expected, binding, file, stamp, affected);
+        receipt.kind = UndoKind::Create;
+        receipt
     }
     #[cfg(target_os = "linux")]
     pub(super) fn moved(

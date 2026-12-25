@@ -78,6 +78,7 @@ impl Presentation {
     }
     pub(crate) fn file_mutation_running(&self) -> bool {
         self.delete_moving()
+            || self.naming_running()
             || self.undo_running()
             || self.paste_running()
             || matches!(self.projects.movement, MoveState::Moving(_))
