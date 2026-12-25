@@ -26,7 +26,7 @@ use windows_sys::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
-            FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+            FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
             FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, FileRenameInformation,
             FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
         },
@@ -313,8 +313,6 @@ impl PinnedDir {
         }
         let disposition = if options.create_new {
             FILE_CREATE
-        } else if options.create {
-            FILE_OPEN_IF
         } else {
             FILE_OPEN
         };
@@ -347,7 +345,6 @@ pub(crate) struct FileOptions {
     access: Option<u32>,
     read: bool,
     write: bool,
-    create: bool,
     create_new: bool,
     share: u32,
 }
@@ -358,7 +355,6 @@ impl FileOptions {
             access: None,
             read: false,
             write: false,
-            create: false,
             create_new: false,
             share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, /* FILE_SHARE_DELETE */
         }
@@ -369,10 +365,6 @@ impl FileOptions {
     }
     pub(crate) fn write(&mut self, value: bool) -> &mut Self {
         self.write = value;
-        self
-    }
-    pub(crate) fn create(&mut self, value: bool) -> &mut Self {
-        self.create = value;
         self
     }
     pub(crate) fn create_new(&mut self, value: bool) -> &mut Self {

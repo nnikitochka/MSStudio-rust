@@ -442,7 +442,7 @@ mod windows_tests {
         let area = TestArea::new();
         let root = area.dir("root");
         let home = area.dir("home");
-        let drafts = area.dir("drafts");
+        let drafts = area.dir("drafts-parent").join("recovery");
         let repo = area.repo();
         let project = repo.create("test").unwrap();
         let project = repo.add_root(&project.id(), "game", &root).unwrap();

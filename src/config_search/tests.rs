@@ -208,7 +208,7 @@ fn unreadable_or_oversized_content_and_partial_roots_have_honest_report() {
     let mut fixture = Fixture::new();
     let root = fixture.add_root("game");
     fs::write(root.join("valid.ini"), "needle").unwrap();
-    fs::write(root.join("nul.ini"), b"needle\0more").unwrap();
+    fs::write(root.join("embedded-nul.ini"), b"needle\0more").unwrap();
     fs::write(root.join("invalid.ini"), b"needle\xff").unwrap();
     let oversized = fs::File::create(root.join("large.yml")).unwrap();
     oversized.set_len(1024 * 1024 + 1).unwrap();
