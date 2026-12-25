@@ -154,6 +154,23 @@ fn terminal_profile_reads_only_connected_console_and_rejects_conflict() {
         .replace("</Queue>", "</CustomAppender>");
     assert!(config::log4j_xml(&custom).is_none());
     assert!(config::log4j_xml(&xml_console("%highlightError{%p %msg}")).is_none());
+    // Velocity-файл с LoggerNamePatternSelector: формат строки отличается,
+    // но terminal-палитра одинакова в двух ветках.
+    let velocity = PAPER_XML
+        .replace(
+            "[%d{HH:mm:ss} %level]: [%logger] %msg%n%xEx{full}",
+            "[%d{HH:mm:ss} %level] [%logger]: %msg%n%xEx",
+        )
+        .replace(
+            "[%d{HH:mm:ss} %level]: %msg%n%xEx{full}",
+            "[%d{HH:mm:ss} %level]: %msg%n%xEx",
+        );
+    assert_eq!(config::log4j_xml(&velocity), Some(palette));
+    let velocity_line = "[22:47:01] [Netty/WARN] [proxy]: disconnect";
+    assert_eq!(
+        profile.paint_ranges(velocity_line).next().unwrap().0,
+        0..velocity_line.len()
+    );
 }
 
 #[test]
@@ -260,9 +277,24 @@ fn bound_direct_core_palette_invalidation_and_ambiguity() {
     let area = TestArea::new();
     let (repository, scope, root) = fixture(&area);
     let jar = root.join("server.jar");
+    let cancel = AtomicBool::new(false);
+    let absent = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
+    assert_eq!(absent.source(), LoggerProfileSource::AppFallback);
+    assert_eq!(absent.source_jar(), None);
+    assert!(absent.is_current(&scope));
+    assert_eq!(
+        absent.style(Severity::Trace),
+        Some(SeverityStyle::ansi(8, false))
+    );
+    assert_eq!(
+        absent.style(Severity::Debug),
+        Some(SeverityStyle::ansi(8, false))
+    );
+    assert_eq!(absent.style(Severity::Info), None);
+
     let old_xml = xml_console("%highlight{[%d{HH:mm:ss} %level]: %msg%n}{WARN=magenta}");
     direct(&jar, "log4j2.xml", old_xml.as_bytes());
-    let cancel = AtomicBool::new(false);
+    assert!(!absent.is_current(&scope));
     let profile = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
     assert_eq!(profile.source(), LoggerProfileSource::Log4j2);
     assert_eq!(profile.source_jar(), Some(Path::new("server.jar")));
@@ -282,12 +314,12 @@ fn bound_direct_core_palette_invalidation_and_ambiguity() {
     );
     direct(&root.join("second.jar"), "log4j2.xml", old_xml.as_bytes());
     assert!(!current.is_current(&scope));
-    assert_eq!(
-        LoggerProfile::load(&repository, &scope, &cancel)
-            .unwrap()
-            .source(),
-        LoggerProfileSource::AppFallback
-    );
+    let ambiguous = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
+    assert_eq!(ambiguous.source(), LoggerProfileSource::AppFallback);
+    assert_eq!(ambiguous.source_jar(), None);
+    assert!(ambiguous.is_current(&scope));
+    fs::remove_file(root.join("second.jar")).unwrap();
+    assert!(!ambiguous.is_current(&scope));
     cancel.store(true, Ordering::Relaxed);
     assert_eq!(
         LoggerProfile::load(&repository, &scope, &cancel).unwrap_err(),
@@ -371,11 +403,22 @@ fn paper_uses_only_digest_verified_local_version_declared_by_launcher() {
         )],
     );
     assert!(!profile.is_current(&scope));
+    let mismatched = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
+    assert_eq!(mismatched.source(), LoggerProfileSource::AppFallback);
+    assert_eq!(mismatched.source_jar(), None);
+    assert!(mismatched.is_current(&scope));
+    fs::remove_file(&version).unwrap();
+    assert!(!mismatched.is_current(&scope));
+    let absent = LoggerProfile::load(&repository, &scope, &cancel).unwrap();
+    assert_eq!(absent.source(), LoggerProfileSource::AppFallback);
+    assert!(absent.is_current(&scope));
+    fs::write(&version, bytes).unwrap();
+    assert!(!absent.is_current(&scope));
     assert_eq!(
         LoggerProfile::load(&repository, &scope, &cancel)
             .unwrap()
             .source(),
-        LoggerProfileSource::AppFallback
+        LoggerProfileSource::TerminalConsoleAppender
     );
 }
 

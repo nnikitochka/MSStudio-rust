@@ -56,22 +56,37 @@ const UNSUPPORTED: &[&[u8]] = &[
 pub(super) struct Evidence {
     scope: LogScope,
     candidates: Vec<Jar>,
-    launcher: Jar,
-    version: Option<Jar>,
+    runtime: Option<RuntimeProbe>,
+    // Только конфиг, который действительно удалось интерпретировать.
+    source_jar: Option<PathBuf>,
 }
 
 impl Evidence {
-    pub(super) fn source_jar(&self) -> &Path {
-        &self.version.as_ref().unwrap_or(&self.launcher).relative
+    pub(super) fn source_jar(&self) -> Option<&Path> {
+        self.source_jar.as_deref()
     }
 
     pub(super) fn is_current(&self, scope: &LogScope) -> bool {
         self.scope == *scope
             && candidates(scope.binding.path()).as_ref() == Some(&self.candidates)
             && self
-                .version
+                .runtime
                 .as_ref()
-                .is_none_or(|version| version.is_current(scope.binding.path()))
+                .is_none_or(|runtime| runtime.is_current(scope.binding.path()))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeProbe {
+    relative: PathBuf,
+    stamp: Option<FileStamp>,
+}
+
+impl RuntimeProbe {
+    fn is_current(&self, root: &Path) -> bool {
+        // Отсутствие доступного обычного runtime тоже проверяем: если он
+        // появится после запуска сервера, отрицательный результат устареет.
+        Jar::open(root, self.relative.clone()).map(|(jar, _)| jar.stamp) == self.stamp
     }
 }
 
@@ -86,10 +101,6 @@ impl Jar {
         let file = safe_open::open_regular_file(root, &relative).ok()?;
         let stamp = FileStamp::for_file(&file).ok()?;
         Some((Self { relative, stamp }, file))
-    }
-
-    fn is_current(&self, root: &Path) -> bool {
-        Self::open(root, self.relative.clone()).is_some_and(|(new, _)| new.stamp == self.stamp)
     }
 }
 
@@ -225,26 +236,35 @@ fn digest_matches(
 
 pub(super) fn resolve(scope: &LogScope, cancel: &AtomicBool) -> Option<LoggerProfile> {
     let root = scope.binding.path();
-    // Снимок перед распознаванием: иной кандидат при добавлении/замене
-    // способен изменить выбор даже при неизменном ранее выбранном launcher.
-    let candidates = candidates(root)?;
-    // Не доверяем cache артефактов и не выбираем JAR, если найдено несколько.
-    let CoreDetection::Detected { core } = server_core::detect(root) else {
-        return None;
+    // Отрицательный ответ кешируется так же, как найденная палитра:
+    // состав/штампы кандидатов и наблюдаемая привязка всё равно точные.
+    let mut evidence = Evidence {
+        scope: scope.clone(),
+        candidates: candidates(root)?,
+        runtime: None,
+        source_jar: None,
+    };
+    let palette = match server_core::detect(root) {
+        CoreDetection::Detected { core } => resolve_core(scope, core, &mut evidence, cancel),
+        _ => None,
     };
     check_cancel(cancel).ok()?;
-    resolve_core(scope, core, candidates, cancel)
+    evidence.is_current(scope).then_some(LoggerProfile {
+        palette: palette.unwrap_or_else(|| Palette::fallback(LoggerProfileSource::AppFallback)),
+        evidence: Some(evidence),
+    })
 }
 
 fn resolve_core(
     scope: &LogScope,
     core: ServerCore,
-    candidates: Vec<Jar>,
+    evidence: &mut Evidence,
     cancel: &AtomicBool,
-) -> Option<LoggerProfile> {
+) -> Option<Palette> {
     let root = scope.binding.path();
+    check_cancel(cancel).ok()?;
     let (launcher, file) = Jar::open(root, core.jar.clone())?;
-    if !candidates.contains(&launcher) {
+    if !evidence.candidates.contains(&launcher) {
         return None;
     }
     let mut budget = MAX_SELECTED_READ;
@@ -255,7 +275,7 @@ fn resolve_core(
     check_cancel(cancel).ok()?;
     let bundled = core.evidence == CoreEvidence::BundledDistribution;
     let entries = read(&file, &mut budget, bundled)?;
-    let (entries, version) = if bundled {
+    let (entries, source_jar) = if bundled {
         // Нельзя считать внутренний конфиг приоритетным, если bootstrap JAR
         // тоже содержит возможный конфиг логгера: classpath не исследуем.
         if CONFIGS
@@ -269,31 +289,29 @@ fn resolve_core(
         // Paperclip/Leaper может хранить только патч. Берём уже существующий
         // локальный результат, только если байты подтверждены SHA-256 launcher.
         // Не запускаем patcher и не создаём многомегабайтный временный JAR.
-        let (version, file) = Jar::open(root, declaration.path)?;
+        let opened = Jar::open(root, declaration.path.clone());
+        evidence.runtime = Some(RuntimeProbe {
+            relative: declaration.path,
+            stamp: opened.as_ref().map(|(version, _)| version.stamp.clone()),
+        });
+        let (version, file) = opened?;
         digest_matches(&file, &version.stamp, &declaration.digest, cancel)?;
         let configs = read(&file, &mut budget, false)?;
         if FileStamp::for_file(&file).ok()? != version.stamp {
             return None;
         }
-        (configs, Some(version))
+        (configs, version.relative)
     } else {
         // Legacy Paperclip launcher без доказанного runtime JAR — не ядро.
         if core.kind == ServerCoreKind::Paperclip {
             return None;
         }
-        (entries, None)
+        (entries, launcher.relative.clone())
     };
-    let evidence = Evidence {
-        scope: scope.clone(),
-        candidates,
-        launcher,
-        version,
-    };
-    let palette =
-        extract(&entries).unwrap_or_else(|| Palette::fallback(LoggerProfileSource::AppFallback));
-    (FileStamp::for_file(&file).ok()? == evidence.launcher.stamp && evidence.is_current(scope))
-        .then_some(LoggerProfile {
-            palette,
-            evidence: Some(evidence),
-        })
+    let palette = extract(&entries)?;
+    if FileStamp::for_file(&file).ok()? != launcher.stamp {
+        return None;
+    }
+    evidence.source_jar = Some(source_jar);
+    Some(palette)
 }
