@@ -14,7 +14,7 @@ mod tests;
 
 pub(super) const MAX_ROOT_ENTRIES: usize = 2048;
 pub(super) const MAX_JARS: usize = 16;
-const MAX_ROOT_READ: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_ROOT_READ: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 160;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,20 +75,26 @@ pub enum CoreDetection {
 
 impl CoreDetection {
     pub(super) fn valid(&self) -> bool {
-        let Self::Detected { core } = self else {
-            return true;
-        };
-        safe_open::valid_relative_path(&core.jar)
-            && core.jar.components().count() == 1
-            && is_jar(&core.jar)
-            && core.jar.as_os_str().len() <= 1024
-            && core
+        match self {
+            Self::Detected { core } => core.valid(),
+            _ => true,
+        }
+    }
+}
+
+impl ServerCore {
+    pub(super) fn valid(&self) -> bool {
+        safe_open::valid_relative_path(&self.jar)
+            && self.jar.components().count() == 1
+            && is_jar(&self.jar)
+            && self.jar.as_os_str().len() <= 1024
+            && self
                 .minecraft_version
                 .iter()
-                .chain(&core.implementation_version)
-                .chain(&core.git_commit)
+                .chain(&self.implementation_version)
+                .chain(&self.git_commit)
                 .all(|text| clean_text(text) == Some(text.as_str()))
-            && core
+            && self
                 .minecraft_java_version
                 .is_none_or(|version| (1..=999).contains(&version))
     }

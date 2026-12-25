@@ -233,7 +233,7 @@ impl ProjectRepository {
     }
 
     /// Явное открытие проверяет все сборки. При добавлении JAR читаются
-    /// только у новой сборки, у остальных восстанавливается готовый снимок.
+    /// только у новой сборки; снимки остальных остаются в текущей сессии.
     /// Каталог проектов, чтение текстов и смена вкладок кэш не затрагивают.
     pub fn refresh_server_artifacts(
         &self,
@@ -244,8 +244,6 @@ impl ProjectRepository {
             root.legacy_core = None;
             if only.is_none_or(|id| id == root.id) {
                 root.artifacts = Some(Arc::new(server_artifacts::refresh(&root.path)));
-            } else if root.artifacts.is_none() {
-                root.artifacts = server_artifacts::cached(&root.path).map(Arc::new);
             }
         }
         project

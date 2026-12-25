@@ -1,10 +1,12 @@
 //! Локальная инспекция сборки и переносимый кэш, независимо от UI.
 use std::{
-    io,
+    fs::File,
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     local_metadata,
@@ -12,9 +14,9 @@ use crate::{
 };
 
 use super::{
-    CoreDetection, ServerCoreKind,
-    artifact_stamp::{FileStamp, StampedJar},
-    server_core,
+    CoreDetection, ServerCore, ServerCoreKind,
+    artifact_stamp::FileStamp,
+    artifact_zip, server_core,
     server_plugins::{self, PluginFileState, PluginManifest},
 };
 
@@ -26,12 +28,14 @@ mod tests;
 pub(crate) const CACHE_DIR: &str = ".msstudio";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const CACHE_FILE: &str = "artifacts.json";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_BYTES: usize = 768 * 1024;
 const MAX_PLUGIN_ENTRIES: usize = 4096;
 const MAX_PLUGIN_JARS: usize = 512;
 const MAX_PLUGIN_READ: u64 = 64 * 1024 * 1024;
+const MAX_CORE_HASH_READ: u64 = 512 * 1024 * 1024;
+const MAX_PLUGIN_HASH_READ: u64 = 1024 * 1024 * 1024;
 const PLUGINS_DIR: &str = "plugins";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,18 +77,77 @@ struct Cache {
     plugin_jars: Vec<CachedPluginJar>,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CoreCache {
-    detection: CoreDetection,
-    // None означает, что результат нельзя повторно использовать.
-    jars: Option<Vec<StampedJar>>,
+    complete: bool,
+    jars: Vec<CachedCoreJar>,
+}
+
+impl CoreCache {
+    fn valid(&self) -> bool {
+        self.jars.len() <= server_core::MAX_JARS
+            && self.jars.iter().all(CachedCoreJar::valid)
+            && self
+                .jars
+                .windows(2)
+                .all(|pair| pair[0].file.relative < pair[1].file.relative)
+    }
+
+    fn detection(&self) -> CoreDetection {
+        let mut cores = self.jars.iter().filter_map(|jar| jar.core.as_ref());
+        match (cores.next(), cores.next()) {
+            (Some(_), Some(_)) => CoreDetection::Ambiguous,
+            _ if !self.complete => CoreDetection::Incomplete,
+            (Some(core), None) => CoreDetection::Detected { core: core.clone() },
+            (None, _) => CoreDetection::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedCoreJar {
+    file: FingerprintedJar,
+    core: Option<ServerCore>,
+}
+
+impl CachedCoreJar {
+    fn valid(&self) -> bool {
+        self.file.valid()
+            && self.file.relative.components().count() == 1
+            && server_core::is_jar(&self.file.relative)
+            && self
+                .core
+                .as_ref()
+                .is_none_or(|core| core.jar == self.file.relative && core.valid())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FingerprintedJar {
+    #[serde(with = "super::stored_path")]
+    relative: PathBuf,
+    sha256: String,
+}
+
+impl FingerprintedJar {
+    fn valid(&self) -> bool {
+        safe_open::valid_relative_path(&self.relative)
+            && self.relative.as_os_str().len() <= 1024
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CachedPluginJar {
-    file: StampedJar,
+    file: FingerprintedJar,
     manifests: Vec<PluginManifest>,
     complete: bool,
 }
@@ -93,6 +156,7 @@ impl CachedPluginJar {
     fn weight(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.file.relative.as_os_str().len()
+            + self.file.sha256.len()
             + self
                 .manifests
                 .iter()
@@ -102,12 +166,10 @@ impl CachedPluginJar {
 
     fn valid(&self) -> bool {
         let path = &self.file.relative;
-        safe_open::valid_relative_path(path)
+        self.file.valid()
             && path.components().count() == 2
             && path.starts_with(PLUGINS_DIR)
             && PluginFileState::from_path(path).is_some()
-            && path.as_os_str().len() <= 1024
-            && self.file.stamp.valid()
             && self.manifests.len() <= 4
             && self.manifests.iter().all(PluginManifest::valid)
             && self
@@ -120,28 +182,7 @@ impl CachedPluginJar {
 impl Cache {
     fn valid(&self) -> bool {
         self.version == FORMAT_VERSION
-            && self.core.detection.valid()
-            && self.core.jars.as_ref().is_none_or(|jars| {
-                jars.len() <= server_core::MAX_JARS
-                    && jars.iter().all(|jar| {
-                        safe_open::valid_relative_path(&jar.relative)
-                            && jar.relative.components().count() == 1
-                            && server_core::is_jar(&jar.relative)
-                            && jar.relative.as_os_str().len() <= 1024
-                            && jar.stamp.valid()
-                    })
-                    && jars
-                        .windows(2)
-                        .all(|pair| pair[0].relative < pair[1].relative)
-                    && match &self.core.detection {
-                        CoreDetection::Detected { core } => {
-                            jars.iter().any(|jar| jar.relative == core.jar)
-                        }
-                        CoreDetection::Ambiguous => jars.len() >= 2,
-                        CoreDetection::Incomplete => false,
-                        CoreDetection::Unknown => true,
-                    }
-            })
+            && self.core.valid()
             && self.plugin_jars.len() <= MAX_PLUGIN_JARS
             && self.plugin_jars.iter().all(CachedPluginJar::valid)
             && self
@@ -158,7 +199,7 @@ impl Cache {
 
     fn artifacts(self) -> BuildArtifacts {
         BuildArtifacts {
-            core: self.core.detection,
+            core: self.core.detection(),
             plugins: self
                 .plugin_jars
                 .into_iter()
@@ -190,11 +231,6 @@ fn decode(bytes: &[u8]) -> Option<Cache> {
 fn supported_for_write(bytes: &[u8]) -> bool {
     serde_json::from_slice::<CacheFormat>(bytes)
         .map_or(true, |format| format.version <= FORMAT_VERSION)
-}
-
-pub(super) fn cached(root: &Path) -> Option<BuildArtifacts> {
-    let bytes = read_cache(root).ok().flatten()?;
-    decode(&bytes).map(Cache::artifacts)
 }
 
 pub(super) fn refresh(root: &Path) -> BuildArtifacts {
@@ -232,6 +268,65 @@ fn write_cache(_root: &Path, _expected: Option<&[u8]>, _bytes: &[u8]) -> io::Res
 struct Candidate {
     relative: PathBuf,
     stamp: Option<FileStamp>,
+}
+
+impl Candidate {
+    fn inspect<T>(
+        &self,
+        root: &Path,
+        remaining: &mut u64,
+        read_metadata: impl FnOnce(&File, FingerprintedJar) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let stamp = self.stamp.as_ref().ok_or_else(invalid)?;
+        let mut file = safe_open::open_regular_file(root, &self.relative)?;
+        if FileStamp::for_file(&file)? != *stamp {
+            return Err(invalid());
+        }
+        let sha256 = fingerprint(&mut file, stamp.len(), remaining)?;
+        if FileStamp::for_file(&file)? != *stamp {
+            return Err(invalid());
+        }
+        file.rewind()?;
+        let verified = read_metadata(
+            &file,
+            FingerprintedJar {
+                relative: self.relative.clone(),
+                sha256,
+            },
+        )?;
+        let named = safe_open::open_regular_file(root, &self.relative)?;
+        if FileStamp::for_file(&file)? != *stamp || FileStamp::for_file(&named)? != *stamp {
+            return Err(invalid());
+        }
+        Ok(verified)
+    }
+}
+
+fn fingerprint(file: &mut File, size: u64, remaining: &mut u64) -> io::Result<String> {
+    if size > (*remaining).min(artifact_zip::MAX_JAR_SIZE) {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
+    // Резервируем бюджет целиком: ошибка после частичного чтения не позволит
+    // переиспользовать этот лимит для следующих архивов.
+    *remaining -= size;
+    let mut buffer = [0; 32 * 1024];
+    let mut length = size;
+    let mut hasher = Sha256::new();
+    while length > 0 {
+        let count = length.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        length -= count as u64;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher
+        .finalize()
+        .iter()
+        .flat_map(|byte| [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
+        .map(char::from)
+        .collect();
+    Ok(digest)
 }
 
 fn listing(root: &Path, plugins: bool) -> io::Result<Vec<Candidate>> {
@@ -279,106 +374,110 @@ fn bungee_fallback(core: &CoreDetection) -> bool {
         if matches!(core.kind, ServerCoreKind::BungeeCord | ServerCoreKind::Waterfall))
 }
 
-fn inspect(root: &Path, old: Option<&Cache>) -> Cache {
-    let root_jars = listing(root, false).ok();
-    let core_stamps: Option<Vec<_>> = root_jars.as_ref().and_then(|jars| {
-        jars.iter()
-            .map(|candidate| {
-                Some(StampedJar {
-                    relative: candidate.relative.clone(),
-                    stamp: candidate.stamp.clone()?,
-                })
-            })
-            .collect()
-    });
-    let core_hit = old.is_some_and(|cache| core_stamps.is_some() && cache.core.jars == core_stamps);
-    let detection = if core_hit {
-        old.expect("cache hit").core.detection.clone()
-    } else if core_stamps.is_some() && root_jars.as_ref().is_some_and(|jars| jars.is_empty()) {
-        CoreDetection::Unknown
-    } else if core_stamps.is_some() {
-        let detection = server_core::detect(root);
-        if root_jars == listing(root, false).ok() {
-            detection
-        } else {
-            CoreDetection::Incomplete
-        }
-    } else {
-        CoreDetection::Incomplete
+fn inspect_core(root: &Path, files: &[Candidate], old: Option<&CoreCache>) -> CoreCache {
+    let mut cache = CoreCache {
+        complete: true,
+        jars: Vec::new(),
     };
-    let jars = (detection != CoreDetection::Incomplete)
-        .then_some(core_stamps)
-        .flatten();
-
-    let bungee = bungee_fallback(&detection);
-    // Fallback plugin.yml имеет разные поля у Bukkit и Bungee. Тот же
-    // самый архив перечитывается, когда меняется подтверждённое ядро.
-    let old_plugins = old.filter(|cache| bungee_fallback(&cache.core.detection) == bungee);
-    let plugin_files = listing(root, true).ok();
-    let mut plugin_jars = Vec::new();
-    let mut remaining = MAX_PLUGIN_READ;
-    let mut weight = 0;
-    let mut plugins_complete = plugin_files.is_some();
-    let mut reread = false;
-    if let Some(files) = &plugin_files {
-        for candidate in files {
-            let Some(stamp) = &candidate.stamp else {
-                plugins_complete = false;
-                continue;
-            };
-            let reusable = old_plugins.and_then(|cache| {
-                let index = cache
-                    .plugin_jars
-                    .binary_search_by(|jar| jar.file.relative.cmp(&candidate.relative))
-                    .ok()?;
-                let jar = &cache.plugin_jars[index];
-                (jar.complete && &jar.file.stamp == stamp).then_some(jar)
-            });
-            let entry = if let Some(reusable) = reusable {
-                reusable.clone()
+    let mut hash_read = MAX_CORE_HASH_READ;
+    let mut zip_read = server_core::MAX_ROOT_READ;
+    for candidate in files {
+        let examined = candidate.inspect(root, &mut hash_read, |opened, file| {
+            let previous =
+                old.and_then(|cache| cache.jars.iter().find(|jar| jar.file.sha256 == file.sha256));
+            let core = if let Some(previous) = previous {
+                // Имя не участвует в распознавании ядра, но выдаём текущий путь.
+                previous.core.clone().map(|mut core| {
+                    core.jar = file.relative.clone();
+                    core
+                })
             } else {
-                reread = true;
-                let result =
-                    safe_open::open_regular_file(root, &candidate.relative).and_then(|file| {
-                        if &FileStamp::for_file(&file)? != stamp {
-                            return Err(io::Error::from(io::ErrorKind::InvalidData));
-                        }
-                        server_plugins::inspect(&file, &mut remaining, bungee)
-                    });
-                match result {
-                    Ok((manifests, complete)) => CachedPluginJar {
-                        file: StampedJar {
-                            relative: candidate.relative.clone(),
-                            stamp: stamp.clone(),
-                        },
-                        manifests,
-                        complete,
-                    },
-                    Err(_) => {
-                        plugins_complete = false;
-                        continue;
-                    }
-                }
+                server_core::jar::inspect(opened, &mut zip_read, file.relative.clone())?
             };
-            plugins_complete &= entry.complete;
-            let entry_weight = entry.weight();
-            if weight + entry_weight > MAX_PLUGIN_BYTES {
-                plugins_complete = false;
-                continue;
-            }
-            weight += entry_weight;
-            plugin_jars.push(entry);
+            Ok(CachedCoreJar { file, core })
+        });
+        match examined {
+            Ok(jar) => cache.jars.push(jar),
+            Err(_) => cache.complete = false,
         }
     }
-    // Не публикуем метаданные исчезнувшего/заменённого во время разбора JAR.
-    if reread && plugin_files != listing(root, true).ok() {
+    cache
+}
+
+fn inspect_plugins(
+    root: &Path,
+    files: &[Candidate],
+    old: Option<&Cache>,
+    bungee: bool,
+) -> (Vec<CachedPluginJar>, bool) {
+    let mut jars = Vec::new();
+    let mut hash_read = MAX_PLUGIN_HASH_READ;
+    let mut zip_read = MAX_PLUGIN_READ;
+    let mut weight = 0;
+    let mut complete = true;
+    for candidate in files {
+        let examined = candidate.inspect(root, &mut hash_read, |opened, file| {
+            let reusable = old.and_then(|cache| {
+                cache
+                    .plugin_jars
+                    .iter()
+                    .find(|jar| jar.complete && jar.file.sha256 == file.sha256)
+            });
+            let (manifests, complete) = if let Some(reusable) = reusable {
+                (reusable.manifests.clone(), true)
+            } else {
+                server_plugins::inspect(opened, &mut zip_read, bungee)?
+            };
+            Ok(CachedPluginJar {
+                file,
+                manifests,
+                complete,
+            })
+        });
+        let Ok(entry) = examined else {
+            complete = false;
+            continue;
+        };
+        complete &= entry.complete;
+        let entry_weight = entry.weight();
+        if weight + entry_weight > MAX_PLUGIN_BYTES {
+            complete = false;
+            continue;
+        }
+        weight += entry_weight;
+        jars.push(entry);
+    }
+    (jars, complete)
+}
+
+fn inspect(root: &Path, old: Option<&Cache>) -> Cache {
+    let root_jars = listing(root, false).ok();
+    let mut core = root_jars.as_ref().map_or_else(CoreCache::default, |files| {
+        inspect_core(root, files, old.map(|cache| &cache.core))
+    });
+    let bungee = bungee_fallback(&core.detection());
+    // Тот же архив перечитывается, когда меняется схема fallback plugin.yml.
+    let old_plugins = old.filter(|cache| bungee_fallback(&cache.core.detection()) == bungee);
+    let plugin_files = listing(root, true).ok();
+    let (mut plugin_jars, mut plugins_complete) = plugin_files.as_ref().map_or_else(
+        || (Vec::new(), false),
+        |files| inspect_plugins(root, files, old_plugins, bungee),
+    );
+
+    // Повторная сверка нужна и на попадании в кэш. В частности, разбор
+    // plugins не должен сохранить Bungee-схему после подмены ядра.
+    if root_jars != listing(root, false).ok() {
+        core = CoreCache::default();
+        plugin_jars.clear();
+        plugins_complete = false;
+    } else if plugin_files != listing(root, true).ok() {
         plugin_jars.clear();
         plugins_complete = false;
     }
 
     Cache {
         version: FORMAT_VERSION,
-        core: CoreCache { detection, jars },
+        core,
         plugins_complete,
         plugin_jars,
     }

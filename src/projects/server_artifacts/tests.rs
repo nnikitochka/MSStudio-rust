@@ -10,10 +10,26 @@ const BUKKIT: &[u8] = b"name: Initial\nversion: '1.0'\nmain: demo.Plugin\n";
 fn jar(path: &Path, entries: &[(&str, &[u8])]) {
     let mut zip = ZipWriter::new(File::create(path).unwrap());
     for (name, value) in entries {
-        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.start_file(
+            *name,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
         zip.write_all(value).unwrap();
     }
     zip.finish().unwrap();
+}
+
+fn stored_cache(root: &Path) -> Cache {
+    decode(&read_cache(root).unwrap().unwrap()).unwrap()
+}
+
+fn write_fixture_cache(root: &Path, cache: &Cache) {
+    fs::write(
+        root.join(CACHE_DIR).join(CACHE_FILE),
+        local_metadata::encode_json(cache, MAX_CACHE_BYTES).unwrap(),
+    )
+    .unwrap();
 }
 
 fn fixture(area: &TestArea) -> (PathBuf, PathBuf) {
@@ -130,7 +146,7 @@ fn deletion_rename_same_size_replacement_and_changed_core_refresh_only_facts() {
     assert_eq!(deleted.core(), &CoreDetection::Unknown);
     assert!(deleted.plugins_complete());
     assert!(deleted.plugins().is_empty());
-    assert_eq!(cached(&root), Some(deleted));
+    assert_eq!(stored_cache(&root).artifacts(), deleted);
 }
 
 #[test]
@@ -150,7 +166,7 @@ fn handles_corruption_readonly_and_future_versions_without_touching_user_files()
     let file = cache_dir.join(CACHE_FILE);
     fs::write(&file, b"{truncated").unwrap();
     assert_eq!(refresh(&root), inspected);
-    assert_eq!(cached(&root), Some(inspected.clone()));
+    assert_eq!(stored_cache(&root).artifacts(), inspected);
     let future = br#"{"version":1234,"future_payload":{"not_ours":true}}"#;
     fs::write(&file, future).unwrap();
     assert_eq!(refresh(&root), inspected);
@@ -281,4 +297,197 @@ fn bungee_fallback_depends_on_detected_core_and_does_not_override_explicit_descr
     assert_eq!(manifests[0].platform, PluginPlatform::Bukkit);
     assert_eq!(manifests[1].name, "ExplicitProxy");
     assert_eq!(manifests[1].dependencies[0].name, "Explicit");
+}
+
+#[test]
+fn sha256_uses_the_whole_archive_and_does_not_consume_a_rejected_budget() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    // Даже не относящиеся к дескриптору байты входят в SHA-256.
+    jar(
+        &plugin,
+        &[("plugin.yml", BUKKIT), ("payload.bin", &[42; 80 * 1024])],
+    );
+    let info = refresh(&root);
+    assert!(info.plugins_complete());
+    let cache = stored_cache(&root);
+    let plugin_bytes = fs::read(&plugin).unwrap();
+    let core_bytes = fs::read(root.join("core.jar")).unwrap();
+    assert_eq!(
+        cache.plugin_jars[0].file.sha256,
+        Sha256::digest(plugin_bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        cache.core.jars[0].file.sha256,
+        Sha256::digest(core_bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+
+    let raw = root.join("raw");
+    fs::write(&raw, b"abc").unwrap();
+    let mut budget = 2;
+    let mut file = File::open(raw).unwrap();
+    assert_eq!(
+        fingerprint(&mut file, 3, &mut budget).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(budget, 2);
+    budget = 3;
+    assert_eq!(
+        fingerprint(&mut file, 3, &mut budget).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(budget, 0);
+}
+
+#[test]
+fn copied_and_renamed_jars_keep_the_parsed_metadata_until_the_bytes_change() {
+    use std::os::unix::fs::MetadataExt;
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    let payload = &[41; 80 * 1024];
+    jar(&plugin, &[("plugin.yml", BUKKIT), ("payload.bin", payload)]);
+    refresh(&root);
+    let mut previous = stored_cache(&root);
+    let original_sha = previous.plugin_jars[0].file.sha256.clone();
+
+    // Маркеры позволяют отличить повторный разбор от попадания в кэш.
+    previous.plugin_jars[0].manifests[0].name = "CachedPlugin".into();
+    previous.core.jars[0]
+        .core
+        .as_mut()
+        .unwrap()
+        .implementation_version = Some("CachedCore".into());
+    write_fixture_cache(&root, &previous);
+    let marker = fs::read(root.join(CACHE_DIR).join(CACHE_FILE)).unwrap();
+
+    let copied = area.dir("copy");
+    let copied_plugins = area.dir("copy/plugins");
+    let copied_cache = area.dir("copy/.msstudio");
+    let new_plugin = copied_plugins.join("copied.jar");
+    fs::copy(&plugin, &new_plugin).unwrap();
+    fs::copy(root.join("core.jar"), copied.join("new-core.jar")).unwrap();
+    fs::write(copied_cache.join(CACHE_FILE), marker).unwrap();
+    let stamp = fs::metadata(&new_plugin).unwrap();
+    assert_ne!(stamp.ino(), fs::metadata(&plugin).unwrap().ino());
+
+    let copied_artifacts = refresh(&copied);
+    assert_eq!(
+        copied_artifacts.plugins()[0].manifests[0].name,
+        "CachedPlugin"
+    );
+    assert_eq!(
+        copied_artifacts.plugins()[0].relative_path,
+        Path::new("plugins/copied.jar")
+    );
+    assert!(
+        matches!(copied_artifacts.core(), CoreDetection::Detected { core }
+        if core.implementation_version.as_deref() == Some("CachedCore")
+            && core.jar == Path::new("new-core.jar"))
+    );
+    let stable = stored_cache(&copied);
+    assert_eq!(stable.plugin_jars[0].file.sha256, original_sha);
+    assert_eq!(
+        stable.core.jars[0].file.sha256,
+        previous.core.jars[0].file.sha256
+    );
+
+    // Тот же inode, длина, mtime и дескриптор; меняется лишь содержимое
+    // другой записи. Старый снимок уже нельзя выдавать.
+    let payload = &[42; 80 * 1024];
+    jar(
+        &new_plugin,
+        &[("plugin.yml", BUKKIT), ("payload.bin", payload)],
+    );
+    let file = File::options().write(true).open(&new_plugin).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(stamp.modified().unwrap()))
+        .unwrap();
+    let after = file.metadata().unwrap();
+    assert_eq!(after.len(), stamp.len());
+    assert_eq!(after.ino(), stamp.ino());
+    assert_eq!(after.modified().unwrap(), stamp.modified().unwrap());
+    let updated = refresh(&copied);
+    assert_eq!(updated.plugins()[0].manifests[0].name, "Initial");
+    assert_ne!(
+        stored_cache(&copied).plugin_jars[0].file.sha256,
+        original_sha
+    );
+    assert_eq!(updated.core(), copied_artifacts.core());
+}
+
+#[test]
+fn previous_format_and_malformed_digest_are_rebuilt_in_place() {
+    let area = TestArea::new();
+    let (root, _) = fixture(&area);
+    let expected = refresh(&root);
+    let cache_path = root.join(CACHE_DIR).join(CACHE_FILE);
+    let unrelated = root.join(CACHE_DIR).join("unrelated");
+    fs::write(&unrelated, b"keep").unwrap();
+    let version_one = br#"{"version":1,"core":{"detection":{"status":"unknown"},"jars":[]},"plugins_complete":true,"plugin_jars":[]}"#;
+    fs::write(&cache_path, version_one).unwrap();
+    assert_eq!(refresh(&root), expected);
+    let mut cache = stored_cache(&root);
+    assert_eq!(cache.version, 2);
+    cache.plugin_jars[0].file.sha256.replace_range(..1, "X");
+    cache.plugin_jars[0].manifests[0].name = "Stale".into();
+    write_fixture_cache(&root, &cache);
+    assert_eq!(refresh(&root), expected);
+    assert!(stored_cache(&root).plugin_jars[0].file.valid());
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+}
+
+#[test]
+fn same_fd_hash_is_not_published_if_the_jar_changes_or_is_replaced() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    let mut budget = 1024 * 1024;
+    for replace in [false, true] {
+        let candidate = listing(&root, true).unwrap().remove(0);
+        let result = candidate.inspect(&root, &mut budget, |_, _| {
+            if replace {
+                // На исходном fd остаются прежние байты, но путь уже другой.
+                fs::rename(&plugin, root.join("old.jar")).unwrap();
+                jar(&plugin, &[("plugin.yml", BUKKIT)]);
+            } else {
+                fs::write(&plugin, b"changed during metadata read").unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        jar(&plugin, &[("plugin.yml", BUKKIT)]);
+    }
+}
+
+#[test]
+fn oversized_jar_is_not_reported_from_a_previously_complete_cache() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    assert!(refresh(&root).plugins_complete());
+    File::options()
+        .write(true)
+        .open(&plugin)
+        .unwrap()
+        .set_len(artifact_zip::MAX_JAR_SIZE + 1)
+        .unwrap();
+    let current = refresh(&root);
+    assert!(current.plugins().is_empty());
+    assert!(!current.plugins_complete());
+    assert!(stored_cache(&root).plugin_jars.is_empty());
+    assert!(matches!(current.core(), CoreDetection::Detected { .. }));
+}
+
+#[test]
+fn ambiguity_is_proven_by_two_cores_even_if_another_jar_is_unreadable() {
+    let area = TestArea::new();
+    let (root, _) = fixture(&area);
+    let broken = root.join("broken.jar");
+    fs::write(&broken, b"not a zip").unwrap();
+    assert_eq!(refresh(&root).core(), &CoreDetection::Incomplete);
+    fs::copy(root.join("core.jar"), root.join("second.jar")).unwrap();
+    assert_eq!(refresh(&root).core(), &CoreDetection::Ambiguous);
 }

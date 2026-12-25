@@ -1,20 +1,7 @@
 //! Штамп открытого обычного файла, а не только его имени.
-use std::{fs::File, io, path::PathBuf, time::UNIX_EPOCH};
+use std::{fs::File, io, time::UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
-use super::stored_path;
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StampedJar {
-    #[serde(with = "stored_path")]
-    pub relative: PathBuf,
-    pub stamp: FileStamp,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct FileStamp {
     size: u64,
     modified_seconds: u64,
@@ -55,18 +42,5 @@ impl FileStamp {
 
     pub fn len(&self) -> u64 {
         self.size
-    }
-
-    pub fn valid(&self) -> bool {
-        self.modified_nanos < 1_000_000_000 && {
-            #[cfg(unix)]
-            {
-                (0..1_000_000_000).contains(&self.changed_nanos)
-            }
-            #[cfg(not(unix))]
-            {
-                true
-            }
-        }
     }
 }

@@ -300,7 +300,8 @@ fn execute(
                 .id();
             repo.with_project(&project.id(), |current| {
                 current.check_catalog_snapshot(&project)?;
-                let project = repo.refresh_server_artifacts(current.clone(), Some(root_id));
+                let mut project = repo.refresh_server_artifacts(current.clone(), Some(root_id));
+                project.retain_artifact_snapshots(&expected);
                 let root = project
                     .roots()
                     .last()
@@ -330,7 +331,7 @@ fn execute(
             change,
         } => ProjectCompletion::RootMaintained(repository.and_then(|repo| {
             let project = match change {
-                RootChange::Retry => expected,
+                RootChange::Retry => expected.clone(),
                 RootChange::Relink(path) => {
                     RootMaintenance::new(&repo, recovery.as_ref().map_err(|error| *error)?)
                         .relink(&expected, root, &path)?
@@ -348,11 +349,10 @@ fn execute(
             repo.with_project(&project.id(), |current| {
                 current.check_catalog_snapshot(&project)?;
                 let tree = current.scan_root(&root);
-                let project = if tree.is_ok() {
-                    repo.refresh_server_artifacts(current.clone(), Some(root))
-                } else {
-                    current.clone()
-                };
+                // При явном Retry старый снимок нельзя выдавать за свежий,
+                // даже если каталог недоступен и дерево не построилось.
+                let mut project = repo.refresh_server_artifacts(current.clone(), Some(root));
+                project.retain_artifact_snapshots(&expected);
                 Ok(RootUpdate::Scanned {
                     project,
                     root,
@@ -1234,7 +1234,7 @@ mod tests {
         };
         let ProjectCompletion::Added(Ok((project, root, _))) = execute(
             Ok(repo.clone()),
-            recovery,
+            recovery.clone(),
             Ok(TrashRepository::home_only(
                 repo.storage_path().to_path_buf(),
             )),
@@ -1249,7 +1249,33 @@ mod tests {
         ));
         assert!(repo.open(&id).unwrap().roots()[0].artifacts().is_none());
         assert_eq!(project.roots()[0].artifacts(), Some(artifacts));
-        fs::remove_file(jar_path).unwrap();
+
+        fs::rename(jar_path.parent().unwrap(), area.0.join("game-moved")).unwrap();
+        let unavailable = project.roots()[0].id();
+        let op = ProjectOperation::MaintainRoot {
+            expected: project.clone(),
+            root: unavailable,
+            change: RootChange::Retry,
+        };
+        let ProjectCompletion::RootMaintained(Ok(RootUpdate::Scanned {
+            project,
+            root: retried,
+            tree,
+        })) = execute(
+            Ok(repo.clone()),
+            recovery,
+            Ok(TrashRepository::home_only(
+                repo.storage_path().to_path_buf(),
+            )),
+            op,
+        )
+        else {
+            panic!("expected retry result");
+        };
+        assert_eq!(retried, unavailable);
+        assert!(tree.is_err());
+        assert_eq!(project.roots()[0].core(), Some(&CoreDetection::Incomplete));
+        assert_eq!(project.roots()[1].artifacts(), root.artifacts());
     }
 
     #[cfg(target_os = "linux")]
