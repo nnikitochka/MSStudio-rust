@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 # Эмуляция ANSI/VT: без отдельного окна Alacritty и без сериализации сетки.
-alacritty_terminal = { version = "=0.26.0", default-features = false }
+alacritty_terminal = { version = "=0.26.0", path = "vendor/alacritty_terminal", default-features = false }
 egui-winit = { version = "=0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
 raw-window-handle = "=0.6.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links", "wayland", "x11"] }

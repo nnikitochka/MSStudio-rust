@@ -355,6 +355,7 @@ impl Shared {
         });
         let config = Config {
             scrolling_history: HISTORY,
+            compact_history: true,
             osc52: Osc52::Disabled,
             kitty_keyboard: false,
             ..Default::default()

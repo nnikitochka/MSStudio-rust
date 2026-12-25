@@ -124,3 +124,133 @@ fn trim_engine_reserve_preserves_entire_history_cursor_and_selection() {
     reserve.trim_full(&mut term);
     assert_eq!(term.grid().history_size(), HISTORY);
 }
+
+#[test]
+fn compact_history_matches_dense_cells_rotation_selection_reflow_and_alt_screen() {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::index::{Column, Line, Point, Side};
+
+    let size = Size::new(139, 11, 8, 19);
+    let config = |compact_history| Config {
+        scrolling_history: HISTORY,
+        compact_history,
+        osc52: Osc52::Disabled,
+        ..Default::default()
+    };
+    let mut dense = Term::new(config(false), &size, VoidListener);
+    let mut cold = Term::new(config(true), &size, VoidListener);
+    let mut parsers: (Processor, Processor) = (Processor::new(), Processor::new());
+    let mut advance =
+        |dense: &mut Term<VoidListener>, cold: &mut Term<VoidListener>, bytes: &[u8]| {
+            parsers.0.advance(dense, bytes);
+            parsers.1.advance(cold, bytes);
+        };
+    let equivalent = |dense: &Term<VoidListener>, cold: &Term<VoidListener>| {
+        assert_eq!(dense.mode(), cold.mode());
+        assert_eq!(dense.columns(), cold.columns());
+        assert_eq!(dense.screen_lines(), cold.screen_lines());
+        assert_eq!(dense.history_size(), cold.history_size());
+        assert_eq!(dense.grid().display_offset(), cold.grid().display_offset());
+        assert_eq!(dense.grid().cursor, cold.grid().cursor);
+        assert_eq!(dense.grid().saved_cursor, cold.grid().saved_cursor);
+        assert_eq!(dense.selection_to_string(), cold.selection_to_string());
+        for line in dense.grid().topmost_line().0..dense.screen_lines() as i32 {
+            for column in 0..dense.columns() {
+                let point = Point::new(Line(line), Column(column));
+                // Equality includes exact colors, flags, combining marks,
+                // underline color and hyperlink metadata, not visible glyphs alone.
+                assert_eq!(dense.grid()[point], cold.grid()[point], "{point:?}");
+            }
+        }
+        let dense_view = dense.grid().display_iter();
+        let cold_view = cold.grid().display_iter();
+        assert!(dense_view.eq(cold_view));
+    };
+
+    for i in 0..HISTORY + 1100 {
+        let row = if i % 23 == 0 {
+            // A wide glyph at a wrap boundary, including the leading spacer.
+            format!("\r\n{}界 WRAPPED", "z".repeat(138))
+        } else if i % 19 == 0 {
+            // Rare extended cell payloads can deliberately remain dense.
+            format!(
+                "\r\n\x1b[58:2::1:2:3m\x1b[4m\x1b]8;id=known;https://example.invalid/test\x1b\\e\u{301}界 row {i}\x1b]8;;\x1b\\\x1b[0m"
+            )
+        } else if i % 17 == 0 {
+            // Tabs, colored trailing blank cells, inverse and truecolor.
+            format!("\r\n\x1b[38;2;10;20;30m\x1b[48;5;52m\x1b[7mrow {i}\t界      \x1b[K\x1b[0m")
+        } else {
+            format!("\r\n\x1b[1;31mLINE {i}\x1b[0m {}", "x".repeat(70))
+        };
+        advance(&mut dense, &mut cold, row.as_bytes());
+    }
+    assert_eq!(cold.history_size(), HISTORY);
+    equivalent(&dense, &cold);
+    let dense_bytes = dense.grid().history_storage().1;
+    let (compact_rows, compact_bytes) = cold.grid().history_storage();
+    eprintln!(
+        "history payload: {compact_rows}/{} compact, {dense_bytes} -> {compact_bytes} bytes",
+        cold.history_size()
+    );
+    assert!(compact_rows > 2600, "only {compact_rows} compact rows");
+    assert!(
+        compact_bytes * 2 < dense_bytes,
+        "not a meaningful storage saving: {compact_bytes} vs {dense_bytes}"
+    );
+
+    // Oldest cold rows, hot/cold boundary and a selection spanning both.
+    for offset in [HISTORY, 1700, 40, 31, 0] {
+        for term in [&mut dense, &mut cold] {
+            term.scroll_display(Scroll::Top);
+            term.scroll_display(Scroll::Delta(offset as i32 - HISTORY as i32));
+            let start = Point::new(Line(-42), Column(1));
+            let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+            selection.update(Point::new(Line(-28), Column(17)), Side::Right);
+            term.selection = Some(selection);
+        }
+        equivalent(&dense, &cold);
+    }
+    // Read/selection must not materialize or copy cold rows.
+    assert_eq!(cold.grid().history_storage(), (compact_rows, compact_bytes));
+
+    // Clear/scroll a subregion, force history rotation and keep a non-bottom
+    // display offset while output continues at the configured cap.
+    for term in [&mut dense, &mut cold] {
+        term.scroll_display(Scroll::Delta(900));
+    }
+    advance(
+        &mut dense,
+        &mut cold,
+        b"\x1b[1;7r\x1b[1;1H\x1b[3S\x1b[3;8r\x1b[5;1H\x1b[2S\x1b[2T\x1b[r\x1b[11;1H\r\nMORE\r\nEND",
+    );
+    equivalent(&dense, &cold);
+    assert_eq!(cold.history_size(), HISTORY);
+    // Compare the primary grid while inactive (resizes reflow primary but
+    // not alternate); height/width changes use the upstream reflow logic.
+    advance(&mut dense, &mut cold, b"\x1b[?1049hALT\r\n\x1b[31mCOLOR");
+    for term in [&mut dense, &mut cold] {
+        term.resize(Size::new(85, 23, 8, 19));
+    }
+    equivalent(&dense, &cold);
+    advance(&mut dense, &mut cold, b"\x1b[?1049l");
+    equivalent(&dense, &cold);
+    for size in [
+        Size::new(85, 7, 8, 19),
+        Size::new(220, 7, 8, 19),
+        Size::new(220, 95, 8, 19),
+        Size::new(139, 11, 8, 19),
+    ] {
+        for term in [&mut dense, &mut cold] {
+            term.resize(size);
+        }
+        equivalent(&dense, &cold);
+    }
+    advance(&mut dense, &mut cold, b"\x1b[2J\x1b[3Jfresh\r\n");
+    equivalent(&dense, &cold);
+    for _ in 0..HISTORY + 10 {
+        advance(&mut dense, &mut cold, b"log again\r\n");
+    }
+    equivalent(&dense, &cold);
+    assert_eq!(cold.history_size(), HISTORY);
+    assert!(cold.grid().history_storage().0 > 2900);
+}
