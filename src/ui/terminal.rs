@@ -1663,6 +1663,7 @@ fn paint_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     fn release(key: KeyboardKey, modifiers: Modifiers) -> Event {
         Event::Key {
             key,
@@ -1685,7 +1686,7 @@ mod tests {
             modifiers: shifted,
         };
         // No running PTY is required for the explicit New Tab chord.
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![shortcut()],
                 ..Default::default()
@@ -1697,7 +1698,7 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(pane.take_request().is_none());
         // A held key across a focus transfer is not a new shortcut.
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![release(KeyboardKey::T, Modifiers::NONE)],
                 ..Default::default()
@@ -1705,7 +1706,7 @@ mod tests {
             |ui| pane.keyboard(ui.ctx(), false, false),
         )
         .drop_without_applying_deltas();
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![shortcut(), Event::Text("old text".into())],
                 ..Default::default()
@@ -1731,12 +1732,12 @@ mod tests {
             },
             selection: None,
         }));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
             pane.keyboard(ui.ctx(), true, false);
         })
         .drop_without_applying_deltas();
         assert!(pane.drag.get().is_some());
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
             pane.keyboard(ui.ctx(), false, true);
         })
         .drop_without_applying_deltas();

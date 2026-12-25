@@ -284,6 +284,7 @@ pub(in crate::ui) fn frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         presentation::{FileKind, FolderKind},
         workspace::FolderId,
@@ -446,7 +447,7 @@ mod tests {
                 time += 0.18;
                 let rows = hit_rows(owned, source_visible);
                 let mut actions = Vec::new();
-                let out = ctx.run_ui(
+                let out = ctx.run_headless_ui(
                     egui::RawInput {
                         screen_rect: Some(body),
                         focused: true,

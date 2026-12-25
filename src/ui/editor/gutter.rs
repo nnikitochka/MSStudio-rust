@@ -124,6 +124,7 @@ impl Gutter {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     use eframe::egui::{
@@ -199,7 +200,7 @@ mod tests {
                 .get_mut(&ViewportId::ROOT)
                 .unwrap()
                 .native_pixels_per_point = Some(self.scale);
-            self.context.run_ui(input, |ui| {
+            self.context.run_headless_ui(input, |ui| {
                 let mut actions = Vec::new();
                 let result =
                     self.studio

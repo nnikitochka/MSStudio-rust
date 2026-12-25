@@ -113,6 +113,7 @@ impl<'a> GuidePaint<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         localization::Localization, presentation::EditorDocument, theme::ISLAND_DARK, ui::Studio,
         workspace::FileId,
@@ -150,7 +151,7 @@ mod tests {
         let palette = &ISLAND_DARK.editor;
         let mut baseline = None;
         for document in [&initial, &pending, &exact] {
-            let frame = context.run_ui(RawInput::default(), |ui| {
+            let frame = context.run_headless_ui(RawInput::default(), |ui| {
                 let paint = GuidePaint::new(ui, document, 8., Some((2, 3)), palette).unwrap();
                 for index in 0..document.line_count() {
                     let mut shapes = Vec::new();
@@ -225,7 +226,7 @@ mod tests {
                         .get_mut(&ViewportId::ROOT)
                         .unwrap()
                         .native_pixels_per_point = Some(scale);
-                    context.run_ui(raw, |ui| {
+                    context.run_headless_ui(raw, |ui| {
                         let mut actions = Vec::new();
                         if preview {
                             assert!(

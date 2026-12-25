@@ -1967,6 +1967,7 @@ fn key_command(
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     use eframe::egui::{RawInput, UiBuilder};
@@ -2019,7 +2020,7 @@ mod tests {
     ) -> Option<Result<EditorBatch, Label>> {
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
         let mut batch = None;
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
                 events,
@@ -2093,7 +2094,7 @@ mod tests {
             revision: model.revision,
             commands: Vec::new(),
         });
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 events: vec![Event::Copy],
                 ..Default::default()
@@ -2266,7 +2267,7 @@ mod tests {
         let revision = document.editor_buffer.as_ref().unwrap().revision;
         let owner = Id::unique("page-owner");
         let run = |callback: &mut dyn FnMut()| {
-            ctx.run_ui(RawInput::default(), |_| callback())
+            ctx.run_headless_ui(RawInput::default(), |_| callback())
                 .drop_without_applying_deltas()
         };
 
@@ -2758,7 +2759,7 @@ mod tests {
             (false, false, false, false),
         ] {
             context
-                .run_ui(RawInput::default(), |ui| {
+                .run_headless_ui(RawInput::default(), |ui| {
                     ui.scope_builder(
                         if frozen {
                             UiBuilder::new().disabled()
@@ -3416,7 +3417,7 @@ mod tests {
                     },
                 ],
             ] {
-                ctx.run_ui(
+                ctx.run_headless_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(800., 480.))),
                         events,
@@ -3444,7 +3445,7 @@ mod tests {
         let doc = fixture();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let at = pos2(100., 180.);
             surface.pointer.push(PointerHit {
@@ -3517,7 +3518,7 @@ mod tests {
         model.displayed_caret = 5;
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 260.));
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let visual = VisualLine::layout(
                 ui.painter(),
@@ -3588,7 +3589,7 @@ mod tests {
         });
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             surface.state.skip_reveal = true;
             surface.state.owned_last_frame = true;
@@ -3598,7 +3599,7 @@ mod tests {
         let view = doc.editor_buffer.as_mut().unwrap();
         view.primary = Selection::caret(buffer.text().len());
         view.displayed_caret = buffer.text().len();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.ctx().data_mut(|data| {
                 data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame, true))

@@ -288,13 +288,14 @@ pub(super) fn control_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn editor_operators_keep_individual_glyphs() {
         let context = egui::Context::default();
         context.set_fonts(font_definitions());
         context
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.ctx().fonts_mut(|fonts| {
                     // Шаг моноширинного шрифта составляет 0,6 em. При 20 px
                     // все глифы имеют одинаковую дробную фазу растеризации.
@@ -332,7 +333,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_fonts(definitions);
         context
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_headless_ui(egui::RawInput::default(), |ui| {
                 let alphabet =
                     "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
                 assert!(

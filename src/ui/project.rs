@@ -688,6 +688,7 @@ pub(super) fn file_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn tree_width_retains_current_workspace_but_releases_previous_labels() {
@@ -748,7 +749,7 @@ mod tests {
         let frame = |panel: &ProjectModel, disabled: bool| {
             let mut actions = Vec::new();
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         ..Default::default()
@@ -834,7 +835,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
         let frame = |panel: &ProjectModel, mut actions: Vec<Action>| {
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         ..Default::default()
@@ -979,7 +980,7 @@ mod tests {
                 time += 0.25;
                 let layout = WorkbenchLayout::new(window, &state.model());
                 let rect = layout.project.unwrap();
-                let out = context.run_ui(input, |ui| {
+                let out = context.run_headless_ui(input, |ui| {
                     studio.project_panel(ui, rect, panel, &mut actions);
                     studio.panel_dividers(ui, &layout, &mut actions);
                 });

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::test_support::HeadlessContextExt;
 use crate::{
     localization::{Key, Localization},
     presentation::PanelId,
@@ -51,7 +52,7 @@ fn render(
     events: Vec<Event>,
 ) {
     context
-        .run_ui(
+        .run_headless_ui(
             RawInput {
                 screen_rect: Some(window),
                 events,

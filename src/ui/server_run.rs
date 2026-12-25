@@ -332,6 +332,7 @@ fn darken(rgb: u32, alpha: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, pos2};
 
     fn frame(context: &Context, at: f64, id: (&str, u64), press: Option<bool>) -> (bool, bool) {
@@ -347,7 +348,7 @@ mod tests {
         }
         let mut result = (false, false);
         context
-            .run_ui(
+            .run_headless_ui(
                 RawInput {
                     time: Some(at),
                     events,

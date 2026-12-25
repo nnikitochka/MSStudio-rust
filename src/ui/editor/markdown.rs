@@ -857,6 +857,7 @@ pub(super) fn geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     #[test]
     fn markdown_extent_ends_after_last_real_wrapped_row() {
         use super::super::viewport::{Viewport, content_height, max_scroll_y};
@@ -886,7 +887,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| {
+        ctx.run_headless_ui(input, |ui| {
             let rect = Rect::from_min_size(pos2(20., 25.), vec2(440., 260.));
             let viewport = Viewport::new(ui, rect, 60, &ISLAND_DARK.editor);
             let height = viewport.gutter.content().height();
@@ -933,7 +934,7 @@ mod tests {
         let source = "plain **жирный** and *italic* then words words words words words words words\n- [ ] task\n\n| Header | Count |\n| --- | ---: |\n| Apple | 42 |\n";
         let (mut workspace, mut active) = editor(source, "fixture.md", true);
         select(&mut workspace, &mut active, Selection::caret(2));
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let v = View::new(&active, 180., true).layout(
                 ui.painter(),
                 &active.document,
@@ -988,7 +989,7 @@ mod tests {
             &mut active,
             Selection::caret(source.find("жирный").unwrap() + 2),
         );
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let v = View::new(&active, 500., true).layout(
                 ui.painter(),
                 &active.document,
@@ -1043,7 +1044,7 @@ mod tests {
         let (mut workspace, mut document) =
             super::super::test_fixture::editor("**word**\nnext", "readme.md", true);
         super::super::test_fixture::select(&mut workspace, &mut document, Selection::caret(10));
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let line = View::new(&document, 400., true).layout(
                 ui.painter(),
                 &document.document,

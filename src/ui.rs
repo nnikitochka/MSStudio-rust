@@ -31,7 +31,11 @@ mod search;
 mod server_run;
 mod switcher;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod tool_windows;
+#[cfg(test)]
+use test_support::HeadlessContextExt;
 mod widgets;
 mod window;
 
@@ -1399,7 +1403,7 @@ pub(crate) fn workbench_resolved_frames_for_test<T>(
             .map(|doc| editor::surface::widget_id(doc.epoch, doc.id, doc.generation));
         let events = resolve(&context, owner, frame);
         output.drop_without_applying_deltas();
-        output = context.run_ui(
+        output = context.run_headless_ui(
             eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
                     eframe::egui::Pos2::ZERO,
@@ -1435,7 +1439,7 @@ mod tests {
         modifiers: Modifiers,
     ) -> FullOutput {
         events.insert(0, Event::ModifiersChanged(modifiers));
-        context.run_ui(
+        context.run_headless_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0., 0.), SCREEN)),
                 events,
@@ -1714,7 +1718,7 @@ mod tests {
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
         let alt_gr = press(Modifiers::CTRL | Modifiers::ALT);
         let alt_shift = press(Modifiers::SHIFT | Modifiers::ALT);
-        let output = context.run_ui(
+        let output = context.run_headless_ui(
             RawInput {
                 events: vec![
                     text(),

@@ -346,6 +346,7 @@ fn paint(ui: &Ui, bar: Bar, palette: &Palette, track_hover: f32, thumb_hover: f3
 mod tests {
     use super::*;
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, Modifiers, Pos2, RawInput, pos2, vec2};
     use msstudio::terminal::{RGB, Sessions};
 
@@ -424,7 +425,7 @@ mod tests {
             let mut actions = Vec::new();
             let mut claimed = false;
             self.context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 400.))),
                         time: Some(self.time),

@@ -1222,6 +1222,7 @@ fn highlights(line: &str, palette: &EditorPalette) -> Vec<(Range<usize>, u32)> {
 #[cfg(test)]
 mod tests {
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
 
     use super::*;
 
@@ -1247,7 +1248,7 @@ mod tests {
             focus_action: Action::FocusEditor,
         };
         let frame = |model: &EditorModel, events, should_show| {
-            let output = ctx.run_ui(
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
                     events,
@@ -1355,7 +1356,7 @@ mod tests {
         let frame = |active: &EditorDocument, enabled: bool, events: Vec<Event>| {
             let mut actions = Vec::new();
             let mut update = None;
-            let output = context.run_ui(
+            let output = context.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
                     events,
@@ -1491,7 +1492,7 @@ mod tests {
                     .get_mut(&ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                context.run_ui(raw, |ui| {
+                context.run_headless_ui(raw, |ui| {
                     let _ = studio.virtual_document(ui, area, &doc, active, &mut Vec::new());
                 })
             };
@@ -1569,7 +1570,7 @@ mod tests {
         let frame = |workspace: &mut _, document: &mut EditorDocument, time, active, events| {
             let mut actions = Vec::new();
             let mut update = None;
-            let output = ctx.run_ui(
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(area),
                     focused: true,
@@ -1742,7 +1743,7 @@ mod tests {
         let frame = |active: &EditorDocument, events: Vec<Event>| {
             let mut actions = Vec::new();
             let mut response = None;
-            let output = context.run_ui(
+            let output = context.run_headless_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 500.))),
                     events,
@@ -1917,7 +1918,7 @@ mod tests {
         let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
             let mut actions = Vec::new();
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         events,
@@ -2083,7 +2084,7 @@ mod tests {
                     .get_mut(&ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                let output = context.run_ui(input, |ui| {
+                let output = context.run_headless_ui(input, |ui| {
                     let _ = studio.editor(ui, rect, &model, &mut actions);
                 });
                 (output, actions)

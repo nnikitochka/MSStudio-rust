@@ -189,6 +189,7 @@ pub(super) fn ambiguous(events: &[Event]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, Id, Modifiers, RawInput, Rect, Sense, pos2, vec2};
     use msstudio::terminal::{CellView, Flags, Mode, RGB, Sessions};
 
@@ -248,7 +249,7 @@ mod tests {
         };
         // Establish actual egui hit geometry, then press in the same widget.
         for events in [vec![], vec![event(true, true)]] {
-            let _ = ctx.run_ui(
+            let _ = ctx.run_headless_ui(
                 RawInput {
                     events,
                     ..Default::default()
@@ -269,7 +270,7 @@ mod tests {
                 },
             );
         }
-        let _ = ctx.run_ui(input(event(false, true)), |ui| {
+        let _ = ctx.run_headless_ui(input(event(false, true)), |ui| {
             let response = ui.interact(grid.rect, Id::unique("test-link"), Sense::click_and_drag());
             // The caller cancels even in a keyboard-only frame, without
             // invoking the pointer reducer. A later release cannot open.

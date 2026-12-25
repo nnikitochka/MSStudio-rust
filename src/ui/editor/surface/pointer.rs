@@ -453,6 +453,7 @@ fn extend(anchor: &Range<usize>, current: &Range<usize>) -> EditorInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
@@ -491,7 +492,7 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(1.25);
-        ctx.run_ui(input, |ui| {
+        ctx.run_headless_ui(input, |ui| {
             for (file, source) in [
                 ("a.yml", "cooldown: -12\n"),
                 ("a.toml", "cooldown = -12\n"),
@@ -554,7 +555,7 @@ mod tests {
     fn number_boundaries_and_stale_highlights_match_plain_hit_testing() {
         let ctx = Context::default();
         let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let word_at = |document: &PreviewText, at: usize, fraction: f32| {
                 let index = document.line_index(at);
                 let visual = VisualLine::layout(
@@ -619,7 +620,7 @@ mod tests {
     fn double_click_after_line_selects_last_token_without_moving_single_click() {
         let ctx = Context::default();
         let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             for (file, source, index, expected) in [
                 ("a.yml", "n: -1\r\nnext: word\r\n", 0, "-1"),
                 ("a.toml", "n = -12.5e-2", 0, "-12.5e-2"),
@@ -677,7 +678,7 @@ mod tests {
     fn line_end_selection_requires_the_real_end_and_current_syntax() {
         let ctx = Context::default();
         let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let stale = PreviewText::for_path("n: -1\n".into(), Path::new("a.yml"))
                 .projected_for_test("n: -2\n".into());
             assert!(stale.analysis().is_none());

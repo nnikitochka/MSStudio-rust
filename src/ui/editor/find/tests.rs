@@ -1,4 +1,5 @@
 use crate::ui::editor::test_fixture;
+use crate::ui::test_support::HeadlessContextExt;
 use eframe::egui::{FullOutput, Modifiers, PointerButton, RawInput, Shape, pos2};
 use msstudio::editor_engine::Selection;
 
@@ -55,7 +56,7 @@ impl Harness {
         events.insert(0, Event::ModifiersChanged(modifiers));
         let mut result = None;
         let mut actions = Vec::new();
-        self.context.run_ui(
+        self.context.run_headless_ui(
             RawInput {
                 screen_rect: Some(area),
                 events,
@@ -570,7 +571,7 @@ fn log_uses_shared_find_only_open_and_close_without_replace() {
     let widget = log_widget(77);
     let frame = |events: Vec<Event>, mods: Modifiers| {
         let mut mark_count = 0;
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(AREA),
                 events: std::iter::once(Event::ModifiersChanged(mods))

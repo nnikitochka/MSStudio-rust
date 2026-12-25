@@ -396,6 +396,7 @@ fn paint_image(painter: &Painter, texture: &TextureHandle, image: Rect, transpar
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn active_image_consumes_only_ctrl_wheel_and_reuses_gpu_texture() {
@@ -440,7 +441,7 @@ mod tests {
             }
             let mut remains = false;
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 500.))),
                         events,
@@ -534,7 +535,7 @@ mod tests {
         let body = Rect::from_min_size(pos2(0., 0.), vec2(500., 400.));
         let frame = |studio: &mut Studio, model: Option<&EditorImage>, first_open, disabled| {
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(body),
                         ..Default::default()
