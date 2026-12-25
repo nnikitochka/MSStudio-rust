@@ -408,75 +408,12 @@ impl Studio {
             actions.push(model.select_action);
         }
         response.context_menu(|ui| {
-            // New UI PopupMenu.Selection: 28px row, 7px outer horizontal
-            // inset, 6px item inset and 1px outer vertical inset.
-            ui.spacing_mut().item_spacing = vec2(0., 0.);
-            ui.spacing_mut().interact_size.y = metrics::POPUP_MENU_ROW_HEIGHT;
-            ui.spacing_mut().button_padding = vec2(
-                metrics::POPUP_MENU_ITEM_INSET_X,
-                metrics::POPUP_MENU_OUTER_INSET_Y,
-            );
-            let menu_width = model
-                .context
-                .iter()
-                .map(|command| self.localization.text(command.label))
-                .map(|label| {
-                    ui.painter()
-                        .layout_no_wrap(
-                            label.to_owned(),
-                            eframe::egui::FontId::proportional(metrics::BODY_SIZE),
-                            color(self.palette.primary),
-                        )
-                        .size()
-                        .x
-                })
-                .fold(0_f32, f32::max)
-                + 2. * (metrics::POPUP_MENU_OUTER_INSET_X + metrics::POPUP_MENU_ITEM_INSET_X)
-                + 18.; // shared IntelliJ menu gutter/arrow column
-            ui.set_min_width(menu_width);
-            ui.set_min_height(metrics::POPUP_MENU_OUTER_INSET_Y * 2.);
             for command in &model.context {
                 if command.separator_before {
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), metrics::POPUP_MENU_SEPARATOR_HEIGHT),
-                        eframe::egui::Sense::hover(),
-                    );
-                    ui.painter().hline(
-                        rect.x_range()
-                            .shrink(metrics::POPUP_MENU_SEPARATOR_EDGE_INSET_X),
-                        rect.center().y,
-                        eframe::egui::Stroke::new(1., color(self.palette.outline)),
-                    );
+                    ui.separator();
                 }
                 if command.submenu {
-                    let label = self.localization.text(command.label);
-                    ui.menu_button(label, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(0., 0.);
-                        ui.spacing_mut().interact_size.y = metrics::POPUP_MENU_ROW_HEIGHT;
-                        ui.spacing_mut().button_padding = vec2(
-                            metrics::POPUP_MENU_ITEM_INSET_X,
-                            metrics::POPUP_MENU_OUTER_INSET_Y,
-                        );
-                        let submenu_width = [
-                            self.localization.text(Key::TreeRevealInFileManager),
-                            self.localization.text(Key::TreeOpenAssociatedApplication),
-                        ]
-                        .into_iter()
-                        .map(|label| {
-                            ui.painter()
-                                .layout_no_wrap(
-                                    label.to_owned(),
-                                    eframe::egui::FontId::proportional(metrics::BODY_SIZE),
-                                    color(self.palette.primary),
-                                )
-                                .size()
-                                .x
-                        })
-                        .fold(0_f32, f32::max)
-                            + 2. * (metrics::POPUP_MENU_OUTER_INSET_X
-                                + metrics::POPUP_MENU_ITEM_INSET_X)
-                            + 18.;
-                        ui.set_min_width(submenu_width);
+                    ui.menu_button(self.localization.text(command.label), |ui| {
                         let Action::OpenFileExternally(file, _) = command.action else {
                             return;
                         };
@@ -490,18 +427,19 @@ impl Studio {
                                 ExternalOpenTarget::AssociatedApplication,
                             ),
                         ] {
-                            if popup_menu_item(ui, self.localization.text(key), self.palette) {
+                            if ui.button(self.localization.text(key)).clicked() {
                                 actions.push(Action::OpenFileExternally(file, target));
                                 ui.close();
                             }
                         }
                     });
-                } else if popup_menu_item_enabled(
-                    ui,
-                    self.localization.text(command.label),
-                    command.enabled,
-                    self.palette,
-                ) {
+                } else if ui
+                    .add_enabled(
+                        command.enabled,
+                        eframe::egui::Button::new(self.localization.text(command.label)),
+                    )
+                    .clicked()
+                {
                     actions.push(command.action);
                     ui.close();
                     break;
@@ -509,44 +447,6 @@ impl Studio {
             }
         });
     }
-}
-
-fn popup_menu_item(ui: &mut Ui, label: &str, palette: &Palette) -> bool {
-    popup_menu_item_enabled(ui, label, true, palette)
-}
-
-fn popup_menu_item_enabled(ui: &mut Ui, label: &str, enabled: bool, palette: &Palette) -> bool {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(width, metrics::POPUP_MENU_ROW_HEIGHT),
-        eframe::egui::Sense::click(),
-    );
-    if response.hovered() && enabled {
-        ui.painter().rect_filled(
-            rect.shrink2(vec2(
-                metrics::POPUP_MENU_OUTER_INSET_X,
-                metrics::POPUP_MENU_OUTER_INSET_Y,
-            )),
-            metrics::POPUP_MENU_SELECTION_RADIUS,
-            color(palette.hover),
-        );
-    }
-    let text_color = if enabled {
-        color(palette.primary)
-    } else {
-        color(palette.muted)
-    };
-    ui.painter().text(
-        pos2(
-            rect.left() + metrics::POPUP_MENU_OUTER_INSET_X + metrics::POPUP_MENU_ITEM_INSET_X,
-            rect.center().y,
-        ),
-        eframe::egui::Align2::LEFT_CENTER,
-        label,
-        eframe::egui::FontId::proportional(metrics::BODY_SIZE),
-        text_color,
-    );
-    enabled && response.clicked()
 }
 
 pub(super) fn file_icon(

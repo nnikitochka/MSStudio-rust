@@ -852,6 +852,15 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     context: vec![
                         ContextCommand::new(Key::TreeOpen, Action::ActivateTreeNode(node_id)),
                         ContextCommand::new(
+                            Key::TreeOpenIn,
+                            Action::OpenFileExternally(
+                                *id,
+                                ExternalOpenTarget::AssociatedApplication,
+                            ),
+                        )
+                        .separator()
+                        .submenu(),
+                        ContextCommand::new(
                             Key::TreeCopyName,
                             Action::CopyFilePath(*id, FilePathKind::Name),
                         )
@@ -864,15 +873,6 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                             Key::TreeCopyAbsolutePath,
                             Action::CopyFilePath(*id, FilePathKind::Absolute),
                         ),
-                        ContextCommand::new(
-                            Key::TreeOpenIn,
-                            Action::OpenFileExternally(
-                                *id,
-                                ExternalOpenTarget::AssociatedApplication,
-                            ),
-                        )
-                        .separator()
-                        .submenu(),
                     ],
                 });
             }

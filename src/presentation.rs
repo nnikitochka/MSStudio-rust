@@ -815,25 +815,25 @@ mod tests {
         assert_eq!(row.context.len(), 5);
         assert_eq!(row.context[0].action, Action::ActivateTreeNode(row.id));
         assert!(!row.context[0].separator_before);
-        assert_eq!(
-            row.context[1].action,
-            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
-        );
+        assert!(matches!(
+            row.context[1].label,
+            crate::localization::Key::TreeOpenIn
+        ));
+        assert!(row.context[1].submenu);
         assert!(row.context[1].separator_before);
         assert_eq!(
             row.context[2].action,
+            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
+        );
+        assert!(row.context[2].separator_before);
+        assert_eq!(
+            row.context[3].action,
             Action::CopyFilePath(FileId::Commands, FilePathKind::Relative)
         );
         assert_eq!(
-            row.context[3].action,
+            row.context[4].action,
             Action::CopyFilePath(FileId::Commands, FilePathKind::Absolute)
         );
-        assert!(matches!(
-            row.context[4].label,
-            crate::localization::Key::TreeOpenIn
-        ));
-        assert!(row.context[4].submenu);
-        assert!(row.context[4].separator_before);
     }
 
     #[test]
