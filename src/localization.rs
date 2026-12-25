@@ -117,6 +117,13 @@ keys! {
     ImageDecodeFailed => "editor.image.error.decode_failed",
     ImageTextureLimit => "editor.image.error.texture_limit",
     ProjectIoError => "projects.error.io",
+    ProjectOpeningExternal => "projects.external.opening",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ProjectExternalOpenedParent => "projects.external.opened_parent",
+    ProjectExternalFileUnavailable => "projects.external.file_unavailable",
+    ProjectExternalHandlerUnavailable => "projects.external.handler_unavailable",
+    ProjectExternalHandlerFailed => "projects.external.handler_failed",
+    ProjectPathNotUnicode => "projects.external.path_not_unicode",
     ProjectTitle => "workspace.project_tree.title",
     ProjectToggle => "workspace.project_tree.toggle",
     ProjectHide => "workspace.project_tree.hide",

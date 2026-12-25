@@ -199,6 +199,20 @@ impl Project {
         )
     }
 
+    /// Перед передачей имени системному обработчику проверяем заново весь
+    /// путь от зарегистрированного корня, не читая содержимое файла.
+    ///
+    /// Проверка и последующее открытие пути другим процессом не атомарны.
+    pub fn external_file_path(&self, id: &ProjectFileId) -> Result<PathBuf, ProjectError> {
+        let root = self.root(&id.root_id)?;
+        let relative = id.relative_path();
+        if !safe_open::valid_relative_path(relative) {
+            return Err(ProjectError::InvalidFilePath);
+        }
+        safe_open::open_regular_file(root.path(), relative)?;
+        Ok(root.path().join(relative))
+    }
+
     fn root(&self, id: &ServerRootId) -> Result<&ServerRoot, ProjectError> {
         self.roots
             .iter()

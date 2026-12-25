@@ -18,7 +18,8 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
-    ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+    ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ProjectAction, ProjectCompletion,
+    ProjectManagerModel, ProjectOperation,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -178,7 +179,7 @@ pub(crate) enum Effect {
     Window(WindowAction),
     Project(ProjectOperation),
     Clipboard(String),
-    OpenExternal(std::path::PathBuf, ExternalOpenTarget),
+    OpenExternal(ExternalOpenRequest),
 }
 
 pub(crate) struct Presentation {
@@ -682,53 +683,9 @@ impl Presentation {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed
             }
-            Action::CopyFilePath(file, kind) => {
-                let Some(meta) = self.workspace.file(file) else {
-                    return Effect::None;
-                };
-                let Some(source) = meta.source.as_ref() else {
-                    return Effect::None;
-                };
-                let value = match kind {
-                    FilePathKind::Name => Some(meta.name.to_string()),
-                    FilePathKind::Relative => {
-                        Some(source.relative_path().to_string_lossy().into_owned())
-                    }
-                    FilePathKind::Absolute => self
-                        .projects
-                        .active_project()
-                        .and_then(|project| {
-                            project
-                                .roots()
-                                .iter()
-                                .find(|root| root.id() == source.root_id())
-                        })
-                        .map(|root| {
-                            root.path()
-                                .join(source.relative_path())
-                                .to_string_lossy()
-                                .into_owned()
-                        }),
-                };
-                return value.map_or(Effect::None, Effect::Clipboard);
-            }
+            Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
             Action::OpenFileExternally(file, target) => {
-                let Some(source) = self
-                    .workspace
-                    .file(file)
-                    .and_then(|meta| meta.source.as_ref())
-                else {
-                    return Effect::None;
-                };
-                let Some(root) = self.projects.active_project().and_then(|project| {
-                    project
-                        .roots()
-                        .iter()
-                        .find(|root| root.id() == source.root_id())
-                }) else {
-                    return Effect::None;
-                };
-                return Effect::OpenExternal(root.path().join(source.relative_path()), target);
+                return self.request_external_open(file, target);
             }
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
@@ -812,28 +769,43 @@ mod tests {
             .find(|row| matches!(row.id, TreeId::File(FileId::Commands)))
             .unwrap();
 
-        assert_eq!(row.context.len(), 5);
-        assert_eq!(row.context[0].action, Action::ActivateTreeNode(row.id));
-        assert!(!row.context[0].separator_before);
-        assert!(matches!(
-            row.context[1].label,
-            crate::localization::Key::TreeOpenIn
-        ));
-        assert!(row.context[1].submenu);
-        assert!(row.context[1].separator_before);
+        let menu = project_row_menu(&state, &row);
+        let [
+            ProjectMenuEntry::Command(open),
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Submenu {
+                label,
+                enabled,
+                children,
+            },
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(name),
+            ProjectMenuEntry::Command(relative),
+            ProjectMenuEntry::Command(absolute),
+        ] = menu.as_slice()
+        else {
+            panic!("unexpected tree menu");
+        };
+        assert_eq!(open.action, Action::ActivateTreeNode(row.id));
+        assert!(open.enabled);
+        assert!(matches!(label, crate::localization::Key::TreeOpenIn));
+        assert!(!enabled); // synthetic demo rows have no registered path
         assert_eq!(
-            row.context[2].action,
-            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
-        );
-        assert!(row.context[2].separator_before);
-        assert_eq!(
-            row.context[3].action,
-            Action::CopyFilePath(FileId::Commands, FilePathKind::Relative)
+            children[0].action,
+            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
         );
         assert_eq!(
-            row.context[4].action,
-            Action::CopyFilePath(FileId::Commands, FilePathKind::Absolute)
+            children[1].action,
+            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
         );
+        for (command, kind) in [
+            (name, FilePathKind::Name),
+            (relative, FilePathKind::Relative),
+            (absolute, FilePathKind::Absolute),
+        ] {
+            assert_eq!(command.action, Action::CopyFilePath(FileId::Commands, kind));
+            assert!(!command.enabled);
+        }
     }
 
     #[test]

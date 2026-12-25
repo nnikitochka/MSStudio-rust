@@ -15,7 +15,29 @@ use crate::{
     workspace::{FileId, LoadedFile, Workspace},
 };
 
-use super::{Effect, FocusTarget, PanelId, Presentation};
+use super::{Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
+
+/// Внешний запуск не занимает очередь открытия проекта и автосохранения.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ExternalOpenRequest {
+    pub project: ProjectId,
+    pub source: ProjectFileId,
+    pub target: ExternalOpenTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExternalOpenOutcome {
+    Opened,
+    #[cfg(target_os = "linux")]
+    OpenedParent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExternalOpenError {
+    FileUnavailable,
+    HandlerUnavailable,
+    HandlerFailed,
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ProjectOperation {
@@ -85,6 +107,8 @@ pub(super) struct Projects {
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
+    opening_external: Option<ProjectId>,
+    external_notice: Option<(ProjectId, Key)>,
     pub(super) notice: Option<Key>,
 }
 
@@ -155,6 +179,13 @@ impl Presentation {
             .busy
             .map(|key| (key, false))
             .or_else(|| session.notice.map(|key| (key, true)))
+            .or_else(|| self.external_notice().map(|key| (key, true)))
+            .or_else(|| {
+                session
+                    .opening_external
+                    .is_some_and(|id| self.workspace.project_id() == Some(id))
+                    .then_some((Key::ProjectOpeningExternal, false))
+            })
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
@@ -162,6 +193,96 @@ impl Presentation {
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
+    }
+
+    pub(super) fn registered_file(
+        &self,
+        id: FileId,
+    ) -> Option<(&Project, &ServerRoot, &ProjectFileId)> {
+        let project = self.projects.active_project()?;
+        let source = self.workspace.file(id)?.source.as_ref()?;
+        let root = project
+            .roots()
+            .iter()
+            .find(|root| root.id() == source.root_id())?;
+        Some((project, root, source))
+    }
+
+    pub(super) fn copy_project_file_path(&mut self, file: FileId, kind: FilePathKind) -> Effect {
+        let Some((_, root, source)) = self.registered_file(file) else {
+            return Effect::None;
+        };
+        let relative = source.relative_path();
+        let absolute;
+        let path = match kind {
+            FilePathKind::Name => relative.file_name(),
+            FilePathKind::Relative => Some(relative.as_os_str()),
+            FilePathKind::Absolute => {
+                absolute = root.path().join(relative);
+                Some(absolute.as_os_str())
+            }
+        };
+        let Some(path) = path.and_then(std::ffi::OsStr::to_str) else {
+            self.projects.notice = Some(Key::ProjectPathNotUnicode);
+            return Effect::Changed;
+        };
+        Effect::Clipboard(path.to_owned())
+    }
+
+    pub(super) fn external_open_available(&self) -> bool {
+        cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) && !self.project_is_modal()
+            && self.projects.opening_external.is_none()
+    }
+
+    pub(super) fn request_external_open(
+        &mut self,
+        file: FileId,
+        target: ExternalOpenTarget,
+    ) -> Effect {
+        if !self.external_open_available() {
+            return Effect::None;
+        }
+        let Some((project, _, source)) = self.registered_file(file) else {
+            return Effect::None;
+        };
+        let request = ExternalOpenRequest {
+            project: project.id(),
+            source: source.clone(),
+            target,
+        };
+        self.projects.opening_external = Some(request.project);
+        self.projects.external_notice = None;
+        Effect::OpenExternal(request)
+    }
+
+    pub(crate) fn complete_external_open(
+        &mut self,
+        result: Result<ExternalOpenOutcome, ExternalOpenError>,
+    ) {
+        let Some(project) = self.projects.opening_external.take() else {
+            return;
+        };
+        if self.workspace.project_id() != Some(project) {
+            return;
+        }
+        let notice = match result {
+            Ok(ExternalOpenOutcome::Opened) => return,
+            #[cfg(target_os = "linux")]
+            Ok(ExternalOpenOutcome::OpenedParent) => Key::ProjectExternalOpenedParent,
+            Err(ExternalOpenError::FileUnavailable) => Key::ProjectExternalFileUnavailable,
+            Err(ExternalOpenError::HandlerUnavailable) => Key::ProjectExternalHandlerUnavailable,
+            Err(ExternalOpenError::HandlerFailed) => Key::ProjectExternalHandlerFailed,
+        };
+        self.projects.external_notice = Some((project, notice));
+    }
+
+    fn external_notice(&self) -> Option<Key> {
+        let (project, key) = self.projects.external_notice?;
+        (self.workspace.project_id() == Some(project)).then_some(key)
     }
 
     pub(crate) fn open_project_manager(&mut self) -> Effect {
@@ -199,6 +320,9 @@ impl Presentation {
 
     pub(super) fn dismiss_project_notice(&mut self) -> Effect {
         if self.projects.notice.take().is_some() {
+            Effect::Changed
+        } else if self.external_notice().is_some() {
+            self.projects.external_notice = None;
             Effect::Changed
         } else {
             Effect::None

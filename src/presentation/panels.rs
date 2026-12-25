@@ -130,8 +130,6 @@ pub(crate) struct ContextCommand {
     pub label: Key,
     pub action: Action,
     pub enabled: bool,
-    pub separator_before: bool,
-    pub submenu: bool,
 }
 
 impl ContextCommand {
@@ -140,26 +138,61 @@ impl ContextCommand {
             label,
             action,
             enabled: true,
-            separator_before: false,
-            submenu: false,
-        }
-    }
-    fn enabled(self, enabled: bool) -> Self {
-        Self { enabled, ..self }
-    }
-    fn separator(self) -> Self {
-        Self {
-            separator_before: true,
-            ..self
         }
     }
 
-    fn submenu(self) -> Self {
-        Self {
-            submenu: true,
-            ..self
-        }
+    fn enabled(self, enabled: bool) -> Self {
+        Self { enabled, ..self }
     }
+}
+
+pub(crate) enum ProjectMenuEntry {
+    Command(ContextCommand),
+    Separator,
+    Submenu {
+        label: Key,
+        enabled: bool,
+        children: [ContextCommand; 2],
+    },
+}
+
+/// Меню собирается только при отображении popup, а не для каждой строки дерева.
+pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMenuEntry> {
+    use ProjectMenuEntry::{Command, Separator, Submenu};
+    let TreeId::File(id) = row.id else {
+        return row.disclosure_label().map_or_else(Vec::new, |label| {
+            vec![Command(ContextCommand::new(label, row.activate_action))]
+        });
+    };
+    let has_source = state.registered_file(id).is_some();
+    let can_open_externally = has_source && state.external_open_available();
+    let copy = |key, kind| {
+        Command(ContextCommand::new(key, Action::CopyFilePath(id, kind)).enabled(has_source))
+    };
+    vec![
+        Command(
+            ContextCommand::new(Key::TreeOpen, row.activate_action).enabled(!state.project_busy()),
+        ),
+        Separator,
+        Submenu {
+            label: Key::TreeOpenIn,
+            enabled: can_open_externally,
+            children: [
+                ContextCommand::new(
+                    Key::TreeRevealInFileManager,
+                    Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
+                ),
+                ContextCommand::new(
+                    Key::TreeOpenAssociatedApplication,
+                    Action::OpenFileExternally(id, ExternalOpenTarget::AssociatedApplication),
+                ),
+            ],
+        },
+        Separator,
+        copy(Key::TreeCopyName, FilePathKind::Name),
+        copy(Key::TreeCopyRelativePath, FilePathKind::Relative),
+        copy(Key::TreeCopyAbsolutePath, FilePathKind::Absolute),
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -177,7 +210,23 @@ pub(crate) struct ProjectRow {
     pub select_action: Action,
     pub activate_action: Action,
     pub disclosure_action: Option<Action>,
-    pub context: Vec<ContextCommand>,
+}
+
+impl ProjectRow {
+    pub(crate) fn has_context_menu(&self) -> bool {
+        matches!(self.id, TreeId::File(_)) || self.disclosure_action.is_some()
+    }
+
+    pub(crate) fn disclosure_label(&self) -> Option<Key> {
+        self.disclosure_action?;
+        match self.item {
+            TreeItem::Folder { expanded: true, .. } => Some(Key::TreeCollapse),
+            TreeItem::Folder {
+                expanded: false, ..
+            } => Some(Key::TreeExpand),
+            TreeItem::File(_) => None,
+        }
+    }
 }
 
 pub(crate) struct ProjectModel {
@@ -822,14 +871,6 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: (!children.is_empty()).then_some(Action::ToggleFolder(*id)),
-                    context: vec![ContextCommand::new(
-                        if expanded {
-                            Key::TreeCollapse
-                        } else {
-                            Key::TreeExpand
-                        },
-                        Action::ActivateTreeNode(node_id),
-                    )],
                 });
                 if expanded {
                     collect_rows(workspace, children, depth + 1, rows);
@@ -849,31 +890,6 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: None,
-                    context: vec![
-                        ContextCommand::new(Key::TreeOpen, Action::ActivateTreeNode(node_id)),
-                        ContextCommand::new(
-                            Key::TreeOpenIn,
-                            Action::OpenFileExternally(
-                                *id,
-                                ExternalOpenTarget::AssociatedApplication,
-                            ),
-                        )
-                        .separator()
-                        .submenu(),
-                        ContextCommand::new(
-                            Key::TreeCopyName,
-                            Action::CopyFilePath(*id, FilePathKind::Name),
-                        )
-                        .separator(),
-                        ContextCommand::new(
-                            Key::TreeCopyRelativePath,
-                            Action::CopyFilePath(*id, FilePathKind::Relative),
-                        ),
-                        ContextCommand::new(
-                            Key::TreeCopyAbsolutePath,
-                            Action::CopyFilePath(*id, FilePathKind::Absolute),
-                        ),
-                    ],
                 });
             }
         }

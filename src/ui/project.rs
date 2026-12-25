@@ -6,8 +6,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    localization::Key,
-    presentation::{Action, ExternalOpenTarget, FileKind, ProjectModel, ProjectRow, TreeItem},
+    presentation::{
+        Action, ContextCommand, FileKind, ProjectMenuEntry, ProjectModel, ProjectRow, TreeItem,
+        project_row_menu,
+    },
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
 };
@@ -346,19 +348,23 @@ impl Studio {
             model.disclosure_action.is_some(),
             label_width,
         );
-        let disclosure = model.disclosure_action.map(|action| {
-            let rect = geometry.disclosure;
-            (
-                action,
-                rect,
-                interactive(
-                    ui,
-                    ("tree-disclosure", model.id),
-                    rect,
-                    self.localization.text(model.context[0].label),
-                ),
-            )
-        });
+        let disclosure =
+            model
+                .disclosure_action
+                .zip(model.disclosure_label())
+                .map(|(action, label)| {
+                    let rect = geometry.disclosure;
+                    (
+                        action,
+                        rect,
+                        interactive(
+                            ui,
+                            ("tree-disclosure", model.id),
+                            rect,
+                            self.localization.text(label),
+                        ),
+                    )
+                });
         // Нажатие стрелки и нажатие строки — непересекающиеся области ввода.
         let select_rect = disclosure
             .as_ref()
@@ -407,45 +413,66 @@ impl Studio {
         } else if response.clicked() || response.secondary_clicked() {
             actions.push(model.select_action);
         }
+        if !model.has_context_menu() {
+            return;
+        }
         response.context_menu(|ui| {
-            for command in &model.context {
-                if command.separator_before {
-                    ui.separator();
-                }
-                if command.submenu {
-                    ui.menu_button(self.localization.text(command.label), |ui| {
-                        let Action::OpenFileExternally(file, _) = command.action else {
-                            return;
-                        };
-                        for (key, target) in [
-                            (
-                                Key::TreeRevealInFileManager,
-                                ExternalOpenTarget::FileManager,
-                            ),
-                            (
-                                Key::TreeOpenAssociatedApplication,
-                                ExternalOpenTarget::AssociatedApplication,
-                            ),
-                        ] {
-                            if ui.button(self.localization.text(key)).clicked() {
-                                actions.push(Action::OpenFileExternally(file, target));
-                                ui.close();
-                            }
+            for entry in project_row_menu(&self.presentation, model) {
+                match entry {
+                    ProjectMenuEntry::Separator => {
+                        ui.separator();
+                    }
+                    ProjectMenuEntry::Submenu {
+                        label,
+                        enabled,
+                        children,
+                    } => {
+                        let label = self.localization.text(label);
+                        if enabled {
+                            ui.menu_button(label, |ui| {
+                                for command in children {
+                                    if self.project_menu_command(ui, command, actions) {
+                                        break;
+                                    }
+                                }
+                            });
+                        } else {
+                            use eframe::egui::{Button, containers::menu::SubMenuButton};
+                            ui.add_enabled(
+                                false,
+                                Button::new(label).right_text(SubMenuButton::arrow_atom(None)),
+                            );
                         }
-                    });
-                } else if ui
-                    .add_enabled(
-                        command.enabled,
-                        eframe::egui::Button::new(self.localization.text(command.label)),
-                    )
-                    .clicked()
-                {
-                    actions.push(command.action);
-                    ui.close();
-                    break;
+                    }
+                    ProjectMenuEntry::Command(command) => {
+                        if self.project_menu_command(ui, command, actions) {
+                            break;
+                        }
+                    }
                 }
             }
         });
+    }
+
+    fn project_menu_command(
+        &self,
+        ui: &mut Ui,
+        command: ContextCommand,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        if ui
+            .add_enabled(
+                command.enabled,
+                eframe::egui::Button::new(self.localization.text(command.label)),
+            )
+            .clicked()
+        {
+            actions.push(command.action);
+            ui.close();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -482,7 +509,6 @@ mod tests {
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
         let mut panel = studio.presentation.model().project.unwrap();
-        let command = panel.rows[0].context.clone();
         panel.epoch = 42;
         panel.rows = (0..220)
             .map(|id| ProjectRow {
@@ -494,7 +520,6 @@ mod tests {
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
-                context: command.clone(),
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
@@ -570,7 +595,6 @@ mod tests {
         let mut panel = studio.presentation.model().project.unwrap();
         let game = serde_json::from_value(serde_json::json!(1)).unwrap();
         let proxy = serde_json::from_value(serde_json::json!(2)).unwrap();
-        let command = panel.rows[0].context.clone();
         panel.epoch = 44;
         panel.rows = (0..220)
             .map(|id| ProjectRow {
@@ -582,7 +606,6 @@ mod tests {
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
-                context: command.clone(),
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
@@ -680,7 +703,6 @@ mod tests {
             let mut state = Presentation::default();
             state.dispatch(Action::ResizePanel(PanelId::Project, 2000));
             let mut panel = studio.presentation.model().project.unwrap();
-            let command = panel.rows[0].context.clone();
             panel.epoch = 46;
             panel.root = Some(serde_json::from_value(serde_json::json!(1)).unwrap());
             panel.rows = (0..100)
@@ -697,7 +719,6 @@ mod tests {
                     select_action: Action::Unavailable,
                     activate_action: Action::Unavailable,
                     disclosure_action: None,
-                    context: command.clone(),
                 })
                 .collect();
             panel.scroll = Some([if overflow { 37 } else { 0 }, 0]);
