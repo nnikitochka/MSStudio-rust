@@ -27,7 +27,7 @@ impl Presentation {
     }
 
     fn launch_core<'a>(&self, root: &'a ServerRoot) -> Result<&'a ServerCore, Key> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             return Err(Key::TerminalUnsupported);
         }
         if self.project_busy() || self.project_is_modal() {

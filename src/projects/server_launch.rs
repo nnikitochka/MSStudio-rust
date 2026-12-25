@@ -62,7 +62,7 @@ impl ServerLaunch {
         )
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches_jar(&self, file: &std::fs::File) -> bool {
         // Проверяем именно переданный открытый обычный файл, не доверяем
         // тому, что старый кэш ещё описывает содержимое пути.
