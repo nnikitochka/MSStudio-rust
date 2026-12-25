@@ -2,6 +2,9 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 /// При регистрации один раз разрешаем путь, явно выбранный пользователем.
 /// Ссылки вместо самого корня не допускаются.
 pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
@@ -10,7 +13,7 @@ pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
     if !metadata.is_dir() || is_indirect(&metadata) {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
-    let canonical = fs::canonicalize(path)?;
+    let canonical = fs::canonicalize(&path)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::MetadataExt;
@@ -19,7 +22,16 @@ pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let original = windows::PinnedDir::open(&path)?;
+        let resolved = windows::PinnedDir::open(&canonical)?;
+        if windows::file_identity(original.handle())? != windows::file_identity(resolved.handle())?
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     check_registered_root(&canonical)?;
     Ok(canonical)
 }
@@ -39,10 +51,28 @@ pub(crate) fn is_indirect(metadata: &Metadata) -> bool {
 pub(crate) fn valid_relative_path(path: &Path) -> bool {
     let mut components = path.components().peekable();
     components.peek().is_some()
-        && components.all(|component| matches!(component, Component::Normal(_)))
+        && components.all(|component| match component {
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                {
+                    windows::valid_name(name)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = name;
+                    true
+                }
+            }
+            _ => false,
+        })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
+    windows::PinnedDir::open(path).map(drop)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || is_indirect(&metadata) || fs::canonicalize(path)? != path {
@@ -118,7 +148,29 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
         }
         Err(io::Error::from(io::ErrorKind::InvalidInput))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let mut dir = windows::PinnedDir::open(root)?;
+        let mut parts = relative_path.iter().peekable();
+        while let Some(name) = parts.next() {
+            if parts.peek().is_some() {
+                dir = dir.child(name)?;
+            } else {
+                return dir.open_file(
+                    name,
+                    OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                );
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         check_registered_root(root)?;
         let mut path = root.to_path_buf();

@@ -75,7 +75,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use std::ffi::OsStr;
     use std::fs::{self, Metadata, ReadDir};
@@ -145,4 +145,61 @@ mod platform {
     }
 
     use crate::project_files::safe_open::is_indirect;
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{Entry, EntryKind};
+    use crate::project_files::safe_open::{
+        is_indirect,
+        windows::{PinnedDir, valid_name},
+    };
+    use std::{
+        ffi::OsStr,
+        fs::{self, ReadDir},
+        io,
+        path::Path,
+    };
+
+    pub(in crate::project_files) struct Directory {
+        path: PinnedDir,
+        entries: ReadDir,
+    }
+
+    impl Directory {
+        pub(in crate::project_files) fn open_root(path: &Path) -> io::Result<Self> {
+            Self::read(PinnedDir::open(path)?)
+        }
+
+        pub(in crate::project_files) fn open_registered_root(path: &Path) -> io::Result<Self> {
+            Self::open_root(path)
+        }
+
+        pub(in crate::project_files) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+            Self::read(self.path.child(name)?)
+        }
+
+        pub(in crate::project_files) fn next_entry(&mut self) -> Option<io::Result<Entry>> {
+            self.entries.next().map(|entry| {
+                let entry = entry?;
+                let name = entry.file_name();
+                let metadata = entry.metadata()?;
+                let kind = if !valid_name(&name) || is_indirect(&metadata) {
+                    EntryKind::Ignored
+                } else if metadata.is_dir() {
+                    EntryKind::Directory
+                } else if metadata.is_file() {
+                    EntryKind::File
+                } else {
+                    EntryKind::Ignored
+                };
+                Ok(Entry { name, kind })
+            })
+        }
+
+        fn read(path: PinnedDir) -> io::Result<Self> {
+            let entries = fs::read_dir(path.path())?;
+            Ok(Self { path, entries })
+        }
+    }
 }
