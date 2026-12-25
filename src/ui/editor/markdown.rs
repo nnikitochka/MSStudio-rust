@@ -858,6 +858,69 @@ pub(super) fn geometry(
 mod tests {
     use super::*;
     #[test]
+    fn markdown_extent_ends_after_last_real_wrapped_row() {
+        use super::super::viewport::{Viewport, content_height, max_scroll_y};
+        let ctx = Context::default();
+        let _studio = crate::ui::Studio::demo(
+            &ctx,
+            crate::localization::Localization::russian(),
+            false,
+            false,
+            false,
+        );
+        let mut geometry = Geometry {
+            heights: vec![0.; 60],
+            tree: vec![0.; 61],
+        };
+        // Имитируем уже измеренные строки разной высоты: обычные,
+        // заголовки и перенесённые абзацы.
+        for index in 0..geometry.count() {
+            geometry.set(index, [23., 42., 67.][index % 3]);
+        }
+        let total = geometry.total();
+        let geometry = Mutex::new(geometry);
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                vec2(580., 340.),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let rect = Rect::from_min_size(pos2(20., 25.), vec2(440., 260.));
+            let viewport = Viewport::new(ui, rect, 60, &ISLAND_DARK.editor);
+            let height = viewport.gutter.content().height();
+            let maximum = max_scroll_y(total, height);
+            let (mut child, area) =
+                viewport.scroller(ui, "test-markdown-bottom", Id::unique("md-bottom"), None);
+            let mut last = None;
+            let output = viewport.show_markdown(
+                ui,
+                &mut child,
+                area.scroll_offset(vec2(0., maximum)),
+                &geometry,
+                |content, rows| {
+                    for index in rows {
+                        let h = geometry.lock().unwrap().heights[index];
+                        let (row, _) = content.allocate_exact_size(
+                            vec2(content.available_width(), h),
+                            eframe::egui::Sense::hover(),
+                        );
+                        if index == 59 {
+                            last = Some(row.bottom());
+                        }
+                    }
+                },
+            );
+            let end = last.expect("the last wrapped row is visible");
+            assert!((output.content_size.y - content_height(total, height)).abs() <= 1.1);
+            assert!((output.state.clamped_offset().y - maximum).abs() <= 1.1);
+            assert!((output.inner_rect.bottom() - end - 110.).abs() <= 1.5);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn exact_reveal_wrapping_table_hit_and_task_undo() {
         use super::super::test_fixture::{editor, select, sync};
         use crate::{

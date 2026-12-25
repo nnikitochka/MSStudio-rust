@@ -53,6 +53,29 @@ fn with_bar_style<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui, Arc<Style>) -> R) -
     result
 }
 
+/// Real scroll extent after the last editor row. Match IDEA's default
+/// five visual line heights; retain at least one visible base row in a
+/// particularly short docked viewport.
+pub(super) fn editor_bottom_inset(viewport_height: f32) -> i8 {
+    f32::from(metrics::EDITOR_BOTTOM_INSET)
+        .min((viewport_height - metrics::EDITOR_LINE_HEIGHT).max(0.))
+        .floor() as i8
+}
+
+/// IDEA Tree preferred size: border plus one additional row, bounded by
+/// the viewport. This is empty extent, not an item or a drop target of its own.
+pub(super) fn tree_bottom_inset(viewport_height: f32, row_height: f32) -> f32 {
+    (metrics::TREE_VERTICAL_INSET + row_height).min((viewport_height - row_height).max(0.))
+}
+
+/// Generic data lists use a compact gap above the overlay scrollbar.
+pub(super) fn panel_bottom_margin() -> eframe::egui::Margin {
+    eframe::egui::Margin {
+        bottom: metrics::PANEL_BOTTOM_INSET,
+        ..eframe::egui::Margin::ZERO
+    }
+}
+
 pub(super) trait IslandScrollArea {
     fn show_island<R>(
         self,

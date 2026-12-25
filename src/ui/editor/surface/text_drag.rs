@@ -228,7 +228,7 @@ pub(super) fn route(
 
 /// Приведённые координаты scroller берём только у уже разложенного
 /// viewport; за рамками текста жест не создаёт мнимую позицию вставки.
-pub(super) fn auto_scroll(ui: &Ui, viewport: Rect, offset: eframe::egui::Vec2, full_height: f32) {
+pub(super) fn auto_scroll(ui: &Ui, viewport: Rect, offset: eframe::egui::Vec2, max_scroll_y: f32) {
     let pointer = ui.input(|input| {
         input.pointer.latest_pos().filter(|pos| {
             input.pointer.primary_down()
@@ -239,8 +239,9 @@ pub(super) fn auto_scroll(ui: &Ui, viewport: Rect, offset: eframe::egui::Vec2, f
     let Some(at) = pointer else { return };
     let clip = ui.clip_rect().intersect(viewport);
     // show_rows сохраняет ширину, но min_rect по Y охватывает только
-    // видимый фрагмент. Для вертикального диапазона берём индекс строк.
-    let extent = eframe::egui::vec2(ui.min_rect().width(), full_height);
+    // видимый фрагмент. Для вертикального диапазона используем тот же
+    // фактический максимум ScrollArea, включая физический нижний отступ.
+    let extent = eframe::egui::vec2(ui.min_rect().width(), clip.height() + max_scroll_y);
     let delta = eframe::egui::vec2(
         edge_axis(at.x, clip.left(), clip.right(), offset.x, extent.x),
         edge_axis(at.y, clip.top(), clip.bottom(), offset.y, extent.y),

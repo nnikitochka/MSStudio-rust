@@ -87,6 +87,7 @@ impl Studio {
                         );
                         let height = (ui.ctx().content_rect().height() - 300.).clamp(60., 390.);
                         let mut scroll = ScrollArea::vertical()
+                            .content_margin(super::scroll::panel_bottom_margin())
                             .id_salt("materials-list")
                             .max_height(height)
                             .min_scrolled_height(height)
