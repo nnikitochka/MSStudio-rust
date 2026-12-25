@@ -126,6 +126,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::RevealFile(_)
         | Action::CopyFilePath(_, _)
         | Action::CopyTreePath(_, _)
+        | Action::NewEntry(_, _)
+        | Action::RenameEntry(_)
         | Action::OpenTreePathPicker(_)
         | Action::ChooseTreePath(_)
         | Action::CloseTreePathPicker

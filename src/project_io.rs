@@ -26,6 +26,7 @@ use crate::{
 mod deletion;
 mod file_copy;
 mod movement;
+mod naming;
 mod undo;
 
 pub(crate) struct ProjectIo {
@@ -219,6 +220,8 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::PrepareName(task) => naming::prepare(repository, recovery, task),
+        ProjectOperation::CommitName(run) => naming::execute(repository, recovery, run),
         ProjectOperation::LoadMaterials(task) => {
             let result = repository
                 .map_err(MaterialError::Project)
@@ -688,6 +691,161 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn name_dialog_create_rename_prefix_tabs_and_collision() {
+        use crate::{
+            localization::Key,
+            presentation::{NameAction, NameModel},
+        };
+        use msstudio::projects::EntryKind;
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("server");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("other.txt"), "keep").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        fn submit(state: &mut Presentation, repo: &ProjectRepository, name: &str) {
+            state.dispatch_name(NameAction::Edit(name.into()));
+            let effect = state.dispatch_name(NameAction::Submit);
+            complete(state, repo, effect);
+        }
+        action(
+            &mut state,
+            &repo,
+            Action::NewEntry(EntryKind::Directory, None),
+        );
+        assert!(matches!(
+            state.name_model(),
+            Some(NameModel::Editing { .. })
+        ));
+        submit(&mut state, &repo, "alpha");
+        assert!(root.join("alpha").is_dir());
+        let folder = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "alpha")
+            .unwrap()
+            .id;
+        action(
+            &mut state,
+            &repo,
+            Action::NewEntry(EntryKind::File, Some(folder)),
+        );
+        submit(&mut state, &repo, "x.txt");
+        assert!(root.join("alpha/x.txt").is_file());
+        let file = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "x.txt")
+            .unwrap()
+            .id;
+        let TreeId::File(old) = file else {
+            panic!("file")
+        };
+        action(&mut state, &repo, Action::ActivateTreeNode(file));
+        assert!(state.model().editor.tabs.iter().any(|tab| tab.id == old));
+        action(&mut state, &repo, Action::RenameEntry(file));
+        submit(&mut state, &repo, "y.txt");
+        assert!(root.join("alpha/y.txt").is_file());
+        assert!(!root.join("alpha/x.txt").exists());
+        let new = state
+            .model()
+            .editor
+            .tabs
+            .iter()
+            .find(|tab| tab.name.as_ref() == "y.txt")
+            .map(|tab| tab.id)
+            .expect("retarget");
+        assert_ne!(new, old);
+        action(&mut state, &repo, Action::RenameEntry(folder));
+        submit(&mut state, &repo, "beta");
+        assert!(root.join("beta/y.txt").is_file());
+        let model = state.model();
+        let latest = model
+            .editor
+            .tabs
+            .iter()
+            .find(|tab| tab.name.as_ref() == "y.txt")
+            .expect("folder retarget")
+            .id;
+        assert_ne!(latest, new);
+        drop(model);
+        action(&mut state, &repo, Action::NewEntry(EntryKind::File, None));
+        submit(&mut state, &repo, "other.txt");
+        assert!(matches!(
+            state.name_model(),
+            Some(NameModel::Editing {
+                error: Some(Key::ProjectNameExists),
+                ..
+            })
+        ));
+        state.dispatch_name(NameAction::Cancel);
+        assert_eq!(fs::read_to_string(root.join("other.txt")).unwrap(), "keep");
+        let other = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "other.txt")
+            .unwrap()
+            .id;
+        action(&mut state, &repo, Action::ActivateTreeNode(other));
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "keep"
+        );
+        action(&mut state, &repo, Action::RenameEntry(other));
+        fs::rename(root.join("other.txt"), root.join("kept.txt")).unwrap();
+        fs::write(root.join("other.txt"), "replacement").unwrap();
+        submit(&mut state, &repo, "new.txt");
+        assert!(matches!(
+            state.name_model(),
+            Some(NameModel::Editing {
+                error: Some(Key::ProjectNameChanged),
+                ..
+            })
+        ));
+        assert!(
+            state.model().editor.document.is_none(),
+            "must not retain old clean preview"
+        );
+        state.dispatch_name(NameAction::Cancel);
+        let effect = state.request_active_deferred();
+        complete(&mut state, &repo, effect);
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "replacement"
+        );
+        assert_eq!(fs::read_to_string(root.join("kept.txt")).unwrap(), "keep");
+        assert!(!root.join("new.txt").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
         use crate::{
             localization::Key,
@@ -716,10 +874,18 @@ mod tests {
             };
             let menu = project_row_menu(&state, row);
             let [
+                ProjectMenuEntry::Submenu {
+                    children: new_items,
+                    enabled: true,
+                    ..
+                },
+                ProjectMenuEntry::Separator,
                 ProjectMenuEntry::Command(copy_file),
                 ProjectMenuEntry::Command(path),
                 ProjectMenuEntry::Command(paste_file),
                 ProjectMenuEntry::Command(open),
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(rename),
                 ProjectMenuEntry::Separator,
                 ProjectMenuEntry::Command(delete),
                 ProjectMenuEntry::Separator,
@@ -732,6 +898,16 @@ mod tests {
             else {
                 panic!("IDEA order");
             };
+            assert_eq!(
+                new_items[0].action,
+                Action::NewEntry(msstudio::projects::EntryKind::File, Some(row.id))
+            );
+            assert_eq!(
+                new_items[1].action,
+                Action::NewEntry(msstudio::projects::EntryKind::Directory, Some(row.id))
+            );
+            assert_eq!(rename.action, Action::RenameEntry(row.id));
+            assert_eq!(rename.shortcut, Some("Shift+F6"));
             assert!(delete.enabled && matches!(delete.action, Action::PrepareDelete(_)));
             assert_eq!(delete.shortcut, Some("Delete"));
             assert!(copy_file.enabled && matches!(copy_file.action, Action::CopyTreeFile(_)));
@@ -778,7 +954,7 @@ mod tests {
                     Some((Key::ProjectOpeningExternal, false))
                 ));
                 assert!(matches!(
-                    project_row_menu(&state, row).get(7),
+                    project_row_menu(&state, row).get(11),
                     Some(ProjectMenuEntry::Submenu { enabled: false, .. })
                 ));
                 let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
@@ -4014,9 +4190,7 @@ mod tests {
     fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         use crate::{
             localization::Key,
-            presentation::{
-                FilePathKind, ProjectMenuEntry, project_root_paste_menu, project_row_menu,
-            },
+            presentation::{FilePathKind, ProjectMenuEntry, project_root_menu, project_row_menu},
         };
         let sandbox = Sandbox::new();
         let game = sandbox.0.join("game");
@@ -4061,12 +4235,17 @@ mod tests {
         ));
         let commands = project_row_menu(&state, empty);
         let [
+            ProjectMenuEntry::Submenu { .. },
+            ProjectMenuEntry::Separator,
             ProjectMenuEntry::Command(path),
             ProjectMenuEntry::Command(folder_paste),
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(rename),
         ] = commands.as_slice()
         else {
             panic!("empty folder menu")
         };
+        assert_eq!(rename.action, Action::RenameEntry(empty.id));
         assert_eq!(path.action, Action::OpenTreePathPicker(empty.id));
         assert_eq!(folder_paste.action, Action::PasteTreeFile(Some(empty.id)));
         assert_eq!(state.dispatch(path.action), Effect::Changed);
@@ -4103,7 +4282,15 @@ mod tests {
         );
         action(&mut state, &repo, Action::SelectRoot(proxy_id));
         action(&mut state, &repo, Action::SelectTreeRoot);
-        let paste = project_root_paste_menu(&state).unwrap();
+        let root_menu = project_root_menu(&state).unwrap();
+        let [
+            ProjectMenuEntry::Submenu { .. },
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(paste),
+        ] = root_menu.as_slice()
+        else {
+            panic!("root targets")
+        };
         assert!(paste.enabled);
         assert_eq!(paste.action, Action::PasteTreeFile(None));
         action(&mut state, &repo, paste.action);

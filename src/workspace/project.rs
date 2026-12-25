@@ -47,10 +47,21 @@ impl Workspace {
         &self,
         source: &ProjectFileId,
     ) -> Option<Vec<ProjectFileId>> {
+        self.file_alias_candidates_for(source, None)
+    }
+
+    pub(crate) fn file_alias_candidates_for(
+        &self,
+        source: &ProjectFileId,
+        destination: Option<&ProjectFileId>,
+    ) -> Option<Vec<ProjectFileId>> {
         let mut candidates = HashSet::new();
         for meta in self.files.values() {
             if let Some(candidate) = meta.source.as_ref()
-                && candidate.relative_path().file_name() == source.relative_path().file_name()
+                && (candidate.relative_path().file_name() == source.relative_path().file_name()
+                    || destination.is_some_and(|dest| {
+                        candidate.relative_path().file_name() == dest.relative_path().file_name()
+                    }))
             {
                 candidates.insert(candidate.clone());
                 if candidates.len() > msstudio::projects::MAX_DELETE_ALIAS_CANDIDATES {
@@ -59,6 +70,51 @@ impl Workspace {
             }
         }
         Some(candidates.into_iter().collect())
+    }
+
+    /// Возможные алиасы префиксов старого/нового имени, в том числе
+    /// известный retained-файл под отсутствующей папкой назначения.
+    pub(crate) fn name_prefix_candidates(
+        &self,
+        old: Option<&std::ffi::OsStr>,
+        new: &std::ffi::OsStr,
+    ) -> Option<Vec<ProjectFileId>> {
+        let mut candidates = HashSet::new();
+        for source in self
+            .files
+            .values()
+            .filter_map(|meta| meta.source.as_ref())
+            .chain(self.folders.values())
+        {
+            for path in source.relative_path().ancestors() {
+                if path
+                    .file_name()
+                    .is_some_and(|name| Some(name) == old || name == new)
+                {
+                    candidates.insert(ProjectFileId::new(source.root_id(), path.to_path_buf()));
+                    if candidates.len() > msstudio::projects::MAX_DELETE_ALIAS_CANDIDATES {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(candidates.into_iter().collect())
+    }
+
+    pub(crate) fn refresh_name_prefixes(&mut self, prefixes: &[ProjectFileId]) {
+        let sources: Vec<_> = self
+            .files
+            .values()
+            .filter_map(|meta| meta.source.as_ref())
+            .filter(|file| {
+                prefixes.iter().any(|prefix| {
+                    file.root_id() == prefix.root_id()
+                        && file.relative_path().starts_with(prefix.relative_path())
+                })
+            })
+            .cloned()
+            .collect();
+        self.refresh_imported_files(&sources);
     }
 
     pub(crate) fn sources_have_pending_data(&self, sources: &[ProjectFileId]) -> bool {
@@ -197,6 +253,148 @@ impl Workspace {
             }
         }
         indexed.is_some() && (old_source_tabs.is_empty() || new_id.is_some())
+    }
+
+    /// Инвалидируем оба префикса, включая старые FileId/FolderId
+    /// назначения. Переносим только ссылки чистых открытых дочерних файлов
+    /// на новую привязку, без текста, каретки или истории правок.
+    pub(crate) fn apply_named_prefixes(
+        &mut self,
+        destination: &ProjectFileId,
+        aliases: &[msstudio::projects::PrefixChange],
+        trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
+    ) -> bool {
+        let under = |file: &ProjectFileId, prefix: &ProjectFileId| {
+            file.root_id() == prefix.root_id()
+                && file.relative_path().starts_with(prefix.relative_path())
+        };
+        let affected = |file: &ProjectFileId| {
+            aliases.iter().any(|alias| {
+                alias.source.as_ref().is_some_and(|old| under(file, old))
+                    || under(file, &alias.destination)
+            })
+        };
+        let old_order = self.open_files.clone();
+        let old_active = self.active_file;
+        let mut retarget = Vec::new();
+        for id in &old_order {
+            let Some(file) = self.files.get(id).and_then(|meta| meta.source.as_ref()) else {
+                continue;
+            };
+            if self.tab_has_pending_data(*id) {
+                continue;
+            }
+            for alias in aliases {
+                if let Some(old) = &alias.source
+                    && file.root_id() == old.root_id()
+                    && let Ok(suffix) = file.relative_path().strip_prefix(old.relative_path())
+                    && !suffix.as_os_str().is_empty()
+                {
+                    retarget.push((
+                        *id,
+                        ProjectFileId::new(
+                            alias.destination.root_id(),
+                            alias.destination.relative_path().join(suffix),
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+        let obsolete: Vec<_> = self
+            .files
+            .values()
+            .filter_map(|meta| meta.source.as_ref())
+            .filter(|source| affected(source))
+            .cloned()
+            .collect();
+        self.remove_deleted_sources(&obsolete);
+        let folders: HashSet<_> = self
+            .folders
+            .iter()
+            .filter_map(|(&id, source)| affected(source).then_some(id))
+            .collect();
+        self.folders.retain(|id, _| !folders.contains(id));
+        self.expanded.retain(|id| !folders.contains(id));
+        if self
+            .selected_node
+            .is_some_and(|node| matches!(node, TreeId::Folder(id) if folders.contains(&id)))
+        {
+            self.selected_node = None;
+        }
+        for root in &mut self.server_trees {
+            self.indexed_nodes = self
+                .indexed_nodes
+                .saturating_sub(prune_folders(&mut root.nodes, &folders));
+        }
+        for (root, tree) in trees {
+            self.replace_root_snapshot(*root, tree.as_ref().map(Some).map_err(|error| *error));
+        }
+        let mut remapped = HashMap::new();
+        let mut complete = true;
+        for (old, source) in retarget {
+            let indexed = self.file_order.iter().copied().find(|id| {
+                self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(&source)
+            });
+            let new = indexed.or_else(|| self.register_recovery_file(&source));
+            match new {
+                Some(id) if self.open_files.contains(&id) || self.defer_tab(id, false) => {
+                    remapped.insert(old, id);
+                }
+                Some(id) => {
+                    complete = false;
+                    if indexed.is_none() {
+                        self.retained_files.remove(&id);
+                        self.files.remove(&id);
+                    }
+                }
+                None => complete = false,
+            }
+        }
+        let mut order = Vec::new();
+        for id in old_order {
+            let id = remapped.get(&id).copied().unwrap_or(id);
+            if self.open_files.contains(&id) && !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        self.open_files = order;
+        if let Some(id) = old_active
+            .map(|old| remapped.get(&old).copied().unwrap_or(old))
+            .filter(|id| self.open_files.contains(id))
+        {
+            self.set_active(Some(id));
+        }
+        complete && self.reveal_named_entry(destination)
+    }
+
+    fn reveal_named_entry(&mut self, destination: &ProjectFileId) -> bool {
+        if let Some(file) = self.file_order.iter().copied().find(|id| {
+            self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(destination)
+        }) {
+            self.reveal_file(file);
+            return true;
+        }
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find_map(|(&id, source)| (source == destination).then_some(id))
+        else {
+            return false;
+        };
+        self.select_root(destination.root_id());
+        for (&id, source) in &self.folders {
+            if source.root_id() == destination.root_id()
+                && id != folder
+                && destination
+                    .relative_path()
+                    .starts_with(source.relative_path())
+            {
+                self.expanded.insert(id);
+            }
+        }
+        self.selected_node = Some(TreeId::Folder(folder));
+        true
     }
 
     /// При неполном откате затронутые имена неизвестны. Перечитываем
@@ -644,6 +842,22 @@ fn prune_files(nodes: &mut Vec<Node>, ids: &HashSet<FileId>) -> usize {
         }
         Node::Folder { children, .. } => {
             removed += prune_files(children, ids);
+            true
+        }
+        _ => true,
+    });
+    removed
+}
+
+fn prune_folders(nodes: &mut Vec<Node>, ids: &HashSet<FolderId>) -> usize {
+    let mut removed = 0;
+    nodes.retain_mut(|node| match node {
+        Node::Folder { id, children, .. } if ids.contains(id) => {
+            removed += 1 + count_nodes(children);
+            false
+        }
+        Node::Folder { children, .. } => {
+            removed += prune_folders(children, ids);
             true
         }
         _ => true,

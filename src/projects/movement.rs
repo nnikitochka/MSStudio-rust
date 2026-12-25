@@ -59,6 +59,10 @@ impl PreparedMove {
     pub fn aliases(&self) -> &MovedFile {
         &self.aliases
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn same_source(&self, stamp: &super::file_entry::linux::FileStamp) -> bool {
+        &self.stamp.source == stamp
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -95,7 +99,9 @@ impl MoveGuard<'_> {
             .map_err(|_| ProjectError::MoveDraftUnverifiable)?;
         Ok(file == Some(self.source_file)
             || (relative.file_name() == self.source_path.file_name()
-                && (parent == self.source_parent || parent == self.destination_parent)))
+                && parent == self.source_parent)
+            || (relative.file_name() == self.destination_path.file_name()
+                && parent == self.destination_parent))
     }
 
     fn aliases(&self, project: &Project, request: &MoveRequest) -> Result<MovedFile, ProjectError> {
@@ -104,15 +110,24 @@ impl MoveGuard<'_> {
             destination_aliases: project.file_aliases(&request.destination)?,
         };
         for candidate in &request.alias_candidates {
-            if candidate.relative_path().file_name() != request.source.relative_path().file_name() {
+            let name = candidate.relative_path().file_name();
+            if name != request.source.relative_path().file_name()
+                && name != request.destination.relative_path().file_name()
+            {
                 continue;
             }
             if let Ok((parent, file)) = project.edit_root(candidate).and_then(|root| {
                 super::file_entry::linux::physical_slot(root, candidate.relative_path())
             }) {
-                let aliases = if parent == self.source_parent && file == Some(self.source_file) {
+                let aliases = if name == request.source.relative_path().file_name()
+                    && parent == self.source_parent
+                    && file == Some(self.source_file)
+                {
                     &mut result.source_aliases
-                } else if parent == self.destination_parent && file.is_none() {
+                } else if name == request.destination.relative_path().file_name()
+                    && parent == self.destination_parent
+                    && file.is_none()
+                {
                     &mut result.destination_aliases
                 } else {
                     continue;
@@ -201,11 +216,20 @@ impl<'a> FileMovement<'a> {
         stamp: &MoveStamp,
     ) -> Result<(MovedFile, MoveStamp), MoveFailure> {
         self.projects
-            .with_project_exclusive(&request.project(), |project| {
+            .with_catalog_project_exclusive(&request.project(), |project, all| {
                 let root = self.validate(project, request)?;
                 let source = root.join(request.source.relative_path());
                 let destination = root.join(request.destination.relative_path());
                 let guard = stamp.guard(&source, &destination);
+                if source.file_name() != destination.file_name() {
+                    super::naming::linux::protect_rename_roots(
+                        all,
+                        &source,
+                        &destination,
+                        guard.source_parent,
+                        [self.projects.storage_path(), self.recovery.storage_path()],
+                    )?;
+                }
                 self.ensure_no_drafts(project, request, &guard)?;
                 let aliases = guard.aliases(project, request)?;
                 let reverse = linux::execute(
@@ -230,8 +254,10 @@ impl<'a> FileMovement<'a> {
         if request.source.root_id() != request.destination.root_id()
             || request.source.root_id() != request.binding.id()
             || request.source == request.destination
-            || request.source.relative_path().file_name()
+            || (request.source.relative_path().file_name()
                 != request.destination.relative_path().file_name()
+                && request.source.relative_path().parent()
+                    != request.destination.relative_path().parent())
         {
             return Err(ProjectError::MoveInvalid);
         }

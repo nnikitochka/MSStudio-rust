@@ -21,10 +21,10 @@ pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, MaterialAction, MaterialDialogModel, MaterialDialogState,
-    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, PasteTask,
-    PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
-    RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker, UndoDecision,
-    UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
+    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel,
+    NameRun, NameTask, NameUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion,
+    ProjectManagerModel, ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
+    TreePathPicker, UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -178,6 +178,8 @@ pub(crate) enum Action {
     CopyFilePath(FileId, FilePathKind),
     CopyTreePath(TreeId, FilePathKind),
     OpenTreePathPicker(TreeId),
+    NewEntry(msstudio::projects::EntryKind, Option<TreeId>),
+    RenameEntry(TreeId),
     ChooseTreePath(FilePathKind),
     CloseTreePathPicker,
     UndoTreeFile,
@@ -600,6 +602,13 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.naming_active() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_name(NameAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
         if self.tree_path_picker.is_some() {
             match action {
                 Action::ChooseTreePath(kind) => return self.resolve_tree_path_picker(Some(kind)),
@@ -786,6 +795,8 @@ impl Presentation {
             Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
             Action::CopyTreePath(target, kind) => return self.copy_tree_path(target, kind),
             Action::OpenTreePathPicker(target) => return self.open_tree_path_picker(target),
+            Action::NewEntry(kind, target) => return self.request_new_entry(target, kind),
+            Action::RenameEntry(target) => return self.request_rename(target),
             Action::ChooseTreePath(_) | Action::CloseTreePathPicker => return Effect::None,
             Action::OpenFileExternally(file, target) => {
                 return self.request_external_open(file, target);
