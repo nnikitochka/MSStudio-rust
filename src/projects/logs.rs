@@ -10,24 +10,17 @@ use std::{
     time::SystemTime,
 };
 
-use super::{ProjectError, ProjectId, ProjectRepository, RootBinding, artifact_stamp::FileStamp};
+use super::{ProjectError, ProjectRepository, artifact_stamp::FileStamp};
 use crate::project_files::safe_open;
 
 mod search;
-mod watch;
+pub use super::directory_watch::WatchScope as LogScope;
 pub use search::{LogHit, LogSearchResult, MAX_QUERY_CHARS};
-pub use watch::{LogWatcher, WatchEvent};
 
 pub const MAX_LOGS: usize = 4096;
 const MAX_ENTRIES: usize = 32768;
 pub const LOG_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LogScope {
-    pub project: ProjectId,
-    pub binding: RootBinding,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogIdentity(FileStamp);
@@ -111,7 +104,7 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), LogError> {
     }
 }
 
-fn log_kind(relative: &Path) -> Option<bool> {
+pub(super) fn log_kind(relative: &Path) -> Option<bool> {
     let mut parts = relative.components();
     if parts.next() != Some(Component::Normal("logs".as_ref())) {
         return None;

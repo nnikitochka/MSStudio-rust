@@ -39,7 +39,6 @@ pub(crate) enum Icon {
     Branch,
     Run,
     Rerun,
-    Refresh,
     Stop,
     More,
     Search,

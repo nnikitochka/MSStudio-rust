@@ -12,6 +12,7 @@ use crate::project_files::{ProjectTree, safe_open};
 mod artifact_stamp;
 mod artifact_zip;
 mod deletion;
+mod directory_watch;
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
@@ -41,6 +42,7 @@ mod undo;
 pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
 };
+pub use directory_watch::{DirectoryWatcher, WatchDirectory, WatchEvent, WatchScope};
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use import::{ImportConflicts, ImportMode};
 pub use logger_profile::{
@@ -48,7 +50,7 @@ pub use logger_profile::{
 };
 pub use logs::{
     LOG_PAGE_BYTES, LogEntry, LogError, LogHit, LogIdentity, LogListing, LogPage, LogScope,
-    LogSearchResult, LogWatcher, LogsRepository, MAX_QUERY_CHARS, OpenLog, WatchEvent,
+    LogSearchResult, LogsRepository, MAX_QUERY_CHARS, OpenLog,
 };
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
@@ -200,6 +202,11 @@ impl ServerRoot {
     }
 }
 
+pub struct PluginSnapshot {
+    pub tree: Result<ProjectTree, ProjectError>,
+    pub artifacts: Option<BuildArtifacts>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -237,6 +244,19 @@ impl Project {
                 root.artifacts.clone_from(&old.artifacts);
             }
         }
+    }
+
+    /// Публикует только метаданные проверенной сборки, не настройки
+    /// и не снимки соседних корней.
+    pub fn update_artifacts(&mut self, binding: &RootBinding, artifacts: BuildArtifacts) -> bool {
+        let Some(root) = self.roots.iter_mut().find(|r| r.binding() == *binding) else {
+            return false;
+        };
+        if root.artifacts.as_deref() == Some(&artifacts) {
+            return false;
+        }
+        root.artifacts = Some(Arc::new(artifacts));
+        true
     }
 
     /// Сравниваем только фактически сохранённую структуру проекта, не кэш JAR.

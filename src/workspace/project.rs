@@ -608,36 +608,148 @@ impl Workspace {
         let Some(index) = self.server_trees.iter().position(|tree| tree.id == root_id) else {
             return false;
         };
-        let mut files_by_source: HashMap<_, _> = self
-            .files
-            .iter()
-            .filter_map(|(&id, meta)| {
-                let source = meta.source.as_ref()?;
-                (source.root_id() == root_id).then(|| (source.clone(), id))
-            })
-            .collect();
-        let mut folders_by_source: HashMap<_, _> = self
-            .folders
-            .iter()
-            .filter(|(_, source)| source.root_id() == root_id)
-            .map(|(&id, source)| (source.clone(), id))
-            .collect();
         let old_node_count = count_nodes(&self.server_trees[index].nodes);
         self.indexed_nodes = self.indexed_nodes.saturating_sub(old_node_count);
         let (tree, health) = scan_health(tree);
         let mut partial = health != RootHealth::Ready;
         let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        self.server_trees[index].nodes = self.reconcile_tree(
+            root_id,
+            self.server_trees[index].name.clone(),
+            tree.map_or(&[], ProjectTree::entries),
+            None,
+            &mut partial,
+        );
+        self.reindex_files();
+        self.server_trees[index].health = if partial && health == RootHealth::Ready {
+            RootHealth::Partial
+        } else {
+            health
+        };
+        if partial && !was_partial {
+            self.partial_roots += 1;
+        } else if !partial && was_partial {
+            self.partial_roots = self.partial_roots.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Обновляет только ветку plugins в существующем рабочем дереве.
+    /// При исчезновении пути открытые вкладки остаются со своим буфером;
+    /// пользовательские записи и восстановление не входят в автообновление.
+    pub(crate) fn replace_plugins_snapshot(
+        &mut self,
+        root: ServerRootId,
+        tree: Result<&ProjectTree, ProjectError>,
+    ) -> (bool, bool) {
+        let Some(index) = self.server_trees.iter().position(|tree| tree.id == root) else {
+            return (false, true);
+        };
+        let Ok(tree) = tree else {
+            // Отказ чтения не доказывает, что ветка исчезла.
+            return (false, true);
+        };
+        let prefix = Path::new("plugins");
+        let position = self.server_trees[index].nodes.iter().position(|node| {
+            self.node_source(node)
+                .is_some_and(|source| source.relative_path() == prefix)
+        });
+        let current = position.map_or(&[][..], |index_in_root| {
+            std::slice::from_ref(&self.server_trees[index].nodes[index_in_root])
+        });
+        let entries = tree.entries();
+        let mut incomplete = tree.is_partial();
+        if self.same_tree(current, entries) {
+            return (false, incomplete);
+        }
+        self.indexed_nodes = self.indexed_nodes.saturating_sub(count_nodes(current));
+        if let Some(position) = position {
+            self.server_trees[index].nodes.remove(position);
+        }
+        let nodes = self.reconcile_tree(
+            root,
+            self.server_trees[index].name.clone(),
+            entries,
+            Some(prefix),
+            &mut incomplete,
+        );
+        // Корневые каталоги сортируются как в сканере: имя OS без потерь,
+        // после каталогов идут обычные файлы.
+        if let Some(plugins) = nodes.into_iter().next() {
+            let at = self.server_trees[index].nodes.partition_point(|node| {
+                matches!(node, Node::Folder { .. })
+                    && self
+                        .node_source(node)
+                        .is_some_and(|source| source.relative_path() < prefix)
+            });
+            self.server_trees[index].nodes.insert(at, plugins);
+        }
+        self.reindex_files();
+        (true, incomplete)
+    }
+
+    fn node_source(&self, node: &Node) -> Option<&ProjectFileId> {
+        match node {
+            Node::File(id) => self.files.get(id)?.source.as_ref(),
+            Node::Folder { id, .. } => self.folders.get(id),
+        }
+    }
+
+    fn same_tree(&self, current: &[Node], fresh: &[ProjectNode]) -> bool {
+        current.len() == fresh.len()
+            && current.iter().zip(fresh).all(|(node, entry)| {
+                self.node_source(node)
+                    .is_some_and(|source| source.relative_path() == entry.relative_path())
+                    && match (node, entry.kind()) {
+                        (Node::Folder { children, .. }, NodeKind::Directory { children: next }) => {
+                            self.same_tree(children, next)
+                        }
+                        (Node::File(_), NodeKind::File(_)) => true,
+                        _ => false,
+                    }
+            })
+    }
+
+    fn reconcile_tree(
+        &mut self,
+        root_id: ServerRootId,
+        root_name: Arc<str>,
+        entries: &[ProjectNode],
+        prefix: Option<&Path>,
+        partial: &mut bool,
+    ) -> Vec<Node> {
+        let mut files_by_source: HashMap<_, _> = self
+            .files
+            .iter()
+            .filter_map(|(&id, meta)| {
+                let source = meta.source.as_ref()?;
+                (source.root_id() == root_id
+                    && prefix.is_none_or(|prefix| source.relative_path().starts_with(prefix)))
+                .then(|| (source.clone(), id))
+            })
+            .collect();
+        let mut folders_by_source: HashMap<_, _> = self
+            .folders
+            .iter()
+            .filter(|(_, source)| {
+                source.root_id() == root_id
+                    && prefix.is_none_or(|prefix| source.relative_path().starts_with(prefix))
+            })
+            .map(|(&id, source)| (source.clone(), id))
+            .collect();
         let nodes = self.convert_nodes(
             root_id,
-            tree.map_or(&[], ProjectTree::entries),
-            &[self.server_trees[index].name.clone()],
-            &mut partial,
+            entries,
+            &[root_name],
+            partial,
             &mut files_by_source,
             &mut folders_by_source,
         );
         let unavailable: HashSet<_> = files_by_source.into_values().collect();
         for &id in &unavailable {
-            if self.tab_has_pending_data(id) || (partial && self.open_files.contains(&id)) {
+            if self.tab_has_pending_data(id)
+                || ((*partial || prefix.is_some()) && self.open_files.contains(&id))
+            {
                 self.retained_files.insert(id);
             } else {
                 self.close(id);
@@ -650,7 +762,9 @@ impl Workspace {
                 self.cache.forget(id);
             }
         }
-        self.recent_files.retain(|id| !unavailable.contains(id));
+        self.recent_files.retain(|id| {
+            !unavailable.contains(id) || prefix.is_some() && self.open_files.contains(id)
+        });
         // Папки не нужны отсутствующим вкладкам. Не накапливаем метаданные
         // прежних снимков даже при повторяющемся неполном сканировании.
         for id in folders_by_source.into_values() {
@@ -663,22 +777,14 @@ impl Workspace {
         }) {
             self.selected_node = None;
         }
-        self.server_trees[index].nodes = nodes;
+        nodes
+    }
+
+    fn reindex_files(&mut self) {
         self.file_order.clear();
         for root in &self.server_trees {
             collect_files(&root.nodes, &mut self.file_order);
         }
-        self.server_trees[index].health = if partial && health == RootHealth::Ready {
-            RootHealth::Partial
-        } else {
-            health
-        };
-        if partial && !was_partial {
-            self.partial_roots += 1;
-        } else if !partial && was_partial {
-            self.partial_roots = self.partial_roots.saturating_sub(1);
-        }
-        true
     }
 
     pub(super) fn register_recovery_file(&mut self, source: &ProjectFileId) -> Option<FileId> {

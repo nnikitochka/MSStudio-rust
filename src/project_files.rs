@@ -132,6 +132,41 @@ impl ProjectTree {
         ))
     }
 
+    /// Снимок только plugins: автосмена содержимого конфигураций не
+    /// обходит миры/логи и не читает ни одного файла.
+    pub(crate) fn scan_registered_plugins(root: &Path) -> io::Result<Self> {
+        let directory = Directory::open_registered_root(root)?;
+        let name = OsStr::new("plugins");
+        let relative = Path::new(name);
+        let mut scan = Scan::new(ScanLimits::DEFAULT);
+        let entries = match directory.open_child(name) {
+            Ok(child) => {
+                scan.visited = 1;
+                vec![ProjectNode {
+                    relative_path: relative.into(),
+                    kind: NodeKind::Directory {
+                        children: scan.read_children(child, relative, 1),
+                    },
+                }]
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            root: root.into(),
+            entries,
+            issues: scan.issues,
+            omitted_issues: scan.omitted_issues,
+        })
+    }
+
     fn scan_directory(root: PathBuf, directory: Directory, limits: ScanLimits) -> Self {
         let mut scan = Scan::new(limits);
         let entries = scan.read_children(directory, Path::new(""), 0);

@@ -534,6 +534,24 @@ impl Studio {
         if self.presentation.sync_logs() {
             context.request_repaint();
         }
+        let plugin_scope = self.presentation.sync_plugins_watch();
+        if let Some(event) = self.project_io.poll_plugin_watch(context, plugin_scope)
+            && self.presentation.plugins_watch_event(event)
+        {
+            context.request_repaint();
+        }
+        if self.presentation.plugins_refresh_allowed() {
+            if let Some((request, result)) = self.project_io.take_plugins_completed()
+                && self.presentation.complete_plugins(request, result)
+            {
+                context.request_repaint();
+            }
+            if !self.project_io.plugins_pending()
+                && let Some(request) = self.presentation.take_plugin_request()
+            {
+                self.project_io.submit_plugins(context, request);
+            }
+        }
         let watch_scope = self.presentation.logs_watch_scope();
         if let Some(event) = self.project_io.poll_log_watch(context, watch_scope)
             && self.presentation.logs_watch_event(event)

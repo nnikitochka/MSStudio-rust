@@ -124,7 +124,7 @@ keys! {
     PluginsFocus => "plugins.panel.focus",
     PluginsEmpty => "plugins.panel.empty",
     PluginsIncomplete => "plugins.panel.incomplete",
-    PluginsRefresh => "plugins.panel.refresh",
+    PluginsWatchUnavailable => "plugins.panel.watch_unavailable",
     ShowProject => "menu.project.show",
     HideProject => "menu.project.hide",
     FocusProject => "menu.project.focus",

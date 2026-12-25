@@ -1,4 +1,8 @@
 //! Проекция снимка файлов и манифестов активной сборки. Не читает диск.
+mod live;
+pub(in crate::presentation) use live::PluginLive;
+pub(crate) use live::PluginRequest;
+
 use super::{
     Action, Control, Effect, FocusTarget, Icon, PanelId, Presentation, ProjectRow, TreeItem,
 };
@@ -34,8 +38,7 @@ pub(crate) struct PluginsModel {
     pub active: bool,
     pub rows: Vec<PluginRow>,
     pub hide: Control,
-    pub refresh: Option<Control>,
-    pub incomplete: bool,
+    pub notice: Option<Key>,
 }
 
 struct Plugin<'a> {
@@ -124,11 +127,7 @@ impl Presentation {
                 Icon::HideToolWindow,
                 Action::HidePanel(PanelId::Plugins),
             ),
-            refresh: root.map(|root| Control {
-                enabled: !self.project_busy(),
-                ..Control::new(Key::PluginsRefresh, Icon::Refresh, Action::RetryRoot(root))
-            }),
-            incomplete: false,
+            notice: None,
         };
         let Some(root) = root else {
             return model;
@@ -143,11 +142,11 @@ impl Presentation {
                 })
             })
             .and_then(|r| r.artifacts());
-        model.incomplete = health != Some(crate::workspace::RootHealth::Ready)
-            || artifacts.is_none_or(|a| !a.plugins_complete());
-        if health.is_none_or(|h| h.unavailable()) {
-            return model;
-        }
+        model.notice = self.plugin_notice(
+            root,
+            health,
+            artifacts.is_none_or(|a| !a.plugins_complete()),
+        );
 
         let plugins = inventory(artifacts.map_or(&[], |a| a.plugins()));
         let aliases = folder_matches(&plugins);

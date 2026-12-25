@@ -1,11 +1,35 @@
-//! Нативный watcher только для списка logs: блокирующее ожидание событий ОС.
+//! Нативное наблюдение за панелями сборки: блокирующее ожидание событий ОС.
 //! Нет read/fs-операций в egui и нет фонового таймера в простое.
+use super::{ProjectId, RootBinding};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatchScope {
+    pub project: ProjectId,
+    pub binding: RootBinding,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchDirectory {
+    Logs,
+    Plugins,
+}
+
+#[derive(Clone, Debug)]
+pub struct WatchEvent {
+    pub scope: WatchScope,
+    pub available: bool,
+    /// Помимо дерева нужно повторно проверить метаданные JAR.
+    pub artifacts: bool,
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::{LogScope, log_kind};
+    use super::super::{PluginFileState, logs::log_kind, server_core::is_jar};
+    use super::{WatchDirectory, WatchEvent, WatchScope};
     use crate::project_files::safe_open;
-    use rustix::fs::{self, Mode};
+    use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
     use std::{
+        collections::HashMap,
         ffi::{CString, OsString},
         fs::File,
         io::{self, Read, Write},
@@ -31,29 +55,27 @@ mod linux {
         | libc::IN_ONLYDIR;
     const SELF_EVENTS: u32 =
         libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW;
-    #[derive(Clone, Debug)]
-    pub struct WatchEvent {
-        pub scope: LogScope,
-        pub available: bool,
-    }
     #[derive(Clone, Default)]
     struct Desired {
         serial: u64,
-        scope: Option<LogScope>,
+        scope: Option<WatchScope>,
     }
     struct Shared {
         desired: Mutex<Desired>,
         event: Mutex<Option<(u64, WatchEvent)>>,
         wake: Box<dyn Fn() + Send + Sync>,
     }
-    pub struct LogWatcher {
+    pub struct DirectoryWatcher {
         control: UnixStream,
         shared: Arc<Shared>,
         current: Desired,
     }
 
-    impl LogWatcher {
-        pub fn new(wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+    impl DirectoryWatcher {
+        pub fn new(
+            directory: WatchDirectory,
+            wake: impl Fn() + Send + Sync + 'static,
+        ) -> io::Result<Self> {
             let (control, reader) = UnixStream::pair()?;
             control.set_nonblocking(true)?;
             reader.set_nonblocking(true)?;
@@ -64,15 +86,21 @@ mod linux {
             });
             let worker = shared.clone();
             std::thread::Builder::new()
-                .name("msstudio-logs-watch".into())
-                .spawn(move || run(reader, &worker))?;
+                .name(
+                    match directory {
+                        WatchDirectory::Logs => "msstudio-logs-watch",
+                        WatchDirectory::Plugins => "msstudio-plugins-watch",
+                    }
+                    .into(),
+                )
+                .spawn(move || run(reader, &worker, directory))?;
             Ok(Self {
                 control,
                 shared,
                 current: Desired::default(),
             })
         }
-        pub fn sync(&mut self, scope: Option<LogScope>) {
+        pub fn sync(&mut self, scope: Option<WatchScope>) {
             if self.current.scope == scope {
                 return;
             }
@@ -84,7 +112,7 @@ mod linux {
             match self.control.write(&[1]) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {} // already wakeable
-                Err(_) => publish(&self.shared, &self.current, false),
+                Err(_) => publish(&self.shared, &self.current, false, true),
             }
         }
         pub fn take(&self) -> Option<WatchEvent> {
@@ -96,13 +124,13 @@ mod linux {
                 .and_then(|(serial, event)| (serial == self.current.serial).then_some(event))
         }
     }
-    impl Drop for LogWatcher {
+    impl Drop for DirectoryWatcher {
         fn drop(&mut self) {
             let _ = self.control.shutdown(std::net::Shutdown::Both);
         }
     }
 
-    fn publish(shared: &Shared, desired: &Desired, available: bool) {
+    fn publish(shared: &Shared, desired: &Desired, available: bool, artifacts: bool) {
         let Some(scope) = desired.scope.clone() else {
             return;
         };
@@ -110,7 +138,18 @@ mod linux {
         let wake = slot
             .as_ref()
             .is_none_or(|(serial, _)| *serial != desired.serial);
-        *slot = Some((desired.serial, WatchEvent { scope, available }));
+        let artifacts = artifacts
+            || slot
+                .as_ref()
+                .is_some_and(|(serial, event)| *serial == desired.serial && event.artifacts);
+        *slot = Some((
+            desired.serial,
+            WatchEvent {
+                scope,
+                available,
+                artifacts,
+            },
+        ));
         drop(slot);
         if wake {
             (shared.wake)();
@@ -120,11 +159,12 @@ mod linux {
     enum Role {
         Ancestor(OsString),
         Root,
-        Logs,
+        Child,
+        Nested,
     }
     struct Watches {
         file: File,
-        roles: Vec<(i32, Role)>,
+        roles: HashMap<i32, Vec<Role>>,
         available: bool,
     }
     impl Watches {
@@ -137,7 +177,7 @@ mod linux {
             let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
             Ok(Self {
                 file,
-                roles: Vec::new(),
+                roles: HashMap::new(),
                 available: true,
             })
         }
@@ -151,7 +191,7 @@ mod linux {
             if wd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            self.roles.push((wd, role));
+            self.roles.entry(wd).or_default().push(role);
             Ok(())
         }
         fn same_directory(fd: &OwnedFd, path: &Path) -> bool {
@@ -166,7 +206,66 @@ mod linux {
         fn retry() -> io::Error {
             io::Error::from(io::ErrorKind::WouldBlock)
         }
-        fn arm(path: &Path) -> io::Result<Self> {
+        fn add_plugin_descendants(
+            &mut self,
+            parent: &OwnedFd,
+            entries: &mut usize,
+            depth: usize,
+        ) -> io::Result<()> {
+            let mut reader = Dir::read_from(parent)?;
+            while let Some(entry) = reader.read() {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                // Те же конечные бюджеты, что у снимка дерева, и отдельный
+                // предел watch descriptors. Никогда не спускаемся по ссылкам.
+                *entries += 1;
+                if *entries > 20_000 || self.roles.len() >= 4096 {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                let kind = match entry.file_type() {
+                    FileType::Unknown => FileType::from_raw_mode(
+                        fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                    ),
+                    kind => kind,
+                };
+                if kind != FileType::Directory {
+                    continue;
+                }
+                if depth == 48 {
+                    self.available = false;
+                    continue;
+                }
+                match fs::openat(parent, name, safe_open::OPEN_DIRECTORY, Mode::empty()) {
+                    Ok(child) => {
+                        if self.add(&child, Role::Nested).is_err() {
+                            self.available = false;
+                            continue;
+                        }
+                        if let Err(error) = self.add_plugin_descendants(&child, entries, depth + 1)
+                        {
+                            self.available = false;
+                            if error.kind() == io::ErrorKind::FileTooLarge {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    // Изменение дерева во время обхода придёт от родителя.
+                    Err(
+                        rustix::io::Errno::NOENT
+                        | rustix::io::Errno::NOTDIR
+                        | rustix::io::Errno::LOOP,
+                    ) => {}
+                    Err(_) => self.available = false,
+                }
+            }
+            Ok(())
+        }
+
+        fn arm(path: &Path, directory: WatchDirectory) -> io::Result<Self> {
+            let child_name = directory.child_name();
             let mut watches = Self::new()?;
             match safe_open::open_registered_root(path) {
                 Ok(root) => {
@@ -183,18 +282,27 @@ mod linux {
                             None
                         };
                     watches.add(&root, Role::Root)?;
-                    let logs =
-                        match fs::openat(&root, "logs", safe_open::OPEN_DIRECTORY, Mode::empty()) {
-                            Ok(logs) => {
-                                watches.add(&logs, Role::Logs)?;
-                                Some(logs)
-                            }
-                            Err(rustix::io::Errno::NOENT) => None,
-                            Err(_) => {
+                    let child = match fs::openat(
+                        &root,
+                        child_name,
+                        safe_open::OPEN_DIRECTORY,
+                        Mode::empty(),
+                    ) {
+                        Ok(child) => {
+                            watches.add(&child, Role::Child)?;
+                            if directory == WatchDirectory::Plugins
+                                && watches.add_plugin_descendants(&child, &mut 0, 0).is_err()
+                            {
                                 watches.available = false;
-                                None
                             }
-                        };
+                            Some(child)
+                        }
+                        Err(rustix::io::Errno::NOENT) => None,
+                        Err(_) => {
+                            watches.available = false;
+                            None
+                        }
+                    };
                     // Ensure the inode we armed is still the actual path and
                     // that a missing logs dir did not materialize before arm.
                     if !Self::same_directory(&root, path)
@@ -204,8 +312,9 @@ mod linux {
                     {
                         return Err(Self::retry());
                     }
-                    let fresh = fs::openat(&root, "logs", safe_open::OPEN_DIRECTORY, Mode::empty());
-                    match (logs, fresh) {
+                    let fresh =
+                        fs::openat(&root, child_name, safe_open::OPEN_DIRECTORY, Mode::empty());
+                    match (child, fresh) {
                         (Some(old), Ok(new)) => {
                             let a = fs::fstat(&old).map_err(io::Error::from)?;
                             let b = fs::fstat(&new).map_err(io::Error::from)?;
@@ -258,19 +367,20 @@ mod linux {
             }
             Ok(watches)
         }
-        fn events(&mut self) -> io::Result<(bool, bool)> {
+        fn events(&mut self, directory: WatchDirectory) -> io::Result<(bool, bool, bool)> {
             let mut buf = [0u8; 16 * 1024];
             let n = match self.file.read(&mut buf) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => n,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok((false, false));
+                    return Ok((false, false, false));
                 }
                 Err(error) => return Err(error),
             };
             let mut offset = 0;
             let mut dirty = false;
             let mut rearm = false;
+            let mut artifacts = false;
             while offset + 16 <= n {
                 let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
                 let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
@@ -287,63 +397,87 @@ mod linux {
                 if mask & SELF_EVENTS != 0 {
                     dirty = true;
                     rearm = true;
+                    artifacts = true;
                     continue;
                 }
-                for (id, role) in &self.roles {
-                    if *id != wd {
-                        continue;
-                    }
+                let namespace = mask
+                    & (libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO)
+                    != 0;
+                let directory_changed =
+                    (namespace || mask & libc::IN_ATTRIB != 0) && mask & libc::IN_ISDIR != 0;
+                for role in self.roles.get(&wd).into_iter().flatten() {
                     match role {
                         Role::Ancestor(expected) if expected == name => {
                             dirty = true;
                             rearm = true;
+                            artifacts = true;
                         }
-                        Role::Root if name == "logs" => {
+                        Role::Root if name == directory.child_name() => {
                             dirty = true;
                             rearm = true;
+                            artifacts = true;
                         }
-                        Role::Logs if log_kind(&Path::new("logs").join(name)).is_some() => {
-                            dirty = true
+                        Role::Root
+                            if directory == WatchDirectory::Plugins && is_jar(Path::new(name)) =>
+                        {
+                            dirty = true;
+                            artifacts = true;
+                        }
+                        Role::Child
+                            if directory == WatchDirectory::Logs
+                                && log_kind(&Path::new("logs").join(name)).is_some() =>
+                        {
+                            dirty = true;
+                        }
+                        Role::Child if directory == WatchDirectory::Plugins => {
+                            let jar = PluginFileState::from_path(Path::new(name)).is_some();
+                            dirty |= namespace || directory_changed || jar;
+                            rearm |= directory_changed;
+                            artifacts |= jar;
+                        }
+                        Role::Nested if directory == WatchDirectory::Plugins => {
+                            dirty |= namespace || directory_changed;
+                            rearm |= directory_changed;
                         }
                         _ => {}
                     }
                 }
             }
-            Ok((dirty, rearm))
+            Ok((dirty, rearm, artifacts))
         }
     }
-    fn arm(desired: &Desired, shared: &Shared) -> Option<Watches> {
+    fn arm(desired: &Desired, shared: &Shared, directory: WatchDirectory) -> Option<Watches> {
         let scope = desired.scope.as_ref()?;
         for _ in 0..4 {
-            match Watches::arm(scope.binding.path()) {
+            match Watches::arm(scope.binding.path(), directory) {
                 Ok(watches) => {
-                    publish(shared, desired, watches.available);
+                    publish(shared, desired, watches.available, true);
                     return Some(watches);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
         }
-        publish(shared, desired, false);
+        publish(shared, desired, false, true);
         None
     }
 
-    fn run(mut control: UnixStream, shared: &Shared) {
+    fn run(mut control: UnixStream, shared: &Shared, directory: WatchDirectory) {
         let mut desired = Desired::default();
         let mut watches: Option<Watches> = None;
-        let mut dirty: Option<(Instant, Instant, bool)> = None;
+        let mut dirty: Option<(Instant, Instant, bool, bool)> = None;
         loop {
-            if let Some((first, last, rearm)) = dirty
+            if let Some((first, last, rearm, artifacts)) = dirty
                 && Instant::now() >= (last + QUIET).min(first + MAX_DELAY)
             {
                 dirty = None;
                 if rearm {
-                    watches = arm(&desired, shared);
+                    watches = arm(&desired, shared, directory);
                 } else if let Some(watches) = &watches {
-                    publish(shared, &desired, watches.available);
+                    publish(shared, &desired, watches.available, artifacts);
                 }
             }
-            let timeout = dirty.map_or(-1, |(first, last, _)| {
+            let timeout = dirty.map_or(-1, |(first, last, _, _)| {
                 let ms = (last + QUIET)
                     .min(first + MAX_DELAY)
                     .saturating_duration_since(Instant::now())
@@ -369,7 +503,7 @@ mod linux {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                publish(shared, &desired, false);
+                publish(shared, &desired, false, true);
                 break;
             }
             if poll[0].revents != 0 {
@@ -384,7 +518,7 @@ mod linux {
                 if next.serial != desired.serial {
                     desired = next;
                     dirty = None;
-                    watches = arm(&desired, shared);
+                    watches = arm(&desired, shared, directory);
                 }
                 // Priority to switching scope; the old descriptor is dropped.
                 continue;
@@ -392,24 +526,27 @@ mod linux {
             if poll[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 watches = None;
                 dirty = None;
-                publish(shared, &desired, false);
+                publish(shared, &desired, false, true);
                 continue;
             }
             if poll[1].revents != 0
                 && let Some(watches_now) = &mut watches
             {
-                match watches_now.events() {
-                    Ok((true, rearm)) => {
+                match watches_now.events(directory) {
+                    Ok((true, rearm, artifacts)) => {
                         let now = Instant::now();
-                        dirty = Some(dirty.map_or((now, now, rearm), |(first, _, old)| {
-                            (first, now, old || rearm)
-                        }));
+                        dirty = Some(dirty.map_or(
+                            (now, now, rearm, artifacts),
+                            |(first, _, old_rearm, old_artifacts)| {
+                                (first, now, old_rearm || rearm, old_artifacts || artifacts)
+                            },
+                        ));
                     }
                     Ok(_) => {}
                     Err(_) => {
                         watches = None;
                         dirty = None;
-                        publish(shared, &desired, false);
+                        publish(shared, &desired, false, true);
                     }
                 }
             }
@@ -426,16 +563,16 @@ mod linux {
             let repo = area.repo();
             let project = repo.create("Logs").unwrap();
             let project = repo.add_root(&project.id(), "A", &root).unwrap();
-            let scope = LogScope {
+            let scope = WatchScope {
                 project: project.id(),
                 binding: project.roots()[0].binding(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
-            let mut watcher = LogWatcher::new(move || {
+            let mut watcher = DirectoryWatcher::new(WatchDirectory::Logs, move || {
                 let _ = tx.send(());
             })
             .unwrap();
-            let wait = |watcher: &LogWatcher| {
+            let wait = |watcher: &DirectoryWatcher| {
                 rx.recv_timeout(Duration::from_secs(3)).unwrap();
                 assert!(watcher.take().unwrap().available);
             };
@@ -467,27 +604,30 @@ mod linux {
     }
 }
 #[cfg(target_os = "linux")]
-pub use linux::{LogWatcher, WatchEvent};
+pub use linux::DirectoryWatcher;
 
-#[cfg(not(target_os = "linux"))]
-mod unsupported {
-    use super::super::LogScope;
-    use std::io;
-    #[derive(Clone, Debug)]
-    pub struct WatchEvent {
-        pub scope: LogScope,
-        pub available: bool,
-    }
-    pub struct LogWatcher;
-    impl LogWatcher {
-        pub fn new(_wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-        pub fn sync(&mut self, _scope: Option<LogScope>) {}
-        pub fn take(&self) -> Option<WatchEvent> {
-            None
+#[cfg(target_os = "linux")]
+impl WatchDirectory {
+    fn child_name(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Plugins => "plugins",
         }
     }
 }
+
 #[cfg(not(target_os = "linux"))]
-pub use unsupported::{LogWatcher, WatchEvent};
+pub struct DirectoryWatcher;
+#[cfg(not(target_os = "linux"))]
+impl DirectoryWatcher {
+    pub fn new(
+        _directory: WatchDirectory,
+        _wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn sync(&mut self, _scope: Option<WatchScope>) {}
+    pub fn take(&self) -> Option<WatchEvent> {
+        None
+    }
+}

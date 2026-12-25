@@ -27,7 +27,7 @@ use msstudio::{
     session::{DEFAULT_SIDE_WIDTH, MAX_SIDE_WIDTH},
 };
 pub(crate) use panels::*;
-pub(crate) use plugins::{PluginRow, PluginsModel};
+pub(crate) use plugins::{PluginRequest, PluginRow, PluginsModel};
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
 };
@@ -267,6 +267,7 @@ pub(crate) struct Presentation {
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     plugin_selection: Option<plugins::PluginTarget>,
+    plugin_live: plugins::PluginLive,
     sizes: PanelSizes,
     maximized_panel: Option<PanelId>,
     show_menu: bool,
@@ -309,6 +310,7 @@ impl Presentation {
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             plugin_selection: None,
+            plugin_live: plugins::PluginLive::default(),
             sizes: PanelSizes::default(),
             maximized_panel: None,
             show_menu: false,

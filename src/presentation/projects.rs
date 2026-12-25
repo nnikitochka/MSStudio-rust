@@ -370,6 +370,16 @@ impl Projects {
         self.active.as_ref()
     }
 
+    pub(super) fn update_plugin_artifacts(
+        &mut self,
+        scope: &msstudio::projects::WatchScope,
+        artifacts: msstudio::projects::BuildArtifacts,
+    ) -> bool {
+        self.active.as_mut().is_some_and(|project| {
+            project.id() == scope.project && project.update_artifacts(&scope.binding, artifacts)
+        })
+    }
+
     pub(super) fn request(&mut self, operation: ProjectOperation) -> Effect {
         if self.busy.is_some() {
             return Effect::None;
