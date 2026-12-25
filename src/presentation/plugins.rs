@@ -26,7 +26,10 @@ pub(crate) enum PluginRow {
         version: Option<Arc<str>>,
     },
     Separator,
-    Name(Arc<str>),
+    Name {
+        name: Arc<str>,
+        version: Option<Arc<str>>,
+    },
 }
 
 pub(crate) struct PluginsModel {
@@ -191,7 +194,13 @@ impl Presentation {
         }
         for (plugin, matched) in plugins.iter().zip(seen) {
             if !matched {
-                model.rows.push(PluginRow::Name(Arc::from(plugin.name)));
+                model.rows.push(PluginRow::Name {
+                    name: Arc::from(plugin.name),
+                    version: plugin
+                        .version
+                        .filter(|_| !plugin.conflicting_versions)
+                        .map(Arc::from),
+                });
             }
         }
         model
