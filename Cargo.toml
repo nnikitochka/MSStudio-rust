@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# Эмуляция ANSI/VT: без отдельного окна Alacritty и без сериализации сетки.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+egui-winit = { version = "=0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
+raw-window-handle = "=0.6.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links", "wayland", "x11"] }
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
@@ -29,14 +33,13 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.7", features = ["fs", "process"] }
+libc = "=0.2.192"
+rustix-openpty = "=0.2.0"
+signal-hook = "=0.4.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# .trashinfo требует локального календарного времени; libc уже в графе.
-# Не запускаем date: fork временно наследует advisory locks других workers.
-libc = "=0.2.192"
 libloading = "=0.8.9"
 rustix = { version = "=1.1.7", features = ["event"] }
-raw-window-handle = "=0.6.2"
 wayland-client = "=0.31.15"
 winit = { version = "=0.30.13", default-features = false, features = ["x11"] }
 x11-dl = "=2.21.0"

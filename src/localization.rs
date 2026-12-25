@@ -395,9 +395,26 @@ keys! {
     TerminalTitle => "workspace.terminal.title",
     TerminalToggle => "workspace.terminal.toggle",
     TerminalHide => "workspace.terminal.hide",
-    TerminalTab => "workspace.terminal.preview_tab",
-    TerminalHeading => "workspace.terminal.preview_heading",
-    TerminalBody => "workspace.terminal.preview_body",
+    TerminalStart => "workspace.terminal.start",
+    TerminalStarting => "workspace.terminal.starting",
+    TerminalClose => "workspace.terminal.close",
+    TerminalClosing => "workspace.terminal.closing",
+    TerminalConfirm => "workspace.terminal.confirm",
+    TerminalConfirmWindow => "workspace.terminal.confirm_window",
+    TerminalCancel => "workspace.terminal.cancel",
+    TerminalIdle => "workspace.terminal.idle",
+    TerminalExited => "workspace.terminal.exited",
+    TerminalDirectoryError => "workspace.terminal.directory_error",
+    TerminalShellError => "workspace.terminal.shell_error",
+    TerminalPtyError => "workspace.terminal.pty_error",
+    TerminalUnsupported => "workspace.terminal.unsupported",
+    TerminalWorkerError => "workspace.terminal.worker_error",
+    TerminalOutputLimit => "workspace.terminal.output_limit",
+    TerminalSelectionBusy => "workspace.terminal.selection_busy",
+    TerminalInputLimit => "workspace.terminal.input_limit",
+    TerminalCopy => "workspace.terminal.copy",
+    TerminalPaste => "workspace.terminal.paste",
+    TerminalNoPaste => "workspace.terminal.no_paste",
     EditorReadOnly => "editor.autosave.read_only",
     EditorLarge => "editor.autosave.large",
     EditorMixedEndings => "editor.autosave.mixed_endings",
@@ -501,10 +518,6 @@ mod tests {
     fn named_placeholders_remain_supported() {
         let localization = Localization::russian();
         assert!(localization.text(Key::CloseEditorTab).contains("{file}"));
-        assert!(
-            localization
-                .text(Key::TerminalHeading)
-                .contains("{project}")
-        );
+        assert!(localization.text(Key::TerminalExited).contains("{code}"));
     }
 }

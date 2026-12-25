@@ -26,6 +26,7 @@ mod save;
 mod scroll;
 mod search;
 mod switcher;
+mod terminal;
 mod tool_windows;
 mod widgets;
 mod window;
@@ -51,6 +52,7 @@ pub(crate) struct Studio {
     diagnostics: bool,
     double_shift: double_shift::DoubleShift,
     pending_edit_exit: Option<save::PendingExit>,
+    terminal: terminal::Pane,
     close_permitted: bool,
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
@@ -165,6 +167,7 @@ impl Studio {
             diagnostics,
             double_shift: double_shift::DoubleShift::default(),
             pending_edit_exit: None,
+            terminal: Default::default(),
             close_permitted: false,
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
@@ -254,6 +257,13 @@ impl Studio {
 
             if consume_project_shortcut(input) {
                 actions.push(Action::ActivatePanel(PanelId::Project));
+            }
+
+            if self.presentation.terminal_focus() {
+                if input.consume_key(Modifiers::ALT, KeyboardKey::F12) {
+                    actions.push(Action::ActivatePanel(PanelId::Terminal));
+                }
+                return;
             }
 
             // Сначала специфичные комбинации: matches_logically игнорирует лишние Shift/Alt.
@@ -363,6 +373,27 @@ impl Studio {
             }
             let effect = self.presentation.dispatch(action);
             self.apply_effect(context, effect);
+            if matches!(
+                action,
+                Action::ActivatePanel(PanelId::Terminal) | Action::TogglePanel(PanelId::Terminal)
+            ) && self.presentation.terminal_visible()
+                && !self.terminal.has_session()
+            {
+                self.start_terminal(context);
+            }
+        }
+        self.terminal.visible(self.presentation.terminal_visible());
+    }
+
+    fn start_terminal(&mut self, context: &Context) {
+        // Тесты render моделируют tool window, не запускают пользовательскую оболочку.
+        if !cfg!(test) && !self.smoke && !self.empty_window {
+            self.terminal.start(
+                context,
+                self.presentation.terminal_directory(),
+                self.project_io.repository(),
+                self.palette,
+            );
         }
     }
 
@@ -485,13 +516,28 @@ impl Studio {
             let effect = self.presentation.request_active_image();
             self.apply_effect(ui.ctx(), effect);
         }
-        let can_open_search = !project::drag::captured(ui.ctx())
+        let terminal_owner = self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && self.presentation.terminal_focus()
+            && !project::drag::captured(ui.ctx());
+        if !terminal_owner {
+            self.terminal.keyboard(ui.ctx(), false, true);
+        }
+        self.terminal.visible(
+            self.presentation.terminal_visible()
+                && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)),
+        );
+        let can_open_search = !terminal_owner
+            && !project::drag::captured(ui.ctx())
             && self.presentation.can_open_search()
             && !eframe::egui::Popup::is_any_open(ui.ctx());
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
         let file_shortcuts = self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.file_keyboard_focus();
@@ -514,7 +560,9 @@ impl Studio {
         if rename && let Some(action) = self.presentation.rename_shortcut() {
             self.apply_actions(ui.ctx(), vec![action]);
         }
-        let target = (!project::drag::captured(ui.ctx()))
+        let target = (!project::drag::captured(ui.ctx())
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window)
             .then(|| self.presentation.editor_input_target())
             .flatten();
         if self.pending_edit_exit.is_some()
@@ -550,6 +598,11 @@ impl Studio {
         if self.pending_edit_exit.is_some() {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.edit_exit_modal(ui);
+            return;
+        }
+        if self.terminal.confirm.is_some() || self.terminal.closing_window {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.terminal.modal(ui, self.localization);
             return;
         }
         if let Some(naming) = self.presentation.name_model() {
@@ -732,6 +785,34 @@ impl Studio {
                 )
             });
         }
+        let terminal_ambiguity = ui.ctx().input(|i| {
+            i.raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    eframe::egui::Event::PointerButton { .. }
+                        | eframe::egui::Event::WindowFocused(false)
+                )
+            })
+        }) || actions.iter().any(|a| {
+            !matches!(
+                a,
+                Action::FocusPanel(PanelId::Terminal)
+                    | Action::SetEditorScroll(..)
+                    | Action::SetTreeScroll(..)
+            )
+        });
+        self.terminal
+            .keyboard(ui.ctx(), terminal_owner, terminal_ambiguity);
+        if let Some(request) = self.terminal.take_request() {
+            match request {
+                terminal::Request::Start => self.start_terminal(ui.ctx()),
+                terminal::Request::Copy => self.terminal.copy(ui.ctx()),
+                terminal::Request::Paste => self.terminal.paste(),
+                terminal::Request::Stop => self
+                    .terminal
+                    .confirm_close(terminal::Close::Session, ui.ctx()),
+            }
+        }
         self.apply_actions(ui.ctx(), actions);
     }
 
@@ -878,6 +959,17 @@ fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
 
 impl eframe::App for Studio {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        if self.terminal.poll() {
+            let action = Action::Window(crate::presentation::WindowAction::Close);
+            if !self.guard_action(context, action) {
+                let effect = self.presentation.dispatch(action);
+                self.apply_effect(context, effect);
+            }
+        }
+        self.terminal.visible(
+            self.presentation.terminal_visible()
+                && !context.input(|i| i.viewport().minimized.unwrap_or(false)),
+        );
         let native_drop = context.input(|input| {
             (!input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty())
                 .then(|| input.pointer.latest_pos())
@@ -973,6 +1065,9 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        use raw_window_handle::HasDisplayHandle;
+        self.terminal
+            .display(_frame.display_handle().ok().map(|h| h.as_raw()));
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
@@ -1026,6 +1121,7 @@ impl eframe::App for Studio {
         }
     }
     fn on_exit(&mut self) {
+        self.terminal.shutdown();
         // При закрытии в момент начального восстановления старый корректный
         // снимок остаётся нетронутым. Для обычного завершения дописываем
         // только фактически изменённые данные.

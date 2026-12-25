@@ -1,12 +1,12 @@
 use super::{
     Studio,
-    widgets::{color, control_action, section, text, text_width, toolbar_cell},
+    widgets::{color, control_action, section, text, toolbar_cell},
 };
 use crate::{
     presentation::{Action, Control, DetailsModel, TerminalModel},
     theme::{Palette, metrics},
 };
-use eframe::egui::{Align, Align2, FontId, Layout, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{Align, Align2, FontId, Layout, Rect, Sense, Ui, pos2};
 
 impl Studio {
     pub(super) fn console(
@@ -16,15 +16,12 @@ impl Studio {
         model: &TerminalModel,
         actions: &mut Vec<Action>,
     ) {
-        let palette = self.palette;
         let mut ui = section(ui, "terminal-pane", rect, Layout::top_down(Align::Min));
-        let painter = ui.painter().clone();
-        let title = self.localization.text(model.title);
         let heading = self.tool_window_heading(
             &mut ui,
             rect,
             Heading {
-                title,
+                title: self.localization.text(model.title),
                 hide: model.hide,
                 focus: model.focus_action,
                 maximize: model.maximize_action,
@@ -32,51 +29,17 @@ impl Studio {
             },
             actions,
         );
-        let middle = rect.top() + metrics::PANE_HEADER_HEIGHT * 0.5;
-        let tab = self.localization.text(model.tab);
-        let left = rect.left() + 20. + text_width(&painter, title, metrics::BODY_SIZE);
-        let tab_rect = Rect::from_min_size(
-            pos2(left, middle - 12.5),
-            vec2(text_width(&painter, tab, metrics::SMALL_SIZE) + 16., 25.),
+        self.terminal
+            .header(&mut ui, heading, self.localization, self.palette);
+        let body = rect.with_min_y(heading.bottom());
+        self.terminal.draw(
+            &mut ui,
+            body,
+            model,
+            self.localization,
+            self.palette,
+            actions,
         );
-        painter.rect_filled(tab_rect, metrics::CONTROL_RADIUS, color(palette.alternate));
-        text(
-            &painter,
-            tab_rect.left_center() + vec2(8., 0.),
-            Align2::LEFT_CENTER,
-            tab,
-            metrics::SMALL_SIZE,
-            palette.muted,
-        );
-
-        let body = Rect::from_min_max(pos2(rect.left(), heading.bottom()), rect.max);
-        if !model.active
-            && body.is_positive()
-            && ui
-                .interact(body, ui.make_persistent_id("content-focus"), Sense::click())
-                .clicked()
-        {
-            actions.push(model.focus_action);
-        }
-        let mut y = rect.top() + metrics::PANE_HEADER_HEIGHT + 5.;
-        for (line, rgb) in [
-            (
-                self.localization
-                    .text(model.heading)
-                    .replace("{project}", &model.project),
-                palette.success,
-            ),
-            (self.localization.text(model.body).to_owned(), palette.muted),
-        ] {
-            painter.text(
-                pos2(rect.left() + 12., y),
-                Align2::LEFT_TOP,
-                line,
-                FontId::monospace(metrics::BODY_SIZE),
-                color(rgb),
-            );
-            y += metrics::TERMINAL_LINE_HEIGHT;
-        }
     }
 
     pub(super) fn details_panel(
