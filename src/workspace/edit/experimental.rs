@@ -83,6 +83,11 @@ pub(crate) enum EditorInput {
         exact: Option<(Selection, usize)>,
     },
     ScrollRows(i32),
+    PastePrimaryAt {
+        source: Selection,
+        target: usize,
+        text: String,
+    },
     Insert(String),
     Type(String),
     Backspace,
@@ -293,6 +298,40 @@ impl ExperimentalState {
         let range = self.buffer.selections().primary().range();
         let selection = Selection::caret(range.start + value.len());
         self.replace_tracked(range, &value, selection, guard)
+    }
+
+    fn paste_primary_at(
+        &mut self,
+        source: Selection,
+        target: usize,
+        text: &str,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        if self.buffer.selections().primary() != source {
+            return Err(EditError::StaleRevision);
+        }
+        let current = self.buffer.text();
+        if !current.is_char_boundary(target)
+            || !GraphemeCursor::new(target, current.len(), true)
+                .is_boundary(current, 0)
+                .unwrap_or(false)
+        {
+            return Err(EditError::InvalidBoundary);
+        }
+        let value = normalize_input(text)?;
+        if value.is_empty() {
+            return Ok(EditOutcome::Unchanged);
+        }
+        // PRIMARY вставляется в точку щелчка, а не заменяет выделенный
+        // фрагмент. Одна замена запоминает прежний диапазон для Undo.
+        let outcome = self.replace_tracked(
+            target..target,
+            &value,
+            Selection::caret(target + value.len()),
+            guard,
+        )?;
+        self.pairs.clear();
+        Ok(outcome)
     }
 
     fn type_text(
@@ -713,7 +752,9 @@ impl Workspace {
             && input.commands.iter().any(|command| {
                 matches!(
                     command,
-                    EditorInput::DropSelection { .. } | EditorInput::OpenCommentLink { .. }
+                    EditorInput::DropSelection { .. }
+                        | EditorInput::OpenCommentLink { .. }
+                        | EditorInput::PastePrimaryAt { .. }
                 )
             })
         {
@@ -922,6 +963,11 @@ impl Workspace {
                     EditorInput::Operation(operation) => {
                         editor.apply_operation(operation, before.as_ref(), guard)
                     }
+                    EditorInput::PastePrimaryAt {
+                        source,
+                        target,
+                        text,
+                    } => editor.paste_primary_at(source, target, &text, guard),
                     EditorInput::Insert(value) => {
                         if value.is_empty() {
                             continue;
@@ -1196,3 +1242,6 @@ mod readonly_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod long_row_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod primary_tests;

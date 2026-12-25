@@ -24,6 +24,7 @@ use super::{
 mod comment_link;
 pub(super) mod find_input;
 mod pointer;
+mod primary_paste;
 mod selection_rows;
 mod text_drag;
 pub(in crate::ui) mod vertical;
@@ -314,6 +315,7 @@ pub(super) struct Surface<'a> {
     skip_reveal: bool,
     auto_drag: Option<Pos2>,
     pointer: Vec<PointerHit>,
+    primary_paste: Option<primary_paste::Paste>,
     fills: Vec<selection_rows::Fill>,
     caret_rect: Option<(Rect, f32)>,
     enabled: bool,
@@ -474,6 +476,13 @@ impl<'a> Surface<'a> {
                 || !state.logical_focus
                 || ui.memory(|memory| memory.has_focus(owner)));
         state.logical_focus = editor_active;
+        let primary_paste = (enabled
+            && active.editable
+            && !overflow
+            && !state.gesture.dragging()
+            && !state.captures_pointer(model))
+        .then(|| primary_paste::Paste::from_input(ui, viewport_rect))
+        .flatten();
         if !focused || overflow {
             state.vertical_goal = None;
             state.cancel_composition();
@@ -508,6 +517,7 @@ impl<'a> Surface<'a> {
             skip_reveal,
             auto_drag,
             pointer,
+            primary_paste,
             fills: Vec::new(),
             caret_rect: None,
             enabled,
@@ -573,6 +583,9 @@ impl<'a> Surface<'a> {
         (index, cell_width): (usize, f32),
     ) {
         if self.enabled {
+            if let Some(paste) = &mut self.primary_paste {
+                paste.hit_row(ui, visual, &self.active.document, row, origin, index);
+            }
             let links_current = self.links_current();
             let owns_press = |response: &Response| {
                 response.is_pointer_button_down_on()
@@ -663,6 +676,15 @@ impl<'a> Surface<'a> {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn exclude_primary_scrollbar(
+        &mut self,
+        scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>,
+    ) {
+        if let Some(paste) = &mut self.primary_paste {
+            paste.exclude_scrollbar(scroll);
         }
     }
 
@@ -804,7 +826,12 @@ impl<'a> Surface<'a> {
         });
         let time = ui.input(|input| input.time);
         let model = self.active.experimental.as_ref().expect("virtual document");
-        let drag = (self.focused
+        let primary = self
+            .primary_paste
+            .take()
+            .and_then(|paste| paste.command(ui, model.primary));
+        let drag = (primary.is_none()
+            && self.focused
             && self.active.editable
             && !self.state.owns_composition
             && !self.state.comment_link.held(model.revision))
@@ -819,7 +846,16 @@ impl<'a> Surface<'a> {
             )
         })
         .flatten();
-        if let Some(drag) = drag {
+        if let Some(primary) = primary {
+            focused = true;
+            interrupt_ime |= self.state.cancel_composition();
+            self.state.gesture.cancel();
+            self.state.comment_link.cancel();
+            self.state.vertical_goal = None;
+            self.state.skip_reveal = false;
+            commands.clear();
+            commands.push(primary);
+        } else if let Some(drag) = drag {
             self.state.vertical_goal = None;
             drag.paint(ui, self.viewport_rect, color(palette.caret));
             self.state.skip_reveal = true;
@@ -1332,6 +1368,9 @@ mod tests {
                         Surface::new(child, document, owner, rect, rect, active, false).unwrap();
                     // Имитируем уже подтверждённое попадание после виртуальной
                     // раскладки; сами границы проверяются тестами viewport.
+                    if let Some(paste) = &mut surface.primary_paste {
+                        paste.set_test_target(2);
+                    }
                     for hit in &mut surface.pointer {
                         hit.target = Some(Hit::test_at(2));
                         hit.selected_text = true;
@@ -2118,6 +2157,162 @@ mod tests {
             EditorInput::Move { direction: EditorMove::DocumentEnd, extend: true },
             EditorInput::PublishSelection,
         ] if first == "Ж" && paste == "🚀"));
+    }
+
+    fn middle_press(at: Pos2) -> Event {
+        Event::PointerButton {
+            pos: at,
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn primary_text(at: Pos2) -> Event {
+        Event::MiddleClickPaste {
+            pos: at,
+            text: "Ж\r\n".into(),
+        }
+    }
+
+    #[test]
+    fn primary_requires_single_owning_middle_press_and_pastes_at_hit_without_selection_mutation() {
+        let ctx = Context::default();
+        let doc = selected_fixture(4, 1);
+        let source = doc.experimental.as_ref().unwrap().primary;
+        let inside = pos2(100., 120.);
+        let outside = pos2(15., 25.);
+        let result = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![middle_press(inside), primary_text(inside)],
+        )
+        .and_then(Result::ok)
+        .expect("paired PRIMARY");
+        assert!(
+            matches!(result.commands.as_slice(), [EditorInput::PastePrimaryAt {
+            source: original, target: 2, text
+        }] if *original == source && text == "Ж\r\n")
+        );
+        assert!(has_document_input(&result));
+
+        for events in [
+            vec![middle_press(outside), primary_text(outside)],
+            vec![primary_text(inside)],
+            vec![
+                middle_press(inside),
+                primary_text(inside),
+                primary_text(inside),
+            ],
+            vec![middle_press(inside), primary_text(outside)],
+            vec![
+                middle_press(inside),
+                primary_text(inside),
+                Event::PointerMoved(outside),
+            ],
+        ] {
+            let batch = route(&Context::default(), &doc, true, false, events);
+            assert!(batch.and_then(Result::ok).is_none_or(|input| {
+                input
+                    .commands
+                    .iter()
+                    .all(|cmd| !matches!(cmd, EditorInput::PastePrimaryAt { .. }))
+            }));
+        }
+    }
+
+    #[test]
+    fn primary_can_focus_a_previously_inactive_body() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let at = pos2(100., 120.);
+        let paste = route(
+            &ctx,
+            &doc,
+            false,
+            false,
+            vec![middle_press(at), primary_text(at)],
+        )
+        .and_then(Result::ok)
+        .expect("body clicked from foreign focus");
+        assert!(matches!(
+            paste.commands.as_slice(),
+            [EditorInput::PastePrimaryAt { .. }]
+        ));
+        assert!(Interaction::previous(&ctx).unwrap().owned_last_frame);
+        // Presentation promotes FocusTarget::Editor after accepted insertion.
+        let typed = route(&ctx, &doc, true, false, vec![Event::Text("x".into())])
+            .and_then(Result::ok)
+            .expect("typing owns editor");
+        assert!(matches!(typed.commands.as_slice(),[EditorInput::Type(text)] if text=="x"));
+    }
+
+    #[test]
+    fn primary_never_competes_with_ordinary_input_or_remains_active_in_reader_and_modal() {
+        let inside = pos2(100., 120.);
+        let mut doc = selected_fixture(4, 1);
+        let events = || vec![middle_press(inside), primary_text(inside)];
+        let ctx = Context::default();
+        let mut mixed = events();
+        mixed.push(Event::Text("x".into()));
+        let typed = route(&ctx, &doc, true, false, mixed)
+            .and_then(Result::ok)
+            .expect("ordinary input remains");
+        assert!(
+            matches!(typed.commands.as_slice(), [EditorInput::EndTyping,EditorInput::Type(text)] if text == "x")
+        );
+        for (editable, frozen) in [(false, false), (true, true)] {
+            doc.editable = editable;
+            let batch = route(&Context::default(), &doc, true, frozen, events());
+            assert!(batch.and_then(Result::ok).is_none_or(|input| {
+                input
+                    .commands
+                    .iter()
+                    .all(|cmd| !matches!(cmd, EditorInput::PastePrimaryAt { .. }))
+            }));
+        }
+    }
+
+    #[test]
+    fn primary_interrupts_preedit_and_delayed_commit_cannot_modify_previous_selection() {
+        let ctx = Context::default();
+        let doc = selected_fixture(4, 1);
+        let inside = pos2(100., 120.);
+        let _ = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: Some(0..1),
+            })],
+        );
+        let result = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![middle_press(inside), primary_text(inside)],
+        )
+        .and_then(Result::ok)
+        .expect("PRIMARY interrupts IME");
+        assert!(matches!(
+            result.commands.as_slice(),
+            [EditorInput::PastePrimaryAt { .. }]
+        ));
+        assert!(matches!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![Event::Ime(ImeEvent::Commit("完成".into()))]
+            ),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
     }
 
     #[test]

@@ -675,7 +675,8 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        experiment.and_then(|surface| {
+        experiment.and_then(|mut surface| {
+            surface.exclude_primary_scrollbar(&output);
             let input = surface.finish(ui, &palette.editor);
             experimental::find_input::merge(active, search, input)
         })

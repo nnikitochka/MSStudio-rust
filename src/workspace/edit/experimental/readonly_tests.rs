@@ -76,6 +76,11 @@ fn restored_conflict_rejects_all_text_operations_before_change_or_clipboard_side
     f.select(original);
     let revision = f.revision();
     let forbidden = [
+        E::PastePrimaryAt {
+            source: original,
+            target: 0,
+            text: "write".into(),
+        },
         E::Type("x".into()),
         E::Insert("x".into()),
         E::Cut,
