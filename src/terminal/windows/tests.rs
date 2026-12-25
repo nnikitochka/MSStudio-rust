@@ -181,6 +181,20 @@ fn registered_shell_starts_in_pinned_directory() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The pinned path is passed in conventional DOS form for interactive
+    // shells; their prompt/children must not expose the verbatim prefix.
+    assert!(session.input(Input::Bytes(b"cmd /d /c cd > cwd-path.txt\r".to_vec())));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let shown = loop {
+        if let Ok(bytes) = fs::read(cwd.join("cwd-path.txt"))
+            && !bytes.is_empty()
+        {
+            break bytes;
+        }
+        assert!(Instant::now() < deadline, "shell did not print cwd");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!shown.starts_with(b"\\\\?\\"));
     assert!(session.input(Input::Bytes(b"exit\r".to_vec())));
     finish(&mut session);
     assert!(matches!(session.status(), Status::Exited(Some(_))));
