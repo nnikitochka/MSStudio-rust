@@ -15,7 +15,7 @@ use crate::{
     workspace::{FileId, LoadedFile, Workspace},
 };
 
-use super::{Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
+use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
 
 /// Внешний запуск не занимает очередь открытия проекта и автосохранения.
 #[derive(Debug, PartialEq)]
@@ -37,6 +37,28 @@ pub(crate) enum ExternalOpenError {
     FileUnavailable,
     HandlerUnavailable,
     HandlerFailed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ImportResolution {
+    Replace,
+    Rename,
+    Cancel,
+}
+
+pub(crate) struct ImportConflictModel {
+    pub count: usize,
+    pub replace: Action,
+    pub rename: Action,
+    pub cancel: Action,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImportTarget {
+    pub(crate) project: ProjectId,
+    pub(crate) epoch: u64,
+    pub(crate) root: msstudio::projects::ServerRootId,
+    pub(crate) folder: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,6 +85,19 @@ pub(crate) enum ProjectOperation {
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
+    CheckImport {
+        project: ProjectId,
+        root: msstudio::projects::ServerRootId,
+        target: Option<PathBuf>,
+        sources: Vec<PathBuf>,
+    },
+    Import {
+        project: ProjectId,
+        root: msstudio::projects::ServerRootId,
+        target: Option<PathBuf>,
+        sources: Vec<PathBuf>,
+        mode: msstudio::projects::ImportMode,
+    },
 }
 
 pub(crate) enum ProjectCompletion {
@@ -81,6 +116,19 @@ pub(crate) enum ProjectCompletion {
         result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
+    ImportChecked {
+        project: ProjectId,
+        root: msstudio::projects::ServerRootId,
+        target: Option<PathBuf>,
+        sources: Vec<PathBuf>,
+        result: Result<msstudio::projects::ImportConflicts, ProjectError>,
+    },
+    Imported {
+        project: ProjectId,
+        root: msstudio::projects::ServerRootId,
+        tree: Result<ProjectTree, ProjectError>,
+        result: Result<Vec<ProjectFileId>, ProjectError>,
+    },
     Failed,
 }
 
@@ -142,6 +190,8 @@ impl Projects {
                 Key::ProjectReadingFile
             }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+            ProjectOperation::CheckImport { .. } => Key::ProjectImportChecking,
+            ProjectOperation::Import { .. } => Key::ProjectImporting,
         });
         Effect::Project(operation)
     }
@@ -156,6 +206,89 @@ impl Projects {
 }
 
 impl Presentation {
+    pub(crate) fn import_target(
+        &self,
+        epoch: u64,
+        root: msstudio::projects::ServerRootId,
+        folder: Option<crate::workspace::FolderId>,
+    ) -> Option<ImportTarget> {
+        if self.workspace.epoch() != epoch
+            || self.workspace.active_root() != Some(root)
+            || self.project_is_modal()
+            || self.search.is_some()
+            || self.switcher.is_some()
+            || self.show_menu
+        {
+            return None;
+        }
+        Some(ImportTarget {
+            project: self.workspace.project_id()?,
+            epoch,
+            root,
+            folder: match folder {
+                Some(folder) => Some(self.workspace.folder_path(root, folder)?),
+                None => None,
+            },
+        })
+    }
+
+    pub(crate) fn import_target_current(&self, target: &ImportTarget) -> bool {
+        self.workspace.epoch() == target.epoch
+            && self.workspace.project_id() == Some(target.project)
+            && self
+                .projects
+                .active_project()
+                .is_some_and(|project| project.roots().iter().any(|root| root.id() == target.root))
+    }
+
+    pub(crate) fn can_start_import(&self) -> bool {
+        !self.project_busy()
+            && !self.project_is_modal()
+            && self.search.is_none()
+            && self.switcher.is_none()
+            && !self.show_menu
+    }
+
+    pub(crate) fn import_dropped(&mut self, target: ImportTarget, sources: Vec<PathBuf>) -> Effect {
+        if !self.can_start_import() || !self.import_target_current(&target) || sources.is_empty() {
+            return Effect::None;
+        }
+        self.projects.request(ProjectOperation::CheckImport {
+            project: target.project,
+            root: target.root,
+            target: target.folder,
+            sources,
+        })
+    }
+
+    pub(crate) fn import_conflict_model(&self) -> Option<ImportConflictModel> {
+        self.pending_import
+            .as_ref()
+            .map(|pending| ImportConflictModel {
+                count: pending.conflicts.count(),
+                replace: Action::ResolveImport(ImportResolution::Replace),
+                rename: Action::ResolveImport(ImportResolution::Rename),
+                cancel: Action::ResolveImport(ImportResolution::Cancel),
+            })
+    }
+
+    pub(super) fn resolve_import(&mut self, resolution: ImportResolution) -> Effect {
+        let Some(pending) = self.pending_import.take() else {
+            return Effect::None;
+        };
+        let mode = match resolution {
+            ImportResolution::Replace => msstudio::projects::ImportMode::Replace(pending.conflicts),
+            ImportResolution::Rename => msstudio::projects::ImportMode::Rename,
+            ImportResolution::Cancel => return Effect::Changed,
+        };
+        self.projects.request(ProjectOperation::Import {
+            project: pending.project,
+            root: pending.root,
+            target: pending.target,
+            sources: pending.sources,
+            mode,
+        })
+    }
     pub(crate) fn project_manager_model(&self) -> Option<ProjectManagerModel<'_>> {
         let session = &self.projects;
         session.visible.then_some(ProjectManagerModel {
@@ -189,7 +322,7 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
-        self.projects.visible
+        self.projects.visible || self.pending_import.is_some()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -286,7 +419,7 @@ impl Presentation {
     }
 
     pub(crate) fn open_project_manager(&mut self) -> Effect {
-        if self.projects.visible {
+        if self.project_is_modal() {
             return Effect::None;
         }
         self.close_search();
@@ -494,6 +627,7 @@ impl Presentation {
                 | ProjectCompletion::Created(Ok(_))
                 | ProjectCompletion::Added(Ok(_))
                 | ProjectCompletion::ReadFile { result: Ok(_), .. }
+                | ProjectCompletion::Imported { result: Ok(_), .. }
         );
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
@@ -628,6 +762,73 @@ impl Presentation {
             ProjectCompletion::Picked(Err(())) => {
                 session.notice = Some(Key::ProjectPickerUnavailable)
             }
+            ProjectCompletion::ImportChecked {
+                project,
+                root,
+                target,
+                sources,
+                result: Ok(conflicts),
+            } => {
+                // Назначение было выбрано при drop. Смена видимой сборки
+                // пока шла проверка не переносит файлы в другой корень.
+                if self.workspace.project_id() != Some(project) {
+                    return Effect::None;
+                }
+                if conflicts.count() == 0 {
+                    return session.request(ProjectOperation::Import {
+                        project,
+                        root,
+                        target,
+                        sources,
+                        mode: msstudio::projects::ImportMode::NoReplace,
+                    });
+                }
+                self.pending_import = Some(super::PendingImport {
+                    project,
+                    root,
+                    target,
+                    sources,
+                    conflicts,
+                });
+            }
+            ProjectCompletion::ImportChecked {
+                result: Err(error), ..
+            } => session.notice = Some(error_key(error)),
+            ProjectCompletion::Imported {
+                project,
+                root,
+                tree,
+                result: Ok(files),
+            } => {
+                if self.workspace.project_id() != Some(project) {
+                    return Effect::None;
+                }
+                self.workspace.refresh_imported_files(&files);
+                session.notice = match tree {
+                    Ok(tree) if self.workspace.replace_root(root, &tree) => {
+                        (self.workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan)
+                    }
+                    _ => Some(Key::ProjectImportScanFailed),
+                };
+            }
+            ProjectCompletion::Imported {
+                project,
+                root,
+                tree,
+                result: Err(ProjectError::ImportRollbackFailed),
+            } => {
+                if self.workspace.project_id() != Some(project) {
+                    return Effect::None;
+                }
+                self.workspace.refresh_import_root(root);
+                if let Ok(tree) = tree {
+                    self.workspace.replace_root(root, &tree);
+                }
+                session.notice = Some(Key::ProjectImportRollbackFailed);
+            }
+            ProjectCompletion::Imported {
+                result: Err(error), ..
+            } => session.notice = Some(error_key(error)),
             ProjectCompletion::Opened(Err(_)) if automatic => {
                 self.clear_startup_project();
                 let effect = self.open_project_manager();
@@ -722,5 +923,11 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::SaveConflict => Key::EditorSaveConflict,
         ProjectError::SaveUnsupported => Key::EditorReadOnly,
         ProjectError::RecoveryConflict | ProjectError::RecoveryLimit => Key::EditorRecoveryError,
+        ProjectError::ImportSourceInvalid
+        | ProjectError::ImportTargetInvalid
+        | ProjectError::ImportDestinationInvalid => Key::ProjectImportInvalid,
+        ProjectError::ImportDestinationChanged => Key::ProjectImportChanged,
+        ProjectError::ImportRollbackFailed => Key::ProjectImportRollbackFailed,
+        ProjectError::ImportUnsupported => Key::ProjectImportUnsupported,
     }
 }

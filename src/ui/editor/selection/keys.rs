@@ -54,6 +54,10 @@ fn ctrl_w(event: &Event) -> bool {
     matches!(*event, Event::Key { key: Key::W, pressed: true, modifiers, .. } if modifiers.ctrl)
 }
 
+pub(in crate::ui::editor) fn expansion_key(key: Key, mods: Modifiers) -> Option<bool> {
+    (key == Key::W && mods.ctrl && !mods.alt && !mods.mac_cmd).then_some(mods.shift)
+}
+
 pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDirection> {
     let Event::Key {
         key,
@@ -90,9 +94,7 @@ pub(in crate::ui::editor) fn command(event: &Event) -> Option<Command> {
     if ctrl_w(event)
         && let Event::Key { modifiers, .. } = event
     {
-        return (!modifiers.alt && !modifiers.mac_cmd).then_some(Command::Expand {
-            shrink: modifiers.shift,
-        });
+        return expansion_key(Key::W, *modifiers).map(|shrink| Command::Expand { shrink });
     }
     if matches!(event, Event::Copy) {
         return Some(Command::Copy);

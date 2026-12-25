@@ -172,6 +172,10 @@ impl Workspace {
                 continue;
             };
             if !self.defer_tab(id, true) {
+                if existing.is_none() {
+                    self.retained_files.remove(&id);
+                    self.files.remove(&id);
+                }
                 skipped = true;
                 continue;
             }

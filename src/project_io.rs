@@ -272,6 +272,52 @@ fn execute(
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
         }
+        ProjectOperation::CheckImport {
+            project,
+            root,
+            target,
+            sources,
+        } => {
+            let result = repository.clone().and_then(|repo| {
+                let project_data = repo.open(&project)?;
+                project_data.import_conflicts(root, target.as_deref(), &sources)
+            });
+            ProjectCompletion::ImportChecked {
+                project,
+                root,
+                target,
+                sources,
+                result,
+            }
+        }
+        ProjectOperation::Import {
+            project,
+            root,
+            target,
+            sources,
+            mode,
+        } => {
+            let result = repository
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|repo| {
+                    let project_data = repo.open(&project)?;
+                    project_data.import_files(root, target.as_deref(), &sources, mode)
+                });
+            let tree = match result.as_ref() {
+                Ok(_) | Err(ProjectError::ImportRollbackFailed) => repository
+                    .clone()
+                    .and_then(|repo| repo.open(&project))
+                    .and_then(|project| project.scan_root(&root)),
+                Err(error) => Err(*error),
+            };
+            ProjectCompletion::Imported {
+                project,
+                root,
+                tree,
+                result,
+            }
+        }
     }
 }
 
@@ -580,6 +626,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn imported_tree_file_has_context_actions_and_external_completion_is_independent() {
+        use crate::{
+            localization::Key,
+            presentation::{ExternalOpenTarget, FilePathKind},
+        };
+
+        let sandbox = Sandbox::new();
+        let root_path = sandbox.0.join("server");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("existing.yml"), "existing: true").unwrap();
+        let source = sandbox.0.join("incoming.yml");
+        fs::write(&source, "incoming: true").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&id, "server", &root_path).unwrap();
+        let root = project.roots()[0].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+
+        let tree = state.model().project.unwrap();
+        let TreeId::File(existing) = tree.rows[0].id else {
+            panic!("expected existing file");
+        };
+        let target = state.import_target(tree.epoch, root, None).unwrap();
+        let external = Action::OpenFileExternally(existing, ExternalOpenTarget::FileManager);
+        assert!(matches!(state.dispatch(external), Effect::OpenExternal(_)));
+        let import = state.import_dropped(target, vec![source.clone()]);
+        assert!(matches!(
+            import,
+            Effect::Project(ProjectOperation::CheckImport { .. })
+        ));
+        assert_eq!(
+            state.project_status(),
+            Some((Key::ProjectImportChecking, false))
+        );
+        state.complete_external_open(Err(ExternalOpenError::HandlerFailed));
+        assert_eq!(
+            state.project_status(),
+            Some((Key::ProjectImportChecking, false))
+        );
+        complete(&mut state, &repo, import);
+        assert_eq!(
+            state.project_status(),
+            Some((Key::ProjectExternalHandlerFailed, true))
+        );
+        assert_eq!(
+            state.dispatch(Action::DismissProjectNotice),
+            Effect::Changed
+        );
+
+        let tree = state.model().project.unwrap();
+        let incoming = tree
+            .rows
+            .iter()
+            .find(|row| row.label.as_ref() == "incoming.yml")
+            .unwrap();
+        let TreeId::File(incoming) = incoming.id else {
+            panic!("expected imported file");
+        };
+        let target = state.import_target(tree.epoch, root, None).unwrap();
+        let expected = root_path.join("incoming.yml");
+        assert_eq!(
+            state.dispatch(Action::CopyFilePath(incoming, FilePathKind::Absolute)),
+            Effect::Clipboard(expected.to_str().unwrap().into()),
+        );
+        let external = Action::OpenFileExternally(incoming, ExternalOpenTarget::FileManager);
+        let Effect::OpenExternal(request) = state.dispatch(external) else {
+            panic!("imported file must support external open");
+        };
+        let result = execute_external_open(Ok(repo.clone()), request, |resolve, _| {
+            assert_eq!(resolve()?, expected);
+            Ok(ExternalOpenOutcome::Opened)
+        });
+        state.complete_external_open(result);
+
+        let conflict = state.import_dropped(target, vec![source.clone()]);
+        complete(&mut state, &repo, conflict);
+        let conflict = state.import_conflict_model().unwrap();
+        assert_eq!(conflict.count, 1);
+        assert_eq!(state.dispatch(external), Effect::None);
+        assert_eq!(state.dispatch(conflict.cancel), Effect::Changed);
+        assert!(state.import_conflict_model().is_none());
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&expected).unwrap());
+        assert!(matches!(state.dispatch(external), Effect::OpenExternal(_)));
     }
 
     #[cfg(unix)]
@@ -1372,6 +1507,50 @@ mod tests {
                 .as_ref(),
             "value: new old old\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_structural_keys_keep_displayed_origin_and_publish_primary() {
+        use eframe::egui::{Event, Key, Modifiers, OutputCommand};
+        let source = "server:\n  name: \"hello world\"\n  port: 25565\nother: true\n";
+        let mut f = EditingFixture::for_file("server.yml", source);
+        f.state.configure_experimental_editor(true);
+        f.state.dispatch(Action::SetCaret(f.file, 2, 12));
+        let key = |shrink| Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL
+                | if shrink {
+                    Modifiers::SHIFT
+                } else {
+                    Modifiers::NONE
+                },
+        };
+        let (state, output) = crate::ui::workbench_frames_for_test(
+            f.state,
+            [
+                vec![],
+                vec![key(false)],
+                vec![],
+                vec![key(false)],
+                vec![],
+                vec![key(true)],
+            ],
+        );
+        let model = state.model().editor.document.unwrap();
+        let selection = model.experimental.unwrap();
+        assert_eq!(&model.document.text[selection.primary.range()], "hello");
+        assert_eq!(model.caret, (2, 12));
+        assert_eq!(selection.displayed_caret, source.find("hello").unwrap() + 2);
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, OutputCommand::TextSelectionSettled(text) if text == "hello")
+        }));
+        output.drop_without_applying_deltas();
+        assert_eq!(model.document.text.as_ref(), source);
+        assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
     }
 
     #[cfg(target_os = "linux")]

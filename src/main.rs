@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod linux_file_drop;
+#[cfg(target_os = "linux")]
 mod linux_graphics;
 mod localization;
 mod platform_open;
@@ -7,10 +9,14 @@ mod project_io;
 mod session_io;
 mod theme;
 mod ui;
+#[cfg(target_os = "linux")]
+mod wayland_file_drop;
 mod workspace;
 
 use eframe::egui;
 use localization::{Key, Localization};
+#[cfg(target_os = "linux")]
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use ui::Studio;
 
 fn main() -> eframe::Result {
@@ -30,6 +36,14 @@ fn main() -> eframe::Result {
             .with_decorations(false),
         ..Default::default()
     };
+
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().any(|arg| arg == "--x11") {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
 
     // Для IDE важнее экономный GPU-аллокатор, чем пиковая пропускная способность.
     // Остальные параметры адаптера и устройства остаются стандартными eframe.
@@ -65,6 +79,19 @@ fn main() -> eframe::Result {
                     }
                 );
             }
+            #[cfg(target_os = "linux")]
+            let wayland_handles = context
+                .display_handle()
+                .ok()
+                .zip(context.window_handle().ok())
+                .and_then(
+                    |(display, window)| match (display.as_raw(), window.as_raw()) {
+                        (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => {
+                            Some((display.display, window.surface))
+                        }
+                        _ => None,
+                    },
+                );
             Ok(Box::new(Studio::new(
                 &context.egui_ctx,
                 localization,
@@ -72,6 +99,8 @@ fn main() -> eframe::Result {
                 empty_window,
                 diagnostics,
                 experimental_editor,
+                #[cfg(target_os = "linux")]
+                wayland_handles,
             )))
         }),
     );

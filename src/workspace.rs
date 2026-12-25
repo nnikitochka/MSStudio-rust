@@ -531,6 +531,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -547,6 +548,8 @@ pub(crate) struct Workspace {
     roots: Vec<Node>,
     files: HashMap<FileId, FileMetadata>,
     file_order: Vec<FileId>,
+    // Вкладки, отсутствующие в актуальном снимке (включая восстановление).
+    retained_files: HashSet<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
     experimental_editor: bool,
@@ -611,6 +614,17 @@ impl Workspace {
         self.active_root
     }
 
+    pub(crate) fn folder_path(
+        &self,
+        root: ServerRootId,
+        folder: FolderId,
+    ) -> Option<std::path::PathBuf> {
+        self.folders
+            .get(&folder)
+            .filter(|source| source.root_id() == root)
+            .map(|source| source.relative_path().to_owned())
+    }
+
     pub(crate) fn select_root(&mut self, root: ServerRootId) -> bool {
         if self.active_root == Some(root) || !self.server_trees.iter().any(|tree| tree.id == root) {
             return false;
@@ -664,6 +678,14 @@ impl Workspace {
     }
 
     fn release_closed_previews(&mut self) {
+        self.retained_files.retain(|file| {
+            if self.open_files.contains(file) {
+                true
+            } else {
+                self.files.remove(file);
+                false
+            }
+        });
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
@@ -714,12 +736,19 @@ impl Workspace {
         self.active_file = file;
         if let Some(file) = file {
             self.touch_resident(file);
-            self.recent_files.retain(|&id| id != file);
-            self.recent_files.insert(0, file);
-            self.recent_files.truncate(MAX_RECENT_FILES);
-            if self.edits.has_experiment(file) {
+            if !self.retained_files.contains(&file) {
+                self.recent_files.retain(|&id| id != file);
+                self.recent_files.insert(0, file);
+                self.recent_files.truncate(MAX_RECENT_FILES);
+            }
+            if let Some(position) = self.edits.experimental_caret(file) {
                 let (line, column) = self.caret(file);
-                self.set_caret(file, line, column);
+                // В резидентном редакторе уже есть диапазон и внутренняя
+                // каретка. Синхронизация нужна лишь при восстановлении
+                // сохранённой позиции в новой модели, а не при смене вкладки.
+                if position != (line, column) {
+                    self.set_caret(file, line, column);
+                }
             }
         }
     }

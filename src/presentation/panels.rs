@@ -207,6 +207,7 @@ pub(crate) struct ProjectRow {
     pub depth: usize,
     pub item: TreeItem,
     pub selected: bool,
+    pub parent: Option<crate::workspace::FolderId>,
     pub select_action: Action,
     pub activate_action: Action,
     pub disclosure_action: Option<Action>,
@@ -535,7 +536,13 @@ impl WorkbenchModel {
             menu: state.show_menu.then(|| workbench_menu(state)),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
-                collect_rows(&state.workspace, state.workspace.nodes(), 0, &mut rows);
+                collect_rows(
+                    &state.workspace,
+                    state.workspace.nodes(),
+                    0,
+                    None,
+                    &mut rows,
+                );
                 ProjectModel {
                     root: state.workspace.active_root(),
                     epoch: state.workspace.epoch(),
@@ -848,7 +855,13 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
     }
 }
 
-fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut Vec<ProjectRow>) {
+fn collect_rows(
+    workspace: &Workspace,
+    nodes: &[Node],
+    depth: usize,
+    parent: Option<crate::workspace::FolderId>,
+    rows: &mut Vec<ProjectRow>,
+) {
     for node in nodes {
         match node {
             Node::Folder {
@@ -868,12 +881,13 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                         kind: *kind,
                     },
                     selected: workspace.selected_node() == Some(node_id),
+                    parent,
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: (!children.is_empty()).then_some(Action::ToggleFolder(*id)),
                 });
                 if expanded {
-                    collect_rows(workspace, children, depth + 1, rows);
+                    collect_rows(workspace, children, depth + 1, Some(*id), rows);
                 }
             }
             Node::File(id) => {
@@ -887,6 +901,7 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     depth,
                     item: TreeItem::File(meta.kind),
                     selected: workspace.selected_node() == Some(node_id),
+                    parent,
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: None,

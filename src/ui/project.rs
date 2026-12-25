@@ -268,6 +268,10 @@ impl Studio {
             scroll = scroll.scroll_offset(offset);
         }
         let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
+        let mut drop_view = panel
+            .root
+            .filter(|_| enabled)
+            .map(|root| super::file_drop::DropView::new(panel.epoch, root, body));
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное
@@ -304,10 +308,31 @@ impl Studio {
                 .with_max_y(origin + padding + end as f32 * height);
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
-                    self.tree_row(ui, body, row, panel.active, actions);
+                    let (_, row_bounds) = self.tree_row(ui, body, row, panel.active, actions);
+                    if let Some(view) = &mut drop_view {
+                        let folder = match row.id {
+                            TreeId::Folder(folder) => Some(folder),
+                            TreeId::File(_) => row.parent,
+                        };
+                        view.row(row_bounds, folder);
+                    }
                 }
             });
         });
+        if let Some(view) = drop_view {
+            view.show(ui.ctx());
+            if self
+                .file_drop_position
+                .is_some_and(|position| body.contains(position))
+            {
+                ui.painter().rect_stroke(
+                    body,
+                    metrics::TREE_SELECTION_RADIUS,
+                    eframe::egui::Stroke::new(1., color(self.palette.selection)),
+                    eframe::egui::StrokeKind::Inside,
+                );
+            }
+        }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if enabled
             && let Some(root) = panel.root
@@ -326,7 +351,7 @@ impl Studio {
         model: &ProjectRow,
         active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> (bool, Rect) {
         let label = model.label.as_ref();
         let galley = layout_label(
             ui.painter(),
@@ -372,7 +397,11 @@ impl Studio {
         let response = interactive(ui, ("tree-row", model.id), select_rect, label);
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
-        if model.selected || hovered {
+        let drop_hovered = ui.is_enabled()
+            && self
+                .file_drop_position
+                .is_some_and(|position| row.intersect(viewport).contains(position));
+        if model.selected || hovered || drop_hovered {
             ui.painter().rect_filled(
                 geometry.selection,
                 metrics::TREE_SELECTION_RADIUS,
@@ -382,6 +411,8 @@ impl Studio {
                     } else {
                         self.palette.inactive_selection
                     }
+                } else if drop_hovered {
+                    self.palette.selection
                 } else {
                     self.palette.row_hover
                 }),
@@ -414,7 +445,7 @@ impl Studio {
             actions.push(model.select_action);
         }
         if !model.has_context_menu() {
-            return;
+            return (hovered, row);
         }
         response.context_menu(|ui| {
             for entry in project_row_menu(&self.presentation, model) {
@@ -452,6 +483,7 @@ impl Studio {
                 }
             }
         });
+        (hovered, row)
     }
 
     fn project_menu_command(
@@ -517,6 +549,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
@@ -603,6 +636,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
@@ -716,6 +750,7 @@ mod tests {
                     depth: 0,
                     item: TreeItem::File(FileKind::Text),
                     selected: false,
+                    parent: None,
                     select_action: Action::Unavailable,
                     activate_action: Action::Unavailable,
                     disclosure_action: None,

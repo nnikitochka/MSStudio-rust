@@ -4,13 +4,57 @@ use eframe::egui::{Area, Button, Frame, Id, Modal, Order, ScrollArea, TextEdit, 
 
 use crate::{
     localization::Key,
-    presentation::{Action, ProjectAction, ProjectManagerModel},
+    presentation::{Action, ImportConflictModel, ProjectAction, ProjectManagerModel},
     theme::metrics,
 };
 
 use super::{Studio, scroll::IslandScrollArea, widgets::color, window::modal_chrome_contains};
 
 impl Studio {
+    pub(super) fn import_conflict_modal(&mut self, ui: &mut Ui, model: ImportConflictModel) {
+        let mut action = None;
+        let response = Modal::new(Id::unique("project-import-conflict"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let localization = self.localization;
+                ui.heading(localization.text(Key::ProjectImportConflictTitle));
+                let body = localization
+                    .text(Key::ProjectImportConflictBody)
+                    .replace("{count}", &model.count.to_string());
+                ui.label(body);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(localization.text(Key::ProjectImportReplace))
+                        .clicked()
+                    {
+                        action = Some(model.replace);
+                    }
+                    if ui
+                        .button(localization.text(Key::ProjectImportRename))
+                        .clicked()
+                    {
+                        action = Some(model.rename);
+                    }
+                    if ui
+                        .button(localization.text(Key::ProjectImportCancel))
+                        .clicked()
+                    {
+                        action = Some(model.cancel);
+                    }
+                });
+            });
+        if response.should_close() {
+            action = Some(model.cancel);
+        }
+        if let Some(action) = action {
+            let effect = self.presentation.dispatch(action);
+            self.apply_effect(ui.ctx(), effect);
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn project_manager(
         &self,
         ui: &mut Ui,
