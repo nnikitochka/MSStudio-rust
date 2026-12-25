@@ -84,6 +84,9 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     context.set_visuals(visuals);
     context.global_style_mut(|style| {
         style.spacing.item_spacing = egui::Vec2::ZERO;
+        // IntelliJ popup border insets=1 and selection arc=8 at 100%.
+        style.spacing.menu_margin = egui::Margin::same(1);
+        style.visuals.menu_corner_radius = 8.into();
         style.override_font_id = Some(FontId::proportional(metrics::BODY_SIZE));
         style.animation_time = 0.0;
     });

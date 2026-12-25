@@ -228,6 +228,15 @@ pub(crate) mod metrics {
     pub const TREE_RENDERER_PADDING: f32 = 2.;
     pub const TREE_ICON_TEXT_GAP: f32 = 2.;
     pub const TREE_RENDERER_TEXT_BORDER: f32 = 1.;
+    // IntelliJ IDEA New UI: List.rowHeight=28, popup selection outerInsets=1,7,
+    // innerInsets=0,6 and selection arc=8 (logical px at 100%).
+    pub const POPUP_MENU_ROW_HEIGHT: f32 = 28.;
+    pub const POPUP_MENU_OUTER_INSET_Y: f32 = 1.;
+    pub const POPUP_MENU_OUTER_INSET_X: f32 = 7.;
+    pub const POPUP_MENU_ITEM_INSET_X: f32 = 6.;
+    pub const POPUP_MENU_SELECTION_RADIUS: f32 = 4.;
+    pub const POPUP_MENU_SEPARATOR_HEIGHT: f32 = 3.;
+    pub const POPUP_MENU_SEPARATOR_EDGE_INSET_X: f32 = 1.;
     pub const PROJECT_HEADER_LABEL_INSET: f32 = 12.;
     pub const PROJECT_HEADER_TOOLBAR_INSET: f32 = 8.;
     pub const PROJECT_HEADER_BUTTON_SIZE: f32 = 22.;
