@@ -883,7 +883,7 @@ impl Workspace {
                         .metadata
                         .indent_guides
                         .as_ref()
-                        .is_some_and(|guides| !guides.is_empty())
+                        .is_some_and(|guides| guides.has_rows())
                         || editor.metadata.analysis.as_ref().is_some_and(
                             |snapshot| match snapshot {
                                 AnalysisSnapshot::Authoritative(snapshot)

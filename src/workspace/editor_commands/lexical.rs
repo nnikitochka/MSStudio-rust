@@ -95,6 +95,47 @@ pub(crate) fn matching_braces(
         && guard.yaml_block.is_none()
 }
 
+/// Лексическая граница одной физической строки для визуальных ролей
+/// направляющих. Начальное состояние новое, поэтому продолжения уже
+/// известных скаляров обрабатываются самим индексом направляющих.
+pub(crate) struct LineFence<'a> {
+    pub quote: Option<Quote>,
+    pub block_indicator: Option<&'a str>,
+    pub value_start: usize,
+    pub comment_start: Option<usize>,
+    pub flow: Vec<u8>,
+}
+
+pub(crate) fn line_fence(line: &str, format: SyntaxFormat) -> LineFence<'_> {
+    let mut guard = LiteralGuard::new(format);
+    let mut fence = LineFence {
+        quote: None,
+        block_indicator: None,
+        value_start: 0,
+        comment_start: None,
+        flow: Vec::new(),
+    };
+    guard.observe_scan(line, |event| match event {
+        ScanEvent::StructuralBrace(symbol) => fence.flow.push(symbol),
+        ScanEvent::ValueStart(start) => fence.value_start = start,
+        ScanEvent::BlockIndicator(start, end) => fence.block_indicator = line.get(start..end),
+        ScanEvent::Comment(start) => fence.comment_start = Some(start),
+        ScanEvent::Brace(..) => {}
+    });
+    fence.quote = guard.quote;
+    fence
+}
+
+// Наблюдатели команд и направляющих используют один и тот же проход.
+// Для команд события, которых они не читают, не собираются в массивы.
+enum ScanEvent {
+    Brace(usize, u8),
+    StructuralBrace(u8),
+    ValueStart(usize),
+    BlockIndicator(usize, usize),
+    Comment(usize),
+}
+
 pub(super) fn marker(format: SyntaxFormat, row: &str) -> Option<(usize, usize)> {
     let start = row
         .bytes()
@@ -148,6 +189,14 @@ impl LiteralGuard {
     }
 
     fn observe_braces(&mut self, line: &str, mut brace: impl FnMut(usize, u8)) -> bool {
+        self.observe_scan(line, |event| {
+            if let ScanEvent::Brace(offset, symbol) = event {
+                brace(offset, symbol);
+            }
+        })
+    }
+
+    fn observe_scan(&mut self, line: &str, mut event: impl FnMut(ScanEvent)) -> bool {
         self.comment = false;
         self.node_start = true;
         if self.format == SyntaxFormat::Properties {
@@ -205,6 +254,7 @@ impl LiteralGuard {
                 || (self.format == SyntaxFormat::Hocon && bytes[i..].starts_with(b"//"))
             {
                 self.comment = true;
+                event(ScanEvent::Comment(i));
                 break;
             }
             if (byte == b'"'
@@ -218,7 +268,7 @@ impl LiteralGuard {
                 continue;
             }
             if matches!(byte, b'[' | b']' | b'{' | b'}') {
-                brace(i, byte);
+                event(ScanEvent::Brace(i, byte));
             }
             // Допускаем anchors/tags перед индикатором. Непонятный случай
             // считаем литеральным, а не превращаем случайно часть строки в код.
@@ -235,6 +285,9 @@ impl LiteralGuard {
                     let tail = &line[i + 1 + end..];
                     if tail.trim().is_empty() || tail.trim_start().starts_with('#') {
                         self.yaml_block = Some(indent);
+                        if node_start {
+                            event(ScanEvent::BlockIndicator(i, i + 1 + end));
+                        }
                         return true;
                     }
                 }
@@ -254,9 +307,11 @@ impl LiteralGuard {
                 // В flow-коллекциях пробелы между ключом, запятой и
                 // quoted scalar необязательны. Не пропускаем такой literal.
                 if matches!(byte, b'[' | b'{') && (node_start || self.yaml_flow != 0) {
+                    event(ScanEvent::StructuralBrace(byte));
                     self.yaml_flow += 1;
                     node_start = true;
                 } else if matches!(byte, b']' | b'}') && self.yaml_flow != 0 {
+                    event(ScanEvent::StructuralBrace(byte));
                     self.yaml_flow -= 1;
                     node_start = false;
                 } else if byte == b',' && self.yaml_flow != 0 {
@@ -264,8 +319,17 @@ impl LiteralGuard {
                 } else if byte == b':' && (self.yaml_flow != 0 || !block_value && boundary) {
                     block_value = self.yaml_flow == 0;
                     node_start = true;
+                    event(ScanEvent::ValueStart(i + 1));
                 } else {
+                    // Один физический ряд может завершать flow, открытый
+                    // в предыдущем. Сохраняем этот кандидат для fence.
+                    if node_start && matches!(byte, b']' | b'}') {
+                        event(ScanEvent::StructuralBrace(byte));
+                    }
                     node_start = node_start && matches!(byte, b'-' | b'?') && boundary;
+                    if node_start {
+                        event(ScanEvent::ValueStart(i + 1));
+                    }
                 }
             }
             i += 1;
