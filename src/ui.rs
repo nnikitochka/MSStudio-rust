@@ -704,6 +704,16 @@ impl Studio {
                         ) =>
                 {
                     self.presentation.end_experimental_typing();
+                    if input.commands.iter().any(|command| {
+                        matches!(
+                            command,
+                            crate::presentation::EditorInput::DeleteSurrounding { .. }
+                        )
+                    }) {
+                        let owner =
+                            editor::editable::widget_id(input.epoch, input.id, input.generation);
+                        editor::experimental::invalidate_composition(ui.ctx(), owner);
+                    }
                     if editor::experimental::has_document_input(&input) {
                         self.presentation
                             .session_notice(Key::EditorExperimentalInputInterrupted);
@@ -748,9 +758,18 @@ impl Studio {
         // Find продвигается только после принятой правки, не после
         // отклонённого или устаревшего намерения UI.
         let owner = editor::editable::widget_id(input.epoch, input.id, input.generation);
+        let surrounding = input.commands.iter().any(|command| {
+            matches!(
+                command,
+                crate::presentation::EditorInput::DeleteSurrounding { .. }
+            )
+        });
         let feedback = self
             .presentation
             .apply_experimental_input(input, Instant::now());
+        if surrounding && (!feedback.surrounding_applied || feedback.error.is_some()) {
+            editor::experimental::invalidate_composition(context, owner);
+        }
         if feedback.error.is_none()
             && let Some(byte) = feedback.find_resume
         {

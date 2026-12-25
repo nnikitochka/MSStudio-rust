@@ -83,12 +83,18 @@ pub(crate) enum EditorInput {
         exact: Option<(Selection, usize)>,
     },
     ScrollRows(i32),
+    DeleteSurrounding {
+        source: Selection,
+        before_chars: usize,
+        after_chars: usize,
+    },
     PastePrimaryAt {
         source: Selection,
         target: usize,
         text: String,
     },
     Insert(String),
+    ImeCommit(String),
     Type(String),
     Backspace,
     Delete,
@@ -103,6 +109,26 @@ pub(crate) enum EditorInput {
 }
 
 impl EditorInput {
+    fn valid_surrounding_batch(commands: &[Self]) -> bool {
+        if !commands
+            .iter()
+            .any(|command| matches!(command, Self::DeleteSurrounding { .. }))
+        {
+            return true;
+        }
+        let mut deleted = false;
+        let mut committed = false;
+        for command in commands {
+            match command {
+                Self::EndTyping => {}
+                Self::DeleteSurrounding { .. } if !deleted => deleted = true,
+                Self::ImeCommit(_) if deleted && !committed => committed = true,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn permitted_read_only(&self) -> bool {
         matches!(
             self,
@@ -146,6 +172,7 @@ pub(crate) struct ExperimentalFeedback {
     pub reveal_caret: bool,
     pub scroll_rows: i32,
     pub scroll_revision: Option<Revision>,
+    pub surrounding_applied: bool,
     pub error: Option<EditError>,
 }
 
@@ -331,6 +358,77 @@ impl ExperimentalState {
             guard,
         )?;
         self.pairs.clear();
+        Ok(outcome)
+    }
+
+    fn delete_surrounding(
+        &mut self,
+        revision: Revision,
+        source: Selection,
+        before_chars: usize,
+        after_chars: usize,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        if self.buffer.selections().primary() != source {
+            return Err(EditError::StaleRevision);
+        }
+        let range = source.range();
+        let text = self.buffer.text();
+        // Протокол IME задаёт число скаляров Unicode, не число графем
+        // и не байты UTF-8. Не удаляем лишние символы при большом счётчике.
+        let start = text[..range.start]
+            .char_indices()
+            .rev()
+            .take(before_chars)
+            .last()
+            .map_or(range.start, |(byte, _)| byte);
+        let end = text[range.end..]
+            .char_indices()
+            .take(after_chars)
+            .last()
+            .map_or(range.end, |(byte, ch)| range.end + byte + ch.len_utf8());
+        if start == range.start && end == range.end {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let shift = range.start - start;
+        let selection = Selection {
+            anchor: source.anchor - shift,
+            head: source.head - shift,
+        };
+        // Не копируем и не удаляем само выделение. При непустом
+        // промежутке две непересекающиеся замены входят в одну транзакцию.
+        let left = start..range.start;
+        let right = range.end..end;
+        let outer = start..end;
+        let outcome = if range.is_empty() || left.is_empty() || right.is_empty() {
+            let removed = if range.is_empty() {
+                outer
+            } else if left.is_empty() {
+                right
+            } else {
+                left
+            };
+            self.replace_tracked(removed, "", selection, guard)?
+        } else {
+            self.buffer.apply_guarded(
+                revision,
+                &[
+                    Replacement {
+                        range: left,
+                        text: "",
+                    },
+                    Replacement {
+                        range: right,
+                        text: "",
+                    },
+                ],
+                &[selection],
+                0,
+                guard,
+            )?
+        };
+        self.pairs.clear();
+        self.expansion = None;
         Ok(outcome)
     }
 
@@ -746,6 +844,10 @@ impl Workspace {
         {
             return feedback;
         }
+        if !EditorInput::valid_surrounding_batch(&input.commands) {
+            feedback.error = Some(EditError::StaleRevision);
+            return feedback;
+        }
         // Hit-test при отпускании принадлежит отдельному жесту. Не
         // применяем соседний ввод, если UI прислал неоднозначный пакет.
         if input.commands.len() != 1
@@ -963,12 +1065,35 @@ impl Workspace {
                     EditorInput::Operation(operation) => {
                         editor.apply_operation(operation, before.as_ref(), guard)
                     }
+                    EditorInput::DeleteSurrounding {
+                        source,
+                        before_chars,
+                        after_chars,
+                    } => {
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        let outcome = editor.delete_surrounding(
+                            revision,
+                            source,
+                            before_chars,
+                            after_chars,
+                            guard,
+                        );
+                        feedback.surrounding_applied = outcome.is_ok();
+                        outcome
+                    }
                     EditorInput::PastePrimaryAt {
                         source,
                         target,
                         text,
                     } => editor.paste_primary_at(source, target, &text, guard),
-                    EditorInput::Insert(value) => {
+                    EditorInput::ImeCommit(value) if matches!(value.as_str(), "\n" | "\r") => {
+                        // Такой протокольный Commit не заменяет обычное событие Enter.
+                        continue;
+                    }
+                    EditorInput::Insert(value) | EditorInput::ImeCommit(value) => {
                         if value.is_empty() {
                             continue;
                         }
@@ -1245,3 +1370,6 @@ mod long_row_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod primary_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod ime_surrounding_tests;

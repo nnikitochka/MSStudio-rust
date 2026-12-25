@@ -2,8 +2,8 @@
 //! владельцу документа, а не хранит текст, undo или рабочую копию.
 
 use eframe::egui::{
-    Context, Event, FontId, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect,
-    Response, Stroke, Ui, Vec2, output::IMEOutput, pos2, vec2,
+    Context, Event, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect, Response,
+    Ui, Vec2, output::IMEOutput, pos2, vec2,
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use super::{
 };
 
 mod comment_link;
+mod composition;
 pub(super) mod find_input;
 mod pointer;
 mod primary_paste;
@@ -32,7 +33,6 @@ pub(in crate::ui) mod vertical;
 use pointer::{Gesture, Hit, PointerHit, PointerKind};
 
 const MAX_PLATFORM_EVENTS: usize = 4096;
-const MAX_PREEDIT_VISIBLE: usize = 2048;
 
 #[derive(Clone)]
 struct Interaction {
@@ -45,12 +45,13 @@ struct Interaction {
     vertical_goal: Option<vertical::Goal>,
     editable: bool,
     skip_reveal: bool,
-    preedit: String,
+    preedit: composition::Preview,
     preedit_active: bool,
     logical_focus: bool,
     editing_focus: bool,
     owned_last_frame: bool,
     invalid_ime_commit: bool,
+    interrupt_ime_next: bool,
     owns_composition: bool,
 }
 
@@ -192,6 +193,16 @@ pub(in crate::ui) fn composition_active(ctx: &Context, owner: Id) -> bool {
     Interaction::lookup(ctx, owner).is_some_and(|state| state.owns_composition)
 }
 
+pub(in crate::ui) fn invalidate_composition(ctx: &Context, owner: Id) {
+    if let Some(mut state) = Interaction::lookup(ctx, owner) {
+        state.cancel_composition();
+        state.invalid_ime_commit = true;
+        state.interrupt_ime_next = true;
+        state.store(ctx);
+        ctx.request_repaint();
+    }
+}
+
 pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool {
     let owner = super::editable::widget_id(document.epoch, document.id, document.generation);
     document.experimental.as_ref().is_some_and(|model| {
@@ -318,6 +329,7 @@ pub(super) struct Surface<'a> {
     primary_paste: Option<primary_paste::Paste>,
     fills: Vec<selection_rows::Fill>,
     caret_rect: Option<(Rect, f32)>,
+    composition_row: Option<composition::Row>,
     enabled: bool,
     focused: bool,
     viewport_rect: Rect,
@@ -363,14 +375,17 @@ impl<'a> Surface<'a> {
             vertical_goal: None,
             editable: active.editable,
             skip_reveal: false,
-            preedit: String::new(),
+            preedit: composition::Preview::default(),
             preedit_active: false,
             logical_focus: editor_active,
             editing_focus: editor_active,
             owned_last_frame: false,
             invalid_ime_commit: interrupt_previous,
+            interrupt_ime_next: false,
             owns_composition: false,
         });
+        let interrupt_previous =
+            interrupt_previous || std::mem::take(&mut state.interrupt_ime_next);
         // Переход в режим чтения сохраняет диапазон, но не продолжает
         // незавершённый захват текста, ссылку или набор с прошлым правом.
         if state.editable != active.editable {
@@ -520,6 +535,7 @@ impl<'a> Surface<'a> {
             primary_paste,
             fills: Vec::new(),
             caret_rect: None,
+            composition_row: None,
             enabled,
             focused,
             viewport_rect,
@@ -583,6 +599,24 @@ impl<'a> Surface<'a> {
         (index, cell_width): (usize, f32),
     ) {
         if self.enabled {
+            if self.active.editable
+                && index
+                    == self.active.document.line_index(
+                        self.active
+                            .experimental
+                            .as_ref()
+                            .unwrap()
+                            .primary
+                            .range()
+                            .start,
+                    )
+            {
+                self.composition_row = Some(composition::Row {
+                    index,
+                    rect: row.rect,
+                    origin,
+                });
+            }
             if let Some(paste) = &mut self.primary_paste {
                 paste.hit_row(ui, visual, &self.active.document, row, origin, index);
             }
@@ -816,6 +850,7 @@ impl<'a> Surface<'a> {
             return Some(Err(Label::EditorExperimentalInputInterrupted));
         }
         let mut stale_commit = false;
+        let mut composition_activity = false;
         let mut publish = false;
         let os = ui.ctx().os();
         let (delay, distance) = ui.ctx().options(|options| {
@@ -899,6 +934,17 @@ impl<'a> Surface<'a> {
                     )
                 })
                 .flatten();
+            let mut surrounding_blocked = false;
+            let (surrounding_packet, preserve_commit) = ui.input(|input| {
+                (
+                    composition::surrounding_packet(&input.events),
+                    // При неоднозначном middle + Commit не вставляем PRIMARY,
+                    // но и не уничтожаем подтверждение действующей IME.
+                    self.state.owns_composition
+                        && input.events.iter().any(|event| matches!(event, Event::MiddleClickPaste{..}))
+                        && input.events.iter().any(|event| matches!(event, Event::Ime(ImeEvent::Commit(text)) if !text.is_empty())),
+                )
+            });
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -952,6 +998,11 @@ impl<'a> Surface<'a> {
                             publish |= self.state.gesture.release(*pos, time, distance);
                             command
                         }
+                        Event::PointerButton {
+                            pressed: true,
+                            button: PointerButton::Middle,
+                            ..
+                        } if preserve_commit => None,
                         Event::PointerButton { pressed: true, .. } if focused => {
                             interrupt_ime |= self.state.cancel_composition();
                             Some(EditorInput::EndTyping)
@@ -969,7 +1020,19 @@ impl<'a> Surface<'a> {
                         }
                         _ if !focused => None,
                         Event::Ime(_) if !self.active.editable => return false,
-                        Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                        Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text))
+                            if matches!(text.as_str(), "\n" | "\r") =>
+                        {
+                            return false;
+                        }
+                        Event::Ime(ImeEvent::Preedit {
+                            text,
+                            active_range_chars,
+                        }) => {
+                            if surrounding_blocked {
+                                return false;
+                            }
+                            composition_activity = true;
                             self.state.preedit_active = !text.is_empty();
                             if self.state.preedit_active {
                                 self.state.vertical_goal = None;
@@ -979,18 +1042,45 @@ impl<'a> Surface<'a> {
                                 self.state.invalid_ime_commit = false;
                                 self.state.owns_composition = true;
                             }
-                            let preview = first_preedit_line(text);
-                            self.state.preedit.clear();
-                            self.state.preedit.push_str(preview);
+                            self.state.preedit.update(text, active_range_chars.clone());
                             return false;
                         }
+                        Event::Ime(ImeEvent::DeleteSurrounding {
+                            before_chars,
+                            after_chars,
+                        }) => {
+                            let valid_owner = !self.state.invalid_ime_commit
+                                && (self.previous_owner || self.state.owns_composition);
+                            if !valid_owner
+                                || !surrounding_packet
+                                || commands
+                                    .iter()
+                                    .any(|cmd| !matches!(cmd, EditorInput::EndTyping))
+                            {
+                                interrupt_ime |= self.state.cancel_composition();
+                                self.state.invalid_ime_commit = true;
+                                surrounding_blocked = true;
+                                composition_activity = true;
+                                return false;
+                            }
+                            composition_activity = true;
+                            Some(EditorInput::DeleteSurrounding {
+                                source: model.primary,
+                                before_chars: *before_chars,
+                                after_chars: *after_chars,
+                            })
+                        }
                         Event::Ime(ImeEvent::Commit(text)) => {
+                            composition_activity = true;
                             let valid_owner = !self.state.invalid_ime_commit
                                 && (self.previous_owner || self.state.owns_composition);
                             let had_composition = self.state.owns_composition;
                             self.state.preedit.clear();
                             self.state.owns_composition = false;
                             self.state.preedit_active = false;
+                            if !valid_owner && text.is_empty() {
+                                return false;
+                            }
                             self.state.invalid_ime_commit = false;
                             if !valid_owner && !text.is_empty() {
                                 stale_commit = true;
@@ -1001,7 +1091,7 @@ impl<'a> Surface<'a> {
                                 // Preedit; это тоже завершение серии автопар.
                                 commands.push(EditorInput::EndTyping);
                             }
-                            (!text.is_empty()).then(|| EditorInput::Insert(std::mem::take(text)))
+                            (!text.is_empty()).then(|| EditorInput::ImeCommit(std::mem::take(text)))
                         }
                         Event::Key {
                             key: Key::Escape,
@@ -1078,25 +1168,44 @@ impl<'a> Surface<'a> {
             self.state.editing_focus = focused;
         }
         self.state.owned_last_frame = focused;
+        if composition_activity || interrupt_ime {
+            ui.ctx().request_repaint();
+        }
         if focused {
             ui.memory_mut(|memory| memory.request_focus(self.state.owner));
             if let Some((rect, left)) = self.caret_rect {
+                let mut ime_rect = rect;
                 if !self
                     .state
                     .text_drag
                     .as_ref()
                     .is_some_and(text_drag::Drag::moving)
                 {
-                    caret::paint_virtual(
-                        ui,
-                        self.state.owner,
-                        self.state.caret,
-                        (rect, left),
-                        self.viewport_rect,
-                        !commands.is_empty() || self.prepainted,
-                        color(palette.caret),
-                    );
-                    paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
+                    if self.state.preedit.is_empty() {
+                        caret::paint_virtual(
+                            ui,
+                            self.state.owner,
+                            self.state.caret,
+                            (rect, left),
+                            self.viewport_rect,
+                            composition_activity || !commands.is_empty() || self.prepainted,
+                            color(palette.caret),
+                        );
+                    } else {
+                        ime_rect = self.state.preedit.paint(
+                            ui,
+                            composition::Target {
+                                document: &self.active.document,
+                                selection: model.primary,
+                                row: self.composition_row,
+                                caret: rect,
+                                clip: self.viewport_rect,
+                                owner: self.state.owner,
+                                restart: composition_activity,
+                            },
+                            palette,
+                        );
+                    }
                 }
                 if self.active.editable {
                     let global = ui
@@ -1107,7 +1216,7 @@ impl<'a> Surface<'a> {
                         output.ime = Some(IMEOutput {
                             purpose: IMEPurpose::Normal,
                             rect: global * self.viewport_rect,
-                            cursor_rect: global * rect,
+                            cursor_rect: global * ime_rect,
                             should_interrupt_composition: interrupt_ime,
                         });
                     });
@@ -1143,31 +1252,6 @@ impl<'a> Surface<'a> {
             commands,
         }))
     }
-}
-
-fn first_preedit_line(text: &str) -> &str {
-    let line = text.lines().next().unwrap_or_default();
-    &line[..line.floor_char_boundary(MAX_PREEDIT_VISIBLE.min(line.len()))]
-}
-
-fn paint_preedit(ui: &Ui, caret: Rect, clip: Rect, preview: &str, palette: &EditorPalette) {
-    if preview.is_empty() || !clip.intersects(caret) {
-        return;
-    }
-    let painter = ui.painter_at(clip);
-    let galley = painter.layout_no_wrap(
-        preview.to_owned(),
-        FontId::monospace(metrics::BODY_SIZE),
-        color(palette.text),
-    );
-    let origin = pos2(caret.left(), caret.center().y - galley.size().y * 0.5);
-    let rect = Rect::from_min_size(origin, galley.size());
-    painter.rect_filled(rect, 0., color(palette.current_line));
-    painter.galley(origin, galley, color(palette.text));
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1., color(palette.caret)),
-    );
 }
 
 fn bounded_pointer(pos: Pos2, document: Rect, viewport: Rect) -> Pos2 {
@@ -2316,6 +2400,179 @@ mod tests {
     }
 
     #[test]
+    fn actual_ime_delete_requires_owner_and_only_allows_a_following_ime_commit() {
+        let ctx = Context::default();
+        let doc = selected_fixture(4, 1);
+        let source = doc.experimental.as_ref().unwrap().primary;
+        let preedit = || {
+            Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: Some(1..2),
+            })
+        };
+        let delete = || {
+            Event::Ime(ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 2,
+            })
+        };
+        let commit = || Event::Ime(ImeEvent::Commit("完成".into()));
+
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        let deletion = route(&ctx, &doc, true, false, vec![delete()])
+            .and_then(Result::ok)
+            .expect("IME DeleteSurrounding");
+        assert!(
+            matches!(deletion.commands.as_slice(),[EditorInput::DeleteSurrounding{
+            source: original,before_chars:1,after_chars:2
+        }] if *original == source)
+        );
+        assert!(Interaction::previous(&ctx).unwrap().owns_composition);
+
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        let both = route(&ctx, &doc, true, false, vec![delete(), commit()])
+            .and_then(Result::ok)
+            .expect("ordered IME deletion and commit");
+        assert!(matches!(both.commands.as_slice(),[
+            EditorInput::DeleteSurrounding{..},EditorInput::ImeCommit(text)
+        ] if text == "完成"));
+
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        let paste = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![delete(), Event::Paste("ordinary".into())],
+        )
+        .and_then(Result::ok)
+        .expect("ordinary paste remains");
+        assert!(
+            matches!(paste.commands.as_slice(),[EditorInput::Insert(text)] if text == "ordinary")
+        );
+
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        assert!(matches!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![delete(), delete(), preedit(), commit()]
+            ),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        let owner = Interaction::previous(&ctx).unwrap().owner;
+        invalidate_composition(&ctx, owner);
+        assert!(matches!(
+            route(&ctx, &doc, true, false, vec![commit()]),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+    }
+
+    #[test]
+    fn ambiguous_primary_and_ime_commit_preserves_committed_composition_only() {
+        let ctx = Context::default();
+        let doc = selected_fixture(4, 1);
+        let at = pos2(100., 120.);
+        let _ = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: Some(1..2),
+            })],
+        );
+        let committed = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![
+                middle_press(at),
+                primary_text(at),
+                Event::Ime(ImeEvent::Commit("完成".into())),
+            ],
+        )
+        .and_then(Result::ok)
+        .expect("commit is not a PRIMARY paste");
+        assert!(
+            matches!(committed.commands.as_slice(),[EditorInput::ImeCommit(text)] if text == "完成")
+        );
+    }
+
+    #[test]
+    fn pure_ime_return_is_not_a_second_enter_but_multiline_commit_is_retained() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let enter = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![
+                Event::Ime(ImeEvent::Preedit {
+                    text: "\r".into(),
+                    active_range_chars: None,
+                }),
+                Event::Ime(ImeEvent::Commit("\n".into())),
+                key(Key::Enter, Modifiers::NONE),
+            ],
+        )
+        .and_then(Result::ok)
+        .expect("one keyboard Enter");
+        assert!(matches!(
+            enter.commands.as_slice(),
+            [EditorInput::Operation(_), EditorInput::PublishSelection]
+        ));
+        let _ = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: Some(1..2),
+            })],
+        );
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![
+                    Event::Ime(ImeEvent::Preedit {
+                        text: "\n".into(),
+                        active_range_chars: None
+                    }),
+                    Event::Ime(ImeEvent::Commit("\r".into()))
+                ]
+            )
+            .is_none()
+        );
+        assert!(
+            Interaction::previous(&ctx)
+                .is_some_and(|state| state.owns_composition && !state.preedit.is_empty())
+        );
+        let committed = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Commit("完成\n继续".into()))],
+        )
+        .and_then(Result::ok)
+        .expect("multiline IME commit");
+        assert!(
+            matches!(committed.commands.as_slice(),[EditorInput::ImeCommit(text)] if text=="完成\n继续")
+        );
+    }
+
+    #[test]
     fn ime_preedit_cancel_and_modal_do_not_mutate_or_route_stale_commit() {
         let ctx = Context::default();
         let mut doc = fixture();
@@ -2354,7 +2611,7 @@ mod tests {
             .ok()
             .unwrap();
         assert!(
-            matches!(applied.commands.as_slice(), [EditorInput::EndTyping, EditorInput::Insert(text)] if text == "完成")
+            matches!(applied.commands.as_slice(), [EditorInput::EndTyping, EditorInput::ImeCommit(text)] if text == "完成")
         );
         assert!(matches!(
             route(&ctx, &doc, true, false, vec![preedit()])
@@ -2399,7 +2656,7 @@ mod tests {
         .ok()
         .unwrap();
         assert!(
-            matches!(batch.commands.as_slice(), [EditorInput::EndTyping, EditorInput::Insert(text)] if text == "完成")
+            matches!(batch.commands.as_slice(), [EditorInput::EndTyping, EditorInput::ImeCommit(text)] if text == "完成")
         );
     }
 

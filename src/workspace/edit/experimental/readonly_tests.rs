@@ -81,6 +81,12 @@ fn restored_conflict_rejects_all_text_operations_before_change_or_clipboard_side
             target: 0,
             text: "write".into(),
         },
+        E::DeleteSurrounding {
+            source: original,
+            before_chars: 0,
+            after_chars: 1,
+        },
+        E::ImeCommit("x".into()),
         E::Type("x".into()),
         E::Insert("x".into()),
         E::Cut,
