@@ -152,13 +152,10 @@ pub(super) fn throwable_line(line: &str) -> bool {
         let Some((method, location)) = frame.split_once('(') else {
             return false;
         };
-        return method.contains('.')
-            && method.chars().all(|c| {
-                c.is_alphanumeric() || matches!(c, '.' | '$' | '_' | '/' | '-' | '<' | '>' | '@')
-            })
+        return frame_method(method)
             && location
                 .split_once(')')
-                .is_some_and(|(file, _)| !file.trim().is_empty());
+                .is_some_and(|(file, _)| frame_location(file));
     }
     if indented && let Some(rest) = text.strip_prefix("... ") {
         let Some((count, suffix)) = rest.split_once(' ') else {
@@ -178,6 +175,61 @@ pub(super) fn throwable_line(line: &str) -> bool {
     exception_class(name)
 }
 
+fn java_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+fn frame_method(frame: &str) -> bool {
+    let Some((owner, method)) = frame.rsplit_once('.') else {
+        return false;
+    };
+    if !(java_identifier(method) || matches!(method, "<init>" | "<clinit>"))
+        || !owner
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_' | '/' | '-' | '@'))
+    {
+        return false;
+    }
+    // Java 9+ loader/module@version prefixes precede '/'. A hidden class
+    // may also have an internal '/0x...' suffix before its method name.
+    let owner = owner
+        .rsplit_once("/0x")
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map_or(owner, |(owner, _)| owner);
+    let class = owner.rsplit('/').next().unwrap_or(owner);
+    class.split('.').all(java_identifier)
+}
+
+fn frame_location(location: &str) -> bool {
+    if matches!(location, "Native Method" | "Unknown Source") {
+        return true;
+    }
+    let (file, has_line) = if let Some((file, line)) = location.rsplit_once(':') {
+        if line.is_empty()
+            || !line.bytes().all(|c| c.is_ascii_digit())
+            || !line.bytes().any(|c| c != b'0')
+        {
+            return false;
+        }
+        (file, true)
+    } else {
+        (location, false)
+    };
+    // Compilers/plugins use SourceFile, or an arbitrary single-token
+    // source name with a positive line number. No arbitrary text/spaces.
+    (has_line || file == "SourceFile" || file.contains('.'))
+        && file.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '+'))
+        })
+}
+
 fn exception_class(name: &str) -> bool {
     let class = name.rsplit('.').next().unwrap_or(name);
     // Bare "ERROR: ..." / user mentions don't look like an exception
@@ -188,12 +240,5 @@ fn exception_class(name: &str) -> bool {
         .any(|suffix| {
             class.ends_with(suffix) && (name.contains('.') || class.len() > suffix.len())
         });
-    throwable_suffix
-        && name.split('.').all(|part| {
-            let mut chars = part.chars();
-            chars
-                .next()
-                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
-                && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        })
+    throwable_suffix && name.split('.').all(java_identifier)
 }

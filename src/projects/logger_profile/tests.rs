@@ -534,3 +534,32 @@ fn only_full_throwable_inside_agreed_line_pattern_proves_continuation() {
     assert_eq!(profile.paint_ranges(text).count(), 2);
     assert_eq!(LoggerProfile::fallback().paint_ranges(text).count(), 1);
 }
+
+#[test]
+fn stack_frames_require_method_owner_and_conventional_java_location() {
+    for line in [
+        "\tat com.example.Server.run(Server.java:12) ~[server.jar:?]",
+        "\tat java.base@21/java.lang.Thread.run(Native Method)",
+        "\tat app//pkg.Main.main(Unknown Source)",
+        "\tat a.b(SourceFile:123)",
+        "\tat a.b(SourceFile)",
+        "\tat sample.KotlinKt.run(Kotlin.kt:3)",
+        "\tat sample.Scala.run(Scala.scala)",
+        "\tat sample.Hidden$$Lambda/0x0000.run(Unknown Source)",
+    ] {
+        assert!(header::throwable_line(line), "{line}");
+    }
+    for line in [
+        "\tat .(anything)",
+        "\tat a.b(not a stack frame)",
+        "\tat a.b(anything)",
+        "\tat a.(SourceFile)",
+        "\tat .b(SourceFile)",
+        "\tat a..b(SourceFile)",
+        "\tat a.b(File.java:-1)",
+        "\tat a.b(File.java:0)",
+        "\tat a.b(File.java:abc)",
+    ] {
+        assert!(!header::throwable_line(line), "{line}");
+    }
+}
