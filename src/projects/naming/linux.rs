@@ -5,7 +5,7 @@ use crate::projects::{
     Project, ProjectError, ProjectFileId,
     file_entry::{
         PhysicalFile,
-        linux::{
+        platform::{
             FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat,
             revision,
         },

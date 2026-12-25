@@ -7,10 +7,10 @@ use super::{
     Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
     RootBinding, TrashRepository,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::{
     MAX_DELETE_ALIAS_CANDIDATES,
-    file_entry::linux::{FileStamp, SourceStamp, physical_slot},
+    file_entry::platform::{FileStamp, SourceStamp, physical_slot},
     movement::MoveStamp,
     trash::TrashReceipt,
 };
@@ -32,11 +32,11 @@ pub struct UndoReceipt {
     original: Option<ProjectFileId>,
     kind: UndoKind,
     affected: Vec<ProjectFileId>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     proof: Proof,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Debug)]
 enum Proof {
     Copy(FileStamp),
@@ -82,14 +82,14 @@ impl UndoReceipt {
         if let Some(original) = &self.original {
             paths.push(root.path().join(original.relative_path()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Proof::Delete(trash) = &self.proof {
             paths.push(trash.path().to_path_buf());
         }
         paths
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn copied(
         expected: Project,
         binding: RootBinding,
@@ -107,7 +107,7 @@ impl UndoReceipt {
             proof: Proof::Copy(stamp),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn created(
         expected: Project,
         binding: RootBinding,
@@ -119,7 +119,7 @@ impl UndoReceipt {
         receipt.kind = UndoKind::Create;
         receipt
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn moved(
         request: MoveRequest,
         before: SourceStamp,
@@ -136,7 +136,7 @@ impl UndoReceipt {
             proof: Proof::Move { before, reverse },
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn deleted(
         request: DeleteRequest,
         trash: TrashReceipt,
@@ -157,7 +157,7 @@ impl UndoReceipt {
     /// Rebase only the *exact pre-forward stamp* (not merely equal inode/
     /// length/mtime). Never bless arbitrary external writes or replacements.
     pub fn rebase(&mut self, update: &UndoRebase) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             if self.project() != update.project
                 || self.binding != update.binding
@@ -177,22 +177,22 @@ impl UndoReceipt {
                 stamp.stamp = update.after;
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = update;
     }
 }
 
 #[derive(Debug)]
 pub struct UndoRebase {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     project: ProjectId,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     binding: RootBinding,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     file: ProjectFileId,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     before: SourceStamp,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     after: SourceStamp,
 }
 
@@ -273,7 +273,7 @@ impl<'a> FileUndo<'a> {
         receipt: &UndoReceipt,
         request: &UndoRequest,
     ) -> Result<UndoOutcome, UndoFailure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             match &receipt.proof {
                 Proof::Copy(stamp) => {
@@ -320,7 +320,7 @@ impl<'a> FileUndo<'a> {
                 Proof::Delete(trash) => self.restore(receipt, request, trash),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (
                 &self.projects,
@@ -333,7 +333,7 @@ impl<'a> FileUndo<'a> {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn restore(
         &self,
         receipt: &UndoReceipt,
@@ -369,8 +369,11 @@ impl<'a> FileUndo<'a> {
                             .map_err(|_| ProjectError::UndoDraftUnverifiable)?;
                     Ok(actual_file == Some(inode)
                         || (actual_parent == parent
-                            && candidate.relative_path().file_name()
-                                == receipt.file.relative_path().file_name()))
+                            && candidate
+                                .relative_path()
+                                .file_name()
+                                .zip(receipt.file.relative_path().file_name())
+                                .is_some_and(|(a, b)| super::file_entry::same_name(a, b))))
                 };
                 let drafts = self.recovery.draft_locations(project)?;
                 for draft in &drafts {
@@ -392,8 +395,11 @@ impl<'a> FileUndo<'a> {
                 }
                 let mut aliases = project.file_aliases(&receipt.file)?;
                 for candidate in &request.alias_candidates {
-                    if candidate.relative_path().file_name()
-                        == receipt.file.relative_path().file_name()
+                    if candidate
+                        .relative_path()
+                        .file_name()
+                        .zip(receipt.file.relative_path().file_name())
+                        .is_some_and(|(a, b)| super::file_entry::same_name(a, b))
                         && !aliases.contains(candidate)
                         && project
                             .edit_root(candidate)
@@ -425,3 +431,58 @@ impl<'a> FileUndo<'a> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::projects::{CopyRequest, FileCopy, PasteRequest, tests::TestArea};
+    use std::fs;
+    #[test]
+    fn windows_copy_and_undo_use_the_catalog_and_draft_guards() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let home = area.dir("home");
+        let drafts = area.dir("drafts");
+        let repo = area.repo();
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "game", &root).unwrap();
+        let binding = project.roots()[0].binding();
+        let recovery = RecoveryRepository::new(drafts);
+        let trash = TrashRepository::home_only(home);
+        fs::create_dir(root.join("dest")).unwrap();
+        fs::write(root.join("source.txt"), b"safe bytes").unwrap();
+        let source = ProjectFileId::new(binding.id(), "source.txt".into());
+        let copy = FileCopy::new(&repo, &recovery);
+        let prepared = copy
+            .prepare(CopyRequest {
+                expected: project.clone(),
+                binding: binding.clone(),
+                source,
+                protected: Vec::new(),
+            })
+            .unwrap();
+        let request = PasteRequest {
+            expected: project,
+            binding,
+            folder: Some("dest".into()),
+            protected: Vec::new(),
+            alias_candidates: Vec::new(),
+        };
+        let (_, receipt) = copy.paste_recorded(&prepared, &request).unwrap();
+        assert_eq!(
+            fs::read(root.join("dest/source.txt")).unwrap(),
+            b"safe bytes"
+        );
+        let undo = FileUndo::new(&repo, &recovery, &trash);
+        undo.apply(
+            &receipt,
+            &UndoRequest {
+                protected: Vec::new(),
+                alias_candidates: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(!root.join("dest/source.txt").exists());
+        assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"safe bytes");
+    }
+}

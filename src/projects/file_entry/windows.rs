@@ -1,0 +1,271 @@
+//! Windows: compare opened file identities, never accept reparse points.
+use super::{PhysicalEntry, PhysicalFile, ProjectError};
+use crate::project_files::safe_open::{
+    valid_relative_path,
+    windows::{FileOptions, PinnedDir, file_identity, valid_name},
+};
+use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+};
+
+pub(in crate::projects) const SHARE_ALL: u32 =
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::projects) struct Identity {
+    pub volume: u64,
+    pub id: [u8; 16],
+}
+impl Identity {
+    pub(in crate::projects) fn physical(self) -> PhysicalFile {
+        PhysicalFile {
+            device: ((self.volume >> 32) as u32, self.volume as u32),
+            inode: u128::from_le_bytes(self.id),
+        }
+    }
+}
+
+pub(in crate::projects) fn identity(file: &File) -> io::Result<Identity> {
+    let id = file_identity(file)?;
+    Ok(Identity {
+        volume: id.volume,
+        id: id.id,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::projects) struct Revision {
+    pub identity: Identity,
+    pub links: u32,
+    pub size: u64,
+    pub attributes: u32,
+    modified: i64,
+    changed: i64,
+}
+impl Revision {
+    pub(in crate::projects) fn matches_after_move(self, current: Self) -> bool {
+        Self {
+            changed: current.changed,
+            ..self
+        } == current
+    }
+}
+
+pub(in crate::projects) fn revision(file: &File) -> io::Result<Revision> {
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let id = file_identity(file)?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: File owns the live handle and basic is writable for exactly its size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Revision {
+        identity: Identity {
+            volume: id.volume,
+            id: id.id,
+        },
+        links: id.links,
+        size: metadata.file_size(),
+        attributes: basic.FileAttributes,
+        modified: basic.LastWriteTime,
+        changed: basic.ChangeTime,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::projects) struct SourceStamp {
+    pub parent: Identity,
+    pub file: Revision,
+}
+#[derive(Debug)]
+pub(in crate::projects) struct FileStamp {
+    pub stamp: SourceStamp,
+    pub parent_guard: File,
+    pub file_guard: File,
+}
+impl PartialEq for FileStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+    }
+}
+impl Eq for FileStamp {}
+impl FileStamp {
+    pub(in crate::projects) fn physical(&self) -> PhysicalEntry {
+        PhysicalEntry {
+            file: self.stamp.file.identity.physical(),
+            parent: self.stamp.parent.physical(),
+        }
+    }
+    pub(in crate::projects) fn current(&self) -> bool {
+        identity(&self.parent_guard).ok() == Some(self.stamp.parent)
+            && revision(&self.file_guard).ok() == Some(self.stamp.file)
+    }
+}
+
+pub(in crate::projects) fn metadata_handle(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    revision(&file)?;
+    Ok(file)
+}
+
+pub(in crate::projects) fn named(dir: &PinnedDir, name: &OsStr) -> io::Result<Option<File>> {
+    if !valid_name(name) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut options = FileOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL);
+    match dir.open_entry(name, &mut options, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => dir
+            .open_entry(name, &mut options, true)
+            .map(Some)
+            .map_err(|_| error),
+    }
+}
+
+pub(in crate::projects) struct Source<'a> {
+    pub parent: PinnedDir,
+    pub name: &'a OsStr,
+    pub file: File,
+    pub stamp: SourceStamp,
+    pub path: PathBuf,
+}
+impl<'a> Source<'a> {
+    pub(in crate::projects) fn open(root: &Path, relative: &'a Path) -> Result<Self, ProjectError> {
+        Self::open_kind(root, relative, false)
+    }
+    pub(in crate::projects) fn open_directory(
+        root: &Path,
+        relative: &'a Path,
+    ) -> Result<Self, ProjectError> {
+        Self::open_kind(root, relative, true)
+    }
+    fn open_kind(root: &Path, relative: &'a Path, directory: bool) -> Result<Self, ProjectError> {
+        if !valid_relative_path(relative) {
+            return Err(ProjectError::DeleteInvalidFile);
+        }
+        let parent =
+            PinnedDir::open(&root.join(relative.parent().ok_or(ProjectError::DeleteInvalidFile)?))?;
+        let name = relative
+            .file_name()
+            .filter(|n| valid_name(n))
+            .ok_or(ProjectError::DeleteInvalidFile)?;
+        let file = named(&parent, name)?.ok_or(ProjectError::DeleteInvalidFile)?;
+        let path = parent.path().join(name);
+        let stamp = SourceStamp {
+            parent: identity(parent.handle())?,
+            file: revision(&file)?,
+        };
+        if (directory != file.metadata()?.is_dir())
+            || (!directory && (!file.metadata()?.is_file() || stamp.file.links != 1))
+            || stamp.parent.volume != stamp.file.identity.volume
+        {
+            return Err(ProjectError::DeleteInvalidFile);
+        }
+        let source = Self {
+            parent,
+            name,
+            file,
+            stamp,
+            path,
+        };
+        if !source.unchanged() {
+            return Err(ProjectError::DeleteChanged);
+        }
+        Ok(source)
+    }
+    pub(in crate::projects) fn unchanged(&self) -> bool {
+        revision(&self.file).ok() == Some(self.stamp.file)
+            && named(&self.parent, self.name)
+                .ok()
+                .flatten()
+                .and_then(|f| revision(&f).ok())
+                == Some(self.stamp.file)
+    }
+    pub(in crate::projects) fn pin(self) -> io::Result<FileStamp> {
+        Ok(FileStamp {
+            stamp: self.stamp,
+            parent_guard: metadata_handle(self.parent.path())?,
+            file_guard: self.file,
+        })
+    }
+    pub(in crate::projects) fn mutation_handle(&self) -> io::Result<File> {
+        // DELETE is bound to the exact opened object. Exclude concurrent write/delete
+        // access until rename completes; prepared metadata handles don't block it.
+        const DELETE: u32 = 0x10000;
+        let file = self.parent.open_entry(
+            self.name,
+            FileOptions::new()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ),
+            self.file.metadata()?.is_dir(),
+        )?;
+        if revision(&file)? != self.stamp.file {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(file)
+    }
+}
+
+pub(in crate::projects) fn physical_entry(
+    root: &Path,
+    relative: &Path,
+) -> Result<PhysicalEntry, ProjectError> {
+    let (parent, file) = physical_slot(root, relative)?;
+    Ok(PhysicalEntry {
+        parent,
+        file: file.ok_or(ProjectError::DeleteInvalidFile)?,
+    })
+}
+pub(in crate::projects) fn physical_slot(
+    root: &Path,
+    relative: &Path,
+) -> Result<(PhysicalFile, Option<PhysicalFile>), ProjectError> {
+    if !valid_relative_path(relative) {
+        return Err(ProjectError::InvalidFilePath);
+    }
+    let parent =
+        PinnedDir::open(&root.join(relative.parent().ok_or(ProjectError::InvalidFilePath)?))?;
+    let file = named(
+        &parent,
+        relative.file_name().ok_or(ProjectError::InvalidFilePath)?,
+    )?
+    .map(|f| {
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        identity(&f).map(Identity::physical)
+    })
+    .transpose()?;
+    Ok((identity(parent.handle())?.physical(), file))
+}

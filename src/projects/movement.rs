@@ -2,18 +2,25 @@
 //! координируются отдельно от платформенной операции переименования.
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-use super::{BUILD_CACHE_DIR, MAX_DELETE_ALIAS_CANDIDATES, file_entry::PhysicalFile};
+#[cfg(any(target_os = "linux", windows))]
+use super::{
+    MAX_DELETE_ALIAS_CANDIDATES,
+    file_entry::{PhysicalFile, same_name},
+};
 use super::{
     Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
     RootBinding,
 };
 
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(super) use linux::MoveStamp;
-#[cfg(not(target_os = "linux"))]
+#[path = "movement/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "movement/windows.rs"]
+mod platform;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use platform::MoveStamp;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug, Eq, PartialEq)]
 struct MoveStamp;
 
@@ -59,8 +66,8 @@ impl PreparedMove {
     pub fn aliases(&self) -> &MovedFile {
         &self.aliases
     }
-    #[cfg(target_os = "linux")]
-    pub(super) fn same_source(&self, stamp: &super::file_entry::linux::FileStamp) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn same_source(&self, stamp: &super::file_entry::platform::FileStamp) -> bool {
         &self.stamp.source == stamp
     }
 }
@@ -79,7 +86,7 @@ impl From<ProjectError> for MoveFailure {
 
 /// Физическая защита обеих записей, даже если назначения пока нет.
 /// Идентичность родителя + исходные байты basename переживают bind aliases.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct MoveGuard<'a> {
     pub source_path: &'a Path,
     pub destination_path: &'a Path,
@@ -88,19 +95,25 @@ struct MoveGuard<'a> {
     pub source_file: PhysicalFile,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl MoveGuard<'_> {
     fn protects(&self, root: &Path, relative: &Path) -> Result<bool, ProjectError> {
         let path = root.join(relative);
         if path == self.source_path || path == self.destination_path {
             return Ok(true);
         }
-        let (parent, file) = super::file_entry::linux::physical_slot(root, relative)
+        let (parent, file) = super::file_entry::platform::physical_slot(root, relative)
             .map_err(|_| ProjectError::MoveDraftUnverifiable)?;
         Ok(file == Some(self.source_file)
-            || (relative.file_name() == self.source_path.file_name()
+            || (relative
+                .file_name()
+                .zip(self.source_path.file_name())
+                .is_some_and(|(a, b)| same_name(a, b))
                 && parent == self.source_parent)
-            || (relative.file_name() == self.destination_path.file_name()
+            || (relative
+                .file_name()
+                .zip(self.destination_path.file_name())
+                .is_some_and(|(a, b)| same_name(a, b))
                 && parent == self.destination_parent))
     }
 
@@ -117,7 +130,7 @@ impl MoveGuard<'_> {
                 continue;
             }
             if let Ok((parent, file)) = project.edit_root(candidate).and_then(|root| {
-                super::file_entry::linux::physical_slot(root, candidate.relative_path())
+                super::file_entry::platform::physical_slot(root, candidate.relative_path())
             }) {
                 let aliases = if name == request.source.relative_path().file_name()
                     && parent == self.source_parent
@@ -151,11 +164,11 @@ impl<'a> FileMovement<'a> {
     }
 
     pub fn prepare(&self, request: MoveRequest) -> Result<PreparedMove, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.projects.with_project(&request.project(), |project| {
                 let root = self.validate(project, &request)?;
-                let stamp = linux::prepare(
+                let stamp = platform::prepare(
                     root,
                     request.source.relative_path(),
                     request.destination.relative_path(),
@@ -174,7 +187,7 @@ impl<'a> FileMovement<'a> {
                 })
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (&self.projects, &self.recovery, request);
             Err(ProjectError::MoveUnavailable)
@@ -189,7 +202,7 @@ impl<'a> FileMovement<'a> {
         &self,
         prepared: PreparedMove,
     ) -> Result<(MovedFile, super::UndoReceipt), MoveFailure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let before = prepared.stamp.source.stamp;
             let (aliases, reverse) = self.commit_stamped(&prepared.request, &prepared.stamp)?;
@@ -202,14 +215,14 @@ impl<'a> FileMovement<'a> {
             let receipt = super::UndoReceipt::moved(prepared.request, before, reverse, affected);
             Ok((aliases, receipt))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = prepared;
             Err(ProjectError::MoveUnavailable.into())
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn commit_stamped(
         &self,
         request: &MoveRequest,
@@ -222,7 +235,7 @@ impl<'a> FileMovement<'a> {
                 let destination = root.join(request.destination.relative_path());
                 let guard = stamp.guard(&source, &destination);
                 if source.file_name() != destination.file_name() {
-                    super::naming::linux::protect_rename_roots(
+                    super::naming::platform::protect_rename_roots(
                         all,
                         &source,
                         &destination,
@@ -232,7 +245,7 @@ impl<'a> FileMovement<'a> {
                 }
                 self.ensure_no_drafts(project, request, &guard)?;
                 let aliases = guard.aliases(project, request)?;
-                let reverse = linux::execute(
+                let reverse = platform::execute(
                     root,
                     request.source.relative_path(),
                     request.destination.relative_path(),
@@ -242,7 +255,7 @@ impl<'a> FileMovement<'a> {
             })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn validate<'p>(
         &self,
         project: &'p Project,
@@ -270,7 +283,7 @@ impl<'a> FileMovement<'a> {
             .any(|file| {
                 root.join(file.relative_path())
                     .components()
-                    .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+                    .any(|c| super::file_entry::cache_component(c.as_os_str()))
             })
         {
             return Err(ProjectError::MoveInvalid);
@@ -284,7 +297,7 @@ impl<'a> FileMovement<'a> {
         Ok(root)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn ensure_no_drafts(
         &self,
         project: &Project,

@@ -81,7 +81,7 @@ impl Presentation {
     }
 
     pub(in crate::presentation) fn delete_available(&self, file: FileId) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
             && self.root_actions_available()
             && self.registered_file(file).is_some()
     }

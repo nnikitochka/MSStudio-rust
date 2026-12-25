@@ -59,6 +59,13 @@ impl From<ProjectError> for DeleteFailure {
     }
 }
 
+#[cfg(windows)]
+impl From<std::io::Error> for DeleteFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
 pub struct FileDeletion<'a> {
     projects: &'a ProjectRepository,
     recovery: &'a RecoveryRepository,
@@ -112,10 +119,10 @@ impl<'a> FileDeletion<'a> {
         prepared: PreparedDelete,
     ) -> Result<(Vec<ProjectFileId>, Option<super::UndoReceipt>), DeleteFailure> {
         let (aliases, receipt) = self.commit_stamped(&prepared.request, &prepared.stamp)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let receipt = receipt
             .map(|trash| super::UndoReceipt::deleted(prepared.request, trash, aliases.clone()));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let receipt = {
             let _ = receipt;
             None
@@ -165,7 +172,7 @@ impl<'a> FileDeletion<'a> {
         if root
             .join(request.source.relative_path())
             .components()
-            .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+            .any(|c| super::file_entry::cache_component(c.as_os_str()))
         {
             return Err(ProjectError::DeleteInvalidFile);
         }
@@ -218,7 +225,11 @@ impl<'a> FileDeletion<'a> {
     ) -> Result<Vec<ProjectFileId>, ProjectError> {
         let mut aliases = project.file_aliases(&request.source)?;
         for candidate in &request.alias_candidates {
-            if candidate.relative_path().file_name() != request.source.relative_path().file_name()
+            if !candidate
+                .relative_path()
+                .file_name()
+                .zip(request.source.relative_path().file_name())
+                .is_some_and(|(a, b)| super::file_entry::same_name(a, b))
                 || aliases.contains(candidate)
             {
                 continue;

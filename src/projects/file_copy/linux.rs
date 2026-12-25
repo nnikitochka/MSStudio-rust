@@ -6,12 +6,12 @@ use crate::projects::{
     BUILD_CACHE_DIR, MAX_DELETE_ALIAS_CANDIDATES,
     file_entry::{
         PhysicalFile,
-        linux::{
+        platform::{
             FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat,
             physical_slot,
         },
     },
-    import::unix::{StagedFile, Stamp},
+    import::platform::{StagedFile, Stamp},
 };
 use rustix::{
     fd::OwnedFd,

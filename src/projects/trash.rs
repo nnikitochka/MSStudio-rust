@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use super::{DeleteFailure, Project, ProjectError};
 
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(super) use linux::TrashReceipt;
-#[cfg(not(target_os = "linux"))]
+#[path = "trash/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "trash/windows.rs"]
+mod platform;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use platform::TrashReceipt;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug)]
 pub(super) struct TrashReceipt;
 use super::file_entry::FileStamp;
@@ -46,7 +50,18 @@ impl TrashRepository {
                 volume_trash: true,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let data_home = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or(ProjectError::DeleteTrashUnavailable)?;
+            Ok(Self {
+                data_home,
+                volume_trash: true,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         Err(ProjectError::DeleteUnsupported)
     }
 
@@ -56,11 +71,11 @@ impl TrashRepository {
         relative: &Path,
         project: &Project,
     ) -> Result<FileStamp, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            linux::prepare(self, root, relative, project)
+            platform::prepare(self, root, relative, project)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (root, relative, project);
             Err(ProjectError::DeleteUnsupported)
@@ -74,11 +89,11 @@ impl TrashRepository {
         stamp: &FileStamp,
         project: &Project,
     ) -> Result<Option<TrashReceipt>, DeleteFailure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            linux::move_file(self, root, relative, stamp, project)
+            platform::move_file(self, root, relative, stamp, project)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (root, relative, stamp, project);
             Err(ProjectError::DeleteUnsupported.into())

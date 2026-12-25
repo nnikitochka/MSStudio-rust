@@ -24,7 +24,7 @@ impl Identity {
     pub(in crate::projects) fn physical(self) -> PhysicalFile {
         PhysicalFile {
             device: self.device,
-            inode: self.inode,
+            inode: self.inode.into(),
         }
     }
     pub(in crate::projects) fn of(stat: &Statx) -> Self {
