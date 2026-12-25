@@ -158,6 +158,19 @@ pub(in crate::ui) fn resume(context: &Context, widget: Id, byte: usize) {
     });
 }
 
+/// Текущее состояние полосы после обработки событий в render. Оно не
+/// зависит от фокуса поля: открытый поиск может оставаться над документом.
+pub(super) fn is_open(context: &Context, doc: &EditorDocument) -> bool {
+    if doc.editor_buffer.is_none() {
+        return false;
+    }
+    let id = state_id(widget_id(doc.epoch, doc.id, doc.generation));
+    context.data_mut(|data| {
+        data.get_temp::<State>(id)
+            .is_some_and(|state| state.mode.is_some())
+    })
+}
+
 pub(in crate::ui) fn takes_escape(
     context: &Context,
     editor: &crate::presentation::EditorModel,

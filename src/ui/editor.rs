@@ -111,7 +111,7 @@ impl Studio {
             }
         });
 
-        header_divider(ui, tab_header.intersect(rect), self.palette);
+        let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
             pos2(rect.right() - 1., rect.bottom() - 2.),
@@ -121,10 +121,12 @@ impl Studio {
             actions.push(model.focus_action);
         }
         if let Some(image) = &model.image {
+            header_divider(ui, header, self.palette);
             self.image_view(ui, body, image);
             return None;
         }
         if let Some(deferred) = &model.deferred {
+            header_divider(ui, header, self.palette);
             let mut child = section(
                 ui,
                 ("deferred-document", deferred.id),
@@ -149,8 +151,17 @@ impl Studio {
             return None;
         }
         match &model.document {
-            Some(active) => self.virtual_document(ui, body, active, model.active, actions),
+            Some(active) => {
+                let update = self.virtual_document(ui, body, active, model.active, actions);
+                // Find меняет режим в ходе render. Рисуем границу только после
+                // обработки открытия/закрытия текущей полосы, не меняя layout.
+                if !find::is_open(ui.ctx(), active) {
+                    header_divider(ui, header, self.palette);
+                }
+                update
+            }
             None => {
+                header_divider(ui, header, self.palette);
                 self.empty_editor(ui, body, model);
                 None
             }
@@ -967,6 +978,97 @@ mod tests {
     use crate::theme::ISLAND_DARK;
 
     use super::*;
+
+    #[test]
+    fn tab_divider_disappears_only_while_active_document_search_is_open() {
+        use crate::localization::{Key, Localization};
+        use eframe::egui::{Context, Event, Key as KeyboardKey, Modifiers, RawInput, Shape};
+
+        let ctx = Context::default();
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let (_, document) = test_fixture::editor("first: needle\n", "first.yml", true);
+        let mut model = EditorModel {
+            epoch: document.epoch,
+            tabs: vec![],
+            document: Some(document),
+            image: None,
+            deferred: None,
+            empty_prompt: Key::EditorEmpty,
+            empty_shortcut: Key::EditorEmptyShortcut,
+            active: true,
+            focus_action: Action::FocusEditor,
+        };
+        let frame = |model: &EditorModel, events, should_show| {
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = studio.editor(ui, rect, model, &mut Vec::new());
+                },
+            );
+            let found = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Rect(line)
+                if line.fill == color(ISLAND_DARK.header_divider)
+                    && line.rect.width() > rect.width() - 2.
+                    && line.rect.height() == 1.
+                    && line.rect.bottom() == metrics::TAB_HEADER_HEIGHT)
+            });
+            assert_eq!(found, should_show);
+            output.drop_without_applying_deltas();
+        };
+        let key = |key, modifiers, pressed| Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed,
+            repeat: false,
+        };
+        frame(&model, vec![], true);
+        frame(
+            &model,
+            vec![key(KeyboardKey::F, Modifiers::COMMAND, true)],
+            false,
+        );
+        frame(
+            &model,
+            vec![key(KeyboardKey::F, Modifiers::COMMAND, false)],
+            false,
+        );
+        frame(
+            &model,
+            vec![key(KeyboardKey::R, Modifiers::COMMAND, true)],
+            false,
+        );
+        frame(
+            &model,
+            vec![key(KeyboardKey::R, Modifiers::COMMAND, false)],
+            false,
+        );
+        // Смена вкладки не наследует состояние поиска другого документа.
+        let first = model.document.take().unwrap();
+        let (_, mut second) = test_fixture::editor("second: value\n", "second.yml", true);
+        second.id = crate::workspace::FileId::Commands;
+        model.document = Some(second);
+        frame(&model, vec![], true);
+        model.document = Some(first);
+        frame(&model, vec![], false);
+        frame(
+            &model,
+            vec![key(KeyboardKey::Escape, Modifiers::NONE, true)],
+            true,
+        );
+        frame(
+            &model,
+            vec![key(KeyboardKey::Escape, Modifiers::NONE, false)],
+            true,
+        );
+        model.document = None;
+        frame(&model, vec![], true);
+    }
 
     #[test]
     fn modal_editor_preserves_scroll_selection_and_pending_reveal() {
