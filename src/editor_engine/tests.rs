@@ -539,3 +539,68 @@ fn guard_sees_joined_line_and_rejects_before_text_or_history_change() {
     assert_eq!(run(&mut buffer, Command::Undo), EditOutcome::TextChanged);
     assert_eq!(buffer.text(), "éé\n🐈\nz");
 }
+
+#[test]
+fn raw_read_only_preserves_mixed_bytes_and_never_accepts_mutating_dispatch() {
+    let source = "\u{feff}ключ\r\nёж\nlast\rtail\r\n";
+    assert!(matches!(
+        EditorBuffer::new(source.into(), TextLimit::default()),
+        Err(EditError::InvalidText)
+    ));
+    let mut buffer = EditorBuffer::new_read_only(source.into()).unwrap();
+    assert!(buffer.is_read_only());
+    assert_eq!(buffer.text(), source);
+    let visual: Vec<_> = (0..buffer.line_count())
+        .map(|i| &buffer.text()[buffer.line_range(i).unwrap()])
+        .collect();
+    assert_eq!(visual, vec!["\u{feff}ключ", "ёж", "last\rtail", ""]);
+    assert_eq!(buffer.line_at(source.find('\r').unwrap()), Some(0));
+    let revision = buffer.revision();
+    let selected = Selection {
+        anchor: source.len(),
+        head: source.find("ёж").unwrap(),
+    };
+    assert_eq!(
+        buffer.set_selections(revision, &[selected], 0),
+        Ok(EditOutcome::SelectionChanged)
+    );
+    for command in [
+        Command::Insert("x"),
+        Command::Backspace,
+        Command::Delete,
+        Command::Undo,
+        Command::Redo,
+    ] {
+        assert_eq!(
+            buffer.dispatch_guarded(revision, command, |_| panic!(
+                "read-only cannot reserve edit"
+            )),
+            Err(EditError::ReadOnly)
+        );
+    }
+    assert_eq!(
+        buffer.apply_guarded(
+            revision,
+            &[Replacement {
+                range: 0..0,
+                text: "x"
+            }],
+            &[Selection::caret(1)],
+            0,
+            |_| panic!("read-only cannot reserve edit")
+        ),
+        Err(EditError::ReadOnly)
+    );
+    assert_eq!(
+        buffer.apply(revision, &[], &[selected], 0),
+        Err(EditError::ReadOnly)
+    );
+    assert_eq!(buffer.text(), source);
+    assert_eq!(buffer.revision(), revision);
+    assert_eq!(buffer.selections().primary(), selected);
+    assert_eq!(buffer.history.usage(), (0, 0));
+    assert!(matches!(
+        EditorBuffer::new_read_only("\0".into()),
+        Err(EditError::InvalidText)
+    ));
+}

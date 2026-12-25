@@ -85,15 +85,13 @@ fn exact_rendered_move_refuses_stale_selection_revision_and_bad_row_or_cluster()
     let reversed = Selection { anchor: 3, head: 1 };
     f.select(reversed);
     let revision = f.revision();
-    let denied = f.workspace.apply_experimental_input(stale, Instant::now());
+    let denied = f.workspace.apply_editor_batch(stale, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert_eq!(denied.scroll_rows, 0);
     assert_eq!(f.snapshot().1, reversed);
     for target in [0, "abcd\nx👩".len()] {
         let invalid = f.input(vec![vertical(1, true, true, Some((reversed, target)))]);
-        let denied = f
-            .workspace
-            .apply_experimental_input(invalid, Instant::now());
+        let denied = f.workspace.apply_editor_batch(invalid, Instant::now());
         assert_eq!(denied.error, Some(EditError::InvalidBoundary));
         assert_eq!(denied.scroll_rows, 0);
         assert_eq!(f.snapshot().1, reversed);
@@ -112,7 +110,7 @@ fn exact_rendered_move_refuses_stale_selection_revision_and_bad_row_or_cluster()
         vertical(-1, false, false, Some((latest, 1))),
         E::Type("must not be applied".into()),
     ]);
-    let denied = f.workspace.apply_experimental_input(batch, Instant::now());
+    let denied = f.workspace.apply_editor_batch(batch, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert_eq!(denied.scroll_rows, 0);
     assert!(denied.text_changed);

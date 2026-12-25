@@ -40,16 +40,14 @@ fn primary_paste_rejects_stale_direction_mixed_batch_and_non_grapheme_hit() {
     let delayed = f.input(vec![paste(selected, 0, "stale")]);
     let reversed = Selection { anchor: 0, head: 5 };
     f.select(reversed);
-    let denied = f
-        .workspace
-        .apply_experimental_input(delayed, Instant::now());
+    let denied = f.workspace.apply_editor_batch(delayed, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     let invalid = "alpha\n👩".len();
     let input = f.input(vec![paste(reversed, invalid, "text")]);
-    let denied = f.workspace.apply_experimental_input(input, Instant::now());
+    let denied = f.workspace.apply_editor_batch(input, Instant::now());
     assert_eq!(denied.error, Some(EditError::InvalidBoundary));
     let mixed = f.input(vec![E::Copy, paste(reversed, 0, "text")]);
-    let denied = f.workspace.apply_experimental_input(mixed, Instant::now());
+    let denied = f.workspace.apply_editor_batch(mixed, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert!(denied.clipboard.is_none() && !denied.changed);
     assert_eq!(f.snapshot(), (source.into(), reversed));
@@ -59,7 +57,7 @@ fn primary_paste_rejects_stale_direction_mixed_batch_and_non_grapheme_hit() {
     let before = f.snapshot();
     let denied = f
         .workspace
-        .apply_experimental_input(stale_revision, Instant::now());
+        .apply_editor_batch(stale_revision, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert_eq!(f.snapshot(), before);
 }
@@ -76,7 +74,7 @@ fn primary_limit_or_invalid_text_never_moves_the_previous_selection_or_adds_undo
         ("\0", EditError::InvalidText),
     ] {
         let input = f.input(vec![paste(selected, source.len(), text)]);
-        let denied = f.workspace.apply_experimental_input(input, Instant::now());
+        let denied = f.workspace.apply_editor_batch(input, Instant::now());
         assert_eq!(denied.error, Some(error));
         assert!(!denied.changed && denied.clipboard.is_none() && denied.primary.is_none());
         assert_eq!(f.snapshot(), (source.clone(), selected));

@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn source_hit_at_join_is_snapped_to_original_grapheme_and_does_not_use_preedit_bytes() {
-        use crate::ui::editor::experimental::pointer::Hit;
+        use crate::ui::editor::surface::pointer::Hit;
         let document =
             PreviewText::for_path("prefix old\nend е\u{301}z".into(), Path::new("x.txt"));
         let start = document.text.find("old").unwrap();

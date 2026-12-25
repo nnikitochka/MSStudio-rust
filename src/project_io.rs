@@ -1147,16 +1147,19 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn experimental_batch(
+    fn editor_batch(
         state: &Presentation,
         commands: Vec<crate::presentation::EditorInput>,
-    ) -> crate::presentation::ExperimentalInput {
+    ) -> crate::presentation::EditorBatch {
         let doc = state.model().editor.document.expect("тестовый файл");
-        crate::presentation::ExperimentalInput {
+        crate::presentation::EditorBatch {
             id: doc.id,
             epoch: doc.epoch,
             generation: doc.generation,
-            revision: doc.experimental.expect("опытный режим включён").revision,
+            revision: doc
+                .editor_buffer
+                .expect("текстовый буфер загружен")
+                .revision,
             commands,
         }
     }
@@ -1169,13 +1172,12 @@ mod tests {
         let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
         let target = "\u{feff}  title: ё🚀\r\n  second: x\r\nlast: 42\r\n";
         let mut f = EditingFixture::for_file("config.yml", original);
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let initial = Selection {
             anchor: "title: ё🚀\nsecond: x\n".len(),
             head: 0,
         };
-        let input = experimental_batch(
+        let input = editor_batch(
             &f.state,
             vec![
                 E::SetSelection {
@@ -1186,7 +1188,7 @@ mod tests {
                 E::PublishSelection,
             ],
         );
-        let feedback = f.state.apply_experimental_input(input, now);
+        let feedback = f.state.apply_editor_batch(input, now);
         assert!(feedback.changed && feedback.error.is_none());
         assert_eq!(
             feedback.primary.as_deref(),
@@ -1202,7 +1204,7 @@ mod tests {
             .editor
             .document
             .unwrap()
-            .experimental
+            .editor_buffer
             .unwrap()
             .primary;
         assert_eq!(
@@ -1223,15 +1225,15 @@ mod tests {
             target
         );
 
-        let input = experimental_batch(&f.state, vec![E::Undo]);
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        let input = editor_batch(&f.state, vec![E::Undo]);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         let selection = f
             .state
             .model()
             .editor
             .document
             .unwrap()
-            .experimental
+            .editor_buffer
             .unwrap()
             .primary;
         assert_eq!(selection, initial);
@@ -1254,22 +1256,21 @@ mod tests {
         let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
         let moved = "\u{feff}second: x\r\nlast: 42\r\ntitle: ё🚀\r\n";
         let mut f = EditingFixture::for_file("config.yml", original);
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let file = f.root.join("config.yml");
         let primary = Selection {
             anchor: 0,
             head: "title: ё🚀\n".len(),
         };
-        let input = experimental_batch(
+        let input = editor_batch(
             &f.state,
             vec![E::SetSelection {
                 anchor: primary.anchor,
                 head: primary.head,
             }],
         );
-        assert!(f.state.apply_experimental_input(input, now).changed);
-        let input = experimental_batch(
+        assert!(f.state.apply_editor_batch(input, now).changed);
+        let input = editor_batch(
             &f.state,
             vec![E::DropSelection {
                 source: primary,
@@ -1277,13 +1278,13 @@ mod tests {
                 copy: false,
             }],
         );
-        let feedback = f.state.apply_experimental_input(input, now);
+        let feedback = f.state.apply_editor_batch(input, now);
         assert!(feedback.text_changed && feedback.error.is_none());
         assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
         for (command, bytes) in [(None, moved), (Some(E::Undo), original)] {
             if let Some(command) = command {
-                let input = experimental_batch(&f.state, vec![command]);
-                assert!(f.state.apply_experimental_input(input, now).text_changed);
+                let input = editor_batch(&f.state, vec![command]);
+                assert!(f.state.apply_editor_batch(input, now).text_changed);
             }
             for phase in [SavePhase::Record, SavePhase::Commit] {
                 let job = f.state.next_save(now, true).0.unwrap();
@@ -1294,9 +1295,9 @@ mod tests {
             assert!(!f.state.edit_pending(&[f.file]));
         }
         let doc = f.state.model().editor.document.unwrap();
-        assert_eq!(doc.experimental.unwrap().primary, primary);
-        let input = experimental_batch(&f.state, vec![E::Undo]);
-        assert!(!f.state.apply_experimental_input(input, now).changed);
+        assert_eq!(doc.editor_buffer.unwrap().primary, primary);
+        let input = editor_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_editor_batch(input, now).changed);
     }
 
     #[cfg(target_os = "linux")]
@@ -1311,13 +1312,12 @@ mod tests {
                 .editor
                 .document
                 .unwrap()
-                .experimental
-                .is_none()
+                .editor_buffer
+                .is_some()
         );
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
-        let stale = experimental_batch(&f.state, vec![E::SelectAll, E::Insert("stale".into())]);
-        let input = experimental_batch(
+        let stale = editor_batch(&f.state, vec![E::SelectAll, E::Insert("stale".into())]);
+        let input = editor_batch(
             &f.state,
             vec![
                 E::Move {
@@ -1335,13 +1335,13 @@ mod tests {
                 E::Insert("\n".into()),
             ],
         );
-        assert!(f.state.apply_experimental_input(input, now).changed);
-        assert!(!f.state.apply_experimental_input(stale, now).changed);
+        assert!(f.state.apply_editor_batch(input, now).changed);
+        assert!(!f.state.apply_editor_batch(stale, now).changed);
         let first = f.state.next_save(now, true).0.expect("запись черновика");
         assert_eq!(first.phase, SavePhase::Record);
         let target = f.root.join("config.yml");
         assert_eq!(fs::read_to_string(&target).unwrap(), original);
-        let input = experimental_batch(
+        let input = editor_batch(
             &f.state,
             vec![
                 E::Move {
@@ -1359,7 +1359,7 @@ mod tests {
                 E::Redo,
             ],
         );
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         f.save(first).unwrap();
         {
             // Полностью заменённая строка не обязана иметь временные
@@ -1412,25 +1412,24 @@ mod tests {
     fn experimental_editor_blocks_invalid_input_and_preserves_external_changes() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let target = f.root.join("config.yml");
-        let input = experimental_batch(
+        let input = editor_batch(
             &f.state,
             vec![E::Insert(
                 "x".repeat(crate::workspace::MAX_EDITOR_LINE_COLUMNS + 1),
             )],
         );
-        let failure = f.state.apply_experimental_input(input, now);
+        let failure = f.state.apply_editor_batch(input, now);
         assert_eq!(
             failure.error,
             Some(msstudio::editor_engine::EditError::BudgetRejected)
         );
         assert!(!failure.changed);
-        let input = experimental_batch(&f.state, vec![E::Undo]);
-        assert!(!f.state.apply_experimental_input(input, now).changed);
+        let input = editor_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_editor_batch(input, now).changed);
         assert!(!f.state.edit_pending(&[f.file]));
-        let input = experimental_batch(
+        let input = editor_batch(
             &f.state,
             vec![
                 E::Insert("x".into()),
@@ -1441,7 +1440,7 @@ mod tests {
                 E::Insert("ignored".into()),
             ],
         );
-        let mixed = f.state.apply_experimental_input(input, now);
+        let mixed = f.state.apply_editor_batch(input, now);
         assert!(mixed.changed);
         assert_eq!(
             mixed.error,
@@ -1473,11 +1472,10 @@ mod tests {
         use crate::presentation::EditorInput as E;
         use msstudio::editor_engine::EditError;
         let mut f = EditingFixture::new();
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let size = msstudio::projects::MAX_FILE_BYTES as usize;
-        let input = experimental_batch(&f.state, vec![E::SelectAll]);
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        let input = editor_batch(&f.state, vec![E::SelectAll]);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         let (revision, primary) = {
             let document = f
                 .state
@@ -1485,7 +1483,7 @@ mod tests {
                 .editor
                 .document
                 .unwrap()
-                .experimental
+                .editor_buffer
                 .unwrap();
             (document.revision, document.primary)
         };
@@ -1493,27 +1491,27 @@ mod tests {
         // Сырые байты больше двукратного предела, затем другой случай:
         // размер сырого ввода допустим, но одиночные CR не уменьшают объём.
         for value in ["\r\n".repeat(size + 1), "\r".repeat(size + 1)] {
-            let input = experimental_batch(&f.state, vec![E::Insert(value), E::Delete]);
-            let result = f.state.apply_experimental_input(input, now);
+            let input = editor_batch(&f.state, vec![E::Insert(value), E::Delete]);
+            let result = f.state.apply_editor_batch(input, now);
             assert_eq!(result.error, Some(EditError::FileTooLarge));
             assert!(!result.changed);
             assert!(result.clipboard.is_none());
             let document = f.state.model().editor.document.unwrap();
             assert_eq!(document.document.text.as_ref(), "value: old\n");
-            let experimental = document.experimental.unwrap();
-            assert_eq!(experimental.revision, revision);
-            assert_eq!(experimental.primary, primary);
+            let view = document.editor_buffer.unwrap();
+            assert_eq!(view.revision, revision);
+            assert_eq!(view.primary, primary);
             assert!(f.state.next_save(now, true).0.is_none());
             assert!(!f.state.edit_pending(&[f.file]));
         }
 
-        let undo = experimental_batch(&f.state, vec![E::Undo]);
-        assert!(!f.state.apply_experimental_input(undo, now).changed);
-        let input = experimental_batch(
+        let undo = editor_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_editor_batch(undo, now).changed);
+        let input = editor_batch(
             &f.state,
             vec![E::Insert("ключ: ё\r\n\rследующее: да\r\n".into())],
         );
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         assert_eq!(
             f.state
                 .model()
@@ -1565,7 +1563,6 @@ mod tests {
         let second = id_for(&f.state, "second.yml");
         action(&mut f.state, &f.repo, Action::OpenFile(second));
         action(&mut f.state, &f.repo, Action::OpenFile(first));
-        f.state.configure_experimental_editor(true);
         assert!(f.state.model().editor.active);
         assert!(
             f.state
@@ -1573,7 +1570,7 @@ mod tests {
                 .editor
                 .document
                 .unwrap()
-                .experimental
+                .editor_buffer
                 .is_some()
         );
         let keys = vec![
@@ -1602,10 +1599,7 @@ mod tests {
         );
         assert!(matches!(
             f.state.project_status(),
-            Some((
-                crate::localization::Key::EditorExperimentalInputInterrupted,
-                _
-            ))
+            Some((crate::localization::Key::EditorInputInterrupted, _))
         ));
         action(&mut f.state, &f.repo, Action::OpenFile(first));
         let after = f.state.model().editor.document.unwrap();
@@ -1626,8 +1620,7 @@ mod tests {
     fn experimental_keyboard_edits_are_shaped_in_the_input_frame_once() {
         use eframe::egui::{Event, Key, Modifiers, Shape};
 
-        let mut f = EditingFixture::new();
-        f.state.configure_experimental_editor(true);
+        let f = EditingFixture::new();
         assert!(f.state.model().editor.active);
         let keys = vec![
             Event::Key {
@@ -1664,8 +1657,7 @@ mod tests {
     #[test]
     fn experimental_find_routes_same_frame_query_and_restores_selected_result() {
         use eframe::egui::{Event, Key, Modifiers};
-        let mut f = EditingFixture::for_file("config.yml", "\u{feff}value: old old\r\n");
-        f.state.configure_experimental_editor(true);
+        let f = EditingFixture::for_file("config.yml", "\u{feff}value: old old\r\n");
         let key = |key, modifiers| Event::Key {
             key,
             physical_key: None,
@@ -1707,8 +1699,7 @@ mod tests {
     fn experimental_find_replace_one_and_all_from_actual_toolbar() {
         use eframe::egui::{Event, Key, Modifiers, PointerButton, pos2};
 
-        let mut f = EditingFixture::for_file("config.yml", "\u{feff}value: old old old\r\n");
-        f.state.configure_experimental_editor(true);
+        let f = EditingFixture::for_file("config.yml", "\u{feff}value: old old old\r\n");
         let key = |key, modifiers| Event::Key {
             key,
             physical_key: None,
@@ -1769,7 +1760,6 @@ mod tests {
         use eframe::egui::{Event, Key, Modifiers, OutputCommand};
         let source = "server:\n  name: \"hello world\"\n  port: 25565\nother: true\n";
         let mut f = EditingFixture::for_file("server.yml", source);
-        f.state.configure_experimental_editor(true);
         f.state.dispatch(Action::SetCaret(f.file, 2, 12));
         let key = |shrink| Event::Key {
             key: Key::W,
@@ -1795,7 +1785,7 @@ mod tests {
             ],
         );
         let model = state.model().editor.document.unwrap();
-        let selection = model.experimental.unwrap();
+        let selection = model.editor_buffer.unwrap();
         assert_eq!(&model.document.text[selection.primary.range()], "hello");
         assert_eq!(model.caret, (2, 12));
         assert_eq!(selection.displayed_caret, source.find("hello").unwrap() + 2);
@@ -1812,31 +1802,30 @@ mod tests {
     fn experimental_find_replace_autosaves_bom_crlf_and_undo_restores_exact_disk_bytes() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let target = f.root.join("config.yml");
         let original = "\u{feff}value: old\r\n";
         assert_eq!(fs::read_to_string(&target).unwrap(), original);
         let range = "value: ".len().."value: old".len();
-        let jump = experimental_batch(
+        let jump = editor_batch(
             &f.state,
             vec![E::FindJump {
                 range: range.clone(),
                 select: true,
             }],
         );
-        let feedback = f.state.apply_experimental_input(jump, now);
+        let feedback = f.state.apply_editor_batch(jump, now);
         assert!(feedback.reveal_caret && !feedback.text_changed);
         assert!(f.state.next_save(now, true).0.is_none());
 
-        let replace = experimental_batch(
+        let replace = editor_batch(
             &f.state,
             vec![E::ReplaceRange {
                 range,
                 text: "ёж🚀\nsecond: ok".into(),
             }],
         );
-        let feedback = f.state.apply_experimental_input(replace, now);
+        let feedback = f.state.apply_editor_batch(replace, now);
         assert!(feedback.text_changed && feedback.error.is_none());
         let record = f.state.next_save(now, true).0.unwrap();
         assert_eq!(record.phase, SavePhase::Record);
@@ -1850,8 +1839,8 @@ mod tests {
             "\u{feff}value: ёж🚀\r\nsecond: ok\r\n"
         );
 
-        let undo = experimental_batch(&f.state, vec![E::Undo]);
-        assert!(f.state.apply_experimental_input(undo, now).text_changed);
+        let undo = editor_batch(&f.state, vec![E::Undo]);
+        assert!(f.state.apply_editor_batch(undo, now).text_changed);
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
         let commit = f.state.next_save(now, true).0.unwrap();
@@ -1864,10 +1853,9 @@ mod tests {
     fn experimental_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
-        f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
-        let input = experimental_batch(&f.state, vec![E::Insert("one".into())]);
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        let input = editor_batch(&f.state, vec![E::Insert("one".into())]);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         let record = f.state.next_save(now, true).0.unwrap();
         let delayed = SaveResult {
             encoded: record.encoded(),
@@ -1880,8 +1868,8 @@ mod tests {
         f.save(commit).unwrap();
         action(&mut f.state, &f.repo, Action::CloseFile(f.file));
         action(&mut f.state, &f.repo, Action::OpenFile(f.file));
-        let input = experimental_batch(&f.state, vec![E::Insert("two".into())]);
-        assert!(f.state.apply_experimental_input(input, now).changed);
+        let input = editor_batch(&f.state, vec![E::Insert("two".into())]);
+        assert!(f.state.apply_editor_batch(input, now).changed);
         assert!(!f.state.finish_save(delayed));
         let record = f.state.next_save(now, true).0.unwrap();
         assert_eq!(record.phase, SavePhase::Record);
@@ -1976,6 +1964,53 @@ mod tests {
         assert!(!deleted.file_ids().contains(&tab));
         assert!(deleted.document(tab).unwrap().analysis().is_none());
         assert!(!target.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_mixed_recovery_uses_raw_journal_not_an_editable_encoding() {
+        let name = "mixed.custom";
+        let baseline = "\u{feff}old\r\nnext\nbare\rline";
+        let draft = "\u{feff}новый\r\nnext 🚀\nbare\rline";
+        let f = EditingFixture::for_file(name, baseline);
+        f.repo
+            .with_project(&f.project_id, |project| {
+                let source = ProjectFileId::new(project.roots()[0].id(), name.into());
+                f.recovery
+                    .record_draft(project, &source, baseline, draft, None)
+            })
+            .unwrap();
+        let mut restored = f.fresh();
+        let tab = restored.active_file().unwrap();
+        assert_eq!(&*restored.document(tab).unwrap().text, draft);
+        assert!(restored.editor_buffer_view(tab).is_some());
+        assert!(!restored.can_edit(tab));
+        assert!(restored.edit_dirty(tab));
+        let target = f.root.join(name);
+        assert_eq!(fs::read(&target).unwrap(), baseline.as_bytes());
+        let job = restored
+            .next_save(std::time::Instant::now(), true)
+            .0
+            .expect("raw recovery still pending");
+        assert_eq!(job.phase, SavePhase::Commit);
+        let result = execute_save(Ok(f.repo.clone()), Ok(f.recovery.clone()), job);
+        assert_eq!(result.result, Ok(()));
+        assert!(restored.finish_save(result));
+        assert_eq!(fs::read(&target).unwrap(), draft.as_bytes());
+        assert!(!restored.edit_dirty(tab));
+        assert!(!restored.can_edit(tab));
+        assert!(
+            restored
+                .next_save(std::time::Instant::now(), true)
+                .0
+                .is_none()
+        );
+        f.repo
+            .with_project(&f.project_id, |project| {
+                assert!(f.recovery.list(project)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn assert_build_files(root: &std::path::Path, files: &[&str]) {
@@ -3516,8 +3551,23 @@ mod tests {
             ))
         ));
         let old_session = workspace.session_state().unwrap();
-        let document = workspace.document(file).unwrap().edited("new edit".into());
-        assert!(workspace.replace_document(file, document, Instant::now()));
+        let model = workspace.editor_buffer_view(file).unwrap();
+        let revision = model.revision;
+        let input = crate::presentation::EditorBatch {
+            id: file,
+            epoch: workspace.epoch(),
+            generation: workspace.edit_generation(file),
+            revision,
+            commands: vec![crate::presentation::EditorInput::ReplaceRange {
+                range: 0.."same baseline".len(),
+                text: "new edit".into(),
+            }],
+        };
+        assert!(
+            workspace
+                .apply_editor_batch(input, Instant::now())
+                .text_changed
+        );
         assert!(workspace.stale_exit_files(&[file]).is_none());
         let job = workspace.next_save(Instant::now(), true).0.unwrap();
         let linked = RootMaintenance::new(&repo, &journal)

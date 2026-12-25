@@ -194,7 +194,7 @@ fn overflowing_pair_or_invalid_replacement_does_not_change_provenance_or_undo() 
     let initial = f.snapshot();
     let revision = f.revision();
     let input = f.input(vec![kind("[")]);
-    let denied = f.workspace.apply_experimental_input(input, Instant::now());
+    let denied = f.workspace.apply_editor_batch(input, Instant::now());
     assert_eq!(denied.error, Some(EditError::BudgetRejected));
     assert!(!denied.changed && !denied.text_changed);
     assert_eq!(f.snapshot(), initial);
@@ -206,9 +206,7 @@ fn overflowing_pair_or_invalid_replacement_does_not_change_provenance_or_undo() 
     let initial = f.snapshot();
     let revision = f.revision();
     let oversized = f.input(vec![E::Insert("x".repeat(MAX_EDIT_BYTES))]);
-    let denied = f
-        .workspace
-        .apply_experimental_input(oversized, Instant::now());
+    let denied = f.workspace.apply_editor_batch(oversized, Instant::now());
     assert!(denied.error.is_some() && !denied.changed && !denied.text_changed);
     assert_eq!(f.snapshot(), initial);
     assert_eq!(f.revision(), revision);
@@ -289,16 +287,14 @@ fn find_replacement_and_navigation_are_revision_guarded_and_atomic() {
         range: 1..range.end,
         text: "bad".into(),
     }]);
-    let denied = f
-        .workspace
-        .apply_experimental_input(invalid, Instant::now());
+    let denied = f.workspace.apply_editor_batch(invalid, Instant::now());
     assert_eq!(denied.error, Some(EditError::InvalidBoundary));
     assert_eq!(f.snapshot(), old);
     let raw = f.input(vec![E::ReplaceRange {
         range: range.clone(),
         text: "bad\r\nraw".into(),
     }]);
-    let denied = f.workspace.apply_experimental_input(raw, Instant::now());
+    let denied = f.workspace.apply_editor_batch(raw, Instant::now());
     assert_eq!(denied.error, Some(EditError::InvalidText));
     assert_eq!(f.snapshot(), old);
     let bad_jump = f.input(vec![E::FindJump {
@@ -307,7 +303,7 @@ fn find_replacement_and_navigation_are_revision_guarded_and_atomic() {
     }]);
     assert_eq!(
         f.workspace
-            .apply_experimental_input(bad_jump, Instant::now())
+            .apply_editor_batch(bad_jump, Instant::now())
             .error,
         Some(EditError::InvalidBoundary)
     );
@@ -332,9 +328,7 @@ fn find_replacement_and_navigation_are_revision_guarded_and_atomic() {
     );
     let current = f.snapshot();
     assert_eq!(
-        f.workspace
-            .apply_experimental_input(stale, Instant::now())
-            .error,
+        f.workspace.apply_editor_batch(stale, Instant::now()).error,
         Some(EditError::StaleRevision)
     );
     assert_eq!(f.snapshot(), current);
@@ -347,7 +341,7 @@ fn find_replacement_and_navigation_are_revision_guarded_and_atomic() {
             text: "incorrect".into(),
         },
     ]);
-    let refused = f.workspace.apply_experimental_input(mixed, Instant::now());
+    let refused = f.workspace.apply_editor_batch(mixed, Instant::now());
     assert_eq!(refused.error, Some(EditError::StaleRevision));
     assert!(refused.text_changed);
     assert_eq!(refused.find_resume, None);

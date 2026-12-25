@@ -78,7 +78,7 @@ fn ime_refuses_ambiguous_or_stale_batch_before_side_effects_and_accepts_matching
         ],
     ] {
         let input = f.input(commands);
-        let denied = f.workspace.apply_experimental_input(input, Instant::now());
+        let denied = f.workspace.apply_editor_batch(input, Instant::now());
         assert_eq!(denied.error, Some(EditError::StaleRevision));
         assert!(!denied.surrounding_applied && denied.clipboard.is_none() && !denied.changed);
         assert_eq!(f.snapshot(), (source.into(), selected));
@@ -86,9 +86,7 @@ fn ime_refuses_ambiguous_or_stale_batch_before_side_effects_and_accepts_matching
     let stale = f.input(vec![erase(selected, 1, 1)]);
     f.run(vec![E::Insert("changed".into())]);
     assert_eq!(
-        f.workspace
-            .apply_experimental_input(stale, Instant::now())
-            .error,
+        f.workspace.apply_editor_batch(stale, Instant::now()).error,
         Some(EditError::StaleRevision)
     );
     f.run(vec![E::Undo]);
@@ -120,7 +118,7 @@ fn rejected_ime_join_does_not_apply_the_later_commit() {
         erase(selected, 0, 1),
         E::ImeCommit("must not be inserted".into()),
     ]);
-    let denied = f.workspace.apply_experimental_input(input, Instant::now());
+    let denied = f.workspace.apply_editor_batch(input, Instant::now());
     assert_eq!(denied.error, Some(EditError::BudgetRejected));
     assert!(!denied.surrounding_applied && !denied.changed);
     assert_eq!(f.snapshot(), (text, selected));

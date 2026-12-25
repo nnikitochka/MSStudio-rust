@@ -42,40 +42,25 @@ impl<'a> BracePaint<'a> {
         std::iter::once(self.token).chain(self.mate)
     }
 
-    pub(super) fn editable(
+    pub(super) fn preview_row(
         &self,
         painter: &Painter,
         galley: &Galley,
         origin: Pos2,
+        visible: Range<usize>,
+        full_row: Rect,
         search: Option<(&[Range<usize>], Option<usize>)>,
     ) {
-        for byte in self.offsets() {
-            let index = self.document.line_index(byte);
-            let Some(row) = galley.rows.get(index) else {
-                continue;
-            };
-            if !row
-                .rect()
-                .translate(origin.to_vec2())
-                .intersects(painter.clip_rect())
-            {
-                continue;
-            }
-            let line = self.document.line_range(index);
-            if !line.contains(&byte) {
-                continue;
-            }
-            let column = self.document.text[line.start..byte].chars().count();
-            let search_match = search.and_then(|(ranges, _)| {
+        for byte in self.offsets().filter(|byte| visible.contains(byte)) {
+            let column = self.document.text[visible.start..byte].chars().count();
+            let found = search.and_then(|(ranges, _)| {
                 let i = ranges.partition_point(|range| range.end <= byte);
                 ranges
                     .get(i)
                     .filter(|range| range.contains(&byte))
                     .map(|_| i)
             });
-            // Если скобка находится в выделенном результате поиска, не
-            // закрашиваем border поиска ради замены одного красного глифа.
-            let background = match search_match {
+            let background = match found {
                 Some(i) if search.is_some_and(|(_, selected)| selected == Some(i)) => None,
                 Some(_) => Some(color(self.palette.find_result)),
                 None => Some(color(self.palette.current_line)),
@@ -84,29 +69,8 @@ impl<'a> BracePaint<'a> {
                 painter,
                 galley,
                 origin,
-                (index, column, byte),
-                background,
-                None,
-            );
-        }
-    }
-
-    pub(super) fn preview_row(
-        &self,
-        painter: &Painter,
-        galley: &Galley,
-        origin: Pos2,
-        visible: Range<usize>,
-        full_row: Rect,
-    ) {
-        for byte in self.offsets().filter(|byte| visible.contains(byte)) {
-            let column = self.document.text[visible.start..byte].chars().count();
-            self.cell(
-                painter,
-                galley,
-                origin,
                 (0, column, byte - visible.start),
-                Some(color(self.palette.current_line)),
+                background,
                 Some(full_row),
             );
         }
@@ -182,24 +146,39 @@ impl<'a> BracePaint<'a> {
 mod tests {
     use super::*;
     use crate::{
-        localization::Localization,
-        presentation::EditorDocument,
-        theme::ISLAND_DARK,
-        ui::Studio,
-        workspace::{FileId, TextEncoding},
+        localization::Localization, presentation::EditorDocument, theme::ISLAND_DARK, ui::Studio,
+        workspace::FileId,
     };
     use eframe::egui::{Context, FullOutput, RawInput, Shape, ViewportId, vec2};
 
     const SOURCE: &str = "{\n  \"ключ\": [\n    1,\n    2\n  ]\n}";
     fn editor_document(source: &str, caret: (usize, usize)) -> EditorDocument {
+        let buffer = msstudio::editor_engine::EditorBuffer::new(
+            source.into(),
+            msstudio::editor_engine::TextLimit::default(),
+        )
+        .unwrap();
+        let document = PreviewText::for_engine_snapshot(
+            buffer.view().clone(),
+            std::path::Path::new("test.json"),
+        );
+        let line = document.line_range(caret.0 - 1);
+        let at = line.start
+            + document.text[line.clone()]
+                .char_indices()
+                .nth(caret.1.saturating_sub(1))
+                .map_or(line.len(), |(byte, _)| byte);
         EditorDocument {
             epoch: 1,
             id: FileId::Live(1),
             generation: 1,
             editable: true,
-            experimental: None,
-            encoding: Some(TextEncoding::Lf { bom: false }),
-            document: PreviewText::for_path(source.into(), std::path::Path::new("test.json")),
+            editor_buffer: Some(crate::presentation::BufferView {
+                revision: buffer.revision(),
+                primary: msstudio::editor_engine::Selection::caret(at),
+                displayed_caret: at,
+            }),
+            document,
             caret,
             scroll: None,
             restore_scroll: false,
@@ -228,12 +207,29 @@ mod tests {
         ctx.run_ui(raw, |ui| {
             let mut actions = Vec::new();
             if preview {
-                studio.preview_document(ui, rect, doc, active, &mut actions);
+                let raw = EditorDocument {
+                    epoch: doc.epoch,
+                    id: doc.id,
+                    generation: doc.generation,
+                    editable: false,
+                    editor_buffer: None,
+                    document: doc.document.clone(),
+                    caret: doc.caret,
+                    scroll: doc.scroll,
+                    restore_scroll: doc.restore_scroll,
+                    reveal_caret: doc.reveal_caret,
+                };
+                studio.preview_document(ui, rect, &raw, active, &mut actions);
             } else {
                 assert!(
                     studio
-                        .editable_document(ui, rect, doc, active, &mut actions)
-                        .is_none()
+                        .virtual_document(ui, rect, doc, active, &mut actions)
+                        .is_none_or(|result| result.is_ok_and(|input| input.commands.iter().all(
+                            |command| matches!(
+                                command,
+                                crate::presentation::EditorInput::EndTyping
+                            )
+                        )))
                 );
             }
         })
@@ -365,13 +361,9 @@ mod tests {
 
     #[test]
     fn nonempty_selection_suppresses_brace_highlight() {
-        use eframe::egui::{
-            text::{CCursor, CCursorRange},
-            text_edit::TextEditState,
-        };
         let ctx = Context::default();
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        let doc = editor_document(SOURCE, (1, 1));
+        let mut doc = editor_document(SOURCE, (1, 1));
         assert_eq!(
             painted_cells(
                 &frame(&ctx, &studio, &doc, false, true, 1.),
@@ -379,12 +371,8 @@ mod tests {
             ),
             2
         );
-        let id = super::super::editable::widget_id(1, FileId::Live(1), 1);
-        let mut state = TextEditState::load(&ctx, id).unwrap();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(1))));
-        state.store(&ctx, id);
+        doc.editor_buffer.as_mut().unwrap().primary =
+            msstudio::editor_engine::Selection { anchor: 0, head: 1 };
         assert_eq!(
             painted_cells(
                 &frame(&ctx, &studio, &doc, false, true, 1.),

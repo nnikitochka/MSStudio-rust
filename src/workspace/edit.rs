@@ -10,10 +10,10 @@ use msstudio::{
     projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft, validate_text},
 };
 
-use super::{FileId, PreviewText, Workspace};
+use super::{FileId, PreviewText, TextSource, Workspace};
 
-pub(super) mod experimental;
-use experimental::ExperimentalState;
+pub(super) mod buffer;
+use buffer::BufferState;
 
 pub(crate) const MAX_EDIT_BYTES: usize = msstudio::projects::MAX_FILE_BYTES as usize;
 const SAVE_DELAY: Duration = Duration::from_millis(250);
@@ -59,10 +59,6 @@ impl TextEncoding {
                     .replace("\r\n", "\n"),
             ),
         }
-    }
-
-    fn encode(self, text: Arc<str>) -> Option<Arc<str>> {
-        self.encode_with(&text, || text.clone())
     }
 
     fn encode_with(self, text: &str, unmodified: impl FnOnce() -> Arc<str>) -> Option<Arc<str>> {
@@ -140,7 +136,7 @@ impl LoadedDocument {
             state: EditState {
                 base,
                 raw: Some(raw),
-                experimental: None,
+                editor_buffer: None,
                 written_revision: recovered_draft.then_some(1),
                 encoding,
                 revision: u64::from(recovered_draft),
@@ -165,7 +161,7 @@ impl LoadedDocument {
             state: EditState {
                 base: baseline,
                 raw: Some(raw.clone()),
-                experimental: None,
+                editor_buffer: None,
                 written_revision: Some(0),
                 encoding,
                 revision: 0,
@@ -184,7 +180,7 @@ impl LoadedDocument {
 struct EditState {
     base: Arc<str>,
     raw: Option<Arc<str>>,
-    experimental: Option<Box<ExperimentalState>>,
+    editor_buffer: Option<Box<BufferState>>,
     written_revision: Option<u64>,
     encoding: TextEncoding,
     revision: u64,
@@ -215,11 +211,8 @@ impl EditState {
             && (self.failure.is_none() || self.dirty())
     }
 
-    fn experimental_limit(&self) -> Option<TextLimit> {
-        // При восстановлении конфликта сохраняем доступ к черновику,
-        // но не меняем правила записи и не помечаем его редактируемым.
-        let recovered_conflict = self.failure == Some(ProjectError::SaveConflict) && !self.dirty();
-        if !(cfg!(target_os = "linux") && (self.editable() || recovered_conflict)) {
+    fn write_limit(&self) -> Option<TextLimit> {
+        if !self.editable() {
             return None;
         }
         match self.encoding {
@@ -229,8 +222,16 @@ impl EditState {
         }
     }
 
+    fn has_writable_buffer(&self) -> bool {
+        self.editable()
+            && self
+                .editor_buffer
+                .as_ref()
+                .is_some_and(|editor| !editor.buffer.is_read_only())
+    }
+
     fn durable(&self) -> bool {
-        if self.experimental.is_some() {
+        if self.editor_buffer.is_some() {
             self.written_revision == Some(self.revision) && self.written.is_some()
         } else {
             self.written.is_some() && self.written == self.raw
@@ -286,11 +287,13 @@ pub(crate) struct SaveJob {
 
 #[derive(Clone)]
 enum SavePayload {
-    Legacy {
+    // Уже записанные байты восстанавливаем из журнала даже тогда,
+    // когда документ не удовлетворяет условиям редактирования.
+    RecoveryRaw {
         raw: Arc<str>,
-        source: Arc<str>,
+        source: TextSource,
     },
-    Experimental {
+    Editable {
         snapshot: DocumentSnapshot,
         encoding: TextEncoding,
         recorded: Option<Arc<str>>,
@@ -300,8 +303,8 @@ enum SavePayload {
 impl SaveJob {
     pub(crate) fn encoded(&self) -> Option<Arc<str>> {
         match &self.payload {
-            SavePayload::Legacy { raw, .. } => Some(raw.clone()),
-            SavePayload::Experimental {
+            SavePayload::RecoveryRaw { raw, .. } => Some(raw.clone()),
+            SavePayload::Editable {
                 snapshot,
                 encoding,
                 recorded,
@@ -313,10 +316,15 @@ impl SaveJob {
 
     pub(crate) fn analyze(&self) -> PreviewText {
         match &self.payload {
-            SavePayload::Legacy { source, .. } => {
-                PreviewText::for_path_arc(source.clone(), self.source.relative_path())
-            }
-            SavePayload::Experimental { snapshot, .. } => {
+            SavePayload::RecoveryRaw { source, .. } => match source {
+                TextSource::Static(text) => {
+                    PreviewText::for_path_arc(text.clone(), self.source.relative_path())
+                }
+                TextSource::Buffer(snapshot) => {
+                    PreviewText::for_engine_snapshot(snapshot.clone(), self.source.relative_path())
+                }
+            },
+            SavePayload::Editable { snapshot, .. } => {
                 PreviewText::for_engine_snapshot(snapshot.clone(), self.source.relative_path())
             }
         }
@@ -349,15 +357,17 @@ pub(super) struct Documents {
 
 impl Workspace {
     pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
-        if self.experimental_editor
-            && !document.preview.pathological_editor_size()
-            && let Some(limit) = document.state.experimental_limit()
-            && let Some(candidate) = ExperimentalState::new(&document.preview, limit)
+        if !document.preview.pathological_editor_size()
+            && let Some(editor) = BufferState::new(&document.preview, document.state.write_limit())
         {
-            document.state.experimental = Some(Box::new(candidate));
-            document.state.raw = None;
+            // Ровно подтверждённый raw нужен для восстановления
+            // грязного, но неизменяемого (например Mixed) черновика.
+            if !(editor.buffer.is_read_only() && document.state.dirty()) {
+                document.state.raw = None;
+            }
+            document.state.editor_buffer = Some(Box::new(editor));
         }
-        let bytes = document.state.experimental.as_ref().map_or_else(
+        let bytes = document.state.editor_buffer.as_ref().map_or_else(
             || document.preview.bytes() + document.state.bytes_extra(&document.preview),
             |candidate| candidate.retained_bytes() + document.state.disk_snapshot_bytes(),
         );
@@ -367,7 +377,7 @@ impl Workspace {
         {
             return false;
         }
-        if document.state.experimental.is_none() {
+        if document.state.editor_buffer.is_none() {
             self.previews.insert(id, document.preview);
         } else {
             self.previews.remove(&id);
@@ -426,7 +436,10 @@ impl Workspace {
     }
 
     pub(crate) fn can_edit(&self, id: FileId) -> bool {
-        self.edits.states.get(&id).is_some_and(EditState::editable)
+        self.edits
+            .states
+            .get(&id)
+            .is_some_and(EditState::has_writable_buffer)
             && self
                 .document(id)
                 .is_some_and(|doc| !doc.pathological_editor_size())
@@ -460,7 +473,7 @@ impl Workspace {
             EditStatus::Large
         } else if state.encoding == TextEncoding::Mixed {
             EditStatus::Mixed
-        } else if !state.editable() {
+        } else if !state.has_writable_buffer() {
             EditStatus::ReadOnly
         } else if state.recovered {
             EditStatus::Recovered
@@ -469,49 +482,6 @@ impl Workspace {
         } else {
             EditStatus::Clean
         }
-    }
-
-    /// Принять только новую версию текущей вкладки. Оригинальные байты
-    /// не меняются до команды рабочего потока и подтверждения записи.
-    pub(crate) fn replace_document(
-        &mut self,
-        id: FileId,
-        mut preview: PreviewText,
-        now: Instant,
-    ) -> bool {
-        if self.active_file != Some(id)
-            || self
-                .previews
-                .get(&id)
-                .is_none_or(|old| *old.text == *preview.text)
-            || preview.analysis().is_some()
-        {
-            return false;
-        }
-        let Some(state) = self.edits.states.get(&id).filter(|state| state.editable()) else {
-            return false;
-        };
-        let Some(raw) = state.encoding.encode(preview.text.shared_str()) else {
-            return false;
-        };
-        if preview.pathological_editor_size() {
-            return false;
-        }
-        // При нехватке места временная подсветка не должна препятствовать
-        // вводу: сначала освобождаем только её; ограничения текста прежние.
-        let extra_bytes =
-            raw.len() + state.base.len() + state.written.as_ref().map_or(0, |draft| draft.len());
-        if !self.reserve_preview(id, extra_bytes + preview.bytes()) {
-            preview.drop_projection();
-            if !self.reserve_preview(id, extra_bytes + preview.bytes()) {
-                return false;
-            }
-        }
-        let state = self.edits.states.get_mut(&id).expect("known editor");
-        state.raw = Some(raw);
-        state.begin_revision(now);
-        self.previews.insert(id, preview);
-        true
     }
 
     /// Сначала пишется страховая копия, затем (после паузы) оригинал.
@@ -550,8 +520,10 @@ impl Workspace {
             let Some(binding) = self.root_binding(source.root_id()).cloned() else {
                 continue;
             };
-            let payload = if let Some(candidate) = state.experimental.as_ref() {
-                SavePayload::Experimental {
+            let payload = if let Some(candidate) = state.editor_buffer.as_ref()
+                && !candidate.buffer.is_read_only()
+            {
+                SavePayload::Editable {
                     snapshot: candidate.buffer.view().clone(),
                     encoding: state.encoding,
                     recorded: if phase == SavePhase::Commit {
@@ -561,13 +533,12 @@ impl Workspace {
                     },
                 }
             } else {
-                let (Some(raw), Some(preview)) = (state.raw.as_ref(), self.previews.get(&file))
-                else {
+                let (Some(raw), Some(preview)) = (state.raw.as_ref(), self.document(file)) else {
                     continue;
                 };
-                SavePayload::Legacy {
+                SavePayload::RecoveryRaw {
                     raw: raw.clone(),
-                    source: preview.text.shared_str(),
+                    source: preview.text,
                 }
             };
             return (
@@ -628,7 +599,7 @@ impl Workspace {
             _ => {}
         }
         if latest && let Some(preview) = analysis {
-            let bytes = state.experimental.as_ref().map_or_else(
+            let bytes = state.editor_buffer.as_ref().map_or_else(
                 || preview.bytes() + state.bytes_extra(&preview),
                 |candidate| {
                     candidate.retained_with_metadata(&preview.metadata)
@@ -640,12 +611,12 @@ impl Workspace {
                     .edits
                     .states
                     .get_mut(&job.file)
-                    .and_then(|state| state.experimental.as_mut())
+                    .and_then(|state| state.editor_buffer.as_mut())
                 {
                     if candidate.buffer.view().revision()
                         == match &preview.text {
-                            super::TextSource::Experimental(snapshot) => snapshot.revision(),
-                            super::TextSource::Legacy(_) => return true,
+                            super::TextSource::Buffer(snapshot) => snapshot.revision(),
+                            super::TextSource::Static(_) => return true,
                         }
                     {
                         candidate.metadata = preview.metadata;

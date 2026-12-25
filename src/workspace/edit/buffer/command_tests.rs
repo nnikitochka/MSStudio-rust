@@ -11,7 +11,6 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new(path: &str, text: &str) -> Self {
         let mut workspace = Workspace::demo();
-        workspace.configure_experimental_editor(true);
         let file = FileId::PluginDescriptor;
         assert!(workspace.insert_loaded(
             file,
@@ -20,8 +19,8 @@ impl Fixture {
         Self { workspace, file }
     }
 
-    pub(super) fn input(&self, commands: Vec<E>) -> ExperimentalInput {
-        ExperimentalInput {
+    pub(super) fn input(&self, commands: Vec<E>) -> EditorBatch {
+        EditorBatch {
             id: self.file,
             epoch: self.workspace.epoch(),
             generation: self.workspace.edit_generation(self.file),
@@ -30,11 +29,9 @@ impl Fixture {
         }
     }
 
-    pub(super) fn run(&mut self, commands: Vec<E>) -> ExperimentalFeedback {
+    pub(super) fn run(&mut self, commands: Vec<E>) -> EditorFeedback {
         let input = self.input(commands);
-        let result = self
-            .workspace
-            .apply_experimental_input(input, Instant::now());
+        let result = self.workspace.apply_editor_batch(input, Instant::now());
         assert_eq!(result.error, None);
         result
     }
@@ -46,7 +43,7 @@ impl Fixture {
         }]);
     }
 
-    fn operation(&mut self, op: Op) -> ExperimentalFeedback {
+    fn operation(&mut self, op: Op) -> EditorFeedback {
         self.run(vec![E::Operation(op)])
     }
 
@@ -54,7 +51,7 @@ impl Fixture {
         (
             self.workspace.document(self.file).unwrap().text.to_string(),
             self.workspace
-                .experimental_document(self.file)
+                .editor_buffer_view(self.file)
                 .unwrap()
                 .primary,
         )
@@ -62,7 +59,7 @@ impl Fixture {
 
     pub(super) fn revision(&self) -> Revision {
         self.workspace
-            .experimental_document(self.file)
+            .editor_buffer_view(self.file)
             .unwrap()
             .revision
     }
@@ -329,15 +326,11 @@ fn operation_token_and_budget_never_partially_edit_or_publish_clipboard() {
     let delayed_cut = f.input(vec![E::Operation(Op::Cut)]);
     f.run(vec![E::Insert("x".into())]);
     let current = f.snapshot();
-    let feedback = f
-        .workspace
-        .apply_experimental_input(delayed, Instant::now());
+    let feedback = f.workspace.apply_editor_batch(delayed, Instant::now());
     assert_eq!(feedback.error, Some(EditError::StaleRevision));
     assert!(!feedback.changed);
     assert_eq!(f.snapshot(), current);
-    let feedback = f
-        .workspace
-        .apply_experimental_input(delayed_cut, Instant::now());
+    let feedback = f.workspace.apply_editor_batch(delayed_cut, Instant::now());
     assert_eq!(feedback.error, Some(EditError::StaleRevision));
     assert!(!feedback.changed && feedback.clipboard.is_none());
     assert_eq!(f.snapshot(), current);
@@ -352,7 +345,7 @@ fn operation_token_and_budget_never_partially_edit_or_publish_clipboard() {
     });
     let revision = f.revision();
     let input = f.input(vec![E::Operation(Op::Duplicate)]);
-    let denied = f.workspace.apply_experimental_input(input, Instant::now());
+    let denied = f.workspace.apply_editor_batch(input, Instant::now());
     assert_eq!(denied.error, Some(EditError::BudgetRejected));
     assert!(!denied.changed);
     assert!(denied.clipboard.is_none());

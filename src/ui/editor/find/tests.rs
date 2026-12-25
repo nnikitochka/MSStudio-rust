@@ -1,10 +1,11 @@
-use eframe::egui::{Modifiers, PointerButton, RawInput, text_edit::TextEditState};
+use crate::ui::editor::test_fixture;
+use eframe::egui::{Modifiers, PointerButton, RawInput};
+use msstudio::editor_engine::Selection;
 
 use super::*;
 use crate::{
-    presentation::Action,
-    ui::{Studio, editor::editable::EditorUpdate},
-    workspace::{FileId, PreviewText, TextEncoding},
+    ui::Studio,
+    workspace::{FileId, PreviewText, Workspace},
 };
 
 const AREA: Rect = Rect::from_min_max(pos2(0., 0.), pos2(680., 420.));
@@ -18,29 +19,19 @@ struct Harness {
     context: Context,
     studio: Studio,
     doc: EditorDocument,
+    workspace: Workspace,
 }
 
 impl Harness {
     fn new(text: &str, editable: bool) -> Self {
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
-        let doc = EditorDocument {
-            epoch: 1,
-            id: FileId::Plugin,
-            generation: 1,
-            editable,
-            experimental: None,
-            encoding: Some(TextEncoding::Lf { bom: false }),
-            document: PreviewText::new(text.to_owned()),
-            caret: (1, 1),
-            scroll: None,
-            restore_scroll: false,
-            reveal_caret: false,
-        };
+        let (workspace, doc) = test_fixture::editor(text, "find.txt", editable);
         let mut harness = Self {
             context,
             studio,
             doc,
+            workspace,
         };
         harness.frame(vec![], Modifiers::NONE);
         harness
@@ -64,35 +55,17 @@ impl Harness {
                 |ui| {
                     result = self
                         .studio
-                        .editable_document(ui, AREA, &self.doc, true, &mut actions);
+                        .virtual_document(ui, AREA, &self.doc, true, &mut actions);
+                    test_fixture::apply(
+                        ui.ctx(),
+                        &mut self.workspace,
+                        &mut self.doc,
+                        result.take(),
+                        std::mem::take(&mut actions),
+                    );
                 },
             )
             .drop_without_applying_deltas();
-        if let Some(update) = result {
-            match update {
-                EditorUpdate::Changed {
-                    document, caret, ..
-                } => {
-                    self.doc.document = document;
-                    self.doc.caret = caret;
-                }
-                EditorUpdate::Rejected(reason) => panic!(
-                    "unexpected editor rejection: {}",
-                    Localization::russian().text(reason)
-                ),
-            }
-        }
-        for action in actions {
-            match action {
-                Action::SetCaret(id, line, col) if id == self.doc.id => {
-                    self.doc.caret = (line, col)
-                }
-                Action::SetEditorScroll(id, x, y) if id == self.doc.id => {
-                    self.doc.scroll = Some([x, y])
-                }
-                _ => {}
-            }
-        }
     }
 
     fn state(&self) -> State {
@@ -143,12 +116,16 @@ impl Harness {
         self.frame(vec![], Modifiers::NONE);
     }
 
-    fn select(&self, end: usize) {
-        let mut state = TextEditState::load(&self.context, self.widget()).unwrap();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
-        state.store(&self.context, self.widget());
+    fn select(&mut self, end: usize) {
+        let byte = char_to_byte(&self.doc.document.text, end);
+        test_fixture::select(
+            &mut self.workspace,
+            &mut self.doc,
+            Selection {
+                anchor: 0,
+                head: byte,
+            },
+        );
     }
 
     fn source(&self) -> &str {
@@ -211,8 +188,7 @@ impl RcDoc {
             generation: doc.generation,
             id,
             editable: doc.editable,
-            experimental: None,
-            encoding: doc.encoding,
+            editor_buffer: None,
             document: PreviewText::new(text.into()),
             caret: (1, 1),
             scroll: None,
@@ -301,12 +277,8 @@ fn restored_focus_keeps_found_word_selected_and_typing_replaces_it() {
     h.text("aa");
     h.key(KeyboardKey::Enter, Modifiers::NONE);
     h.key(KeyboardKey::Escape, Modifiers::NONE);
-    let range = TextEditState::load(&h.context, h.widget())
-        .unwrap()
-        .cursor
-        .char_range()
-        .unwrap();
-    assert_eq!(range.sorted_cursors().map(|cursor| cursor.index.0), [3, 5]);
+    let range = h.doc.editor_buffer.as_ref().unwrap().primary.range();
+    assert_eq!(range, 3..5);
     h.text("x");
     assert_eq!(h.source(), "aa x");
     h.key(KeyboardKey::Z, CTRL);
@@ -365,7 +337,7 @@ fn candidate_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges()
     };
     let original = buffer.text().as_ptr();
     {
-        let source = TextSource::Experimental(buffer.view().clone());
+        let source = TextSource::Buffer(buffer.view().clone());
         assert!(state.refresh(&source, 0));
         assert_eq!(
             state.snapshot.as_ref().unwrap().matches.ranges,
@@ -390,7 +362,7 @@ fn candidate_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges()
         original,
         "поиск не удерживает Arc рабочего текста"
     );
-    let source = TextSource::Experimental(buffer.view().clone());
+    let source = TextSource::Buffer(buffer.view().clone());
     assert!(state.refresh(&source, 0));
     let ranges = &state.snapshot.as_ref().unwrap().matches.ranges;
     assert_eq!(ranges.len(), 1);

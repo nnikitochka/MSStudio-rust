@@ -490,6 +490,71 @@ mod tests {
     }
 
     #[test]
+    fn number_boundaries_and_stale_highlights_match_plain_hit_testing() {
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        ctx.run_ui(RawInput::default(), |ui| {
+            let word_at = |document: &PreviewText, at: usize, fraction: f32| {
+                let index = document.line_index(at);
+                let visual = VisualLine::layout(
+                    ui.painter(),
+                    document,
+                    index,
+                    None,
+                    &ISLAND_DARK.editor,
+                    false,
+                );
+                let row = Rect::from_min_size(pos2(19., 50.), vec2(320., 22.));
+                let origin = visual.origin(row, 8.);
+                let next = at + document.text[at..].chars().next().unwrap().len_utf8();
+                let left = visual.local_x(at).unwrap();
+                let right = visual.local_x(next).unwrap();
+                Hit::from_visual(
+                    document,
+                    &visual,
+                    origin,
+                    row,
+                    pos2(origin.x + left + (right - left) * fraction, row.center().y),
+                    index,
+                    false,
+                )
+                .word
+            };
+            for (file, source, glyph) in [
+                ("test.yml", "s: \"-1\"\n", "1"),
+                ("test.yml", "-1: value\n", "1"),
+                ("test.yml", "# -1\n", "1"),
+                ("test.yml", "tag: plugin-1\n", "1"),
+                ("test.json", "[-1,-2]", ","),
+                ("test.properties", "n=-1   \n", "   "),
+            ] {
+                let analyzed = PreviewText::for_path(source.into(), Path::new(file));
+                let plain = PreviewText::for_path(source.into(), Path::new("test.txt"));
+                let at = source.find(glyph).unwrap();
+                for fraction in [0.2, 0.8] {
+                    assert_eq!(
+                        word_at(&analyzed, at, fraction),
+                        word_at(&plain, at, fraction),
+                        "{file}: {source} ({fraction})"
+                    );
+                }
+            }
+
+            let source = "# новая строка\nn: -1\n";
+            let stale = PreviewText::for_path("n: -1\n".into(), Path::new("test.yml"))
+                .edited(source.into());
+            assert!(stale.highlight_analysis().is_some());
+            assert!(stale.analysis().is_none());
+            let plain = PreviewText::for_path(source.into(), Path::new("test.txt"));
+            let at = source.find('1').unwrap();
+            for fraction in [0.2, 0.8] {
+                assert_eq!(word_at(&stale, at, fraction), word_at(&plain, at, fraction));
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn double_then_triple_selects_and_drags_whole_line_without_inverting_range() {
         let mut gesture = Gesture::default();
         let first = Hit {

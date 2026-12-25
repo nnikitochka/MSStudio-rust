@@ -31,7 +31,17 @@ impl DocumentSnapshot {
 
     /// От нуля, без завершающего LF; после последнего LF есть пустая строка.
     pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
-        self.content.lines.line_range(line, self.text().len())
+        let text = self.text();
+        let mut range = self.content.lines.line_range(line, text.len())?;
+        // В read-only снимке CRLF — один визуальный разделитель,
+        // хотя индекс/выделение/копирование продолжают адресовать оба байта.
+        if range.end > range.start
+            && text.as_bytes().get(range.end) == Some(&b'\n')
+            && text.as_bytes().get(range.end - 1) == Some(&b'\r')
+        {
+            range.end -= 1;
+        }
+        Some(range)
     }
 
     pub fn line_at(&self, byte: usize) -> Option<usize> {

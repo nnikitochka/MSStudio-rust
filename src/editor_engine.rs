@@ -75,6 +75,7 @@ pub enum EditError {
     InvalidBoundary,
     InvalidSelection,
     InvalidText,
+    ReadOnly,
     FileTooLarge,
     ConflictingEdits,
     TooManyEdits,
@@ -124,6 +125,7 @@ struct PlannedEdit<'a> {
 pub struct EditorBuffer {
     current: DocumentSnapshot,
     limit: TextLimit,
+    read_only: bool,
     selections: SelectionSet,
     history: History,
 }
@@ -131,6 +133,24 @@ pub struct EditorBuffer {
 impl EditorBuffer {
     pub fn new(text: String, limit: TextLimit) -> Result<Self, EditError> {
         validate_fragment(&text)?;
+        Self::from_validated(text, limit, false)
+    }
+
+    /// Неизменяемый снимок для смешанных переводов строк и других
+    /// закрытых для записи документов. CR/BOM остаются исходными байтами.
+    pub fn new_read_only(text: String) -> Result<Self, EditError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(EditError::FileTooLarge);
+        }
+        validate_text(&text).map_err(|_| EditError::InvalidText)?;
+        Self::from_validated(text, TextLimit::default(), true)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn from_validated(text: String, limit: TextLimit, read_only: bool) -> Result<Self, EditError> {
         let lines = LineIndex::new(&text);
         if !limit.permits(text.len(), lines.len() - 1) {
             return Err(EditError::FileTooLarge);
@@ -147,6 +167,7 @@ impl EditorBuffer {
                 content: Arc::new(Content { text, lines }),
             },
             limit,
+            read_only,
             selections: SelectionSet::one(Selection::caret(0)),
             history: History::default(),
         })
@@ -253,6 +274,9 @@ impl EditorBuffer {
         guard: impl FnOnce(EditImpact) -> bool,
     ) -> Result<EditOutcome, EditError> {
         self.check_revision(expected)?;
+        if self.read_only {
+            return Err(EditError::ReadOnly);
+        }
         if edits.len() > MAX_REPLACEMENTS {
             return Err(EditError::TooManyEdits);
         }
@@ -367,6 +391,9 @@ impl EditorBuffer {
         guard: impl FnOnce(EditImpact) -> bool,
     ) -> Result<EditOutcome, EditError> {
         self.check_revision(expected)?;
+        if self.read_only {
+            return Err(EditError::ReadOnly);
+        }
         let targets = match command {
             Command::Undo => return self.undo(false, guard),
             Command::Redo => return self.undo(true, guard),

@@ -75,7 +75,7 @@ fn word_delete_stops_at_empty_edges_and_rejects_an_oversized_merged_row() {
     f.select(cursor);
     let revision = f.revision();
     let input = f.input(vec![E::DeleteWord { backward: false }]);
-    let denied = f.workspace.apply_experimental_input(input, Instant::now());
+    let denied = f.workspace.apply_editor_batch(input, Instant::now());
     assert_eq!(denied.error, Some(EditError::BudgetRejected));
     assert!(!denied.changed);
     assert_eq!(f.revision(), revision);

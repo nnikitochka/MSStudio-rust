@@ -86,9 +86,7 @@ fn stale_revision_direction_and_ambiguous_batch_do_not_touch_document() {
     f.select(Selection { anchor: 7, head: 1 });
     assert_eq!(f.revision(), revision);
     let before = f.snapshot();
-    let denied = f
-        .workspace
-        .apply_experimental_input(delayed, Instant::now());
+    let denied = f.workspace.apply_editor_batch(delayed, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert!(!denied.changed);
     assert_eq!(f.snapshot(), before);
@@ -100,7 +98,7 @@ fn stale_revision_direction_and_ambiguous_batch_do_not_touch_document() {
         drop(reversed, 0, false),
         E::Delete,
     ]);
-    let denied = f.workspace.apply_experimental_input(mixed, Instant::now());
+    let denied = f.workspace.apply_editor_batch(mixed, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert!(!denied.changed);
     assert_eq!(f.snapshot(), before);
@@ -118,7 +116,7 @@ fn stale_revision_direction_and_ambiguous_batch_do_not_touch_document() {
     ]);
     f.select(reversed);
     let current = f.snapshot();
-    let denied = f.workspace.apply_experimental_input(valid, Instant::now());
+    let denied = f.workspace.apply_editor_batch(valid, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert!(!denied.changed);
     assert_eq!(f.snapshot(), current);
@@ -138,7 +136,7 @@ fn invalid_utf8_target_and_oversized_copy_are_atomic_refusals() {
         (source.len(), EditError::BudgetRejected),
     ] {
         let input = f.input(vec![drop(selection, at, true)]);
-        let feedback = f.workspace.apply_experimental_input(input, Instant::now());
+        let feedback = f.workspace.apply_editor_batch(input, Instant::now());
         assert_eq!(feedback.error, Some(error));
         assert!(!feedback.changed && !feedback.text_changed);
         assert_eq!(f.snapshot(), initial);
@@ -160,7 +158,7 @@ fn long_distance_move_does_not_store_the_untouched_interval_in_history() {
     f.select(selection);
     let bytes = |f: &Fixture| {
         f.workspace.edits.states[&f.file]
-            .experimental
+            .editor_buffer
             .as_ref()
             .unwrap()
             .buffer

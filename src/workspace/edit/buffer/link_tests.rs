@@ -35,7 +35,7 @@ fn comment_link_requires_exact_authoritative_range_and_preserves_selection_histo
         },
         E::Insert("x".into()),
     ]);
-    let denied = f.workspace.apply_experimental_input(mixed, Instant::now());
+    let denied = f.workspace.apply_editor_batch(mixed, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert!(denied.link.is_none());
     assert_eq!(f.snapshot(), before);
@@ -52,7 +52,7 @@ fn comment_link_requires_exact_authoritative_range_and_preserves_selection_histo
     ]);
     assert_eq!(
         f.workspace
-            .apply_experimental_input(delayed, Instant::now())
+            .apply_editor_batch(delayed, Instant::now())
             .error,
         Some(EditError::StaleRevision)
     );

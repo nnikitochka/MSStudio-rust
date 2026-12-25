@@ -5,51 +5,13 @@ use eframe::egui::{
     Pos2, Rect, Shape, Stroke, StrokeKind,
     epaint::text::{CharIndex, PlacedRow},
     pos2,
-    text::Galley,
 };
 
 use crate::{theme::EditorPalette, workspace::PreviewText};
 
 use super::super::color;
 
-pub(in crate::ui::editor) fn mark(
-    bounds: Rect,
-    origin: Pos2,
-    galley: &Galley,
-    document: &PreviewText,
-    matches: (&[Range<usize>], Option<usize>),
-    palette: &EditorPalette,
-) -> Shape {
-    let (ranges, current) = matches;
-    let start = galley
-        .rows
-        .partition_point(|row| row.rect().bottom() + origin.y < bounds.top());
-    let mut shapes = Vec::new();
-    for (index, row) in galley.rows.iter().enumerate().skip(start) {
-        let y = origin.y + row.pos.y;
-        if y >= bounds.bottom() || index >= document.line_count() {
-            break;
-        }
-        mark_row(
-            bounds,
-            origin,
-            row,
-            document,
-            document.line_range(index),
-            (ranges, current),
-            palette,
-            &mut shapes,
-        );
-    }
-    if shapes.is_empty() {
-        Shape::Noop
-    } else {
-        Shape::Vec(shapes)
-    }
-}
-
-/// Используется и полным TextEdit, и виртуальной строкой. Диапазон
-/// соответствует ровно тем байтам, которые были разложены в row.
+/// Диапазон соответствует ровно тем байтам, которые разложены в row.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui::editor) fn mark_row(
     bounds: Rect,

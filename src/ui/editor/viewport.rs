@@ -117,7 +117,7 @@ impl Viewport {
 }
 
 fn full_rows(document: &PreviewText) -> bool {
-    matches!(&document.text, TextSource::Experimental(_))
+    matches!(&document.text, TextSource::Buffer(_))
 }
 
 fn text_inset() -> f32 {

@@ -90,7 +90,6 @@ impl Studio {
         smoke: bool,
         empty_window: bool,
         diagnostics: bool,
-        experimental_editor: bool,
         #[cfg(target_os = "linux")] wayland_handles: Option<(
             std::ptr::NonNull<std::ffi::c_void>,
             std::ptr::NonNull<std::ffi::c_void>,
@@ -123,9 +122,6 @@ impl Studio {
                 studio.wayland_drop_unavailable = true;
             }
         }
-        studio
-            .presentation
-            .configure_experimental_editor(experimental_editor);
         // Одноразовые smoke/empty-window не читают и не пишут пользовательскую
         // сессию. Обычный интерактивный --gpu-info лишь добавляет диагностику.
         if !smoke && !empty_window {
@@ -205,8 +201,7 @@ impl Studio {
             return;
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
-            || editor::drag_takes_escape(context, &model.editor)
-            || editor::experimental::takes_escape(context, &model.editor);
+            || editor::surface::takes_escape(context, &model.editor);
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {
@@ -515,21 +510,21 @@ impl Studio {
             );
         }
         let target = (!project::drag::captured(ui.ctx()))
-            .then(|| self.presentation.experimental_input_target())
+            .then(|| self.presentation.editor_input_target())
             .flatten();
         if self.pending_edit_exit.is_some()
             || !target
                 .as_ref()
-                .is_some_and(|(target, _)| editor::experimental::typing_has_owner(ui.ctx(), target))
+                .is_some_and(|(target, _)| editor::surface::typing_has_owner(ui.ctx(), target))
         {
             // Потеря владельца (включая окно/поиск/диалог) завершает
             // серию автопар без изменения текста и истории.
-            self.presentation.end_experimental_typing();
+            self.presentation.end_editor_typing();
         }
         if self.pending_edit_exit.is_none()
             && let Some((target, true)) = target
-            && let Some(input) = editor::experimental::take_prepaint_input(ui.ctx(), target)
-            && self.apply_candidate_input(ui.ctx(), input)
+            && let Some(input) = editor::surface::take_prepaint_input(ui.ctx(), target)
+            && self.apply_editor_batch(ui.ctx(), input)
         {
             // Текст уже попадёт в этот кадр. Следующий вызов logic
             // нужен для штатного планирования автосохранения.
@@ -671,39 +666,15 @@ impl Studio {
         drop(model);
         if let Some(edit) = update {
             let repaint = match edit {
-                editor::DocumentUpdate::TextEdit(editor::editable::EditorUpdate::Changed {
-                    id,
-                    epoch,
-                    generation,
-                    document,
-                    caret,
-                }) => {
-                    if self.presentation.update_document(
-                        id,
-                        epoch,
-                        generation,
-                        document,
-                        Instant::now(),
-                    ) {
-                        actions.insert(0, Action::SetCaret(id, caret.0, caret.1));
-                    }
-                    true
-                }
-                editor::DocumentUpdate::TextEdit(editor::editable::EditorUpdate::Rejected(
-                    reason,
-                )) => {
-                    self.presentation.session_notice(reason);
-                    true
-                }
-                editor::DocumentUpdate::Experimental(Ok(input))
+                Ok(input)
                     if main_menu_open
-                        || editor::experimental::loses_input_owner(
+                        || editor::surface::loses_input_owner(
                             &actions,
                             input.id,
                             has_other_tabs,
                         ) =>
                 {
-                    self.presentation.end_experimental_typing();
+                    self.presentation.end_editor_typing();
                     if input.commands.iter().any(|command| {
                         matches!(
                             command,
@@ -711,21 +682,19 @@ impl Studio {
                         )
                     }) {
                         let owner =
-                            editor::editable::widget_id(input.epoch, input.id, input.generation);
-                        editor::experimental::invalidate_composition(ui.ctx(), owner);
+                            editor::surface::widget_id(input.epoch, input.id, input.generation);
+                        editor::surface::invalidate_composition(ui.ctx(), owner);
                     }
-                    if editor::experimental::has_document_input(&input) {
+                    if editor::surface::has_document_input(&input) {
                         self.presentation
-                            .session_notice(Key::EditorExperimentalInputInterrupted);
+                            .session_notice(Key::EditorInputInterrupted);
                         true
                     } else {
                         false
                     }
                 }
-                editor::DocumentUpdate::Experimental(Ok(input)) => {
-                    self.apply_candidate_input(ui.ctx(), input)
-                }
-                editor::DocumentUpdate::Experimental(Err(reason)) => {
+                Ok(input) => self.apply_editor_batch(ui.ctx(), input),
+                Err(reason) => {
                     self.presentation.session_notice(reason);
                     true
                 }
@@ -750,30 +719,28 @@ impl Studio {
         self.apply_actions(ui.ctx(), actions);
     }
 
-    fn apply_candidate_input(
+    fn apply_editor_batch(
         &mut self,
         context: &Context,
-        input: crate::presentation::ExperimentalInput,
+        input: crate::presentation::EditorBatch,
     ) -> bool {
         // Find продвигается только после принятой правки, не после
         // отклонённого или устаревшего намерения UI.
-        let owner = editor::editable::widget_id(input.epoch, input.id, input.generation);
+        let owner = editor::surface::widget_id(input.epoch, input.id, input.generation);
         let surrounding = input.commands.iter().any(|command| {
             matches!(
                 command,
                 crate::presentation::EditorInput::DeleteSurrounding { .. }
             )
         });
-        let feedback = self
-            .presentation
-            .apply_experimental_input(input, Instant::now());
+        let feedback = self.presentation.apply_editor_batch(input, Instant::now());
         if surrounding {
             if !feedback.surrounding_applied || feedback.error.is_some() {
-                editor::experimental::invalidate_composition(context, owner);
-            } else if let Some((target, true)) = self.presentation.experimental_input_target()
-                && editor::editable::widget_id(target.epoch, target.id, target.generation) == owner
+                editor::surface::invalidate_composition(context, owner);
+            } else if let Some((target, true)) = self.presentation.editor_input_target()
+                && editor::surface::widget_id(target.epoch, target.id, target.generation) == owner
             {
-                editor::experimental::advance_composition(context, owner, target.revision);
+                editor::surface::advance_composition(context, owner, target.revision);
             }
         }
         if feedback.error.is_none()
@@ -791,7 +758,7 @@ impl Studio {
             context.open_url(eframe::egui::OpenUrl::new_tab(address));
         }
         if let Some(revision) = feedback.scroll_revision {
-            editor::experimental::vertical::remember_page(
+            editor::surface::vertical::remember_page(
                 context,
                 owner,
                 feedback.scroll_rows,
@@ -850,16 +817,9 @@ impl Studio {
         // Не показываем её при изменении или незавершённом IME-вводе.
         let syntax_current = update.is_none()
             && model.editor.document.as_ref().is_none_or(|document| {
-                if document.experimental.is_some() {
-                    let owner = editor::editable::widget_id(
-                        document.epoch,
-                        document.id,
-                        document.generation,
-                    );
-                    !editor::experimental::composition_active(ui.ctx(), owner)
-                } else {
-                    !editor::editable::composition_active(ui.ctx(), document)
-                }
+                let owner =
+                    editor::surface::widget_id(document.epoch, document.id, document.generation);
+                !editor::surface::composition_active(ui.ctx(), owner)
             });
         self.status_bar(ui, layout.status, &model.status, syntax_current, actions);
         if let Some(menu) = &model.menu {
@@ -874,26 +834,22 @@ impl Studio {
             .tabs
             .iter()
             .filter(|tab| tab.generation != 0)
-            .map(|tab| editor::editable::widget_id(model.editor.epoch, tab.id, tab.generation))
+            .map(|tab| editor::surface::widget_id(model.editor.epoch, tab.id, tab.generation))
             .collect();
         let active = model
             .editor
             .document
             .as_ref()
-            .map(|doc| editor::editable::widget_id(doc.epoch, doc.id, doc.generation));
+            .map(|doc| editor::surface::widget_id(doc.epoch, doc.id, doc.generation));
         editor::links::retain_press(context, active);
         context.data_mut(|data| {
-            for &id in &current {
-                if Some(id) != active {
-                    editor::editable::release_composition(data, id);
-                }
-            }
+            editor::surface::release_inactive(data, active);
             for id in self
                 .live_editor_widgets
                 .iter()
                 .filter(|id| !current.contains(id))
             {
-                editor::editable::release_widget(data, *id);
+                editor::surface::release_widget(data, *id);
             }
         });
         self.live_editor_widgets = current;

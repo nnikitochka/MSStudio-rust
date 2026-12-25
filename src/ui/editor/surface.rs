@@ -9,8 +9,7 @@ use eframe::egui::{
 use crate::{
     localization::Key as Label,
     presentation::{
-        Action, EditorDocument, EditorInput, EditorModel, EditorMove, ExperimentalInput,
-        WindowAction,
+        Action, EditorBatch, EditorDocument, EditorInput, EditorModel, EditorMove, WindowAction,
     },
     theme::{EditorPalette, metrics},
     workspace::FileId,
@@ -71,7 +70,7 @@ impl Interaction {
     }
 
     fn previous(ctx: &Context) -> Option<Self> {
-        ctx.data(|data| data.get_temp::<Self>(Id::unique("experimental-editor-interaction")))
+        ctx.data(|data| data.get_temp::<Self>(Id::unique("document-editor-interaction")))
     }
 
     fn cancel_composition(&mut self) -> bool {
@@ -84,7 +83,7 @@ impl Interaction {
         had_composition
     }
 
-    fn captures_pointer(&self, document: &crate::presentation::ExperimentalDocument) -> bool {
+    fn captures_pointer(&self, document: &crate::presentation::BufferView) -> bool {
         self.text_drag
             .as_ref()
             .is_some_and(|drag| drag.matches(document))
@@ -92,8 +91,38 @@ impl Interaction {
     }
 
     fn store(self, ctx: &Context) {
-        ctx.data_mut(|data| data.insert_temp(Id::unique("experimental-editor-interaction"), self));
+        ctx.data_mut(|data| data.insert_temp(Id::unique("document-editor-interaction"), self));
     }
+}
+
+pub(in crate::ui) fn widget_id(epoch: u64, file: FileId, generation: u64) -> Id {
+    Id::unique(("document-text-widget", epoch, file, generation))
+}
+
+pub(in crate::ui) fn release_inactive(
+    data: &mut eframe::egui::util::IdTypeMap,
+    active: Option<Id>,
+) {
+    let key = Id::unique("document-editor-interaction");
+    if let Some(mut state) = data.get_temp::<Interaction>(key)
+        && Some(state.owner) != active
+    {
+        state.cancel_composition();
+        state.gesture.cancel();
+        state.text_drag = None;
+        state.comment_link.cancel();
+        state.vertical_goal = None;
+        state.owned_last_frame = false;
+        data.insert_temp(key, state);
+    }
+}
+
+pub(in crate::ui) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, owner: Id) {
+    super::find::release(data, owner);
+    data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
+        "editor-preview",
+        owner,
+    ));
 }
 
 /// Глобальные комбинации и другие панели уже могли удалить событие
@@ -172,7 +201,7 @@ pub(in crate::ui) fn loses_input_owner(
     })
 }
 
-pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
+pub(in crate::ui) fn has_document_input(input: &EditorBatch) -> bool {
     input.commands.iter().any(|command| {
         !matches!(
             command,
@@ -190,8 +219,8 @@ pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
     })
 }
 
-pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &ExperimentalInput) -> bool {
-    let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
+pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &EditorBatch) -> bool {
+    let owner = widget_id(target.epoch, target.id, target.generation);
     !eframe::egui::Popup::is_any_open(ctx)
         && Interaction::lookup(ctx, owner).is_some_and(|state| state.owned_last_frame)
         && ctx.memory(|memory| memory.focused().is_none_or(|id| id == owner))
@@ -226,8 +255,8 @@ pub(in crate::ui) fn advance_composition(
 }
 
 pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool {
-    let owner = super::editable::widget_id(document.epoch, document.id, document.generation);
-    document.experimental.as_ref().is_some_and(|model| {
+    let owner = widget_id(document.epoch, document.id, document.generation);
+    document.editor_buffer.as_ref().is_some_and(|model| {
         Interaction::lookup(ctx, owner).is_some_and(|state| state.captures_pointer(model))
     })
 }
@@ -237,9 +266,9 @@ pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool
 /// Мышь, IME и глобальные команды требуют обычного порядка обработки.
 pub(in crate::ui) fn take_prepaint_input(
     ctx: &Context,
-    mut target: ExperimentalInput,
-) -> Option<ExperimentalInput> {
-    let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
+    mut target: EditorBatch,
+) -> Option<EditorBatch> {
+    let owner = widget_id(target.epoch, target.id, target.generation);
     if !typing_has_owner(ctx, &target)
         || !Interaction::lookup(ctx, owner).is_some_and(|state| {
             !state.gesture.dragging()
@@ -324,18 +353,15 @@ fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bo
 pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
     model.active
         && model.document.as_ref().is_some_and(|doc| {
-            doc.experimental.is_some()
-                && Interaction::lookup(
-                    ctx,
-                    super::editable::widget_id(doc.epoch, doc.id, doc.generation),
-                )
-                .is_some_and(|state| {
-                    state.owns_composition
-                        || doc
-                            .experimental
-                            .as_ref()
-                            .is_some_and(|model| state.captures_pointer(model))
-                })
+            doc.editor_buffer.is_some()
+                && Interaction::lookup(ctx, widget_id(doc.epoch, doc.id, doc.generation))
+                    .is_some_and(|state| {
+                        state.owns_composition
+                            || doc
+                                .editor_buffer
+                                .as_ref()
+                                .is_some_and(|model| state.captures_pointer(model))
+                    })
         })
 }
 
@@ -379,7 +405,7 @@ impl<'a> Surface<'a> {
         editor_active: bool,
         field_focus: bool,
     ) -> Option<Self> {
-        let model = active.experimental.as_ref()?;
+        let model = active.editor_buffer.as_ref()?;
         let caret = model.displayed_caret;
         let saved = Interaction::previous(ui.ctx());
         let previous = saved.as_ref().filter(|previous| {
@@ -752,7 +778,7 @@ impl<'a> Surface<'a> {
                 && index
                     == self.active.document.line_index(
                         self.active
-                            .experimental
+                            .editor_buffer
                             .as_ref()
                             .unwrap()
                             .primary
@@ -791,8 +817,11 @@ impl<'a> Surface<'a> {
                     );
                     if self.active.editable && !self.projecting {
                         if hit.kind == PointerKind::Press {
-                            let chosen =
-                                self.active.experimental.as_ref().expect("virtual document");
+                            let chosen = self
+                                .active
+                                .editor_buffer
+                                .as_ref()
+                                .expect("virtual document");
                             hit.selected_text = selection_rows::bounds(
                                 &self.active.document,
                                 &chosen.primary.range(),
@@ -925,7 +954,7 @@ impl<'a> Surface<'a> {
     ) {
         let selected = self
             .active
-            .experimental
+            .editor_buffer
             .as_ref()
             .expect("virtual document")
             .primary
@@ -946,7 +975,7 @@ impl<'a> Surface<'a> {
     pub(super) fn finish_selection(&self, ui: &Ui, cell_width: f32, palette: &EditorPalette) {
         let selected = self
             .active
-            .experimental
+            .editor_buffer
             .as_ref()
             .expect("virtual document")
             .primary
@@ -1030,7 +1059,7 @@ impl<'a> Surface<'a> {
         mut self,
         ui: &Ui,
         palette: &EditorPalette,
-    ) -> Option<Result<ExperimentalInput, Label>> {
+    ) -> Option<Result<EditorBatch, Label>> {
         let mut focused = self.focused;
         let mut interrupt_ime = self.interrupt_previous;
         let mut commands = Vec::new();
@@ -1040,7 +1069,7 @@ impl<'a> Surface<'a> {
         if self.focused && self.overflow {
             self.state.owned_last_frame = false;
             self.state.store(ui.ctx());
-            return Some(Err(Label::EditorExperimentalInputInterrupted));
+            return Some(Err(Label::EditorInputInterrupted));
         }
         let mut stale_commit = false;
         let mut composition_activity = false;
@@ -1053,7 +1082,11 @@ impl<'a> Surface<'a> {
             )
         });
         let time = ui.input(|input| input.time);
-        let model = self.active.experimental.as_ref().expect("virtual document");
+        let model = self
+            .active
+            .editor_buffer
+            .as_ref()
+            .expect("virtual document");
         let primary = self
             .primary_paste
             .take()
@@ -1442,24 +1475,24 @@ impl<'a> Surface<'a> {
         }
         self.state.store(ui.ctx());
         if stale_commit {
-            return Some(Err(Label::EditorExperimentalInputInterrupted));
+            return Some(Err(Label::EditorInputInterrupted));
         }
         if publish {
             commands.push(EditorInput::PublishSelection);
         }
         if commands.len() > MAX_PLATFORM_EVENTS {
-            return Some(Err(Label::EditorExperimentalInputInterrupted));
+            return Some(Err(Label::EditorInputInterrupted));
         }
         if commands.is_empty() {
             return None;
         }
         let revision = self
             .active
-            .experimental
+            .editor_buffer
             .as_ref()
             .expect("virtual document")
             .revision;
-        Some(Ok(ExperimentalInput {
+        Some(Ok(EditorBatch {
             id: self.active.id,
             epoch: self.active.epoch,
             generation: self.active.generation,
@@ -1528,10 +1561,10 @@ fn key_command(
     mods: Modifiers,
     os: eframe::egui::os::OperatingSystem,
 ) -> Option<EditorInput> {
-    if let Some(shrink) = super::selection::keys::expansion_key(key, mods) {
+    if let Some(shrink) = super::keyboard_commands::expansion_key(key, mods) {
         return Some(EditorInput::ExpandSelection { shrink });
     }
-    if let Some(direction) = super::selection::keys::diagnostic_key(key, mods) {
+    if let Some(direction) = super::keyboard_commands::diagnostic_key(key, mods) {
         return Some(EditorInput::Diagnostic(direction));
     }
     if let Some(operation) = super::keyboard_commands::operation(key, mods, os) {
@@ -1598,9 +1631,9 @@ mod tests {
     use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
 
     use crate::{
-        presentation::ExperimentalDocument,
+        presentation::BufferView,
         theme::ISLAND_DARK,
-        workspace::{FileId, PreviewText, TextEncoding},
+        workspace::{FileId, PreviewText},
     };
 
     use super::*;
@@ -1612,12 +1645,11 @@ mod tests {
             id: FileId::Live(7),
             generation: 1,
             editable: true,
-            experimental: Some(ExperimentalDocument {
+            editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
                 primary: Selection::caret(0),
                 displayed_caret: 0,
             }),
-            encoding: Some(TextEncoding::Lf { bom: false }),
             document: PreviewText::for_path(buffer.text().to_owned(), Path::new("test.toml")),
             caret: (1, 1),
             scroll: None,
@@ -1642,7 +1674,7 @@ mod tests {
         active: bool,
         frozen: bool,
         events: Vec<Event>,
-    ) -> Option<Result<ExperimentalInput, Label>> {
+    ) -> Option<Result<EditorBatch, Label>> {
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
         let mut batch = None;
         ctx.run_ui(
@@ -1658,11 +1690,7 @@ mod tests {
                     UiBuilder::new()
                 };
                 ui.scope_builder(disable, |child| {
-                    let owner = super::super::editable::widget_id(
-                        document.epoch,
-                        document.id,
-                        document.generation,
-                    );
+                    let owner = widget_id(document.epoch, document.id, document.generation);
                     let mut surface =
                         Surface::new(child, document, owner, rect, rect, active, false).unwrap();
                     // Имитируем уже подтверждённое попадание после виртуальной
@@ -1697,7 +1725,7 @@ mod tests {
         document.document = PreviewText::for_path(source.into(), Path::new("x.txt"));
         let start = Selection::caret(2);
         let short_end = source.find("q\n").unwrap() + 1;
-        document.experimental.as_mut().unwrap().primary = start;
+        document.editor_buffer.as_mut().unwrap().primary = start;
         let first = route(
             &ctx,
             &document,
@@ -1714,9 +1742,9 @@ mod tests {
         );
 
         let short = Selection::caret(short_end);
-        document.experimental.as_mut().unwrap().primary = short;
-        let model = document.experimental.as_ref().unwrap();
-        let mut target = Some(ExperimentalInput {
+        document.editor_buffer.as_mut().unwrap().primary = short;
+        let model = document.editor_buffer.as_ref().unwrap();
+        let mut target = Some(EditorBatch {
             id: document.id,
             epoch: document.epoch,
             generation: document.generation,
@@ -1732,11 +1760,7 @@ mod tests {
                 let input = take_prepaint_input(ui.ctx(), target.take().unwrap())
                     .expect("copy uses the prepaint route");
                 assert!(matches!(input.commands.as_slice(), [EditorInput::Copy]));
-                let owner = super::super::editable::widget_id(
-                    document.epoch,
-                    document.id,
-                    document.generation,
-                );
+                let owner = widget_id(document.epoch, document.id, document.generation);
                 let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
                 let surface = Surface::new(ui, &document, owner, rect, rect, true, false).unwrap();
                 assert!(surface.state.vertical_goal.is_some());
@@ -1774,7 +1798,7 @@ mod tests {
         };
 
         // Горизонтальная команда завершает серию вертикальных движений.
-        document.experimental.as_mut().unwrap().primary = Selection {
+        document.editor_buffer.as_mut().unwrap().primary = Selection {
             anchor: short_end,
             head: destination,
         };
@@ -1855,7 +1879,7 @@ mod tests {
         );
         assert!(Interaction::previous(&ctx).unwrap().vertical_goal.is_some());
 
-        document.experimental.as_mut().unwrap().primary = Selection::caret(0);
+        document.editor_buffer.as_mut().unwrap().primary = Selection::caret(0);
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let event = key(Key::ArrowDown, ctrl);
         let nix = eframe::egui::os::OperatingSystem::Nix;
@@ -1876,7 +1900,7 @@ mod tests {
             assert!(Interaction::previous(&ctx).unwrap().vertical_goal.is_some());
         }
 
-        document.experimental.as_mut().unwrap().primary = Selection::caret(5);
+        document.editor_buffer.as_mut().unwrap().primary = Selection::caret(5);
         let down = route(
             &ctx,
             &document,
@@ -1897,7 +1921,7 @@ mod tests {
     fn page_displacement_is_single_use_and_stamped_to_owner_revision_and_frame() {
         let ctx = Context::default();
         let document = fixture();
-        let revision = document.experimental.as_ref().unwrap().revision;
+        let revision = document.editor_buffer.as_ref().unwrap().revision;
         let owner = Id::unique("page-owner");
         let run = |callback: &mut dyn FnMut()| {
             ctx.run_ui(RawInput::default(), |_| callback())
@@ -1952,7 +1976,7 @@ mod tests {
 
     fn selected_fixture(anchor: usize, head: usize) -> EditorDocument {
         let mut doc = fixture();
-        doc.experimental.as_mut().unwrap().primary = Selection { anchor, head };
+        doc.editor_buffer.as_mut().unwrap().primary = Selection { anchor, head };
         doc
     }
 
@@ -1995,7 +2019,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             release.revision,
-            doc.experimental.as_ref().unwrap().revision
+            doc.editor_buffer.as_ref().unwrap().revision
         );
         assert!(matches!(
             release.commands.as_slice(),
@@ -2219,7 +2243,7 @@ mod tests {
                 assert!(
                     matches!(input.commands.as_slice(), [EditorInput::OpenCommentLink { range: hit }] if hit == &range)
                 );
-                assert_eq!(input.revision, doc.experimental.as_ref().unwrap().revision);
+                assert_eq!(input.revision, doc.editor_buffer.as_ref().unwrap().revision);
             } else {
                 assert!(release.is_none());
             }
@@ -2372,7 +2396,7 @@ mod tests {
                 events.push(key(Key::Escape, Modifiers::NONE));
             } else if variant == 2 {
                 let other = EditorBuffer::new("new".into(), TextLimit::default()).unwrap();
-                doc.experimental.as_mut().unwrap().revision = other.revision();
+                doc.editor_buffer.as_mut().unwrap().revision = other.revision();
             }
             events.push(primary(pointer, false, Modifiers::CTRL));
             assert!(route(&context, &doc, true, variant == 3, events).is_none());
@@ -2384,7 +2408,7 @@ mod tests {
         let context = Context::default();
         let doc = fixture();
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
-        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        let owner = widget_id(doc.epoch, doc.id, doc.generation);
         for (active, find, frozen, expected) in [
             (true, false, false, true),
             (true, true, false, false),
@@ -2443,7 +2467,7 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!(batch.id, doc.id);
-        assert_eq!(batch.revision, doc.experimental.as_ref().unwrap().revision);
+        assert_eq!(batch.revision, doc.editor_buffer.as_ref().unwrap().revision);
         assert!(matches!(batch.commands.as_slice(), [
             EditorInput::SetCaret { byte: 2, extend: false },
             EditorInput::Type(first),
@@ -2478,7 +2502,7 @@ mod tests {
     fn primary_requires_single_owning_middle_press_and_pastes_at_hit_without_selection_mutation() {
         let ctx = Context::default();
         let doc = selected_fixture(4, 1);
-        let source = doc.experimental.as_ref().unwrap().primary;
+        let source = doc.editor_buffer.as_ref().unwrap().primary;
         let inside = pos2(100., 120.);
         let outside = pos2(15., 25.);
         let result = route(
@@ -2610,7 +2634,7 @@ mod tests {
                 false,
                 vec![Event::Ime(ImeEvent::Commit("完成".into()))]
             ),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
     }
 
@@ -2618,7 +2642,7 @@ mod tests {
     fn actual_ime_delete_requires_owner_and_only_allows_a_following_ime_commit() {
         let ctx = Context::default();
         let doc = selected_fixture(4, 1);
-        let source = doc.experimental.as_ref().unwrap().primary;
+        let source = doc.editor_buffer.as_ref().unwrap().primary;
         let preedit = || {
             Event::Ime(ImeEvent::Preedit {
                 text: "入力".into(),
@@ -2675,14 +2699,14 @@ mod tests {
                 false,
                 vec![delete(), delete(), preedit(), commit()]
             ),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
         let _ = route(&ctx, &doc, true, false, vec![preedit()]);
         let owner = Interaction::previous(&ctx).unwrap().owner;
         invalidate_composition(&ctx, owner);
         assert!(matches!(
             route(&ctx, &doc, true, false, vec![commit()]),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
     }
 
@@ -2713,8 +2737,8 @@ mod tests {
             )
             .unwrap();
         let next = buffer.revision();
-        assert_ne!(doc.experimental.as_ref().unwrap().revision, next);
-        doc.experimental.as_mut().unwrap().revision = next;
+        assert_ne!(doc.editor_buffer.as_ref().unwrap().revision, next);
+        doc.editor_buffer.as_mut().unwrap().revision = next;
         // An external revision without an accepted surrounding callback must
         // invalidate the previously composed text.
         assert!(matches!(
@@ -2725,11 +2749,11 @@ mod tests {
                 false,
                 vec![Event::Ime(ImeEvent::Commit("stale".into()))]
             ),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
         let _ = route(&ctx, &doc, true, false, vec![preedit()]);
         advance_composition(&ctx, owner, current);
-        doc.experimental.as_mut().unwrap().revision = current;
+        doc.editor_buffer.as_mut().unwrap().revision = current;
         let accepted = route(
             &ctx,
             &doc,
@@ -2877,7 +2901,7 @@ mod tests {
         );
         assert!(matches!(
             route(&ctx, &doc, true, false, vec![commit()]),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
         let applied = route(&ctx, &doc, true, false, vec![preedit(), commit()])
             .unwrap()
@@ -2909,7 +2933,7 @@ mod tests {
         assert!(route(&ctx, &doc, true, false, vec![]).is_none());
         assert!(matches!(
             route(&ctx, &doc, true, false, vec![commit()]),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
     }
 
@@ -2976,7 +3000,7 @@ mod tests {
                 false,
                 vec![Event::Ime(ImeEvent::Commit("старый".into()))]
             ),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
     }
 
@@ -3028,7 +3052,7 @@ mod tests {
         let ctx = Context::default();
         let doc = fixture();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
-        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        let owner = widget_id(doc.epoch, doc.id, doc.generation);
         ctx.run_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let at = pos2(100., 180.);
@@ -3095,10 +3119,10 @@ mod tests {
     fn structural_selection_caret_uses_origin_not_directed_range_head() {
         let ctx = Context::default();
         let mut doc = fixture();
-        let model = doc.experimental.as_mut().unwrap();
+        let model = doc.editor_buffer.as_mut().unwrap();
         model.primary = Selection { anchor: 4, head: 8 };
         model.displayed_caret = 5;
-        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 260.));
         ctx.run_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
@@ -3164,12 +3188,12 @@ mod tests {
         let text = "line\n".repeat(200);
         let buffer = EditorBuffer::new(text.clone(), TextLimit::default()).unwrap();
         doc.document = PreviewText::for_path(text, Path::new("x.txt"));
-        doc.experimental = Some(ExperimentalDocument {
+        doc.editor_buffer = Some(BufferView {
             revision: buffer.revision(),
             primary: Selection::caret(0),
             displayed_caret: 0,
         });
-        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
         ctx.run_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
@@ -3178,9 +3202,9 @@ mod tests {
             surface.state.store(ui.ctx());
         })
         .drop_without_applying_deltas();
-        let experimental = doc.experimental.as_mut().unwrap();
-        experimental.primary = Selection::caret(buffer.text().len());
-        experimental.displayed_caret = buffer.text().len();
+        let view = doc.editor_buffer.as_mut().unwrap();
+        view.primary = Selection::caret(buffer.text().len());
+        view.displayed_caret = buffer.text().len();
         ctx.run_ui(RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.ctx().data_mut(|data| {
@@ -3216,7 +3240,7 @@ mod tests {
                 false,
                 vec![Event::Text("x".into()); MAX_PLATFORM_EVENTS + 1]
             ),
-            Some(Err(Label::EditorExperimentalInputInterrupted))
+            Some(Err(Label::EditorInputInterrupted))
         ));
         let batch = route(
             &ctx,

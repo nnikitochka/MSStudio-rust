@@ -146,7 +146,7 @@ impl Workspace {
     pub(super) fn retain_open_cache(&mut self) {
         self.cache
             .lru
-            .retain(|file| self.previews.contains_key(file) || self.edits.has_experiment(*file));
+            .retain(|file| self.previews.contains_key(file) || self.edits.has_editor_buffer(*file));
         self.cache
             .deferred
             .retain(|file, _| self.open_files.contains(file));
@@ -157,7 +157,7 @@ impl Workspace {
     pub(super) fn reserve_preview(&mut self, id: FileId, new_bytes: usize) -> bool {
         let mut bytes = self.preview_bytes_except(id).saturating_add(new_bytes);
         let mut count = self.previews.len()
-            + self.edits.experimental_files().count()
+            + self.edits.buffer_files().count()
             + usize::from(!self.has_preview(id));
         if bytes <= MAX_PREVIEW_BYTES && count <= SOFT_RESIDENT_FILES {
             return true;

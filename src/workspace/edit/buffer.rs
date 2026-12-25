@@ -26,13 +26,13 @@ use crate::workspace::{
 
 const MAX_COMMANDS: usize = 4096;
 
-pub(crate) struct ExperimentalDocument {
+pub(crate) struct BufferView {
     pub revision: Revision,
     pub primary: Selection,
     pub displayed_caret: usize,
 }
 
-pub(crate) struct ExperimentalInput {
+pub(crate) struct EditorBatch {
     pub id: FileId,
     pub epoch: u64,
     pub generation: u64,
@@ -162,7 +162,7 @@ pub(crate) enum EditorMove {
 }
 
 #[derive(Default)]
-pub(crate) struct ExperimentalFeedback {
+pub(crate) struct EditorFeedback {
     pub clipboard: Option<String>,
     pub primary: Option<String>,
     pub link: Option<String>,
@@ -176,14 +176,14 @@ pub(crate) struct ExperimentalFeedback {
     pub error: Option<EditError>,
 }
 
-impl ExperimentalFeedback {
+impl EditorFeedback {
     fn scroll_by(&mut self, rows: i32) {
         self.scroll_rows = self.scroll_rows.saturating_add(rows);
         self.changed = true;
     }
 }
 
-pub(super) struct ExperimentalState {
+pub(super) struct BufferState {
     pub(super) buffer: EditorBuffer,
     pub(super) metadata: PreviewMetadata,
     pairs: Pairs,
@@ -193,13 +193,19 @@ pub(super) struct ExperimentalState {
     preferred_column: Option<usize>,
 }
 
-impl ExperimentalState {
-    pub(super) fn new(preview: &PreviewText, limit: TextLimit) -> Option<Self> {
+impl BufferState {
+    pub(super) fn new(preview: &PreviewText, limit: Option<TextLimit>) -> Option<Self> {
         if preview.max_line_columns() > MAX_EDITOR_LINE_COLUMNS {
             return None;
         }
+        let text = preview.text.to_string();
+        let buffer = match limit {
+            Some(limit) => EditorBuffer::new(text, limit),
+            None => EditorBuffer::new_read_only(text),
+        }
+        .ok()?;
         Some(Self {
-            buffer: EditorBuffer::new(preview.text.to_string(), limit).ok()?,
+            buffer,
             metadata: preview.metadata.clone(),
             pairs: Pairs::default(),
             expansion: None,
@@ -208,7 +214,7 @@ impl ExperimentalState {
     }
 
     fn preview(&self) -> PreviewText {
-        PreviewText::experimental(self.buffer.view().clone(), self.metadata.clone())
+        PreviewText::from_buffer(self.buffer.view().clone(), self.metadata.clone())
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -722,36 +728,48 @@ impl EditState {
                     draft.len()
                 }
             })
+            + self.raw.as_ref().map_or(0, |raw| {
+                if Arc::ptr_eq(&self.base, raw)
+                    || self
+                        .written
+                        .as_ref()
+                        .is_some_and(|draft| Arc::ptr_eq(raw, draft))
+                {
+                    0
+                } else {
+                    raw.len()
+                }
+            })
     }
 }
 
 impl Documents {
-    pub(in crate::workspace) fn has_experiment(&self, id: FileId) -> bool {
+    pub(in crate::workspace) fn has_editor_buffer(&self, id: FileId) -> bool {
         self.states
             .get(&id)
-            .is_some_and(|state| state.experimental.is_some())
+            .is_some_and(|state| state.editor_buffer.is_some())
     }
 
-    pub(in crate::workspace) fn experimental_files(&self) -> impl Iterator<Item = FileId> + '_ {
+    pub(in crate::workspace) fn buffer_files(&self) -> impl Iterator<Item = FileId> + '_ {
         self.states
             .iter()
-            .filter_map(|(&id, state)| state.experimental.is_some().then_some(id))
+            .filter_map(|(&id, state)| state.editor_buffer.is_some().then_some(id))
     }
 
-    pub(in crate::workspace) fn experimental_preview(&self, id: FileId) -> Option<PreviewText> {
-        Some(self.states.get(&id)?.experimental.as_ref()?.preview())
+    pub(in crate::workspace) fn buffer_preview(&self, id: FileId) -> Option<PreviewText> {
+        Some(self.states.get(&id)?.editor_buffer.as_ref()?.preview())
     }
 
-    pub(in crate::workspace) fn experimental_bytes(&self, id: FileId) -> Option<usize> {
+    pub(in crate::workspace) fn buffer_bytes(&self, id: FileId) -> Option<usize> {
         let state = self.states.get(&id)?;
-        Some(state.experimental.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+        Some(state.editor_buffer.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
     }
 
-    pub(in crate::workspace) fn sync_experimental_caret(&mut self, id: FileId, byte: usize) {
+    pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) {
         if let Some(editor) = self
             .states
             .get_mut(&id)
-            .and_then(|state| state.experimental.as_mut())
+            .and_then(|state| state.editor_buffer.as_mut())
         {
             editor.pairs.clear();
             editor.expansion = None;
@@ -762,10 +780,10 @@ impl Documents {
         }
     }
 
-    pub(in crate::workspace) fn experimental_caret(&self, id: FileId) -> Option<(usize, usize)> {
+    pub(in crate::workspace) fn buffer_caret(&self, id: FileId) -> Option<(usize, usize)> {
         self.states
             .get(&id)?
-            .experimental
+            .editor_buffer
             .as_ref()
             .map(|editor| editor.line_column())
     }
@@ -774,69 +792,32 @@ impl Documents {
 impl Workspace {
     /// Не оставляем происхождение скобок после передачи ввода другой панели,
     /// вкладке или оконному/IME контексту.
-    pub(crate) fn end_experimental_typing(&mut self) {
+    pub(crate) fn end_editor_typing(&mut self) {
         if let Some(editor) = self
             .active_file
             .and_then(|id| self.edits.states.get_mut(&id))
-            .and_then(|state| state.experimental.as_mut())
+            .and_then(|state| state.editor_buffer.as_mut())
         {
             editor.pairs.clear();
             editor.preferred_column = None;
         }
     }
 
-    pub(crate) fn experimental_document(&self, id: FileId) -> Option<ExperimentalDocument> {
-        let editor = self.edits.states.get(&id)?.experimental.as_ref()?;
-        Some(ExperimentalDocument {
+    pub(crate) fn editor_buffer_view(&self, id: FileId) -> Option<BufferView> {
+        let editor = self.edits.states.get(&id)?.editor_buffer.as_ref()?;
+        Some(BufferView {
             revision: editor.buffer.revision(),
             primary: editor.buffer.selections().primary(),
             displayed_caret: editor.displayed_caret(),
         })
     }
 
-    pub(in crate::workspace) fn enable_resident_experiments(&mut self) {
-        // Worker восстановления мог загрузить активный файл до передачи
-        // флага процесса новой рабочей области.
-        let ids: Vec<_> = self.previews.keys().copied().collect();
-        for id in ids {
-            let (Some(state), Some(preview)) = (self.edits.states.get(&id), self.previews.get(&id))
-            else {
-                continue;
-            };
-            let Some(limit) = state
-                .experimental_limit()
-                .filter(|_| !preview.pathological_editor_size())
-            else {
-                continue;
-            };
-            let Some(candidate) = ExperimentalState::new(preview, limit) else {
-                continue;
-            };
-            let needed = candidate.retained_bytes() + state.disk_snapshot_bytes();
-            if !self.reserve_preview(id, needed) {
-                continue;
-            }
-            let state = self
-                .edits
-                .states
-                .get_mut(&id)
-                .expect("кандидат не вытесняется");
-            state.raw = None;
-            state.experimental = Some(Box::new(candidate));
-            self.previews.remove(&id);
-        }
-        if let Some(active) = self.active_file {
-            let (line, column) = self.caret(active);
-            self.set_caret(active, line, column);
-        }
-    }
-
-    pub(crate) fn apply_experimental_input(
+    pub(crate) fn apply_editor_batch(
         &mut self,
-        input: ExperimentalInput,
+        input: EditorBatch,
         now: Instant,
-    ) -> ExperimentalFeedback {
-        let mut feedback = ExperimentalFeedback::default();
+    ) -> EditorFeedback {
+        let mut feedback = EditorFeedback::default();
         if self.epoch != input.epoch
             || self.active_file != Some(input.id)
             || self.edit_generation(input.id) != input.generation
@@ -868,7 +849,7 @@ impl Workspace {
         let Some(mut state) = self.edits.states.remove(&input.id) else {
             return feedback;
         };
-        let editable = state.editable();
+        let editable = state.has_writable_buffer();
         if !editable && !input.commands.iter().all(EditorInput::permitted_read_only) {
             // Отказ всему пакету: до проверки разрешений не передаём ни
             // выделение, ни буфер обмена, ни любую возможную правку текста.
@@ -878,13 +859,13 @@ impl Workspace {
         let disk_bytes = state.disk_snapshot_bytes();
         let mut text_changed = false;
         if state
-            .experimental
+            .editor_buffer
             .as_ref()
             .is_some_and(|editor| editor.buffer.revision() != input.revision)
         {
             feedback.error = Some(EditError::StaleRevision);
         }
-        if let Some(editor) = state.experimental.as_mut()
+        if let Some(editor) = state.editor_buffer.as_mut()
             && editor.buffer.revision() == input.revision
         {
             // Прежний снимок нужен на пакет только для переноса реальных
@@ -1276,7 +1257,6 @@ mod tests {
             writeln!(source, "key_{index}: 42").unwrap();
         }
         let mut workspace = Workspace::demo();
-        workspace.configure_experimental_editor(true);
         let id = FileId::PluginDescriptor;
         let document = LoadedDocument::new(source, Ok(None), Path::new("plugin.yml"));
         assert!(workspace.insert_loaded(id, document));
@@ -1292,21 +1272,18 @@ mod tests {
             );
             preview.text.as_ptr()
         };
-        let revision = workspace.experimental_document(id).unwrap().revision;
-        let unproven_comment = ExperimentalInput {
+        let revision = workspace.editor_buffer_view(id).unwrap().revision;
+        let unproven_comment = EditorBatch {
             id,
             epoch: workspace.epoch(),
             generation: workspace.edit_generation(id),
             revision,
             commands: vec![EditorInput::Operation(Operation::ToggleComment)],
         };
-        let refused = workspace.apply_experimental_input(unproven_comment, Instant::now());
+        let refused = workspace.apply_editor_batch(unproven_comment, Instant::now());
         assert!(!refused.changed && refused.error.is_none());
-        assert_eq!(
-            workspace.experimental_document(id).unwrap().revision,
-            revision
-        );
-        let input = ExperimentalInput {
+        assert_eq!(workspace.editor_buffer_view(id).unwrap().revision, revision);
+        let input = EditorBatch {
             id,
             epoch: workspace.epoch(),
             generation: workspace.edit_generation(id),
@@ -1323,7 +1300,7 @@ mod tests {
                 EditorInput::Insert("x".into()),
             ],
         };
-        let result = workspace.apply_experimental_input(input, Instant::now());
+        let result = workspace.apply_editor_batch(input, Instant::now());
         assert!(result.changed && result.error.is_none());
         let preview = workspace.document(id).unwrap();
         assert!(preview.text.starts_with("# stays\nxey_0: 42"));
@@ -1334,10 +1311,7 @@ mod tests {
         assert!(preview.highlight_analysis().is_none());
         assert!(preview.first_error().is_none());
         assert_eq!(preview.syntax_format(), Some(SyntaxFormat::Yaml));
-        assert_ne!(
-            workspace.experimental_document(id).unwrap().revision,
-            revision
-        );
+        assert_ne!(workspace.editor_buffer_view(id).unwrap().revision, revision);
     }
 }
 

@@ -3,7 +3,7 @@
 
 use crate::{
     localization::Key,
-    presentation::{EditorDocument, EditorInput, ExperimentalInput},
+    presentation::{EditorBatch, EditorDocument, EditorInput},
 };
 
 use super::super::find::EditorFind;
@@ -11,8 +11,8 @@ use super::super::find::EditorFind;
 pub(in crate::ui::editor) fn merge(
     active: &EditorDocument,
     find: EditorFind,
-    body: Option<Result<ExperimentalInput, Key>>,
-) -> Option<Result<ExperimentalInput, Key>> {
+    body: Option<Result<EditorBatch, Key>>,
+) -> Option<Result<EditorBatch, Key>> {
     if find.rejected {
         return Some(Err(Key::EditorDocumentLimit));
     }
@@ -44,12 +44,12 @@ pub(in crate::ui::editor) fn merge(
             input
         }
         Some(Err(reason)) => return Some(Err(reason)),
-        Some(Ok(_)) => return Some(Err(Key::EditorExperimentalInputInterrupted)),
-        None => ExperimentalInput {
+        Some(Ok(_)) => return Some(Err(Key::EditorInputInterrupted)),
+        None => EditorBatch {
             id: active.id,
             epoch: active.epoch,
             generation: active.generation,
-            revision: active.experimental.as_ref()?.revision,
+            revision: active.editor_buffer.as_ref()?.revision,
             commands: Vec::new(),
         },
     };

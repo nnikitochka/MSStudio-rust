@@ -129,7 +129,7 @@ impl Plan {
             }
             found
         })?;
-        let model = active.experimental.as_ref()?;
+        let model = active.editor_buffer.as_ref()?;
         let source = model.primary;
         let doc = &active.document;
         let row = doc.line_index(source.head);
@@ -189,7 +189,7 @@ pub(in crate::ui) fn remember_page(ctx: &Context, owner: Id, rows: i32, revision
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|data| {
         data.insert_temp(
-            Id::unique("experimental-editor-page"),
+            Id::unique("document-editor-page"),
             PageScroll {
                 owner,
                 frame,
@@ -206,7 +206,7 @@ pub(in crate::ui::editor) fn take_page(
     revision: Option<Revision>,
 ) -> Option<f32> {
     let scroll = ctx.data_mut(|data| {
-        let id = Id::unique("experimental-editor-page");
+        let id = Id::unique("document-editor-page");
         let value = data.get_temp::<PageScroll>(id)?;
         data.remove::<PageScroll>(id);
         Some(value)

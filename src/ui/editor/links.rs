@@ -7,7 +7,7 @@ use crate::workspace::TextSource;
 
 use eframe::egui::{
     Color32, Context, Event, Galley, Id, OpenUrl, Painter, PointerButton, Pos2, Rect, Stroke, pos2,
-    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection},
+    text::{ByteIndex, CCursor, LayoutJob, LayoutSection},
 };
 
 /// Добавляет только цвет ссылки, сохраняя шрифт, курсив, эффекты и остальные
@@ -160,8 +160,6 @@ pub(super) struct PressedLink {
     owner: Id,
     text: TextSource,
     range: Range<usize>,
-    pub selection: Option<CCursorRange>,
-    pub caret: (usize, usize),
 }
 
 pub(super) struct PrimaryGesture {
@@ -199,14 +197,7 @@ fn press_id() -> Id {
     Id::unique("editor-comment-link-press")
 }
 
-pub(super) fn remember_press(
-    context: &Context,
-    owner: Id,
-    text: TextSource,
-    range: &Range<usize>,
-    selection: Option<CCursorRange>,
-    caret: (usize, usize),
-) {
+pub(super) fn remember_press(context: &Context, owner: Id, text: TextSource, range: &Range<usize>) {
     context.data_mut(|data| {
         data.insert_temp(
             press_id(),
@@ -214,8 +205,6 @@ pub(super) fn remember_press(
                 owner,
                 text,
                 range: range.clone(),
-                selection,
-                caret,
             },
         )
     });

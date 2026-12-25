@@ -133,13 +133,14 @@ mod tests {
 
     use crate::{
         localization::Localization,
-        presentation::{Action, EditorDocument},
+        presentation::EditorDocument,
         theme::ISLAND_DARK,
-        workspace::{FileId, PreviewText, TextEncoding},
+        workspace::{FileId, PreviewText},
     };
 
-    use super::super::{Studio, editable::EditorUpdate};
+    use super::super::{Studio, test_fixture};
     use super::*;
+    use crate::workspace::Workspace;
 
     const BODY: Rect = Rect {
         min: eframe::egui::Pos2 { x: 13., y: 29. },
@@ -150,30 +151,38 @@ mod tests {
         context: Context,
         studio: Studio,
         active: EditorDocument,
-        preview: bool,
+        workspace: Option<Workspace>,
         scale: f32,
     }
 
     impl Editor {
         fn new(text: String, preview: bool, scale: f32) -> Self {
             let context = Context::default();
+            let (workspace, active) = if preview {
+                (
+                    None,
+                    EditorDocument {
+                        epoch: 1,
+                        id: FileId::Live(1),
+                        generation: 1,
+                        editable: false,
+                        editor_buffer: None,
+                        document: PreviewText::for_path(text, Path::new("gutter.txt")),
+                        caret: (1, 1),
+                        scroll: None,
+                        restore_scroll: false,
+                        reveal_caret: false,
+                    },
+                )
+            } else {
+                let (workspace, active) = test_fixture::editor(&text, "gutter.txt", true);
+                (Some(workspace), active)
+            };
             Self {
                 studio: Studio::demo(&context, Localization::russian(), false, false, false),
                 context,
-                active: EditorDocument {
-                    epoch: 1,
-                    id: FileId::Live(1),
-                    generation: 1,
-                    editable: true,
-                    experimental: None,
-                    encoding: Some(TextEncoding::Lf { bom: false }),
-                    document: PreviewText::for_path(text, Path::new("gutter.txt")),
-                    caret: (1, 1),
-                    scroll: None,
-                    restore_scroll: false,
-                    reveal_caret: false,
-                },
-                preview,
+                active,
+                workspace,
                 scale,
             }
         }
@@ -192,24 +201,14 @@ mod tests {
                 .native_pixels_per_point = Some(self.scale);
             self.context.run_ui(input, |ui| {
                 let mut actions = Vec::new();
-                if self.preview {
+                let result =
                     self.studio
-                        .preview_document(ui, BODY, &self.active, true, &mut actions);
-                } else if let Some(EditorUpdate::Changed {
-                    document, caret, ..
-                }) =
-                    self.studio
-                        .editable_document(ui, BODY, &self.active, true, &mut actions)
-                {
-                    self.active.document = document;
-                    self.active.caret = caret;
-                }
-                for action in actions {
-                    match action {
-                        Action::SetEditorScroll(_, x, y) => self.active.scroll = Some([x, y]),
-                        Action::SetCaret(_, line, column) => self.active.caret = (line, column),
-                        _ => {}
-                    }
+                        .virtual_document(ui, BODY, &self.active, true, &mut actions);
+                if let Some(workspace) = &mut self.workspace {
+                    test_fixture::apply(ui.ctx(), workspace, &mut self.active, result, actions);
+                } else {
+                    assert!(result.is_none());
+                    test_fixture::scroll_actions(&mut self.active, actions);
                 }
             })
         }

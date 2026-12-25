@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, EditorDocument, EditorModel, EditorTab, ExperimentalInput},
+    presentation::{Action, EditorBatch, EditorDocument, EditorModel, EditorTab},
     theme::{EditorPalette, metrics},
     workspace::PreviewText,
 };
@@ -26,8 +26,6 @@ use super::{
 mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
-pub(super) mod editable;
-pub(super) mod experimental;
 pub(super) mod find;
 mod gutter;
 pub(super) mod image;
@@ -35,16 +33,14 @@ mod indent_guides;
 mod keyboard_commands;
 pub(super) mod links;
 mod selection;
+pub(super) mod surface;
 mod syntax;
+#[cfg(test)]
+mod test_fixture;
 mod viewport;
-use editable::EditorUpdate;
-pub(super) use selection::dnd::takes_escape as drag_takes_escape;
 use viewport::{Viewport, VisualLine};
 
-pub(super) enum DocumentUpdate {
-    TextEdit(EditorUpdate),
-    Experimental(Result<ExperimentalInput, crate::localization::Key>),
-}
+pub(super) type DocumentUpdate = Result<EditorBatch, crate::localization::Key>;
 
 impl Studio {
     pub(super) fn editor(
@@ -152,14 +148,8 @@ impl Studio {
             return None;
         }
         match &model.document {
-            Some(active) if active.experimental.is_some() => self
-                .virtual_document(ui, body, active, model.active, actions)
-                .map(DocumentUpdate::Experimental),
-            Some(active)
-                if active.generation != 0 && !active.document.pathological_editor_size() =>
-            {
-                self.editable_document(ui, body, active, model.active, actions)
-                    .map(DocumentUpdate::TextEdit)
+            Some(active) if active.editor_buffer.is_some() => {
+                self.virtual_document(ui, body, active, model.active, actions)
             }
             Some(active) => {
                 self.preview_document(ui, body, active, model.active, actions);
@@ -361,27 +351,27 @@ impl Studio {
         active: &EditorDocument,
         editor_active: bool,
         actions: &mut Vec<Action>,
-    ) -> Option<Result<ExperimentalInput, crate::localization::Key>> {
+    ) -> Option<Result<EditorBatch, crate::localization::Key>> {
         let palette = self.palette;
         // Workspace возвращает визуальную координату каретки, а не
         // конец структурного выделения. Не сканируем строку повторно.
         let displayed_caret = active.caret;
-        let owner = editable::widget_id(active.epoch, active.id, active.generation);
+        let owner = surface::widget_id(active.epoch, active.id, active.generation);
         let gesture = links::gesture(ui.ctx());
         let enabled = ui.is_enabled();
         let authoritative = enabled && active.document.analysis().is_some();
         if !enabled || gesture.press.is_some() {
             links::clear_press(ui.ctx());
         }
-        // Один и тот же Find/Replace для обоих редактируемых поверхностей.
+        // Find/Replace работает с каноническим буфером собственного редактора.
         // Виртуальный preview больших файлов сохраняет прежний режим.
-        let (rect, search) = if active.experimental.is_some() {
+        let (rect, search) = if active.editor_buffer.is_some() {
             find::render(ui, rect, active, editor_active, self.localization, palette)
         } else {
             (rect, find::EditorFind::default())
         };
         let mut viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
-        let mut experiment = experimental::Surface::new(
+        let mut editor_surface = surface::Surface::new(
             ui,
             active,
             owner,
@@ -390,20 +380,20 @@ impl Studio {
             editor_active,
             search.field_focus,
         );
-        let projection = experiment
+        let projection = editor_surface
             .as_mut()
-            .and_then(experimental::Surface::take_projection);
+            .and_then(surface::Surface::take_projection);
         if let Some(projection) = &projection {
             if projection.row_count() != active.document.line_count() {
                 viewport = Viewport::new(ui, rect, projection.row_count(), &palette.editor);
             }
             viewport.project(projection.metrics());
-            if let Some(surface) = &mut experiment {
+            if let Some(surface) = &mut editor_surface {
                 surface.update_projection_viewport(viewport.gutter.content());
             }
         }
         let gutter = &viewport.gutter;
-        if let Some(surface) = &mut experiment {
+        if let Some(surface) = &mut editor_surface {
             surface.discard_projection_wheel(ui);
         }
         let matches = search.ranges(&active.document.text);
@@ -419,29 +409,29 @@ impl Studio {
         let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
         let page_delta = enabled
             .then(|| {
-                experimental::vertical::take_page(
+                surface::vertical::take_page(
                     ui.ctx(),
                     owner,
-                    active.experimental.as_ref().map(|model| model.revision),
+                    active.editor_buffer.as_ref().map(|model| model.revision),
                 )
             })
             .flatten()
             .filter(|_| {
-                experiment
+                editor_surface
                     .as_ref()
-                    .is_some_and(experimental::Surface::has_focus)
+                    .is_some_and(surface::Surface::has_focus)
             });
 
         let preview_focused = editor_active && ui.input(|input| input.focused);
-        let editor_focused = experiment
+        let editor_focused = editor_surface
             .as_ref()
-            .map_or(preview_focused, experimental::Surface::has_focus);
-        let ordinary_caret = experiment.as_ref().map_or(
+            .map_or(preview_focused, surface::Surface::has_focus);
+        let ordinary_caret = editor_surface.as_ref().map_or(
             preview_focused && enabled,
-            experimental::Surface::draws_current_caret,
+            surface::Surface::draws_current_caret,
         );
         let single_caret = active
-            .experimental
+            .editor_buffer
             .as_ref()
             .is_none_or(|model| model.primary.head == model.primary.anchor);
         let brace_paint = (ordinary_caret && single_caret)
@@ -449,7 +439,7 @@ impl Studio {
                 brace_paint::BracePaint::new(&active.document, displayed_caret, &palette.editor)
             })
             .flatten();
-        let guide_paint = experiment
+        let guide_paint = editor_surface
             .as_ref()
             .is_none_or(|surface| !surface.composing())
             .then(|| {
@@ -476,7 +466,7 @@ impl Studio {
             .as_ref()
             .and_then(|line| line.caret_x());
         if let Some(projection) = &projection {
-            if let Some(surface) = &experiment
+            if let Some(surface) = &editor_surface
                 && surface.projection_changed()
                 && let Some(x) = projection_caret_x
             {
@@ -512,9 +502,9 @@ impl Studio {
             scroll = scroll.scroll_offset(viewport.reveal_offset(line - 1, x));
             actions.push(Action::CaretRevealHandled(active.id));
         } else if (active.restore_scroll
-            || experiment
+            || editor_surface
                 .as_ref()
-                .is_some_and(experimental::Surface::restore_projection))
+                .is_some_and(surface::Surface::restore_projection))
             && let Some(offset) = saved_offset
         {
             scroll = scroll.scroll_offset(offset);
@@ -526,7 +516,7 @@ impl Studio {
             && !active.restore_scroll
             && !active.reveal_caret
             && page_delta.is_none()
-            && let Some(surface) = &experiment
+            && let Some(surface) = &editor_surface
             && (surface.needs_reveal() || surface.reveal_projection_exit())
         {
             let (line, column) = displayed_caret;
@@ -546,7 +536,7 @@ impl Studio {
                 ));
             }
         }
-        if experiment.is_none()
+        if editor_surface.is_none()
             && enabled
             && editor_active
             && !eframe::egui::Popup::is_any_open(ui.ctx())
@@ -554,7 +544,7 @@ impl Studio {
             ui.input_mut(|input| {
                 if input.focused {
                     input.events.retain(|event| {
-                        if let Some(direction) = selection::keys::diagnostic_shortcut(event) {
+                        if let Some(direction) = keyboard_commands::diagnostic_shortcut(event) {
                             actions.push(Action::NavigateDiagnostic(active.id, direction));
                             false
                         } else {
@@ -566,7 +556,7 @@ impl Studio {
         }
         let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
             if let Some(projection) = &projection
-                && let Some(surface) = &mut experiment
+                && let Some(surface) = &mut editor_surface
             {
                 for index in rows {
                     let is_caret = index == projection.caret_row();
@@ -660,7 +650,7 @@ impl Studio {
                 return;
             }
             let (line, column) = displayed_caret;
-            let sense = if experiment.is_some() {
+            let sense = if editor_surface.is_some() {
                 Sense::click_and_drag()
             } else {
                 Sense::click()
@@ -736,7 +726,7 @@ impl Studio {
                     && let Some(hit) = find_link(position)
                 {
                     links::underline(painter, hit.rect, color(palette.editor.link));
-                    if experiment.as_ref().map_or(authoritative, |surface| {
+                    if editor_surface.as_ref().map_or(authoritative, |surface| {
                         surface.links_current()
                             && (!active.editable || ui.input(|input| input.modifiers.ctrl))
                     }) {
@@ -745,22 +735,15 @@ impl Studio {
                     }
                 }
                 let primary_clicked = response.clicked_by(eframe::egui::PointerButton::Primary);
-                if experiment.is_none()
+                if editor_surface.is_none()
                     && authoritative
                     && (response.is_pointer_button_down_on() || primary_clicked)
                     && let Some((position, _)) = gesture.press
                     && let Some(hit) = find_link(position)
                 {
-                    links::remember_press(
-                        ui.ctx(),
-                        owner,
-                        active.document.text.clone(),
-                        hit.range,
-                        None,
-                        displayed_caret,
-                    );
+                    links::remember_press(ui.ctx(), owner, active.document.text.clone(), hit.range);
                 }
-                let opened = experiment.is_none()
+                let opened = editor_surface.is_none()
                     && authoritative
                     && primary_clicked
                     && gesture
@@ -771,7 +754,7 @@ impl Studio {
                                 .is_some()
                                 && links::open(ui.ctx(), &active.document.text, hit.range)
                         });
-                if let Some(surface) = &mut experiment {
+                if let Some(surface) = &mut editor_surface {
                     surface.collect_row_hits(
                         content,
                         &visual,
@@ -793,9 +776,9 @@ impl Studio {
                 }
                 visual.paint(painter, origin, row, &palette.editor);
                 if let Some(braces) = &brace_paint {
-                    braces.preview_row(painter, galley, origin, range.clone(), row);
+                    braces.preview_row(painter, galley, origin, range.clone(), row, matches);
                 }
-                if experiment.is_none()
+                if editor_surface.is_none()
                     && index + 1 == line
                     && editor_active
                     && let Some(local_x) = visual.caret_x(column, cell_width)
@@ -816,7 +799,7 @@ impl Studio {
                     gutter.diagnostic(row.center().y);
                 }
             }
-            if let Some(surface) = &experiment {
+            if let Some(surface) = &editor_surface {
                 surface.finish_selection(content, cell_width, &palette.editor);
                 surface.auto_scroll(content);
             }
@@ -825,7 +808,7 @@ impl Studio {
             links::clear_press(ui.ctx());
         }
         if let Some(projection) = &projection
-            && let Some(surface) = &mut experiment
+            && let Some(surface) = &mut editor_surface
             && let Some(x) = projection_caret_x
         {
             // Реальный адрес IME-каретки нужен платформе и за пределами
@@ -851,10 +834,10 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        experiment.and_then(|mut surface| {
+        editor_surface.and_then(|mut surface| {
             surface.exclude_primary_scrollbar(&output);
             let input = surface.finish(ui, &palette.editor);
-            experimental::find_input::merge(active, search, input)
+            surface::find_input::merge(active, search, input)
         })
     }
 
@@ -999,37 +982,40 @@ mod tests {
 
     #[test]
     fn modal_editor_preserves_scroll_selection_and_pending_reveal() {
-        use crate::{
-            localization::Localization,
-            workspace::{FileId, TextEncoding},
-        };
+        use crate::{localization::Localization, presentation::BufferView, workspace::FileId};
         use eframe::egui::{
-            Context, Event, Modifiers, OutputCommand, RawInput, UiBuilder,
-            scroll_area::State,
-            text::{CCursor, CCursorRange},
-            text_edit::TextEditState,
+            Context, Event, Modifiers, OutputCommand, RawInput, UiBuilder, scroll_area::State,
         };
+        use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
+
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
-        let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 420.));
-        let source = (0..100)
-            .map(|i| format!("key{i}: {} # https://example.test/one\n", "а".repeat(180)))
-            .collect::<String>();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(640., 400.));
+        let source = (format!("key: {}\n", "x".repeat(130))).repeat(150);
+        let buffer = EditorBuffer::new(source, TextLimit::default()).unwrap();
+        let document =
+            PreviewText::for_engine_snapshot(buffer.view().clone(), std::path::Path::new("x.yml"));
+        let selection = Selection { anchor: 0, head: 7 };
         let mut active = EditorDocument {
-            epoch: 5,
-            id: FileId::Live(9),
+            epoch: 1,
+            id: FileId::Live(7),
             generation: 1,
             editable: true,
-            experimental: None,
-            encoding: Some(TextEncoding::Lf { bom: false }),
-            document: PreviewText::for_path(source, std::path::Path::new("test.yml")),
-            caret: (35, 44),
+            editor_buffer: Some(BufferView {
+                revision: buffer.revision(),
+                primary: selection,
+                displayed_caret: 7,
+            }),
+            document,
+            caret: (1, 8),
             scroll: Some([90, 530]),
             restore_scroll: true,
             reveal_caret: false,
         };
-        let owner = editable::widget_id(active.epoch, active.id, active.generation);
-        let frame = |active: &EditorDocument, enabled: bool, preview: bool, events: Vec<Event>| {
+        let owner = surface::widget_id(active.epoch, active.id, active.generation);
+        let normal_id = scroll::state_id("editor-preview", owner);
+        let frozen_id = scroll::frozen_state_id("editor-preview");
+        let frame = |active: &EditorDocument, enabled: bool, events: Vec<Event>| {
             let mut actions = Vec::new();
             let mut update = None;
             let output = context.run_ui(
@@ -1040,14 +1026,10 @@ mod tests {
                 },
                 |ui| {
                     let mut render = |ui: &mut Ui| {
-                        if preview {
-                            studio.preview_document(ui, rect, active, true, &mut actions);
-                        } else {
-                            update = studio.editable_document(ui, rect, active, true, &mut actions);
-                        }
+                        update = studio.virtual_document(ui, rect, active, true, &mut actions);
                     };
                     if enabled {
-                        render(ui);
+                        render(ui)
                     } else {
                         ui.scope_builder(UiBuilder::new().disabled(), render);
                     }
@@ -1055,99 +1037,177 @@ mod tests {
             );
             (actions, update, output)
         };
-        let _ = frame(&active, true, false, vec![]);
-        let normal_id = scroll::state_id("editor-text", owner);
-        let frozen_id = scroll::frozen_state_id("editor-text");
-        let before = State::load(&context, normal_id).unwrap().clamped_offset();
-        assert_eq!(before, vec2(90., 530.));
-        let mut state = TextEditState::load(&context, owner).unwrap();
-        let selection = CCursorRange::two(CCursor::new(0), CCursor::new(7));
-        state.cursor.set_char_range(Some(selection));
-        state.store(&context, owner);
-        active.restore_scroll = false;
-        active.reveal_caret = true;
-        let (actions, update, output) = frame(
-            &active,
-            false,
-            false,
-            vec![
-                Event::Text("not an edit".into()),
-                Event::Copy,
-                Event::Paste("not a paste".into()),
-                Event::PointerButton {
-                    pos: pos2(550., 100.),
-                    button: PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Modifiers::CTRL,
+        for preview in [false, true] {
+            if preview {
+                active.editor_buffer = None;
+            }
+            active.restore_scroll = true;
+            active.reveal_caret = false;
+            let (_, _, output) = frame(&active, true, vec![]);
+            output.drop_without_applying_deltas();
+            let before = State::load(&context, normal_id).unwrap().clamped_offset();
+            assert_eq!(before, vec2(90., 530.));
+            active.restore_scroll = false;
+            active.reveal_caret = true;
+            let (actions, update, output) = frame(
+                &active,
+                false,
+                vec![
+                    Event::Text("not an edit".into()),
+                    Event::Copy,
+                    Event::Paste("not a paste".into()),
+                    Event::PointerButton {
+                        pos: pos2(550., 100.),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::CTRL,
+                    },
+                    Event::PointerButton {
+                        pos: pos2(550., 100.),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
+            );
+            assert!(actions.is_empty() && update.is_none());
+            assert!(
+                output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .all(|command| !matches!(
+                        command,
+                        OutputCommand::OpenUrl(_)
+                            | OutputCommand::CopyText(_)
+                            | OutputCommand::TextSelectionSettled(_)
+                    ))
+            );
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                State::load(&context, normal_id).unwrap().clamped_offset(),
+                before
+            );
+            assert_eq!(
+                State::load(&context, frozen_id).unwrap().clamped_offset(),
+                before
+            );
+            if let Some(model) = &active.editor_buffer {
+                assert_eq!(model.primary, selection);
+            }
+            let (actions, _, output) = frame(&active, true, vec![]);
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a,Action::CaretRevealHandled(file) if *file==active.id))
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn custom_selection_has_idea_seams_newline_width_and_unmodified_glyph_colors() {
+        use crate::{
+            localization::Localization, presentation::BufferView, theme::ISLAND_DARK,
+            workspace::FileId,
+        };
+        use eframe::egui::{Context, RawInput, Shape, ViewportId};
+        use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
+        let source = "  plugin-profiling: false\n  connection-throttle: 4000\n  query-plugins: true\n  deprecated-verbose: default\n  shutdown-message: Server closed";
+        let anchor = source.find("\n  query-plugins").unwrap();
+        let end = source.find("\n  shutdown-message").unwrap();
+        let buffer = EditorBuffer::new(source.into(), TextLimit::default()).unwrap();
+        let document = PreviewText::for_engine_snapshot(
+            buffer.view().clone(),
+            std::path::Path::new("test.yml"),
+        );
+        let doc = EditorDocument {
+            epoch: 1,
+            id: FileId::Live(7),
+            generation: 1,
+            editable: true,
+            editor_buffer: Some(BufferView {
+                revision: buffer.revision(),
+                primary: Selection {
+                    anchor: end,
+                    head: anchor,
                 },
-                Event::PointerButton {
-                    pos: pos2(550., 100.),
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    modifiers: Modifiers::CTRL,
-                },
-            ],
-        );
-        assert!(actions.is_empty() && update.is_none());
-        assert!(
-            output
-                .platform_output
-                .commands
+                displayed_caret: anchor,
+            }),
+            caret: document.line_column(anchor),
+            document,
+            scroll: None,
+            restore_scroll: false,
+            reveal_caret: false,
+        };
+        for scale in [1_f32, 1.25, 2.] {
+            let context = Context::default();
+            let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            let area = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+            let frame = |active: bool| {
+                let mut raw = RawInput {
+                    screen_rect: Some(area),
+                    focused: true,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                context.run_ui(raw, |ui| {
+                    let _ = studio.virtual_document(ui, area, &doc, active, &mut Vec::new());
+                })
+            };
+            let output = frame(true);
+            let fill = color(ISLAND_DARK.editor.selection);
+            let meshes = output
+                .shapes
                 .iter()
-                .all(|command| !matches!(
-                    command,
-                    OutputCommand::OpenUrl(_)
-                        | OutputCommand::CopyText(_)
-                        | OutputCommand::TextSelectionSettled(_)
-                ))
-        );
-        assert_eq!(
-            TextEditState::load(&context, owner)
-                .unwrap()
-                .cursor
-                .char_range(),
-            Some(selection)
-        );
-        assert_eq!(
-            State::load(&context, normal_id).unwrap().clamped_offset(),
-            before
-        );
-        assert_eq!(
-            State::load(&context, frozen_id).unwrap().clamped_offset(),
-            before
-        );
-        // Реальное действие поиска после закрытия, в отличие от отрисовки его фона, раскрывает каретку.
-        let (actions, _, _) = frame(&active, true, false, vec![]);
-        assert!(
-            actions
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Mesh(mesh)
+                        if mesh.vertices.iter().any(|vertex| vertex.color == fill) =>
+                    {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(meshes.len(), 3);
+            let first_width = meshes[0].calc_bounds().width();
+            assert!(first_width < 20.);
+            let upper = meshes[1].calc_bounds();
+            let lower = meshes[2].calc_bounds();
+            assert!((upper.bottom() - lower.top()).abs() < 1. / scale);
+            let x_at = |mesh: &eframe::egui::epaint::Mesh, y: f32| {
+                mesh.vertices
+                    .iter()
+                    .filter(|vertex| vertex.color == fill && (vertex.pos.y - y).abs() < 0.02)
+                    .map(|vertex| vertex.pos.x)
+                    .fold(f32::INFINITY, f32::min)
+            };
+            assert!((x_at(meshes[1], upper.bottom()) - x_at(meshes[2], lower.top())).abs() < 0.02);
+            let fg = output
+                .shapes
                 .iter()
-                .any(|a| matches!(a, Action::CaretRevealHandled(file) if *file==active.id))
-        );
-        // Виртуальный read-only viewport использует тот же контракт.
-        active.reveal_caret = false;
-        active.restore_scroll = true;
-        let _ = frame(&active, true, true, vec![]);
-        let normal_id = scroll::state_id("editor-preview", owner);
-        let frozen_id = scroll::frozen_state_id("editor-preview");
-        let before = State::load(&context, normal_id).unwrap().clamped_offset();
-        assert_eq!(before, vec2(90., 530.));
-        active.restore_scroll = false;
-        active.reveal_caret = true;
-        assert!(frame(&active, false, true, vec![]).0.is_empty());
-        assert_eq!(
-            State::load(&context, normal_id).unwrap().clamped_offset(),
-            before
-        );
-        assert_eq!(
-            State::load(&context, frozen_id).unwrap().clamped_offset(),
-            before
-        );
-        assert!(
-            frame(&active, true, true, vec![])
-                .0
-                .iter()
-                .any(|a| matches!(a, Action::CaretRevealHandled(file) if *file==active.id))
-        );
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text().contains("query-plugins") => Some(
+                        text.galley
+                            .job
+                            .sections
+                            .iter()
+                            .map(|section| section.format.color)
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .unwrap();
+            output.drop_without_applying_deltas();
+            let inactive = frame(false);
+            let inactive_fill = color(ISLAND_DARK.editor.inactive_selection);
+            assert!(inactive.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Mesh(mesh) if mesh.vertices.iter().any(|vertex|vertex.color==inactive_fill))));
+            assert!(inactive.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Text(text) if text.galley.text().contains("query-plugins") && text.galley.job.sections.iter().map(|section|section.format.color).eq(fg.iter().copied()))));
+            inactive.drop_without_applying_deltas();
+        }
     }
 
     #[test]
@@ -1155,8 +1215,8 @@ mod tests {
      {
         use crate::{
             localization::Localization,
-            presentation::{EditorInput, ExperimentalDocument},
-            workspace::{FileId, TextEncoding},
+            presentation::{BufferView, EditorInput},
+            workspace::FileId,
         };
         use eframe::egui::{
             Context, Event, ImeEvent, Key, Modifiers, RawInput, Shape, scroll_area::State,
@@ -1181,7 +1241,7 @@ mod tests {
             id: FileId::Live(7),
             generation: 1,
             editable: true,
-            experimental: Some(ExperimentalDocument {
+            editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
                 primary: Selection {
                     anchor: start,
@@ -1189,7 +1249,6 @@ mod tests {
                 },
                 displayed_caret: end,
             }),
-            encoding: Some(TextEncoding::Lf { bom: false }),
             document,
             caret: (122, 5),
             scroll: Some([0, 400]),
@@ -1197,7 +1256,7 @@ mod tests {
             reveal_caret: false,
         };
         let rect = Rect::from_min_size(pos2(20., 50.), vec2(640., 390.));
-        let owner = editable::widget_id(active.epoch, active.id, active.generation);
+        let owner = surface::widget_id(active.epoch, active.id, active.generation);
         let source_scroll = scroll::state_id("editor-preview", owner);
         let ime_scroll = scroll::state_id("editor-ime-projection", Id::unique("active-editor-ime"));
         let frame = |active: &EditorDocument, events: Vec<Event>| {
@@ -1336,7 +1395,7 @@ mod tests {
         );
         assert_eq!(&*active.document.text, source.as_str());
         assert_eq!(
-            active.experimental.as_ref().unwrap().primary,
+            active.editor_buffer.as_ref().unwrap().primary,
             Selection {
                 anchor: start,
                 head: end

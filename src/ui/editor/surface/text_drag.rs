@@ -6,10 +6,10 @@ use eframe::egui::{
 };
 use msstudio::editor_engine::{Revision, Selection};
 
-use crate::presentation::{EditorInput, ExperimentalDocument};
+use crate::presentation::{BufferView, EditorInput};
 
 use super::{
-    super::selection::dnd::conflicting_input,
+    super::keyboard_commands::conflicting_input,
     pointer::{Gesture, PointerHit, PointerKind},
 };
 
@@ -29,7 +29,7 @@ pub(super) struct Drag {
 }
 
 impl Drag {
-    pub fn matches(&self, document: &ExperimentalDocument) -> bool {
+    pub fn matches(&self, document: &BufferView) -> bool {
         self.revision == document.revision && self.source == document.primary
     }
 
@@ -87,7 +87,7 @@ pub(super) fn route(
     ui: &Ui,
     drag: &mut Option<Drag>,
     gesture: &mut Gesture,
-    document: &ExperimentalDocument,
+    document: &BufferView,
     hits: &[PointerHit],
     (delay, distance): (f64, f32),
 ) -> Option<Outcome> {

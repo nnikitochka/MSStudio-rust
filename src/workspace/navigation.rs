@@ -65,13 +65,15 @@ fn count_bytes(chars: impl Iterator<Item = char>, skip_spaces: bool) -> usize {
 /// DEFAULT IDEA: пересекаем пробелы, затем одно слово или группу знаков;
 /// движение не перескакивает дальше ближайшей границы логической строки.
 pub(crate) fn word_edge(text: &str, at: usize, backward: bool) -> usize {
-    if backward {
+    let target = if backward {
         let previous_end = text[..at].rfind('\n').unwrap_or(0);
         at - count_bytes(text[previous_end..at].chars().rev(), true)
     } else {
         let next_start = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
         at + count_bytes(text[at..next_start].chars(), true)
-    }
+    };
+    // В неизменяемом смешанном файле CRLF остаётся одной графемой.
+    snap_grapheme(text, target, !backward)
 }
 
 /// При удалении вперёд IDEA останавливается и на начале, и на конце

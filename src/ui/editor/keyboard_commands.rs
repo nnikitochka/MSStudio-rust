@@ -1,7 +1,7 @@
-//! Общие сочетания клавиш редактирования для двух поверхностей.
-use eframe::egui::{Key, Modifiers, os::OperatingSystem};
+//! Сочетания клавиш редактора и охрана активного жеста.
+use eframe::egui::{Event, Key, Modifiers, os::OperatingSystem};
 
-use crate::presentation::EditorOperation as Operation;
+use crate::presentation::{DiagnosticDirection, EditorOperation as Operation};
 
 pub(super) fn operation(key: Key, m: Modifiers, os: OperatingSystem) -> Option<Operation> {
     match key {
@@ -31,5 +31,66 @@ pub(super) fn operation(key: Key, m: Modifiers, os: OperatingSystem) -> Option<O
             })
         }
         _ => None,
+    }
+}
+
+pub(in crate::ui::editor) fn expansion_key(key: Key, mods: Modifiers) -> Option<bool> {
+    (key == Key::W && mods.ctrl && !mods.alt && !mods.mac_cmd).then_some(mods.shift)
+}
+
+pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDirection> {
+    let Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    diagnostic_key(*key, *modifiers)
+}
+
+pub(in crate::ui::editor) fn diagnostic_key(
+    key: Key,
+    modifiers: Modifiers,
+) -> Option<DiagnosticDirection> {
+    (key == Key::F2
+        && !modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd)
+        .then_some(if modifiers.shift {
+            DiagnosticDirection::Previous
+        } else {
+            DiagnosticDirection::Next
+        })
+}
+
+pub(in crate::ui::editor) fn conflicting_input(event: &Event) -> bool {
+    match event {
+        Event::Key {
+            key, pressed: true, ..
+        } => !matches!(
+            key,
+            Key::ControlLeft
+                | Key::ControlRight
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::AltLeft
+                | Key::AltRight
+                | Key::SuperLeft
+                | Key::SuperRight
+        ),
+        Event::Text(_)
+        | Event::Copy
+        | Event::Cut
+        | Event::Paste(_)
+        | Event::MiddleClickPaste { .. }
+        | Event::AccessKitActionRequest(_) => true,
+        Event::Ime(
+            eframe::egui::ImeEvent::Preedit { text, .. } | eframe::egui::ImeEvent::Commit(text),
+        ) => !text.is_empty(),
+        _ => false,
     }
 }

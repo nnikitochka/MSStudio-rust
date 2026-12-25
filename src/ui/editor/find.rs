@@ -22,11 +22,11 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, TextSource},
 };
 
-use super::{color, editable::widget_id, section};
+use super::{color, section, surface::widget_id};
 
 use query::{Matches, Options, QUERY_LIMIT, REPLACEMENT_LIMIT};
 
-pub(super) use paint::{mark, mark_row};
+pub(super) use paint::mark_row;
 pub(super) use query::Edit;
 
 const ROW: f32 = 31.;
@@ -42,24 +42,22 @@ enum Mode {
 // его ревизия уникальна даже после undo.
 #[derive(Clone)]
 enum SourceIdentity {
-    Legacy(TextSource),
-    Experimental(msstudio::editor_engine::Revision),
+    Static(TextSource),
+    Buffer(msstudio::editor_engine::Revision),
 }
 
 impl SourceIdentity {
     fn new(source: &TextSource) -> Self {
         match source {
-            TextSource::Legacy(_) => Self::Legacy(source.clone()),
-            TextSource::Experimental(snapshot) => Self::Experimental(snapshot.revision()),
+            TextSource::Static(_) => Self::Static(source.clone()),
+            TextSource::Buffer(snapshot) => Self::Buffer(snapshot.revision()),
         }
     }
 
     fn matches(&self, source: &TextSource) -> bool {
         match (self, source) {
-            (Self::Legacy(old), TextSource::Legacy(_)) => old.same_identity(source),
-            (Self::Experimental(old), TextSource::Experimental(snapshot)) => {
-                *old == snapshot.revision()
-            }
+            (Self::Static(old), TextSource::Static(_)) => old.same_identity(source),
+            (Self::Buffer(old), TextSource::Buffer(snapshot)) => *old == snapshot.revision(),
             _ => false,
         }
     }
@@ -185,30 +183,12 @@ fn char_to_byte(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-fn initial_caret<'a>(
-    context: &Context,
-    widget: Id,
-    doc: &'a EditorDocument,
-) -> (usize, Option<&'a str>) {
+fn initial_caret(doc: &EditorDocument) -> (usize, Option<&str>) {
     let text = &doc.document.text;
-    if let Some(model) = &doc.experimental {
-        let start = model.primary.anchor.min(model.primary.head);
-        let end = model.primary.anchor.max(model.primary.head);
-        let selected = text.get(start..end).filter(|selected| !selected.is_empty());
-        return (start, selected);
-    }
-    if let Some(range) =
-        TextEditState::load(context, widget).and_then(|state| state.cursor.char_range())
-    {
-        let primary = char_to_byte(text, range.primary.index.0);
-        let secondary = char_to_byte(text, range.secondary.index.0);
-        let selection = &text[primary.min(secondary)..primary.max(secondary)];
-        let selecting = !selection.is_empty();
-        return if selecting {
-            (primary.min(secondary), Some(selection))
-        } else {
-            (primary, None)
-        };
+    if let Some(model) = &doc.editor_buffer {
+        let range = model.primary.range();
+        let at = range.start;
+        return (at, text.get(range).filter(|selected| !selected.is_empty()));
     }
     let line = doc
         .caret
@@ -559,18 +539,14 @@ pub(super) fn render(
     let enabled = ui.is_enabled()
         && editor_active
         && !eframe::egui::Popup::is_any_open(ui.ctx())
-        && (doc.experimental.is_none()
+        && (doc.editor_buffer.is_none()
             || ui.input(|input| input.focused && input.viewport().visible() != Some(false)));
     let mut state = ui
         .ctx()
         .data_mut(|data| data.get_temp::<State>(id))
         .unwrap_or_default();
-    let composing_document = if doc.experimental.is_some() {
-        super::experimental::composition_active(ui.ctx(), widget)
-    } else {
-        super::editable::composition_active(ui.ctx(), doc)
-    };
-    let body_has_pointer = super::experimental::pointer_captured(ui.ctx(), doc);
+    let composing_document = super::surface::composition_active(ui.ctx(), widget);
+    let body_has_pointer = super::surface::pointer_captured(ui.ctx(), doc);
     let open = if enabled && !composing_document && !body_has_pointer {
         open_shortcut(ui)
     } else {
@@ -591,7 +567,7 @@ pub(super) fn render(
         } else {
             mode
         });
-        let (byte, selected) = initial_caret(ui.ctx(), widget, doc);
+        let (byte, selected) = initial_caret(doc);
         caret = Some(byte);
         if let Some(selected) = selected {
             state.query = if !selected.contains(['\n', '\r'])
@@ -613,7 +589,7 @@ pub(super) fn render(
     };
     let advancing = enabled && state.resume.is_some() && needs_refresh(&state);
     if needs_refresh(&state) {
-        let byte = *caret.get_or_insert_with(|| initial_caret(ui.ctx(), widget, doc).0);
+        let byte = *caret.get_or_insert_with(|| initial_caret(doc).0);
         state.refresh(&doc.document.text, byte);
     }
 
@@ -629,7 +605,7 @@ pub(super) fn render(
         ui.memory_mut(|mem| mem.request_focus(query_id));
         selection(ui, query_id, &state.query);
     }
-    let body_captured = body_has_pointer || (doc.experimental.is_some() && composing_document);
+    let body_captured = body_has_pointer || (doc.editor_buffer.is_some() && composing_document);
     let composing =
         enabled && !body_captured && observe_ime(ui, [query_id, replace_id], &mut state);
     let previous_field = ui
@@ -701,7 +677,7 @@ pub(super) fn render(
     }
     let changed = needs_refresh(&state);
     if changed {
-        let byte = *caret.get_or_insert_with(|| initial_caret(ui.ctx(), widget, doc).0);
+        let byte = *caret.get_or_insert_with(|| initial_caret(doc).0);
         state.refresh(&doc.document.text, byte);
     }
     let step = keyboard.move_back.or(buttons.move_back);

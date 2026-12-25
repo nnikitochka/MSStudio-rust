@@ -7,7 +7,7 @@ use eframe::egui::{Event, Key, PointerButton, Pos2, Ui};
 use msstudio::editor_engine::Revision;
 
 use super::{
-    super::selection::dnd::conflicting_input,
+    super::keyboard_commands::conflicting_input,
     pointer::{PointerHit, PointerKind},
 };
 

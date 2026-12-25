@@ -121,7 +121,6 @@ impl Matches {
         }
         Some(Edit {
             range: start..end,
-            resume: start + output.len(),
             text: output,
         })
     }
@@ -130,7 +129,6 @@ impl Matches {
 pub(in crate::ui::editor) struct Edit {
     pub range: Range<usize>,
     pub text: String,
-    pub resume: usize,
 }
 
 fn whole_word(text: &str, range: &Range<usize>) -> bool {
@@ -241,7 +239,7 @@ mod tests {
         let edit = exact.replacement("a a", Some(0), true, "🌳", 9).unwrap();
         assert_eq!(edit.range, 0..3);
         assert_eq!(edit.text, "🌳 🌳");
-        assert_eq!(edit.resume, 9);
+        assert_eq!(edit.range.start + edit.text.len(), 9);
     }
 
     #[test]
@@ -278,6 +276,7 @@ mod tests {
         let edit = matches
             .replacement("a a a", Some(1), false, "ax", 10)
             .unwrap();
-        assert_eq!((edit.range, edit.text, edit.resume), (2..3, "ax".into(), 4));
+        assert_eq!(edit.range.start + edit.text.len(), 4);
+        assert_eq!((edit.range, edit.text), (2..3, "ax".into()));
     }
 }

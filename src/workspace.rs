@@ -14,9 +14,7 @@ mod cache;
 mod demo;
 mod edit;
 pub(crate) mod editor_commands;
-pub(crate) use edit::experimental::{
-    EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
-};
+pub(crate) use edit::buffer::{BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove};
 pub(crate) mod guides;
 mod image;
 pub(crate) mod navigation;
@@ -168,8 +166,8 @@ enum AnalysisSnapshot {
 /// В обычном режиме источник остаётся прежней общей строкой.
 #[derive(Clone)]
 pub(crate) enum TextSource {
-    Legacy(Arc<str>),
-    Experimental(DocumentSnapshot),
+    Static(Arc<str>),
+    Buffer(DocumentSnapshot),
 }
 
 impl std::ops::Deref for TextSource {
@@ -177,8 +175,8 @@ impl std::ops::Deref for TextSource {
 
     fn deref(&self) -> &str {
         match self {
-            Self::Legacy(text) => text,
-            Self::Experimental(snapshot) => snapshot.text(),
+            Self::Static(text) => text,
+            Self::Buffer(snapshot) => snapshot.text(),
         }
     }
 }
@@ -206,21 +204,14 @@ impl std::fmt::Display for TextSource {
 impl TextSource {
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Legacy(a), Self::Legacy(b)) => Arc::ptr_eq(a, b),
-            (Self::Experimental(a), Self::Experimental(b)) => a.revision() == b.revision(),
+            (Self::Static(a), Self::Static(b)) => Arc::ptr_eq(a, b),
+            (Self::Buffer(a), Self::Buffer(b)) => a.revision() == b.revision(),
             _ => false,
         }
     }
 
-    pub(crate) fn shared_str(&self) -> Arc<str> {
-        match self {
-            Self::Legacy(text) => text.clone(),
-            Self::Experimental(snapshot) => snapshot.text().into(),
-        }
-    }
-
     fn shares_str(&self, bytes: &Arc<str>) -> bool {
-        matches!(self, Self::Legacy(text) if Arc::ptr_eq(text, bytes))
+        matches!(self, Self::Static(text) if Arc::ptr_eq(text, bytes))
     }
 }
 
@@ -278,7 +269,7 @@ impl PreviewText {
             .max()
             .unwrap_or(0);
         Self {
-            text: TextSource::Legacy(text),
+            text: TextSource::Static(text),
             starts: Some(starts.into()),
             metadata: PreviewMetadata {
                 max_line_columns,
@@ -298,9 +289,9 @@ impl PreviewText {
         Self::new_arc(text).analyze(path)
     }
 
-    fn experimental(snapshot: DocumentSnapshot, metadata: PreviewMetadata) -> Self {
+    fn from_buffer(snapshot: DocumentSnapshot, metadata: PreviewMetadata) -> Self {
         Self {
-            text: TextSource::Experimental(snapshot),
+            text: TextSource::Buffer(snapshot),
             starts: None,
             metadata,
         }
@@ -313,7 +304,7 @@ impl PreviewText {
             .map(|line| line.chars().count())
             .max()
             .unwrap_or(0);
-        Self::experimental(
+        Self::from_buffer(
             snapshot,
             PreviewMetadata {
                 max_line_columns,
@@ -405,6 +396,7 @@ impl PreviewText {
 
     /// Не обращается к парсерам. Каждый последовательный ввод переносит
     /// диапазоны с предыдущего снимка, включая уже временную подсветку.
+    #[cfg(test)]
     pub(crate) fn edited(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
@@ -426,6 +418,7 @@ impl PreviewText {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn drop_projection(&mut self) {
         if matches!(self.metadata.analysis, Some(AnalysisSnapshot::Projected(_))) {
             self.metadata.analysis = None;
@@ -438,17 +431,17 @@ impl PreviewText {
 
     pub(crate) fn line_count(&self) -> usize {
         match &self.text {
-            TextSource::Legacy(_) => self
+            TextSource::Static(_) => self
                 .starts
                 .as_ref()
                 .expect("индекс обычного предпросмотра")
                 .len(),
-            TextSource::Experimental(snapshot) => snapshot.line_count(),
+            TextSource::Buffer(snapshot) => snapshot.line_count(),
         }
     }
 
     pub(crate) fn line_range(&self, index: usize) -> std::ops::Range<usize> {
-        if let TextSource::Experimental(snapshot) = &self.text {
+        if let TextSource::Buffer(snapshot) = &self.text {
             return snapshot.line_range(index).expect("индекс строки документа");
         }
         let starts = self.starts.as_ref().expect("индекс обычного предпросмотра");
@@ -468,7 +461,7 @@ impl PreviewText {
     }
 
     pub(crate) fn line_index(&self, byte: usize) -> usize {
-        if let TextSource::Experimental(snapshot) = &self.text {
+        if let TextSource::Buffer(snapshot) = &self.text {
             return snapshot
                 .line_at(byte.min(self.text.len()))
                 .expect("смещение в документе");
@@ -571,7 +564,6 @@ pub(crate) struct Workspace {
     retained_files: HashSet<FileId>,
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
-    experimental_editor: bool,
     images: HashMap<FileId, image::ImageState>,
     edits: edit::Documents,
     cache: cache::DocumentCache,
@@ -665,17 +657,17 @@ impl Workspace {
         self.previews
             .get(&id)
             .cloned()
-            .or_else(|| self.edits.experimental_preview(id))
+            .or_else(|| self.edits.buffer_preview(id))
     }
     pub(crate) fn has_preview(&self, id: FileId) -> bool {
-        self.previews.contains_key(&id) || self.edits.has_experiment(id)
+        self.previews.contains_key(&id) || self.edits.has_editor_buffer(id)
     }
 
     pub(super) fn preview_storage_bytes(&self, id: FileId) -> Option<usize> {
         if let Some(preview) = self.previews.get(&id) {
             Some(preview.bytes() + self.document_extra_bytes(id, preview))
         } else {
-            self.edits.experimental_bytes(id)
+            self.edits.buffer_bytes(id)
         }
     }
 
@@ -683,17 +675,10 @@ impl Workspace {
         self.previews
             .keys()
             .copied()
-            .chain(self.edits.experimental_files())
+            .chain(self.edits.buffer_files())
             .filter(|&file| file != id)
             .filter_map(|file| self.preview_storage_bytes(file))
             .sum()
-    }
-
-    pub(crate) fn configure_experimental_editor(&mut self, enabled: bool) {
-        self.experimental_editor = enabled;
-        if enabled {
-            self.enable_resident_experiments();
-        }
     }
 
     fn release_closed_previews(&mut self) {
@@ -735,6 +720,13 @@ impl Workspace {
         demo::workspace()
     }
 
+    #[cfg(test)]
+    pub(crate) fn editor_fixture() -> Self {
+        let mut workspace = Self::demo();
+        workspace.epoch = 1;
+        workspace
+    }
+
     pub(crate) fn active_file(&self) -> Option<FileId> {
         self.active_file
     }
@@ -749,7 +741,7 @@ impl Workspace {
 
     fn set_active(&mut self, file: Option<FileId>) {
         if self.active_file != file {
-            self.end_experimental_typing();
+            self.end_editor_typing();
             self.release_active_image();
         }
         self.active_file = file;
@@ -760,7 +752,7 @@ impl Workspace {
                 self.recent_files.insert(0, file);
                 self.recent_files.truncate(MAX_RECENT_FILES);
             }
-            if let Some(position) = self.edits.experimental_caret(file) {
+            if let Some(position) = self.edits.buffer_caret(file) {
                 let (line, column) = self.caret(file);
                 // В резидентном редакторе уже есть диапазон и внутренняя
                 // каретка. Синхронизация нужна лишь при восстановлении
@@ -856,12 +848,12 @@ impl Workspace {
         let source = &preview.text[range.clone()];
         let width = source.chars().count();
         let target = (line, column.clamp(1, width + 1));
-        if self.edits.has_experiment(file) {
+        if self.edits.has_editor_buffer(file) {
             let at = source
                 .char_indices()
                 .nth(target.1 - 1)
                 .map_or(range.end, |(pos, _)| range.start + pos);
-            self.edits.sync_experimental_caret(file, at);
+            self.edits.sync_buffer_caret(file, at);
         }
         if target == self.caret(file) {
             return false;

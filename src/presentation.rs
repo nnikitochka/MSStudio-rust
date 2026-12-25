@@ -12,7 +12,7 @@ pub(crate) use crate::workspace::editor_commands::{
     Operation as EditorOperation, diagnostic::DiagnosticDirection,
 };
 pub(crate) use crate::workspace::{
-    EditorInput, EditorMove, ExperimentalDocument, ExperimentalFeedback, ExperimentalInput,
+    BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove,
 };
 pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
@@ -211,7 +211,6 @@ pub(crate) enum Effect {
 
 pub(crate) struct Presentation {
     workspace: Workspace,
-    experimental_editor: bool,
     projects: projects::Projects,
     session: session::Session,
     visible: [bool; 3],
@@ -252,7 +251,6 @@ impl Presentation {
     pub(crate) fn new(localization: Localization) -> Self {
         Self {
             workspace: Workspace::default(),
-            experimental_editor: false,
             projects: projects::Projects::default(),
             session: session::Session::default(),
             visible: [true, true, false],

@@ -87,11 +87,8 @@ impl<'a> GuidePaint<'a> {
 mod tests {
     use super::*;
     use crate::{
-        localization::Localization,
-        presentation::EditorDocument,
-        theme::ISLAND_DARK,
-        ui::Studio,
-        workspace::{FileId, TextEncoding},
+        localization::Localization, presentation::EditorDocument, theme::ISLAND_DARK, ui::Studio,
+        workspace::FileId,
     };
     use eframe::egui::{Context, FullOutput, RawInput, ViewportId, vec2};
 
@@ -122,17 +119,27 @@ mod tests {
             for scale in [1_f32, 1.25, 2.] {
                 let context = Context::default();
                 let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+                let buffer = msstudio::editor_engine::EditorBuffer::new(
+                    source.into(),
+                    msstudio::editor_engine::TextLimit::default(),
+                )
+                .unwrap();
+                let parsed = PreviewText::for_engine_snapshot(
+                    buffer.view().clone(),
+                    std::path::Path::new("test.yml"),
+                );
+                let at = parsed.line_range(1).start + 2;
                 let document = EditorDocument {
                     epoch: 1,
                     id: FileId::Live(1),
                     generation: 1,
                     editable: true,
-                    experimental: None,
-                    encoding: Some(TextEncoding::Lf { bom: false }),
-                    document: PreviewText::for_path(
-                        source.into(),
-                        std::path::Path::new("test.yml"),
-                    ),
+                    editor_buffer: (!preview).then_some(crate::presentation::BufferView {
+                        revision: buffer.revision(),
+                        primary: msstudio::editor_engine::Selection::caret(at),
+                        displayed_caret: at,
+                    }),
+                    document: parsed,
                     caret: (2, 3),
                     scroll: None,
                     restore_scroll: false,
@@ -155,8 +162,14 @@ mod tests {
                         } else {
                             assert!(
                                 studio
-                                    .editable_document(ui, rect, &document, active, &mut actions)
-                                    .is_none()
+                                    .virtual_document(ui, rect, &document, active, &mut actions)
+                                    .is_none_or(|result| result.is_ok_and(|input| input
+                                        .commands
+                                        .iter()
+                                        .all(|command| matches!(
+                                            command,
+                                            crate::presentation::EditorInput::EndTyping
+                                        ))))
                             );
                         }
                     })

@@ -385,7 +385,7 @@ keys! {
     EditorRecoveryError => "editor.autosave.recovery_error",
     EditorRecoveryMissing => "editor.autosave.recovery_missing",
     EditorDocumentLimit => "editor.autosave.document_limit",
-    EditorExperimentalInputInterrupted => "workspace.editor.experimental.input_interrupted",
+    EditorInputInterrupted => "workspace.editor.input_interrupted",
     EditorRetry => "editor.autosave.retry",
     EditorFlushTitle => "editor.autosave.flush_title",
     EditorFlushPending => "editor.autosave.flush_pending",

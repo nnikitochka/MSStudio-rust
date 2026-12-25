@@ -15,7 +15,7 @@ fn shrink() -> E {
 
 fn displayed(f: &Fixture) -> usize {
     f.workspace
-        .experimental_document(f.file)
+        .editor_buffer_view(f.file)
         .unwrap()
         .displayed_caret
 }
@@ -192,9 +192,7 @@ fn f2_reuses_the_original_structural_caret_and_refused_edits_keep_the_trace() {
     assert_eq!(displayed(&f), origin);
 
     let invalid = f.input(vec![E::Insert("\0".into())]);
-    let denied = f
-        .workspace
-        .apply_experimental_input(invalid, Instant::now());
+    let denied = f.workspace.apply_editor_batch(invalid, Instant::now());
     assert_eq!(denied.error, Some(EditError::InvalidText));
     assert_eq!(f.snapshot().1, expanded);
     assert_eq!(displayed(&f), origin);
@@ -204,7 +202,7 @@ fn f2_reuses_the_original_structural_caret_and_refused_edits_keep_the_trace() {
     f.run(vec![E::Type("ok".into())]);
     let latest = f.snapshot();
     assert_eq!(displayed(&f), latest.1.head);
-    let denied = f.workspace.apply_experimental_input(stale, Instant::now());
+    let denied = f.workspace.apply_editor_batch(stale, Instant::now());
     assert_eq!(denied.error, Some(EditError::StaleRevision));
     assert_eq!(displayed(&f), latest.1.head);
     assert_eq!(f.snapshot(), latest);

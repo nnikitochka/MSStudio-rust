@@ -1,9 +1,7 @@
-//! Геометрия и такт каретки Islands Dark; положение всегда приходит из TextEdit.
+//! Геометрия и такт каретки Islands Dark; положение приходит из видимой геометрии документа.
 use std::time::Duration;
 
-use eframe::egui::{
-    Color32, Event, Id, Pos2, Rect, Shape, Ui, pos2, text::CCursor, text_edit::TextEditOutput, vec2,
-};
+use eframe::egui::{Color32, Event, Id, Pos2, Rect, Shape, Ui, pos2, text::CCursor, vec2};
 
 use crate::theme::metrics;
 
@@ -56,27 +54,6 @@ impl Blink {
         };
         (visible, Duration::from_secs_f64(remaining))
     }
-}
-
-pub(super) fn paint(
-    ui: &Ui,
-    widget: Id,
-    edit: &TextEditOutput,
-    cursor: Option<CCursor>,
-    restart: bool,
-    color: Color32,
-) {
-    let origin = edit.galley_pos - vec2(edit.galley.rect.left(), 0.);
-    let geometry = cursor.map(|cursor| {
-        let anchor = origin + edit.galley.pos_from_cursor(cursor).min.to_vec2();
-        Geometry {
-            cursor,
-            anchor,
-            left: origin.x,
-            clip: edit.text_clip_rect.expand(1.),
-        }
-    });
-    paint_geometry(ui, widget, geometry, restart, color);
 }
 
 pub(super) fn paint_virtual(

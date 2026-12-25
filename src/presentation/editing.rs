@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::{Action, Effect, FocusTarget, Presentation, ProjectAction, WindowAction};
 use crate::{
     localization::Key,
-    workspace::{EditStatus, FileId, PreviewText, SaveJob, SaveResult, TabGroup},
+    workspace::{EditStatus, FileId, SaveJob, SaveResult, TabGroup},
 };
 use msstudio::projects::ProjectError;
 
@@ -14,20 +14,14 @@ pub(crate) enum EditExit {
 }
 
 impl Presentation {
-    pub(crate) fn configure_experimental_editor(&mut self, enabled: bool) {
-        self.experimental_editor = enabled;
-        self.workspace.configure_experimental_editor(enabled);
-    }
-
-    pub(crate) fn end_experimental_typing(&mut self) {
-        self.workspace.end_experimental_typing();
+    pub(crate) fn end_editor_typing(&mut self) {
+        self.workspace.end_editor_typing();
     }
 
     /// Только токен владельца: быстрый ввод не удерживает снимок текста
     /// перед правкой и не строит старую модель кадра.
-    pub(crate) fn experimental_input_target(&self) -> Option<(super::ExperimentalInput, bool)> {
-        if !self.experimental_editor
-            || self.focus != FocusTarget::Editor
+    pub(crate) fn editor_input_target(&self) -> Option<(super::EditorBatch, bool)> {
+        if self.focus != FocusTarget::Editor
             || self.maximized_panel.is_some()
             || self.show_menu
             || !self.can_open_search()
@@ -35,9 +29,9 @@ impl Presentation {
             return None;
         }
         let id = self.workspace.active_file()?;
-        let revision = self.workspace.experimental_document(id)?.revision;
+        let revision = self.workspace.editor_buffer_view(id)?.revision;
         Some((
-            super::ExperimentalInput {
+            super::EditorBatch {
                 id,
                 epoch: self.workspace.epoch(),
                 generation: self.workspace.edit_generation(id),
@@ -48,21 +42,21 @@ impl Presentation {
         ))
     }
 
-    pub(crate) fn apply_experimental_input(
+    pub(crate) fn apply_editor_batch(
         &mut self,
-        input: super::ExperimentalInput,
+        input: super::EditorBatch,
         now: Instant,
-    ) -> super::ExperimentalFeedback {
+    ) -> super::EditorFeedback {
         if self.project_busy()
             || self.project_is_modal()
             || self.show_menu
             || self.search.is_some()
             || self.switcher.is_some()
         {
-            return super::ExperimentalFeedback::default();
+            return super::EditorFeedback::default();
         }
         let id = input.id;
-        let feedback = self.workspace.apply_experimental_input(input, now);
+        let feedback = self.workspace.apply_editor_batch(input, now);
         if feedback.reveal_caret {
             self.reveal_caret = Some(id);
         }
@@ -74,7 +68,7 @@ impl Presentation {
             use msstudio::editor_engine::EditError;
             self.session_notice(match error {
                 EditError::InvalidText => Key::ProjectInvalidText,
-                EditError::StaleRevision => Key::EditorExperimentalInputInterrupted,
+                EditError::StaleRevision => Key::EditorInputInterrupted,
                 _ => Key::EditorDocumentLimit,
             });
         }
@@ -147,37 +141,31 @@ impl Presentation {
         }
     }
 
+    // Фикстуры сохранения используют тот же реальный транзакционный
+    // путь, а не второй буфер редактирования только для тестов.
     #[cfg(test)]
     pub(crate) fn update_text(&mut self, id: FileId, text: String, now: Instant) -> bool {
-        let Some(old) = self.workspace.document(id) else {
+        let Some(document) = self.workspace.document(id) else {
             return false;
         };
-        self.update_document(
+        let Some(model) = self.workspace.editor_buffer_view(id) else {
+            return false;
+        };
+        let input = super::EditorBatch {
             id,
-            self.workspace.epoch(),
-            self.workspace.edit_generation(id),
-            old.edited(text.into()),
-            now,
-        )
-    }
-
-    pub(crate) fn update_document(
-        &mut self,
-        id: FileId,
-        epoch: u64,
-        generation: u64,
-        document: PreviewText,
-        now: Instant,
-    ) -> bool {
-        if self.workspace.epoch() != epoch || self.workspace.edit_generation(id) != generation {
-            return false;
+            epoch: self.workspace.epoch(),
+            generation: self.workspace.edit_generation(id),
+            revision: model.revision,
+            commands: vec![super::EditorInput::ReplaceRange {
+                range: 0..document.text.len(),
+                text,
+            }],
+        };
+        let feedback = self.workspace.apply_editor_batch(input, now);
+        if feedback.text_changed {
+            self.set_focus(FocusTarget::Editor);
         }
-        if !self.workspace.replace_document(id, document, now) {
-            self.session_notice(Key::EditorDocumentLimit);
-            return false;
-        }
-        self.set_focus(FocusTarget::Editor);
-        true
+        feedback.text_changed
     }
 
     pub(crate) fn next_save(
