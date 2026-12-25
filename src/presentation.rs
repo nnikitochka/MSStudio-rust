@@ -11,6 +11,8 @@ mod projects;
 mod search;
 mod server_run;
 mod session;
+mod settings;
+pub(crate) use settings::{SettingsAction, SettingsModel};
 
 pub(crate) use crate::workspace::editor_commands::{
     Operation as EditorOperation, diagnostic::DiagnosticDirection,
@@ -177,6 +179,7 @@ pub(crate) enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     OpenRunSettings(ServerRootId),
+    OpenSettings,
     SearchLogs,
     MeasureLogDurations(u64, [usize; msstudio::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
@@ -247,6 +250,7 @@ pub(crate) enum Action {
 pub(crate) enum Effect {
     None,
     Changed,
+    AppearanceChanged,
     Window(WindowAction),
     Project(ProjectOperation),
     Clipboard(String),
@@ -265,6 +269,7 @@ pub(crate) struct Presentation {
     projects: projects::Projects,
     logs: logs::LogsState,
     session: session::Session,
+    settings: settings::SettingsState,
     visible: [bool; 4],
     restore_panels: Option<([bool; 4], Option<PanelId>)>,
     focus: FocusTarget,
@@ -308,6 +313,7 @@ impl Presentation {
             projects: projects::Projects::default(),
             logs: logs::LogsState::default(),
             session: session::Session::default(),
+            settings: settings::SettingsState::default(),
             visible: [true, true, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
@@ -690,7 +696,9 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
-        if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
+        if (self.projects.run_settings.is_some() || self.settings_open())
+            && !matches!(action, Action::Window(_))
+        {
             return self.dispatch_action(action);
         }
         match action {
@@ -717,6 +725,13 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.settings_open() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_settings(SettingsAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
         if self.naming_active() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_name(NameAction::Cancel)
@@ -845,6 +860,7 @@ impl Presentation {
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
+            Action::OpenSettings => return self.open_settings(),
             Action::SearchLogs => return self.refresh_logs_search(),
             Action::MeasureLogDurations(generation, rows, count) => {
                 return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);

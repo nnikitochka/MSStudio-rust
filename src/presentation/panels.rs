@@ -150,7 +150,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 4],
+    pub items: [MenuItem; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -649,7 +649,10 @@ impl WorkbenchModel {
                 branch_button: Control::unavailable(Key::ToolbarBranch, Icon::ChevronDown),
                 server_run: state.server_run_model(),
                 search: Control::new(Key::ToolbarSearch, Icon::Search, Action::OpenSearch),
-                settings: Control::unavailable(Key::ToolbarSettings, Icon::Settings),
+                settings: Control {
+                    enabled: state.can_open_settings(),
+                    ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
+                },
                 window_controls: [
                     Control::new(
                         Key::CloseWindow,
@@ -967,6 +970,13 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     )
                 },
                 shortcut: "Ctrl+Shift+F12",
+            },
+            MenuItem {
+                control: Control {
+                    enabled: state.can_open_settings(),
+                    ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
+                },
+                shortcut: "Ctrl+Alt+S",
             },
         ],
     }

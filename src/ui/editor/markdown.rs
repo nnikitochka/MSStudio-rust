@@ -56,6 +56,13 @@ pub(super) fn take_mode_reveal(ctx: &Context, owner: Id) -> bool {
         value
     })
 }
+pub(super) fn clear_font_layout(ctx: &eframe::egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<Arc<Mutex<RowCache>>>(Id::unique("markdown-visible-galleys"));
+        data.remove::<CachedGeometry>(Id::unique("markdown-geometry"));
+    });
+}
+
 pub(super) fn release(data: &mut eframe::egui::util::IdTypeMap, owner: Id) {
     data.remove::<Mode>(mode_id(owner));
     data.remove::<bool>(owner.with("markdown-mode-reveal"));

@@ -41,6 +41,11 @@ mod test_fixture;
 mod viewport;
 use viewport::{Viewport, VisualLine};
 
+pub(super) fn clear_font_layout(context: &eframe::egui::Context) {
+    viewport::width::clear(context);
+    markdown::clear_font_layout(context);
+}
+
 pub(super) type DocumentUpdate = Result<EditorBatch, crate::localization::Key>;
 
 impl Studio {

@@ -582,7 +582,8 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
-        self.projects.visible
+        self.settings_open()
+            || self.projects.visible
             || self.pending_import.is_some()
             || self.delete_active()
             || self.move_active()

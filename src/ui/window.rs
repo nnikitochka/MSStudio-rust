@@ -351,12 +351,17 @@ pub(super) fn apply_window_action(context: &eframe::egui::Context, action: Windo
 /// предоставляет абсолютную позицию окна, поэтому её там не запрашиваем.
 pub(super) fn restore_session_window(context: &Context, saved: &msstudio::session::WindowState) {
     let info = context.input(|input| input.viewport().clone());
-    let monitor = info.monitor_size.unwrap_or(vec2(32_768., 32_768.));
+    // Состояние окна хранится в нативных логических единицах, независимо от масштаба UI.
+    let zoom = context.zoom_factor();
+    let monitor = info
+        .monitor_size
+        .map(|size| size * zoom)
+        .unwrap_or(vec2(32_768., 32_768.));
     let size = vec2(
         saved.inner_size[0].clamp(680., monitor.x.max(680.)),
         saved.inner_size[1].clamp(420., monitor.y.max(420.)),
     );
-    context.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    context.send_viewport_cmd(ViewportCommand::InnerSize(size / zoom));
     if let Some([x, y]) = saved.outer_position
         && info.outer_rect.is_some()
         && x >= 0.
@@ -364,7 +369,7 @@ pub(super) fn restore_session_window(context: &Context, saved: &msstudio::sessio
         && x + 40. < monitor.x
         && y + 40. < monitor.y
     {
-        context.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+        context.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x / zoom, y / zoom)));
     }
     context.send_viewport_cmd(ViewportCommand::Maximized(saved.maximized));
 }
@@ -381,12 +386,13 @@ pub(super) fn capture_session_window(
         state.maximized = maximized;
     }
     if !state.maximized && info.minimized != Some(true) && info.fullscreen != Some(true) {
-        let size = content.size();
+        let zoom = context.zoom_factor();
+        let size = content.size() * zoom;
         if size.x.is_finite() && size.y.is_finite() && size.x >= 680. && size.y >= 420. {
             state.inner_size = [size.x.round().min(32_768.), size.y.round().min(32_768.)];
             state.outer_position = info
                 .outer_rect
-                .map(|outer| [outer.left().round(), outer.top().round()])
+                .map(|outer| [(outer.left() * zoom).round(), (outer.top() * zoom).round()])
                 .filter(|position| {
                     position
                         .iter()

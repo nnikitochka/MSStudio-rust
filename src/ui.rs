@@ -29,6 +29,7 @@ mod save;
 mod scroll;
 mod search;
 mod server_run;
+mod settings;
 mod switcher;
 mod terminal;
 mod tool_windows;
@@ -372,6 +373,16 @@ impl Studio {
         match effect {
             Effect::None => {}
             Effect::Changed => context.request_repaint(),
+            Effect::AppearanceChanged => {
+                let appearance = self.presentation.appearance();
+                let scale_changed =
+                    context.zoom_factor() != f32::from(appearance.scale.percent()) / 100.;
+                widgets::apply_appearance(context, appearance);
+                if scale_changed {
+                    self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
+                    context.request_repaint_after(Duration::from_millis(450));
+                }
+            }
             Effect::Window(action) => window::apply_window_action(context, action),
             Effect::Project(operation) => {
                 self.project_io.submit(context, operation);
@@ -591,7 +602,9 @@ impl Studio {
                     self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
                     // Единственный отложенный кадр после запроса оконному менеджеру.
                     context.request_repaint_after(Duration::from_millis(450));
+                    let appearance = state.appearance;
                     let effect = self.presentation.load_session(state);
+                    widgets::apply_appearance(context, appearance);
                     if failed {
                         self.presentation.session_notice(Key::SessionLoadError);
                     }
@@ -684,6 +697,19 @@ impl Studio {
             self.apply_effect(ui.ctx(), effect);
             let effect = self.presentation.request_active_image();
             self.apply_effect(ui.ctx(), effect);
+        }
+        // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
+        if self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && !project::drag::captured(ui.ctx())
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            && self.presentation.can_open_settings()
+            && ui.ctx().input_mut(|input| {
+                input.consume_key(Modifiers::CTRL | Modifiers::ALT, KeyboardKey::S)
+            })
+        {
+            self.apply_actions(ui.ctx(), vec![Action::OpenSettings]);
         }
         let terminal_owner = self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
@@ -793,6 +819,15 @@ impl Studio {
             return;
         }
         project::menu::clear_picker_anchor(ui.ctx());
+        if let Some(settings) = self.presentation.settings_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            for action in self.settings_modal(ui, settings) {
+                let effect = self.presentation.dispatch_settings(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
         if let Some(settings) = self.presentation.run_settings_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.run_settings_modal(ui, settings) {

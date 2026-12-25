@@ -156,6 +156,11 @@ impl TreeWidth {
 
 /// Скрытая панель не пересчитывает ширину, поэтому освобождаем
 /// старые Arc с именами строк при смене workspace независимо от видимости.
+pub(super) fn clear_font_widths(context: &Context) {
+    context.data_mut(|data| data.remove::<TreeWidth>(TreeWidth::id()));
+    plugins::release_width(context, 0, false);
+}
+
 pub(super) fn release_tree_width(context: &Context, epoch: u64) {
     context.data_mut(|data| {
         let id = TreeWidth::id();

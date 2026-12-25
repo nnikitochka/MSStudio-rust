@@ -175,6 +175,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::CloseLog(_)
         | Action::SelectLog(..)
         | Action::OpenRunSettings(_)
+        | Action::OpenSettings
         | Action::OpenMaterials(_)
         | Action::RunServer(_)
         | Action::RerunServer(..)

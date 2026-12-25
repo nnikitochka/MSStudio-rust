@@ -53,6 +53,57 @@ fn font_definitions() -> egui::FontDefinitions {
     fonts
 }
 
+fn font_definitions_for(
+    appearance: msstudio::appearance::AppearanceSettings,
+) -> egui::FontDefinitions {
+    use msstudio::appearance::{InterfaceFont, MonoFont};
+    let mut fonts = font_definitions();
+    let primary = match appearance.interface_font {
+        InterfaceFont::Inter => "inter-reference",
+        InterfaceFont::UbuntuLight => "Ubuntu-Light",
+    };
+    let mono = match appearance.mono_font {
+        MonoFont::JetBrainsMono => "jetbrains-mono-reference",
+        MonoFont::Hack => "Hack",
+    };
+    for (family, name) in [
+        (egui::FontFamily::Proportional, primary),
+        (egui::FontFamily::Monospace, mono),
+    ] {
+        if let Some(fonts) = fonts.families.get_mut(&family)
+            && let Some(index) = fonts.iter().position(|font| font == name)
+        {
+            let selected = fonts.remove(index);
+            fonts.insert(0, selected);
+        }
+    }
+    fonts
+}
+
+pub(super) fn apply_appearance(
+    context: &egui::Context,
+    appearance: msstudio::appearance::AppearanceSettings,
+) {
+    let id = egui::Id::unique("applied-appearance");
+    let previous = context
+        .data(|data| data.get_temp::<msstudio::appearance::AppearanceSettings>(id))
+        .unwrap_or_default();
+    if appearance.interface_font != previous.interface_font
+        || appearance.mono_font != previous.mono_font
+    {
+        context.set_fonts(font_definitions_for(appearance));
+        super::project::clear_font_widths(context);
+        super::editor::clear_font_layout(context);
+        super::logs::clear_viewer_cache(context);
+    }
+    let scale = f32::from(appearance.scale.percent()) / 100.;
+    if context.zoom_factor() != scale {
+        context.set_zoom_factor(scale);
+    }
+    context.data_mut(|data| data.insert_temp(id, appearance));
+    context.request_repaint();
+}
+
 pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     context.set_fonts(font_definitions());
     context.set_theme(egui::Theme::Dark);
@@ -316,6 +367,29 @@ mod tests {
                 });
             })
             .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn appearance_font_choices_change_primary_family_without_losing_fallbacks() {
+        use msstudio::appearance::{AppearanceSettings, InterfaceFont, MonoFont};
+        let settings = AppearanceSettings {
+            interface_font: InterfaceFont::UbuntuLight,
+            mono_font: MonoFont::Hack,
+            ..Default::default()
+        };
+        let fonts = font_definitions_for(settings);
+        assert_eq!(
+            fonts.families[&egui::FontFamily::Proportional][0],
+            "Ubuntu-Light"
+        );
+        assert_eq!(fonts.families[&egui::FontFamily::Monospace][0], "Hack");
+        assert!(
+            fonts.families[&egui::FontFamily::Proportional].contains(&"inter-reference".into())
+        );
+        assert!(
+            fonts.families[&egui::FontFamily::Monospace]
+                .contains(&"jetbrains-mono-reference".into())
+        );
     }
 
     #[test]

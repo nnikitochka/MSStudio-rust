@@ -211,6 +211,7 @@ impl Presentation {
         if state.retire_file_details() || resolved {
             self.session_changed();
         }
+        self.settings.current = state.appearance;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
         self.apply_panel_session(&state.panels);
@@ -237,6 +238,7 @@ impl Presentation {
     pub(crate) fn session_snapshot(&mut self, window: WindowState) -> SessionState {
         self.remember_workspace_session();
         SessionState {
+            appearance: self.settings.current,
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),
