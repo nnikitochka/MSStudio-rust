@@ -104,7 +104,7 @@ pub(super) fn show<T>(
         seen.stage == stage && seen.focus == focus && field_focus && seen.composing
     });
     let popup = Popup::is_any_open(ctx);
-    ctx.input_mut(|input| {
+    let stable_window = ctx.input_mut(|input| {
         primary.raw_enter = input.raw.events.iter().any(enter_press);
         let was_composing = composing;
         for event in &input.raw.events {
@@ -131,6 +131,12 @@ pub(super) fn show<T>(
         if !popup && !field_focus && (top.is_none() || top == Some(layer)) {
             input.events.retain(|event| !enter_press(event));
         }
+        input.focused
+            && !input
+                .raw
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(_)))
     });
     let response = modal.show(ctx, |ui| content(ui, &mut primary));
     // Preserve the last real painted pass; sizing and disabled buttons cannot
@@ -143,7 +149,10 @@ pub(super) fn show<T>(
             Seen {
                 stage,
                 frame,
-                enabled: primary.enabled && response.is_top_modal && !response.any_popup_open,
+                enabled: primary.enabled
+                    && stable_window
+                    && response.is_top_modal
+                    && !response.any_popup_open,
                 focus,
                 composing,
             },
@@ -255,8 +264,11 @@ mod tests {
         assert_eq!(run(first, true, vec![]), 0);
         assert_eq!(run(first, true, vec![]), 0);
         assert_eq!(run(first, true, vec![event(false), release()]), 1);
-        assert_eq!(run(next, true, vec![event(false), release()]), 1);
+        // egui computes repeat based on actual held keys (not the input's
+        // repeat bit). Keep Enter held across the new stage, then release.
+        assert_eq!(run(next, true, vec![event(false)]), 1);
         assert_eq!(run(next, true, vec![event(true)]), 1);
+        assert_eq!(run(next, true, vec![release()]), 1);
         assert_eq!(run(next, true, vec![event(false), release()]), 2);
         assert_eq!(run(next, false, vec![event(false), release()]), 2);
         assert_eq!(run(next, true, vec![event(false), release()]), 2);

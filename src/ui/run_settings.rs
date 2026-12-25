@@ -1,5 +1,10 @@
 //! Нативный диалог параметров запуска: три вкладки и независимый черновик.
-use super::{Studio, scroll::IslandScrollArea, widgets::color};
+use super::{
+    Studio,
+    modal_action::{self, Fields},
+    scroll::IslandScrollArea,
+    widgets::color,
+};
 use crate::{
     localization::Key,
     presentation::{ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab},
@@ -20,9 +25,21 @@ impl Studio {
         let t = self.localization;
         let saving = matches!(model.busy, Some(Key::RunSettingsSaving));
         let editable = model.loaded && model.busy.is_none();
-        let response = Modal::new(Id::unique("server-run-settings"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("server-run-settings");
+        let target = model.target;
+        let stage = id.with((
+            target.project,
+            target.binding.id(),
+            target.binding.revision(),
+            target.epoch,
+            model.tab as u8,
+        ));
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            Some(stage),
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 52.).clamp(280., 620.));
                 ui.spacing_mut().item_spacing.y = 7.;
                 ui.heading(t.text(Key::RunSettingsTitle));
@@ -83,18 +100,41 @@ impl Studio {
                     if let Some(action) = tab_action { actions.push(action); }
                 });
                 ui.weak(t.text(Key::RunSettingsHint));
-                if let Some(key) = model.notice { ui.colored_label(color(self.palette.danger), t.text(key)); }
-                if let Some(key) = model.busy { ui.horizontal(|ui| { ui.spinner(); ui.label(t.text(key)); }); }
+                if let Some(key) = model.notice {
+                    ui.colored_label(color(self.palette.danger), t.text(key));
+                }
+                if let Some(key) = model.busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t.text(key));
+                    });
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(editable, egui::Button::new(t.text(Key::RunSettingsReset))).clicked() { actions.push(RunSettingsAction::Reset); }
+                    if ui
+                        .add_enabled(editable, egui::Button::new(t.text(Key::RunSettingsReset)))
+                        .clicked()
+                    {
+                        actions.push(RunSettingsAction::Reset);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!saving, egui::Button::new(t.text(Key::RunSettingsCancel))).clicked() { actions.push(RunSettingsAction::Cancel); }
-                        let button = egui::Button::new(t.text(Key::RunSettingsOk)).fill(color(self.palette.accent));
-                        if ui.add_enabled(editable && model.can_save, button).clicked() { actions.push(RunSettingsAction::Save); }
+                        if ui
+                            .add_enabled(!saving, egui::Button::new(t.text(Key::RunSettingsCancel)))
+                            .clicked()
+                        {
+                            actions.push(RunSettingsAction::Cancel);
+                        }
+                        if primary.button(
+                            ui,
+                            t.text(Key::RunSettingsOk),
+                            editable && model.can_save,
+                        ) {
+                            actions.push(RunSettingsAction::Save);
+                        }
                     });
                 });
-            });
+            },
+        );
         if !saving
             && response.is_top_modal
             && !response.any_popup_open
@@ -130,25 +170,45 @@ impl Studio {
                     {
                         actions.push(RunSettingsAction::ToggleHeap(kind, enabled));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(enabled, |ui| {
-                            egui::ComboBox::from_id_salt("unit")
-                                .width(44.)
-                                .selected_text(match heap.unit {
-                                    MemoryUnit::Mb => "MB",
-                                    MemoryUnit::Gb => "GB",
-                                })
-                                .show_ui(ui, |ui| {
-                                    for (unit, label) in
-                                        [(MemoryUnit::Mb, "MB"), (MemoryUnit::Gb, "GB")]
+                    // Reserve the right control group after the label; nested
+                    // RTL scopes could reuse the label's rect in a sizing pass.
+                    ui.add_space((ui.available_width() - 175.).max(0.));
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            match heap.unit {
+                                MemoryUnit::Mb => {
+                                    let mut value = heap.mb;
+                                    if ui
+                                        .add_sized(
+                                            vec2(68., 20.),
+                                            egui::DragValue::new(&mut value)
+                                                .range(MIN_MEMORY_MB..=MAX_MEMORY_MB)
+                                                .speed(f64::from(MEMORY_STEP_MB)),
+                                        )
+                                        .changed()
                                     {
-                                        if ui.selectable_label(heap.unit == unit, label).clicked()
-                                            && heap.unit != unit
-                                        {
-                                            actions.push(RunSettingsAction::Unit(kind, unit));
-                                        }
+                                        actions.push(RunSettingsAction::Memory(kind, value));
                                     }
-                                });
+                                }
+                                MemoryUnit::Gb => {
+                                    let mut value = f64::from(heap.mb) / 1024.;
+                                    if ui
+                                        .add_sized(
+                                            vec2(68., 20.),
+                                            egui::DragValue::new(&mut value)
+                                                .range(0.125..=64.)
+                                                .speed(0.125)
+                                                .max_decimals(3),
+                                        )
+                                        .changed()
+                                    {
+                                        actions.push(RunSettingsAction::Memory(
+                                            kind,
+                                            (value * 1024.).round() as u32,
+                                        ));
+                                    }
+                                }
+                            }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.;
                                 if ui.small_button("▴").clicked() {
@@ -164,38 +224,24 @@ impl Studio {
                                     ));
                                 }
                             });
-                            match heap.unit {
-                                MemoryUnit::Mb => {
-                                    let mut value = heap.mb;
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut value)
-                                                .range(MIN_MEMORY_MB..=MAX_MEMORY_MB)
-                                                .speed(f64::from(MEMORY_STEP_MB)),
-                                        )
-                                        .changed()
+                            egui::ComboBox::from_id_salt("unit")
+                                .width(44.)
+                                .truncate()
+                                .selected_text(match heap.unit {
+                                    MemoryUnit::Mb => "MB",
+                                    MemoryUnit::Gb => "GB",
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (unit, label) in
+                                        [(MemoryUnit::Mb, "MB"), (MemoryUnit::Gb, "GB")]
                                     {
-                                        actions.push(RunSettingsAction::Memory(kind, value));
+                                        if ui.selectable_label(heap.unit == unit, label).clicked()
+                                            && heap.unit != unit
+                                        {
+                                            actions.push(RunSettingsAction::Unit(kind, unit));
+                                        }
                                     }
-                                }
-                                MemoryUnit::Gb => {
-                                    let mut value = f64::from(heap.mb) / 1024.;
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut value)
-                                                .range(0.125..=64.)
-                                                .speed(0.125)
-                                                .max_decimals(3),
-                                        )
-                                        .changed()
-                                    {
-                                        actions.push(RunSettingsAction::Memory(
-                                            kind,
-                                            (value * 1024.).round() as u32,
-                                        ));
-                                    }
-                                }
-                            }
+                                });
                         });
                     });
                 });
@@ -270,7 +316,8 @@ impl Studio {
                         .auto_shrink([false, false])
                         .show_island(ui, |ui| {
                             if rows.is_empty() {
-                                ui.centered_and_justified(|ui| {
+                                ui.add_space(((height - row_height) * 0.5).max(0.));
+                                ui.vertical_centered(|ui| {
                                     ui.weak(self.localization.text(Key::RunSettingsEmpty));
                                 });
                             }
@@ -315,7 +362,6 @@ impl Studio {
                                         });
                                 });
                             }
-                            ui.set_min_height(height);
                         });
                     if let Some(action) = structural {
                         actions.push(action);

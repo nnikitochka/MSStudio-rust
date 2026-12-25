@@ -70,6 +70,7 @@ pub(crate) struct RunSettingsDialog {
 }
 
 pub(crate) struct RunSettingsModel<'a> {
+    pub target: &'a RunSettingsTask,
     pub name: &'a str,
     pub loaded: bool,
     pub can_save: bool,
@@ -174,6 +175,7 @@ impl Presentation {
     pub(crate) fn run_settings_model(&self) -> Option<RunSettingsModel<'_>> {
         let dialog = self.projects.run_settings.as_ref()?;
         Some(RunSettingsModel {
+            target: &dialog.task,
             name: &dialog.name,
             loaded: dialog.loaded,
             can_save: dialog.loaded && dialog.draft.validate_draft().is_ok(),
