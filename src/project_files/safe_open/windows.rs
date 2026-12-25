@@ -88,10 +88,21 @@ pub(crate) fn valid_name(name: &OsStr) -> bool {
 pub(crate) struct PinnedDir {
     path: PathBuf,
     ancestors: Vec<Arc<File>>,
+    share: u32,
 }
 
 impl PinnedDir {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+
+    /// CreateProcessW использует абсолютный путь, а не HANDLE; держим
+    /// более строгую блокировку только на коротком интервале запуска.
+    pub(crate) fn open_for_spawn(path: &Path) -> io::Result<Self> {
+        Self::open_with_share(path, FILE_SHARE_READ)
+    }
+
+    fn open_with_share(path: &Path, share: u32) -> io::Result<Self> {
         // Приложение не выполняет изменяющие операции над UNC и device paths.
         let absolute = std::path::absolute(path)?;
         let mut parts = absolute.components();
@@ -106,10 +117,11 @@ impl PinnedDir {
             return Err(invalid());
         }
         let path = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
-        let file = open_directory(&path)?;
+        let file = open_directory(&path, share)?;
         let mut result = Self {
             path,
             ancestors: vec![Arc::new(file)],
+            share,
         };
         for part in parts {
             let Component::Normal(name) = part else {
@@ -147,7 +159,7 @@ impl PinnedDir {
         let file = self.open_relative(
             name,
             FILE_GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            self.share,
             disposition,
             FILE_DIRECTORY_FILE,
             security,
@@ -161,6 +173,7 @@ impl PinnedDir {
         Ok(Self {
             path: self.path.join(name),
             ancestors,
+            share: self.share,
         })
     }
 
@@ -374,10 +387,10 @@ impl FileOptions {
     }
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
+fn open_directory(path: &Path, share: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = file.metadata()?;
