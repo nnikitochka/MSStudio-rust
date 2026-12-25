@@ -561,7 +561,7 @@ mod tests {
         let dir = root.join("logs");
         fs::create_dir(&dir).unwrap();
         let mut original = "a".repeat(LOG_PAGE_BYTES - 1);
-        original.push_str("🦀");
+        original.push('🦀');
         original.push_str(&"β".repeat(LOG_PAGE_BYTES));
         let plain = dir.join("latest.log");
         fs::write(&plain, original.as_bytes()).unwrap();

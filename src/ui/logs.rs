@@ -130,7 +130,7 @@ impl Studio {
             .filter(|(generation, _)| *generation == model.generation)
             .map(|(_, value)| value)
             .unwrap_or_default();
-        let navigation = if child.is_enabled()
+        let navigation: Option<isize> = if child.is_enabled()
             && model.active
             && !model.busy
             && !egui::Popup::is_any_open(child.ctx())
@@ -176,7 +176,7 @@ impl Studio {
             .ctx()
             .data_mut(|data| data.insert_temp(focus_id, model.active));
         if child.is_enabled() && !egui::Popup::is_any_open(child.ctx()) {
-            if model.active && (!was_active || reset || !child.ctx().wants_keyboard_input()) {
+            if model.active && (!was_active || reset || !child.ctx().egui_wants_keyboard_input()) {
                 response.request_focus();
             } else if !model.active && response.has_focus() {
                 response.surrender_focus();
@@ -217,7 +217,7 @@ impl Studio {
             });
             return;
         }
-        let selected = model
+        let selected: Option<usize> = model
             .selected
             .and_then(|selected| filtered.iter().position(|&i| i == selected));
         let mut scroll_target = None;
@@ -225,23 +225,22 @@ impl Studio {
             && model.active
             && !model.busy
             && !egui::Popup::is_any_open(child.ctx())
+            && let Some(direction) = navigation
         {
-            if let Some(direction) = navigation {
-                if direction == 0 {
-                    actions.push(Action::OpenLog(
-                        model.generation,
-                        filtered[selected.unwrap_or(0)],
-                    ));
-                } else {
-                    let target = selected.map_or(0, |i| {
-                        i.saturating_add_signed(direction).min(filtered.len() - 1)
-                    });
-                    actions.push(Action::SelectLog(model.generation, filtered[target]));
-                    scroll_target = Some(
-                        (target as f32 * metrics::TREE_ROW_HEIGHT - child.available_height() / 2.)
-                            .max(0.),
-                    );
-                }
+            if direction == 0 {
+                actions.push(Action::OpenLog(
+                    model.generation,
+                    filtered[selected.unwrap_or(0)],
+                ));
+            } else {
+                let target = selected.map_or(0, |i| {
+                    i.saturating_add_signed(direction).min(filtered.len() - 1)
+                });
+                actions.push(Action::SelectLog(model.generation, filtered[target]));
+                scroll_target = Some(
+                    (target as f32 * metrics::TREE_ROW_HEIGHT - child.available_height() / 2.)
+                        .max(0.),
+                );
             }
         }
         let height = metrics::TREE_ROW_HEIGHT;
@@ -250,6 +249,7 @@ impl Studio {
             .clamp(0., 127.) as i8;
         let mut area = ScrollArea::vertical()
             .id_salt("logs-list")
+            .min_scrolled_height(child.available_height().clamp(0., 64.))
             .auto_shrink([false, false])
             .content_margin(Margin {
                 top: metrics::TREE_VERTICAL_INSET.round() as i8,
@@ -521,6 +521,7 @@ impl Studio {
         let cached = cached.unwrap_or_else(|| {
             let format = TextFormat {
                 font_id: FontId::monospace(14.),
+                line_height: Some(metrics::EDITOR_LINE_HEIGHT),
                 color: color(self.palette.primary),
                 ..Default::default()
             };
@@ -576,6 +577,7 @@ impl Studio {
         child.ctx().data_mut(|d| d.insert_temp(scroll_id, page_id));
         let mut area = ScrollArea::both()
             .id_salt("log-text")
+            .min_scrolled_height(child.available_height().clamp(0., 64.))
             .auto_shrink([false, false])
             .content_margin(Margin {
                 top: 4,

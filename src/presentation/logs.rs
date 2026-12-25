@@ -279,7 +279,11 @@ impl LogsState {
             id: viewer.id,
             name: viewer.name.clone(),
             active: viewer.active,
-            page: viewer.page.clone(),
+            page: if viewer.active {
+                viewer.page.clone()
+            } else {
+                None
+            },
             can_previous: !viewer.previous.is_empty(),
             busy: viewer.pending_offset.is_some(),
             notice: viewer.notice,
@@ -306,10 +310,16 @@ impl Presentation {
         })
     }
     pub(crate) fn sync_logs(&mut self) -> bool {
-        let scope = self.log_scope();
         let shown = self.panel_visible(PanelId::Logs);
+        // No root/path clone, retained listing or IO for a closed tool with
+        // no open viewer. The normal editor retains its former idle cost.
+        if !shown && self.logs.viewer.is_none() {
+            return self.logs.sync(None, false);
+        }
+        let scope = self.log_scope();
         self.logs.sync(scope, shown)
     }
+
     pub(crate) fn take_log_request(&mut self) -> Option<LogRequest> {
         self.logs.queued.take()
     }
@@ -408,7 +418,6 @@ mod tests {
             let tree = project.scan_root(&root.id()).unwrap();
             state.workspace.append_root(root, Ok(Some(&tree)), false);
         }
-        state.projects.active = Some(project.clone());
         assert_eq!(
             state.dispatch(Action::TogglePanel(PanelId::Logs)),
             Effect::Changed

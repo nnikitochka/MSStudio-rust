@@ -519,10 +519,10 @@ impl Studio {
         if self.presentation.sync_logs() {
             context.request_repaint();
         }
-        if let Some((serial, result)) = self.project_io.take_log_completed() {
-            if self.presentation.complete_log(serial, result) {
-                context.request_repaint();
-            }
+        if let Some((serial, result)) = self.project_io.take_log_completed()
+            && self.presentation.complete_log(serial, result)
+        {
+            context.request_repaint();
         }
         if !self.project_io.logs_pending()
             && let Some(request) = self.presentation.take_log_request()
