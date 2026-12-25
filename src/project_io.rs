@@ -662,20 +662,20 @@ mod tests {
             import,
             Effect::Project(ProjectOperation::CheckImport { .. })
         ));
-        assert_eq!(
+        assert!(matches!(
             state.project_status(),
             Some((Key::ProjectImportChecking, false))
-        );
+        ));
         state.complete_external_open(Err(ExternalOpenError::HandlerFailed));
-        assert_eq!(
+        assert!(matches!(
             state.project_status(),
             Some((Key::ProjectImportChecking, false))
-        );
+        ));
         complete(&mut state, &repo, import);
-        assert_eq!(
+        assert!(matches!(
             state.project_status(),
             Some((Key::ProjectExternalHandlerFailed, true))
-        );
+        ));
         assert_eq!(
             state.dispatch(Action::DismissProjectNotice),
             Effect::Changed
