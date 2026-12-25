@@ -183,12 +183,14 @@ pub(super) fn draw(
         }
     }
     let status_rect = area.with_min_x(add.right() + 10.);
-    if status_rect.is_positive() {
+    if status_rect.is_positive()
+        && let Some(status) = pane.header_status(localization)
+    {
         text(
             &ui.painter().with_clip_rect(status_rect),
             status_rect.left_center(),
             Align2::LEFT_CENTER,
-            &pane.status_text(localization),
+            &status,
             metrics::SMALL_SIZE,
             palette.muted,
         );

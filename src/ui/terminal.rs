@@ -375,7 +375,11 @@ impl Pane {
         if tab.retiring {
             return l.text(Key::TerminalClosing).into();
         }
-        match tab.value.session.status() {
+        Self::status_label(tab.value.session.status(), l)
+    }
+
+    fn status_label(status: Status, l: Localization) -> String {
+        match status {
             Status::Starting => l.text(Key::TerminalStarting).into(),
             Status::Closing => l.text(Key::TerminalClosing).into(),
             Status::Running { shell, directory } => format!(
@@ -401,6 +405,23 @@ impl Pane {
                 })
                 .into(),
         }
+    }
+
+    fn header_status(&self, l: Localization) -> Option<String> {
+        if let Some(tab) = self.sessions.active() {
+            if let Some(notice) = tab.value.notice.get() {
+                return Some(l.text(notice).to_owned());
+            }
+            // Use one state snapshot so a concurrent Starting → Running
+            // transition cannot briefly reintroduce the ancillary path.
+            let status = tab.value.session.status();
+            return if matches!(status, Status::Running { .. }) {
+                None
+            } else {
+                Some(Self::status_label(status, l))
+            };
+        }
+        Some(self.status_text(l))
     }
 
     fn status_text(&self, l: Localization) -> String {
