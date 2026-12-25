@@ -95,6 +95,7 @@ pub enum SessionPanel {
     Project,
     Terminal,
     Logs,
+    Plugins,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
@@ -110,7 +111,9 @@ pub struct PanelState {
     /// Зарезервированное поле v1; после нормализации не задаёт раскладку.
     pub details_size: u16,
     #[serde(default)]
-    pub logs: LogsPanelState,
+    pub logs: SidePanelState,
+    #[serde(default)]
+    pub plugins: SidePanelState,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
@@ -122,13 +125,13 @@ pub struct PanelState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LogsPanelState {
+pub struct SidePanelState {
     pub visible: bool,
     pub width: u16,
     pub restore_visible: bool,
 }
 
-impl Default for LogsPanelState {
+impl Default for SidePanelState {
     fn default() -> Self {
         Self {
             visible: false,
@@ -145,7 +148,8 @@ impl Default for PanelState {
             project_size: DEFAULT_SIDE_WIDTH,
             terminal_size: 3300,
             details_size: DEFAULT_SIDE_WIDTH,
-            logs: LogsPanelState::default(),
+            logs: SidePanelState::default(),
+            plugins: SidePanelState::default(),
             side_sizes_are_widths: true,
             maximized: None,
             focus: None,
@@ -298,13 +302,17 @@ impl PanelState {
         }
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
             visible[2] = false;
-            (visible[..2].iter().any(|&v| v) || self.logs.restore_visible).then_some((
-                visible,
-                maximized.filter(|&panel| panel != SessionPanel::Details),
-            ))
+            (visible[..2].iter().any(|&v| v)
+                || self.logs.restore_visible
+                || self.plugins.restore_visible)
+                .then_some((
+                    visible,
+                    maximized.filter(|&panel| panel != SessionPanel::Details),
+                ))
         });
         if self.restore.is_none() {
             self.logs.restore_visible = false;
+            self.plugins.restore_visible = false;
         }
         *self != before
     }
@@ -333,6 +341,7 @@ impl PanelState {
         self.project_size <= side_limit
             && self.details_size <= side_limit
             && self.logs.width <= MAX_SIDE_WIDTH
+            && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
     }
 }

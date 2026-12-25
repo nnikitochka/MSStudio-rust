@@ -53,19 +53,22 @@ impl Presentation {
     }
     pub(crate) fn file_keyboard_focus(&self) -> bool {
         self.file_tree_enabled()
-            && self.focus == FocusTarget::Panel(PanelId::Project)
+            && matches!(
+                self.focus,
+                FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
+            )
             && !self.project_is_modal()
             && self.search.is_none()
             && self.switcher.is_none()
             && !self.show_menu
     }
     pub(crate) fn tree_clipboard_actions(&self, copy: bool, paste: bool) -> Vec<Action> {
-        let target = self.workspace.selected_node();
+        let target = self.focused_tree_node();
         let mut actions = Vec::new();
         if copy && let Some(TreeId::File(file)) = target {
             actions.push(Action::CopyTreeFile(file));
         }
-        if paste {
+        if paste && (target.is_some() || self.focus == FocusTarget::Panel(PanelId::Project)) {
             actions.push(Action::PasteTreeFile(target));
         }
         actions

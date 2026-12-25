@@ -314,8 +314,10 @@ impl Studio {
                 }
             }
 
-            if model.focus == FocusTarget::Panel(PanelId::Project)
-                && mods == Modifiers::NONE
+            if matches!(
+                model.focus,
+                FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
+            ) && mods == Modifiers::NONE
                 && model.menu.is_none()
             {
                 for (key, action) in [
@@ -346,6 +348,19 @@ impl Studio {
                     ),
                 ] {
                     if input.consume_key(Modifiers::NONE, key) {
+                        let action = if model.focus == FocusTarget::Panel(PanelId::Plugins) {
+                            match action {
+                                Action::ActivateSelectedTreeNode => {
+                                    Action::ActivateSelectedPluginNode
+                                }
+                                Action::MoveTreeSelection(movement) => {
+                                    Action::MovePluginSelection(movement)
+                                }
+                                _ => action,
+                            }
+                        } else {
+                            action
+                        };
                         actions.push(action);
                     }
                 }
@@ -721,6 +736,7 @@ impl Studio {
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         self.release_editor_widgets(ui.ctx(), &model);
         project::release_tree_width(ui.ctx(), model.editor.epoch);
+        project::release_plugins_width(ui.ctx(), model.editor.epoch, model.plugins.is_some());
         self.image_texture.sync(
             ui.ctx(),
             model.editor.epoch,
@@ -1076,6 +1092,9 @@ impl Studio {
             self.project_panel(ui, rect, panel, actions);
         } else {
             project::drag::cancel(ui.ctx());
+            if let (Some(rect), Some(panel)) = (layout.project, &model.plugins) {
+                self.plugins_panel(ui, rect, panel, actions);
+            }
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, log_queries);

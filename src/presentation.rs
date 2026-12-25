@@ -5,6 +5,7 @@ pub(crate) mod diagnostic;
 mod editing;
 mod logs;
 mod panels;
+mod plugins;
 mod projects;
 mod search;
 mod server_run;
@@ -26,6 +27,7 @@ use msstudio::{
     session::{DEFAULT_SIDE_WIDTH, MAX_SIDE_WIDTH},
 };
 pub(crate) use panels::*;
+pub(crate) use plugins::{PluginRow, PluginsModel};
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
 };
@@ -54,16 +56,18 @@ pub(crate) enum PanelId {
     Project,
     Terminal,
     Logs,
+    Plugins,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Terminal, Self::Logs];
+    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Terminal, Self::Logs, Self::Plugins];
 
     const fn index(self) -> usize {
         match self {
             Self::Project => 0,
             Self::Terminal => 1,
             Self::Logs => 2,
+            Self::Plugins => 3,
         }
     }
 }
@@ -79,6 +83,7 @@ pub(crate) struct PanelSizes {
     /// Предпочтительные ширины в логических единицах, без временного сжатия.
     pub project_width: u16,
     pub logs_width: u16,
+    pub plugins_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
 }
@@ -88,6 +93,7 @@ impl Default for PanelSizes {
         Self {
             project_width: DEFAULT_SIDE_WIDTH,
             logs_width: DEFAULT_SIDE_WIDTH,
+            plugins_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
         }
     }
@@ -98,6 +104,7 @@ impl PanelSizes {
         let (size, limit) = match panel {
             PanelId::Project => (&mut self.project_width, MAX_SIDE_WIDTH),
             PanelId::Logs => (&mut self.logs_width, MAX_SIDE_WIDTH),
+            PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
         };
         let target = value.min(limit);
@@ -183,6 +190,11 @@ pub(crate) enum Action {
     CloseMenu,
     Escape,
     SelectTreeNode(TreeId),
+    SelectPluginNode(plugins::PluginTarget),
+    ActivatePluginNode(plugins::PluginTarget),
+    TogglePluginFolder(plugins::PluginTarget),
+    MovePluginSelection(TreeMovement),
+    ActivateSelectedPluginNode,
     ActivateTreeNode(TreeId),
     ActivateSelectedTreeNode,
     MoveTreeSelection(TreeMovement),
@@ -250,10 +262,11 @@ pub(crate) struct Presentation {
     projects: projects::Projects,
     logs: logs::LogsState,
     session: session::Session,
-    visible: [bool; 3],
-    restore_panels: Option<([bool; 3], Option<PanelId>)>,
+    visible: [bool; 4],
+    restore_panels: Option<([bool; 4], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
+    plugin_selection: Option<plugins::PluginTarget>,
     sizes: PanelSizes,
     maximized_panel: Option<PanelId>,
     show_menu: bool,
@@ -291,10 +304,11 @@ impl Presentation {
             projects: projects::Projects::default(),
             logs: logs::LogsState::default(),
             session: session::Session::default(),
-            visible: [true, true, false],
+            visible: [true, true, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
+            plugin_selection: None,
             sizes: PanelSizes::default(),
             maximized_panel: None,
             show_menu: false,
@@ -518,7 +532,13 @@ impl Presentation {
     }
 
     fn show_panel(&mut self, panel: PanelId) -> bool {
-        let changed = !self.panel_visible(panel);
+        let mut changed = !self.panel_visible(panel);
+        // Левые инструментальные панели делят один остров, но не ширину.
+        match panel {
+            PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
+            PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
+            PanelId::Terminal | PanelId::Logs => {}
+        }
         self.visible[panel.index()] = true;
         self.focus_panel(panel) || changed
     }
@@ -540,7 +560,7 @@ impl Presentation {
     fn toggle_all_panels(&mut self) -> bool {
         if self.visible.iter().any(|&visible| visible) {
             self.restore_panels = Some((self.visible, self.maximized_panel));
-            self.visible = [false; 3];
+            self.visible = [false; 4];
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
@@ -850,6 +870,15 @@ impl Presentation {
             Action::SelectTreeNode(node) => {
                 let changed = self.workspace.select_node(node);
                 self.focus_panel(PanelId::Project) || changed
+            }
+            Action::SelectPluginNode(target) => self.select_plugin_node(target),
+            Action::ActivatePluginNode(target) => return self.activate_plugin_node(target),
+            Action::TogglePluginFolder(target) => self.toggle_plugin_folder(target),
+            Action::MovePluginSelection(movement) => self.move_plugin_selection(movement),
+            Action::ActivateSelectedPluginNode => {
+                return self
+                    .plugin_selection
+                    .map_or(Effect::None, |target| self.activate_plugin_node(target));
             }
             Action::ActivateTreeNode(node) => return self.activate_tree_node(node),
             Action::ActivateSelectedTreeNode => {

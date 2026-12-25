@@ -94,6 +94,7 @@ fn example(project: &Project) -> SessionState {
             terminal_size: 5300,
             details_size: 190,
             logs: Default::default(),
+            plugins: Default::default(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
@@ -409,7 +410,7 @@ fn old_session_json_without_active_root_is_still_loadable() {
 fn logs_panel_is_independent_of_retired_details_and_roundtrips() {
     let mut state = SessionState::default();
     state.panels.visible = [false, false, true];
-    state.panels.logs = LogsPanelState {
+    state.panels.logs = SidePanelState {
         visible: true,
         width: 391,
         restore_visible: true,

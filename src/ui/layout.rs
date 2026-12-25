@@ -92,7 +92,7 @@ impl PanelDivider {
 
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
-            PanelId::Project => delta.x,
+            PanelId::Project | PanelId::Plugins => delta.x,
             PanelId::Logs => -delta.x,
             PanelId::Terminal => -delta.y,
         };
@@ -175,7 +175,12 @@ impl WorkbenchLayout {
         });
 
         let total_width = workbench.width().max(0.);
-        let has_left = model.project.is_some();
+        let left_panel = if model.plugins.is_some() {
+            PanelId::Plugins
+        } else {
+            PanelId::Project
+        };
+        let has_left = model.project.is_some() || model.plugins.is_some();
         let has_right = model.logs.is_some();
         let side_count = u8::from(has_left) + u8::from(has_right);
         let side_gap = if side_count == 0 {
@@ -190,7 +195,12 @@ impl WorkbenchLayout {
             minimum.min(available / f32::from(side_count))
         };
         let preferred_left = if has_left {
-            f32::from(model.sizes.project_width).clamp(side_min, available.max(side_min))
+            f32::from(if left_panel == PanelId::Plugins {
+                model.sizes.plugins_width
+            } else {
+                model.sizes.project_width
+            })
+            .clamp(side_min, available.max(side_min))
         } else {
             0.
         };
@@ -200,7 +210,7 @@ impl WorkbenchLayout {
             0.
         };
         let (left, right) = if has_left && has_right {
-            if maxed == Some(PanelId::Project) {
+            if maxed == Some(left_panel) {
                 (available - side_min, side_min)
             } else if maxed == Some(PanelId::Logs) {
                 (side_min, available - side_min)
@@ -214,7 +224,7 @@ impl WorkbenchLayout {
             }
         } else if has_left {
             (
-                if maxed == Some(PanelId::Project) {
+                if maxed == Some(left_panel) {
                     available
                 } else {
                     preferred_left
@@ -238,7 +248,7 @@ impl WorkbenchLayout {
             let panel = Rect::from_min_max(editor.min, pos2(editor.left() + left, editor.bottom()));
             editor.min.x = panel.right() + side_gap;
             dividers.push(PanelDivider::new(
-                PanelId::Project,
+                left_panel,
                 Rect::from_min_max(
                     pos2(panel.right(), panel.top()),
                     pos2(editor.left(), panel.bottom()),

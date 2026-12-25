@@ -426,6 +426,11 @@ impl Studio {
         let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
         for (id, rect, control) in [
             ("project-tool", project, model.project),
+            (
+                "plugins-tool",
+                project.translate(vec2(0., size.y)),
+                model.plugins,
+            ),
             ("terminal-tool", terminal, model.terminal),
             ("logs-tool", logs, model.logs),
         ] {

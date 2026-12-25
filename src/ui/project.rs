@@ -22,6 +22,8 @@ pub(super) mod clipboard;
 pub(super) mod drag;
 mod glyphs;
 pub(super) mod menu;
+mod plugins;
+pub(super) use plugins::release_width as release_plugins_width;
 
 /// Геометрия одной строки IDEA при обычной плотности. Модель передаёт только
 /// глубину: видимый верхний узел соответствует глубине 1 в скрытом корне JTree.
@@ -382,7 +384,7 @@ impl Studio {
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
                     let (_, row_bounds, owns_press) =
-                        self.tree_row(ui, body, row, panel.active, actions);
+                        self.tree_row(ui, body, row, panel.active, (None, true), actions);
                     if wants_drag_rows {
                         let bounds = row_bounds.intersect(ui.clip_rect()).intersect(body);
                         if bounds.is_positive() {
@@ -526,6 +528,7 @@ impl Studio {
         viewport: Rect,
         model: &ProjectRow,
         active: bool,
+        (version, file_drop): (Option<&str>, bool),
         actions: &mut Vec<Action>,
     ) -> (bool, Rect, bool) {
         let label = model.label.as_ref();
@@ -535,7 +538,15 @@ impl Studio {
             bold_label(model),
             color(self.palette.primary),
         );
-        let label_width = galley.size().x;
+        let suffix = version.map(|version| {
+            layout_label(
+                ui.painter(),
+                &format!(" ({version})"),
+                false,
+                color(self.palette.muted),
+            )
+        });
+        let label_width = galley.size().x + suffix.as_ref().map_or(0., |galley| galley.size().x);
         let (_, row) = ui.allocate_space(vec2(0., metrics::TREE_ROW_HEIGHT));
         // Пустая часть строки остаётся кликабельной, но не расширяет контент.
         let right = viewport
@@ -584,7 +595,8 @@ impl Studio {
         };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
-        let drop_hovered = ui.is_enabled()
+        let drop_hovered = file_drop
+            && ui.is_enabled()
             && self.file_drop_position.is_some_and(|position| {
                 row.intersect(viewport).contains(position)
                     && !eframe::egui::Popup::is_any_open(ui.ctx())
@@ -618,6 +630,13 @@ impl Studio {
             );
         }
         glyphs::tree_icon(painter, model.item, geometry.icon, self.palette);
+        if let Some(suffix) = suffix {
+            painter.galley(
+                geometry.label + vec2(galley.size().x, -suffix.size().y / 2.),
+                suffix,
+                color(self.palette.muted),
+            );
+        }
         painter.galley(
             geometry.label - vec2(0., galley.size().y / 2.),
             galley,

@@ -1601,6 +1601,109 @@ mod tests {
         check_list(&state);
     }
 
+    #[test]
+    fn plugins_panel_groups_actual_folders_metadata_and_names_and_switches_roots() {
+        use crate::presentation::{PanelId, PluginRow};
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        for folder in ["ALPHA", "z-data", "b-unknown"] {
+            fs::create_dir_all(game.join("plugins").join(folder)).unwrap();
+        }
+        fs::write(game.join("plugins/ALPHA/config.yml"), "value: yes").unwrap();
+        fs::write(game.join("plugins/loose.yml"), "not a folder").unwrap();
+        fs::create_dir_all(game.join("not-plugin")).unwrap();
+        fs::create_dir_all(proxy.join("plugins/proxy-only")).unwrap();
+        for (jar, name, version) in [
+            ("unrelated.jar", "Alpha", "1.0"),
+            ("renamed.jar", "NoFolder", "2"),
+        ] {
+            let mut zip = ZipWriter::new(File::create(game.join("plugins").join(jar)).unwrap());
+            for descriptor in ["plugin.yml", "paper-plugin.yml"] {
+                zip.start_file(descriptor, SimpleFileOptions::default())
+                    .unwrap();
+                write!(
+                    zip,
+                    "name: {name}\nversion: '{version}'\nmain: demo.Plugin\n"
+                )
+                .unwrap();
+            }
+            drop(zip.finish().unwrap());
+        }
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("Test").unwrap().id();
+        let first = repo.add_root(&id, "game", &game).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let summarize = |state: &Presentation| {
+            let model = state.model();
+            assert!(model.project.is_none());
+            model
+                .plugins
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| match row {
+                    PluginRow::Tree { row, version } => format!(
+                        "{}:{}:{}",
+                        row.depth,
+                        row.label,
+                        version.as_deref().unwrap_or("")
+                    ),
+                    PluginRow::Separator => "---".to_owned(),
+                    PluginRow::Name(name) => format!("plugin:{name}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summarize(&state),
+            [
+                "0:ALPHA:1.0",
+                "---",
+                "0:b-unknown:",
+                "0:z-data:",
+                "---",
+                "plugin:NoFolder"
+            ]
+        );
+        let panel = state.model().plugins.unwrap();
+        let PluginRow::Tree { row, .. } = &panel.rows[0] else {
+            panic!("expected folder")
+        };
+        let disclosure = row.disclosure_action.unwrap();
+        action(&mut state, &repo, disclosure);
+        assert_eq!(summarize(&state)[1], "1:config.yml:");
+        let panel = state.model().plugins.unwrap();
+        let PluginRow::Tree { row, .. } = &panel.rows[1] else {
+            panic!("expected file")
+        };
+        let select = row.select_action;
+        let open = row.activate_action;
+        action(&mut state, &repo, select);
+        action(&mut state, &repo, open);
+        assert!(
+            state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .any(|tab| tab.name.as_ref() == "config.yml")
+        );
+        action(&mut state, &repo, Action::SelectRoot(second));
+        assert_eq!(summarize(&state), ["0:proxy-only:"]);
+        // Команда, выпущенная старой панелью, не открывает файл другой сборки.
+        assert_eq!(state.dispatch(open), Effect::None);
+        action(&mut state, &repo, Action::SelectRoot(first));
+        assert_eq!(summarize(&state)[1], "1:config.yml:");
+    }
+
     #[cfg(target_os = "linux")]
     struct EditingFixture {
         _sandbox: Sandbox,

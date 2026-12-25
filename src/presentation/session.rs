@@ -52,6 +52,11 @@ impl Action {
                 | Self::ActivateSelectedTreeNode
                 | Self::MoveTreeSelection(_)
                 | Self::ToggleFolder(_)
+                | Self::SelectPluginNode(_)
+                | Self::ActivatePluginNode(_)
+                | Self::TogglePluginFolder(_)
+                | Self::MovePluginSelection(_)
+                | Self::ActivateSelectedPluginNode
                 | Self::OpenFile(_)
                 | Self::OpenFileAt(_, _, _)
                 | Self::RevealFile(_)
@@ -83,10 +88,15 @@ impl Presentation {
             project_size: self.sizes.project_width,
             terminal_size: self.sizes.terminal_ratio,
             details_size: msstudio::session::DEFAULT_SIDE_WIDTH,
-            logs: msstudio::session::LogsPanelState {
+            logs: msstudio::session::SidePanelState {
                 visible: self.visible[2],
                 width: self.sizes.logs_width,
                 restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
+            },
+            plugins: msstudio::session::SidePanelState {
+                visible: self.visible[3],
+                width: self.sizes.plugins_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
             },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.map(to_saved_panel),
@@ -105,9 +115,15 @@ impl Presentation {
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
-        self.visible = [state.visible[0], state.visible[1], state.logs.visible];
+        self.visible = [
+            state.visible[0] && !state.plugins.visible,
+            state.visible[1],
+            state.logs.visible,
+            state.plugins.visible,
+        ];
         self.sizes = PanelSizes::default();
         self.sizes.resize(PanelId::Project, state.project_size);
+        self.sizes.resize(PanelId::Plugins, state.plugins.width);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.maximized_panel = state
@@ -124,7 +140,12 @@ impl Presentation {
             self.panel_history.push(panel);
         }
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
-            let visible = [visible[0], visible[1], state.logs.restore_visible];
+            let visible = [
+                visible[0] && !state.plugins.restore_visible,
+                visible[1],
+                state.logs.restore_visible,
+                state.plugins.restore_visible,
+            ];
             visible.iter().any(|&v| v).then_some((
                 visible,
                 maximized
@@ -249,6 +270,7 @@ fn to_saved_panel(panel: PanelId) -> SessionPanel {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
+        PanelId::Plugins => SessionPanel::Plugins,
     }
 }
 fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
@@ -256,6 +278,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Project => Some(PanelId::Project),
         SessionPanel::Terminal => Some(PanelId::Terminal),
         SessionPanel::Logs => Some(PanelId::Logs),
+        SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Details => None,
     }
 }
@@ -263,6 +286,28 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_panel_has_independent_saved_width_and_restores_after_hide_all() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 310));
+        state.dispatch(Action::ActivatePanel(PanelId::Plugins));
+        state.dispatch(Action::ResizePanel(PanelId::Plugins, 420));
+        assert!(state.model().project.is_none());
+        assert!(state.model().plugins.is_some());
+        state.dispatch(Action::ToggleAllPanels);
+        let snapshot = state.session_snapshot(WindowState::default());
+        let serialized = serde_json::to_vec(&snapshot).unwrap();
+        let mut restored = Presentation::default();
+        let _ = restored.load_session(serde_json::from_slice(&serialized).unwrap());
+        restored.dispatch(Action::ToggleAllPanels);
+        assert!(restored.model().plugins.is_some());
+        assert!(restored.model().project.is_none());
+        restored.dispatch(Action::ActivatePanel(PanelId::Project));
+        assert_eq!(restored.model().sizes.project_width, 310);
+        assert_eq!(restored.model().sizes.plugins_width, 420);
+        assert!(restored.model().plugins.is_none());
+    }
 
     #[test]
     fn removed_details_is_ignored_in_active_and_dormant_profiles() {

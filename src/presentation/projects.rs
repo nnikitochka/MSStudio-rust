@@ -736,7 +736,11 @@ impl Presentation {
             return Effect::None;
         };
         let changed = self.workspace.select_root(root);
-        let shown = self.show_panel(PanelId::Project);
+        let shown = if self.panel_visible(PanelId::Plugins) {
+            self.show_panel(PanelId::Plugins)
+        } else {
+            self.show_panel(PanelId::Project)
+        };
         if changed || shown {
             self.session_changed();
         }
@@ -1173,6 +1177,7 @@ impl Presentation {
                 if let Some(layout) = pending_layout {
                     self.apply_panel_session(&layout);
                 } else if !automatic {
+                    self.visible[PanelId::Plugins.index()] = false;
                     self.visible[PanelId::Project.index()] = true;
                     self.restore_panels = None;
                     self.maximized_panel = None;
@@ -1194,6 +1199,7 @@ impl Presentation {
                 self.search = None;
                 self.search_worker.cancel();
                 self.reveal_caret = None;
+                self.visible[PanelId::Plugins.index()] = false;
                 self.visible[PanelId::Project.index()] = true;
                 self.restore_panels = None;
                 self.maximized_panel = None;
@@ -1227,6 +1233,7 @@ impl Presentation {
                 self.search_worker.cancel();
                 self.reveal_caret = None;
                 self.switcher = None;
+                self.visible[PanelId::Plugins.index()] = false;
                 self.visible[PanelId::Project.index()] = true;
                 self.focus = FocusTarget::Panel(PanelId::Project);
             }
@@ -1287,8 +1294,12 @@ impl Presentation {
                 self.search_worker.cancel();
                 self.switcher = None;
                 self.reveal_caret = None;
-                self.focus = FocusTarget::Panel(PanelId::Project);
-                self.visible[PanelId::Project.index()] = true;
+                if self.panel_visible(PanelId::Plugins) {
+                    self.focus = FocusTarget::Panel(PanelId::Plugins);
+                } else {
+                    self.focus = FocusTarget::Panel(PanelId::Project);
+                    self.visible[PanelId::Project.index()] = true;
+                }
             }
             ProjectCompletion::RootMaintained(Err(error)) => {
                 session.notice = Some(error_key(error))

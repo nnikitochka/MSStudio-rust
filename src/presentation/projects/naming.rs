@@ -97,7 +97,7 @@ impl Presentation {
 
     pub(crate) fn rename_shortcut(&self) -> Option<Action> {
         self.file_keyboard_focus()
-            .then(|| self.workspace.selected_node())
+            .then(|| self.focused_tree_node())
             .flatten()
             .filter(|target| self.rename_available(*target))
             .map(Action::RenameEntry)
