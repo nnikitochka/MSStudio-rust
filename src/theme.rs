@@ -78,7 +78,15 @@ pub(crate) struct EditorPalette {
     pub find_result: u32,
     pub find_field: u32,
     pub find_border: u32,
-    pub find_error: u32,
+    pub find_control_border: u32,
+    pub find_error_text: u32,
+    pub find_icon: u32,
+    pub find_chevron: u32,
+    pub find_disabled_icon: u32,
+    pub find_toggle: u32,
+    pub find_toggle_hover: u32,
+    pub find_hover_alpha: u8,
+    pub find_pressed_alpha: u8,
     pub keyword: u32,
     pub string: u32,
     pub number: u32,
@@ -172,7 +180,15 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         find_result: 0x114957,
         find_field: 0x212326,
         find_border: 0x26282c,
-        find_error: 0x56272b,
+        find_control_border: 0x40434a,
+        find_error_text: 0xf57e84,
+        find_icon: 0xced0d6,
+        find_chevron: 0xb4b8bf,
+        find_disabled_icon: 0x5f6269,
+        find_toggle: 0x2e4d89,
+        find_toggle_hover: 0x2f5eb9,
+        find_hover_alpha: 0x17,
+        find_pressed_alpha: 0x29,
         keyword: 0xcf8e6d,
         string: 0x6aab73,
         number: 0x2aacb8,
@@ -273,6 +289,17 @@ pub(crate) mod metrics {
     pub const SMALL_SIZE: f32 = 12.;
     // IDEA IU-262: ceil((ascent 14 + descent 4) × spacing 1,2) для Mono NL 13.
     pub const EDITOR_LINE_HEIGHT: f32 = 22.;
+    // SearchReplaceWrapper/SearchTextArea, IU-262 normal density.
+    pub const FIND_ROW_HEIGHT: f32 = 34.;
+    pub const FIND_WRAPPER_INSET: f32 = 9.;
+    pub const FIND_WRAPPER_VERTICAL_INSET: f32 = 5.;
+    pub const FIND_WRAPPER_PAINT_INSET: f32 = 6.;
+    pub const FIND_WRAPPER_RADIUS: f32 = 6.;
+    pub const FIND_FIELD_INSET: f32 = 3.;
+    pub const FIND_FIELD_RADIUS: f32 = 4.;
+    pub const FIND_BUTTON_SIZE: f32 = 22.;
+    pub const FIND_ICON_SIZE: f32 = 16.;
+    pub const FIND_BUTTON_RADIUS: f32 = 4.;
     pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.
     pub const EDITOR_CARET_WIDTH: f32 = 2.;

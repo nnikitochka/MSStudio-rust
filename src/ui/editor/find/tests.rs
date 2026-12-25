@@ -1,5 +1,5 @@
 use crate::ui::editor::test_fixture;
-use eframe::egui::{Modifiers, PointerButton, RawInput};
+use eframe::egui::{Modifiers, PointerButton, RawInput, pos2};
 use msstudio::editor_engine::Selection;
 
 use super::*;
@@ -116,6 +116,16 @@ impl Harness {
         self.frame(vec![], Modifiers::NONE);
     }
 
+    fn click_control(&mut self, name: &str) {
+        let point = self
+            .context
+            .read_response(self.widget().with(name))
+            .unwrap()
+            .rect
+            .center();
+        self.click(point.x, point.y);
+    }
+
     fn select(&mut self, end: usize) {
         let byte = char_to_byte(&self.doc.document.text, end);
         test_fixture::select(
@@ -225,13 +235,114 @@ fn replace_selected_result_and_replace_all_each_have_one_atomic_undo() {
     // Удаляем целый результат, проверяя, что пустая замена допустима.
     h.key(KeyboardKey::A, CTRL);
     h.key(KeyboardKey::Backspace, Modifiers::NONE);
-    h.click(605., 44.);
+    let replace_all = h
+        .context
+        .read_response(h.widget().with("replace-all-button"))
+        .unwrap()
+        .rect
+        .center();
+    h.click(replace_all.x, replace_all.y);
     assert_eq!(h.source(), " \n");
     h.key(KeyboardKey::Escape, Modifiers::NONE);
     h.key(KeyboardKey::Z, CTRL);
     assert_eq!(h.source(), original);
     h.key(KeyboardKey::Z, CTRL | Modifiers::SHIFT);
     assert_eq!(h.source(), " \n");
+}
+
+#[test]
+fn islands_controls_toggle_options_mode_clear_fields_and_keep_keyboard_focus() {
+    let source = "alpha ALPHA alphabet alpha";
+    let mut h = Harness::new(source, true);
+    h.key(KeyboardKey::F, CTRL);
+    h.text("alpha");
+    let matches = |h: &Harness| h.state().snapshot.unwrap().matches.ranges.len();
+    assert_eq!(matches(&h), 4);
+
+    h.click_control("find-case-button");
+    assert!(h.state().options.case);
+    assert_eq!(matches(&h), 3);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-query")))
+    );
+    h.click_control("find-words-button");
+    assert!(h.state().options.words);
+    assert_eq!(matches(&h), 2);
+
+    h.click_control("find-mode-button");
+    assert_eq!(h.state().mode, Some(Mode::Replace));
+    assert_eq!(h.state().query, "alpha");
+    h.focus("find-replacement");
+    h.text("other");
+    h.click_control("clear-replacement-button");
+    assert!(h.state().replacement.is_empty());
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-replacement")))
+    );
+
+    h.click_control("find-mode-button");
+    assert_eq!(h.state().mode, Some(Mode::Find));
+    assert_eq!(h.state().query, "alpha");
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-query")))
+    );
+    h.click_control("clear-query-button");
+    assert!(h.state().query.is_empty());
+    assert_eq!(matches(&h), 0);
+    h.click_control("find-close-button");
+    assert!(h.state().mode.is_none());
+    assert_eq!(h.source(), source);
+    // Вне поля поиска логическое владение вводом принадлежит Surface.
+    // egui может удалить временный ID фокуса после завершения кадра.
+    assert!(!h.context.memory(|mem| {
+        mem.has_focus(h.widget().with("find-query"))
+            || mem.has_focus(h.widget().with("find-replacement"))
+    }));
+    h.text("!");
+    assert_ne!(h.source(), source);
+    assert_eq!(h.source().matches('!').count(), 1);
+    h.key(KeyboardKey::Z, CTRL);
+    assert_eq!(h.source(), source);
+}
+
+#[test]
+fn keyboard_option_focus_never_routes_tab_or_space_to_document() {
+    let source = "alpha ALPHA alphabet alpha";
+    let mut h = Harness::new(source, true);
+    h.key(KeyboardKey::F, CTRL);
+    h.text("alpha");
+    h.key(KeyboardKey::Tab, Modifiers::NONE);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-case-button")))
+    );
+    h.key(KeyboardKey::Space, Modifiers::NONE);
+    assert!(h.state().options.case);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-case-button")))
+    );
+    h.key(KeyboardKey::Tab, Modifiers::NONE);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-words-button")))
+    );
+    h.key(KeyboardKey::Space, Modifiers::NONE);
+    assert!(h.state().options.words);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-words-button")))
+    );
+    h.key(KeyboardKey::Tab, Modifiers::SHIFT);
+    assert!(
+        h.context
+            .memory(|mem| mem.has_focus(h.widget().with("find-case-button")))
+    );
+    assert_eq!(h.source(), source);
+    assert_eq!(h.state().query, "alpha");
 }
 
 #[test]

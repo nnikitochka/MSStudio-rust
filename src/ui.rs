@@ -1049,6 +1049,16 @@ pub(crate) fn workbench_frames_for_test(
     state: Presentation,
     frames: impl IntoIterator<Item = Vec<eframe::egui::Event>>,
 ) -> (Presentation, eframe::egui::FullOutput) {
+    workbench_resolved_frames_for_test(state, frames, |_, _, events| events)
+}
+
+/// Разрешает координаты событий по реально отрисованным виджетам предыдущего кадра.
+#[cfg(test)]
+pub(crate) fn workbench_resolved_frames_for_test<T>(
+    state: Presentation,
+    frames: impl IntoIterator<Item = T>,
+    mut resolve: impl FnMut(&Context, Option<eframe::egui::Id>, T) -> Vec<eframe::egui::Event>,
+) -> (Presentation, eframe::egui::FullOutput) {
     let context = Context::default();
     let mut studio = Studio::with_state(
         &context,
@@ -1060,7 +1070,15 @@ pub(crate) fn workbench_frames_for_test(
         ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
     );
     let mut output = eframe::egui::FullOutput::default();
-    for events in frames {
+    for frame in frames {
+        let owner = studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .as_ref()
+            .map(|doc| editor::surface::widget_id(doc.epoch, doc.id, doc.generation));
+        let events = resolve(&context, owner, frame);
         output.drop_without_applying_deltas();
         output = context.run_ui(
             eframe::egui::RawInput {

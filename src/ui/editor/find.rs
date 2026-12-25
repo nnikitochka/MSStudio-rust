@@ -1,4 +1,5 @@
 //! Полоса поиска в одном документе. Отдельна от проектного поиска.
+mod bar;
 mod paint;
 mod query;
 #[cfg(test)]
@@ -7,30 +8,25 @@ mod tests;
 use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
-    Align, Button, Context, Event, Frame as WidgetFrame, Id, ImeEvent, Key as KeyboardKey, Layout,
-    Rect, RichText, Stroke, TextEdit, Ui, pos2,
+    Context, Event, Id, ImeEvent, Key as KeyboardKey, Rect, Ui,
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
     util::IdTypeMap,
-    vec2,
 };
 
 use crate::{
     localization::{Key, Localization},
     presentation::EditorDocument,
-    theme::{Palette, metrics},
+    theme::Palette,
     workspace::{MAX_EDIT_BYTES, TextSource},
 };
 
-use super::{color, section, surface::widget_id};
+use super::surface::widget_id;
 
-use query::{Matches, Options, QUERY_LIMIT, REPLACEMENT_LIMIT};
+use query::{Matches, Options, QUERY_LIMIT};
 
 pub(super) use paint::mark_row;
 pub(super) use query::Edit;
-
-const ROW: f32 = 31.;
-const PAD: f32 = 6.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -81,6 +77,8 @@ struct State {
     current: Option<usize>,
     resume: Option<usize>,
     composing_field: Option<Id>,
+    field_width: Option<f32>,
+    splitter_start: Option<f32>,
 }
 
 #[derive(Default)]
@@ -237,6 +235,9 @@ struct Intent {
     move_back: Option<bool>,
     replace: Option<bool>,
     replacement_before_input: bool,
+    toggle_mode: bool,
+    focus: Option<Id>,
+    keep_focus: bool,
 }
 
 // Текстовые поля egui ведут собственную IME-композицию. Подтверждение
@@ -268,7 +269,23 @@ fn observe_ime(ui: &Ui, fields: [Id; 2], state: &mut State) -> bool {
     composing
 }
 
-fn keyboard(ui: &Ui, query: Id, replacement: Id, composing: bool) -> Intent {
+fn keyboard(ui: &Ui, widget: Id, query: Id, replacement: Id, composing: bool) -> Intent {
+    let tab = if !composing {
+        ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                Event::Key {
+                    key: KeyboardKey::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() || modifiers.shift_only() => Some(modifiers.shift),
+                _ => None,
+            })
+        })
+        .and_then(|backwards| bar::tab_target(ui.ctx(), widget, backwards))
+    } else {
+        None
+    };
     let query_focus = ui.memory(|mem| mem.has_focus(query));
     let replace_focus = ui.memory(|mem| mem.has_focus(replacement));
     let mut result = Intent::default();
@@ -294,6 +311,7 @@ fn keyboard(ui: &Ui, query: Id, replacement: Id, composing: bool) -> Intent {
             && !m.alt && !m.ctrl && !m.command
         {
             match key {
+                KeyboardKey::Tab if tab.is_some() => result.focus = tab,
                 KeyboardKey::Escape if m.is_none() && !composing => result.close = true,
                 KeyboardKey::F3 => result.move_back = Some(m.shift),
                 KeyboardKey::Enter if query_focus && !composing => result.move_back = Some(m.shift),
@@ -340,52 +358,6 @@ fn status(state: &State, language: Localization) -> (String, bool) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn field(
-    ui: &mut Ui,
-    rect: Rect,
-    id: Id,
-    value: &mut String,
-    hint: &str,
-    limit: usize,
-    theme: &Palette,
-    error: bool,
-) -> eframe::egui::Response {
-    let background = if error {
-        theme.editor.find_error
-    } else {
-        theme.editor.find_field
-    };
-    let frame = WidgetFrame::new()
-        .inner_margin(eframe::egui::Margin::symmetric(6, 3))
-        .corner_radius(5)
-        .fill(color(background))
-        .stroke(Stroke::new(
-            1.,
-            color(if ui.memory(|mem| mem.has_focus(id)) {
-                theme.accent
-            } else {
-                theme.editor.find_border
-            }),
-        ));
-    ui.put(
-        rect,
-        TextEdit::singleline(value)
-            .id(id)
-            .hint_text(hint)
-            .char_limit(limit)
-            .return_key(None)
-            .event_filter(eframe::egui::EventFilter {
-                escape: true,
-                vertical_arrows: true,
-                horizontal_arrows: true,
-                tab: false,
-            })
-            .frame(frame)
-            .desired_width((rect.width() - 12.).max(1.)),
-    )
-}
-
 fn selection(ui: &Ui, id: Id, value: &str) {
     let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
@@ -393,137 +365,6 @@ fn selection(ui: &Ui, id: Id, value: &str) {
         CCursor::new(value.chars().count()),
     )));
     state.store(ui.ctx(), id);
-}
-
-fn controls(
-    ui: &mut Ui,
-    rect: Rect,
-    widget: Id,
-    state: &mut State,
-    language: Localization,
-    theme: &Palette,
-) -> Intent {
-    let mut bar = section(
-        ui,
-        widget.with("find-bar"),
-        rect,
-        Layout::left_to_right(Align::Center),
-    );
-    let y = rect.top();
-    let x = rect.left() + PAD;
-    let [query_id, replace_id] = [widget.with("find-query"), widget.with("find-replacement")];
-    let (caption, error) = status(state, language);
-    let status_width = 88.;
-    let right = rect.right() - PAD;
-    let input_end = (right - status_width - 5. * 26.).max(x + 24.);
-    let _ = field(
-        &mut bar,
-        Rect::from_min_max(pos2(x, y + 3.), pos2(input_end, y + ROW - 3.)),
-        query_id,
-        &mut state.query,
-        language.text(Key::EditorFindQuery),
-        QUERY_LIMIT,
-        theme,
-        error,
-    );
-    let button = |ui: &mut Ui, index, label, title, checked, enabled| {
-        let button_x = input_end + f32::from(index) * 26.;
-        let bounds = Rect::from_min_size(pos2(button_x + 2., y + 3.), vec2(24., ROW - 6.));
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.put(
-                bounds,
-                Button::new(RichText::new(label).size(metrics::BODY_SIZE))
-                    .wrap_mode(eframe::egui::TextWrapMode::Extend)
-                    .selected(checked),
-            )
-            .on_hover_text(language.text(title))
-        })
-        .inner
-        .clicked()
-    };
-    if button(
-        &mut bar,
-        0_u8,
-        "Aa",
-        Key::EditorFindCase,
-        state.options.case,
-        true,
-    ) {
-        state.options.case = !state.options.case;
-    }
-    if button(
-        &mut bar,
-        1,
-        "W",
-        Key::EditorFindWords,
-        state.options.words,
-        true,
-    ) {
-        state.options.words = !state.options.words;
-    }
-    let count = state
-        .snapshot
-        .as_ref()
-        .map_or(0, |snapshot| snapshot.matches.ranges.len());
-    let mut intent = Intent::default();
-    if button(&mut bar, 2, "↑", Key::EditorFindPrevious, false, count > 0) {
-        intent.move_back = Some(true);
-    }
-    if button(&mut bar, 3, "↓", Key::EditorFindNext, false, count > 0) {
-        intent.move_back = Some(false);
-    }
-    intent.close = button(&mut bar, 4, "×", Key::EditorFindClose, false, true);
-    let clip = Rect::from_min_max(pos2(input_end + 5. * 26., y), pos2(right, y + ROW));
-    bar.painter()
-        .with_clip_rect(clip.intersect(bar.clip_rect()))
-        .text(
-            pos2(clip.left() + 4., clip.center().y),
-            eframe::egui::Align2::LEFT_CENTER,
-            caption,
-            eframe::egui::FontId::proportional(metrics::BODY_SIZE),
-            color(if error { theme.danger } else { theme.muted }),
-        );
-    if state.mode == Some(Mode::Replace) {
-        let button_width = 124.;
-        let end = (right - 2. * button_width).max(x + 24.);
-        let y = y + ROW;
-        let _ = field(
-            &mut bar,
-            Rect::from_min_max(pos2(x, y + 3.), pos2(end, y + ROW - 3.)),
-            replace_id,
-            &mut state.replacement,
-            language.text(Key::EditorFindReplacement),
-            REPLACEMENT_LIMIT,
-            theme,
-            false,
-        );
-        let complete = state
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| !snapshot.matches.limited);
-        for (index, key, enabled) in [
-            (0., Key::EditorFindReplace, count > 0),
-            (1., Key::EditorFindReplaceAll, count > 0 && complete),
-        ] {
-            let at = end + index * button_width + 3.;
-            let bounds = Rect::from_min_size(pos2(at, y + 3.), vec2(button_width - 3., ROW - 6.));
-            if bar
-                .add_enabled_ui(enabled, |ui| {
-                    ui.put(bounds, Button::new(language.text(key)))
-                })
-                .inner
-                .clicked()
-            {
-                intent.replace = Some(index > 0.);
-            }
-        }
-    }
-    bar.painter().hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1., color(theme.editor.find_border)),
-    );
-    intent
 }
 
 pub(super) fn render(
@@ -608,39 +449,66 @@ pub(super) fn render(
     let body_captured = body_has_pointer || (doc.editor_buffer.is_some() && composing_document);
     let composing =
         enabled && !body_captured && observe_ime(ui, [query_id, replace_id], &mut state);
-    let previous_field = ui
-        .memory(|mem| mem.focused())
-        .filter(|id| *id == query_id || *id == replace_id);
+    let previous_field = bar::focused(ui.ctx(), widget);
     let keyboard = if enabled && !body_captured {
-        keyboard(ui, query_id, replace_id, composing)
+        keyboard(ui, widget, query_id, replace_id, composing)
     } else {
         Intent::default()
     };
+    if let Some(field) = keyboard.focus {
+        ui.memory_mut(|mem| {
+            mem.move_focus(eframe::egui::FocusDirection::None);
+            mem.request_focus(field);
+        });
+    }
     let before_input = keyboard
         .replacement_before_input
         .then(|| state.replacement.clone());
-    let bar_height = if state.mode == Some(Mode::Replace) {
-        2. * ROW
-    } else {
-        ROW
+    let mut draw = |ui: &mut Ui| {
+        bar::render(
+            ui,
+            body,
+            &mut state,
+            bar::Appearance {
+                widget,
+                language,
+                theme,
+                editable: doc.editable,
+                composing,
+            },
+        )
     };
-    let bar = body.with_max_y((body.top() + bar_height).min(body.bottom()));
-    let mut buttons = if body_captured {
+    let (bar, mut buttons) = if body_captured {
         // Пока документ владеет IME или перетаскиванием, поле поиска
         // не заимствует его события, в том числе Escape.
-        ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
-            controls(ui, bar, widget, &mut state, language, theme)
-        })
-        .inner
+        ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| draw(ui))
+            .inner
     } else {
-        controls(ui, bar, widget, &mut state, language, theme)
+        draw(ui)
     };
     if !enabled || body_captured {
         buttons = Intent::default();
-    } else if (buttons.move_back.is_some() || buttons.replace.is_some())
-        && let Some(previous_field) = previous_field
-    {
-        ui.memory_mut(|mem| mem.request_focus(previous_field));
+    } else {
+        if buttons.toggle_mode && doc.editable && !composing {
+            state.mode = Some(if state.mode == Some(Mode::Replace) {
+                Mode::Find
+            } else {
+                Mode::Replace
+            });
+            // При сворачивании замены фокус всегда остаётся в доступном поле.
+            state.splitter_start = None;
+            ui.ctx().request_repaint();
+        }
+        let next_focus = buttons
+            .focus
+            .or_else(|| buttons.toggle_mode.then_some(query_id))
+            .or_else(|| {
+                (buttons.move_back.is_some() || buttons.replace.is_some() || buttons.keep_focus)
+                    .then_some(previous_field.unwrap_or(query_id))
+            });
+        if let Some(field) = next_focus {
+            ui.memory_mut(|mem| mem.request_focus(field));
+        }
     }
     if keyboard.close || buttons.close {
         let jump = state.match_range();
@@ -649,6 +517,7 @@ pub(super) fn render(
         state.current = None;
         state.resume = None;
         state.composing_field = None;
+        state.splitter_start = None;
         // Egui may release a field on Esc before it has drawn this frame.
         // None of this frame's keyboard input belongs to the document yet.
         ui.input_mut(|input| {
@@ -720,8 +589,7 @@ pub(super) fn render(
         edit,
         rejected,
         select_jump: false,
-        field_focus: composing
-            || ui.memory(|mem| mem.has_focus(query_id) || mem.has_focus(replace_id)),
+        field_focus: composing || bar::focused(ui.ctx(), widget).is_some(),
     };
     if ui.is_enabled() {
         ui.ctx().data_mut(|data| data.insert_temp(id, state));

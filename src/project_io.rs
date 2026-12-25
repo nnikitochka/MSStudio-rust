@@ -1968,7 +1968,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn editor_find_replace_one_and_all_from_actual_toolbar() {
-        use eframe::egui::{Event, Key, Modifiers, PointerButton, pos2};
+        use eframe::egui::{Event, Key, Modifiers, PointerButton};
 
         let f = EditingFixture::for_file("config.yml", "\u{feff}value: old old old\r\n");
         let key = |key, modifiers| Event::Key {
@@ -1979,37 +1979,52 @@ mod tests {
             modifiers,
         };
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
-        let y = crate::theme::metrics::HEADER_HEIGHT
-            + crate::theme::metrics::ISLAND_INSET
-            + crate::theme::metrics::TAB_HEADER_HEIGHT
-            + 45.;
-        let mouse = |x, pressed| Event::PointerButton {
-            pos: pos2(x, y),
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let (state, output) = crate::ui::workbench_frames_for_test(
+        enum Frame {
+            Events(Vec<Event>),
+            Control(&'static str, Option<bool>),
+        }
+        use Frame::{Control, Events};
+        let (state, output) = crate::ui::workbench_resolved_frames_for_test(
             f.state,
             [
-                vec![],
-                vec![key(Key::R, ctrl), Event::Text("old".into())],
-                vec![],
-                vec![Event::PointerMoved(pos2(600., y))],
-                vec![mouse(600., true)],
-                vec![mouse(600., false)],
-                vec![Event::Text("new".into())],
-                vec![],
-                vec![key(Key::Enter, Modifiers::NONE)],
-                vec![],
-                vec![Event::PointerMoved(pos2(1080., y))],
-                vec![mouse(1080., true)],
-                vec![mouse(1080., false)],
-                vec![],
-                vec![key(Key::Escape, Modifiers::NONE)],
-                vec![],
-                vec![key(Key::Z, ctrl)],
+                Events(vec![]),
+                Events(vec![key(Key::R, ctrl), Event::Text("old".into())]),
+                Events(vec![]),
+                Control("find-replacement", None),
+                Control("find-replacement", Some(true)),
+                Control("find-replacement", Some(false)),
+                Events(vec![Event::Text("new".into())]),
+                Events(vec![]),
+                Events(vec![key(Key::Enter, Modifiers::NONE)]),
+                Events(vec![]),
+                Control("replace-all-button", None),
+                Control("replace-all-button", Some(true)),
+                Control("replace-all-button", Some(false)),
+                Events(vec![]),
+                Events(vec![key(Key::Escape, Modifiers::NONE)]),
+                Events(vec![]),
+                Events(vec![key(Key::Z, ctrl)]),
             ],
+            |context, owner, frame| match frame {
+                Events(events) => events,
+                Control(name, pressed) => {
+                    let pos = context
+                        .read_response(owner.unwrap().with(name))
+                        .unwrap()
+                        .rect
+                        .center();
+                    vec![if let Some(pressed) = pressed {
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }
+                    } else {
+                        Event::PointerMoved(pos)
+                    }]
+                }
+            },
         );
         output.drop_without_applying_deltas();
         assert_eq!(
