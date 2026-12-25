@@ -289,6 +289,42 @@ impl Presentation {
             ..Self::new(localization)
         }
     }
+    pub(crate) fn terminal_directory(&self) -> msstudio::terminal::Directory {
+        use msstudio::terminal::Directory;
+        let Some(root) = self.workspace.active_root() else {
+            return Directory::Home;
+        };
+        if self
+            .workspace
+            .root_health(root)
+            .is_none_or(|health| health.unavailable())
+        {
+            return Directory::Unavailable;
+        }
+        match (
+            self.workspace.project_id(),
+            self.workspace.root_binding(root),
+        ) {
+            (Some(project), Some(binding)) => Directory::Assembly {
+                project,
+                binding: binding.clone(),
+            },
+            _ => Directory::Unavailable,
+        }
+    }
+
+    pub(crate) fn terminal_visible(&self) -> bool {
+        self.panel_visible(PanelId::Terminal)
+    }
+    pub(crate) fn terminal_focus(&self) -> bool {
+        self.terminal_visible()
+            && self.focus == FocusTarget::Panel(PanelId::Terminal)
+            && !self.project_is_modal()
+            && self.search.is_none()
+            && self.switcher.is_none()
+            && !self.show_menu
+    }
+
     pub(crate) fn model(&self) -> WorkbenchModel {
         WorkbenchModel::from_state(self)
     }

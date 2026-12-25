@@ -1,0 +1,552 @@
+//! Одна локальная сессия терминала. PTY и ANSI-автомат живут вне GUI;
+//! из сетки считывается только видимая область, а не история вывода.
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+use crate::projects::{ProjectError, ProjectId, ProjectRepository, RootBinding};
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Scroll},
+    index::{Column, Point, Side},
+    selection::{Selection, SelectionType},
+    term::{Config, Osc52, TermMode, viewport_to_point},
+};
+
+mod screen;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
+pub use alacritty_terminal::{
+    term::{TermMode as Mode, cell::Flags},
+    vte::ansi::{CursorShape as Shape, Rgb as RGB},
+};
+pub use screen::{CellView, CursorView, Screen, TerminalPalette};
+
+pub const HISTORY: usize = 3_000;
+pub const MAX_COLS: u16 = 300;
+pub const MAX_ROWS: u16 = 120;
+pub const MAX_INPUT: usize = 64 * 1024;
+const QUEUE_LIMIT: usize = 256 * 1024;
+const COMMAND_LIMIT: usize = 256;
+
+/// The engine grows history storage in 1000-row chunks; once the configured
+/// history is saturated, no further reserve is needed for normal scrolling.
+/// Preserve all logical rows, cursor, selection and capacity limit. Do not
+/// shrink on every output or while the alternate screen is active.
+#[derive(Default)]
+struct HistoryReserve {
+    trimmed: bool,
+}
+impl HistoryReserve {
+    fn resized(&mut self) {
+        self.trimmed = false;
+    }
+    fn trim_full<T: EventListener>(&mut self, term: &mut Term<T>) {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        if term.grid().history_size() < HISTORY {
+            self.trimmed = false;
+        } else if !self.trimmed {
+            term.grid_mut().truncate();
+            self.trimmed = true;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Directory {
+    Home,
+    Assembly {
+        project: ProjectId,
+        binding: RootBinding,
+    },
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    Directory,
+    Shell,
+    Pty,
+    Platform,
+    Worker,
+    OutputLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Status {
+    Starting,
+    Running {
+        shell: Arc<str>,
+        directory: Arc<PathBuf>,
+    },
+    Closing,
+    Exited(Option<i32>),
+    Failed(Failure),
+}
+impl Status {
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Starting | Self::Running { .. } | Self::Closing)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Size {
+    pub columns: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+impl Size {
+    pub fn new(columns: u16, rows: u16, cell_width: u16, cell_height: u16) -> Self {
+        Self {
+            columns: columns.clamp(2, MAX_COLS),
+            rows: rows.clamp(1, MAX_ROWS),
+            cell_width: cell_width.max(1),
+            cell_height: cell_height.max(1),
+        }
+    }
+    fn window(self) -> WindowSize {
+        WindowSize {
+            num_lines: self.rows,
+            num_cols: self.columns,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
+        }
+    }
+}
+impl Default for Size {
+    fn default() -> Self {
+        Self::new(80, 24, 8, 19)
+    }
+}
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.columns as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CellPosition {
+    pub row: usize,
+    pub column: usize,
+    pub right_half: bool,
+}
+
+pub enum Input {
+    Bytes(Vec<u8>),
+    Paste(String),
+}
+impl Input {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            Self::Paste(s) => s.len() + 16,
+        }
+    }
+    fn encode(self, mode: TermMode) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Paste(text) => {
+                // Не разрешаем буферу вставки внедрять завершение bracketed paste
+                // или другие управляющие команды. CR/LF и табуляция — обычный текст.
+                let mut bytes = Vec::with_capacity(text.len() + 16);
+                let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+                if bracketed {
+                    bytes.extend_from_slice(b"\x1b[200~");
+                }
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            bytes.push(if bracketed { b'\n' } else { b'\r' });
+                        }
+                        '\n' => bytes.push(if bracketed { b'\n' } else { b'\r' }),
+                        '\t' => bytes.push(b'\t'),
+                        c if !c.is_control() => {
+                            let mut utf8 = [0; 4];
+                            bytes.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+                if bracketed {
+                    bytes.extend_from_slice(b"\x1b[201~");
+                }
+                bytes
+            }
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum ViewOp {
+    Scroll(i32),
+    Bottom,
+    Select(CellPosition, bool),
+}
+impl ViewOp {
+    fn apply(self, term: &mut Term<Listener>) {
+        match self {
+            Self::Scroll(delta) => term.scroll_display(Scroll::Delta(delta)),
+            Self::Bottom => {
+                term.scroll_display(Scroll::Bottom);
+                term.selection = None;
+            }
+            Self::Select(pos, start) => {
+                let point = viewport_to_point(
+                    term.grid().display_offset(),
+                    Point::new(
+                        pos.row.min(term.screen_lines() - 1),
+                        Column(pos.column.min(term.columns() - 1)),
+                    ),
+                );
+                let side = if pos.right_half {
+                    Side::Right
+                } else {
+                    Side::Left
+                };
+                if start {
+                    term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                } else if let Some(selection) = &mut term.selection {
+                    selection.update(point, side);
+                }
+            }
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum SelectionText {
+    Empty,
+    Busy,
+    TooLarge,
+    Text(String),
+}
+#[derive(Default)]
+struct Queue {
+    view: VecDeque<ViewOp>,
+    input: VecDeque<Input>,
+    bytes: usize,
+    resize: Option<Size>,
+    stop: bool,
+}
+impl Queue {
+    fn push(&mut self, input: Input) -> bool {
+        let len = input.len();
+        if len == 0 {
+            return true;
+        }
+        if self.stop
+            || len > MAX_INPUT
+            || self.bytes + len > QUEUE_LIMIT
+            || self.input.len() >= COMMAND_LIMIT
+        {
+            return false;
+        }
+        self.bytes += len;
+        self.input.push_back(input);
+        true
+    }
+    fn pop(&mut self) -> Option<Input> {
+        let value = self.input.pop_front()?;
+        self.bytes -= value.len();
+        Some(value)
+    }
+}
+
+type ColorReply = (usize, Arc<dyn Fn(RGB) -> String + Send + Sync>);
+struct Mailbox {
+    queue: Mutex<Queue>,
+    colors: Mutex<Vec<ColorReply>>,
+    status: Mutex<Status>,
+    size: Mutex<Size>,
+    palette: TerminalPalette,
+    visible: AtomicBool,
+    dirty: AtomicBool,
+    overflow: AtomicBool,
+    view_pending: AtomicBool,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+impl Mailbox {
+    fn changed(&self) {
+        let was_dirty = self.dirty.swap(true, Ordering::AcqRel);
+        if !was_dirty && self.visible.load(Ordering::Acquire) {
+            (self.wake)();
+        }
+    }
+    fn status(&self, status: Status) {
+        *self.status.lock().unwrap() = status;
+        self.dirty.store(true, Ordering::Release);
+        (self.wake)();
+    }
+    fn reply(&self, text: String) {
+        if !self
+            .queue
+            .lock()
+            .unwrap()
+            .push(Input::Bytes(text.into_bytes()))
+        {
+            self.overflow.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Listener(Arc<Mailbox>);
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Wakeup | Event::CursorBlinkingChange | Event::MouseCursorDirty => {
+                self.0.changed()
+            }
+            Event::PtyWrite(text) => self.0.reply(text),
+            Event::TextAreaSizeRequest(format) => {
+                self.0.reply(format(self.0.size.lock().unwrap().window()))
+            }
+            Event::ColorRequest(index, format) => {
+                let mut colors = self.0.colors.lock().unwrap();
+                if colors.len() < 64 {
+                    colors.push((index, format));
+                }
+            }
+            // OSC52 программно отключён также в Config. Никогда не передаём
+            // PTY доступ к clipboard/гиперссылкам/командам приложения.
+            _ => {}
+        }
+    }
+}
+struct Shared {
+    term: Mutex<Term<Listener>>,
+    mail: Arc<Mailbox>,
+}
+impl Shared {
+    fn new(
+        size: Size,
+        palette: TerminalPalette,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let mail = Arc::new(Mailbox {
+            queue: Default::default(),
+            colors: Default::default(),
+            status: Mutex::new(Status::Starting),
+            size: Mutex::new(size),
+            palette,
+            visible: AtomicBool::new(true),
+            dirty: AtomicBool::new(true),
+            overflow: AtomicBool::new(false),
+            view_pending: AtomicBool::new(false),
+            wake: Box::new(wake),
+        });
+        let config = Config {
+            scrolling_history: HISTORY,
+            compact_history: true,
+            osc52: Osc52::Disabled,
+            kitty_keyboard: false,
+            ..Default::default()
+        };
+        Arc::new(Self {
+            term: Mutex::new(Term::new(config, &size, Listener(mail.clone()))),
+            mail,
+        })
+    }
+}
+
+pub struct Session {
+    shared: Arc<Shared>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signal: Option<std::os::unix::net::UnixStream>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Session {
+    pub fn start(
+        directory: Directory,
+        repository: Result<ProjectRepository, ProjectError>,
+        size: Size,
+        palette: TerminalPalette,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Shared::new(size, palette, wake);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let (signal, worker) = match unix::start(shared.clone(), directory, repository) {
+                Ok((signal, worker)) => (Some(signal), Some(worker)),
+                Err(_) => {
+                    shared.mail.status(Status::Failed(Failure::Worker));
+                    (None, None)
+                }
+            };
+            Self {
+                shared,
+                signal,
+                worker,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (directory, repository);
+            shared.mail.status(Status::Failed(Failure::Platform));
+            Self {
+                shared,
+                worker: None,
+            }
+        }
+    }
+    pub fn status(&self) -> Status {
+        self.shared.mail.status.lock().unwrap().clone()
+    }
+    pub fn visible(&self, visible: bool) {
+        let before = self.shared.mail.visible.swap(visible, Ordering::AcqRel);
+        if visible && !before {
+            self.shared.mail.dirty.store(true, Ordering::Release);
+            (self.shared.mail.wake)();
+        }
+    }
+    fn notify(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(mut signal) = self.signal.as_ref() {
+            use std::io::Write;
+            let _ = signal.write(&[1]);
+        }
+    }
+    pub fn input(&self, input: Input) -> bool {
+        if !matches!(self.status(), Status::Running { .. }) {
+            return false;
+        }
+        let accepted = self.shared.mail.queue.lock().unwrap().push(input);
+        if accepted {
+            self.notify();
+        } else {
+            self.shared.mail.overflow.store(true, Ordering::Release);
+            self.shared.mail.changed();
+        }
+        accepted
+    }
+    pub fn take_overflow(&self) -> bool {
+        self.shared.mail.overflow.swap(false, Ordering::AcqRel)
+    }
+    pub fn resize(&self, size: Size) {
+        let current = *self.shared.mail.size.lock().unwrap();
+        let mut queue = self.shared.mail.queue.lock().unwrap();
+        if queue.resize.unwrap_or(current) != size {
+            queue.resize = Some(size);
+            drop(queue);
+            self.notify();
+        }
+    }
+    /// Если worker разбирает очередную порцию вывода, UI не ждёт mutex:
+    /// оставляет последний viewport и запрашивает следующий кадр лишь при работе.
+    pub fn screen(&self, force: bool) -> Option<Screen> {
+        if !force && !self.shared.mail.dirty.load(Ordering::Acquire) {
+            return None;
+        }
+        let term = self.shared.term.try_lock().ok()?;
+        self.shared.mail.dirty.store(false, Ordering::Release);
+        Some(screen::snapshot(&term, &self.shared.mail.palette))
+    }
+    pub fn dirty(&self) -> bool {
+        self.shared.mail.dirty.load(Ordering::Acquire)
+    }
+    fn view(&self, op: ViewOp) {
+        if self.status().live() {
+            let mut queue = self.shared.mail.queue.lock().unwrap();
+            let room = queue.view.len() < 64;
+            self.shared.mail.view_pending.store(true, Ordering::Release);
+            match (queue.view.back_mut(), op) {
+                (Some(ViewOp::Scroll(old)), ViewOp::Scroll(new)) => *old = old.saturating_add(new),
+                (Some(ViewOp::Select(old, false)), ViewOp::Select(new, false)) => *old = new,
+                _ if room => queue.view.push_back(op),
+                _ => {
+                    self.shared.mail.overflow.store(true, Ordering::Release);
+                }
+            }
+            drop(queue);
+            self.notify();
+        } else if let Ok(mut term) = self.shared.term.try_lock() {
+            self.shared.mail.queue.lock().unwrap().view.clear();
+            self.shared
+                .mail
+                .view_pending
+                .store(false, Ordering::Release);
+            op.apply(&mut term);
+            self.shared.mail.changed();
+        }
+    }
+    pub fn scroll(&self, delta: i32) {
+        self.view(ViewOp::Scroll(delta));
+    }
+    pub fn bottom(&self) {
+        self.view(ViewOp::Bottom);
+    }
+    pub fn select(&self, pos: CellPosition, start: bool) {
+        self.view(ViewOp::Select(pos, start));
+    }
+    pub fn selection(&self) -> SelectionText {
+        let Ok(term) = self.shared.term.try_lock() else {
+            return SelectionText::Busy;
+        };
+        if self.shared.mail.view_pending.load(Ordering::Acquire) {
+            return SelectionText::Busy;
+        }
+        match term.selection_to_string() {
+            Some(text) if text.len() > MAX_INPUT => SelectionText::TooLarge,
+            Some(text) if !text.is_empty() => SelectionText::Text(text),
+            _ => SelectionText::Empty,
+        }
+    }
+    pub fn stop(&self) {
+        let mut status = self.shared.mail.status.lock().unwrap();
+        if status.live() && *status != Status::Closing {
+            *status = Status::Closing;
+            drop(status);
+            self.shared.mail.queue.lock().unwrap().stop = true;
+            (self.shared.mail.wake)();
+            self.notify();
+        }
+    }
+    pub fn finished(&mut self) -> bool {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+            && self.worker.take().unwrap().join().is_err()
+        {
+            self.shared.mail.status(Status::Failed(Failure::Worker));
+        }
+        self.worker.is_none()
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+        // Нормальное закрытие в UI асинхронно дожидается worker. При teardown
+        // также даём owned child время завершиться и быть reap, без вечного join.
+        if let Some(worker) = self.worker.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !worker.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
