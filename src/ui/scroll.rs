@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use crate::theme::{ISLAND_DARK, metrics};
 
+pub(super) mod hover;
 pub(super) mod tabs;
 
 /// ScrollArea берёт цвета из общего набора виджетов. Меняем их только на

@@ -40,6 +40,7 @@ pub(crate) struct Palette {
     pub scroll_thumb: u32,
     pub scroll_thumb_hover: u32,
     pub scroll_track_hover: u32,
+    pub scroll_thumb_border_hover: u32,
     pub tab_scroll_thumb: u32,
     pub tab_scroll_thumb_hover: u32,
     #[cfg(test)]
@@ -166,6 +167,7 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     scroll_thumb: 0x80808059,
     scroll_thumb_hover: 0x8080808c,
     scroll_track_hover: 0x8080801a,
+    scroll_thumb_border_hover: 0x2626268c,
     tab_scroll_thumb: 0x434344ff,
     tab_scroll_thumb_hover: 0x535455ff,
     #[cfg(test)]
@@ -294,6 +296,9 @@ pub(crate) mod metrics {
     // Бегунок MacScrollBarUI: 7 px заливки, без учёта едва видимого контура.
     pub const SCROLLBAR_WIDTH: f32 = 7.;
     pub const SCROLLBAR_EDGE_INSET: f32 = 2.;
+    // MacScrollBarUI (Overlay, Linux Islands): full component and painted track.
+    pub const TERMINAL_SCROLLBAR_HIT_WIDTH: f32 = 14.;
+    pub const TERMINAL_SCROLLBAR_TRACK_WIDTH: f32 = 11.;
     // JBTabsImpl: полоса 5 px, нижний отступ бегунка 2 px до наведения.
     pub const TAB_SCROLLBAR_TOP_INSET: i8 = 1;
     pub const TAB_SCROLLBAR_IDLE_WIDTH: f32 = 3.;

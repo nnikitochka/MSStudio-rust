@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 mod input;
+mod scrollbar;
 mod servers;
 mod tabs;
 pub(super) use servers::RunSlot;
@@ -99,6 +100,7 @@ pub(super) struct Pane {
     notice: Cell<Option<Key>>,
     keys: RefCell<KeyState>,
     drag: Cell<Option<MouseDrag>>,
+    scrollbar: RefCell<scrollbar::State>,
     pub confirm: Option<Close>,
     pub closing_window: bool,
     clipboard: RefCell<Option<egui_winit::clipboard::Clipboard>>,
@@ -138,6 +140,9 @@ impl Pane {
 
     pub fn visible(&self, visible: bool) {
         self.panel_visible.set(visible);
+        if !visible {
+            self.scrollbar.borrow_mut().cancel();
+        }
         let active = self.sessions.active_id();
         for tab in self.sessions.tabs() {
             tab.value
@@ -152,6 +157,7 @@ impl Pane {
         let mods = ctx.input(|i| i.modifiers);
         self.keys.get_mut().reset(mods);
         self.drag.set(None);
+        self.scrollbar.get_mut().cancel();
         self.screen.get_mut().take();
         self.grid.set(None);
         self.request.set(None);
@@ -543,9 +549,13 @@ impl Pane {
         actions: &mut Vec<crate::presentation::Action>,
     ) {
         let owner = model.input_owner && !self.changes_owner();
-        let body = body.shrink(5.);
+        let track = scrollbar::track(body);
+        // Стабильный gutter: появление истории не меняет размеры PTY и не
+        // запускает reflow. Ни текстовые ячейки, ни их hit-test не лежат под ним.
+        let body = body.shrink(5.).with_max_x(track.left());
         if !body.is_positive() {
             self.grid.set(None);
+            self.scrollbar.borrow_mut().cancel();
             return;
         }
         let font = FontId::monospace(metrics::BODY_SIZE);
@@ -589,6 +599,7 @@ impl Pane {
             actions.push(model.focus_action);
         }
         let Some(session) = self.session() else {
+            self.scrollbar.borrow_mut().cancel();
             ui.painter().text(
                 body.left_top(),
                 Align2::LEFT_TOP,
@@ -611,6 +622,7 @@ impl Pane {
             }
         }
         let Some(screen) = cache.as_ref() else {
+            self.scrollbar.borrow_mut().cancel();
             return;
         };
         // An inactive tab may have exited at its previous dimensions. Keep
@@ -696,7 +708,29 @@ impl Pane {
                 );
             }
         }
-        if ui.is_enabled()
+        // Область scrollbar не принадлежит response сетки. Старый захват
+        // выделения/SGR сохраняет право на release, новый захват полосы не
+        // передаёт события в терминальную мышь даже при выходе за её границы.
+        ui.painter().rect_filled(track, 0., rgb(screen.background));
+        let scrollbar_view = scrollbar::View {
+            track,
+            tab: self.sessions.active_id().expect("active session"),
+            screen,
+            palette,
+            interactive: ui.is_enabled()
+                && !self.changes_owner()
+                && ui.ctx().input(|i| i.focused)
+                && !egui::Popup::is_any_open(ui.ctx())
+                && self.drag.get().is_none(),
+            active: model.input_owner,
+            cell_height: grid.cell.y,
+        };
+        let scrollbar_claimed = self
+            .scrollbar
+            .borrow_mut()
+            .draw(ui, scrollbar_view, |action| session.scrollback(action));
+        if !scrollbar_claimed
+            && ui.is_enabled()
             && owner
             && ui.ctx().input(|i| i.focused)
             && !egui::Popup::is_any_open(ui.ctx())
@@ -719,7 +753,8 @@ impl Pane {
         {
             self.send(data);
         }
-        if ui.is_enabled()
+        if !scrollbar_claimed
+            && ui.is_enabled()
             && owner
             && (!self.active_running() || !screen.mode.intersects(Mode::MOUSE_MODE))
         {
@@ -801,7 +836,13 @@ impl Pane {
     pub fn keyboard(&self, ctx: &Context, owner: bool, ambiguous: bool) {
         let mode = self.mode();
         let mut state = self.keys.borrow_mut();
-        let owned = owner && ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
+        let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
+        let owned = owner && focused;
+        if !focused {
+            self.scrollbar.borrow_mut().cancel();
+        } else if !owner {
+            self.scrollbar.borrow_mut().lose_owner();
+        }
         let running = self.active_running();
         let report_focus = owned && running && mode.contains(Mode::FOCUS_IN_OUT);
         if report_focus != state.focus_reported {
