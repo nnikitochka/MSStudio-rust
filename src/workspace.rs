@@ -394,18 +394,19 @@ impl PreviewText {
         self.metadata.syntax_format
     }
 
-    /// Не обращается к парсерам. Каждый последовательный ввод переносит
-    /// диапазоны с предыдущего снимка, включая уже временную подсветку.
+    /// Переносим только визуальные диапазоны, не выполняя парсер.
+    fn projected_analysis(&self, text: &str) -> Option<AnalysisSnapshot> {
+        self.highlight_analysis()
+            .and_then(|analysis| analysis.project_highlights(&self.text, text))
+            .map(|analysis| AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, text, false)))
+    }
+
+    /// Фикстура ожидающего анализа использует тот же перенос, что и буфер.
     #[cfg(test)]
-    pub(crate) fn edited(&self, text: Arc<str>) -> Self {
+    pub(crate) fn projected_for_test(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
-        document.metadata.analysis = self
-            .highlight_analysis()
-            .and_then(|analysis| analysis.project_highlights(&self.text, &document.text))
-            .map(|analysis| {
-                AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, &document.text, false))
-            });
+        document.metadata.analysis = self.projected_analysis(&document.text);
         document
     }
 
@@ -415,13 +416,6 @@ impl PreviewText {
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => &snapshot.links,
             None => &[],
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drop_projection(&mut self) {
-        if matches!(self.metadata.analysis, Some(AnalysisSnapshot::Projected(_))) {
-            self.metadata.analysis = None;
         }
     }
 
@@ -1127,11 +1121,12 @@ mod tests {
         let source = "# https://пример.рф/путь\nurl: \"https://example.test/value\"\n";
         let document = PreviewText::for_path(source.into(), std::path::Path::new("config.yml"));
         let changed = "x https://пример.рф/путь\nurl: \"https://example.test/value\"\n";
-        let mut pending = document.edited(changed.into());
+        let mut pending = document.projected_for_test(changed.into());
         assert!(pending.analysis().is_none());
         assert_eq!(pending.links().len(), 1);
         assert!(pending.bytes() > PreviewText::new(changed.into()).bytes());
-        pending.drop_projection();
+        // Имитируем отказ бюджета в сохранении временных диапазонов.
+        pending.metadata.analysis = None;
         assert!(pending.links().is_empty());
         let exact = PreviewText::for_path(changed.into(), std::path::Path::new("config.yml"));
         assert!(exact.links().is_empty());

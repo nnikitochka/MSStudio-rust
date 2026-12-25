@@ -1,7 +1,7 @@
 //! Геометрия и такт каретки Islands Dark; положение приходит из видимой геометрии документа.
 use std::time::Duration;
 
-use eframe::egui::{Color32, Event, Id, Pos2, Rect, Shape, Ui, pos2, text::CCursor, vec2};
+use eframe::egui::{Color32, Event, Id, Pos2, Rect, Shape, Ui, pos2, vec2};
 
 use crate::theme::metrics;
 
@@ -12,7 +12,7 @@ const HALF_PERIOD: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy)]
 struct Blink {
     widget: Id,
-    cursor: CCursor,
+    byte: usize,
     frame: u64,
     activity: f64,
 }
@@ -21,7 +21,7 @@ impl Blink {
     fn observe(
         previous: Option<Self>,
         widget: Id,
-        cursor: CCursor,
+        byte: usize,
         frame: u64,
         now: f64,
         activity: bool,
@@ -30,14 +30,14 @@ impl Blink {
             .filter(|old| {
                 !activity
                     && old.widget == widget
-                    && old.cursor == cursor
+                    && old.byte == byte
                     && frame.saturating_sub(old.frame) <= 1
                     && old.activity <= now
             })
             .map_or(now, |old| old.activity);
         Self {
             widget,
-            cursor,
+            byte,
             frame,
             activity,
         }
@@ -65,30 +65,7 @@ pub(super) fn paint_virtual(
     restart: bool,
     color: Color32,
 ) {
-    paint_geometry(
-        ui,
-        widget.with("virtual-caret"),
-        Some(Geometry {
-            // Здесь CCursor используется только как ключ такта: этот
-            // индекс не передаётся галлее или документу.
-            cursor: CCursor::new(byte),
-            anchor: rect.min,
-            left,
-            clip,
-        }),
-        restart,
-        color,
-    );
-}
-
-struct Geometry {
-    cursor: CCursor,
-    anchor: Pos2,
-    left: f32,
-    clip: Rect,
-}
-
-fn paint_geometry(ui: &Ui, widget: Id, geometry: Option<Geometry>, restart: bool, color: Color32) {
+    let widget = widget.with("virtual-caret");
     // Только одна текущая каретка на рабочую область. Возвращение после
     // изображения или неотрисованной вкладки начинает новый видимый такт.
     let state_id = Id::unique("config-editor-caret");
@@ -99,16 +76,16 @@ fn paint_geometry(ui: &Ui, widget: Id, geometry: Option<Geometry>, restart: bool
             input.events.contains(&Event::WindowFocused(true)),
         )
     });
-    let Some(geometry) = geometry.filter(|_| focused) else {
+    if !focused {
         ui.ctx().data_mut(|data| data.remove::<Blink>(state_id));
         return;
-    };
+    }
     let frame = ui.ctx().cumulative_frame_nr();
     let blink = ui.ctx().data_mut(|data| {
         let blink = Blink::observe(
             data.get_temp(state_id),
             widget,
-            geometry.cursor,
+            byte,
             frame,
             now,
             restart || gained_focus,
@@ -117,8 +94,8 @@ fn paint_geometry(ui: &Ui, widget: Id, geometry: Option<Geometry>, restart: bool
         blink
     });
 
-    let bar = bar_rect(geometry.anchor, geometry.left, ui.pixels_per_point());
-    let painter = ui.painter_at(geometry.clip);
+    let bar = bar_rect(rect.min, left, ui.pixels_per_point());
+    let painter = ui.painter_at(clip);
     if painter.clip_rect().intersects(bar) {
         let (visible, delay) = blink.phase(now);
         if visible {
@@ -170,7 +147,7 @@ mod tests {
 
     #[test]
     fn one_half_second_per_phase_without_drift() {
-        let state = Blink::observe(None, Id::NULL, CCursor::new(0), 1, 10., false);
+        let state = Blink::observe(None, Id::NULL, 0, 1, 10., false);
         assert_eq!(state.phase(10.), (true, HALF_PERIOD));
         assert_eq!(state.phase(10.25), (true, Duration::from_millis(250)));
         assert_eq!(state.phase(10.5), (false, HALF_PERIOD));
@@ -181,8 +158,8 @@ mod tests {
     #[test]
     fn movement_tab_change_or_missed_frame_restore_full_visible_phase() {
         let id = Id::unique("editor");
-        let state = Blink::observe(None, id, CCursor::new(0), 1, 10., false);
-        let same = Blink::observe(Some(state), id, CCursor::new(0), 2, 10.75, false);
+        let state = Blink::observe(None, id, 0, 1, 10., false);
+        let same = Blink::observe(Some(state), id, 0, 2, 10.75, false);
         assert!(!same.phase(10.75).0);
         for (next_id, index, frame, restart) in [
             (id, 1, 2, false),
@@ -190,14 +167,7 @@ mod tests {
             (id, 0, 3, false),
             (id, 0, 2, true),
         ] {
-            let next = Blink::observe(
-                Some(state),
-                next_id,
-                CCursor::new(index),
-                frame,
-                10.75,
-                restart,
-            );
+            let next = Blink::observe(Some(state), next_id, index, frame, 10.75, restart);
             assert_eq!(next.phase(10.75), (true, HALF_PERIOD));
         }
     }

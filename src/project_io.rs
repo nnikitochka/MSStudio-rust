@@ -1166,7 +1166,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_shared_command_and_undo_preserve_exact_bom_crlf_on_disk() {
+    fn editor_shared_command_and_undo_preserve_exact_bom_crlf_on_disk() {
         use crate::presentation::{EditorInput as E, EditorOperation as Op};
         use msstudio::editor_engine::Selection;
         let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
@@ -1250,7 +1250,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_text_drop_and_single_undo_preserve_disk_bom_crlf() {
+    fn editor_text_drop_and_single_undo_preserve_disk_bom_crlf() {
         use crate::presentation::EditorInput as E;
         use msstudio::editor_engine::Selection;
         let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_editor_preserves_order_bom_crlf_and_late_record() {
+    fn editor_preserves_order_bom_crlf_and_late_record() {
         use crate::presentation::{EditorInput as E, EditorMove};
         let original = "\u{feff}value: old\r\nlater: 42\r\n";
         let mut f = EditingFixture::for_file("config.yml", original);
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_editor_blocks_invalid_input_and_preserves_external_changes() {
+    fn editor_blocks_invalid_input_and_preserves_external_changes() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
         let now = std::time::Instant::now();
@@ -1468,7 +1468,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_large_raw_input_is_rejected_before_normalization_or_history() {
+    fn editor_large_raw_input_is_rejected_before_normalization_or_history() {
         use crate::presentation::EditorInput as E;
         use msstudio::editor_engine::EditError;
         let mut f = EditingFixture::new();
@@ -1535,7 +1535,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_same_frame_tab_shortcut_cannot_edit_either_file() {
+    fn editor_same_frame_tab_shortcut_cannot_edit_either_file() {
         use eframe::egui::{Event, Key, Modifiers};
 
         let mut f = EditingFixture::new();
@@ -1617,7 +1617,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_keyboard_edits_are_shaped_in_the_input_frame_once() {
+    fn editor_keyboard_edits_are_shaped_in_the_input_frame_once() {
         use eframe::egui::{Event, Key, Modifiers, Shape};
 
         let f = EditingFixture::new();
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_find_routes_same_frame_query_and_restores_selected_result() {
+    fn editor_find_routes_same_frame_query_and_restores_selected_result() {
         use eframe::egui::{Event, Key, Modifiers};
         let f = EditingFixture::for_file("config.yml", "\u{feff}value: old old\r\n");
         let key = |key, modifiers| Event::Key {
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_find_replace_one_and_all_from_actual_toolbar() {
+    fn editor_find_replace_one_and_all_from_actual_toolbar() {
         use eframe::egui::{Event, Key, Modifiers, PointerButton, pos2};
 
         let f = EditingFixture::for_file("config.yml", "\u{feff}value: old old old\r\n");
@@ -1756,7 +1756,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_structural_keys_keep_displayed_origin_and_publish_primary() {
+    fn editor_structural_keys_keep_displayed_origin_and_publish_primary() {
         use eframe::egui::{Event, Key, Modifiers, OutputCommand};
         let source = "server:\n  name: \"hello world\"\n  port: 25565\nother: true\n";
         let mut f = EditingFixture::for_file("server.yml", source);
@@ -1799,7 +1799,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_find_replace_autosaves_bom_crlf_and_undo_restores_exact_disk_bytes() {
+    fn editor_find_replace_autosaves_bom_crlf_and_undo_restores_exact_disk_bytes() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
         let now = std::time::Instant::now();
@@ -1850,7 +1850,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn experimental_reopen_rejects_late_save_result_from_old_generation() {
+    fn editor_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
         let now = std::time::Instant::now();

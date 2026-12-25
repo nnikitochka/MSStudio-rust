@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn both_editors_measure_the_whole_document_and_reserve_clearance() {
+    fn editor_and_preview_measure_the_whole_document_and_reserve_clearance() {
         for scale in [1_f32, 1.25, 2.] {
             for preview in [false, true] {
                 let mut previous_width = 0.;

@@ -115,7 +115,7 @@ mod tests {
         let path = Path::new("probe.yml");
         let broken = PreviewText::for_path("k: *missing\n".into(), path);
         assert!(target(&broken, (1, 1), DiagnosticDirection::Next).is_some());
-        let projected = broken.edited(Arc::from("other: new\n"));
+        let projected = broken.projected_for_test(Arc::from("other: new\n"));
         assert!(projected.highlight_analysis().is_some() && projected.analysis().is_none());
         assert_eq!(target(&projected, (1, 1), DiagnosticDirection::Next), None);
         let clean = PreviewText::for_path("k: valid\n".into(), path);

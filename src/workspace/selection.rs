@@ -134,27 +134,15 @@ fn prose_candidates(source: &str, probe: usize, consider: &mut impl FnMut(Range<
 
 impl PreviewText {
     /// Берёт ближайший вложенный/охватывающий диапазон у исходной каретки.
-    /// На свежем тексте доступны синтаксические узлы и escape; при ожидающей
-    /// диагностике используются только диапазоны, вычисленные из самого текста.
-    #[cfg(test)]
-    pub(crate) fn selection_step(
+    /// Формат известен и без свежего анализа; структурные узлы доступны
+    /// только из актуального анализа, иначе используем сам текст.
+    pub(in crate::workspace) fn selection_step(
         &self,
         anchor: usize,
         current: Range<usize>,
         shrink: bool,
     ) -> Option<Range<usize>> {
-        self.selection_step_with_mode(anchor, current, shrink, self.highlight_analysis().is_none())
-    }
-
-    /// Собственный редактор знает формат и при ожидающей подсветке.
-    /// Структурные узлы всё равно доступны только из актуального анализа.
-    pub(in crate::workspace) fn selection_step_with_mode(
-        &self,
-        anchor: usize,
-        current: Range<usize>,
-        shrink: bool,
-        plain: bool,
-    ) -> Option<Range<usize>> {
+        let plain = self.syntax_format().is_none();
         let source = &*self.text;
         if source.is_empty() || shrink && current.is_empty() {
             return None;
@@ -367,7 +355,7 @@ mod tests {
             &["unfinished", "name = \"unfinished"],
         );
         let doc = PreviewText::for_path("server:\n  na: old\n".into(), Path::new("x.yml"))
-            .edited("server:\n  café: emoji 🐱\n".into());
+            .projected_for_test("server:\n  café: emoji 🐱\n".into());
         let anchor = doc.text.find('é').unwrap();
         let word = doc.selection_step(anchor, anchor..anchor, false).unwrap();
         assert_eq!(&doc.text[word.clone()], "café");
