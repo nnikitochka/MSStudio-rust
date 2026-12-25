@@ -1,7 +1,7 @@
 //! Штамп открытого обычного файла, а не только его имени.
 use std::{fs::File, io, time::UNIX_EPOCH};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct FileStamp {
     size: u64,
     modified_seconds: u64,

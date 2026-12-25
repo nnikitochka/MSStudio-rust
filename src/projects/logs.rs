@@ -13,6 +13,7 @@ use std::{
 use super::{ProjectError, ProjectRepository, artifact_stamp::FileStamp};
 use crate::project_files::safe_open;
 
+mod duration;
 mod search;
 pub use super::directory_watch::WatchScope as LogScope;
 pub use search::{LogHit, LogSearchResult, MAX_QUERY_CHARS};
@@ -22,7 +23,7 @@ const MAX_ENTRIES: usize = 32768;
 pub const LOG_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct LogIdentity(FileStamp);
 
 #[derive(Clone, Debug, Eq, PartialEq)]

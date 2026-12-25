@@ -19,6 +19,32 @@ use crate::{
 
 mod text;
 
+fn duration_label(
+    localization: &crate::localization::Localization,
+    duration: std::time::Duration,
+) -> String {
+    let seconds = duration.as_secs();
+    let units = [
+        (Key::LogsDurationDays, seconds / 86_400),
+        (Key::LogsDurationHours, seconds / 3_600 % 24),
+        (Key::LogsDurationMinutes, seconds / 60 % 60),
+        (Key::LogsDurationSeconds, seconds % 60),
+    ];
+    let mut label = String::new();
+    for (unit, n) in units.into_iter().filter(|(_, n)| *n != 0).take(2) {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&localization.text(unit).replace("{n}", &n.to_string()));
+    }
+    if label.is_empty() {
+        label = localization
+            .text(Key::LogsDurationSeconds)
+            .replace("{n}", "0");
+    }
+    label
+}
+
 impl Studio {
     pub(super) fn logs_panel(
         &self,
@@ -273,10 +299,18 @@ impl Studio {
             area = area.vertical_scroll_offset(offset);
         }
         child.spacing_mut().item_spacing.y = 0.;
+        let mut duration_candidate = None;
         area.show_island_rows(&mut child, height, filtered.len(), |ui, range| {
             for position in range {
                 let i = filtered[position];
                 let entry = &listing.rows[i];
+                if duration_candidate.is_none()
+                    && ui.is_enabled()
+                    && !query_changed
+                    && model.wants_duration(i)
+                {
+                    duration_candidate = Some(i);
+                }
                 let (row, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
                 if model.selected == Some(i) {
@@ -302,21 +336,60 @@ impl Studio {
                     self.palette.icon,
                 );
                 let label = entry.date.as_deref().unwrap_or(&entry.name);
-                let galley = painter.layout_no_wrap(
+                let hit = model.hit(i);
+                let hit_label = self.localization.text(Key::LogsContentHit);
+                let left = row.left() + 22.;
+                let right = if hit.is_some() {
+                    row.right() - 13. - text_width(&painter, hit_label, 12.)
+                } else {
+                    row.right() - 4.
+                }
+                .max(left);
+                let duration = model
+                    .duration(i)
+                    .map(|d| duration_label(&self.localization, d));
+                // Separate the right-hand content-hit badge; clip name and
+                // reserve the sequence, with the duration omitted if no room.
+                let seq_width = entry
+                    .sequence
+                    .as_ref()
+                    .map_or(0., |s| text_width(&painter, s, 14.) + 5.);
+                let duration_width = duration
+                    .as_ref()
+                    .map_or(0., |s| text_width(&painter, s, 12.) + 5.);
+                let show_duration =
+                    duration.is_some() && right - left >= seq_width + duration_width + 40.;
+                let suffix_width = seq_width + if show_duration { duration_width } else { 0. };
+                let name_right = (right - suffix_width).max(left);
+                let name_painter =
+                    painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
+                let galley = name_painter.layout_no_wrap(
                     label.to_owned(),
                     FontId::proportional(14.),
                     color(self.palette.primary),
                 );
-                let x = row.left() + 22.;
-                painter.galley(
-                    pos2(x, row.center().y - galley.size().y * 0.5),
-                    galley.clone(),
+                let mut x = left + galley.size().x.min(name_right - left);
+                name_painter.galley(
+                    pos2(left, row.center().y - galley.size().y * 0.5),
+                    galley,
                     color(self.palette.primary),
                 );
+                let suffix_painter = painter.with_clip_rect(row.with_min_x(left).with_max_x(right));
+                if show_duration && let Some(duration) = &duration {
+                    text(
+                        &suffix_painter,
+                        pos2(x + 5., row.center().y),
+                        Align2::LEFT_CENTER,
+                        duration,
+                        12.,
+                        self.palette.muted,
+                    );
+                    x += duration_width;
+                }
                 if let Some(seq) = &entry.sequence {
                     text(
-                        &painter,
-                        pos2(x + galley.size().x + 5., row.center().y),
+                        &suffix_painter,
+                        pos2(x + 5., row.center().y),
                         Align2::LEFT_CENTER,
                         seq,
                         14.,
@@ -325,23 +398,36 @@ impl Studio {
                 }
                 let double = response.double_clicked();
                 let clicked = response.clicked();
-                if let Some(hit) = model.hit(i) {
+                if hit.is_some() {
+                    let hit_painter = painter.with_clip_rect(row.with_min_x(right));
                     text(
-                        &painter,
+                        &hit_painter,
                         pos2(row.right() - 8., row.center().y),
                         Align2::RIGHT_CENTER,
-                        self.localization.text(Key::LogsContentHit),
+                        hit_label,
                         12.,
                         self.palette.muted,
                     );
-                    response.on_hover_text(format!(
-                        "{} · {} {}",
-                        entry.name,
-                        hit.offset(),
-                        self.localization.text(Key::LogsBytes)
-                    ));
-                } else {
-                    response.on_hover_text(entry.name.as_ref());
+                }
+                // Full filename, duration semantics and content-hit offset
+                // remain available even if a narrow row clips a label.
+                if response.hovered() {
+                    let mut tooltip = entry.name.to_string();
+                    if let Some(hit) = hit {
+                        tooltip.push_str(&format!(
+                            " · {} {}",
+                            hit.offset(),
+                            self.localization.text(Key::LogsBytes)
+                        ));
+                    }
+                    if let Some(duration) = &duration {
+                        tooltip.push_str(&format!(
+                            "\n{} · {}",
+                            duration,
+                            self.localization.text(Key::LogsDurationHint)
+                        ));
+                    }
+                    response.on_hover_text(tooltip);
                 }
                 if !model.busy && !query_changed {
                     if double {
@@ -352,6 +438,10 @@ impl Studio {
                 }
             }
         });
+        // Request only the first unresolved visible row, after real user actions.
+        if let Some(i) = duration_candidate {
+            actions.push(Action::MeasureLogDuration(model.generation, i));
+        }
     }
 
     pub(in crate::ui) fn log_tab(
