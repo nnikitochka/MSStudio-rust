@@ -527,11 +527,26 @@ pub(crate) enum TabGroup {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootHealth {
+    Ready,
+    Partial,
+    Missing,
+    Inaccessible,
+}
+
+impl RootHealth {
+    pub(crate) fn unavailable(self) -> bool {
+        matches!(self, Self::Missing | Self::Inaccessible)
+    }
+}
+
 struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
-    partial: bool,
+    health: RootHealth,
+    binding: msstudio::projects::RootBinding,
 }
 
 #[derive(Default)]

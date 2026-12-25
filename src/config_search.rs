@@ -17,7 +17,9 @@ use std::{
 
 use crate::{
     project_files::FileKind,
-    projects::{MAX_FILE_BYTES, Project, ProjectFileId, ProjectId},
+    projects::{
+        MAX_FILE_BYTES, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
+    },
 };
 
 #[cfg(test)]
@@ -193,7 +195,17 @@ impl ContentReport {
     }
 }
 
+#[cfg(test)]
 fn search(scope: &SearchScope, query: &str, canceled: impl Fn() -> bool) -> Option<ContentReport> {
+    search_query(scope, query, canceled, None).unwrap()
+}
+
+fn search_query(
+    scope: &SearchScope,
+    query: &str,
+    canceled: impl Fn() -> bool,
+    repository: Option<&ProjectRepository>,
+) -> Result<Option<ContentReport>, ProjectError> {
     let mut report = ContentReport {
         hits: Vec::new(),
         examined_files: 0,
@@ -202,54 +214,85 @@ fn search(scope: &SearchScope, query: &str, canceled: impl Fn() -> bool) -> Opti
         limit_reached: false,
     };
     if query.trim().is_empty() {
-        return Some(report);
+        return Ok(Some(report));
     }
     if query.chars().nth(MAX_QUERY_CHARS).is_some() {
         report.limit_reached = true;
-        return Some(report);
+        return Ok(Some(report));
     }
     let folded: String = query.chars().flat_map(char::to_lowercase).collect();
     let mut bytes_read = 0;
-    for file in scope.files.iter() {
+    // Короткие транзакции по 64 файла: каталог не меняется во время
+    // чтения одного пакета, но не блокируется на весь поиск. Перепривязка
+    // между пакетами отменяет весь устаревший результат.
+    'batches: for batch in scope.files.chunks(64) {
         if canceled() {
-            return None;
+            return Ok(None);
         }
-        if report.examined_files == MAX_FILES || bytes_read > MAX_TOTAL_BYTES - MAX_ATTEMPT_BYTES {
-            report.limit_reached = true;
-            break;
-        }
-        report.examined_files += 1;
-        let (read, consumed) = scope.project.read_text_metered(file);
-        // Ошибочный UTF-8/NUL тоже мог потребовать чтения целого файла.
-        bytes_read += consumed;
-        let Ok(text) = read else {
-            report.skipped_files += 1;
-            continue;
+        let mut read_batch = |project: &Project| {
+            for file in batch {
+                if canceled() {
+                    return false;
+                }
+                if report.examined_files == MAX_FILES
+                    || bytes_read > MAX_TOTAL_BYTES - MAX_ATTEMPT_BYTES
+                {
+                    report.limit_reached = true;
+                    return false;
+                }
+                report.examined_files += 1;
+                let (read, consumed) = project.read_text_metered(file);
+                bytes_read += consumed;
+                let Ok(text) = read else {
+                    report.skipped_files += 1;
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if canceled() {
+                        return false;
+                    }
+                    visit_line_matches(line, &folded, |column, line_range| {
+                        let (snippet, snippet_range) = snippet(line, &line_range);
+                        report.hits.push(ContentMatch {
+                            file: file.clone(),
+                            line: index + 1,
+                            column,
+                            line_range,
+                            snippet,
+                            snippet_range,
+                        });
+                        report.hits.len() < MAX_MATCHES
+                    });
+                    if report.hits.len() >= MAX_MATCHES {
+                        report.limit_reached = true;
+                        return false;
+                    }
+                }
+            }
+            true
         };
-        for (index, line) in text.lines().enumerate() {
-            if canceled() {
-                return None;
-            }
-            visit_line_matches(line, &folded, |column, line_range| {
-                let (snippet, snippet_range) = snippet(line, &line_range);
-                report.hits.push(ContentMatch {
-                    file: file.clone(),
-                    line: index + 1,
-                    column,
-                    line_range,
-                    snippet,
-                    snippet_range,
-                });
-                report.hits.len() < MAX_MATCHES
-            });
-            if report.hits.len() >= MAX_MATCHES {
-                // Мы намеренно не доказываем, что остальных совпадений нет.
-                report.limit_reached = true;
-                return Some(report);
-            }
+        let more = if let Some(repo) = repository {
+            repo.with_project(&scope.project_id(), |project| {
+                project.check_catalog_snapshot(&scope.project)?;
+                Ok(read_batch(project))
+            })?
+        } else {
+            read_batch(&scope.project)
+        };
+        if !more {
+            break 'batches;
         }
     }
-    (!canceled()).then_some(report)
+    if canceled() {
+        return Ok(None);
+    }
+    // Даже при пустом scope/достигнутом лимите сверяем каталожный снимок.
+    if let Some(repo) = repository {
+        repo.with_project(&scope.project_id(), |project| {
+            project.check_catalog_snapshot(&scope.project)
+        })?;
+    }
+    Ok(Some(report))
 }
 
 /// Нижний регистр может менять длину символов в UTF-8 и расширять один
@@ -330,7 +373,7 @@ pub struct SearchRequestId(u64);
 pub struct SearchCompletion {
     pub request: SearchRequestId,
     pub project: ProjectId,
-    pub report: ContentReport,
+    pub report: Result<ContentReport, ProjectError>,
 }
 
 struct Job {
@@ -360,14 +403,19 @@ pub struct SearchWorker {
     shared: Arc<Shared>,
     wake: Arc<dyn Fn() + Send + Sync>,
     started: bool,
+    repository: Result<ProjectRepository, ProjectError>,
 }
 
 impl SearchWorker {
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(
+        repository: Result<ProjectRepository, ProjectError>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared::default()),
             wake: Arc::new(wake),
             started: false,
+            repository,
         }
     }
 
@@ -378,9 +426,10 @@ impl SearchWorker {
         if !self.started {
             let shared = Arc::clone(&self.shared);
             let wake = Arc::clone(&self.wake);
+            let repository = self.repository.clone();
             thread::Builder::new()
                 .name("config-search".into())
-                .spawn(move || worker_loop(&shared, &*wake))?;
+                .spawn(move || worker_loop(&shared, &*wake, repository))?;
             self.started = true;
         }
 
@@ -432,7 +481,11 @@ impl Drop for SearchWorker {
     }
 }
 
-fn worker_loop(shared: &Shared, wake: &dyn Fn()) {
+fn worker_loop(
+    shared: &Shared,
+    wake: &dyn Fn(),
+    repository: Result<ProjectRepository, ProjectError>,
+) {
     loop {
         let job = {
             let mut queue = shared.queue.lock().unwrap();
@@ -453,7 +506,12 @@ fn worker_loop(shared: &Shared, wake: &dyn Fn()) {
         };
 
         let is_stale = || shared.generation.load(Ordering::Relaxed) != job.id.0;
-        if let Some(report) = search(&job.scope, &job.query, is_stale) {
+        let report = repository
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(|repo| search_query(&job.scope, &job.query, is_stale, Some(repo)))
+            .transpose();
+        if let Some(report) = report {
             let delivered = {
                 let mut queue = shared.queue.lock().unwrap();
                 if queue.stopped || is_stale() {

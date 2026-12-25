@@ -171,14 +171,23 @@ impl Studio {
                 ui,
                 rect,
                 &root.name,
-                if model.roots_enabled {
+                if model.roots_enabled && root.controls.health.is_none() {
                     self.palette.primary
                 } else {
                     self.palette.muted
                 },
             );
-            if response.on_hover_text(root.name.as_ref()).clicked() && model.roots_enabled {
+            let tooltip = if let Some(key) = root.controls.health {
+                format!("{} · {}", root.name, self.localization.text(key))
+            } else {
+                root.name.to_string()
+            };
+            let response = response.on_hover_text(tooltip);
+            if response.clicked() && model.roots_enabled {
                 actions.push(root.action);
+            }
+            if root.controls.enabled {
+                response.context_menu(|ui| self.root_context_menu(ui, root.controls, actions));
             }
             left = rect.right() + metrics::ROOT_CHIP_GAP;
         }

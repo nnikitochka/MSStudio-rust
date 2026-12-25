@@ -48,6 +48,8 @@ pub struct ProjectSessionState {
     pub tree_scroll: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree_scroll_by_root: BTreeMap<ServerRootId, [f32; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub root_revisions: BTreeMap<ServerRootId, u64>,
     pub panels: PanelState,
 }
 
@@ -63,6 +65,7 @@ impl ProjectSessionState {
             active: None,
             tree_scroll: None,
             tree_scroll_by_root: BTreeMap::new(),
+            root_revisions: BTreeMap::new(),
             panels: PanelState::default(),
         }
     }
@@ -171,6 +174,7 @@ impl ProjectSessionState {
         if self.expanded.len() > MAX_EXPANDED
             || self.tabs.len() > MAX_TABS
             || self.tree_scroll_by_root.len() > MAX_ROOTS
+            || self.root_revisions.len() > MAX_ROOTS
         {
             return Err(SessionError::LimitExceeded);
         }
@@ -180,6 +184,7 @@ impl ProjectSessionState {
                 .tree_scroll_by_root
                 .iter()
                 .any(|(&root, &offset)| !root.valid() || !valid_scroll(Some(offset)))
+            || self.root_revisions.keys().any(|id| !id.valid())
             || !self.panels.valid_sizes()
         {
             return Err(SessionError::InvalidState);

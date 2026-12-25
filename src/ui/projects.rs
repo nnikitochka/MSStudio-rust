@@ -4,13 +4,40 @@ use eframe::egui::{Area, Button, Frame, Id, Modal, Order, ScrollArea, TextEdit, 
 
 use crate::{
     localization::Key,
-    presentation::{Action, ImportConflictModel, ProjectAction, ProjectManagerModel},
+    presentation::{Action, ImportConflictModel, ProjectAction, ProjectManagerModel, RootControls},
     theme::metrics,
 };
 
 use super::{Studio, scroll::IslandScrollArea, widgets::color, window::modal_chrome_contains};
 
 impl Studio {
+    pub(super) fn root_context_menu(
+        &self,
+        ui: &mut Ui,
+        controls: RootControls,
+        actions: &mut Vec<Action>,
+    ) {
+        for (key, action) in controls.commands {
+            if ui.button(self.localization.text(key)).clicked() {
+                actions.push(action);
+                ui.close();
+            }
+        }
+    }
+
+    pub(super) fn root_repair_buttons(
+        &self,
+        ui: &mut Ui,
+        controls: RootControls,
+        actions: &mut Vec<Action>,
+    ) {
+        for (key, action) in controls.commands {
+            if ui.button(self.localization.text(key)).clicked() {
+                actions.push(action);
+            }
+        }
+    }
+
     pub(super) fn import_conflict_modal(&mut self, ui: &mut Ui, model: ImportConflictModel) {
         let mut action = None;
         let response = Modal::new(Id::unique("project-import-conflict"))
@@ -76,7 +103,13 @@ impl Studio {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 490.));
                 ui.spacing_mut().item_spacing = vec2(8., 7.);
                 ui.visuals_mut().text_cursor.blink = false;
-                ui.heading(localization.text(if model.add_root_only {
+                ui.heading(localization.text(if let Some(dialog) = model.root_dialog {
+                    if dialog.remove {
+                        Key::ProjectRootRemove
+                    } else {
+                        Key::ProjectRootRelink
+                    }
+                } else if model.add_root_only {
                     Key::ProjectAddRootTitle
                 } else {
                     Key::ProjectsTitle
@@ -91,6 +124,36 @@ impl Studio {
                     .max_height((ui.ctx().content_rect().height() - 130.).max(120.))
                     .show_island(ui, |ui| {
                         ui.add_enabled_ui(model.busy.is_none(), |ui| {
+                            if let Some(dialog) = model.root_dialog {
+                                if let Some(root) = model.active.and_then(|project| {
+                                    project.roots().iter().find(|r| r.id() == dialog.root)
+                                }) {
+                                    ui.label(root.name());
+                                    ui.weak(root.path().display().to_string());
+                                    ui.label(localization.text(if dialog.remove {
+                                        Key::ProjectRootRemoveDescription
+                                    } else {
+                                        Key::ProjectRootRelinkDescription
+                                    }));
+                                    if !dialog.remove {
+                                        self.root_path_form(ui, &model, &mut actions);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            dialog.remove || !model.root_path.is_empty(),
+                                            Button::new(localization.text(if dialog.remove {
+                                                Key::ProjectRootConfirmRemove
+                                            } else {
+                                                Key::ProjectRootConfirmRelink
+                                            })),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(ProjectAction::ConfirmRootChange);
+                                    }
+                                }
+                                return;
+                            }
                             if model.add_root_only {
                                 self.root_form(ui, &model, &mut actions);
                                 return;
@@ -165,6 +228,52 @@ impl Studio {
                                         for root in project.roots() {
                                             ui.label(root.name());
                                             ui.weak(root.path().display().to_string());
+                                            ui.add_enabled_ui(
+                                                model.root_management_enabled,
+                                                |ui| {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        if ui
+                                                            .button(
+                                                                localization
+                                                                    .text(Key::ProjectRootRelink),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(
+                                                                ProjectAction::ManageRoot(
+                                                                    root.id(),
+                                                                    false,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                localization
+                                                                    .text(Key::ProjectRootRetry),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ProjectAction::CheckRoot(
+                                                                root.id(),
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                localization
+                                                                    .text(Key::ProjectRootRemove),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(
+                                                                ProjectAction::ManageRoot(
+                                                                    root.id(),
+                                                                    true,
+                                                                ),
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
                                         }
                                     });
                                 self.root_form(ui, &model, &mut actions);
@@ -178,7 +287,11 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 model.busy.is_none(),
-                                Button::new(localization.text(Key::ProjectsClose)),
+                                Button::new(localization.text(if model.root_dialog.is_some() {
+                                    Key::ProjectImportCancel
+                                } else {
+                                    Key::ProjectsClose
+                                })),
                             )
                             .clicked()
                         {
@@ -217,6 +330,26 @@ impl Studio {
         {
             actions.push(ProjectAction::EditRootName(root_name.clone()));
         }
+        self.root_path_form(ui, model, actions);
+        ui.weak(localization.text(Key::ProjectRootDescription));
+        if ui
+            .add_enabled(
+                !root_name.trim().is_empty() && !model.root_path.is_empty(),
+                Button::new(localization.text(Key::ProjectAddRoot)),
+            )
+            .clicked()
+        {
+            actions.push(ProjectAction::AddRoot);
+        }
+    }
+
+    fn root_path_form(
+        &self,
+        ui: &mut Ui,
+        model: &ProjectManagerModel<'_>,
+        actions: &mut Vec<ProjectAction>,
+    ) {
+        let localization = self.localization;
         ui.label(localization.text(Key::ProjectRootPath));
         let mut path = model.root_path.to_owned();
         ui.horizontal(|ui| {
@@ -238,16 +371,6 @@ impl Studio {
                 actions.push(ProjectAction::Browse);
             }
         });
-        ui.weak(localization.text(Key::ProjectRootDescription));
-        if ui
-            .add_enabled(
-                !root_name.trim().is_empty() && !path.is_empty(),
-                Button::new(localization.text(Key::ProjectAddRoot)),
-            )
-            .clicked()
-        {
-            actions.push(ProjectAction::AddRoot);
-        }
     }
 
     pub(super) fn project_status(

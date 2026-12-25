@@ -84,11 +84,36 @@ impl Control {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RootControls {
+    pub health: Option<Key>,
+    pub commands: [(Key, Action); 3],
+    pub enabled: bool,
+}
+
+fn root_controls(state: &Presentation, id: ServerRootId) -> RootControls {
+    let health = match state.workspace.root_health(id) {
+        Some(crate::workspace::RootHealth::Missing) => Some(Key::ProjectRootMissing),
+        Some(crate::workspace::RootHealth::Inaccessible) => Some(Key::ProjectRootInaccessible),
+        _ => None,
+    };
+    RootControls {
+        health,
+        commands: [
+            (Key::ProjectRootRelink, Action::ChangeRootPath(id)),
+            (Key::ProjectRootRetry, Action::RetryRoot(id)),
+            (Key::ProjectRootRemove, Action::RemoveServerRoot(id)),
+        ],
+        enabled: state.root_actions_available(),
+    }
+}
+
 pub(crate) struct RootChip {
     pub id: ServerRootId,
     pub name: Arc<str>,
     pub selected: bool,
     pub action: Action,
+    pub controls: RootControls,
 }
 
 pub(crate) struct ToolbarModel {
@@ -232,6 +257,8 @@ impl ProjectRow {
 
 pub(crate) struct ProjectModel {
     pub root: Option<ServerRootId>,
+    pub root_revision: u64,
+    pub repair: Option<(String, RootControls)>,
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
     pub restore_scroll: Option<TreeScrollRestore>,
@@ -477,6 +504,7 @@ impl WorkbenchModel {
                         name: name.clone(),
                         selected: state.workspace.active_root() == Some(id),
                         action: Action::SelectRoot(id),
+                        controls: root_controls(state, id),
                     })
                     .collect(),
                 add_root: project_open.then_some(Control {
@@ -545,6 +573,32 @@ impl WorkbenchModel {
                 );
                 ProjectModel {
                     root: state.workspace.active_root(),
+                    root_revision: state
+                        .workspace
+                        .active_root()
+                        .and_then(|id| state.workspace.root_binding(id))
+                        .map_or(0, |binding| binding.revision()),
+                    repair: state.workspace.active_root().and_then(|id| {
+                        let mut controls = root_controls(state, id);
+                        if controls.health.is_none()
+                            && state.workspace.nodes().is_empty()
+                            && state.workspace.root_health(id)
+                                == Some(crate::workspace::RootHealth::Partial)
+                        {
+                            controls.health = Some(Key::ProjectPartialScan);
+                        }
+                        controls.health?;
+                        let path = state
+                            .projects
+                            .active_project()?
+                            .roots()
+                            .iter()
+                            .find(|r| r.id() == id)?
+                            .path()
+                            .display()
+                            .to_string();
+                        Some((path, controls))
+                    }),
                     epoch: state.workspace.epoch(),
                     scroll: state.workspace.tree_scroll(),
                     restore_scroll: state.workspace.restore_tree_scroll(),

@@ -205,6 +205,23 @@ impl Studio {
         let body = rect.with_min_y(header.bottom());
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
+        if let Some((path, controls)) = &panel.repair {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(body.shrink(8.))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            child.set_clip_rect(ui.clip_rect().intersect(body));
+            child.set_max_width(body.width().max(16.) - 16.);
+            if let Some(key) = controls.health {
+                child.label(self.localization.text(key));
+            }
+            child.weak(path);
+            child.add_enabled_ui(controls.enabled, |ui| {
+                self.root_repair_buttons(ui, *controls, actions)
+            });
+            return;
+        }
         let enabled = ui.is_enabled();
         let selection = panel.rows.iter().find(|row| row.selected).map(|row| row.id);
         let scroll_to = if enabled {
@@ -268,10 +285,9 @@ impl Studio {
             scroll = scroll.scroll_offset(offset);
         }
         let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
-        let mut drop_view = panel
-            .root
-            .filter(|_| enabled)
-            .map(|root| super::file_drop::DropView::new(panel.epoch, root, body));
+        let mut drop_view = panel.root.filter(|_| enabled).map(|root| {
+            super::file_drop::DropView::new(panel.epoch, root, panel.root_revision, body)
+        });
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное

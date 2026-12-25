@@ -19,15 +19,17 @@ const VIEW: &str = "project-file-drop-view";
 pub(super) struct DropView {
     root: ServerRootId,
     epoch: u64,
+    revision: u64,
     body: Rect,
     rows: Vec<(Rect, Option<FolderId>)>,
 }
 
 impl DropView {
-    pub(super) fn new(epoch: u64, root: ServerRootId, body: Rect) -> Self {
+    pub(super) fn new(epoch: u64, root: ServerRootId, revision: u64, body: Rect) -> Self {
         Self {
             root,
             epoch,
+            revision,
             body,
             rows: Vec::new(),
         }
@@ -81,7 +83,9 @@ impl DropView {
         position: Pos2,
     ) -> Option<ImportTarget> {
         let view = Self::visible(context)?;
-        presentation.import_target(view.epoch, view.root, view.folder_at(position)?)
+        presentation
+            .import_target(view.epoch, view.root, view.folder_at(position)?)
+            .filter(|target| target.revision == view.revision)
     }
 }
 
@@ -191,7 +195,7 @@ mod tests {
         .unwrap();
         let root = &project.roots()[0];
         let mut workspace = Workspace::for_project(&project);
-        workspace.append_root(root, None, true);
+        workspace.append_root(root, Ok(None), true);
         let epoch = workspace.epoch();
         let mut state = Presentation::new(Localization::russian());
         assert!(matches!(
@@ -209,7 +213,7 @@ mod tests {
         let context = Context::default();
         let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(100., 100.));
         let position = Pos2::new(20., 20.);
-        DropView::new(epoch, root, bounds).show(&context);
+        DropView::new(epoch, root, 0, bounds).show(&context);
         let target = DropView::target(&context, &state, position).unwrap();
         assert!(DropView::surface_area(&context).is_some());
         let mut queue = DropQueue::default();
@@ -235,6 +239,7 @@ mod tests {
             project: serde_json::from_str("1").unwrap(),
             root: serde_json::from_str(root).unwrap(),
             epoch: 5,
+            revision: 0,
             folder: Some(path.into()),
         };
         let first = target("1", "plugins");

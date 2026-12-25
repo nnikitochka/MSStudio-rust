@@ -405,3 +405,122 @@ fn refuses_named_pipe_without_waiting_for_a_writer() {
     );
     assert!(project.scan_root(&id).unwrap().entries().is_empty());
 }
+
+#[test]
+fn root_maintenance_preserves_identity_and_never_reuses_ids() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let old = area.dir("old");
+    let other = area.dir("other");
+    let moved = area.0.join("moved");
+    fs::write(old.join("config.yml"), "keep: true").unwrap();
+    fs::write(other.join("config.yml"), "other: true").unwrap();
+    let project = repo.create("Builds").unwrap();
+    let project = repo.add_root(&project.id(), "Main", &old).unwrap();
+    let project = repo.add_root(&project.id(), "Other", &other).unwrap();
+    let root = project.roots()[0].id();
+    let other_id = project.roots()[1].id();
+    let old_binding = project.roots()[0].binding();
+    let journal = RecoveryRepository::new(area.0.join("drafts"));
+    let service = RootMaintenance::new(&repo, &journal);
+    // Legacy metadata lacked the high-water field.
+    let catalog = repo.storage_path().join("projects.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("root_high_water");
+    fs::write(&catalog, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::rename(&old, &moved).unwrap();
+    assert_eq!(
+        service.relink(&project, root, &other),
+        Err(ProjectError::DuplicateRootPath)
+    );
+    assert_eq!(
+        service.relink(&project, root, &old),
+        Err(ProjectError::InvalidRoot)
+    );
+    assert_eq!(
+        service.relink(&project, root, repo.storage_path()),
+        Err(ProjectError::RootOverlapsStorage)
+    );
+    assert_eq!(repo.open(&project.id()).unwrap(), project);
+    let repaired = service.relink(&project, root, &moved).unwrap();
+    assert_eq!(repaired.roots()[0].id(), root);
+    assert_eq!(repaired.roots()[0].name(), "Main");
+    assert_eq!(repaired.roots()[0].path(), moved);
+    assert_eq!(repaired.roots()[1], project.roots()[1]);
+    assert_eq!(
+        repaired.check_binding(&old_binding),
+        Err(ProjectError::RootBindingChanged)
+    );
+    assert_eq!(
+        service.remove(&project, root),
+        Err(ProjectError::RootBindingChanged)
+    );
+    assert_eq!(service.relink(&repaired, root, &moved).unwrap(), repaired);
+    let repaired = service.remove(&repaired, other_id).unwrap();
+    let empty = service.remove(&repaired, root).unwrap();
+    assert!(empty.roots().is_empty());
+    drop(repo);
+    let repo = area.repo();
+    let new = repo.add_root(&empty.id(), "Again", &other).unwrap();
+    assert!(new.roots()[0].id() > other_id);
+    assert_eq!(
+        fs::read_to_string(moved.join("config.yml")).unwrap(),
+        "keep: true"
+    );
+    assert_eq!(
+        fs::read_to_string(other.join("config.yml")).unwrap(),
+        "other: true"
+    );
+    assert!(!old.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn root_maintenance_never_detaches_existing_durable_draft() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let old = area.dir("old");
+    fs::write(old.join("config.yml"), "before").unwrap();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "Main", &old).unwrap();
+    let root = project.roots()[0].id();
+    let file = ProjectFileId::new(root, "config.yml".into());
+    let journal = RecoveryRepository::new(area.0.join("drafts"));
+    journal
+        .record_draft(&project, &file, "before", "draft", None)
+        .unwrap();
+    let moved = area.0.join("moved");
+    fs::rename(&old, &moved).unwrap();
+    let service = RootMaintenance::new(&repo, &journal);
+    assert_eq!(
+        service.relink(&project, root, &moved),
+        Err(ProjectError::RootHasDrafts)
+    );
+    assert_eq!(
+        service.remove(&project, root),
+        Err(ProjectError::RootHasDrafts)
+    );
+    assert_eq!(repo.open(&project.id()).unwrap(), project);
+    assert_eq!(
+        journal
+            .recover(&project, &file, None)
+            .unwrap()
+            .unwrap()
+            .text,
+        "draft"
+    );
+    assert_eq!(
+        fs::read_to_string(moved.join("config.yml")).unwrap(),
+        "before"
+    );
+    fs::rename(&moved, &old).unwrap();
+    repo.with_project(&project.id(), |current| {
+        journal.commit_draft(current, &file, "before", "draft")
+    })
+    .unwrap();
+    fs::rename(&old, &moved).unwrap();
+    let linked = service.relink(&project, root, &moved).unwrap();
+    assert_eq!(linked.read_text(&file).unwrap(), "draft");
+    assert!(journal.list(&linked).unwrap().is_empty());
+}

@@ -262,6 +262,7 @@ pub(crate) struct SaveJob {
     pub file: FileId,
     pub generation: u64,
     pub source: ProjectFileId,
+    pub binding: msstudio::projects::RootBinding,
     pub revision: u64,
     pub phase: SavePhase,
     pub baseline: Arc<str>,
@@ -538,6 +539,9 @@ impl Workspace {
             let Some(source) = self.files.get(&file).and_then(|meta| meta.source.clone()) else {
                 continue;
             };
+            let Some(binding) = self.root_binding(source.root_id()).cloned() else {
+                continue;
+            };
             let payload = if let Some(candidate) = state.experimental.as_ref() {
                 SavePayload::Experimental {
                     snapshot: candidate.buffer.view().clone(),
@@ -565,6 +569,7 @@ impl Workspace {
                     file,
                     generation: state.generation,
                     source,
+                    binding,
                     revision: state.revision,
                     phase,
                     baseline: state.base.clone(),
@@ -656,6 +661,27 @@ impl Workspace {
 
     pub(crate) fn edits_need_save(&self, files: &[FileId]) -> bool {
         files.iter().any(|&file| self.edit_dirty(file))
+    }
+
+    /// Только подтверждённый конфликт версии привязки. Обычная ошибка
+    /// записи/конфликт содержимого не разрешает отказаться от RAM-буфера.
+    pub(crate) fn stale_exit_files(&self, files: &[FileId]) -> Option<Vec<FileId>> {
+        let mut stale = Vec::new();
+        for &file in files {
+            let Some(state) = self.edits.states.get(&file).filter(|state| state.dirty()) else {
+                continue;
+            };
+            if state.failure != Some(ProjectError::RootBindingChanged) {
+                return None;
+            }
+            stale.push(file);
+        }
+        (!stale.is_empty()).then_some(stale)
+    }
+
+    pub(crate) fn stale_draft_text(&self, file: FileId) -> Option<String> {
+        self.stale_exit_files(&[file])?;
+        Some(self.document(file)?.text.as_ref().to_owned())
     }
 
     pub(crate) fn edit_blockers(&self, files: &[FileId]) -> (bool, bool) {

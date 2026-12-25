@@ -434,12 +434,16 @@ mod tests {
         project = repo.add_root(&project.id(), "Прокси", &proxy).unwrap();
         let mut workspace = Workspace::for_project(&project);
         for root in project.roots() {
-            workspace.append_root(root, Some(&project.scan_root(&root.id()).unwrap()), false);
+            workspace.append_root(
+                root,
+                Ok(Some(&project.scan_root(&root.id()).unwrap())),
+                false,
+            );
         }
         let game_id = workspace.file_ids()[0];
         let mut state = Presentation::new(Localization::russian());
         let (wake, ready) = mpsc::sync_channel(4);
-        state.configure_search_wake(move || {
+        state.configure_search_wake(Ok(repo.clone()), move || {
             let _ = wake.try_send(());
         });
         state.open_project_manager();
@@ -454,6 +458,7 @@ mod tests {
             project: id,
             source,
             id: file,
+            ..
         }) = state.dispatch(Action::OpenFile(game_id))
         else {
             panic!("first preview must read actual file")
@@ -476,7 +481,15 @@ mod tests {
         )
         .unwrap();
 
-        state.dispatch(Action::SelectRoot(project.roots()[1].id()));
+        let root = project.roots()[1].id();
+        assert!(matches!(
+            state.dispatch(Action::SelectRoot(root)),
+            Effect::Project(ProjectOperation::ProbeRoot { .. })
+        ));
+        state.complete_project(ProjectCompletion::RootProbed {
+            root,
+            result: project.check_root(&root),
+        });
         state.dispatch(Action::OpenSearch);
         state.dispatch_search(SearchAction::SetTab(SearchTab::Text));
         state.dispatch_search(SearchAction::EditQuery("мир".into()));
@@ -499,6 +512,7 @@ mod tests {
             project: id,
             source,
             id: file,
+            ..
         }) = state.dispatch_search(SearchAction::Choose(selected))
         else {
             panic!("search result must refresh even an already open file")

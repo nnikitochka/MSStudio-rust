@@ -270,7 +270,7 @@ fn worker_coalesces_queries_and_discards_canceled_results() {
     fs::write(root.join("test.yml"), "старый\nновый").unwrap();
     let scope = fixture.scope(0);
     let (wake, ready) = mpsc::sync_channel(4);
-    let mut worker = SearchWorker::new(move || {
+    let mut worker = SearchWorker::new(Ok(fixture.repo.clone()), move || {
         let _ = wake.try_send(());
     });
     let old = worker.submit(scope.clone(), "старый".into()).unwrap();
@@ -280,7 +280,7 @@ fn worker_coalesces_queries_and_discards_canceled_results() {
     let completion = worker.take_completion().unwrap();
     assert_eq!(completion.request, new);
     assert_eq!(completion.project, fixture.project.id());
-    assert_eq!(completion.report.hits[0].line, 2);
+    assert_eq!(completion.report.unwrap().hits[0].line, 2);
     assert!(worker.take_completion().is_none());
 
     worker.submit(scope.clone(), "старый".into()).unwrap();
@@ -349,4 +349,40 @@ fn tiny_invalid_files_do_not_consume_a_full_file_budget() {
     assert!(!report.limit_reached);
     assert_eq!(report.skipped_files, 70);
     assert_eq!(report.hits.len(), 1);
+}
+
+#[test]
+fn search_worker_rejects_scope_after_another_instance_relinks_or_removes() {
+    use crate::projects::{RecoveryRepository, RootMaintenance};
+    let mut fixture = Fixture::new();
+    let old = fixture.add_root("old");
+    fs::write(old.join("config.yml"), "secret-old").unwrap();
+    let new = fixture.area.join("new");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("config.yml"), "secret-new").unwrap();
+    let scope = fixture.scope(0);
+    let another = ProjectRepository::new(fixture.repo.storage_path().to_path_buf());
+    let recovery = RecoveryRepository::new(fixture.area.join("drafts"));
+    let service = RootMaintenance::new(&another, &recovery);
+    let root = fixture.project.roots()[0].id();
+    let linked = service.relink(&fixture.project, root, &new).unwrap();
+    let (wake, ready) = mpsc::sync_channel(4);
+    let mut worker = SearchWorker::new(Ok(fixture.repo.clone()), move || {
+        let _ = wake.try_send(());
+    });
+    worker.submit(scope.clone(), "secret".into()).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        worker.take_completion().unwrap().report,
+        Err(ProjectError::RootBindingChanged)
+    ));
+    fixture.project = linked;
+    let scope = fixture.scope(0);
+    service.remove(&fixture.project, root).unwrap();
+    worker.submit(scope, "secret".into()).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        worker.take_completion().unwrap().report,
+        Err(ProjectError::RootBindingChanged)
+    ));
 }

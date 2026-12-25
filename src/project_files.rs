@@ -13,6 +13,10 @@ use crate::projects::BUILD_CACHE_DIR;
 
 use directory::{Directory, EntryKind};
 
+pub(crate) fn check_registered_root(root: &Path) -> io::Result<()> {
+    Directory::open_registered_root(root).map(drop)
+}
+
 /// Перечисляет только интересующие обычные файлы непосредственно в
 /// зарегистрированном корне, без спуска в каталоги и без открытия файлов.
 pub(crate) fn registered_root_files(

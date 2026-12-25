@@ -20,7 +20,7 @@ pub(crate) use panels::*;
 pub(crate) use projects::{
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation,
+    ProjectOperation, RootChange, RootUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -143,6 +143,9 @@ pub(crate) enum Action {
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
     AddServerRoot,
+    ChangeRootPath(ServerRootId),
+    RemoveServerRoot(ServerRootId),
+    RetryRoot(ServerRootId),
     SetEditorScroll(FileId, u32, u32),
     ToggleMenu,
     CloseMenu,
@@ -208,6 +211,7 @@ pub(crate) struct Presentation {
 }
 
 struct PendingImport {
+    binding: msstudio::projects::RootBinding,
     project: msstudio::projects::ProjectId,
     root: ServerRootId,
     target: Option<PathBuf>,
@@ -238,7 +242,10 @@ impl Presentation {
             show_menu: false,
             switcher: None,
             search: None,
-            search_worker: SearchWorker::new(|| {}),
+            search_worker: SearchWorker::new(
+                Err(msstudio::projects::ProjectError::StorageUnavailable),
+                || {},
+            ),
             pending_caret: None,
             reveal_caret: None,
             localization,
@@ -267,8 +274,12 @@ impl Presentation {
         self.search.as_ref().map(SearchSession::model)
     }
 
-    pub(crate) fn configure_search_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
-        self.search_worker = SearchWorker::new(wake);
+    pub(crate) fn configure_search_wake(
+        &mut self,
+        repository: Result<msstudio::projects::ProjectRepository, msstudio::projects::ProjectError>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.search_worker = SearchWorker::new(repository, wake);
     }
 
     pub(crate) fn poll_search(&mut self) -> bool {
@@ -623,19 +634,11 @@ impl Presentation {
             }
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
-            Action::SelectRoot(root) => {
-                if self.project_busy() {
-                    false
-                } else if self.workspace.active_root() == Some(root) {
-                    self.show_panel(PanelId::Project)
-                } else if self.workspace.select_root(root) {
-                    self.show_panel(PanelId::Project);
-                    true
-                } else {
-                    false
-                }
-            }
+            Action::SelectRoot(root) => return self.select_server_root(root),
             Action::AddServerRoot => return self.open_add_root(),
+            Action::ChangeRootPath(root) => return self.open_root_dialog(root, false),
+            Action::RemoveServerRoot(root) => return self.open_root_dialog(root, true),
+            Action::RetryRoot(root) => return self.retry_root(root),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;

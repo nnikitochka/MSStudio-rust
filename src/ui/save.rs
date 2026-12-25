@@ -17,6 +17,7 @@ pub(super) struct PendingExit {
     intent: EditExit,
     files: Vec<FileId>,
     deadline: Instant,
+    confirm_stale_exit: bool,
 }
 
 impl Studio {
@@ -46,6 +47,7 @@ impl Studio {
                 intent,
                 files,
                 deadline: Instant::now() + EXIT_WAIT,
+                confirm_stale_exit: false,
             });
             context.request_repaint();
         }
@@ -121,6 +123,13 @@ impl Studio {
         };
         let (failure, durable) = self.presentation.edit_blockers(&pending.files);
         let expired = Instant::now() >= pending.deadline;
+        let stale = self
+            .presentation
+            .stale_exit_files(&pending.files)
+            .filter(|_| !self.project_io.saving() && !self.project_io.project_pending());
+        let mut copy = None;
+        let mut confirm = false;
+        let mut discard = false;
         let mut retry = false;
         let mut leave = false;
         let mut cancel = false;
@@ -131,6 +140,35 @@ impl Studio {
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
                 ui.heading(t.text(Key::EditorFlushTitle));
+                if let Some(stale) = &stale {
+                    if pending.confirm_stale_exit {
+                        ui.label(t.text(Key::EditorStaleConfirmDescription));
+                        if ui.button(t.text(Key::EditorStaleConfirmExit)).clicked() {
+                            discard = true;
+                        }
+                    } else {
+                        ui.label(t.text(Key::EditorStaleDescription));
+                        eframe::egui::ScrollArea::vertical()
+                            .max_height(150.)
+                            .show(ui, |ui| {
+                                for (file, name) in stale {
+                                    if ui
+                                        .button(
+                                            t.text(Key::EditorStaleCopy).replace("{file}", name),
+                                        )
+                                        .clicked()
+                                    {
+                                        copy = Some(*file);
+                                    }
+                                }
+                            });
+                        if ui.button(t.text(Key::EditorStaleExit)).clicked() {
+                            confirm = true;
+                        }
+                    }
+                    cancel = ui.button(t.text(Key::EditorFlushCancel)).clicked();
+                    return;
+                }
                 ui.label(t.text(if failure && durable {
                     Key::EditorFlushDurable
                 } else if failure {
@@ -160,17 +198,31 @@ impl Studio {
         if response.should_close() {
             cancel = true;
         }
-        if retry {
+        if let Some(file) = copy {
+            let effect = self.presentation.copy_stale_draft(file);
+            self.apply_effect(ui.ctx(), effect);
+            ui.ctx().request_repaint();
+            return;
+        }
+        if cancel {
+            self.pending_edit_exit = None;
+        } else if discard && stale.is_some() && pending.confirm_stale_exit {
+            // Это именно подтверждённое оставление старого RAM-буфера. Не
+            // пишем в другой корень и не удаляем ни одной записи recovery.
+            self.continue_edit_exit(ui.ctx());
+        } else if confirm && stale.is_some() {
+            if let Some(pending) = self.pending_edit_exit.as_mut() {
+                pending.confirm_stale_exit = true;
+            }
+        } else if retry {
             self.presentation.edit_retry(&pending.files);
             if let Some(pending) = self.pending_edit_exit.as_mut() {
                 pending.deadline = Instant::now() + EXIT_WAIT;
             }
         } else if leave {
             self.continue_edit_exit(ui.ctx());
-        } else if cancel {
-            self.pending_edit_exit = None;
         }
-        if retry || leave || cancel {
+        if retry || leave || cancel || confirm || discard || copy.is_some() {
             ui.ctx().request_repaint();
         }
     }

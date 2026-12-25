@@ -96,30 +96,37 @@ impl ProjectRepository {
         name: &str,
         path: &Path,
     ) -> Result<Project, ProjectError> {
+        self.add_root_transaction(project_id, None, name, path)
+    }
+
+    pub fn add_root_checked(
+        &self,
+        expected: &Project,
+        name: &str,
+        path: &Path,
+    ) -> Result<Project, ProjectError> {
+        self.add_root_transaction(&expected.id, Some(expected), name, path)
+    }
+
+    fn add_root_transaction(
+        &self,
+        project_id: &ProjectId,
+        expected: Option<&Project>,
+        name: &str,
+        path: &Path,
+    ) -> Result<Project, ProjectError> {
         let name = checked_name(name)?;
-        let path = safe_open::resolve_root(path).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::InvalidInput => ProjectError::InvalidRoot,
-            _ => error.into(),
-        })?;
-        let storage = resolve_storage_path(&self.storage)?;
-        if path.starts_with(&storage) || storage.starts_with(&path) {
-            return Err(ProjectError::RootOverlapsStorage);
-        }
         self.update(|catalog| {
-            let id = catalog
-                .projects
-                .iter()
-                .flat_map(|project| &project.roots)
-                .map(|root| root.id.0)
-                .max()
-                .unwrap_or(0);
+            let id = next_id(catalog.root_high_water)?;
             let project = catalog
                 .projects
                 .iter_mut()
                 .find(|project| project.id == *project_id)
                 .ok_or(ProjectError::ProjectNotFound)?;
+            if let Some(expected) = expected {
+                project.check_catalog_snapshot(expected)?;
+            }
+            let path = self.resolve_root_path(path)?;
             if project.roots.len() >= MAX_ROOTS {
                 return Err(ProjectError::RootLimit);
             }
@@ -130,12 +137,69 @@ impl ProjectRepository {
                 return Err(ProjectError::DuplicateRootPath);
             }
             project.roots.push(ServerRoot {
-                id: ServerRootId(next_id(id)?),
+                id: ServerRootId(id),
                 name: name.into(),
                 path,
+                revision: 0,
                 legacy_core: None,
                 artifacts: None,
             });
+            catalog.root_high_water = id;
+            Ok(project.clone())
+        })
+    }
+
+    pub(super) fn resolve_root_path(&self, path: &Path) -> Result<PathBuf, ProjectError> {
+        if !path.is_absolute() {
+            return Err(ProjectError::InvalidRoot);
+        }
+        let path = safe_open::resolve_root(path).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput => ProjectError::InvalidRoot,
+            _ => error.into(),
+        })?;
+        let storage = resolve_storage_path(&self.storage)?;
+        if path.starts_with(&storage) || storage.starts_with(&path) {
+            return Err(ProjectError::RootOverlapsStorage);
+        }
+        Ok(path)
+    }
+
+    /// Чтение снимка с общей блокировкой каталога на время короткой операции.
+    /// Доменный use-case получает модель, а не файл или блокировку.
+    pub fn with_project<T>(
+        &self,
+        id: &ProjectId,
+        action: impl FnOnce(&Project) -> Result<T, ProjectError>,
+    ) -> Result<T, ProjectError> {
+        let _lock = local_metadata::read_lock(&self.storage, LOCK_FILE, CATALOG_FILE)
+            .map_err(metadata_error)?
+            .ok_or(ProjectError::ProjectNotFound)?;
+        let catalog = self.load_locked()?;
+        let project = catalog
+            .projects
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or(ProjectError::ProjectNotFound)?;
+        action(project)
+    }
+
+    /// Оптимистическая транзакция: сравнить снимок связей под write-lock,
+    /// изменить модель и записать каталог целиком, не теряя чужие изменения.
+    pub(super) fn update_project(
+        &self,
+        expected: &Project,
+        change: impl FnOnce(&mut Project) -> Result<(), ProjectError>,
+    ) -> Result<Project, ProjectError> {
+        self.update(|catalog| {
+            let project = catalog
+                .projects
+                .iter_mut()
+                .find(|p| p.id == expected.id)
+                .ok_or(ProjectError::ProjectNotFound)?;
+            project.check_catalog_snapshot(expected)?;
+            change(project)?;
             Ok(project.clone())
         })
     }
@@ -175,9 +239,19 @@ impl ProjectRepository {
         else {
             return Ok(Catalog::default());
         };
-        let catalog: Catalog =
+        let mut catalog: Catalog =
             serde_json::from_slice(&bytes).map_err(|_| ProjectError::InvalidMetadata)?;
         catalog.validate()?;
+        // Старые каталоги не содержат high-water; не переиспользуем уже выданные ID.
+        catalog.root_high_water = catalog.root_high_water.max(
+            catalog
+                .projects
+                .iter()
+                .flat_map(|p| &p.roots)
+                .map(|r| r.id.0)
+                .max()
+                .unwrap_or(0),
+        );
         Ok(catalog)
     }
 
@@ -202,7 +276,7 @@ impl ProjectRepository {
 
 // Хранилище может ещё не существовать. Разрешаем его существующего
 // предка без создания каталогов, чтобы отклонить пересечение с сервером.
-fn resolve_storage_path(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn resolve_storage_path(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut existing = path.as_path();
     let mut missing = Vec::new();
@@ -241,6 +315,8 @@ fn metadata_error(error: io::Error) -> ProjectError {
 struct Catalog {
     version: u32,
     projects: Vec<Project>,
+    #[serde(default)]
+    root_high_water: u64,
 }
 
 impl Default for Catalog {
@@ -248,6 +324,7 @@ impl Default for Catalog {
         Self {
             version: FORMAT_VERSION,
             projects: Vec::new(),
+            root_high_water: 0,
         }
     }
 }

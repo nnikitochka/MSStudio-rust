@@ -5,8 +5,8 @@ use std::{
 };
 
 use msstudio::{
-    project_files::{FileKind as DiskKind, NodeKind, ProjectNode, ProjectTree},
-    projects::{Project, ServerRoot},
+    project_files::{FileKind as DiskKind, NodeKind, ProjectNode, ProjectTree, ScanIssueKind},
+    projects::{Project, ProjectError, RootBinding, ServerRoot, ServerRootId},
 };
 
 use super::*;
@@ -61,16 +61,144 @@ impl Workspace {
 
     /// Корень относится к именованной ссылке проекта; весь набор файлов здесь —
     /// метаданные. Даже неизвестные типы остаются видимы без чтения содержимого.
+    pub(crate) fn root_binding(&self, id: ServerRootId) -> Option<&RootBinding> {
+        self.server_trees
+            .iter()
+            .find(|tree| tree.id == id)
+            .map(|tree| &tree.binding)
+    }
+
+    pub(crate) fn root_health(&self, id: ServerRootId) -> Option<RootHealth> {
+        self.server_trees
+            .iter()
+            .find(|tree| tree.id == id)
+            .map(|tree| tree.health)
+    }
+
+    pub(crate) fn root_pending_data(&self, root: ServerRootId) -> bool {
+        self.files.iter().any(|(&id, meta)| {
+            meta.source.as_ref().is_some_and(|s| s.root_id() == root)
+                && self.tab_has_pending_data(id)
+        })
+    }
+
+    pub(crate) fn apply_root_failure(&mut self, root: ServerRootId, error: ProjectError) -> bool {
+        let ProjectError::RootUnavailable(kind) = error else {
+            return false;
+        };
+        self.refresh_import_root(root);
+        self.replace_root_snapshot(root, Err(ProjectError::Io(kind)))
+    }
+
+    pub(crate) fn apply_file_root_failure(
+        &mut self,
+        file: FileId,
+        error: msstudio::image_preview::ImagePreviewError,
+    ) -> bool {
+        let msstudio::image_preview::ImagePreviewError::Project(error) = error else {
+            return false;
+        };
+        let Some(root) = self
+            .files
+            .get(&file)
+            .and_then(|meta| meta.source.as_ref())
+            .map(ProjectFileId::root_id)
+        else {
+            return false;
+        };
+        self.apply_root_failure(root, error)
+    }
+
+    /// После подтверждённой смены привязки закрываем только чистые вкладки
+    /// этой сборки. Новый путь никогда не получает прежние буферы/undo/ID.
+    pub(crate) fn remove_root(&mut self, root: ServerRootId) -> Option<usize> {
+        if self.root_pending_data(root) {
+            return None;
+        }
+        let index = self.server_trees.iter().position(|tree| tree.id == root)?;
+        let old = self.server_trees.remove(index);
+        self.indexed_nodes = self.indexed_nodes.saturating_sub(count_nodes(&old.nodes));
+        if old.health != RootHealth::Ready {
+            self.partial_roots -= 1;
+        }
+        let files: HashSet<_> = self
+            .files
+            .iter()
+            .filter_map(|(&id, meta)| (meta.source.as_ref()?.root_id() == root).then_some(id))
+            .collect();
+        let open: Vec<_> = self
+            .open_files
+            .iter()
+            .copied()
+            .filter(|id| files.contains(id))
+            .collect();
+        for id in open {
+            self.close(id);
+        }
+        for &id in &files {
+            self.retained_files.remove(&id);
+            self.files.remove(&id);
+            self.previews.remove(&id);
+            self.images.remove(&id);
+            self.forget_edit(id);
+            self.carets.remove(&id);
+            self.cache.forget(id);
+        }
+        self.file_order.retain(|id| !files.contains(id));
+        self.recent_files.retain(|id| !files.contains(id));
+        self.folders.retain(|id, source| {
+            if source.root_id() == root {
+                self.expanded.remove(id);
+                false
+            } else {
+                true
+            }
+        });
+        self.tree_scroll_by_root.remove(&root);
+        if self.active_root == Some(root) {
+            self.active_root = None;
+            self.selected_node = None;
+            self.restore_tree_scroll = None;
+            if let Some(neighbor) = self
+                .server_trees
+                .get(index.min(self.server_trees.len().saturating_sub(1)))
+            {
+                self.select_root(neighbor.id);
+            }
+        }
+        Some(index)
+    }
+
+    pub(crate) fn relink_root(
+        &mut self,
+        root: &ServerRoot,
+        tree: Result<Option<&ProjectTree>, ProjectError>,
+    ) -> bool {
+        let active = self.active_root == Some(root.id());
+        let Some(index) = self.remove_root(root.id()) else {
+            return false;
+        };
+        self.append_root(root, tree, active);
+        let new = self.server_trees.pop().expect("new root");
+        self.server_trees.insert(index, new);
+        self.file_order.clear();
+        for root in &self.server_trees {
+            collect_files(&root.nodes, &mut self.file_order);
+        }
+        true
+    }
+
     pub(crate) fn append_root(
         &mut self,
         root: &ServerRoot,
-        tree: Option<&ProjectTree>,
+        tree: Result<Option<&ProjectTree>, ProjectError>,
         select: bool,
     ) {
         if self.server_trees.iter().any(|tree| tree.id == root.id()) {
             return;
         }
-        let mut partial = tree.is_none_or(ProjectTree::is_partial);
+        let (tree, health) = scan_health(tree);
+        let mut partial = health != RootHealth::Ready;
         let directory = vec![Arc::<str>::from(root.name())];
         let children = tree.map_or_else(Vec::new, |tree| {
             self.convert_nodes(
@@ -90,7 +218,12 @@ impl Workspace {
             id: root.id(),
             name: root.name().into(),
             nodes: children,
-            partial,
+            health: if partial && health == RootHealth::Ready {
+                RootHealth::Partial
+            } else {
+                health
+            },
+            binding: root.binding(),
         });
         if select || self.active_root.is_none() {
             self.select_root(root.id());
@@ -101,6 +234,14 @@ impl Workspace {
         &mut self,
         root_id: msstudio::projects::ServerRootId,
         tree: &ProjectTree,
+    ) -> bool {
+        self.replace_root_snapshot(root_id, Ok(Some(tree)))
+    }
+
+    pub(crate) fn replace_root_snapshot(
+        &mut self,
+        root_id: ServerRootId,
+        tree: Result<Option<&ProjectTree>, ProjectError>,
     ) -> bool {
         let Some(index) = self.server_trees.iter().position(|tree| tree.id == root_id) else {
             return false;
@@ -121,11 +262,12 @@ impl Workspace {
             .collect();
         let old_node_count = count_nodes(&self.server_trees[index].nodes);
         self.indexed_nodes = self.indexed_nodes.saturating_sub(old_node_count);
-        let mut partial = tree.is_partial();
-        let was_partial = self.server_trees[index].partial;
+        let (tree, health) = scan_health(tree);
+        let mut partial = health != RootHealth::Ready;
+        let was_partial = self.server_trees[index].health != RootHealth::Ready;
         let nodes = self.convert_nodes(
             root_id,
-            tree.entries(),
+            tree.map_or(&[], ProjectTree::entries),
             &[self.server_trees[index].name.clone()],
             &mut partial,
             &mut files_by_source,
@@ -164,7 +306,11 @@ impl Workspace {
         for root in &self.server_trees {
             collect_files(&root.nodes, &mut self.file_order);
         }
-        self.server_trees[index].partial = partial;
+        self.server_trees[index].health = if partial && health == RootHealth::Ready {
+            RootHealth::Partial
+        } else {
+            health
+        };
         if partial && !was_partial {
             self.partial_roots += 1;
         } else if !partial && was_partial {
@@ -295,6 +441,36 @@ impl Workspace {
     }
 }
 
+// Пустой валидный каталог не равен отказу при открытии или чтении корня.
+fn scan_health(
+    tree: Result<Option<&ProjectTree>, ProjectError>,
+) -> (Option<&ProjectTree>, RootHealth) {
+    match tree {
+        Err(ProjectError::Io(std::io::ErrorKind::NotFound)) => (None, RootHealth::Missing),
+        Err(_) => (None, RootHealth::Inaccessible),
+        Ok(None) => (None, RootHealth::Partial),
+        Ok(Some(tree)) => {
+            if tree.entries().is_empty()
+                && tree.issues().iter().any(|issue| {
+                    issue.relative_path.as_os_str().is_empty()
+                        && matches!(issue.kind, ScanIssueKind::Io(_))
+                })
+            {
+                (None, RootHealth::Inaccessible)
+            } else {
+                (
+                    Some(tree),
+                    if tree.is_partial() {
+                        RootHealth::Partial
+                    } else {
+                        RootHealth::Ready
+                    },
+                )
+            }
+        }
+    }
+}
+
 fn collect_files(nodes: &[Node], files: &mut Vec<FileId>) {
     for node in nodes {
         match node {
@@ -394,7 +570,7 @@ mod tests {
         let tree = scan();
         assert!(tree.is_partial());
         let mut workspace = Workspace::for_project(&project);
-        workspace.append_root(root, Some(&tree), true);
+        workspace.append_root(root, Ok(Some(&tree)), true);
         let opened = workspace.file_order[0];
         let stale = workspace.file_order[1];
         assert!(workspace.defer_tab(opened, false));

@@ -6,7 +6,9 @@ use std::{io::ErrorKind, path::PathBuf};
 use msstudio::{
     image_preview::ImagePreviewError,
     project_files::ProjectTree,
-    projects::{Project, ProjectError, ProjectFileId, ProjectId, ServerRoot},
+    projects::{
+        Project, ProjectError, ProjectFileId, ProjectId, RootBinding, ServerRoot, ServerRootId,
+    },
     session::ProjectSessionState,
 };
 
@@ -22,6 +24,7 @@ use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, Panel
 pub(crate) struct ExternalOpenRequest {
     pub project: ProjectId,
     pub source: ProjectFileId,
+    pub binding: RootBinding,
     pub target: ExternalOpenTarget,
 }
 
@@ -57,7 +60,8 @@ pub(crate) struct ImportConflictModel {
 pub(crate) struct ImportTarget {
     pub(crate) project: ProjectId,
     pub(crate) epoch: u64,
-    pub(crate) root: msstudio::projects::ServerRootId,
+    pub(crate) root: ServerRootId,
+    pub(crate) revision: u64,
     pub(crate) folder: Option<PathBuf>,
 }
 
@@ -70,28 +74,41 @@ pub(crate) enum ProjectOperation {
         restore: Option<Box<ProjectSessionState>>,
     },
     AddRoot {
-        project: ProjectId,
+        expected: Project,
         name: String,
         path: PathBuf,
     },
+    ProbeRoot {
+        project: ProjectId,
+        binding: RootBinding,
+    },
+    MaintainRoot {
+        expected: Project,
+        root: ServerRootId,
+        change: RootChange,
+    },
     ReadFile {
+        binding: RootBinding,
         project: ProjectId,
         id: FileId,
         source: ProjectFileId,
     },
     LoadImage {
+        binding: RootBinding,
         project: ProjectId,
         id: FileId,
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
     CheckImport {
+        binding: RootBinding,
         project: ProjectId,
         root: msstudio::projects::ServerRootId,
         target: Option<PathBuf>,
         sources: Vec<PathBuf>,
     },
     Import {
+        binding: RootBinding,
         project: ProjectId,
         root: msstudio::projects::ServerRootId,
         target: Option<PathBuf>,
@@ -100,11 +117,35 @@ pub(crate) enum ProjectOperation {
     },
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum RootChange {
+    Retry,
+    Relink(PathBuf),
+    Remove,
+}
+
+pub(crate) enum RootUpdate {
+    Scanned {
+        project: Project,
+        root: ServerRootId,
+        tree: Result<ProjectTree, ProjectError>,
+    },
+    Removed {
+        project: Project,
+        root: ServerRootId,
+    },
+}
+
 pub(crate) enum ProjectCompletion {
     Listed(Result<Vec<Project>, ProjectError>),
     Opened(Result<(Project, Workspace), ProjectError>),
     Created(Result<(Project, Workspace), ProjectError>),
-    Added(Result<(Project, ServerRoot, Option<ProjectTree>), ProjectError>),
+    Added(Result<(Project, ServerRoot, Result<ProjectTree, ProjectError>), ProjectError>),
+    RootMaintained(Result<RootUpdate, ProjectError>),
+    RootProbed {
+        root: ServerRootId,
+        result: Result<(), ProjectError>,
+    },
     ReadFile {
         project: ProjectId,
         id: FileId,
@@ -117,6 +158,7 @@ pub(crate) enum ProjectCompletion {
     },
     Picked(Result<Option<PathBuf>, ()>),
     ImportChecked {
+        binding: RootBinding,
         project: ProjectId,
         root: msstudio::projects::ServerRootId,
         target: Option<PathBuf>,
@@ -139,6 +181,9 @@ pub(crate) enum ProjectAction {
     Create,
     Open(ProjectId),
     AddRoot,
+    ConfirmRootChange,
+    ManageRoot(ServerRootId, bool),
+    CheckRoot(ServerRootId),
     Browse,
     Close,
 }
@@ -149,6 +194,7 @@ pub(super) struct Projects {
     active: Option<Project>,
     pub(super) visible: bool,
     add_root_only: bool,
+    root_dialog: Option<RootDialog>,
     project_name: String,
     root_name: String,
     root_path: String,
@@ -160,8 +206,16 @@ pub(super) struct Projects {
     pub(super) notice: Option<Key>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RootDialog {
+    pub root: ServerRootId,
+    pub remove: bool,
+}
+
 pub(crate) struct ProjectManagerModel<'a> {
     pub add_root_only: bool,
+    pub root_dialog: Option<RootDialog>,
+    pub root_management_enabled: bool,
     pub projects: &'a [Project],
     pub active: Option<&'a Project>,
     pub project_name: &'a str,
@@ -186,6 +240,9 @@ impl Projects {
             ProjectOperation::Open { .. } => Key::ProjectOpening,
             ProjectOperation::Create(_) => Key::ProjectCreating,
             ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
+            ProjectOperation::MaintainRoot { .. } | ProjectOperation::ProbeRoot { .. } => {
+                Key::ProjectRootChecking
+            }
             ProjectOperation::ReadFile { .. } | ProjectOperation::LoadImage { .. } => {
                 Key::ProjectReadingFile
             }
@@ -215,6 +272,10 @@ impl Presentation {
         if self.workspace.epoch() != epoch
             || self.workspace.active_root() != Some(root)
             || self.project_is_modal()
+            || self
+                .workspace
+                .root_health(root)
+                .is_none_or(|health| health.unavailable())
             || self.search.is_some()
             || self.switcher.is_some()
             || self.show_menu
@@ -225,6 +286,7 @@ impl Presentation {
             project: self.workspace.project_id()?,
             epoch,
             root,
+            revision: self.workspace.root_binding(root)?.revision(),
             folder: match folder {
                 Some(folder) => Some(self.workspace.folder_path(root, folder)?),
                 None => None,
@@ -235,6 +297,14 @@ impl Presentation {
     pub(crate) fn import_target_current(&self, target: &ImportTarget) -> bool {
         self.workspace.epoch() == target.epoch
             && self.workspace.project_id() == Some(target.project)
+            && self
+                .workspace
+                .root_binding(target.root)
+                .is_some_and(|binding| binding.revision() == target.revision)
+            && self
+                .workspace
+                .root_health(target.root)
+                .is_some_and(|health| !health.unavailable())
             && self
                 .projects
                 .active_project()
@@ -253,7 +323,11 @@ impl Presentation {
         if !self.can_start_import() || !self.import_target_current(&target) || sources.is_empty() {
             return Effect::None;
         }
+        let Some(binding) = self.workspace.root_binding(target.root).cloned() else {
+            return Effect::None;
+        };
         self.projects.request(ProjectOperation::CheckImport {
+            binding,
             project: target.project,
             root: target.root,
             target: target.folder,
@@ -282,6 +356,7 @@ impl Presentation {
             ImportResolution::Cancel => return Effect::Changed,
         };
         self.projects.request(ProjectOperation::Import {
+            binding: pending.binding,
             project: pending.project,
             root: pending.root,
             target: pending.target,
@@ -293,6 +368,8 @@ impl Presentation {
         let session = &self.projects;
         session.visible.then_some(ProjectManagerModel {
             add_root_only: session.add_root_only,
+            root_dialog: session.root_dialog,
+            root_management_enabled: session.busy.is_none() && session.opening_external.is_none(),
             projects: &session.list,
             active: session.active.as_ref(),
             project_name: &session.project_name,
@@ -338,7 +415,8 @@ impl Presentation {
             .roots()
             .iter()
             .find(|root| root.id() == source.root_id())?;
-        Some((project, root, source))
+        (self.workspace.root_binding(root.id()) == Some(&root.binding()))
+            .then_some((project, root, source))
     }
 
     pub(super) fn copy_project_file_path(&mut self, file: FileId, kind: FilePathKind) -> Effect {
@@ -379,12 +457,13 @@ impl Presentation {
         if !self.external_open_available() {
             return Effect::None;
         }
-        let Some((project, _, source)) = self.registered_file(file) else {
+        let Some((project, root, source)) = self.registered_file(file) else {
             return Effect::None;
         };
         let request = ExternalOpenRequest {
             project: project.id(),
             source: source.clone(),
+            binding: root.binding(),
             target,
         };
         self.projects.opening_external = Some(request.project);
@@ -427,6 +506,7 @@ impl Presentation {
         self.show_menu = false;
         self.projects.visible = true;
         self.projects.add_root_only = false;
+        self.projects.root_dialog = None;
         if self.projects.busy.is_some() {
             Effect::Changed
         } else {
@@ -444,11 +524,89 @@ impl Presentation {
         self.show_menu = false;
         self.projects.visible = true;
         self.projects.add_root_only = true;
+        self.projects.root_dialog = None;
         self.projects.notice = None;
         self.projects.root_name.clear();
         self.projects.root_path.clear();
         self.projects.picked_path = None;
         Effect::Changed
+    }
+
+    pub(super) fn root_actions_available(&self) -> bool {
+        !self.project_busy() && !self.project_is_modal() && self.projects.opening_external.is_none()
+    }
+
+    pub(super) fn open_root_dialog(&mut self, root: ServerRootId, remove: bool) -> Effect {
+        if !self.root_actions_available() {
+            return Effect::None;
+        }
+        let blocked = self.workspace.root_pending_data(root);
+        let Some(server) = self
+            .projects
+            .active_project()
+            .and_then(|project| project.roots().iter().find(|r| r.id() == root))
+        else {
+            return Effect::None;
+        };
+        let path = server.path().to_path_buf();
+        self.close_search();
+        self.switcher = None;
+        self.show_menu = false;
+        self.projects.visible = true;
+        self.projects.add_root_only = false;
+        self.projects.root_dialog = Some(RootDialog { root, remove });
+        self.projects.notice = blocked.then_some(Key::ProjectRootHasDrafts);
+        self.projects.root_path = path.to_string_lossy().into_owned();
+        self.projects.picked_path = Some(path);
+        Effect::Changed
+    }
+
+    pub(super) fn select_server_root(&mut self, root: ServerRootId) -> Effect {
+        if self.project_busy() || self.project_is_modal() {
+            return Effect::None;
+        }
+        let Some(binding) = self.workspace.root_binding(root).cloned() else {
+            return Effect::None;
+        };
+        let changed = self.workspace.select_root(root);
+        let shown = self.show_panel(PanelId::Project);
+        if changed || shown {
+            self.session_changed();
+        }
+        if self
+            .workspace
+            .root_health(root)
+            .is_some_and(|health| health.unavailable())
+        {
+            if self.projects.opening_external.is_some() {
+                return Effect::Changed;
+            }
+            return self.retry_root(root);
+        }
+        let Some(project) = self.workspace.project_id() else {
+            return Effect::Changed;
+        };
+        self.projects
+            .request(ProjectOperation::ProbeRoot { project, binding })
+    }
+
+    pub(super) fn retry_root(&mut self, root: ServerRootId) -> Effect {
+        if !self.root_actions_available() {
+            return Effect::None;
+        }
+        let Some(expected) = self
+            .projects
+            .active_project()
+            .filter(|p| p.roots().iter().any(|r| r.id() == root))
+            .cloned()
+        else {
+            return Effect::None;
+        };
+        self.projects.request(ProjectOperation::MaintainRoot {
+            expected,
+            root,
+            change: RootChange::Retry,
+        })
     }
 
     pub(super) fn dismiss_project_notice(&mut self) -> Effect {
@@ -477,7 +635,11 @@ impl Presentation {
             return Effect::None;
         };
         let was_open = self.workspace.open_files().contains(&id);
+        let Some(binding) = self.workspace.root_binding(source.root_id()).cloned() else {
+            return Effect::None;
+        };
         let effect = self.projects.request(ProjectOperation::ReadFile {
+            binding,
             project,
             id,
             source,
@@ -527,7 +689,11 @@ impl Presentation {
         if !self.workspace.begin_image_load(id) {
             return Effect::None;
         }
+        let Some(binding) = self.workspace.root_binding(source.root_id()).cloned() else {
+            return Effect::None;
+        };
         self.projects.request(ProjectOperation::LoadImage {
+            binding,
             project,
             id,
             source,
@@ -571,7 +737,7 @@ impl Presentation {
             }
             ProjectAction::Open(_) => return Effect::None,
             ProjectAction::AddRoot => {
-                let Some(project) = session.active.as_ref().map(Project::id) else {
+                let Some(expected) = session.active.clone() else {
                     return Effect::None;
                 };
                 if session.root_name.trim().is_empty() || session.root_path.is_empty() {
@@ -585,11 +751,61 @@ impl Presentation {
                     session.notice = Some(Key::ProjectAbsolutePath);
                 } else {
                     return session.request(ProjectOperation::AddRoot {
-                        project,
+                        expected,
                         name: session.root_name.trim().into(),
                         path,
                     });
                 }
+            }
+            ProjectAction::ManageRoot(root, remove) => {
+                if session.root_dialog.is_some() || session.opening_external.is_some() {
+                    return Effect::None;
+                }
+                session.visible = false;
+                let effect = self.open_root_dialog(root, remove);
+                if effect == Effect::None {
+                    self.projects.visible = true;
+                }
+                return effect;
+            }
+            ProjectAction::CheckRoot(root) => {
+                if session.root_dialog.is_some() || session.opening_external.is_some() {
+                    return Effect::None;
+                }
+                session.visible = false;
+                self.workspace.select_root(root);
+                self.session_changed();
+                return self.retry_root(root);
+            }
+            ProjectAction::ConfirmRootChange => {
+                let Some(dialog) = session.root_dialog else {
+                    return Effect::None;
+                };
+                if self.workspace.root_pending_data(dialog.root) {
+                    session.notice = Some(Key::ProjectRootHasDrafts);
+                    return Effect::Changed;
+                }
+                let Some(expected) = session.active.clone() else {
+                    return Effect::None;
+                };
+                let change = if dialog.remove {
+                    RootChange::Remove
+                } else {
+                    let path = session
+                        .picked_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(&session.root_path));
+                    if !path.is_absolute() {
+                        session.notice = Some(Key::ProjectAbsolutePath);
+                        return Effect::Changed;
+                    }
+                    RootChange::Relink(path)
+                };
+                return session.request(ProjectOperation::MaintainRoot {
+                    expected,
+                    root: dialog.root,
+                    change,
+                });
             }
             ProjectAction::Browse => {
                 return session.request(ProjectOperation::BrowseDirectory(
@@ -599,6 +815,7 @@ impl Presentation {
             ProjectAction::Close => {
                 session.visible = false;
                 session.add_root_only = false;
+                session.root_dialog = None;
                 session.notice = None;
                 return Effect::Changed;
             }
@@ -621,11 +838,12 @@ impl Presentation {
         } else {
             None
         };
-        let changed = matches!(
+        let mut changed = matches!(
             &completion,
             ProjectCompletion::Opened(Ok(_))
                 | ProjectCompletion::Created(Ok(_))
                 | ProjectCompletion::Added(Ok(_))
+                | ProjectCompletion::RootMaintained(Ok(_))
                 | ProjectCompletion::ReadFile { result: Ok(_), .. }
                 | ProjectCompletion::Imported { result: Ok(_), .. }
         );
@@ -686,7 +904,11 @@ impl Presentation {
                     project.retain_artifact_snapshots(previous);
                 }
                 let previous_partial = self.workspace.partial_roots();
-                self.workspace.append_root(&root, tree.as_ref(), true);
+                self.workspace.append_root(
+                    &root,
+                    tree.as_ref().map(Some).map_err(|error| *error),
+                    true,
+                );
                 session.remember(project);
                 session.root_name.clear();
                 session.root_path.clear();
@@ -704,6 +926,69 @@ impl Presentation {
                 self.switcher = None;
                 self.visible[PanelId::Project.index()] = true;
                 self.focus = FocusTarget::Panel(PanelId::Project);
+            }
+            ProjectCompletion::RootProbed { root, result } => {
+                if let Err(error) = result {
+                    changed |= self.workspace.apply_root_failure(root, error);
+                    session.notice = Some(error_key(error));
+                }
+            }
+            ProjectCompletion::RootMaintained(Ok(update)) => {
+                let (mut project, notice) = match update {
+                    RootUpdate::Removed { project, root } => {
+                        if self.workspace.remove_root(root).is_none() {
+                            session.notice = Some(Key::ProjectRootBindingChanged);
+                            return Effect::Changed;
+                        }
+                        (project, Key::ProjectRootRemoved)
+                    }
+                    RootUpdate::Scanned {
+                        project,
+                        root,
+                        tree,
+                    } => {
+                        let Some(root) = project.roots().iter().find(|r| r.id() == root) else {
+                            session.notice = Some(Key::ProjectRootBindingChanged);
+                            return Effect::Changed;
+                        };
+                        let scan = tree.as_ref().map(Some).map_err(|error| *error);
+                        if self.workspace.root_binding(root.id()) != Some(&root.binding()) {
+                            if !self.workspace.relink_root(root, scan) {
+                                session.notice = Some(Key::ProjectRootBindingChanged);
+                                return Effect::Changed;
+                            }
+                        } else {
+                            self.workspace.refresh_import_root(root.id());
+                            self.workspace.replace_root_snapshot(root.id(), scan);
+                        }
+                        let notice = match self.workspace.root_health(root.id()) {
+                            Some(crate::workspace::RootHealth::Missing) => Key::ProjectRootMissing,
+                            Some(crate::workspace::RootHealth::Inaccessible) => {
+                                Key::ProjectRootInaccessible
+                            }
+                            Some(crate::workspace::RootHealth::Partial) => Key::ProjectPartialScan,
+                            _ => Key::ProjectRootUpdated,
+                        };
+                        (project, notice)
+                    }
+                };
+                if let Some(previous) = &session.active {
+                    project.retain_artifact_snapshots(previous);
+                }
+                session.remember(project);
+                session.visible = false;
+                session.root_dialog = None;
+                session.picked_path = None;
+                session.notice = Some(notice);
+                self.search = None;
+                self.search_worker.cancel();
+                self.switcher = None;
+                self.reveal_caret = None;
+                self.focus = FocusTarget::Panel(PanelId::Project);
+                self.visible[PanelId::Project.index()] = true;
+            }
+            ProjectCompletion::RootMaintained(Err(error)) => {
+                session.notice = Some(error_key(error))
             }
             ProjectCompletion::ReadFile {
                 project,
@@ -751,7 +1036,18 @@ impl Presentation {
                             session.notice = Some(Key::ProjectPreviewLimit);
                         }
                     }
-                    Err(error) => self.workspace.fail_image_load(id, error),
+                    Err(error) => {
+                        if self.workspace.apply_file_root_failure(id, error) {
+                            changed = true;
+                            self.workspace.fail_deferred_load(
+                                id,
+                                crate::workspace::DeferredError::Read(error),
+                            );
+                            session.notice = Some(image_error_key(&error));
+                        } else {
+                            self.workspace.fail_image_load(id, error);
+                        }
+                    }
                 }
             }
             ProjectCompletion::Picked(Ok(Some(path))) => {
@@ -763,6 +1059,7 @@ impl Presentation {
                 session.notice = Some(Key::ProjectPickerUnavailable)
             }
             ProjectCompletion::ImportChecked {
+                binding,
                 project,
                 root,
                 target,
@@ -776,6 +1073,7 @@ impl Presentation {
                 }
                 if conflicts.count() == 0 {
                     return session.request(ProjectOperation::Import {
+                        binding,
                         project,
                         root,
                         target,
@@ -784,6 +1082,7 @@ impl Presentation {
                     });
                 }
                 self.pending_import = Some(super::PendingImport {
+                    binding,
                     project,
                     root,
                     target,
@@ -792,8 +1091,13 @@ impl Presentation {
                 });
             }
             ProjectCompletion::ImportChecked {
-                result: Err(error), ..
-            } => session.notice = Some(error_key(error)),
+                root,
+                result: Err(error),
+                ..
+            } => {
+                changed |= self.workspace.apply_root_failure(root, error);
+                session.notice = Some(error_key(error));
+            }
             ProjectCompletion::Imported {
                 project,
                 root,
@@ -827,8 +1131,13 @@ impl Presentation {
                 session.notice = Some(Key::ProjectImportRollbackFailed);
             }
             ProjectCompletion::Imported {
-                result: Err(error), ..
-            } => session.notice = Some(error_key(error)),
+                root,
+                result: Err(error),
+                ..
+            } => {
+                changed |= self.workspace.apply_root_failure(root, error);
+                session.notice = Some(error_key(error));
+            }
             ProjectCompletion::Opened(Err(_)) if automatic => {
                 self.clear_startup_project();
                 let effect = self.open_project_manager();
@@ -856,6 +1165,7 @@ impl Presentation {
                     && (pending_read != Some((id, true))
                         || self.workspace.open_files().contains(&id))
                 {
+                    changed |= self.workspace.apply_file_root_failure(id, error);
                     self.workspace
                         .fail_deferred_load(id, crate::workspace::DeferredError::Read(error));
                     session.notice = Some(image_error_key(&error));
@@ -899,6 +1209,14 @@ pub(super) fn image_error_key(error: &ImagePreviewError) -> Key {
     }
 }
 
+fn root_health_key(error: ProjectError) -> Key {
+    if error == ProjectError::Io(ErrorKind::NotFound) {
+        Key::ProjectRootMissing
+    } else {
+        Key::ProjectRootInaccessible
+    }
+}
+
 fn error_key(error: ProjectError) -> Key {
     match error {
         ProjectError::Io(ErrorKind::NotFound)
@@ -913,6 +1231,9 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::DuplicateProjectName => Key::ProjectDuplicateName,
         ProjectError::DuplicateRootName => Key::ProjectDuplicateRootName,
         ProjectError::DuplicateRootPath => Key::ProjectDuplicateRootPath,
+        ProjectError::RootBindingChanged => Key::ProjectRootBindingChanged,
+        ProjectError::RootUnavailable(kind) => root_health_key(ProjectError::Io(kind)),
+        ProjectError::RootHasDrafts => Key::ProjectRootHasDrafts,
         ProjectError::RootLimit => Key::ProjectRootLimit,
         ProjectError::RootOverlapsStorage => Key::ProjectRootOverlapsStorage,
         ProjectError::InvalidRoot => Key::ProjectInvalidRoot,

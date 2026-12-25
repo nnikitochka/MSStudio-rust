@@ -143,6 +143,11 @@ impl Workspace {
                 .iter()
                 .map(|(&root, &offset)| (root, to_saved_scroll(offset)))
                 .collect(),
+            root_revisions: self
+                .server_trees
+                .iter()
+                .map(|tree| (tree.id, tree.binding.revision()))
+                .collect(),
             panels: Default::default(),
         })
     }
@@ -215,7 +220,21 @@ impl Workspace {
         if self.project != Some(state.project_id) || self.project != Some(project.id()) {
             return false;
         }
-        let wanted: HashSet<_> = state.expanded.iter().take(MAX_EXPANDED).collect();
+        let current: HashSet<_> = project
+            .roots()
+            .iter()
+            .filter(|root| {
+                root.binding().revision()
+                    == state.root_revisions.get(&root.id()).copied().unwrap_or(0)
+            })
+            .map(|root| root.id())
+            .collect();
+        let wanted: HashSet<_> = state
+            .expanded
+            .iter()
+            .take(MAX_EXPANDED)
+            .filter(|path| current.contains(&path.root_id()))
+            .collect();
         self.expanded.clear();
         for (&folder, path) in &self.folders {
             if wanted.contains(path) {
@@ -233,8 +252,11 @@ impl Workspace {
             .iter()
             .take(MAX_TABS)
             .map(|tab| &tab.file)
+            .filter(|file| current.contains(&file.root_id()))
             .collect();
-        if let Some(TreeSelection::File(source)) = &state.selected {
+        if let Some(TreeSelection::File(source)) = &state.selected
+            && current.contains(&source.root_id())
+        {
             wanted_files.insert(source);
         }
         let ids: HashMap<_, _> = self
@@ -250,12 +272,12 @@ impl Workspace {
 
         let selected = match &state.selected {
             Some(TreeSelection::ProjectRoot) => None,
-            Some(TreeSelection::Directory(source)) => self
+            Some(TreeSelection::Directory(source)) if current.contains(&source.root_id()) => self
                 .folders
                 .iter()
                 .find_map(|(&id, path)| (path == source).then_some(TreeId::Folder(id))),
             Some(TreeSelection::File(source)) => ids.get(source).copied().map(TreeId::File),
-            None => None,
+            _ => None,
         };
         if let Some(selected) = selected {
             self.select_node(selected);
@@ -264,6 +286,7 @@ impl Workspace {
         // Удалённые сборки не переносят смещение на новый активный корень.
         self.tree_scroll_by_root = self
             .server_roots()
+            .filter(|(root, _)| current.contains(root))
             .filter_map(|(root, _)| {
                 Some((
                     root,
@@ -274,6 +297,7 @@ impl Workspace {
         // У старого снимка без ID выбранной сборки нет однозначного владельца.
         if let (Some(root), Some(offset)) = (state.active_root, state.tree_scroll)
             && self.active_root == Some(root)
+            && current.contains(&root)
         {
             self.tree_scroll_by_root
                 .entry(root)

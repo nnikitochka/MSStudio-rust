@@ -9,13 +9,14 @@ use std::{
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
-    Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository,
+    Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
+    RootMaintenance,
 };
 
 use crate::{
     presentation::{
         ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ProjectCompletion,
-        ProjectOperation,
+        ProjectOperation, RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -41,6 +42,10 @@ impl ProjectIo {
             saving: None,
             queued: None,
         }
+    }
+
+    pub(crate) fn repository(&self) -> Result<ProjectRepository, ProjectError> {
+        self.repository.clone()
     }
 
     pub(crate) fn submit(&mut self, context: &Context, operation: ProjectOperation) {
@@ -180,11 +185,23 @@ fn execute_external_open(
 ) -> Result<ExternalOpenOutcome, ExternalOpenError> {
     let repo = repository.map_err(|_| ExternalOpenError::FileUnavailable)?;
     let resolve = || {
-        repo.open(&request.project)
-            .and_then(|project| project.external_file_path(&request.source))
-            .map_err(|_| ExternalOpenError::FileUnavailable)
+        repo.with_project(&request.project, |project| {
+            project.check_binding(&request.binding)?;
+            project.external_file_path(&request.source)
+        })
+        .map_err(|_| ExternalOpenError::FileUnavailable)
     };
     open(&resolve, request.target)
+}
+
+fn unavailable_root(
+    project: &Project,
+    root: msstudio::projects::ServerRootId,
+) -> Option<ProjectError> {
+    match project.check_root(&root) {
+        Err(ProjectError::Io(kind)) => Some(ProjectError::RootUnavailable(kind)),
+        _ => None,
+    }
 }
 
 fn execute(
@@ -198,32 +215,38 @@ fn execute(
         }
         ProjectOperation::Open { id, restore } => {
             ProjectCompletion::Opened(repository.and_then(|repo| {
-                let project = repo.refresh_server_artifacts(repo.open(&id)?, None);
-                let mut workspace = scan_project(&project);
-                if let Some(state) = restore {
-                    workspace.restore_incomplete =
-                        workspace.restore_session(&project, &state, |file| {
-                            classify_file(&project, recovery.as_ref().map_err(|error| *error), file)
-                        });
-                }
-                match recovery
-                    .as_ref()
-                    .map_err(|error| *error)
-                    .and_then(|store| store.list(&project))
-                {
-                    Ok(paths) => {
-                        workspace.recovery_incomplete =
-                            workspace.restore_recovery(&paths, |file| {
-                                read_document(
+                repo.with_project(&id, |current| {
+                    let project = repo.refresh_server_artifacts(current.clone(), None);
+                    let mut workspace = scan_project(&project);
+                    if let Some(state) = restore {
+                        workspace.restore_incomplete =
+                            workspace.restore_session(&project, &state, |file| {
+                                classify_file(
                                     &project,
                                     recovery.as_ref().map_err(|error| *error),
                                     file,
                                 )
                             });
                     }
-                    Err(_) => workspace.recovery_incomplete = true,
-                }
-                Ok((project, workspace))
+                    match recovery
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(|store| store.list(&project))
+                    {
+                        Ok(paths) => {
+                            workspace.recovery_incomplete =
+                                workspace.restore_recovery(&paths, |file| {
+                                    read_document(
+                                        &project,
+                                        recovery.as_ref().map_err(|error| *error),
+                                        file,
+                                    )
+                                });
+                        }
+                        Err(_) => workspace.recovery_incomplete = true,
+                    }
+                    Ok((project, workspace))
+                })
             }))
         }
         ProjectOperation::Create(name) => ProjectCompletion::Created(repository.and_then(|repo| {
@@ -232,57 +255,118 @@ fn execute(
             Ok((project, workspace))
         })),
         ProjectOperation::AddRoot {
-            project,
+            expected,
             name,
             path,
         } => ProjectCompletion::Added(repository.and_then(|repo| {
-            let project = repo.add_root(&project, &name, &path)?;
+            let project = repo.add_root_checked(&expected, &name, &path)?;
             let root_id = project
                 .roots()
                 .last()
                 .ok_or(ProjectError::RootNotFound)?
                 .id();
-            let project = repo.refresh_server_artifacts(project, Some(root_id));
-            let root = project
-                .roots()
-                .last()
-                .cloned()
-                .ok_or(ProjectError::RootNotFound)?;
-            let tree = project.scan_root(&root.id()).ok();
-            Ok((project, root, tree))
+            repo.with_project(&project.id(), |current| {
+                current.check_catalog_snapshot(&project)?;
+                let project = repo.refresh_server_artifacts(current.clone(), Some(root_id));
+                let root = project
+                    .roots()
+                    .last()
+                    .cloned()
+                    .ok_or(ProjectError::RootNotFound)?;
+                let tree = project.scan_root(&root.id());
+                Ok((project, root, tree))
+            })
+        })),
+        ProjectOperation::ProbeRoot { project, binding } => ProjectCompletion::RootProbed {
+            root: binding.id(),
+            result: repository.and_then(|repo| {
+                repo.with_project(&project, |current| {
+                    current.check_binding(&binding)?;
+                    current
+                        .check_root(&binding.id())
+                        .map_err(|error| match error {
+                            ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                            _ => error,
+                        })
+                })
+            }),
+        },
+        ProjectOperation::MaintainRoot {
+            expected,
+            root,
+            change,
+        } => ProjectCompletion::RootMaintained(repository.and_then(|repo| {
+            let project = match change {
+                RootChange::Retry => expected,
+                RootChange::Relink(path) => {
+                    RootMaintenance::new(&repo, recovery.as_ref().map_err(|error| *error)?)
+                        .relink(&expected, root, &path)?
+                }
+                RootChange::Remove => {
+                    let project =
+                        RootMaintenance::new(&repo, recovery.as_ref().map_err(|error| *error)?)
+                            .remove(&expected, root)?;
+                    return Ok(RootUpdate::Removed { project, root });
+                }
+            };
+            // Проверяем весь свежий снимок, сканируем и обновляем кэш под
+            // общим lock каталога; параллельный relink/remove не может
+            // перенаправить работу в другую привязку между проверками.
+            repo.with_project(&project.id(), |current| {
+                current.check_catalog_snapshot(&project)?;
+                let tree = current.scan_root(&root);
+                let project = if tree.is_ok() {
+                    repo.refresh_server_artifacts(current.clone(), Some(root))
+                } else {
+                    current.clone()
+                };
+                Ok(RootUpdate::Scanned {
+                    project,
+                    root,
+                    tree,
+                })
+            })
         })),
         ProjectOperation::ReadFile {
+            binding,
             project,
             id,
             source,
         } => ProjectCompletion::ReadFile {
             project,
             id,
-            result: load_file(repository, recovery, project, &source),
+            result: load_file(repository, recovery, project, &source, &binding),
         },
         ProjectOperation::LoadImage {
+            binding,
             project,
             id,
             source,
         } => ProjectCompletion::ImageLoaded {
             project,
             id,
-            result: load_file(repository, recovery, project, &source),
+            result: load_file(repository, recovery, project, &source, &binding),
         },
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
         }
         ProjectOperation::CheckImport {
+            binding,
             project,
             root,
             target,
             sources,
         } => {
             let result = repository.clone().and_then(|repo| {
-                let project_data = repo.open(&project)?;
-                project_data.import_conflicts(root, target.as_deref(), &sources)
+                repo.with_project(&project, |project_data| {
+                    project_data.check_binding(&binding)?;
+                    project_data
+                        .import_conflicts(root, target.as_deref(), &sources)
+                        .map_err(|error| unavailable_root(project_data, root).unwrap_or(error))
+                })
             });
             ProjectCompletion::ImportChecked {
+                binding,
                 project,
                 root,
                 target,
@@ -291,6 +375,7 @@ fn execute(
             }
         }
         ProjectOperation::Import {
+            binding,
             project,
             root,
             target,
@@ -301,14 +386,28 @@ fn execute(
                 .as_ref()
                 .map_err(|error| *error)
                 .and_then(|repo| {
-                    let project_data = repo.open(&project)?;
-                    project_data.import_files(root, target.as_deref(), &sources, mode)
+                    repo.with_project(&project, |project_data| {
+                        project_data.check_binding(&binding)?;
+                        project_data
+                            .import_files(root, target.as_deref(), &sources, mode)
+                            .map_err(|error| {
+                                if error == ProjectError::ImportRollbackFailed {
+                                    error
+                                } else {
+                                    unavailable_root(project_data, root).unwrap_or(error)
+                                }
+                            })
+                    })
                 });
             let tree = match result.as_ref() {
-                Ok(_) | Err(ProjectError::ImportRollbackFailed) => repository
-                    .clone()
-                    .and_then(|repo| repo.open(&project))
-                    .and_then(|project| project.scan_root(&root)),
+                Ok(_) | Err(ProjectError::ImportRollbackFailed) => {
+                    repository.clone().and_then(|repo| {
+                        repo.with_project(&project, |project| {
+                            project.check_binding(&binding)?;
+                            project.scan_root(&root)
+                        })
+                    })
+                }
                 Err(error) => Err(*error),
             };
             ProjectCompletion::Imported {
@@ -352,18 +451,37 @@ fn load_file(
     recovery: Result<RecoveryRepository, ProjectError>,
     project: msstudio::projects::ProjectId,
     source: &ProjectFileId,
+    binding: &RootBinding,
 ) -> Result<LoadedFile, ImagePreviewError> {
-    let project = repository
-        .and_then(|repository| repository.open(&project))
-        .map_err(ImagePreviewError::Project)?;
     let recovery = recovery.as_ref().map_err(|error| *error);
-    match classify_file(&project, recovery, source).map_err(ImagePreviewError::Project)? {
+    repository
+        .and_then(|repo| {
+            repo.with_project(&project, |project| {
+                project.check_binding(binding)?;
+                let result = load_bound_file(project, recovery, source);
+                if result.is_err()
+                    && let Some(error) = unavailable_root(project, source.root_id())
+                {
+                    return Err(error);
+                }
+                Ok(result)
+            })
+        })
+        .map_err(ImagePreviewError::Project)?
+}
+
+fn load_bound_file(
+    project: &Project,
+    recovery: Result<&RecoveryRepository, ProjectError>,
+    source: &ProjectFileId,
+) -> Result<LoadedFile, ImagePreviewError> {
+    match classify_file(project, recovery, source).map_err(ImagePreviewError::Project)? {
         RestoredFile::Text(document) => Ok(LoadedFile::Text(*document)),
         RestoredFile::Image(_) => match project.read_image(source) {
             Ok(image) => Ok(LoadedFile::Image(image)),
             // Сигнатура BMP/GIF может встретиться и в текстовом файле;
             // кроме того, файл мог измениться между проверкой и чтением.
-            Err(image_error) => read_document(&project, recovery, source)
+            Err(image_error) => read_document(project, recovery, source)
                 .map(LoadedFile::Text)
                 .map_err(|_| image_error),
         },
@@ -396,19 +514,23 @@ fn execute_save(
 ) -> SaveResult {
     let encoded = job.encoded();
     let result = repository.and_then(|repository| {
-        let project = repository.open(&job.project)?;
-        let recovery = recovery?;
-        let raw = encoded.as_deref().ok_or(ProjectError::InvalidText)?;
-        match job.phase {
-            SavePhase::Record => recovery.record_draft(
-                &project,
-                &job.source,
-                &job.baseline,
-                raw,
-                job.previous.as_deref(),
-            ),
-            SavePhase::Commit => recovery.commit_draft(&project, &job.source, &job.baseline, raw),
-        }
+        repository.with_project(&job.project, |project| {
+            project.check_binding(&job.binding)?;
+            let recovery = recovery?;
+            let raw = encoded.as_deref().ok_or(ProjectError::InvalidText)?;
+            match job.phase {
+                SavePhase::Record => recovery.record_draft(
+                    project,
+                    &job.source,
+                    &job.baseline,
+                    raw,
+                    job.previous.as_deref(),
+                ),
+                SavePhase::Commit => {
+                    recovery.commit_draft(project, &job.source, &job.baseline, raw)
+                }
+            }
+        })
     });
     let analysis = (job.phase == SavePhase::Record).then(|| job.analyze());
     SaveResult {
@@ -423,11 +545,17 @@ fn scan_project(project: &Project) -> Workspace {
     let mut workspace = Workspace::for_project(project);
     for root in project.roots() {
         let tree = if workspace.can_index_root() {
-            project.scan_root(&root.id()).ok()
+            project.scan_root(&root.id()).map(Some)
         } else {
-            None
+            project.check_root(&root.id()).map(|()| None)
         };
-        workspace.append_root(root, tree.as_ref(), false);
+        workspace.append_root(
+            root,
+            tree.as_ref()
+                .map(|tree| tree.as_ref())
+                .map_err(|error| *error),
+            false,
+        );
     }
     workspace
 }
@@ -782,6 +910,7 @@ mod tests {
         let project = repo.add_root(&id, "root", &root).unwrap();
         let request = || ExternalOpenRequest {
             project: id,
+            binding: project.roots()[0].binding(),
             source: ProjectFileId::new(project.roots()[0].id(), PathBuf::from("nested").join(name)),
             target: ExternalOpenTarget::AssociatedApplication,
         };
@@ -868,7 +997,7 @@ mod tests {
         assert!(store.contains("vanilla") && store.contains("DummyPlugin"));
         assert!(!store.contains(&*root.to_string_lossy()));
         let op = ProjectOperation::AddRoot {
-            project: id,
+            expected: project.clone(),
             name: "proxy".to_owned(),
             path: proxy,
         };
@@ -2641,7 +2770,7 @@ mod tests {
         state.dispatch(Action::SetCaret(game_file, 2, 4));
         state.dispatch(Action::SetEditorScroll(game_file, 5, 90));
         state.dispatch(Action::SetTreeScroll(roots[0], 7, 42));
-        state.dispatch(Action::SelectRoot(roots[1]));
+        action(&mut state, &repo, Action::SelectRoot(roots[1]));
         assert_eq!(state.model().project.unwrap().scroll, Some([0, 0]));
         state.dispatch(Action::SetTreeScroll(roots[1], 13, 69));
         let proxy_file = state
@@ -2659,7 +2788,7 @@ mod tests {
         action(&mut state, &repo, Action::OpenFile(proxy_file));
         state.dispatch(Action::SetCaret(proxy_file, 1, 5));
         state.dispatch(Action::SetEditorScroll(proxy_file, 10, 30));
-        state.dispatch(Action::SelectRoot(roots[0]));
+        action(&mut state, &repo, Action::SelectRoot(roots[0]));
         // Раскрытие сохраняется между сборками, открытая вкладка прокси независима.
         assert_eq!(state.model().editor.tabs.len(), 2);
         assert!(
@@ -2760,11 +2889,11 @@ mod tests {
                 .any(|row| row.selected && row.label.as_ref() == "config.yml")
         );
         assert_eq!(restored.session_snapshot(window.clone()), saved);
-        restored.dispatch(Action::SelectRoot(roots[1]));
+        action(&mut restored, &repo, Action::SelectRoot(roots[1]));
         let tree = restored.model().project.unwrap();
         assert_eq!(tree.scroll, Some([13, 69]));
         assert!(tree.restore_scroll.is_some());
-        restored.dispatch(Action::SelectRoot(roots[0]));
+        action(&mut restored, &repo, Action::SelectRoot(roots[0]));
         let tree = restored.model().project.unwrap();
         assert_eq!(tree.scroll, Some([7, 42]));
         assert!(
@@ -2842,11 +2971,11 @@ mod tests {
         assert!(row(&state, "middle").is_none());
 
         // Одинаковый относительный путь в другой сборке не наследует раскрытие.
-        state.dispatch(Action::SelectRoot(proxy.id()));
+        action(&mut state, &repo, Action::SelectRoot(proxy.id()));
         disclosure(&mut state, "outer");
         assert!(row(&state, "middle").is_some());
         assert!(row(&state, "inner").is_none());
-        state.dispatch(Action::SelectRoot(game.id()));
+        action(&mut state, &repo, Action::SelectRoot(game.id()));
         assert!(row(&state, "middle").is_none());
 
         // Перенумерация узлов после сканирования не меняет идентичность папки.
@@ -2861,7 +2990,7 @@ mod tests {
         assert!(row(&reopened, "middle").is_none());
         disclosure(&mut reopened, "outer");
         assert!(row(&reopened, "config.yml").is_some());
-        reopened.dispatch(Action::SelectRoot(proxy.id()));
+        action(&mut reopened, &repo, Action::SelectRoot(proxy.id()));
         assert!(row(&reopened, "middle").is_some());
         assert!(row(&reopened, "inner").is_none());
     }
@@ -3076,7 +3205,8 @@ mod tests {
             .record_draft(&project, &source, "original", "unsaved text", None)
             .unwrap();
         fs::write(root.join("notes"), png).unwrap();
-        let result = load_file(Ok(repo), Ok(recovery), project_id, &source).unwrap();
+        let binding = repo.open(&project_id).unwrap().roots()[0].binding();
+        let result = load_file(Ok(repo), Ok(recovery), project_id, &source, &binding).unwrap();
         let LoadedFile::Text(document) = result else {
             panic!("lost the existing text draft")
         };
@@ -3107,5 +3237,323 @@ mod tests {
         action(&mut state, &repo, Action::OpenFile(file));
         assert!(state.model().editor.tabs.is_empty());
         assert!(state.project_status().is_some());
+    }
+
+    #[test]
+    fn root_repair_dispatch_preserves_other_tabs_and_rejects_stale_drop() {
+        use crate::localization::Key;
+        let sandbox = Sandbox::new();
+        let old = sandbox.0.join("old");
+        let moved = sandbox.0.join("moved");
+        let healthy = sandbox.0.join("healthy");
+        let empty = sandbox.0.join("empty");
+        for path in [&old, &healthy, &empty] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(old.join("same.yml"), "moved: true").unwrap();
+        fs::write(healthy.join("same.yml"), "healthy: true").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let id = repo.create("Repair").unwrap().id();
+        let project = repo.add_root(&id, "Moved", &old).unwrap();
+        let root = project.roots()[0].id();
+        let project = repo.add_root(&id, "Healthy", &healthy).unwrap();
+        let other = project.roots()[1].id();
+        let project = repo.add_root(&id, "Empty", &empty).unwrap();
+        let empty_id = project.roots()[2].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        let old_panel = state.model().project.unwrap();
+        let old_drop = state.import_target(old_panel.epoch, root, None).unwrap();
+        let TreeId::File(old_file) = old_panel.rows[0].id else {
+            panic!("expected file")
+        };
+        action(&mut state, &repo, Action::OpenFile(old_file));
+        action(&mut state, &repo, Action::SelectRoot(other));
+        let TreeId::File(other_file) = state.model().project.unwrap().rows[0].id else {
+            panic!("expected file")
+        };
+        action(&mut state, &repo, Action::OpenFile(other_file));
+        fs::rename(&old, &moved).unwrap();
+        action(&mut state, &repo, Action::SelectRoot(root));
+        action(&mut state, &repo, Action::RetryRoot(root));
+        let repair = state.model().project.unwrap();
+        assert!(repair.rows.is_empty());
+        assert!(matches!(
+            repair.repair.unwrap().1.health,
+            Some(Key::ProjectRootMissing)
+        ));
+        assert!(state.import_target(repair.epoch, root, None).is_none());
+        action(&mut state, &repo, Action::ChangeRootPath(root));
+        project_action(&mut state, &repo, ProjectAction::Close);
+        assert_eq!(repo.open(&id).unwrap(), project);
+        action(&mut state, &repo, Action::ChangeRootPath(root));
+        project_action(
+            &mut state,
+            &repo,
+            ProjectAction::EditRootPath(healthy.to_string_lossy().into()),
+        );
+        project_action(&mut state, &repo, ProjectAction::ConfirmRootChange);
+        assert!(matches!(
+            state.project_manager_model().unwrap().notice,
+            Some(Key::ProjectDuplicateRootPath)
+        ));
+        project_action(
+            &mut state,
+            &repo,
+            ProjectAction::EditRootPath(moved.to_string_lossy().into()),
+        );
+        project_action(&mut state, &repo, ProjectAction::ConfirmRootChange);
+        let panel = state.model().project.unwrap();
+        assert!(panel.repair.is_none());
+        assert_eq!(panel.root_revision, 1);
+        let TreeId::File(new_file) = panel.rows[0].id else {
+            panic!("expected file")
+        };
+        assert_ne!(new_file, old_file);
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            [other_file]
+        );
+        assert_eq!(
+            state.model().editor.document.unwrap().document.line(0),
+            "healthy: true"
+        );
+        assert!(!state.import_target_current(&old_drop));
+        assert_eq!(
+            state.import_dropped(old_drop, vec![healthy.join("same.yml")]),
+            Effect::None
+        );
+        action(&mut state, &repo, Action::OpenFile(new_file));
+        assert_eq!(
+            state.model().editor.document.unwrap().document.line(0),
+            "moved: true"
+        );
+        action(&mut state, &repo, Action::RemoveServerRoot(root));
+        project_action(&mut state, &repo, ProjectAction::ConfirmRootChange);
+        assert_eq!(state.model().editor.tabs[0].id, other_file);
+        action(&mut state, &repo, Action::SelectRoot(empty_id));
+        let panel = state.model().project.unwrap();
+        assert!(panel.rows.is_empty() && panel.repair.is_none());
+        fs::rename(&empty, sandbox.0.join("removed-empty")).unwrap();
+        action(&mut state, &repo, Action::RetryRoot(empty_id));
+        assert!(state.model().project.unwrap().repair.is_some());
+        action(&mut state, &repo, Action::RemoveServerRoot(empty_id));
+        project_action(&mut state, &repo, ProjectAction::ConfirmRootChange);
+        action(&mut state, &repo, Action::RemoveServerRoot(other));
+        project_action(&mut state, &repo, ProjectAction::ConfirmRootChange);
+        assert!(repo.open(&id).unwrap().roots().is_empty());
+        assert!(state.model().toolbar.roots.is_empty());
+        assert!(state.model().project.unwrap().root.is_none());
+        assert!(state.model().editor.tabs.is_empty());
+        assert_eq!(
+            fs::read_to_string(moved.join("same.yml")).unwrap(),
+            "moved: true"
+        );
+        assert_eq!(
+            fs::read_to_string(healthy.join("same.yml")).unwrap(),
+            "healthy: true"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_save_read_external_and_session_are_not_redirected_after_relink() {
+        use crate::presentation::ExternalOpenTarget;
+        use std::time::Instant;
+        let sandbox = Sandbox::new();
+        let old = sandbox.0.join("old");
+        let new = sandbox.0.join("new");
+        for dir in [&old, &new] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("same.txt"), "same baseline").unwrap();
+        }
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let id = repo.create("Repair").unwrap().id();
+        let project = repo.add_root(&id, "Main", &old).unwrap();
+        let root = project.roots()[0].id();
+        let source = ProjectFileId::new(root, "same.txt".into());
+        let journal = RecoveryRepository::new(sandbox.0.join("drafts"));
+        let mut workspace = scan_project(&project);
+        let file = workspace.file_ids()[0];
+        assert!(workspace.accept_loaded_file(
+            file,
+            LoadedFile::Text(LoadedDocument::new(
+                "same baseline".into(),
+                Ok(None),
+                source.relative_path()
+            ))
+        ));
+        let old_session = workspace.session_state().unwrap();
+        let document = workspace.document(file).unwrap().edited("new edit".into());
+        assert!(workspace.replace_document(file, document, Instant::now()));
+        assert!(workspace.stale_exit_files(&[file]).is_none());
+        let job = workspace.next_save(Instant::now(), true).0.unwrap();
+        let linked = RootMaintenance::new(&repo, &journal)
+            .relink(&project, root, &new)
+            .unwrap();
+        let result = execute_save(Ok(repo.clone()), Ok(journal.clone()), job);
+        assert_eq!(result.result, Err(ProjectError::RootBindingChanged));
+        assert!(workspace.finish_save(result));
+        assert!(workspace.tab_has_pending_data(file));
+        assert_eq!(workspace.document(file).unwrap().text.as_ref(), "new edit");
+        assert_eq!(workspace.stale_exit_files(&[file]), Some(vec![file]));
+        assert_eq!(
+            workspace.stale_draft_text(file).as_deref(),
+            Some("new edit")
+        );
+        assert!(journal.list(&linked).unwrap().is_empty());
+        assert!(matches!(
+            load_file(
+                Ok(repo.clone()),
+                Ok(journal.clone()),
+                id,
+                &source,
+                &project.roots()[0].binding()
+            ),
+            Err(ImagePreviewError::Project(ProjectError::RootBindingChanged))
+        ));
+        let request = ExternalOpenRequest {
+            project: id,
+            source: source.clone(),
+            binding: project.roots()[0].binding(),
+            target: ExternalOpenTarget::FileManager,
+        };
+        assert_eq!(
+            execute_external_open(Ok(repo.clone()), request, |resolve, _| {
+                let _ = resolve()?;
+                panic!("stale launch")
+            }),
+            Err(ExternalOpenError::FileUnavailable)
+        );
+        let mut fresh = scan_project(&linked);
+        assert!(fresh.restore_session(&linked, &old_session, |_| panic!("stale session read")));
+        assert!(fresh.open_files().is_empty());
+        assert_eq!(
+            fs::read_to_string(new.join("same.txt")).unwrap(),
+            "same baseline"
+        );
+        assert_eq!(
+            fs::read_to_string(old.join("same.txt")).unwrap(),
+            "same baseline"
+        );
+    }
+
+    #[test]
+    fn stale_add_rejects_catalog_change_without_retargeting_old_rows() {
+        use crate::{
+            localization::Key,
+            presentation::{ExternalOpenTarget, FilePathKind},
+        };
+        let sandbox = Sandbox::new();
+        let old = sandbox.0.join("old");
+        let new = sandbox.0.join("new");
+        let extra = sandbox.0.join("extra");
+        for dir in [&old, &new, &extra] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(old.join("same.txt"), "old").unwrap();
+        fs::write(new.join("same.txt"), "new").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("Repair").unwrap();
+        let project = repo.add_root(&project.id(), "Main", &old).unwrap();
+        let root = project.roots()[0].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let TreeId::File(file) = state.model().project.unwrap().rows[0].id else {
+            panic!("expected text")
+        };
+        let another = ProjectRepository::new(repo.storage_path().to_path_buf());
+        let recovery = RecoveryRepository::new(sandbox.0.join("drafts"));
+        let current = RootMaintenance::new(&another, &recovery)
+            .relink(&project, root, &new)
+            .unwrap();
+        action(&mut state, &repo, Action::AddServerRoot);
+        project_action(
+            &mut state,
+            &repo,
+            ProjectAction::EditRootName("Extra".into()),
+        );
+        project_action(
+            &mut state,
+            &repo,
+            ProjectAction::EditRootPath(extra.to_string_lossy().into()),
+        );
+        project_action(&mut state, &repo, ProjectAction::AddRoot);
+        assert!(matches!(
+            state.project_manager_model().unwrap().notice,
+            Some(Key::ProjectRootBindingChanged)
+        ));
+        assert_eq!(repo.open(&project.id()).unwrap(), current);
+        assert!(!extra.join(".msstudio").exists());
+        project_action(&mut state, &repo, ProjectAction::Close);
+        assert_eq!(
+            state.dispatch(Action::CopyFilePath(file, FilePathKind::Absolute)),
+            Effect::Clipboard(old.join("same.txt").to_string_lossy().into())
+        );
+        let Effect::OpenExternal(request) = state.dispatch(Action::OpenFileExternally(
+            file,
+            ExternalOpenTarget::FileManager,
+        )) else {
+            panic!("expected action")
+        };
+        assert_eq!(
+            execute_external_open(Ok(repo.clone()), request, |resolve, _| {
+                let _ = resolve()?;
+                panic!("retargeted old row")
+            }),
+            Err(ExternalOpenError::FileUnavailable)
+        );
+    }
+
+    #[test]
+    fn missing_file_does_not_mark_healthy_root_but_missing_root_does() {
+        use crate::localization::Key;
+        let sandbox = Sandbox::new();
+        let dir = sandbox.0.join("server");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("first.txt"), "one").unwrap();
+        fs::write(dir.join("second.txt"), "two").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("Repair").unwrap();
+        let project = repo.add_root(&project.id(), "Main", &dir).unwrap();
+        let root = project.roots()[0].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let (TreeId::File(first), TreeId::File(second)) = (panel.rows[0].id, panel.rows[1].id)
+        else {
+            panic!("expected two files")
+        };
+        fs::remove_file(dir.join("first.txt")).unwrap();
+        action(&mut state, &repo, Action::OpenFile(first));
+        assert!(state.model().project.unwrap().repair.is_none());
+        let stale_drop = state.import_target(panel.epoch, root, None).unwrap();
+        fs::rename(&dir, sandbox.0.join("relocated")).unwrap();
+        action(&mut state, &repo, Action::OpenFile(second));
+        assert!(matches!(
+            state.model().project.unwrap().repair.unwrap().1.health,
+            Some(Key::ProjectRootMissing)
+        ));
+        assert!(!state.import_target_current(&stale_drop));
+        fs::rename(sandbox.0.join("relocated"), &dir).unwrap();
+        action(&mut state, &repo, Action::RetryRoot(root));
+        let panel = state.model().project.unwrap();
+        let target = state.import_target(panel.epoch, root, None).unwrap();
+        fs::rename(&dir, sandbox.0.join("relocated")).unwrap();
+        let incoming = sandbox.0.join("incoming.txt");
+        fs::write(&incoming, "copy source").unwrap();
+        let effect = state.import_dropped(target, vec![incoming.clone()]);
+        complete(&mut state, &repo, effect);
+        assert!(state.model().project.unwrap().repair.is_some());
+        assert_eq!(fs::read_to_string(incoming).unwrap(), "copy source");
     }
 }

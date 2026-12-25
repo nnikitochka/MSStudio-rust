@@ -43,6 +43,7 @@ enum Activity {
     NoProject,
     Searching(SearchRequestId),
     Failed,
+    Stale,
     Finished(ContentSummary),
 }
 
@@ -101,10 +102,21 @@ impl TextSearch {
             return None;
         }
 
+        let report = match completion.report {
+            Ok(report) => report,
+            Err(msstudio::projects::ProjectError::RootBindingChanged) => {
+                self.activity = Activity::Stale;
+                return Some(Vec::new());
+            }
+            Err(_) => {
+                self.activity = Activity::Failed;
+                return Some(Vec::new());
+            }
+        };
+
         // Ищем локальные FileId только для найденных путей. Не копируем карту
         // всех файлов и не проходим всё дерево отдельно для каждого совпадения.
-        let sources = completion
-            .report
+        let sources = report
             .hits
             .iter()
             .map(|hit| &hit.file)
@@ -122,13 +134,12 @@ impl TextSearch {
             .filter(|source| !by_source.contains_key(*source))
             .count();
         let summary = ContentSummary {
-            found: completion.report.hits.len(),
-            skipped_files: completion.report.skipped_files + missing_files,
-            incomplete_roots: completion.report.incomplete_roots,
-            limited: completion.report.limit_reached,
+            found: report.hits.len(),
+            skipped_files: report.skipped_files + missing_files,
+            incomplete_roots: report.incomplete_roots,
+            limited: report.limit_reached,
         };
-        let rows = completion
-            .report
+        let rows = report
             .hits
             .into_iter()
             .filter_map(|hit| {
@@ -157,6 +168,7 @@ impl TextSearch {
             Activity::NoProject => Key::SearchTextNoProject,
             Activity::Searching(_) => Key::SearchTextSearching,
             Activity::Failed => Key::SearchTextFailed,
+            Activity::Stale => Key::SearchTextBindingChanged,
             Activity::Finished(summary) if summary.partial() => Key::SearchTextPartialEmpty,
             Activity::Finished(_) => Key::SearchNoResults,
         }

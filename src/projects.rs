@@ -18,6 +18,7 @@ mod images;
 mod import;
 mod recovery;
 mod repository;
+mod root_management;
 mod server_artifacts;
 mod server_core;
 mod server_plugins;
@@ -28,6 +29,7 @@ mod tests;
 pub use import::{ImportConflicts, ImportMode};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
+pub use root_management::RootMaintenance;
 pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
 pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
@@ -89,6 +91,8 @@ pub struct ServerRoot {
     name: String,
     #[serde(with = "stored_path")]
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    revision: u64,
     // Читается для совместимости со старым каталогом; данные инспекции
     // теперь сохраняются вместе, внутри самой переносимой сборки.
     #[serde(default, rename = "core", skip_serializing)]
@@ -97,7 +101,35 @@ pub struct ServerRoot {
     artifacts: Option<Arc<BuildArtifacts>>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Версия конкретной привязки, не идентификатор содержимого каталога.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootBinding {
+    id: ServerRootId,
+    path: PathBuf,
+    revision: u64,
+}
+
+impl RootBinding {
+    pub fn id(&self) -> ServerRootId {
+        self.id
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 impl ServerRoot {
+    pub fn binding(&self) -> RootBinding {
+        RootBinding {
+            id: self.id,
+            path: self.path.clone(),
+            revision: self.revision,
+        }
+    }
     pub fn id(&self) -> ServerRootId {
         self.id
     }
@@ -148,14 +180,47 @@ impl Project {
             return;
         }
         for root in &mut self.roots {
-            if let Some(old) = previous
-                .roots
-                .iter()
-                .find(|old| old.id == root.id && old.path == root.path && old.artifacts.is_some())
+            if root.artifacts.is_none()
+                && let Some(old) = previous
+                    .roots
+                    .iter()
+                    .find(|old| old.binding() == root.binding() && old.artifacts.is_some())
             {
                 root.artifacts.clone_from(&old.artifacts);
             }
         }
+    }
+
+    /// Сравниваем только фактически сохранённую структуру проекта, не кэш JAR.
+    pub fn check_catalog_snapshot(&self, expected: &Self) -> Result<(), ProjectError> {
+        if self.id != expected.id
+            || self.name != expected.name
+            || self.roots.len() != expected.roots.len()
+            || !self
+                .roots
+                .iter()
+                .zip(&expected.roots)
+                .all(|(a, b)| a.name == b.name && a.binding() == b.binding())
+        {
+            return Err(ProjectError::RootBindingChanged);
+        }
+        Ok(())
+    }
+
+    pub fn check_binding(&self, binding: &RootBinding) -> Result<(), ProjectError> {
+        let root = self
+            .root(&binding.id)
+            .map_err(|_| ProjectError::RootBindingChanged)?;
+        if root.binding() != *binding {
+            return Err(ProjectError::RootBindingChanged);
+        }
+        Ok(())
+    }
+
+    pub fn check_root(&self, id: &ServerRootId) -> Result<(), ProjectError> {
+        let root = self.root(id)?;
+        crate::project_files::check_registered_root(root.path())?;
+        Ok(())
     }
 
     pub fn scan_root(&self, id: &ServerRootId) -> Result<ProjectTree, ProjectError> {
@@ -252,6 +317,9 @@ pub enum ProjectError {
     DuplicateRootPath,
     ProjectNotFound,
     RootNotFound,
+    RootBindingChanged,
+    RootUnavailable(io::ErrorKind),
+    RootHasDrafts,
     RootLimit,
     RootOverlapsStorage,
     InvalidRoot,

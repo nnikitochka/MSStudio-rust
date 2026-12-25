@@ -148,7 +148,7 @@ impl Studio {
     ) -> Self {
         configure_theme(context, &ISLAND_DARK);
         let wake = context.clone();
-        presentation.configure_search_wake(move || wake.request_repaint());
+        presentation.configure_search_wake(project_io.repository(), move || wake.request_repaint());
         Self {
             localization,
             presentation,
@@ -1433,5 +1433,135 @@ mod tests {
         assert_eq!(studio.presentation.model().focus, FocusTarget::Editor);
         press(&context, &mut studio, KeyboardKey::Escape, Modifiers::SHIFT);
         assert!(studio.presentation.model().project.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn egui_stale_buffer_exit_requires_explicit_second_confirmation() {
+        use crate::{
+            presentation::{ProjectAction, ProjectCompletion},
+            workspace::{LoadedDocument, LoadedFile, SaveResult, Workspace},
+        };
+        use msstudio::projects::{ProjectError, ProjectRepository};
+        use std::{
+            fs,
+            path::PathBuf,
+            time::{Instant, SystemTime, UNIX_EPOCH},
+        };
+        struct Area(PathBuf);
+        impl Drop for Area {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let area = Area(std::env::temp_dir().join(format!(
+                "msstudio-stale-ui-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+        fs::create_dir(&area.0).unwrap();
+        let root_path = area.0.join("root");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("a.txt"), "old").unwrap();
+        fs::write(root_path.join("b.txt"), "other").unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("Test").unwrap();
+        let project = repo.add_root(&project.id(), "Build", &root_path).unwrap();
+        let root = &project.roots()[0];
+        let mut workspace = Workspace::for_project(&project);
+        workspace.append_root(
+            root,
+            Ok(Some(&project.scan_root(&root.id()).unwrap())),
+            true,
+        );
+        let file = workspace.file_ids()[0];
+        let other = workspace.file_ids()[1];
+        assert!(workspace.accept_loaded_file(
+            other,
+            LoadedFile::Text(LoadedDocument::new(
+                "other".into(),
+                Ok(None),
+                std::path::Path::new("b.txt")
+            ))
+        ));
+        assert!(workspace.accept_loaded_file(
+            file,
+            LoadedFile::Text(LoadedDocument::new(
+                "old".into(),
+                Ok(None),
+                std::path::Path::new("a.txt")
+            ))
+        ));
+        let context = Context::default();
+        let mut state = Presentation::new(Localization::russian());
+        state.open_project_manager();
+        state.complete_project(ProjectCompletion::Listed(Ok(vec![project.clone()])));
+        state.dispatch_project(ProjectAction::Open(project.id()));
+        state.complete_project(ProjectCompletion::Opened(Ok((project, workspace))));
+        assert!(state.update_text(file, "unsaved text".into(), Instant::now()));
+        let job = state.next_save(Instant::now(), true).0.unwrap();
+        let encoded = job.encoded();
+        state.finish_save(SaveResult {
+            job,
+            result: Err(ProjectError::RootBindingChanged),
+            analysis: None,
+            encoded,
+        });
+        assert_eq!(
+            state.copy_stale_draft(file),
+            Effect::Clipboard("unsaved text".into())
+        );
+        // Нельзя отказаться от обычной несохранённой вкладки в группе.
+        state.dispatch(Action::OpenFile(other));
+        assert!(state.update_text(other, "different".into(), Instant::now()));
+        assert!(state.stale_exit_files(&[file, other]).is_none());
+        let mut studio = Studio::with_state(
+            &context,
+            Localization::russian(),
+            false,
+            false,
+            false,
+            state,
+            ProjectIo::new(Ok(repo)),
+        );
+        assert!(studio.guard_action(&context, Action::CloseFile(file)));
+        fn text_pos(output: &FullOutput, text: &str) -> Option<eframe::egui::Pos2> {
+            fn find(shape: &eframe::egui::Shape, text: &str) -> Option<eframe::egui::Pos2> {
+                match shape {
+                    eframe::egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.pos + t.galley.size() / 2.)
+                    }
+                    eframe::egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| find(&s.shape, text))
+        }
+        flush(&context, &mut studio);
+        let out = frame(&context, &mut studio, Vec::new(), Modifiers::NONE);
+        let leave = text_pos(&out, Localization::russian().text(Key::EditorStaleExit))
+            .expect("explicit stale exit button");
+        click(&context, &mut studio, leave);
+        assert_eq!(studio.presentation.model().editor.tabs.len(), 2);
+        let out = frame(&context, &mut studio, Vec::new(), Modifiers::NONE);
+        let confirm = text_pos(
+            &out,
+            Localization::russian().text(Key::EditorStaleConfirmExit),
+        )
+        .expect("independent confirmation button");
+        click(&context, &mut studio, confirm);
+        assert!(studio.pending_edit_exit.is_none());
+        let tabs = studio.presentation.model().editor.tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, other);
+        assert!(tabs[0].dirty);
+        assert_eq!(fs::read_to_string(root_path.join("a.txt")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(root_path.join("b.txt")).unwrap(),
+            "other"
+        );
     }
 }

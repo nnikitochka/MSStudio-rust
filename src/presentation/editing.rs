@@ -1,7 +1,7 @@
 //! Намерения закрытия, изменения документа и состояние автосохранения.
 use std::time::Instant;
 
-use super::{Action, FocusTarget, Presentation, ProjectAction, WindowAction};
+use super::{Action, Effect, FocusTarget, Presentation, ProjectAction, WindowAction};
 use crate::{
     localization::Key,
     workspace::{EditStatus, FileId, PreviewText, SaveJob, SaveResult, TabGroup},
@@ -111,6 +111,28 @@ impl Presentation {
         None
     }
 
+    pub(crate) fn stale_exit_files(&self, files: &[FileId]) -> Option<Vec<(FileId, String)>> {
+        Some(
+            self.workspace
+                .stale_exit_files(files)?
+                .into_iter()
+                .map(|file| {
+                    let name = self
+                        .workspace
+                        .file(file)
+                        .map_or_else(String::new, |meta| meta.name.to_string());
+                    (file, name)
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn copy_stale_draft(&self, file: FileId) -> Effect {
+        self.workspace
+            .stale_draft_text(file)
+            .map_or(Effect::None, Effect::Clipboard)
+    }
+
     pub(crate) fn edit_blockers(&self, files: &[FileId]) -> (bool, bool) {
         self.workspace.edit_blockers(files)
     }
@@ -183,6 +205,10 @@ pub(super) fn status_label(status: EditStatus) -> Key {
             error: ProjectError::SaveConflict,
             ..
         } => Key::EditorSaveConflict,
+        EditStatus::Failure {
+            error: ProjectError::RootBindingChanged,
+            ..
+        } => Key::EditorStaleStatus,
         EditStatus::Failure { durable: true, .. } => Key::EditorDraftPreserved,
         EditStatus::Failure { durable: false, .. } => Key::EditorRecoveryError,
     }
