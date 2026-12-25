@@ -13,6 +13,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -94,15 +95,46 @@ fn temporary(prefix: &str) -> OsString {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
+fn backup_name(original: &OsStr) -> OsString {
+    let prefix = temporary("import-backup");
+    let mut name = prefix.clone();
+    name.push("-");
+    name.push(original);
+    // Keep the original basename in the recovery filename when it fits NTFS.
+    if name.encode_wide().count() <= 255 && valid_name(&name) {
+        name
+    } else {
+        prefix
+    }
+}
 struct Backup {
     file: File,
-    stamp: Stamp,
+    name: OsString,
+    original: Stamp,
+    verified: Option<Stamp>,
+}
+impl Backup {
+    fn current(&self, dir: &PinnedDir) -> Option<Stamp> {
+        let current = revision(&self.file).ok()?;
+        let expected = match self.verified {
+            Some(verified) => verified == current,
+            None => self.original.matches_after_move(current),
+        };
+        (expected && existing(dir, &self.name).ok().flatten() == Some(current)).then_some(current)
+    }
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InstallPoint {
+    BackupMoved,
+    Published,
 }
 pub(in crate::projects) struct StagedFile<'a> {
     dir: &'a PinnedDir,
     file: File,
+    stage_name: OsString,
     staged: Stamp,
     published: bool,
+    published_verified: bool,
     preserve: bool,
     backup: Option<Backup>,
 }
@@ -112,7 +144,7 @@ impl<'a> StagedFile<'a> {
         input: &mut File,
         expected: &Stamp,
     ) -> Result<Self, ProjectError> {
-        let file = loop {
+        let (file, stage_name) = loop {
             let name = temporary("import");
             match dir.open_file(
                 &name,
@@ -121,17 +153,26 @@ impl<'a> StagedFile<'a> {
                     .share_mode(FILE_SHARE_READ)
                     .create_new(true),
             ) {
-                Ok(f) => break f,
+                Ok(f) => break (f, name),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
         };
-        let initial = revision(&file)?;
+        let initial = match revision(&file) {
+            Ok(initial) => initial,
+            Err(error) => {
+                // The just-created exact handle belongs exclusively to this operation.
+                let _ = remove_file(&file);
+                return Err(error.into());
+            }
+        };
         let mut staged = Self {
             dir,
             file,
+            stage_name,
             staged: initial,
             published: false,
+            published_verified: false,
             preserve: false,
             backup: None,
         };
@@ -148,68 +189,103 @@ impl<'a> StagedFile<'a> {
         name: &OsStr,
         previous: Option<Stamp>,
     ) -> Result<(), ProjectError> {
-        if existing(self.dir, name)? != previous || revision(&self.file)? != self.staged {
-            return Err(ProjectError::ImportDestinationChanged);
-        }
-        if let Some(old) = previous {
-            let old_handle = self
-                .dir
-                .open_file(
-                    name,
-                    FileOptions::new()
-                        .access_mode(GENERIC_READ | DELETE)
-                        .share_mode(FILE_SHARE_READ),
-                )
-                .map_err(|_| ProjectError::ImportDestinationChanged)?;
-            if revision(&old_handle)? != old {
+        self.install_with(name, previous, |_| Ok(()))
+    }
+    fn install_with(
+        &mut self,
+        name: &OsStr,
+        previous: Option<Stamp>,
+        mut checkpoint: impl FnMut(InstallPoint) -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError> {
+        let result = (|| {
+            if existing(self.dir, name)? != previous || revision(&self.file)? != self.staged {
                 return Err(ProjectError::ImportDestinationChanged);
             }
-            // Replacing a file must not discard ADS/EAs, special attributes,
-            // hard-link aliases or explicit security metadata. Compare against
-            // the actual staged file, whose ACL is inherited from this parent.
-            check_shape(&old_handle).map_err(|_| ProjectError::ImportDestinationInvalid)?;
-            check_shape(&self.file).map_err(|_| ProjectError::ImportDestinationInvalid)?;
-            let original_security = SecuritySnapshot::read(&old_handle)
-                .map_err(|_| ProjectError::ImportDestinationInvalid)?;
-            let staged_security = SecuritySnapshot::read(&self.file)
-                .map_err(|_| ProjectError::ImportDestinationInvalid)?;
-            if original_security != staged_security || revision(&old_handle)? != old {
-                return Err(ProjectError::ImportDestinationInvalid);
-            }
-            let backup_name = temporary("backup");
-            // No replacement of backup or destination, even if a concurrent process
-            // creates a name during staging. Keep original bytes if rollback fails.
-            rename_file(&old_handle, self.dir, &backup_name, false)?;
-            let moved = revision(&old_handle).map_err(|_| ProjectError::ImportRollbackFailed)?;
-            if !old.matches_after_move(moved) {
-                return Err(ProjectError::ImportRollbackFailed);
-            }
-            self.backup = Some(Backup {
-                file: old_handle,
-                stamp: moved,
-            });
-        }
-        if rename_file(&self.file, self.dir, name, false).is_err() {
-            if let Some(backup) = self.backup.take() {
-                if revision(&backup.file).ok() != Some(backup.stamp)
-                    || rename_file(&backup.file, self.dir, name, false).is_err()
-                {
-                    self.preserve = true;
-                    return Err(ProjectError::ImportRollbackFailed);
+            if let Some(old) = previous {
+                let old_handle = self
+                    .dir
+                    .open_file(
+                        name,
+                        FileOptions::new()
+                            .access_mode(GENERIC_READ | DELETE)
+                            .share_mode(FILE_SHARE_READ),
+                    )
+                    .map_err(|_| ProjectError::ImportDestinationChanged)?;
+                if revision(&old_handle)? != old {
+                    return Err(ProjectError::ImportDestinationChanged);
                 }
+                // Refuse to discard ADS/EAs, special attributes, or explicit ACLs.
+                check_shape(&old_handle).map_err(|_| ProjectError::ImportDestinationInvalid)?;
+                check_shape(&self.file).map_err(|_| ProjectError::ImportDestinationInvalid)?;
+                let original_security = SecuritySnapshot::read(&old_handle)
+                    .map_err(|_| ProjectError::ImportDestinationInvalid)?;
+                let staged_security = SecuritySnapshot::read(&self.file)
+                    .map_err(|_| ProjectError::ImportDestinationInvalid)?;
+                if original_security != staged_security || revision(&old_handle)? != old {
+                    return Err(ProjectError::ImportDestinationInvalid);
+                }
+                let backup_name = backup_name(name);
+                let renamed = rename_file(&old_handle, self.dir, &backup_name, false);
+                if let Err(error) = &renamed {
+                    // A plain refused syscall that left the original in place needs
+                    // no rollback. Otherwise retain the handle to resolve ambiguity.
+                    if revision(&old_handle).ok() == Some(old)
+                        && existing(self.dir, name).ok().flatten() == Some(old)
+                    {
+                        return Err(ProjectError::Io(error.kind()));
+                    }
+                }
+                // Capture ownership/location immediately, before any fallible query.
+                self.backup = Some(Backup {
+                    file: old_handle,
+                    name: backup_name,
+                    original: old,
+                    verified: None,
+                });
+                if renamed.is_err() {
+                    return Err(ProjectError::ImportDestinationChanged);
+                }
+                checkpoint(InstallPoint::BackupMoved)?;
+                let backup = self
+                    .backup
+                    .as_mut()
+                    .expect("backup recorded before verification");
+                let moved = backup
+                    .current(self.dir)
+                    .ok_or(ProjectError::ImportDestinationChanged)?;
+                backup.verified = Some(moved);
             }
-            return Err(ProjectError::ImportDestinationChanged);
+            if rename_file(&self.file, self.dir, name, false).is_err() {
+                // If a remote/filesystem error was ambiguous, never delete an
+                // unverified publication or assume the staging name still owns it.
+                if existing(self.dir, name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.identity == self.staged.identity)
+                {
+                    self.published = true;
+                } else if existing(self.dir, &self.stage_name).ok().flatten() != Some(self.staged) {
+                    self.preserve = true;
+                }
+                return Err(ProjectError::ImportDestinationChanged);
+            }
+            self.published = true;
+            checkpoint(InstallPoint::Published)?;
+            let after = revision(&self.file).map_err(|_| ProjectError::ImportDestinationChanged)?;
+            if !self.staged.matches_after_move(after)
+                || existing(self.dir, name).ok().flatten() != Some(after)
+            {
+                return Err(ProjectError::ImportDestinationChanged);
+            }
+            self.staged = after;
+            self.published_verified = true;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if self.rollback(name) => Err(error),
+            Err(_) => Err(ProjectError::ImportRollbackFailed),
         }
-        self.published = true;
-        let after = revision(&self.file).map_err(|_| ProjectError::ImportRollbackFailed)?;
-        if !self.staged.matches_after_move(after)
-            || existing(self.dir, name).ok().flatten() != Some(after)
-        {
-            self.preserve = true;
-            return Err(ProjectError::ImportRollbackFailed);
-        }
-        self.staged = after;
-        Ok(())
     }
     pub(in crate::projects) fn published_stamp(&self) -> Stamp {
         self.staged
@@ -222,33 +298,85 @@ impl<'a> StagedFile<'a> {
         Ok(guard)
     }
     fn rollback(&mut self, name: &OsStr) -> bool {
-        if !self.published
-            || self.preserve
-            || revision(&self.file).ok() != Some(self.staged)
-            || existing(self.dir, name).ok().flatten() != Some(self.staged)
-        {
-            self.preserve = true;
-            return false;
+        if self.published {
+            let current = revision(&self.file).ok();
+            let verified = current.is_some_and(|current| {
+                let matches = if self.published_verified {
+                    current == self.staged
+                } else {
+                    self.staged.matches_after_move(current)
+                };
+                matches && existing(self.dir, name).ok().flatten() == Some(current)
+            });
+            if !verified {
+                self.preserve = true;
+                self.report_backup(name);
+                return false;
+            }
+            let stage_name = temporary("import-rollback");
+            if rename_file(&self.file, self.dir, &stage_name, false).is_err() {
+                self.preserve = true;
+                self.report_backup(name);
+                return false;
+            }
+            self.published = false;
+            self.stage_name = stage_name;
+            // Even on verification failure, the old backup may be restored if
+            // the destination is proven absent. Preserve the staged copy then.
+            if !current.is_some_and(|before| {
+                revision(&self.file).ok().is_some_and(|after| {
+                    before.matches_after_move(after)
+                        && existing(self.dir, &self.stage_name).ok().flatten() == Some(after)
+                })
+            }) {
+                self.preserve = true;
+            }
         }
-        let stage_name = temporary("rollback");
-        if rename_file(&self.file, self.dir, &stage_name, false).is_err() {
-            self.preserve = true;
-            return false;
-        }
-        self.published = false;
-        if let Some(backup) = self.backup.take() {
-            if revision(&backup.file).ok() != Some(backup.stamp)
+        if let Some(backup) = self.backup.as_mut() {
+            let current = backup.current(self.dir);
+            if current.is_none()
+                || !matches!(existing(self.dir, name), Ok(None))
                 || rename_file(&backup.file, self.dir, name, false).is_err()
             {
                 self.preserve = true;
+                self.report_backup(name);
                 return false;
             }
+            // The owned original moved back. Capture its current location before
+            // checking metadata; if verification fails we still preserve it.
+            backup.name = name.to_owned();
+            if !current.is_some_and(|before| {
+                revision(&backup.file).ok().is_some_and(|after| {
+                    before.matches_after_move(after)
+                        && existing(self.dir, name).ok().flatten() == Some(after)
+                })
+            }) {
+                self.preserve = true;
+                self.report_backup(name);
+                return false;
+            }
+            self.backup = None;
         }
-        true
+        !self.preserve
     }
-    fn finish(&mut self) -> Result<(), ProjectError> {
-        if let Some(backup) = self.backup.take() {
-            remove_file(&backup.file).map_err(|_| ProjectError::ImportRollbackFailed)?;
+    fn report_backup(&self, original: &OsStr) {
+        if let Some(backup) = &self.backup {
+            // Local process diagnostic only; UI names the target folder and
+            // .msstudio-import-* recovery files after rescanning the tree.
+            eprintln!(
+                "MS Studio: не удалось проверить откат {}. Проверьте резервный файл {}",
+                self.dir.path().join(original).display(),
+                self.dir.path().join(&backup.name).display()
+            );
+        }
+    }
+    fn finish(&mut self, original: &OsStr) -> Result<(), ProjectError> {
+        if let Some(backup) = &self.backup {
+            if remove_file(&backup.file).is_err() {
+                self.report_backup(original);
+                return Err(ProjectError::ImportRollbackFailed);
+            }
+            self.backup = None;
         }
         Ok(())
     }
@@ -310,6 +438,9 @@ pub(super) fn copy_files(
     for index in 0..plan.len() {
         let (name, old, staged) = &mut plan[index];
         if let Err(error) = staged.install(name, *old) {
+            // install() already tried to restore the current element, including
+            // failures between the syscall and its verification. Reverse prior
+            // successful elements independently, even if the current one is uncertain.
             let mut restored = true;
             for (name, _, staged) in plan[..index].iter_mut().rev() {
                 restored &= staged.rollback(name);
@@ -321,8 +452,8 @@ pub(super) fn copy_files(
             });
         }
     }
-    for (_, _, staged) in &mut plan {
-        staged.finish()?;
+    for (name, _, staged) in &mut plan {
+        staged.finish(name)?;
     }
     Ok(plan.into_iter().map(|(name, _, _)| name).collect())
 }
@@ -352,6 +483,101 @@ mod tests {
         copy_files(&root, None, &files, &names, ImportMode::Rename).unwrap();
         assert_eq!(fs::read(root.join("x (1).txt")).unwrap(), b"third");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+    #[test]
+    fn windows_current_import_rollback_after_each_namespace_change() {
+        for failure in [InstallPoint::BackupMoved, InstallPoint::Published] {
+            let area = TestArea::new();
+            let root = area.dir("root");
+            let source = area.dir("input").join("x.txt");
+            let target = root.join("x.txt");
+            fs::write(&source, b"new").unwrap();
+            fs::write(&target, b"original").unwrap();
+            let dir = PinnedDir::open(&root).unwrap();
+            let name = OsStr::new("x.txt");
+            let previous = existing(&dir, name).unwrap();
+            let (mut input, stamp) = open_source(&source).unwrap();
+            let mut staged = StagedFile::copy(&dir, &mut input, &stamp).unwrap();
+            assert_eq!(
+                staged.install_with(name, previous, |step| if step == failure {
+                    Err(ProjectError::ImportDestinationChanged)
+                } else {
+                    Ok(())
+                }),
+                Err(ProjectError::ImportDestinationChanged)
+            );
+            drop(staged);
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(fs::read(&source).unwrap(), b"new");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+    }
+    #[test]
+    fn windows_current_import_rollback_preserves_late_collision_and_original() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let source = area.dir("input").join("x.txt");
+        let target = root.join("x.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"original").unwrap();
+        let dir = PinnedDir::open(&root).unwrap();
+        let name = OsStr::new("x.txt");
+        let previous = existing(&dir, name).unwrap();
+        let (mut input, stamp) = open_source(&source).unwrap();
+        let mut staged = StagedFile::copy(&dir, &mut input, &stamp).unwrap();
+        assert_eq!(
+            staged.install_with(name, previous, |step| {
+                if step == InstallPoint::BackupMoved {
+                    fs::write(&target, b"racer").unwrap();
+                }
+                Ok(())
+            }),
+            Err(ProjectError::ImportRollbackFailed)
+        );
+        let backup = dir.path().join(&staged.backup.as_ref().unwrap().name);
+        drop(staged);
+        assert_eq!(fs::read(&target).unwrap(), b"racer");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".msstudio-import-backup-")
+        );
+    }
+    #[test]
+    fn windows_current_import_rollback_does_not_remove_changed_publication() {
+        use std::io::{Seek, SeekFrom, Write};
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let source = area.dir("input").join("x.txt");
+        let target = root.join("x.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"original").unwrap();
+        let dir = PinnedDir::open(&root).unwrap();
+        let name = OsStr::new("x.txt");
+        let previous = existing(&dir, name).unwrap();
+        let (mut input, stamp) = open_source(&source).unwrap();
+        let mut staged = StagedFile::copy(&dir, &mut input, &stamp).unwrap();
+        let mut changed = staged.file.try_clone().unwrap();
+        assert_eq!(
+            staged.install_with(name, previous, |step| {
+                if step == InstallPoint::Published {
+                    changed.seek(SeekFrom::Start(0)).unwrap();
+                    changed.write_all(b"changed publication").unwrap();
+                    changed.sync_all().unwrap();
+                    return Err(ProjectError::ImportDestinationChanged);
+                }
+                Ok(())
+            }),
+            Err(ProjectError::ImportRollbackFailed)
+        );
+        let backup = dir.path().join(&staged.backup.as_ref().unwrap().name);
+        drop(changed);
+        drop(staged);
+        assert_eq!(fs::read(&target).unwrap(), b"changed publication");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
     }
     #[test]
     fn windows_replace_refuses_target_with_alternate_stream() {
