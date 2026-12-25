@@ -1,0 +1,141 @@
+//! Якорные форматы заголовков, не поиск слов WARN/ERROR по всей строке.
+use std::ops::Range;
+
+use super::Severity;
+
+pub(super) struct Header {
+    pub severity: Severity,
+    pub token: Range<usize>,
+    pub message: usize,
+}
+
+fn clock(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() < 8
+        || b[2] != b':'
+        || b[5] != b':'
+        || ![0, 1, 3, 4, 6, 7]
+            .into_iter()
+            .all(|i| b[i].is_ascii_digit())
+        || b[..2] > b"23"[..]
+        || b[3] > b'5'
+        || b[6] > b'5'
+    {
+        return false;
+    }
+    b.len() == 8
+        || ((10..=18).contains(&b.len())
+            && matches!(b[8], b',' | b'.')
+            && b[9..].iter().all(u8::is_ascii_digit))
+}
+
+fn date(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, v)| matches!(i, 4 | 7) || v.is_ascii_digit())
+}
+
+fn header(line: &str, begin: usize, token: &str, after: &str) -> Option<Header> {
+    let level = Severity::parse(token)?;
+    Some(Header {
+        severity: level,
+        token: begin..begin + token.len(),
+        message: line.len() - after.trim_start_matches([' ', '\t']).len(),
+    })
+}
+
+fn bracketed(line: &str) -> Option<Header> {
+    let (a, rest) = line.strip_prefix('[')?.split_once(']')?;
+    // Paper/Velocity console: [HH:mm:ss LEVEL]: message.
+    if let Some((time, level)) = a.split_once(' ')
+        && clock(time)
+    {
+        let after = rest.strip_prefix(':').or_else(|| rest.strip_prefix(' '))?;
+        return header(line, 2 + time.len(), level, after);
+    }
+    // Archive/file: [HH:mm:ss] [Server thread/WARN]: message.
+    if clock(a) {
+        let (b, tail) = rest.strip_prefix(" [")?.split_once(']')?;
+        let (thread, level) = b.rsplit_once('/')?;
+        if thread.is_empty() || thread.len() > 160 || thread.contains('[') {
+            return None;
+        }
+        let after = tail.strip_prefix(':').or_else(|| tail.strip_prefix(' '))?;
+        return header(line, a.len() + 5 + thread.len(), level, after);
+    }
+    // Legacy proxies/Bukkit: [WARNING] message or [WARNING]: message.
+    let after = rest.strip_prefix(':').or_else(|| rest.strip_prefix(' '))?;
+    header(line, 1, a, after)
+}
+
+fn timestamped(line: &str) -> Option<Header> {
+    // ISO local date/time or Logback's HH:mm:ss.SSS, then optional [thread].
+    let (first, mut rest) = line.split_once(' ')?;
+    let timestamp = if date(first) {
+        let (time, tail) = rest.split_once(' ')?;
+        rest = tail;
+        time
+    } else if let Some((day, time)) = first.split_once('T') {
+        if !date(day) {
+            return None;
+        }
+        time
+    } else {
+        first
+    };
+    if !clock(timestamp) {
+        return None;
+    }
+    rest = rest.trim_start_matches([' ', '\t']);
+    if let Some(thread) = rest.strip_prefix('[') {
+        let (thread, tail) = thread.split_once(']')?;
+        if Severity::parse(thread).is_some() {
+            let after = tail.strip_prefix(':').or_else(|| tail.strip_prefix(' '))?;
+            return header(line, line.len() - rest.len() + 1, thread, after);
+        }
+        if thread.is_empty() || thread.len() > 160 || thread.contains('[') {
+            return None;
+        }
+        rest = tail.strip_prefix(' ')?.trim_start_matches([' ', '\t']);
+    }
+    let end = rest.find([' ', '\t', ':'])?;
+    let token = &rest[..end];
+    let after = &rest[end + 1..];
+    // Logback standard: time [thread] LEVEL logger - message.
+    // Split only its first bounded header delimiter (message may contain '-').
+    let preview = after.get(..after.floor_char_boundary(after.len().min(256)))?;
+    let message = if rest.as_bytes()[end] == b':' {
+        after
+    } else if let Some((logger, _)) = preview.split_once(" - ")
+        && !logger.trim().is_empty()
+        && logger
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$' | b'-'))
+    {
+        &after[logger.len() + 3..]
+    } else {
+        after
+    };
+    header(line, line.len() - rest.len(), token, message)
+}
+
+pub(super) fn classify(line: &str, jul: bool) -> Option<Header> {
+    // Разбор структуры ограничен префиксом, даже у гигантской строки.
+    let prefix = &line[..line.floor_char_boundary(line.len().min(512))];
+    let mut found = if prefix.starts_with('[') {
+        bracketed(prefix)
+    } else {
+        timestamped(prefix).or_else(|| {
+            let (level, after) = prefix.split_once(": ")?;
+            jul.then(|| header(prefix, 0, level, after)).flatten()
+        })
+    }?;
+    // При обрезанном пустом хвосте начало сообщения — не за пределами строки.
+    found.message = found.message.min(line.len());
+    Some(found)
+}
