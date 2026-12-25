@@ -36,6 +36,7 @@ impl Identity {
 pub(super) struct Stamp {
     identity: Identity,
     size: i64,
+    permissions: Mode,
     #[allow(clippy::unnecessary_cast)] // Типы Stat отличаются между Linux и macOS.
     modified: (i64, i64),
     changed: (i64, i64),
@@ -43,10 +44,12 @@ pub(super) struct Stamp {
 
 impl Stamp {
     #[allow(clippy::unnecessary_cast)]
-    fn of(stat: &Stat) -> Self {
+    pub(super) fn of(stat: &Stat) -> Self {
         Self {
             identity: Identity::of(stat),
             size: stat.st_size as i64,
+            permissions: Mode::from_bits_truncate(stat.st_mode as _)
+                & Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO),
             modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
             changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
         }
@@ -141,12 +144,21 @@ pub(super) fn open_source(path: &Path) -> Result<(File, Stat), ProjectError> {
     open().map_err(|_| ProjectError::ImportSourceInvalid)
 }
 
+/// Файл staging принадлежит нам; резервная копия может оставаться
+/// открытой у другого процесса и удаляется только без внешних правок.
+enum Temporary {
+    Staged(Identity),
+    Backup(Stamp),
+    Absent,
+    Preserve,
+}
+
 pub(super) struct StagedFile<'a> {
     dir: &'a OwnedFd,
     temporary: OsString,
-    identity: Identity,
-    // При неудачном откате замены оставляем оригинал во временном файле.
-    keep_temporary: bool,
+    cleanup: Temporary,
+    staged: Stamp,
+    published: Option<Stamp>,
 }
 
 impl<'a> StagedFile<'a> {
@@ -166,46 +178,60 @@ impl<'a> StagedFile<'a> {
                 dir,
                 &temporary,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                Mode::from_bits_truncate(0o666),
+                Mode::RUSR | Mode::WUSR,
             ) {
                 Ok(fd) => fd,
                 Err(Errno::EXIST) => continue,
                 Err(error) => return Err(io::Error::from(error).into()),
             };
             let mut output = File::from(fd);
+            let initial = Stamp::of(&fs::fstat(&output).map_err(io::Error::from)?);
             let mut staged = Self {
                 dir,
                 temporary,
-                identity: Identity::of(stat),
-                keep_temporary: false,
+                cleanup: Temporary::Staged(initial.identity),
+                staged: initial,
+                published: None,
             };
-            staged.identity = Identity::of(&fs::fstat(&output).map_err(io::Error::from)?);
+            // Даже ограничительный umask не мешает снова открыть собственный
+            // staging-файл. Права источника/назначения появятся при публикации.
+            fs::fchmod(&output, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
             io::copy(input, &mut output)?;
             if Stamp::of(stat) != Stamp::of(&fs::fstat(input).map_err(io::Error::from)?) {
                 return Err(ProjectError::ImportSourceInvalid);
             }
             output.sync_all()?;
+            staged.staged = Stamp::of(&fs::fstat(&output).map_err(io::Error::from)?);
             return Ok(staged);
         }
     }
 
-    fn install(&mut self, name: &OsStr, previous: Option<Stamp>) -> Result<(), ProjectError> {
-        if !self.is_installed_at(&self.temporary) {
+    pub(super) fn install(
+        &mut self,
+        name: &OsStr,
+        previous: Option<Stamp>,
+        permissions: Mode,
+    ) -> Result<(), ProjectError> {
+        let fd = fs::openat(
+            self.dir,
+            &self.temporary,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        if Stamp::of(&fs::fstat(&fd).map_err(io::Error::from)?) != self.staged
+            || stamp_at(self.dir, &self.temporary)? != Some(self.staged)
+        {
             return Err(ProjectError::ImportDestinationChanged);
         }
+        // Перед заменой проверяем согласованный снимок, а после EXCHANGE —
+        // фактический перемещённый оригинал (системный rename меняет ctime).
         if let Some(previous) = previous {
-            if stat_at(self.dir, name)?.as_ref().map(Stamp::of) != Some(previous) {
+            if stamp_at(self.dir, name)? != Some(previous) {
                 return Err(ProjectError::ImportDestinationChanged);
             }
             self.rename(&self.temporary, name, RenameFlags::EXCHANGE)?;
-            if !matches!(stat_at(self.dir, &self.temporary), Ok(Some(stat)) if previous.matches_after_rename(&stat))
-            {
-                return Err(if self.restore(name) {
-                    ProjectError::ImportDestinationChanged
-                } else {
-                    ProjectError::ImportRollbackFailed
-                });
-            }
+            self.cleanup = Temporary::Preserve;
         } else {
             self.rename(&self.temporary, name, RenameFlags::NOREPLACE)
                 .map_err(|error| match error {
@@ -214,8 +240,66 @@ impl<'a> StagedFile<'a> {
                     }
                     error => error,
                 })?;
+            self.cleanup = Temporary::Absent;
+        }
+
+        // Не принимаем чужие изменения за собственную публикацию. Проверка
+        // fd и имени защищает от подмены, но не делает rename условным по
+        // метаданным: при замеченной гонке сохраняем и файл, и резервную копию.
+        let moved = fs::fstat(&fd).map_err(|_| ProjectError::ImportRollbackFailed)?;
+        if !self.staged.matches_after_rename(&moved)
+            || stamp_at(self.dir, name).ok().flatten() != Some(Stamp::of(&moved))
+        {
+            return Err(ProjectError::ImportRollbackFailed);
+        }
+        self.published = Some(Stamp::of(&moved));
+
+        if let Some(previous) = previous {
+            let backup = stat_at(self.dir, &self.temporary).ok().flatten();
+            let Some(backup) = backup.filter(regular) else {
+                return Err(ProjectError::ImportRollbackFailed);
+            };
+            self.cleanup = Temporary::Backup(Stamp::of(&backup));
+            if !previous.matches_after_rename(&backup) {
+                return Err(self.fail_install(name, ProjectError::ImportDestinationChanged));
+            }
+        }
+
+        // У staging inode по-прежнему 0600. Только опубликованная копия
+        // получает обычные биты режима, без setuid/setgid/sticky.
+        if permissions != self.staged.permissions {
+            if let Err(error) = fs::fchmod(&fd, permissions) {
+                return Err(self.fail_install(name, io::Error::from(error).into()));
+            }
+            let changed = fs::fstat(&fd).map_err(|_| {
+                if previous.is_some() {
+                    self.cleanup = Temporary::Preserve;
+                }
+                ProjectError::ImportRollbackFailed
+            })?;
+            let expected = Stamp {
+                permissions,
+                ..self.staged
+            };
+            if !expected.matches_after_rename(&changed)
+                || stamp_at(self.dir, name).ok().flatten() != Some(Stamp::of(&changed))
+            {
+                if previous.is_some() {
+                    self.cleanup = Temporary::Preserve;
+                }
+                return Err(ProjectError::ImportRollbackFailed);
+            }
+            self.published = Some(Stamp::of(&changed));
         }
         Ok(())
+    }
+
+    fn fail_install(&mut self, name: &OsStr, error: ProjectError) -> ProjectError {
+        if self.rollback(name) {
+            error
+        } else {
+            ProjectError::ImportRollbackFailed
+        }
     }
 
     fn rename(&self, from: &OsStr, to: &OsStr, flags: RenameFlags) -> Result<(), ProjectError> {
@@ -223,23 +307,77 @@ impl<'a> StagedFile<'a> {
             .map_err(|error| io::Error::from(error).into())
     }
 
-    fn is_installed_at(&self, name: &OsStr) -> bool {
-        matches!(stat_at(self.dir, name), Ok(Some(stat)) if Identity::of(&stat) == self.identity)
-    }
+    pub(super) fn rollback(&mut self, name: &OsStr) -> bool {
+        let Some(published) = self.published else {
+            return false;
+        };
+        let backup = match self.cleanup {
+            Temporary::Backup(original) => Some(original),
+            Temporary::Absent => None,
+            _ => return false,
+        };
+        // Не откатываем изменённый в том же inode файл и не трогаем
+        // появившуюся на его месте запись. Для новых файлов тоже переносим
+        // в собственное staging-имя, а не безусловно удаляем назначение.
+        if stamp_at(self.dir, name).ok().flatten() != Some(published)
+            || stamp_at(self.dir, &self.temporary).ok() != Some(backup)
+        {
+            self.cleanup = Temporary::Preserve;
+            return false;
+        }
+        let flags = if backup.is_some() {
+            RenameFlags::EXCHANGE
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        if self.rename(name, &self.temporary, flags).is_err() {
+            self.cleanup = Temporary::Preserve;
+            return false;
+        }
+        let moved = stat_at(self.dir, &self.temporary).ok().flatten();
+        let destination_matches = match (backup, stat_at(self.dir, name)) {
+            (Some(expected), Ok(Some(stat))) => expected.matches_after_rename(&stat),
+            (None, Ok(None)) => true,
+            _ => false,
+        };
+        if destination_matches
+            && let Some(moved) = moved.filter(|stat| published.matches_after_rename(stat))
+        {
+            self.cleanup = Temporary::Backup(Stamp::of(&moved));
+            self.published = None;
+            return true;
+        }
 
-    fn restore(&mut self, name: &OsStr) -> bool {
-        let ok = self.is_installed_at(name)
-            && self
-                .rename(&self.temporary, name, RenameFlags::EXCHANGE)
-                .is_ok();
-        self.keep_temporary = !ok;
-        ok
+        // Имя поменялось между проверкой и rename. Возвращаем именно
+        // перемещённые данные, только если имя назначения ещё наше/пусто.
+        self.cleanup = Temporary::Preserve;
+        if destination_matches && self.rename(&self.temporary, name, flags).is_ok() {
+            self.cleanup = match backup {
+                Some(_) => Temporary::Preserve,
+                None => Temporary::Absent,
+            };
+        }
+        false
     }
+}
+
+fn stamp_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Stamp>, ProjectError> {
+    stat_at(dir, name).map(|stat| stat.as_ref().filter(|stat| regular(stat)).map(Stamp::of))
 }
 
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
-        if !self.keep_temporary {
+        let ours = match self.cleanup {
+            Temporary::Staged(identity) => matches!(
+                stat_at(self.dir, &self.temporary),
+                Ok(Some(stat)) if regular(&stat) && Identity::of(&stat) == identity
+            ),
+            Temporary::Backup(stamp) => {
+                stamp_at(self.dir, &self.temporary).ok().flatten() == Some(stamp)
+            }
+            Temporary::Absent | Temporary::Preserve => false,
+        };
+        if ours {
             let _ = fs::unlinkat(self.dir, &self.temporary, AtFlags::empty());
         }
     }
@@ -306,6 +444,7 @@ pub(super) fn copy_files(
         plan.push((
             name,
             previous,
+            previous.unwrap_or_else(|| Stamp::of(&stat)).permissions,
             StagedFile::copy(&dir, &mut { input }, &stat)?,
         ));
     }
@@ -315,24 +454,18 @@ pub(super) fn copy_files(
         return Err(ProjectError::ImportTargetInvalid);
     }
     install_batch(&mut plan)?;
-    Ok(plan.into_iter().map(|(name, _, _)| name).collect())
+    Ok(plan.into_iter().map(|(name, _, _, _)| name).collect())
 }
 
 pub(super) fn install_batch(
-    plan: &mut [(OsString, Option<Stamp>, StagedFile<'_>)],
+    plan: &mut [(OsString, Option<Stamp>, Mode, StagedFile<'_>)],
 ) -> Result<(), ProjectError> {
     for index in 0..plan.len() {
-        let (name, previous, file) = &mut plan[index];
-        if let Err(error) = file.install(name, *previous) {
+        let (name, previous, permissions, file) = &mut plan[index];
+        if let Err(error) = file.install(name, *previous, *permissions) {
             let mut restored = true;
-            for (name, previous, file) in plan[..index].iter_mut().rev() {
-                restored &= if previous.is_some() {
-                    file.restore(name)
-                } else if file.is_installed_at(name.as_os_str()) {
-                    fs::unlinkat(file.dir, &*name, AtFlags::empty()).is_ok()
-                } else {
-                    false
-                };
+            for (name, _, _, file) in plan[..index].iter_mut().rev() {
+                restored &= file.rollback(name);
             }
             return Err(if restored {
                 error
