@@ -742,6 +742,9 @@ impl Workspace {
         folders_by_source: &mut HashMap<ProjectFileId, FolderId>,
     ) -> Vec<Node> {
         let mut result = Vec::new();
+        // Непосредственные файлы одного каталога разделяют массив пути.
+        // Не выделяем его, если в каталоге нет индексированных файлов.
+        let mut shared_directory: Option<Arc<[Arc<str>]>> = None;
         for node in nodes {
             if !self.can_index_root() {
                 *partial = true;
@@ -785,7 +788,9 @@ impl Workspace {
                             id,
                             FileMetadata {
                                 name,
-                                directory: directory.into(),
+                                directory: Arc::clone(
+                                    shared_directory.get_or_insert_with(|| directory.into()),
+                                ),
                                 kind,
                                 language,
                                 // Логическая идентичность — ID именованного корня и исходный
@@ -925,6 +930,23 @@ mod tests {
     };
 
     struct Area(PathBuf);
+    impl Area {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "msstudio-workspace-project-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+    }
     impl Drop for Area {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -932,20 +954,83 @@ mod tests {
     }
 
     #[test]
-    fn repeated_partial_scans_keep_only_current_index_and_open_tabs() {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let area = loop {
-            let candidate = std::env::temp_dir().join(format!(
-                "msstudio-partial-import-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            match fs::create_dir(&candidate) {
-                Ok(()) => break Area(candidate),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("{error}"),
-            }
+    fn indexed_files_share_only_their_own_directory_path_and_release_old_snapshots() {
+        let area = Area::new();
+        let root_path = area.0.join("server");
+        for directory in ["alpha/nested", "beta"] {
+            fs::create_dir_all(root_path.join(directory)).unwrap();
+        }
+        for file in [
+            "first.yml",
+            "second.yml",
+            "alpha/first.yml",
+            "alpha/second.yml",
+            "beta/first.yml",
+            "beta/second.yml",
+            "alpha/nested/third.yml",
+        ] {
+            fs::write(root_path.join(file), b"a: 1").unwrap();
+        }
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("Общие родительские пути").unwrap();
+        let project = repo.add_root(&project.id(), "Server", &root_path).unwrap();
+        let root = &project.roots()[0];
+        let scan = || project.scan_root(&root.id()).unwrap();
+        let mut workspace = Workspace::for_project(&project);
+        workspace.append_root(root, Ok(Some(&scan())), true);
+
+        let verify = |workspace: &Workspace| {
+            let directory = |relative: &str| {
+                &workspace
+                    .files
+                    .values()
+                    .find(|meta| {
+                        meta.source
+                            .as_ref()
+                            .is_some_and(|source| source.relative_path() == Path::new(relative))
+                    })
+                    .expect("индексированный файл")
+                    .directory
+            };
+            let root = directory("first.yml");
+            let alpha = directory("alpha/first.yml");
+            let beta = directory("beta/first.yml");
+            let nested = directory("alpha/nested/third.yml");
+            assert!(Arc::ptr_eq(root, directory("second.yml")));
+            assert!(Arc::ptr_eq(alpha, directory("alpha/second.yml")));
+            assert!(Arc::ptr_eq(beta, directory("beta/second.yml")));
+            assert!(!Arc::ptr_eq(root, alpha));
+            assert!(!Arc::ptr_eq(alpha, beta));
+            assert!(!Arc::ptr_eq(alpha, nested));
+            assert_eq!(
+                root.iter().map(|name| name.as_ref()).collect::<Vec<_>>(),
+                ["Server"]
+            );
+            assert_eq!(
+                alpha.iter().map(|name| name.as_ref()).collect::<Vec<_>>(),
+                ["Server", "alpha"]
+            );
+            assert_eq!(
+                beta.iter().map(|name| name.as_ref()).collect::<Vec<_>>(),
+                ["Server", "beta"]
+            );
+            assert_eq!(
+                nested.iter().map(|name| name.as_ref()).collect::<Vec<_>>(),
+                ["Server", "alpha", "nested"]
+            );
+            Arc::downgrade(alpha)
         };
+        let previous_path = verify(&workspace);
+        let files = workspace.file_order.clone();
+        assert!(workspace.replace_root(root.id(), &scan()));
+        assert_eq!(workspace.file_order, files);
+        assert!(previous_path.upgrade().is_none());
+        assert!(verify(&workspace).upgrade().is_some());
+    }
+
+    #[test]
+    fn repeated_partial_scans_keep_only_current_index_and_open_tabs() {
+        let area = Area::new();
         let root_path = area.0.join("server");
         fs::create_dir(&root_path).unwrap();
         let repo = ProjectRepository::new(area.0.join("metadata"));
