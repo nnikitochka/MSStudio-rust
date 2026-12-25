@@ -1,3 +1,4 @@
+mod application_log;
 pub mod config_search;
 pub mod editor_engine;
 pub mod hocon;

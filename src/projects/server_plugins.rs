@@ -9,7 +9,7 @@ mod descriptor;
 #[cfg(test)]
 mod tests;
 
-const MAX_DESCRIPTOR: u64 = 32 * 1024;
+const MAX_DESCRIPTOR: u64 = 1024 * 1024;
 const MAX_FIELD: usize = 256;
 const MAX_DESCRIPTION: usize = 1024;
 const MAX_AUTHORS: usize = 32;

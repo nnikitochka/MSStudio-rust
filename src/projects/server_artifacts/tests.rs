@@ -491,3 +491,23 @@ fn ambiguity_is_proven_by_two_cores_even_if_another_jar_is_unreadable() {
     fs::copy(root.join("core.jar"), root.join("second.jar")).unwrap();
     assert_eq!(refresh(&root).core(), &CoreDetection::Ambiguous);
 }
+
+#[test]
+fn oversized_plugin_reports_exact_descriptor_without_hiding_other_plugins() {
+    let area = TestArea::new();
+    let (root, _) = fixture(&area);
+    let oversized = root.join("plugins/too-large.jar");
+    jar(&oversized, &[("plugin.yml", &vec![b'x'; 1024 * 1024 + 1])]);
+    let candidates = listing(&root, true).unwrap();
+    let mut warnings = Vec::new();
+    let (jars, complete) = inspect_plugins(&root, &candidates, None, false, |path, limit| {
+        warnings.push((path.to_owned(), limit.name, limit.size, limit.limit));
+    });
+    assert!(!complete);
+    assert_eq!(jars.len(), 1);
+    assert_eq!(jars[0].manifests[0].name, "Initial");
+    assert_eq!(
+        warnings,
+        [(oversized, b"plugin.yml".as_slice(), 1048577, 1048576)]
+    );
+}
