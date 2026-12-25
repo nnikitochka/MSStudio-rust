@@ -31,6 +31,14 @@ pub(crate) struct ImportConflictModel {
     pub cancel: Action,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImportTarget {
+    pub(crate) project: ProjectId,
+    pub(crate) epoch: u64,
+    pub(crate) root: msstudio::projects::ServerRootId,
+    pub(crate) folder: Option<PathBuf>,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum ProjectOperation {
     List,
@@ -174,34 +182,57 @@ impl Projects {
 }
 
 impl Presentation {
-    pub(crate) fn import_dropped(
-        &mut self,
-        target: Option<crate::workspace::FolderId>,
-        sources: Vec<PathBuf>,
-    ) -> Effect {
-        if self.project_busy() || self.project_is_modal() {
-            return Effect::None;
+    pub(crate) fn import_target(
+        &self,
+        epoch: u64,
+        root: msstudio::projects::ServerRootId,
+        folder: Option<crate::workspace::FolderId>,
+    ) -> Option<ImportTarget> {
+        if self.workspace.epoch() != epoch
+            || self.workspace.active_root() != Some(root)
+            || self.project_is_modal()
+            || self.search.is_some()
+            || self.switcher.is_some()
+            || self.show_menu
+        {
+            return None;
         }
-        let Some(project) = self.workspace.project_id() else {
-            return Effect::None;
-        };
-        let Some(root) = self.workspace.active_root() else {
-            return Effect::None;
-        };
-        if sources.is_empty() {
-            return Effect::None;
-        }
-        let target = match target {
-            Some(folder) => match self.workspace.folder_path(root, folder) {
-                Some(path) => Some(path),
-                None => return Effect::None,
-            },
-            None => None,
-        };
-        self.projects.request(ProjectOperation::CheckImport {
-            project,
+        Some(ImportTarget {
+            project: self.workspace.project_id()?,
+            epoch,
             root,
-            target,
+            folder: match folder {
+                Some(folder) => Some(self.workspace.folder_path(root, folder)?),
+                None => None,
+            },
+        })
+    }
+
+    pub(crate) fn import_target_current(&self, target: &ImportTarget) -> bool {
+        self.workspace.epoch() == target.epoch
+            && self.workspace.project_id() == Some(target.project)
+            && self
+                .projects
+                .active_project()
+                .is_some_and(|project| project.roots().iter().any(|root| root.id() == target.root))
+    }
+
+    pub(crate) fn can_start_import(&self) -> bool {
+        !self.project_busy()
+            && !self.project_is_modal()
+            && self.search.is_none()
+            && self.switcher.is_none()
+            && !self.show_menu
+    }
+
+    pub(crate) fn import_dropped(&mut self, target: ImportTarget, sources: Vec<PathBuf>) -> Effect {
+        if !self.can_start_import() || !self.import_target_current(&target) || sources.is_empty() {
+            return Effect::None;
+        }
+        self.projects.request(ProjectOperation::CheckImport {
+            project: target.project,
+            root: target.root,
+            target: target.folder,
             sources,
         })
     }
@@ -614,9 +645,9 @@ impl Presentation {
                 sources,
                 result: Ok(conflicts),
             } => {
-                if self.workspace.project_id() != Some(project)
-                    || self.workspace.active_root() != Some(root)
-                {
+                // Назначение было выбрано при drop. Смена видимой сборки
+                // пока шла проверка не переносит файлы в другой корень.
+                if self.workspace.project_id() != Some(project) {
                     return Effect::None;
                 }
                 if conflicts.count() == 0 {
@@ -655,6 +686,21 @@ impl Presentation {
                     }
                     _ => Some(Key::ProjectImportScanFailed),
                 };
+            }
+            ProjectCompletion::Imported {
+                project,
+                root,
+                tree,
+                result: Err(ProjectError::ImportRollbackFailed),
+            } => {
+                if self.workspace.project_id() != Some(project) {
+                    return Effect::None;
+                }
+                self.workspace.refresh_import_root(root);
+                if let Ok(tree) = tree {
+                    self.workspace.replace_root(root, &tree);
+                }
+                session.notice = Some(Key::ProjectImportRollbackFailed);
             }
             ProjectCompletion::Imported {
                 result: Err(error), ..

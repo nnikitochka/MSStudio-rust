@@ -1,26 +1,3 @@
-use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
-use msstudio::session::{SessionRepository, SessionState, WindowState};
-use std::time::{Duration, Instant};
-#[cfg(target_os = "linux")]
-use std::{path::PathBuf, sync::Arc};
-
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-struct WaylandDroppedFile {
-    path: PathBuf,
-}
-
-#[cfg(target_os = "linux")]
-impl eframe::egui::DroppedFile for WaylandDroppedFile {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.path).map_err(|error| error.to_string())
-    }
-}
-
 use crate::{
     localization::{Key, Localization},
     presentation::{
@@ -31,10 +8,14 @@ use crate::{
     theme::{ISLAND_DARK, Palette},
     workspace::TreeMovement,
 };
+use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
+use msstudio::session::{SessionRepository, SessionState, WindowState};
+use std::time::{Duration, Instant};
 
 mod chrome;
 mod double_shift;
 mod editor;
+mod file_drop;
 mod icons;
 mod layout;
 mod project;
@@ -72,8 +53,11 @@ pub(crate) struct Studio {
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
     file_drop_position: Option<eframe::egui::Pos2>,
+    file_drops: file_drop::DropQueue,
     #[cfg(target_os = "linux")]
     wayland_file_drop: Option<crate::wayland_file_drop::WaylandDrop>,
+    #[cfg(target_os = "linux")]
+    wayland_drop_unavailable: bool,
 }
 
 /// Winit ставит текст печатной клавиши сразу после Key даже при чистом
@@ -106,7 +90,10 @@ impl Studio {
         empty_window: bool,
         diagnostics: bool,
         experimental_editor: bool,
-        #[cfg(target_os = "linux")] wayland_display: Option<std::ptr::NonNull<std::ffi::c_void>>,
+        #[cfg(target_os = "linux")] wayland_handles: Option<(
+            std::ptr::NonNull<std::ffi::c_void>,
+            std::ptr::NonNull<std::ffi::c_void>,
+        )>,
     ) -> Self {
         let mut studio = Self::with_state(
             context,
@@ -118,11 +105,22 @@ impl Studio {
             ProjectIo::new(msstudio::projects::ProjectRepository::default_local()),
         );
         #[cfg(target_os = "linux")]
-        if let Some(display) = wayland_display {
-            // SAFETY: eframe keeps this display alive for the complete native app
-            // lifetime, and the adapter is dropped before the app exits.
-            studio.wayland_file_drop =
-                unsafe { crate::wayland_file_drop::WaylandDrop::new(display, context.clone()) };
+        if !smoke
+            && !empty_window
+            && let Some((display, surface)) = wayland_handles
+        {
+            // SAFETY: eframe owns both handles throughout this app's life;
+            // our adapter only owns its callback proxies on the UI thread.
+            studio.wayland_file_drop = unsafe {
+                crate::wayland_file_drop::WaylandDrop::new(display, surface, context.clone())
+            };
+            if studio.wayland_file_drop.is_none() {
+                eprintln!(
+                    "{}",
+                    localization.text(Key::ProjectImportWaylandUnavailable)
+                );
+                studio.wayland_drop_unavailable = true;
+            }
         }
         studio
             .presentation
@@ -173,8 +171,11 @@ impl Studio {
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
             file_drop_position: None,
+            file_drops: file_drop::DropQueue::default(),
             #[cfg(target_os = "linux")]
             wayland_file_drop: None,
+            #[cfg(target_os = "linux")]
+            wayland_drop_unavailable: false,
         }
     }
 
@@ -457,6 +458,9 @@ impl Studio {
     }
 
     fn workbench(&mut self, ui: &mut Ui) {
+        // logic уже привязал входящие drop к последнему показанному дереву.
+        // Следующий снимок записывает только доступная для ввода панель.
+        file_drop::DropView::clear(ui.ctx());
         self.poll_session(ui.ctx());
         if !self.session_loaded {
             let model = self.presentation.model();
@@ -626,19 +630,6 @@ impl Studio {
         if let Some(status) = self.presentation.project_status() {
             self.project_status(ui, status, &mut actions);
         }
-        if let Some(target) = actions.iter().find_map(|action| match action {
-            Action::ImportDropped(target) => Some(*target),
-            _ => None,
-        }) {
-            let sources = ui.ctx().input_mut(|input| {
-                std::mem::take(&mut input.raw.dropped_files)
-                    .iter()
-                    .map(|file| file.path().to_owned())
-                    .collect()
-            });
-            let effect = self.presentation.import_dropped(target, sources);
-            self.apply_effect(ui.ctx(), effect);
-        }
         self.apply_actions(ui.ctx(), actions);
     }
 
@@ -754,78 +745,96 @@ fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
 
 impl eframe::App for Studio {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        let wayland_drop = self
-            .wayland_file_drop
-            .as_mut()
-            .map(crate::wayland_file_drop::WaylandDrop::poll)
-            .unwrap_or_default();
-        #[cfg(target_os = "linux")]
-        let wayland_hovering = self
-            .wayland_file_drop
-            .as_ref()
-            .is_some_and(|drop| drop.hovering());
-        #[cfg(target_os = "linux")]
-        let wayland_hover_position = self
-            .wayland_file_drop
-            .as_ref()
-            .and_then(crate::wayland_file_drop::WaylandDrop::position)
-            .map(|(x, y)| eframe::egui::pos2(x, y));
-        #[cfg(target_os = "linux")]
-        if wayland_hovering {
-            context.input_mut(|input| {
-                input.raw.hovered_files.push(eframe::egui::HoveredFile {
-                    path: None,
-                    mime: "text/uri-list".to_owned(),
-                });
-            });
-        }
-        #[cfg(target_os = "linux")]
-        let wayland_drop_position = wayland_drop
-            .iter()
-            .find_map(|event| event.position)
-            .map(|(x, y)| eframe::egui::pos2(x, y));
-        #[cfg(target_os = "linux")]
-        if !wayland_drop.is_empty() {
-            let (files, position) = wayland_drop.into_iter().fold(
-                (Vec::new(), None),
-                |(mut files, position), event| {
-                    files.extend(event.paths.into_iter().map(|path| {
-                        Arc::new(WaylandDroppedFile { path }) as eframe::egui::DroppedFileHandle
-                    }));
-                    (files, event.position.or(position))
-                },
-            );
-            context.input_mut(|input| input.raw.dropped_files.extend(files));
-            self.file_drop_position = position
-                .map(|(x, y)| eframe::egui::pos2(x, y))
-                .or(wayland_drop_position);
-        }
-        let native_drop_position = context.input(|input| {
+        let native_drop = context.input(|input| {
             (!input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty())
                 .then(|| input.pointer.latest_pos())
                 .flatten()
         });
         #[cfg(target_os = "linux")]
-        {
-            self.file_drop_position = wayland_drop_position
-                .or(wayland_hover_position)
-                .or(native_drop_position);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.file_drop_position = native_drop_position;
-        }
-        #[cfg(target_os = "linux")]
-        if context.input(|input| {
+        let native_drop = if context.input(|input| {
             !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty()
         }) {
-            self.file_drop_position =
-                crate::linux_file_drop::position(context, _frame).or(self.file_drop_position);
+            crate::linux_file_drop::position(context, _frame).or(native_drop)
+        } else {
+            native_drop
+        };
+        self.file_drop_position = native_drop;
+        self.file_drops.retain_current(&self.presentation);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::wayland_file_drop::DropEvent;
+            if let Some(drop) = &mut self.wayland_file_drop {
+                self.file_drop_position = drop
+                    .position()
+                    .map(|pos| {
+                        let zoom = context.zoom_factor();
+                        eframe::egui::pos2(pos.x / zoom, pos.y / zoom)
+                    })
+                    .or(native_drop);
+                for event in drop.take_events() {
+                    let notice = match event {
+                        DropEvent::Started { id, position } => {
+                            let zoom = context.zoom_factor();
+                            let position = eframe::egui::pos2(position.x / zoom, position.y / zoom);
+                            (self.pending_edit_exit.is_none()
+                                && file_drop::DropView::target(
+                                    context,
+                                    &self.presentation,
+                                    position,
+                                )
+                                .is_some_and(|target| !self.file_drops.started(target, id)))
+                            .then_some(Key::ProjectImportDropBusy)
+                        }
+                        DropEvent::Finished { id, paths } => {
+                            let (accepted, notice) = self.file_drops.finished(id, paths);
+                            // Wayland COPY завершён только после передачи
+                            // валидного списка в очередь UI. Сам импорт
+                            // и диалог конфликтов — отдельная операция.
+                            drop.finish_delivery(id, accepted);
+                            notice
+                        }
+                        DropEvent::QueueFull => Some(Key::ProjectImportDropBusy),
+                    };
+                    if let Some(notice) = notice {
+                        self.presentation.session_notice(notice);
+                    }
+                }
+            }
+        }
+
+        if context.input(|input| !input.raw.dropped_files.is_empty()) {
+            let paths = context.input_mut(|input| {
+                std::mem::take(&mut input.raw.dropped_files)
+                    .iter()
+                    .map(|file| file.path().to_owned())
+                    .collect()
+            });
+            if self.pending_edit_exit.is_none()
+                && let Some(position) = native_drop
+                && let Some(target) =
+                    file_drop::DropView::target(context, &self.presentation, position)
+                && !self.file_drops.native(target, paths)
+            {
+                self.presentation.session_notice(Key::ProjectImportDropBusy);
+            }
         }
         if !self.empty_window && self.session_loaded {
             self.poll_project(context);
             self.pump_autosave(context);
+            self.file_drops.retain_current(&self.presentation);
+            #[cfg(target_os = "linux")]
+            if self.wayland_drop_unavailable && !self.presentation.restoring_session() {
+                self.wayland_drop_unavailable = false;
+                self.presentation
+                    .session_notice(Key::ProjectImportWaylandUnavailable);
+            }
+            if self.pending_edit_exit.is_none()
+                && self.presentation.can_start_import()
+                && let Some((target, paths)) = self.file_drops.pop_ready()
+            {
+                let effect = self.presentation.import_dropped(target, paths);
+                self.apply_effect(context, effect);
+            }
         }
     }
 
@@ -834,6 +843,14 @@ impl eframe::App for Studio {
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
+            #[cfg(target_os = "linux")]
+            if let Some(drop) = &mut self.wayland_file_drop {
+                let area = (!eframe::egui::Popup::is_any_open(ui.ctx())
+                    && self.pending_edit_exit.is_none())
+                .then(|| file_drop::DropView::surface_area(ui.ctx()))
+                .flatten();
+                drop.set_area(area);
+            }
             // eframe принимает нативный запрос закрытия после UI. В том же
             // наборе событий мог прийти последний ввод в редактор.
             if ui.ctx().input(|input| input.viewport().close_requested())

@@ -121,7 +121,6 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::DismissProjectNotice
         | Action::MoveSwitcher(_)
         | Action::Window(WindowAction::ToggleMaximize)
-        | Action::ImportDropped(_)
         | Action::ResolveImport(_) => false,
     })
 }

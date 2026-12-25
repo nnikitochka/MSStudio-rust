@@ -15,7 +15,7 @@ mod workspace;
 use eframe::egui;
 use localization::{Key, Localization};
 #[cfg(target_os = "linux")]
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use ui::Studio;
 
 fn main() -> eframe::Result {
@@ -58,46 +58,51 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "linux")]
     let graphics = linux_graphics::Startup::new(&mut options);
 
-    let result =
-        eframe::run_native(
-            localization.text(Key::WindowTitle),
-            options,
-            Box::new(|context| {
-                #[cfg(target_os = "linux")]
-                graphics.mark_app_started();
-                if diagnostics && let Some(render_state) = &context.wgpu_render_state {
-                    let info = render_state.adapter.get_info();
-                    eprintln!("WGPU_ADAPTER={}", info.name);
-                    eprintln!("WGPU_BACKEND={:?}", info.backend);
-                    eprintln!("WGPU_DRIVER={} {}", info.driver, info.driver_info);
-                    eprintln!(
-                        "EDITOR_BACKEND={}",
-                        if experimental_editor {
-                            "experimental"
-                        } else {
-                            "textedit"
+    let result = eframe::run_native(
+        localization.text(Key::WindowTitle),
+        options,
+        Box::new(|context| {
+            #[cfg(target_os = "linux")]
+            graphics.mark_app_started();
+            if diagnostics && let Some(render_state) = &context.wgpu_render_state {
+                let info = render_state.adapter.get_info();
+                eprintln!("WGPU_ADAPTER={}", info.name);
+                eprintln!("WGPU_BACKEND={:?}", info.backend);
+                eprintln!("WGPU_DRIVER={} {}", info.driver, info.driver_info);
+                eprintln!(
+                    "EDITOR_BACKEND={}",
+                    if experimental_editor {
+                        "experimental"
+                    } else {
+                        "textedit"
+                    }
+                );
+            }
+            #[cfg(target_os = "linux")]
+            let wayland_handles = context
+                .display_handle()
+                .ok()
+                .zip(context.window_handle().ok())
+                .and_then(
+                    |(display, window)| match (display.as_raw(), window.as_raw()) {
+                        (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => {
+                            Some((display.display, window.surface))
                         }
-                    );
-                }
+                        _ => None,
+                    },
+                );
+            Ok(Box::new(Studio::new(
+                &context.egui_ctx,
+                localization,
+                smoke,
+                empty_window,
+                diagnostics,
+                experimental_editor,
                 #[cfg(target_os = "linux")]
-                let wayland_display = context.display_handle().ok().and_then(|handle| match handle
-                    .as_raw()
-                {
-                    RawDisplayHandle::Wayland(display) => Some(display.display),
-                    _ => None,
-                });
-                Ok(Box::new(Studio::new(
-                    &context.egui_ctx,
-                    localization,
-                    smoke,
-                    empty_window,
-                    diagnostics,
-                    experimental_editor,
-                    #[cfg(target_os = "linux")]
-                    wayland_display,
-                )))
-            }),
-        );
+                wayland_handles,
+            )))
+        }),
+    );
     if let Err(error) = &result {
         #[cfg(target_os = "linux")]
         graphics.retry_opengl(error, localization);

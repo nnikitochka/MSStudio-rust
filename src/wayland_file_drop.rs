@@ -1,365 +1,626 @@
-//! Файловый DnD для Wayland.
-//!
-//! winit 0.30 получает `DroppedFile` на X11, но не создаёт `wl_data_device`
-//! на Wayland. Этот адаптер подключается к тому же `wl_display`, создаёт
-//! отдельную очередь событий и передаёт `text/uri-list` в UI. Сокет не читается
-//! этим модулем: его читает event loop winit, а мы разбираем уже доставленные
-//! сообщения через внутреннюю очередь Wayland.
+//! Файловый DnD на нативном Wayland. Свои proxy привязываем к C-очереди
+//! окна winit: callbacks выполняются в штатном dispatch даже без кадра egui.
+//! Адаптер не читает display и не запускает второй event loop.
+
+mod payload;
+mod protocol;
 
 use std::{
     collections::HashMap,
-    ffi::c_void,
-    io::Read as _,
-    os::fd::AsFd as _,
+    ffi::{CStr, c_int, c_void},
+    io::{self, PipeReader, PipeWriter},
+    os::fd::AsRawFd as _,
     path::PathBuf,
     ptr::NonNull,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::{self, JoinHandle},
 };
 
-use eframe::egui::Context;
+use eframe::egui::{Context, Pos2, Rect, pos2};
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    backend::{Backend, ObjectId},
+    Proxy as _,
     protocol::{
         wl_data_device::{self, WlDataDevice},
-        wl_data_device_manager::{DndAction, WlDataDeviceManager},
-        wl_data_offer::{self, WlDataOffer},
-        wl_registry::{self, WlRegistry},
+        wl_data_device_manager::{self, DndAction, WlDataDeviceManager},
+        wl_data_offer, wl_display, wl_registry,
+        wl_registry::WlRegistry,
         wl_seat::WlSeat,
     },
 };
 
-const URI_LIST: &str = "text/uri-list";
-const ACTIONS_SINCE: u32 = 3;
-const MAX_DROP_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) use payload::DropError;
+use protocol::{Api, Arg, Message, Proxy, new_id, object, string, uint};
 
-#[derive(Debug)]
-pub(crate) struct DropEvent {
-    pub paths: Vec<PathBuf>,
-    pub position: Option<(f32, f32)>,
+const URI_LIST: &CStr = c"text/uri-list";
+const COPY: u32 = DndAction::Copy.bits();
+const DEVICE_VERSION: u32 = 3;
+const MAX_TRANSFERS: usize = 4;
+const MAX_EVENTS: usize = 32;
+
+pub(crate) enum DropEvent {
+    Started {
+        id: u64,
+        position: Pos2,
+    },
+    Finished {
+        id: u64,
+        paths: Result<Vec<PathBuf>, DropError>,
+    },
+    QueueFull,
 }
 
-pub(crate) struct WaylandDrop {
-    connection: Connection,
-    queue: EventQueue<State>,
-    state: State,
-    dropped: Receiver<DropPayload>,
-    failed: bool,
-}
-
-struct DropPayload {
-    text: String,
-    position: Option<(f32, f32)>,
-}
+/// Единственный владелец State. Callback получает тот же raw pointer,
+/// а не указатель из временного &mut или перемещаемого Box.
+pub(crate) struct WaylandDrop(NonNull<State>);
 
 struct State {
-    manager: Option<WlDataDeviceManager>,
-    seats: Vec<(u32, WlSeat)>,
-    devices: Vec<(u32, WlDataDevice)>,
-    offers: HashMap<ObjectId, Vec<String>>,
-    current: Option<(WlDataOffer, Option<(f32, f32)>)>,
-    hovering: bool,
-    sender: Sender<DropPayload>,
+    api: Api,
+    callback_data: *mut c_void,
+    surface: Proxy,
+    area: Option<Rect>,
+    registry: Option<Proxy>,
+    manager: Option<(u32, Proxy)>,
+    seats: HashMap<u32, Proxy>,
+    devices: HashMap<Proxy, u32>,
+    offers: HashMap<Proxy, Offer>,
+    current: HashMap<Proxy, Hover>,
+    next_id: u64,
+    events: Vec<DropEvent>,
+    saturated: bool,
+    transfers: HashMap<u64, Transfer>,
+    worker_results: Receiver<WorkerResult>,
+    sender: Sender<WorkerResult>,
+    cancel: Arc<PipeReader>,
+    cancel_signal: Option<PipeWriter>,
     repaint: Context,
+}
+
+struct Offer {
+    device: Proxy,
+    uri_list: bool,
+    selected_action: u32,
+}
+
+struct Hover {
+    offer: Proxy,
+    position: Pos2,
+    serial: u32,
+    accepted: bool,
+}
+
+struct Transfer {
+    offer: Proxy,
+    worker: JoinHandle<()>,
+}
+
+struct WorkerResult {
+    id: u64,
+    paths: Result<Vec<PathBuf>, DropError>,
 }
 
 impl WaylandDrop {
     /// # Safety
-    ///
-    /// `display` must be the live `wl_display` used by the application window.
-    pub(crate) unsafe fn new(display: NonNull<c_void>, repaint: Context) -> Option<Self> {
-        // SAFETY: caller provides the live display handle from the window.
-        let backend = unsafe { Backend::from_foreign_display(display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        let queue = connection.new_event_queue();
-        connection.display().get_registry(&queue.handle(), ());
-        connection.flush().ok()?;
-
-        let (sender, dropped) = mpsc::channel();
-        Some(Self {
-            connection,
-            queue,
-            state: State {
-                manager: None,
-                seats: Vec::new(),
-                devices: Vec::new(),
-                offers: HashMap::new(),
-                current: None,
-                hovering: false,
-                sender,
-                repaint,
-            },
-            dropped,
-            failed: false,
-        })
-    }
-
-    pub(crate) fn poll(&mut self) -> Vec<DropEvent> {
-        if !self.failed {
-            let result = self.connection.backend().dispatch_inner_queue();
-            let dispatched = result.is_ok() && self.queue.dispatch_pending(&mut self.state).is_ok();
-            if !dispatched {
-                self.failed = true;
-            }
-            let _ = self.connection.flush();
+    /// Оба handle относятся к живому окну winit; адаптер живёт только на
+    /// потоке winit и уничтожается до уничтожения соединения/очереди.
+    pub(crate) unsafe fn new(display: Proxy, surface: Proxy, repaint: Context) -> Option<Self> {
+        let api = Api::load()?;
+        let (cancel, cancel_signal) = io::pipe().ok()?;
+        let (sender, worker_results) = mpsc::channel();
+        // SAFETY: контракт вызывающего кода. registry получает очередь
+        // окна через публичный API той же libwayland, что использует winit.
+        let registry = unsafe {
+            api.registry(
+                display,
+                surface,
+                WlRegistry::interface(),
+                wl_display::REQ_GET_REGISTRY_OPCODE,
+            )
+        }?;
+        let state = Box::new(State {
+            api,
+            callback_data: std::ptr::null_mut(),
+            surface,
+            area: None,
+            registry: Some(registry),
+            manager: None,
+            seats: HashMap::new(),
+            devices: HashMap::new(),
+            offers: HashMap::new(),
+            current: HashMap::new(),
+            next_id: 0,
+            events: Vec::new(),
+            saturated: false,
+            transfers: HashMap::new(),
+            worker_results,
+            sender,
+            cancel: Arc::new(cancel),
+            cancel_signal: Some(cancel_signal),
+            repaint,
+        });
+        let owner = Self(NonNull::new(Box::into_raw(state)).expect("Box allocation is non-null"));
+        let pointer = owner.0.as_ptr();
+        // SAFETY: мы единственный владелец; callback ещё не установлен,
+        // указатель получен из allocation, возвращается владельцу в Drop.
+        unsafe { (*pointer).callback_data = pointer.cast() };
+        if !unsafe { &mut *pointer }.listen(registry, registry_event) {
+            return None;
         }
-        self.dropped
-            .try_iter()
-            .map(|payload| DropEvent {
-                paths: parse_uri_list(&payload.text),
-                position: payload.position,
-            })
-            .filter(|event| !event.paths.is_empty())
-            .collect()
+        Some(owner)
     }
 
-    pub(crate) fn hovering(&self) -> bool {
-        self.state.hovering
+    pub(crate) fn take_events(&mut self) -> Vec<DropEvent> {
+        // SAFETY: winit не исполняет callbacks одновременно с App::logic;
+        // вызовы finish/request только маршалят сообщения, не dispatch.
+        let state = unsafe { &mut *self.0.as_ptr() };
+        while let Ok(WorkerResult { id, paths }) = state.worker_results.try_recv() {
+            if state.transfers.contains_key(&id) {
+                state.events.push(DropEvent::Finished { id, paths });
+            }
+        }
+        if std::mem::take(&mut state.saturated) {
+            state.events.push(DropEvent::QueueFull);
+        }
+        std::mem::take(&mut state.events)
     }
 
-    pub(crate) fn position(&self) -> Option<(f32, f32)> {
-        self.state
+    pub(crate) fn set_area(&mut self, area: Option<Rect>) {
+        // SAFETY: как в take_events; меняем только собственное состояние
+        // и отправляем accept без повторного входа в event loop.
+        let state = unsafe { &mut *self.0.as_ptr() };
+        if state.area != area {
+            state.area = area;
+            for hover in state.current.values_mut() {
+                update_acceptance(&state.api, area, hover);
+            }
+        }
+    }
+
+    pub(crate) fn finish_delivery(&mut self, id: u64, accepted: bool) {
+        // SAFETY: вызывается только из logic после Finished именно этого
+        // transfer, т. е. чтение завершено и worker не владеет proxy.
+        let state = unsafe { &mut *self.0.as_ptr() };
+        if let Some(Transfer { offer, worker }) = state.transfers.remove(&id) {
+            drop(worker);
+            state.finish(offer, accepted);
+        }
+    }
+
+    pub(crate) fn position(&self) -> Option<Pos2> {
+        // SAFETY: читаем только на том же потоке, не вызывая dispatch.
+        unsafe { self.0.as_ref() }
             .current
-            .as_ref()
-            .and_then(|(_, position)| *position)
+            .values()
+            .max_by_key(|hover| hover.serial)
+            .map(|hover| hover.position)
+    }
+}
+
+impl Drop for WaylandDrop {
+    fn drop(&mut self) {
+        // SAFETY: это единственный возврат allocation, утёкшей в new;
+        // State::drop снимает callbacks до освобождения памяти.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
     }
 }
 
 impl State {
-    fn bind_devices(&mut self, queue: &QueueHandle<Self>) {
-        let Some(manager) = &self.manager else { return };
-        for (name, seat) in &self.seats {
-            if !self.devices.iter().any(|(owner, _)| owner == name) {
-                self.devices
-                    .push((*name, manager.get_data_device(seat, queue, ())));
+    fn listen(&mut self, proxy: Proxy, dispatcher: protocol::Dispatcher) -> bool {
+        self.api.listen(proxy, dispatcher, self.callback_data)
+    }
+
+    fn bind(
+        &self,
+        name: u32,
+        interface: &'static wayland_client::backend::protocol::Interface,
+        version: u32,
+    ) -> Option<Proxy> {
+        let registry = self.registry?;
+        let c_interface = interface.c_ptr?;
+        self.api.construct(
+            registry,
+            wl_registry::REQ_BIND_OPCODE,
+            interface,
+            version,
+            &mut [
+                uint(name),
+                string(c_interface.name),
+                uint(version),
+                new_id(),
+            ],
+        )
+    }
+
+    fn bind_devices(&mut self) {
+        let Some((_, manager)) = self.manager else {
+            return;
+        };
+        // Не держим заимствование seats при установке callback на нашем proxy.
+        let unbound: Vec<_> = self
+            .seats
+            .iter()
+            .filter(|(name, _)| !self.devices.values().any(|owner| owner == *name))
+            .map(|(&name, &seat)| (name, seat))
+            .collect();
+        for (name, seat) in unbound {
+            let Some(device) = self.api.construct(
+                manager,
+                wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE,
+                WlDataDevice::interface(),
+                self.api.version(manager),
+                &mut [new_id(), object(Some(seat))],
+            ) else {
+                continue;
+            };
+            if self.listen(device, device_event) {
+                self.devices.insert(device, name);
+            } else {
+                self.release_device(device);
             }
         }
     }
 
-    fn forget_offer(&mut self, offer: &WlDataOffer) {
-        self.offers.remove(&offer.id());
-        offer.destroy();
+    fn release_device(&self, device: Proxy) {
+        self.api.release(
+            device,
+            (self.api.version(device) >= wl_data_device::REQ_RELEASE_SINCE)
+                .then_some(wl_data_device::REQ_RELEASE_OPCODE),
+        );
     }
 
-    fn leave(&mut self) {
-        if let Some((offer, _)) = self.current.take() {
-            self.forget_offer(&offer);
+    fn forget_offer(&mut self, offer: Proxy) {
+        if self.offers.remove(&offer).is_some() {
+            self.api
+                .release(offer, Some(wl_data_offer::REQ_DESTROY_OPCODE));
         }
-        self.hovering = false;
+    }
+
+    fn leave(&mut self, device: Proxy) {
+        if let Some(hover) = self.current.remove(&device) {
+            self.forget_offer(hover.offer);
+            self.repaint.request_repaint();
+        }
+    }
+
+    fn remove_device(&mut self, device: Proxy) {
+        self.leave(device);
+        while let Some(offer) = self
+            .offers
+            .iter()
+            .find_map(|(&proxy, offer)| (offer.device == device).then_some(proxy))
+        {
+            self.forget_offer(offer);
+        }
+        self.devices.remove(&device);
+        self.release_device(device);
+    }
+
+    fn finish(&self, offer: Proxy, success: bool) {
+        if success && self.api.version(offer) >= wl_data_offer::REQ_FINISH_SINCE {
+            self.api
+                .request(offer, wl_data_offer::REQ_FINISH_OPCODE, &mut []);
+        }
+        self.api
+            .release(offer, Some(wl_data_offer::REQ_DESTROY_OPCODE));
+    }
+
+    fn begin_transfer(&mut self, device: Proxy) {
+        let Some(Hover {
+            offer,
+            position,
+            accepted,
+            ..
+        }) = self.current.remove(&device)
+        else {
+            return;
+        };
+        let Some(meta) = self.offers.remove(&offer) else {
+            return;
+        };
+        if !accepted {
+            self.finish(offer, false);
+            self.repaint.request_repaint();
+            return;
+        }
+        if self.events.len() >= MAX_EVENTS {
+            self.saturated = true;
+            self.finish(offer, false);
+            self.repaint.request_repaint();
+            return;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.events.push(DropEvent::Started { id, position });
+        let result = if self.api.version(offer) >= wl_data_offer::REQ_FINISH_SINCE
+            && meta.selected_action != COPY
+        {
+            Err(DropError::Invalid)
+        } else if self.transfers.len() >= MAX_TRANSFERS {
+            Err(DropError::Busy)
+        } else {
+            self.receive(id, offer)
+        };
+        if let Err(error) = result {
+            self.finish(offer, false);
+            self.events.push(DropEvent::Finished {
+                id,
+                paths: Err(error),
+            });
+        }
         self.repaint.request_repaint();
     }
-}
 
-impl Dispatch<WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
-        _: &Connection,
-        queue: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } => {
-                match interface.as_str() {
-                    "wl_data_device_manager" if state.manager.is_none() => {
-                        state.manager = Some(registry.bind(name, version.min(3), queue, ()));
-                    }
-                    "wl_seat" => state.seats.push((name, registry.bind(name, 1, queue, ()))),
-                    _ => return,
+    fn receive(&mut self, id: u64, offer: Proxy) -> Result<(), DropError> {
+        let (reader, writer) = io::pipe().map_err(|_| DropError::Read)?;
+        let cancel = Arc::clone(&self.cancel);
+        let sender = self.sender.clone();
+        let repaint = self.repaint.clone();
+        let worker = thread::Builder::new()
+            .name("msstudio-dnd-read".to_owned())
+            .spawn(move || {
+                let paths = payload::read_pipe(reader, &cancel);
+                if sender.send(WorkerResult { id, paths }).is_ok() {
+                    repaint.request_repaint();
                 }
-                state.bind_devices(queue);
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.seats.retain(|(seat, _)| *seat != name);
-                state.devices.retain(|(seat, device)| {
-                    if *seat == name {
-                        device.release();
-                    }
-                    *seat != name
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlSeat, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlSeat,
-        _: <WlSeat as Proxy>::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlDataDeviceManager, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlDataDeviceManager,
-        _: <WlDataDeviceManager as Proxy>::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlDataOffer, ()> for State {
-    fn event(
-        state: &mut Self,
-        offer: &WlDataOffer,
-        event: wl_data_offer::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && let Some(types) = state.offers.get_mut(&offer.id())
-        {
-            types.push(mime_type);
-        }
-    }
-}
-
-impl Dispatch<WlDataDevice, ()> for State {
-    fn event(
-        state: &mut Self,
-        _: &WlDataDevice,
-        event: wl_data_device::Event,
-        (): &(),
-        connection: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_data_device::Event::DataOffer { id } => {
-                state.offers.insert(id.id(), Vec::new());
-            }
-            wl_data_device::Event::Enter {
-                serial, id, x, y, ..
-            } => {
-                state.leave();
-                let Some(offer) = id else { return };
-                let has_files = state
-                    .offers
-                    .get(&offer.id())
-                    .is_some_and(|types| types.iter().any(|mime| mime == URI_LIST));
-                if !has_files {
-                    offer.accept(serial, None);
-                    state.forget_offer(&offer);
-                    return;
-                }
-                offer.accept(serial, Some(URI_LIST.to_owned()));
-                if offer.version() >= ACTIONS_SINCE {
-                    offer.set_actions(DndAction::Copy, DndAction::Copy);
-                }
-                state.current = Some((offer, Some((x as f32, y as f32))));
-                state.hovering = true;
-                state.repaint.request_repaint();
-            }
-            wl_data_device::Event::Motion { x, y, .. } => {
-                if let Some((_, position)) = &mut state.current {
-                    *position = Some((x as f32, y as f32));
-                    state.repaint.request_repaint();
-                }
-            }
-            wl_data_device::Event::Leave => state.leave(),
-            wl_data_device::Event::Drop => {
-                let Some((offer, position)) = state.current.take() else {
-                    return;
-                };
-                state.offers.remove(&offer.id());
-                state.hovering = false;
-                receive(
-                    offer,
-                    connection,
-                    state.sender.clone(),
-                    state.repaint.clone(),
-                    position,
-                );
-                state.repaint.request_repaint();
-            }
-            wl_data_device::Event::Selection { id: Some(offer) } => state.forget_offer(&offer),
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(State, WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
-    ]);
-}
-
-fn receive(
-    offer: WlDataOffer,
-    connection: &Connection,
-    sender: Sender<DropPayload>,
-    repaint: Context,
-    position: Option<(f32, f32)>,
-) {
-    let Ok((reader, writer)) = std::io::pipe() else {
-        offer.destroy();
-        return;
-    };
-    offer.receive(URI_LIST.to_owned(), writer.as_fd());
-    let _ = connection.flush();
-    drop(writer);
-    let connection = connection.clone();
-    let _ = std::thread::Builder::new()
-        .name("wayland-file-drop".to_owned())
-        .spawn(move || {
-            let mut text = String::new();
-            let result = reader.take(MAX_DROP_BYTES).read_to_string(&mut text);
-            if offer.version() >= ACTIONS_SINCE {
-                offer.finish();
-            }
-            offer.destroy();
-            let _ = connection.flush();
-            if result.is_ok() {
-                let _ = sender.send(DropPayload { text, position });
-                repaint.request_repaint();
-            }
-        });
-}
-
-fn parse_uri_list(text: &str) -> Vec<PathBuf> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| {
-            let url = url::Url::parse(line).ok()?;
-            (url.scheme() == "file")
-                .then(|| url.to_file_path().ok())
-                .flatten()
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_uri_list;
-    use std::path::Path;
-
-    #[test]
-    fn parses_file_uris_and_ignores_comments_and_non_files() {
-        let paths = parse_uri_list(
-            "# copied from a file manager\nfile:///tmp/MS%20Studio.json\nhttps://example.test/a\n",
+            })
+            .map_err(|_| DropError::Read)?;
+        // libwayland дублирует fd при маршалинге. Worker не получает ни
+        // display, ни offer; finish/destructor всегда выполняются на UI.
+        self.api.request(
+            offer,
+            wl_data_offer::REQ_RECEIVE_OPCODE,
+            &mut [
+                string(URI_LIST.as_ptr()),
+                Arg {
+                    h: writer.as_raw_fd(),
+                },
+            ],
         );
-
-        assert_eq!(paths, [Path::new("/tmp/MS Studio.json")]);
+        self.transfers.insert(id, Transfer { offer, worker });
+        Ok(())
     }
+}
 
-    #[test]
-    fn ignores_malformed_and_non_file_lines() {
-        let paths =
-            parse_uri_list("not a uri\nhttps://example.test/file.yml\nfile:///tmp/ok.yml\n");
-
-        assert_eq!(paths, [Path::new("/tmp/ok.yml")]);
+impl Drop for State {
+    fn drop(&mut self) {
+        // Закрытие write-end будит все ожидающие poll. Не оставляем worker
+        // или proxy с callback pointer после освобождения State.
+        drop(self.cancel_signal.take());
+        for (_, transfer) in std::mem::take(&mut self.transfers) {
+            let _ = transfer.worker.join();
+            self.finish(transfer.offer, false);
+        }
+        for (device, _) in std::mem::take(&mut self.devices) {
+            self.release_device(device);
+        }
+        for (offer, _) in self.offers.drain() {
+            self.api
+                .release(offer, Some(wl_data_offer::REQ_DESTROY_OPCODE));
+        }
+        for (_, seat) in self.seats.drain() {
+            self.api.release(seat, None); // wl_seat v1 не имеет release
+        }
+        if let Some((_, manager)) = self.manager.take() {
+            self.api.release(manager, None);
+        }
+        if let Some(registry) = self.registry.take() {
+            self.api.release(registry, None);
+        }
     }
+}
+
+// SAFETY всех диспетчеров: C вызывает их на UI-потоке для принадлежащих
+// State proxy. implementation — тот же Box<State>, пока proxy живы;
+// union-поля соответствуют opcode в wayland.xml. Методы не читают сокет,
+// не запускают dispatch и не сохраняют указатели на event arguments.
+unsafe extern "C" fn registry_event(
+    state: *const c_void,
+    _: *mut c_void,
+    opcode: u32,
+    _: *const Message,
+    args: *const Arg,
+) -> c_int {
+    let state = unsafe { &mut *state.cast_mut().cast::<State>() };
+    match u16::try_from(opcode).unwrap_or(u16::MAX) {
+        wl_registry::EVT_GLOBAL_OPCODE => {
+            let (name, interface, version) =
+                unsafe { ((*args).u, (*args.add(1)).s, (*args.add(2)).u) };
+            if interface.is_null() || version == 0 {
+                return 0;
+            }
+            let interface = unsafe { CStr::from_ptr(interface) };
+            match interface.to_bytes() {
+                b"wl_data_device_manager" if state.manager.is_none() => {
+                    state.manager = state
+                        .bind(
+                            name,
+                            WlDataDeviceManager::interface(),
+                            version.min(DEVICE_VERSION),
+                        )
+                        .map(|proxy| (name, proxy));
+                }
+                b"wl_seat" if !state.seats.contains_key(&name) => {
+                    if let Some(seat) = state.bind(name, WlSeat::interface(), 1) {
+                        state.seats.insert(name, seat);
+                    }
+                }
+                _ => return 0,
+            }
+            state.bind_devices();
+        }
+        wl_registry::EVT_GLOBAL_REMOVE_OPCODE => {
+            let name = unsafe { (*args).u };
+            if let Some(seat) = state.seats.remove(&name) {
+                if let Some(device) = state
+                    .devices
+                    .iter()
+                    .find_map(|(&device, &owner)| (owner == name).then_some(device))
+                {
+                    state.remove_device(device);
+                }
+                state.api.release(seat, None);
+            }
+            if state.manager.is_some_and(|(owner, _)| owner == name)
+                && let Some((_, manager)) = state.manager.take()
+            {
+                state.api.release(manager, None);
+            }
+        }
+        _ => {}
+    }
+    0
+}
+
+unsafe extern "C" fn offer_event(
+    state: *const c_void,
+    proxy: *mut c_void,
+    opcode: u32,
+    _: *const Message,
+    args: *const Arg,
+) -> c_int {
+    let state = unsafe { &mut *state.cast_mut().cast::<State>() };
+    if let Some(offer) = NonNull::new(proxy).and_then(|proxy| state.offers.get_mut(&proxy)) {
+        match u16::try_from(opcode).unwrap_or(u16::MAX) {
+            wl_data_offer::EVT_OFFER_OPCODE => {
+                let mime = unsafe { (*args).s };
+                if !mime.is_null() && unsafe { CStr::from_ptr(mime) } == URI_LIST {
+                    offer.uri_list = true;
+                }
+            }
+            wl_data_offer::EVT_ACTION_OPCODE => offer.selected_action = unsafe { (*args).u },
+            _ => {}
+        }
+    }
+    0
+}
+
+fn update_acceptance(api: &Api, area: Option<Rect>, hover: &mut Hover) {
+    let accepted = area.is_some_and(|rect| rect.contains(hover.position));
+    if hover.accepted != accepted {
+        hover.accepted = accepted;
+        let mime = if accepted {
+            URI_LIST.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        api.request(
+            hover.offer,
+            wl_data_offer::REQ_ACCEPT_OPCODE,
+            &mut [uint(hover.serial), string(mime)],
+        );
+    }
+}
+
+fn point(x: i32, y: i32) -> Pos2 {
+    // wl_fixed_t имеет восемь дробных битов. Координаты — логические
+    // координаты поверхности, как и egui points при штатном zoom=1.
+    pos2(x as f32 / 256., y as f32 / 256.)
+}
+
+unsafe extern "C" fn device_event(
+    state: *const c_void,
+    proxy: *mut c_void,
+    opcode: u32,
+    _: *const Message,
+    args: *const Arg,
+) -> c_int {
+    let state = unsafe { &mut *state.cast_mut().cast::<State>() };
+    let Some(device) = NonNull::new(proxy) else {
+        return 0;
+    };
+    match u16::try_from(opcode).unwrap_or(u16::MAX) {
+        wl_data_device::EVT_DATA_OFFER_OPCODE => {
+            let Some(offer) = NonNull::new(unsafe { (*args).o.cast_mut() }) else {
+                return 0;
+            };
+            if state.listen(offer, offer_event) {
+                state.offers.insert(
+                    offer,
+                    Offer {
+                        device,
+                        uri_list: false,
+                        selected_action: 0,
+                    },
+                );
+            } else {
+                state
+                    .api
+                    .release(offer, Some(wl_data_offer::REQ_DESTROY_OPCODE));
+            }
+        }
+        wl_data_device::EVT_ENTER_OPCODE => {
+            state.leave(device);
+            let (serial, surface, x, y, offer) = unsafe {
+                (
+                    (*args).u,
+                    (*args.add(1)).o,
+                    (*args.add(2)).f,
+                    (*args.add(3)).f,
+                    (*args.add(4)).o,
+                )
+            };
+            let Some(offer) = NonNull::new(offer.cast_mut()) else {
+                return 0;
+            };
+            let Some(meta) = state.offers.get(&offer) else {
+                return 0;
+            };
+            if surface != state.surface.as_ptr() || !meta.uri_list {
+                state.api.request(
+                    offer,
+                    wl_data_offer::REQ_ACCEPT_OPCODE,
+                    &mut [uint(serial), string(std::ptr::null())],
+                );
+                state.forget_offer(offer);
+                return 0;
+            }
+            if state.api.version(offer) >= wl_data_offer::REQ_SET_ACTIONS_SINCE {
+                state.api.request(
+                    offer,
+                    wl_data_offer::REQ_SET_ACTIONS_OPCODE,
+                    &mut [uint(COPY), uint(COPY)],
+                );
+            }
+            let mut hover = Hover {
+                offer,
+                position: point(x, y),
+                serial,
+                accepted: false,
+            };
+            // При Enter сообщаем MIME или явный отказ, затем меняем
+            // его в Motion, если пересекли границу дерева.
+            hover.accepted = state.area.is_some_and(|rect| rect.contains(hover.position));
+            let mime = if hover.accepted {
+                URI_LIST.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            state.api.request(
+                offer,
+                wl_data_offer::REQ_ACCEPT_OPCODE,
+                &mut [uint(serial), string(mime)],
+            );
+            state.current.insert(device, hover);
+            state.repaint.request_repaint();
+        }
+        wl_data_device::EVT_MOTION_OPCODE => {
+            if let Some(hover) = state.current.get_mut(&device) {
+                hover.position = unsafe { point((*args.add(1)).f, (*args.add(2)).f) };
+                update_acceptance(&state.api, state.area, hover);
+                state.repaint.request_repaint();
+            }
+        }
+        wl_data_device::EVT_LEAVE_OPCODE => state.leave(device),
+        wl_data_device::EVT_DROP_OPCODE => state.begin_transfer(device),
+        wl_data_device::EVT_SELECTION_OPCODE => {
+            if let Some(offer) = NonNull::new(unsafe { (*args).o.cast_mut() }) {
+                // Этот device слушает DnD, а не буфер обмена.
+                state.forget_offer(offer);
+            }
+        }
+        _ => {}
+    }
+    0
 }

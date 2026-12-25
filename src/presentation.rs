@@ -18,8 +18,8 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
-    ImportConflictModel, ImportResolution, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation,
+    ImportConflictModel, ImportResolution, ImportTarget, ProjectAction, ProjectCompletion,
+    ProjectManagerModel, ProjectOperation,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -138,7 +138,6 @@ pub(crate) enum Action {
     ActivateSelectedTreeNode,
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
-    ImportDropped(Option<FolderId>),
     ResolveImport(ImportResolution),
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
@@ -653,7 +652,6 @@ impl Presentation {
                 self.workspace.toggle_folder(folder);
                 true
             }
-            Action::ImportDropped(_) => return Effect::None, // Пути передаёт адаптер нативного ввода.
             Action::ResolveImport(resolution) => return self.resolve_import(resolution),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),

@@ -100,6 +100,15 @@ keys! {
     ProjectImportRollbackFailed => "projects.import.error.rollback",
     ProjectImportUnsupported => "projects.import.error.unsupported",
     ProjectImportScanFailed => "projects.import.error.scan",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ProjectImportDropReadError => "projects.import.error.drop_read",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ProjectImportDropInvalid => "projects.import.error.drop_invalid",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ProjectImportDropTooLarge => "projects.import.error.drop_limit",
+    ProjectImportDropBusy => "projects.import.error.drop_busy",
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ProjectImportWaylandUnavailable => "projects.import.error.wayland",
     ProjectPartialScan => "projects.scan.partial",
     ProjectAbsolutePath => "projects.error.absolute_path",
     ProjectPickerUnavailable => "projects.error.picker",

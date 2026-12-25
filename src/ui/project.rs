@@ -265,14 +265,10 @@ impl Studio {
             scroll = scroll.scroll_offset(offset);
         }
         let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
-        let mut drop_target = None;
-        let mut drop_hovered = false;
-        let external_drop = ui.input(|input| {
-            !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty()
-        });
-        let drop_position = self
-            .file_drop_position
-            .or_else(|| ui.input(|input| input.pointer.latest_pos()));
+        let mut drop_view = panel
+            .root
+            .filter(|_| enabled)
+            .map(|root| super::file_drop::DropView::new(panel.epoch, root, body));
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное
@@ -310,33 +306,29 @@ impl Studio {
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
                     let (_, row_bounds) = self.tree_row(ui, body, row, panel.active, actions);
-                    if external_drop
-                        && drop_position.is_some_and(|position| row_bounds.contains(position))
-                    {
-                        drop_target = match row.item {
-                            TreeItem::Folder { .. } => match row.id {
-                                TreeId::Folder(folder) => Some(folder),
-                                TreeId::File(_) => row.parent,
-                            },
-                            TreeItem::File(_) => row.parent,
+                    if let Some(view) = &mut drop_view {
+                        let folder = match row.id {
+                            TreeId::Folder(folder) => Some(folder),
+                            TreeId::File(_) => row.parent,
                         };
-                        drop_hovered = true;
+                        view.row(row_bounds, folder);
                     }
                 }
             });
         });
-        if drop_hovered && drop_target.is_some() {
-            ui.painter().rect_stroke(
-                body,
-                metrics::TREE_SELECTION_RADIUS,
-                eframe::egui::Stroke::new(1., color(self.palette.selection)),
-                eframe::egui::StrokeKind::Inside,
-            );
-        }
-        if ui.input(|input| !input.raw.dropped_files.is_empty())
-            && drop_position.is_some_and(|position| body.contains(position))
-        {
-            actions.push(Action::ImportDropped(drop_target));
+        if let Some(view) = drop_view {
+            view.show(ui.ctx());
+            if self
+                .file_drop_position
+                .is_some_and(|position| body.contains(position))
+            {
+                ui.painter().rect_stroke(
+                    body,
+                    metrics::TREE_SELECTION_RADIUS,
+                    eframe::egui::Stroke::new(1., color(self.palette.selection)),
+                    eframe::egui::StrokeKind::Inside,
+                );
+            }
         }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if enabled
@@ -398,8 +390,11 @@ impl Studio {
         let response = interactive(ui, ("tree-row", model.id), select_rect, label);
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
-        let drop_hovered = hovered && ui.input(|input| !input.raw.hovered_files.is_empty());
-        if model.selected || hovered {
+        let drop_hovered = ui.is_enabled()
+            && self
+                .file_drop_position
+                .is_some_and(|position| row.intersect(viewport).contains(position));
+        if model.selected || hovered || drop_hovered {
             ui.painter().rect_filled(
                 geometry.selection,
                 metrics::TREE_SELECTION_RADIUS,

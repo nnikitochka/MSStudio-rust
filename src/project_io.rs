@@ -248,7 +248,7 @@ fn execute(
                     project_data.import_files(root, target.as_deref(), &sources, mode)
                 });
             let tree = match result.as_ref() {
-                Ok(_) => repository
+                Ok(_) | Err(ProjectError::ImportRollbackFailed) => repository
                     .clone()
                     .and_then(|repo| repo.open(&project))
                     .and_then(|project| project.scan_root(&root)),
