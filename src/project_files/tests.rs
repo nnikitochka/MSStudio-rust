@@ -43,6 +43,56 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn live_partial_snapshot_keeps_only_the_unreadable_previous_branch() {
+    let fixture = TestDir::new();
+    fixture.dir("unreadable");
+    fixture.file("unreadable/known.yml");
+    fixture.dir("accessible");
+    fixture.file("accessible/old.yml");
+    let mut previous = ProjectTree::scan(fixture.path()).unwrap();
+    let known = previous
+        .entries
+        .iter_mut()
+        .find(|node| node.name() == "unreadable")
+        .unwrap();
+    let NodeKind::Directory { children: old } = &mut known.kind else {
+        panic!("directory")
+    };
+    let mut old = Some(std::mem::take(old));
+
+    fs::remove_file(fixture.path().join("unreadable/known.yml")).unwrap();
+    fs::remove_file(fixture.path().join("accessible/old.yml")).unwrap();
+    fixture.file("accessible/new.yml");
+    let mut latest = ProjectTree::scan(fixture.path()).unwrap();
+    // Воспроизводим именно отказ сканера, независимо от euid тестов.
+    latest.issues.push(ScanIssue {
+        relative_path: "unreadable".into(),
+        kind: ScanIssueKind::Io(io::ErrorKind::PermissionDenied),
+    });
+    let accepted = latest.preserve_unreadable(|path| {
+        assert_eq!(path, Path::new("unreadable"));
+        old.take()
+    });
+    assert!(accepted && latest.is_partial());
+    let children = |index: usize| {
+        let NodeKind::Directory { children } = &latest.entries()[index].kind else {
+            panic!("directory")
+        };
+        children
+            .iter()
+            .map(|node| node.relative_path().to_path_buf())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(children(0), [PathBuf::from("accessible/new.yml")]);
+    assert_eq!(children(1), [PathBuf::from("unreadable/known.yml")]);
+
+    latest.issues.push(ScanIssue {
+        relative_path: PathBuf::new(),
+        kind: ScanIssueKind::Io(io::ErrorKind::PermissionDenied),
+    });
+    assert!(!latest.preserve_unreadable(|_| panic!("root unknown")));
+}
+#[test]
 fn nested_tree_is_sorted_and_uses_stable_relative_paths() {
     let fixture = TestDir::new();
     fixture.file("z.bin");

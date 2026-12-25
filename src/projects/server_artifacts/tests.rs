@@ -572,3 +572,23 @@ fn windows_stamp_rejects_changes_and_same_size_replacement() {
     assert_eq!(before.len(), after.len());
     assert_ne!(before, after);
 }
+
+#[test]
+fn oversized_plugin_reports_exact_descriptor_without_hiding_other_plugins() {
+    let area = TestArea::new();
+    let (root, _) = fixture(&area);
+    let oversized = root.join("plugins/too-large.jar");
+    jar(&oversized, &[("plugin.yml", &vec![b'x'; 1024 * 1024 + 1])]);
+    let candidates = listing(&root, true).unwrap();
+    let mut warnings = Vec::new();
+    let (jars, complete) = inspect_plugins(&root, &candidates, None, false, |path, limit| {
+        warnings.push((path.to_owned(), limit.name, limit.size, limit.limit));
+    });
+    assert!(!complete);
+    assert_eq!(jars.len(), 1);
+    assert_eq!(jars[0].manifests[0].name, "Initial");
+    assert_eq!(
+        warnings,
+        [(oversized, b"plugin.yml".as_slice(), 1048577, 1048576)]
+    );
+}

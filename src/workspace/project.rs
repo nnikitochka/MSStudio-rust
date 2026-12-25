@@ -608,6 +608,147 @@ impl Workspace {
         let Some(index) = self.server_trees.iter().position(|tree| tree.id == root_id) else {
             return false;
         };
+        let old_node_count = count_nodes(&self.server_trees[index].nodes);
+        self.indexed_nodes = self.indexed_nodes.saturating_sub(old_node_count);
+        let (tree, health) = scan_health(tree);
+        let mut partial = health != RootHealth::Ready;
+        let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        self.server_trees[index].nodes = self.reconcile_tree(
+            root_id,
+            self.server_trees[index].name.clone(),
+            tree.map_or(&[], ProjectTree::entries),
+            false,
+            &mut partial,
+        );
+        self.reindex_files();
+        self.server_trees[index].health = if partial && health == RootHealth::Ready {
+            RootHealth::Partial
+        } else {
+            health
+        };
+        if partial && !was_partial {
+            self.partial_roots += 1;
+        } else if !partial && was_partial {
+            self.partial_roots = self.partial_roots.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Автообновление всего зарегистрированного корня. Не переоткрываем
+    /// документ и не сбрасываем выбранные/раскрытые неизменившиеся узлы.
+    pub(crate) fn replace_live_snapshot(
+        &mut self,
+        root: ServerRootId,
+        tree: Result<ProjectTree, ProjectError>,
+    ) -> (bool, bool) {
+        let Some(index) = self.server_trees.iter().position(|tree| tree.id == root) else {
+            return (false, true);
+        };
+        let Ok(mut tree) = tree else {
+            // Отказ открытия не доказывает исчезновение предыдущего дерева.
+            return (false, true);
+        };
+        if !tree.preserve_unreadable(|path| {
+            self.previous_children(&self.server_trees[index].nodes, path)
+        }) {
+            return (false, true);
+        }
+        let mut partial = tree.is_partial();
+        let same = self.same_tree(&self.server_trees[index].nodes, tree.entries());
+        let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        if !same {
+            self.indexed_nodes = self
+                .indexed_nodes
+                .saturating_sub(count_nodes(&self.server_trees[index].nodes));
+            self.server_trees[index].nodes = self.reconcile_tree(
+                root,
+                self.server_trees[index].name.clone(),
+                tree.entries(),
+                true,
+                &mut partial,
+            );
+            self.reindex_files();
+        }
+        let health = if partial {
+            RootHealth::Partial
+        } else {
+            RootHealth::Ready
+        };
+        let health_changed = self.server_trees[index].health != health;
+        self.server_trees[index].health = health;
+        if partial && !was_partial {
+            self.partial_roots += 1;
+        } else if !partial && was_partial {
+            self.partial_roots = self.partial_roots.saturating_sub(1);
+        }
+        (!same || health_changed, partial)
+    }
+
+    fn previous_children(&self, nodes: &[Node], path: &Path) -> Option<Vec<ProjectNode>> {
+        for node in nodes {
+            let Node::Folder { children, .. } = node else {
+                continue;
+            };
+            let relative = self.node_source(node)?.relative_path();
+            if relative == path {
+                return Some(
+                    children
+                        .iter()
+                        .filter_map(|node| self.indexed_node(node))
+                        .collect(),
+                );
+            }
+            if path.starts_with(relative) {
+                return self.previous_children(children, path);
+            }
+        }
+        None
+    }
+
+    fn indexed_node(&self, node: &Node) -> Option<ProjectNode> {
+        let relative = self.node_source(node)?.relative_path();
+        let kind = match node {
+            Node::Folder { children, .. } => NodeKind::Directory {
+                children: children
+                    .iter()
+                    .filter_map(|node| self.indexed_node(node))
+                    .collect(),
+            },
+            Node::File(_) => NodeKind::File(DiskKind::from_path(relative)),
+        };
+        Some(ProjectNode::from_indexed(relative.into(), kind))
+    }
+
+    fn node_source(&self, node: &Node) -> Option<&ProjectFileId> {
+        match node {
+            Node::File(id) => self.files.get(id)?.source.as_ref(),
+            Node::Folder { id, .. } => self.folders.get(id),
+        }
+    }
+
+    fn same_tree(&self, current: &[Node], fresh: &[ProjectNode]) -> bool {
+        current.len() == fresh.len()
+            && current.iter().zip(fresh).all(|(node, entry)| {
+                self.node_source(node)
+                    .is_some_and(|source| source.relative_path() == entry.relative_path())
+                    && match (node, entry.kind()) {
+                        (Node::Folder { children, .. }, NodeKind::Directory { children: next }) => {
+                            self.same_tree(children, next)
+                        }
+                        (Node::File(_), NodeKind::File(_)) => true,
+                        _ => false,
+                    }
+            })
+    }
+
+    fn reconcile_tree(
+        &mut self,
+        root_id: ServerRootId,
+        root_name: Arc<str>,
+        entries: &[ProjectNode],
+        retain_open: bool,
+        partial: &mut bool,
+    ) -> Vec<Node> {
         let mut files_by_source: HashMap<_, _> = self
             .files
             .iter()
@@ -622,22 +763,19 @@ impl Workspace {
             .filter(|(_, source)| source.root_id() == root_id)
             .map(|(&id, source)| (source.clone(), id))
             .collect();
-        let old_node_count = count_nodes(&self.server_trees[index].nodes);
-        self.indexed_nodes = self.indexed_nodes.saturating_sub(old_node_count);
-        let (tree, health) = scan_health(tree);
-        let mut partial = health != RootHealth::Ready;
-        let was_partial = self.server_trees[index].health != RootHealth::Ready;
         let nodes = self.convert_nodes(
             root_id,
-            tree.map_or(&[], ProjectTree::entries),
-            &[self.server_trees[index].name.clone()],
-            &mut partial,
+            entries,
+            &[root_name],
+            partial,
             &mut files_by_source,
             &mut folders_by_source,
         );
         let unavailable: HashSet<_> = files_by_source.into_values().collect();
         for &id in &unavailable {
-            if self.tab_has_pending_data(id) || (partial && self.open_files.contains(&id)) {
+            if self.tab_has_pending_data(id)
+                || ((*partial || retain_open) && self.open_files.contains(&id))
+            {
                 self.retained_files.insert(id);
             } else {
                 self.close(id);
@@ -650,7 +788,8 @@ impl Workspace {
                 self.cache.forget(id);
             }
         }
-        self.recent_files.retain(|id| !unavailable.contains(id));
+        self.recent_files
+            .retain(|id| !unavailable.contains(id) || retain_open && self.open_files.contains(id));
         // Папки не нужны отсутствующим вкладкам. Не накапливаем метаданные
         // прежних снимков даже при повторяющемся неполном сканировании.
         for id in folders_by_source.into_values() {
@@ -663,22 +802,14 @@ impl Workspace {
         }) {
             self.selected_node = None;
         }
-        self.server_trees[index].nodes = nodes;
+        nodes
+    }
+
+    fn reindex_files(&mut self) {
         self.file_order.clear();
         for root in &self.server_trees {
             collect_files(&root.nodes, &mut self.file_order);
         }
-        self.server_trees[index].health = if partial && health == RootHealth::Ready {
-            RootHealth::Partial
-        } else {
-            health
-        };
-        if partial && !was_partial {
-            self.partial_roots += 1;
-        } else if !partial && was_partial {
-            self.partial_roots = self.partial_roots.saturating_sub(1);
-        }
-        true
     }
 
     pub(super) fn register_recovery_file(&mut self, source: &ProjectFileId) -> Option<FileId> {

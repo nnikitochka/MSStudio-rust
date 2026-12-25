@@ -213,7 +213,7 @@ fn malformed_tags_invalid_near_unicode_and_independent_pages() {
         assert_eq!(p.text, s);
         assert_runs(&p);
     }
-    let p = logs("<red>first\nsecond");
+    let p = parse("<red>first\nsecond", FormatPolicy::MINIMESSAGE);
     assert_eq!(p.text, "first\nsecond");
     assert_eq!(fg(&p, 6), rgb([255, 85, 85]));
     assert_eq!(style_at(&logs("third"), 0), Style::default());
@@ -271,7 +271,7 @@ fn hostile_mixed_utf8_is_linear_and_has_no_raw_escape_controls() {
 
 #[test]
 fn explicit_default_after_reset_is_distinct_from_unformatted_gap() {
-    let source = "plain &aA&rB<red>C</red>D[31mE[0mF<reset>G";
+    let source = "plain &aA&rB<red>C</red>D\x1b[31mE\x1b[0mF<reset>G";
     let p = logs(source);
     assert_eq!(p.text, "plain ABCDEFG");
     assert!(!p.spans.iter().any(|span| span.range.contains(&0)));
@@ -292,6 +292,82 @@ fn explicit_default_after_reset_is_distinct_from_unformatted_gap() {
             .any(|span| span.range.contains(&1) && span.style == Style::default())
     );
     assert!(!p.spans.iter().any(|span| span.range.contains(&3)));
-    let p = logs("<red>A\nB</red>");
+    let p = parse("<red>A\nB</red>", FormatPolicy::MINIMESSAGE);
     assert_eq!(fg(&p, 2), rgb([255, 85, 85]));
+}
+
+#[test]
+fn log_records_reset_all_unclosed_legacy_ansi_and_minimessage_state() {
+    let source = "[12:00:00 INFO]: Using §bMena§6R\r\n[12:00:01 INFO]: after legacy\n&l&nlegacy decorated\nplain after legacy\n\x1b[31;1;3;4;7;9;44mANSI decorated\r\nplain after ANSI\n<gradient:#000000:#ffffff><b>AB\nplain after MM\n&cC&rreset same line\nplain after reset\n&bNew style";
+    let p = logs(source);
+    assert_eq!(
+        p.text,
+        "[12:00:00 INFO]: Using MenaR\r\n[12:00:01 INFO]: after legacy\nlegacy decorated\nplain after legacy\nANSI decorated\r\nplain after ANSI\nAB\nplain after MM\nCreset same line\nplain after reset\nNew style"
+    );
+    let at = |s: &str| p.text.find(s).unwrap();
+    assert_eq!(fg(&p, at("Mena")), rgb([85, 255, 255]));
+    assert_eq!(fg(&p, at("R\r")), rgb([255, 170, 0]));
+    let legacy = style_at(&p, at("legacy decorated"));
+    assert!(legacy.bold && legacy.underline);
+    let ansi = style_at(&p, at("ANSI decorated"));
+    assert_eq!(ansi.foreground, Some(Color::Ansi(1)));
+    assert_eq!(ansi.background, Some(Color::Ansi(4)));
+    assert!(ansi.bold && ansi.italic && ansi.underline && ansi.inverse && ansi.strikethrough);
+    assert_eq!(fg(&p, at("AB")), rgb([0, 0, 0]));
+    assert_eq!(fg(&p, at("AB") + 1), rgb([255, 255, 255]));
+    assert!(style_at(&p, at("AB")).bold);
+    for marker in [
+        "[12:00:01 INFO]",
+        "plain after legacy",
+        "plain after ANSI",
+        "plain after MM",
+        "plain after reset",
+    ] {
+        let start = at(marker);
+        assert!(
+            p.spans
+                .iter()
+                .all(|span| span.range.end <= start || span.range.start >= start + marker.len()),
+            "{marker}"
+        );
+    }
+    assert!(
+        p.spans
+            .iter()
+            .any(|span| span.range.contains(&at("reset same line"))
+                && span.style == Style::default())
+    );
+    assert_eq!(fg(&p, at("New style")), rgb([85, 255, 255]));
+    for (byte, ch) in p
+        .text
+        .char_indices()
+        .filter(|(_, ch)| matches!(ch, '\r' | '\n'))
+    {
+        assert!(
+            p.spans.iter().all(|span| !span.range.contains(&byte)),
+            "separator {ch:?}"
+        );
+    }
+    assert_runs(&p);
+}
+
+#[test]
+fn no_reset_on_visual_wrap_or_inserted_newline_and_generic_mode_stays_continuous() {
+    let long = "длинный ".repeat(512);
+    let source = format!("<red>A{long}<newline>B\nplain");
+    let p = logs(&source);
+    assert_eq!(p.text, format!("A{long}\nB\nplain"));
+    assert_eq!(fg(&p, p.text.find('B').unwrap()), rgb([255, 85, 85]));
+    assert_eq!(fg(&p, p.text.find("plain").unwrap()), None);
+    let p = parse(
+        "&6one\r\ntwo\x1b[32mthree\nfour",
+        FormatPolicy {
+            line_scoped: false,
+            ..FormatPolicy::LOGS
+        },
+    );
+    assert_eq!(fg(&p, p.text.find("two").unwrap()), rgb([255, 170, 0]));
+    assert_eq!(fg(&p, p.text.find("four").unwrap()), Some(Color::Ansi(2)));
+    let p = logs("plain\r\nтекст\nsecond\n");
+    assert!(matches!(p.text, Cow::Borrowed(_)) && p.spans.is_empty());
 }

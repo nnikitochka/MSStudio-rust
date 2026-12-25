@@ -7,7 +7,9 @@ use super::{
     PluginManifest, PluginPlatform, description, field,
 };
 
-const MAX_EVENTS: usize = 4096;
+// Размер дескриптора ограничен отдельно; большой список команд и прав
+// не должен отбрасываться по старому лимиту 4096 событий.
+const MAX_EVENTS: usize = 262_144;
 const MAX_DEPTH: usize = 32;
 
 pub(super) fn parse(platform: PluginPlatform, bytes: &[u8]) -> Option<PluginManifest> {

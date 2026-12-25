@@ -1,5 +1,6 @@
 //! Windows: event-driven directory notifications, never a polling timer.
-use super::super::{LogScope, log_kind};
+use super::super::{BUILD_CACHE_DIR, PluginFileState, logs::log_kind, server_core::is_jar};
+use super::{WatchDirectory, WatchEvent, WatchScope};
 use crate::project_files::safe_open::windows::{PinnedDir, file_identity};
 use std::{
     ffi::{OsStr, OsString},
@@ -36,15 +37,10 @@ const MAX_DELAY: Duration = Duration::from_millis(800);
 const MAX_WATCHES: usize = 63;
 const WATCH_BUFFER: usize = 4096;
 
-#[derive(Clone, Debug)]
-pub struct WatchEvent {
-    pub scope: LogScope,
-    pub available: bool,
-}
 #[derive(Clone, Default)]
 struct Desired {
     serial: u64,
-    scope: Option<LogScope>,
+    scope: Option<WatchScope>,
 }
 #[derive(Default)]
 struct ControlState {
@@ -57,7 +53,7 @@ struct Shared {
     event: Mutex<Option<(u64, WatchEvent)>>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
-pub struct LogWatcher {
+pub struct DirectoryWatcher {
     shared: Arc<Shared>,
     current: Desired,
 }
@@ -69,8 +65,11 @@ fn event() -> io::Result<OwnedHandle> {
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
-impl LogWatcher {
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+impl DirectoryWatcher {
+    pub fn new(
+        directory: WatchDirectory,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             control: event()?,
             state: Mutex::new(ControlState::default()),
@@ -79,14 +78,20 @@ impl LogWatcher {
         });
         let worker = shared.clone();
         std::thread::Builder::new()
-            .name("msstudio-logs-watch".into())
-            .spawn(move || run(&worker))?;
+            .name(
+                match directory {
+                    WatchDirectory::Logs => "msstudio-logs-watch",
+                    WatchDirectory::Build => "msstudio-build-watch",
+                }
+                .into(),
+            )
+            .spawn(move || run(&worker, directory))?;
         Ok(Self {
             shared,
             current: Desired::default(),
         })
     }
-    pub fn sync(&mut self, scope: Option<LogScope>) {
+    pub fn sync(&mut self, scope: Option<WatchScope>) {
         if self.current.scope == scope {
             return;
         }
@@ -100,7 +105,7 @@ impl LogWatcher {
         let ok = unsafe { SetEvent(self.shared.control.as_raw_handle()) };
         drop(state);
         if ok == 0 {
-            publish(&self.shared, &self.current, false);
+            publish(&self.shared, &self.current, false, true);
         }
     }
     pub fn take(&self) -> Option<WatchEvent> {
@@ -112,7 +117,7 @@ impl LogWatcher {
             .and_then(|(serial, event)| (serial == self.current.serial).then_some(event))
     }
 }
-impl Drop for LogWatcher {
+impl Drop for DirectoryWatcher {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
         state.stop = true;
@@ -120,7 +125,7 @@ impl Drop for LogWatcher {
         unsafe { SetEvent(self.shared.control.as_raw_handle()) };
     }
 }
-fn publish(shared: &Shared, desired: &Desired, available: bool) {
+fn publish(shared: &Shared, desired: &Desired, available: bool, artifacts: bool) {
     let Some(scope) = desired.scope.clone() else {
         return;
     };
@@ -128,7 +133,18 @@ fn publish(shared: &Shared, desired: &Desired, available: bool) {
     let wake = slot
         .as_ref()
         .is_none_or(|(serial, _)| *serial != desired.serial);
-    *slot = Some((desired.serial, WatchEvent { scope, available }));
+    let artifacts = artifacts
+        || slot
+            .as_ref()
+            .is_some_and(|(serial, event)| *serial == desired.serial && event.artifacts);
+    *slot = Some((
+        desired.serial,
+        WatchEvent {
+            scope,
+            available,
+            artifacts,
+        },
+    ));
     drop(slot);
     if wake {
         (shared.wake)();
@@ -139,23 +155,75 @@ enum Role {
     Ancestor(Vec<u16>),
     Root,
     Logs,
+    BuildTree,
+    BuildRootJars,
+    BuildPluginJars,
 }
 impl Role {
     fn filter(&self) -> u32 {
-        let base = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_SECURITY;
+        let names = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+        let writes = FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_SECURITY
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE;
         match self {
-            Role::Logs => base | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-            _ => base,
+            Self::BuildTree => names,
+            Self::BuildRootJars | Self::BuildPluginJars => writes,
+            Self::Logs => names | writes,
+            _ => names | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY,
         }
     }
-    fn matches(&self, name: &[u16]) -> bool {
+
+    fn subtree(&self) -> i32 {
+        i32::from(matches!(self, Self::BuildTree))
+    }
+
+    // dirty, rearm, artifacts; all names are notification data only, never opened.
+    fn classify(&self, name: &[u16]) -> (bool, bool, bool) {
+        let named = |expected: &str| same_name(&expected.encode_utf16().collect::<Vec<_>>(), name);
         match self {
-            Role::Ancestor(expected) => same_name(expected, name),
-            Role::Root => same_name(&[b'l' as u16, b'o' as u16, b'g' as u16, b's' as u16], name),
-            Role::Logs => log_kind(&Path::new("logs").join(OsString::from_wide(name))).is_some(),
+            Self::Ancestor(expected) => {
+                let found = same_name(expected, name);
+                (found, found, found)
+            }
+            Self::Root => {
+                let found = named("logs");
+                (found, found, found)
+            }
+            Self::Logs => (
+                log_kind(&Path::new("logs").join(OsString::from_wide(name))).is_some(),
+                false,
+                false,
+            ),
+            Self::BuildRootJars => {
+                let jar = is_jar(Path::new(&OsString::from_wide(name)));
+                (jar, false, jar)
+            }
+            Self::BuildPluginJars => {
+                let jar =
+                    PluginFileState::from_path(Path::new(&OsString::from_wide(name))).is_some();
+                (jar, false, jar)
+            }
+            Self::BuildTree => {
+                let mut parts = name.split(|unit| *unit == b'\\' as u16 || *unit == b'/' as u16);
+                let Some(first) = parts.next() else {
+                    return (false, false, false);
+                };
+                if same_name(&BUILD_CACHE_DIR.encode_utf16().collect::<Vec<_>>(), first) {
+                    return (false, false, false);
+                }
+                let plugins = same_name(&"plugins".encode_utf16().collect::<Vec<_>>(), first);
+                let second = parts.next();
+                let artifacts = match second {
+                    None => plugins || is_jar(Path::new(&OsString::from_wide(first))),
+                    Some(second) if plugins && parts.next().is_none() => {
+                        PluginFileState::from_path(Path::new(&OsString::from_wide(second)))
+                            .is_some()
+                    }
+                    _ => false,
+                };
+                (true, plugins && second.is_none(), artifacts)
+            }
         }
     }
 }
@@ -205,7 +273,7 @@ impl Watch {
                 self.file.as_raw_handle(),
                 self.buffer.as_mut_ptr().cast(),
                 WATCH_BUFFER as u32,
-                0,
+                self.role.subtree(),
                 self.role.filter(),
                 null_mut(),
                 &mut *self.overlapped,
@@ -221,7 +289,7 @@ impl Watch {
         self.pending = true;
         Ok(())
     }
-    fn complete(&mut self) -> (bool, bool) {
+    fn complete(&mut self) -> (bool, bool, bool) {
         let mut bytes = 0;
         // The event belongs exclusively to this OVERLAPPED; the request is complete.
         let ok = unsafe {
@@ -233,21 +301,21 @@ impl Watch {
             // Overflow means we must requery the exact scope. Other errors also
             // force rearming; leave this handle inactive until replacement.
             if error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
-                return (true, true);
+                return (true, true, true);
             }
-            (true, true)
+            (true, true, true)
         } else if bytes == 0 || bytes as usize > WATCH_BUFFER {
             // Zero bytes on success denotes notification buffer overflow.
-            (true, true)
+            (true, true, true)
         } else {
             // SAFETY: OS reported bounded initialized bytes of the aligned buffer.
             let data = unsafe {
                 std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), bytes as usize)
             };
-            parse_notifications(data, &self.role).unwrap_or((true, true))
+            parse_notifications(data, &self.role).unwrap_or((true, true, true))
         };
         if self.start().is_err() {
-            return (true, true);
+            return (true, true, true);
         }
         result
     }
@@ -265,10 +333,10 @@ impl Drop for Watch {
         }
     }
 }
-fn parse_notifications(data: &[u8], role: &Role) -> io::Result<(bool, bool)> {
+fn parse_notifications(data: &[u8], role: &Role) -> io::Result<(bool, bool, bool)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let mut offset = 0;
-    let mut dirty = false;
+    let mut result = (false, false, false);
     loop {
         let remaining = data.get(offset..).ok_or_else(invalid)?;
         if remaining.len() < 12 {
@@ -292,13 +360,16 @@ fn parse_notifications(data: &[u8], role: &Role) -> io::Result<(bool, bool)> {
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
-        dirty |= role.matches(&name);
+        let (dirty, rearm, artifacts) = role.classify(&name);
+        result.0 |= dirty;
+        result.1 |= rearm;
+        result.2 |= artifacts;
         if next == 0 {
             break;
         }
         offset += next;
     }
-    Ok((dirty, dirty && !matches!(role, Role::Logs)))
+    Ok(result)
 }
 
 struct Watches {
@@ -321,7 +392,7 @@ impl Watches {
         }
         Ok(())
     }
-    fn arm(path: &Path) -> io::Result<Self> {
+    fn arm(path: &Path, kind: WatchDirectory) -> io::Result<Self> {
         let mut ancestors: Vec<&OsStr> = Vec::new();
         let mut head = path;
         while let (Some(parent), Some(name)) = (head.parent(), head.file_name()) {
@@ -355,11 +426,27 @@ impl Watches {
                 }
             }
         }
-        watches.add(&directory, Role::Root)?;
-        let logs = match directory.child("logs".as_ref()) {
-            Ok(logs) => {
-                watches.add(&logs, Role::Logs)?;
-                Some(logs)
+        let child_name = match kind {
+            WatchDirectory::Logs => {
+                watches.add(&directory, Role::Root)?;
+                "logs"
+            }
+            WatchDirectory::Build => {
+                // A namespace-only subtree subscription uses one handle regardless
+                // of directory count; ordinary world/log writes do not wake it.
+                watches.add(&directory, Role::BuildTree)?;
+                watches.add(&directory, Role::BuildRootJars)?;
+                "plugins"
+            }
+        };
+        let child = match directory.child(child_name.as_ref()) {
+            Ok(child) => {
+                let role = match kind {
+                    WatchDirectory::Logs => Role::Logs,
+                    WatchDirectory::Build => Role::BuildPluginJars,
+                };
+                watches.add(&child, role)?;
+                Some(child)
             }
             Err(error) => {
                 watches.available = error.kind() == io::ErrorKind::NotFound;
@@ -367,9 +454,9 @@ impl Watches {
             }
         };
         Self::check_path(&directory)?;
-        match logs {
-            Some(logs) => Self::check_path(&logs)?,
-            None if directory.child("logs".as_ref()).is_ok() => {
+        match child {
+            Some(child) => Self::check_path(&child)?,
+            None if directory.child(child_name.as_ref()).is_ok() => {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             None => {}
@@ -378,37 +465,42 @@ impl Watches {
         Ok(watches)
     }
 }
-fn arm(desired: &Desired, shared: &Shared) -> Option<Watches> {
+fn arm(desired: &Desired, shared: &Shared, kind: WatchDirectory) -> Option<Watches> {
     let scope = desired.scope.as_ref()?;
     for _ in 0..4 {
-        match Watches::arm(scope.binding.path()) {
+        match Watches::arm(scope.binding.path(), kind) {
             Ok(watches) => {
-                publish(shared, desired, watches.available);
+                publish(
+                    shared,
+                    desired,
+                    watches.available,
+                    kind == WatchDirectory::Build,
+                );
                 return Some(watches);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             Err(_) => break,
         }
     }
-    publish(shared, desired, false);
+    publish(shared, desired, false, true);
     None
 }
-fn run(shared: &Shared) {
+fn run(shared: &Shared, kind: WatchDirectory) {
     let mut desired = Desired::default();
     let mut watches: Option<Watches> = None;
-    let mut dirty: Option<(Instant, Instant, bool)> = None;
+    let mut dirty: Option<(Instant, Instant, bool, bool)> = None;
     loop {
-        if let Some((first, last, rearm)) = dirty
+        if let Some((first, last, rearm, artifacts)) = dirty
             && Instant::now() >= (last + QUIET).min(first + MAX_DELAY)
         {
             dirty = None;
             if rearm {
-                watches = arm(&desired, shared);
+                watches = arm(&desired, shared, kind);
             } else if let Some(watches) = &watches {
-                publish(shared, &desired, watches.available);
+                publish(shared, &desired, watches.available, artifacts);
             }
         }
-        let timeout = dirty.map_or(INFINITE, |(first, last, _)| {
+        let timeout = dirty.map_or(INFINITE, |(first, last, _, _)| {
             let ms = (last + QUIET)
                 .min(first + MAX_DELAY)
                 .saturating_duration_since(Instant::now())
@@ -434,7 +526,7 @@ fn run(shared: &Shared) {
             continue;
         }
         if result == WAIT_FAILED {
-            publish(shared, &desired, false);
+            publish(shared, &desired, false, true);
             break;
         }
         let index = result.wrapping_sub(WAIT_OBJECT_0) as usize;
@@ -449,21 +541,24 @@ fn run(shared: &Shared) {
             if next.serial != desired.serial {
                 desired = next;
                 dirty = None;
-                watches = arm(&desired, shared);
+                watches = arm(&desired, shared, kind);
             }
             continue;
         }
         if index >= count {
-            publish(shared, &desired, false);
+            publish(shared, &desired, false, true);
             break;
         }
         if let Some(watches) = &mut watches {
-            let (changed, rearm) = watches.entries[indices[index - 1]].complete();
+            let (changed, rearm, artifacts) = watches.entries[indices[index - 1]].complete();
             if changed {
                 let now = Instant::now();
-                dirty = Some(dirty.map_or((now, now, rearm), |(first, _, old)| {
-                    (first, now, old || rearm)
-                }));
+                dirty = Some(dirty.map_or(
+                    (now, now, rearm, artifacts),
+                    |(first, _, old, old_artifacts)| {
+                        (first, now, old || rearm, old_artifacts || artifacts)
+                    },
+                ));
             }
         }
     }
@@ -480,16 +575,16 @@ mod tests {
         let repo = area.repo();
         let project = repo.create("Logs").unwrap();
         let project = repo.add_root(&project.id(), "A", &root).unwrap();
-        let scope = LogScope {
+        let scope = WatchScope {
             project: project.id(),
             binding: project.roots()[0].binding(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = LogWatcher::new(move || {
+        let mut watcher = DirectoryWatcher::new(WatchDirectory::Logs, move || {
             let _ = tx.send(());
         })
         .unwrap();
-        let wait = |watcher: &LogWatcher| {
+        let wait = |watcher: &DirectoryWatcher| {
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(watcher.take().unwrap().available);
         };

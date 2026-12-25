@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    local_metadata,
+    application_log, local_metadata,
     project_files::{registered_directory_files, safe_open},
 };
 
@@ -412,6 +412,7 @@ fn inspect_plugins(
     files: &[Candidate],
     old: Option<&Cache>,
     bungee: bool,
+    mut report_limit: impl FnMut(&Path, &artifact_zip::EntryLimitExceeded),
 ) -> (Vec<CachedPluginJar>, bool) {
     let mut jars = Vec::new();
     let mut hash_read = MAX_PLUGIN_HASH_READ;
@@ -437,9 +438,18 @@ fn inspect_plugins(
                 complete,
             })
         });
-        let Ok(entry) = examined else {
-            complete = false;
-            continue;
+        let entry = match examined {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Some(limit) = error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<artifact_zip::EntryLimitExceeded>())
+                {
+                    report_limit(&root.join(&candidate.relative), limit);
+                }
+                complete = false;
+                continue;
+            }
         };
         complete &= entry.complete;
         let entry_weight = entry.weight();
@@ -464,7 +474,11 @@ fn inspect(root: &Path, old: Option<&Cache>) -> Cache {
     let plugin_files = listing(root, true).ok();
     let (mut plugin_jars, mut plugins_complete) = plugin_files.as_ref().map_or_else(
         || (Vec::new(), false),
-        |files| inspect_plugins(root, files, old_plugins, bungee),
+        |files| {
+            inspect_plugins(root, files, old_plugins, bungee, |path, limit| {
+                application_log::warn(&format!("plugin descriptor skipped: JAR {path:?}, {limit}"));
+            })
+        },
     );
 
     // Повторная сверка нужна и на попадании в кэш. В частности, разбор

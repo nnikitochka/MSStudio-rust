@@ -530,6 +530,9 @@ impl Studio {
             self.presentation.complete_external_open(result);
         }
         if let Some(result) = self.project_io.take_completed() {
+            if self.project_io.build_pending() && result.changes_tree() {
+                self.presentation.invalidate_build_snapshot();
+            }
             let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
         }
@@ -537,6 +540,24 @@ impl Studio {
         // frame before accepting a log result or painting the workspace.
         if self.presentation.sync_logs() {
             context.request_repaint();
+        }
+        let build_scope = self.presentation.sync_build_watch();
+        if let Some(event) = self.project_io.poll_build_watch(context, build_scope)
+            && self.presentation.build_watch_event(event)
+        {
+            context.request_repaint();
+        }
+        if self.presentation.build_refresh_allowed() {
+            if let Some((request, result)) = self.project_io.take_build_completed()
+                && self.presentation.complete_build(request, result)
+            {
+                context.request_repaint();
+            }
+            if !self.project_io.build_pending()
+                && let Some(request) = self.presentation.take_build_request()
+            {
+                self.project_io.submit_build(context, request);
+            }
         }
         let watch_scope = self.presentation.logs_watch_scope();
         if let Some(event) = self.project_io.poll_log_watch(context, watch_scope)

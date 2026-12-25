@@ -297,6 +297,26 @@ impl ProjectRepository {
         project
     }
 
+    /// Автообновление панели работает только с проверенной привязкой
+    /// и не заменяет сохранённые настройки/каталог проекта.
+    pub fn inspect_build(
+        &self,
+        scope: &super::WatchScope,
+        check_artifacts: bool,
+    ) -> Result<super::BuildSnapshot, ProjectError> {
+        self.with_project(&scope.project, |project| {
+            project.check_binding(&scope.binding)?;
+            let tree =
+                crate::project_files::ProjectTree::scan_registered_root(scope.binding.path());
+            let artifacts = (check_artifacts && tree.is_ok())
+                .then(|| server_artifacts::refresh(scope.binding.path()));
+            Ok(super::BuildSnapshot {
+                tree: tree.map_err(ProjectError::from),
+                artifacts,
+            })
+        })
+    }
+
     fn load(&self) -> Result<Catalog, ProjectError> {
         let Some(_lock) = local_metadata::read_lock(&self.storage, LOCK_FILE, CATALOG_FILE)
             .map_err(metadata_error)?

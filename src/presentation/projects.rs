@@ -279,6 +279,22 @@ pub(crate) enum ProjectCompletion {
     Failed,
 }
 
+impl ProjectCompletion {
+    pub(crate) fn changes_tree(&self) -> bool {
+        matches!(
+            self,
+            Self::Named(_)
+                | Self::Added(_)
+                | Self::RootMaintained(_)
+                | Self::Undone(_)
+                | Self::Pasted(_)
+                | Self::Moved(_)
+                | Self::Deleted(_)
+                | Self::Imported { .. }
+        )
+    }
+}
+
 pub(crate) enum ProjectAction {
     EditProjectName(String),
     EditRootName(String),
@@ -369,6 +385,16 @@ pub(crate) struct ProjectManagerModel<'a> {
 impl Projects {
     pub(super) fn active_project(&self) -> Option<&Project> {
         self.active.as_ref()
+    }
+
+    pub(super) fn update_build_artifacts(
+        &mut self,
+        scope: &msstudio::projects::WatchScope,
+        artifacts: msstudio::projects::BuildArtifacts,
+    ) -> bool {
+        self.active.as_mut().is_some_and(|project| {
+            project.id() == scope.project && project.update_artifacts(&scope.binding, artifacts)
+        })
     }
 
     pub(super) fn request(&mut self, operation: ProjectOperation) -> Effect {

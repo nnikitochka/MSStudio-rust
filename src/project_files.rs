@@ -159,6 +159,53 @@ impl ProjectTree {
         self.omitted_issues
     }
 
+    /// В live-снимке ошибка чтения подкаталога не доказывает исчезновение
+    /// ранее виденных детей. Подставляем прежнюю ветку только в этом
+    /// каталоге; доступные соседи остаются новым результатом сканера.
+    /// При неизвестном месте ошибки/обрыве перечисления безопаснее
+    /// сохранить весь прежний снимок, а не угадывать отсутствующие пути.
+    pub fn preserve_unreadable(
+        &mut self,
+        mut previous: impl FnMut(&Path) -> Option<Vec<ProjectNode>>,
+    ) -> bool {
+        if self.omitted_issues != 0
+            || self.issues.iter().any(|issue| {
+                matches!(issue.kind, ScanIssueKind::Io(_))
+                    && issue.relative_path.as_os_str().is_empty()
+            })
+        {
+            return false;
+        }
+        let unreadable: std::collections::HashSet<_> = self
+            .issues
+            .iter()
+            .filter_map(|issue| {
+                matches!(issue.kind, ScanIssueKind::Io(_)).then_some(issue.relative_path.as_path())
+            })
+            .collect();
+        fn preserve(
+            entries: &mut [ProjectNode],
+            unreadable: &std::collections::HashSet<&Path>,
+            previous: &mut impl FnMut(&Path) -> Option<Vec<ProjectNode>>,
+        ) {
+            for entry in entries {
+                if let NodeKind::Directory { children } = &mut entry.kind {
+                    if unreadable.contains(entry.relative_path.as_path()) {
+                        if let Some(old) = previous(&entry.relative_path) {
+                            *children = old;
+                        }
+                    } else {
+                        preserve(children, unreadable, previous);
+                    }
+                }
+            }
+        }
+        if !unreadable.is_empty() {
+            preserve(&mut self.entries, &unreadable, &mut previous);
+        }
+        true
+    }
+
     pub fn is_partial(&self) -> bool {
         !self.issues.is_empty() || self.omitted_issues != 0
     }
@@ -171,6 +218,16 @@ pub struct ProjectNode {
 }
 
 impl ProjectNode {
+    /// Восстанавливаем узел из уже проверенного индексированного пути,
+    /// не открывая файловую систему для недоступной части снимка.
+    pub fn from_indexed(relative_path: PathBuf, kind: NodeKind) -> Self {
+        debug_assert!(safe_open::valid_relative_path(&relative_path));
+        Self {
+            relative_path,
+            kind,
+        }
+    }
+
     pub fn relative_path(&self) -> &Path {
         &self.relative_path
     }

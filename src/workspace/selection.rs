@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use super::{PreviewText, SyntaxFormat};
+use super::{PreviewText, SyntaxFormat, analysis::SelectionLexeme};
 
 pub(crate) fn word_char(c: char) -> bool {
     matches!(
@@ -95,11 +95,21 @@ fn node_candidates(source: &str, mut node: Range<usize>, consider: &mut impl FnM
     }
 }
 
-fn prose_candidates(source: &str, probe: usize, consider: &mut impl FnMut(Range<usize>)) {
-    let left = source[..probe].rfind("\n\n").map_or(0, |i| i + 2);
-    let right = source[probe..]
+fn prose_candidates(
+    source: &str,
+    probe: usize,
+    bounds: Range<usize>,
+    consider: &mut impl FnMut(Range<usize>),
+) {
+    if !(bounds.start <= probe && probe <= bounds.end) {
+        return;
+    }
+    let left = source[bounds.start..probe]
+        .rfind("\n\n")
+        .map_or(bounds.start, |i| bounds.start + i + 2);
+    let right = source[probe..bounds.end]
         .find("\n\n")
-        .map_or(source.len(), |i| probe + i);
+        .map_or(bounds.end, |i| probe + i);
     if left > right {
         return;
     }
@@ -129,6 +139,24 @@ fn prose_candidates(source: &str, probe: usize, consider: &mut impl FnMut(Range<
         let start = b - source[a..b].trim_start().len();
         consider(start..b);
     }
+    // NaturalLanguageTextSelectioner предлагает содержимое парных знаков,
+    // затем сами знаки, если внутри нет другой закрывающей пары.
+    for (open, close) in [('"', '"'), ('(', ')'), ('<', '>'), ('[', ']')] {
+        let Some(start) = source[left..probe].rfind(open).map(|i| left + i) else {
+            continue;
+        };
+        let Some(end) = source[probe..right].find(close).map(|i| probe + i) else {
+            continue;
+        };
+        let inside = start + open.len_utf8()..end;
+        if inside.start <= probe
+            && !source[inside.start..probe].contains(close)
+            && !source[probe..inside.end].contains(open)
+        {
+            consider(inside);
+            consider(start..end + close.len_utf8());
+        }
+    }
     consider(paragraph);
 }
 
@@ -153,7 +181,10 @@ impl PreviewText {
         let previous_word_edge = left.is_some_and(word_char) && !right.is_some_and(word_char);
         let after_token = right.is_some_and(char::is_whitespace)
             && left.is_some_and(|char| !char.is_whitespace());
-        let probe = if previous_word_edge || after_token || right.is_none() {
+        let probe = if previous_word_edge
+            || after_token
+            || right.is_none() && left.is_some_and(|c| !c.is_whitespace())
+        {
             anchor - left.map_or(0, char::len_utf8)
         } else {
             anchor
@@ -184,6 +215,32 @@ impl PreviewText {
         let mut innermost = None;
         let mut quote = None;
         let analysis = self.analysis();
+        let lexeme = analysis.and_then(|analysis| analysis.selection_lexeme(source, probe));
+        match &lexeme {
+            Some(SelectionLexeme::Punctuation(range)) => {
+                innermost = Some(range.clone());
+                node_candidates(source, range.clone(), &mut consider);
+            }
+            Some(SelectionLexeme::Comment { token, group }) => {
+                innermost = Some(token.clone());
+                // У комментария есть отдельные word/sentence и целая цепочка
+                // соседних комментариев; не перепрыгиваем сразу к документу.
+                consider(around(source, probe, token.clone(), |c| {
+                    word_char(c) || c == '\''
+                }));
+                consider(around(source, probe, token.clone(), |c| {
+                    word_char(c) || matches!(c, '\'' | '-')
+                }));
+                if source[token.clone()].starts_with("/*") && source[token.clone()].ends_with("*/")
+                {
+                    consider(token.start + 2..token.end - 2);
+                }
+                prose_candidates(source, probe, token.clone(), &mut consider);
+                node_candidates(source, token.clone(), &mut consider);
+                node_candidates(source, group.clone(), &mut consider);
+            }
+            None => {}
+        }
         if let Some(analysis) = analysis {
             analysis.selection_ranges(probe, |range, quoted| {
                 innermost.get_or_insert(range.clone());
@@ -223,7 +280,11 @@ impl PreviewText {
                         word_char(c) || matches!(c, '\'' | '-')
                     }));
                 }
-                if right.is_some_and(horizontal) && !previous_word_edge && !after_token {
+                if (right.is_some_and(horizontal)
+                    || left.is_some_and(horizontal) && right.is_none_or(char::is_whitespace))
+                    && !previous_word_edge
+                    && !after_token
+                {
                     consider(around(
                         source,
                         anchor.clamp(line.start, line.end),
@@ -235,7 +296,7 @@ impl PreviewText {
         }
         if innermost.is_none() || analysis.is_none() {
             consider(line);
-            prose_candidates(source, probe, &mut consider);
+            prose_candidates(source, probe, 0..source.len(), &mut consider);
         }
         consider(0..source.len());
         best.or_else(|| shrink.then_some(anchor..anchor))
@@ -334,6 +395,56 @@ mod tests {
                 "{ name = \"hello world\" }",
             ],
         );
+    }
+
+    #[test]
+    fn idea_lexeme_comments_whitespace_and_error_recovery_steps() {
+        ranges(
+            "config.yml",
+            "section: |[one, two]\nlast: ok\n",
+            &["[", "[one, two]", "section: [one, two]"],
+        );
+        ranges("config.json", "{\"a\"|: 1}", &[":", "\"a\": 1"]);
+        ranges("config.toml", "a |= 1\nb = 2", &["=", "a = 1"]);
+        ranges("config.properties", "a |= 1\nb = 2", &["=", "a = 1"]);
+        ranges("config.conf", "a |= 1\nb = 2", &["=", "a = 1"]);
+        ranges(
+            "config.yml",
+            "# fir|st comment\n# second comment\na: 1\n",
+            &[
+                "first",
+                "# first comment",
+                "# first comment\n",
+                "# first comment\n# second comment\n",
+            ],
+        );
+        ranges(
+            "config.properties",
+            "# fir|st comment\n# second comment\na=1\n",
+            &[
+                "first",
+                "# first comment",
+                "# first comment\n",
+                "# first comment\n# second comment\n",
+            ],
+        );
+        ranges(
+            "readme.txt",
+            "note (hel|lo world).",
+            &["hello", "hello world", "(hello world)"],
+        );
+        ranges("readme.txt", "word  |\nnext", &["  "]);
+        ranges(
+            "config.json",
+            "{\"name\": \"hel|lo world\", \"bad\": }",
+            &[
+                "hello",
+                "hello world",
+                "\"hello world\"",
+                "\"name\": \"hello world\"",
+            ],
+        );
+        ranges("config.yml", "a: 1\nb: 2\n|", &["a: 1\nb: 2\n"]);
     }
 
     #[test]

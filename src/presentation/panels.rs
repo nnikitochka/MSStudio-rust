@@ -39,7 +39,6 @@ pub(crate) enum Icon {
     Branch,
     Run,
     Rerun,
-    Refresh,
     Stop,
     More,
     Search,
@@ -373,6 +372,7 @@ pub(crate) struct ProjectModel {
     pub root: Option<ServerRootId>,
     pub root_revision: u64,
     pub repair: Option<(String, RootControls)>,
+    pub notice: Option<Key>,
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
     pub restore_scroll: Option<TreeScrollRestore>,
@@ -723,6 +723,10 @@ impl WorkbenchModel {
                             .path();
                         Some((super::display_native_path(path), controls))
                     }),
+                    notice: state
+                        .workspace
+                        .active_root()
+                        .and_then(|root| state.build_notice(root)),
                     epoch: state.workspace.epoch(),
                     scroll: state.workspace.tree_scroll(),
                     restore_scroll: state.workspace.restore_tree_scroll(),

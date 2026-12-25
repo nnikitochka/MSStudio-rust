@@ -9,14 +9,16 @@ use std::{
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
-    MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId, ProjectRepository,
-    RecoveryRepository, RootBinding, RootMaintenance, TrashRepository,
+    BuildSnapshot, DirectoryWatcher, MaterialCatalog, MaterialError, Project, ProjectError,
+    ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding, RootMaintenance,
+    TrashRepository, WatchDirectory, WatchEvent, WatchScope,
 };
 
 use crate::{
     presentation::{
-        DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation,
-        LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
+        BuildRequest, DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest,
+        LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange,
+        RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -33,13 +35,58 @@ pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
     log_pending: Option<(u64, Receiver<LogResult>)>,
-    log_watcher: Option<msstudio::projects::LogWatcher>,
-    watch_scope: Option<msstudio::projects::LogScope>,
+    log_watch: DirectorySubscription,
+    build_watch: DirectorySubscription,
+    build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
     saving: Option<(SaveJob, Receiver<SaveResult>)>,
     queued: Option<ProjectOperation>,
+}
+
+#[derive(Default)]
+struct DirectorySubscription {
+    watcher: Option<DirectoryWatcher>,
+    scope: Option<(u64, WatchScope)>,
+}
+
+impl DirectorySubscription {
+    fn poll(
+        &mut self,
+        context: &Context,
+        directory: WatchDirectory,
+        scope: Option<(u64, WatchScope)>,
+    ) -> Option<WatchEvent> {
+        if self.scope != scope {
+            let reopen = self
+                .scope
+                .as_ref()
+                .zip(scope.as_ref())
+                .is_some_and(|(old, new)| old.1 == new.1 && old.0 != new.0);
+            self.scope = scope.clone();
+            if scope.is_some() && self.watcher.is_none() {
+                let wake = context.clone();
+                match DirectoryWatcher::new(directory, move || wake.request_repaint()) {
+                    Ok(watcher) => self.watcher = Some(watcher),
+                    Err(_) => {
+                        return scope.map(|(_, scope)| WatchEvent {
+                            scope,
+                            available: false,
+                            artifacts: directory == WatchDirectory::Build,
+                        });
+                    }
+                }
+            }
+            if let Some(watcher) = &mut self.watcher {
+                if reopen {
+                    watcher.sync(None);
+                }
+                watcher.sync(scope.map(|(_, scope)| scope));
+            }
+        }
+        self.watcher.as_ref().and_then(DirectoryWatcher::take)
+    }
 }
 
 impl ProjectIo {
@@ -48,8 +95,9 @@ impl ProjectIo {
             repository,
             pending: None,
             log_pending: None,
-            log_watcher: None,
-            watch_scope: None,
+            log_watch: DirectorySubscription::default(),
+            build_watch: DirectorySubscription::default(),
+            build_pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
@@ -97,27 +145,58 @@ impl ProjectIo {
         &mut self,
         context: &Context,
         scope: Option<msstudio::projects::LogScope>,
-    ) -> Option<msstudio::projects::WatchEvent> {
-        use msstudio::projects::{LogWatcher, WatchEvent};
-        if self.watch_scope != scope {
-            self.watch_scope = scope.clone();
-            if scope.is_some() && self.log_watcher.is_none() {
-                let wake = context.clone();
-                match LogWatcher::new(move || wake.request_repaint()) {
-                    Ok(watcher) => self.log_watcher = Some(watcher),
-                    Err(_) => {
-                        return scope.map(|scope| WatchEvent {
-                            scope,
-                            available: false,
-                        });
-                    }
+    ) -> Option<WatchEvent> {
+        self.log_watch
+            .poll(context, WatchDirectory::Logs, scope.map(|scope| (0, scope)))
+    }
+
+    pub(crate) fn poll_build_watch(
+        &mut self,
+        context: &Context,
+        scope: Option<(u64, WatchScope)>,
+    ) -> Option<WatchEvent> {
+        self.build_watch.poll(context, WatchDirectory::Build, scope)
+    }
+
+    pub(crate) fn build_pending(&self) -> bool {
+        self.build_pending.is_some()
+    }
+
+    pub(crate) fn submit_build(&mut self, context: &Context, request: BuildRequest) {
+        debug_assert!(self.build_pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        let projects = self.repository.clone();
+        let scope = request.scope.clone();
+        let artifacts = request.artifacts;
+        self.build_pending = Some((request, receiver));
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-build-io".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    projects.and_then(|projects| projects.inspect_build(&scope, artifacts))
+                })
+                .unwrap_or(Err(ProjectError::InvalidMetadata));
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
                 }
-            }
-            if let Some(watcher) = &mut self.log_watcher {
-                watcher.sync(scope);
-            }
+            })
+            .is_err()
+        {
+            context.request_repaint();
         }
-        self.log_watcher.as_ref().and_then(LogWatcher::take)
+    }
+
+    pub(crate) fn take_build_completed(
+        &mut self,
+    ) -> Option<(BuildRequest, Result<BuildSnapshot, ProjectError>)> {
+        let result = match self.build_pending.as_ref()?.1.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(ProjectError::InvalidMetadata),
+        };
+        let (request, _) = self.build_pending.take()?;
+        Some((request, result))
     }
 
     pub(crate) fn logs_pending(&self) -> bool {
@@ -1626,11 +1705,17 @@ mod tests {
         for (jar, name, version) in [
             ("unrelated.jar", "Alpha", "1.0"),
             ("renamed.jar", "NoFolder", "2"),
+            ("conflicting.jar", "Conflicting", "3"),
         ] {
             let mut zip = ZipWriter::new(File::create(game.join("plugins").join(jar)).unwrap());
             for descriptor in ["plugin.yml", "paper-plugin.yml"] {
                 zip.start_file(descriptor, SimpleFileOptions::default())
                     .unwrap();
+                let version = if name == "Conflicting" && descriptor == "paper-plugin.yml" {
+                    "4"
+                } else {
+                    version
+                };
                 write!(
                     zip,
                     "name: {name}\nversion: '{version}'\nmain: demo.Plugin\n"
@@ -1664,7 +1749,9 @@ mod tests {
                         version.as_deref().unwrap_or("")
                     ),
                     PluginRow::Separator => "---".to_owned(),
-                    PluginRow::Name(name) => format!("plugin:{name}"),
+                    PluginRow::Name { name, version } => {
+                        format!("plugin:{name}:{}", version.as_deref().unwrap_or(""))
+                    }
                 })
                 .collect::<Vec<_>>()
         };
@@ -1676,7 +1763,8 @@ mod tests {
                 "0:b-unknown:",
                 "0:z-data:",
                 "---",
-                "plugin:NoFolder"
+                "plugin:Conflicting:",
+                "plugin:NoFolder:2"
             ]
         );
         let panel = state.model().plugins.unwrap();
@@ -1708,6 +1796,264 @@ mod tests {
         assert_eq!(state.dispatch(open), Effect::None);
         action(&mut state, &repo, Action::SelectRoot(first));
         assert_eq!(summarize(&state)[1], "1:config.yml:");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn build_panels_follow_native_events_and_keep_drafts_focus_and_scope() {
+        use crate::presentation::{FocusTarget, PanelId, PluginRow};
+        use std::{
+            fs::File,
+            io::Write,
+            time::{Duration, Instant},
+        };
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        let plugins = game.join("plugins");
+        let folder = plugins.join("Alpha");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(proxy.join("plugins/Proxy")).unwrap();
+        let config = folder.join("config.yml");
+        fs::write(&config, "value: original\n").unwrap();
+        fs::write(game.join("root-only.yml"), "value: untouched\n").unwrap();
+        fs::create_dir_all(game.join("world/region")).unwrap();
+        fs::write(game.join("world/region/keep.yml"), "keep").unwrap();
+        let write_jar = |version: &str| {
+            let temporary = plugins.join("new.tmp");
+            let mut jar = ZipWriter::new(File::create(&temporary).unwrap());
+            jar.start_file("plugin.yml", SimpleFileOptions::default())
+                .unwrap();
+            write!(
+                jar,
+                "name: Alpha\nversion: '{version}'\nmain: demo.Plugin\n"
+            )
+            .unwrap();
+            drop(jar.finish().unwrap());
+            fs::rename(temporary, plugins.join("alpha.jar")).unwrap();
+        };
+        write_jar("1");
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("Test").unwrap().id();
+        let first = repo.add_root(&id, "game", &game).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+
+        let mut io = ProjectIo::new(Ok(repo.clone()));
+        let context = Context::default();
+        let get_event = |io: &mut ProjectIo, state: &mut Presentation| {
+            let start = Instant::now();
+            let scope = state.sync_build_watch();
+            loop {
+                if let Some(event) = io.poll_build_watch(&context, scope.clone()) {
+                    assert!(event.available);
+                    return event;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "нет события ОС");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let apply = |io: &mut ProjectIo, state: &mut Presentation| {
+            let event = get_event(io, state);
+            let artifacts = event.artifacts;
+            state.build_watch_event(event);
+            let request = state.take_build_request().unwrap();
+            assert_eq!(request.artifacts, artifacts);
+            io.submit_build(&context, request);
+            let start = Instant::now();
+            loop {
+                if let Some((request, result)) = io.take_build_completed() {
+                    state.complete_build(request, Ok(result.unwrap()));
+                    return artifacts;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "нет снимка панели"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let rows = |state: &Presentation| {
+            state
+                .model()
+                .plugins
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    PluginRow::Tree { row, version } => Some((row, version)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(apply(&mut io, &mut state)); // ready закрывает окно до установки watch
+        let first_row = rows(&state).into_iter().next().unwrap();
+        assert_eq!(first_row.1.as_deref(), Some("1"));
+        action(&mut state, &repo, first_row.0.disclosure_action.unwrap());
+        let child = rows(&state)
+            .into_iter()
+            .find(|(row, _)| row.label.as_ref() == "config.yml")
+            .unwrap()
+            .0;
+        action(&mut state, &repo, child.activate_action);
+        let TreeId::File(file) = child.id else {
+            panic!("expected config file")
+        };
+        assert!(state.update_text(file, "value: unsaved\n".into(), Instant::now()));
+
+        // Изменение реального дочернего имени без повторной инспекции JAR.
+        fs::write(folder.join("new.yml"), "value: new\n").unwrap();
+        assert!(!apply(&mut io, &mut state));
+        assert!(
+            rows(&state)
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == "new.yml")
+        );
+        assert_eq!(rows(&state)[0].0.id, first_row.0.id);
+        assert_eq!(state.model().focus, FocusTarget::Editor);
+
+        write_jar("2");
+        assert!(apply(&mut io, &mut state));
+        assert_eq!(rows(&state)[0].1.as_deref(), Some("2"));
+        fs::remove_file(config).unwrap();
+        assert!(!apply(&mut io, &mut state));
+        assert!(
+            state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .any(|tab| tab.name.as_ref() == "config.yml")
+        );
+        assert_eq!(
+            &*state.model().editor.document.unwrap().document.text,
+            "value: unsaved\n"
+        );
+        assert_eq!(
+            fs::read_to_string(game.join("root-only.yml")).unwrap(),
+            "value: untouched\n"
+        );
+
+        // Обе панели получают один снимок выбранной сборки; смена
+        // вида не перевооружает watcher, а scroll/expand сохраняются.
+        let scope = state.sync_build_watch();
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Project));
+        assert_eq!(state.sync_build_watch(), scope);
+        let top_rows = state.model().project.unwrap().rows;
+        let world = top_rows
+            .iter()
+            .find(|row| row.label.as_ref() == "world")
+            .unwrap();
+        let folder_id = world.id;
+        action(&mut state, &repo, world.disclosure_action.unwrap());
+        let region = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "region")
+            .unwrap();
+        action(&mut state, &repo, region.disclosure_action.unwrap());
+        assert_eq!(
+            state.dispatch(Action::SetTreeScroll(first, 9, 125)),
+            Effect::Changed
+        );
+        fs::write(game.join("world/region/added.yml"), "new").unwrap();
+        assert!(!apply(&mut io, &mut state));
+        let project = state.model().project.unwrap();
+        assert_eq!(project.scroll, Some([9, 125]));
+        assert!(
+            project
+                .rows
+                .iter()
+                .any(|row| row.label.as_ref() == "added.yml")
+        );
+        assert_eq!(
+            project
+                .rows
+                .iter()
+                .find(|row| row.label.as_ref() == "world")
+                .unwrap()
+                .id,
+            folder_id
+        );
+        assert!(project.rows.iter().any(|row| row.id == region.id));
+
+        // Обычное изменение содержимого без структурного изменения не
+        // затрагивает дерево. Внутренний снимок метаданных live не читает
+        // заново даже при перемещении обычной папки.
+        fs::rename(
+            game.join("world/region/added.yml"),
+            game.join("world/region/renamed.yml"),
+        )
+        .unwrap();
+        assert!(!apply(&mut io, &mut state));
+        assert!(
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.label.as_ref() == "renamed.yml")
+        );
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        assert_eq!(state.sync_build_watch(), scope);
+        assert_eq!(rows(&state)[0].0.id, first_row.0.id);
+
+        // Новое событие, доставленное во время скана, не публикует промежуточный JAR.
+        write_jar("intermediate");
+        let event = get_event(&mut io, &mut state);
+        state.build_watch_event(event);
+        let in_flight = state.take_build_request().unwrap();
+        let snapshot = repo.inspect_build(&in_flight.scope, true);
+        state.build_watch_event(WatchEvent {
+            scope: in_flight.scope.clone(),
+            available: true,
+            artifacts: false,
+        });
+        assert!(!state.complete_build(in_flight, snapshot));
+        assert_eq!(rows(&state)[0].1.as_deref(), Some("2"));
+        let next = state.take_build_request().unwrap();
+        assert!(next.artifacts);
+        assert!(state.complete_build(
+            next,
+            Ok(BuildSnapshot {
+                tree: Err(ProjectError::Io(std::io::ErrorKind::PermissionDenied)),
+                artifacts: None,
+            })
+        ));
+        assert_eq!(rows(&state)[0].1.as_deref(), Some("2"));
+
+        // A -> B -> A даже внутри прежнего workspace: старый serial недействителен.
+        write_jar("stale");
+        let event = get_event(&mut io, &mut state);
+        state.build_watch_event(event);
+        let old = state.take_build_request().unwrap();
+        let result = repo.inspect_build(&old.scope, old.artifacts);
+        action(&mut state, &repo, Action::SelectRoot(second));
+        assert!(apply(&mut io, &mut state));
+        assert_eq!(rows(&state)[0].0.label.as_ref(), "Proxy");
+        action(&mut state, &repo, Action::SelectRoot(first));
+        assert!(state.sync_build_watch().is_some());
+        assert!(!state.complete_build(old, result));
+        write_jar("3");
+        assert!(apply(&mut io, &mut state));
+        assert_eq!(rows(&state)[0].1.as_deref(), Some("3"));
+
+        action(&mut state, &repo, Action::HidePanel(PanelId::Plugins));
+        let scope = state.sync_build_watch();
+        assert!(scope.is_none());
+        assert!(io.poll_build_watch(&context, scope).is_none());
+        assert!(state.take_build_request().is_none());
     }
 
     #[cfg(any(target_os = "linux", windows))]

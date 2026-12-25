@@ -16,6 +16,35 @@ const MAX_ENTRIES: usize = 48_000;
 pub(super) const MAX_JAR_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_JAR_READ: u64 = 8 * 1024 * 1024;
 
+/// Отдельно от общих бюджетов ZIP: известно, какая запись превысила лимит.
+#[derive(Debug)]
+pub(super) struct EntryLimitExceeded {
+    pub name: &'static [u8],
+    pub size: u64,
+    pub limit: u64,
+}
+
+impl std::fmt::Display for EntryLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "entry {:?}: {} bytes exceeds {} bytes",
+            String::from_utf8_lossy(self.name),
+            self.size,
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for EntryLimitExceeded {}
+
+fn entry_too_large(name: &'static [u8], size: u64, limit: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        EntryLimitExceeded { name, size, limit },
+    )
+}
+
 pub(super) fn read_selected(
     mut file: &File,
     remaining: &mut u64,
@@ -56,7 +85,11 @@ pub(super) fn read_selected(
         let mut bytes = Vec::new();
         if limit != 0 {
             if entry.size() > limit || entry.compressed_size() > limit {
-                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+                return Err(entry_too_large(
+                    name,
+                    entry.size().max(entry.compressed_size()),
+                    limit,
+                ));
             }
             entry
                 .with_reader(
@@ -66,7 +99,7 @@ pub(super) fn read_selected(
                 .take(limit + 1)
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > limit {
-                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+                return Err(entry_too_large(name, bytes.len() as u64, limit));
             }
         }
         selected.insert(name, bytes);

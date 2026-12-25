@@ -38,6 +38,9 @@ fn structural_selection_matches_existing_planner_in_all_formats_and_returns_to_o
         ("server.conf", "server { name = \"hel|lo world\" }\n"),
         ("readme.txt", "Фраза с пр|иветом.\n\nНовый абзац."),
         ("broken.toml", "name = \"unfi|nished"),
+        ("config.yml", "section: |[one, two]\n# comment\n"),
+        ("config.yml", "# fir|st comment\n# second comment\na: 1\n"),
+        ("config.json", "{\"name\": \"hel|lo world\", \"bad\": }"),
     ] {
         let origin = marked.find('|').unwrap();
         let source = marked.replacen('|', "", 1);

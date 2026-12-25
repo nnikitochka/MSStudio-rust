@@ -131,10 +131,18 @@ fn reachable<'a, 'input: 'a>(
 }
 
 fn same(mut candidates: impl Iterator<Item = Option<Palette>>) -> Option<Palette> {
-    let first = candidates.next()??;
-    candidates
-        .all(|value| value == Some(first))
-        .then_some(first)
+    let mut first = candidates.next()??;
+    for candidate in candidates {
+        let mut candidate = candidate?;
+        // Если варианты согласны о цветах и области, но не о throwable,
+        // оставляем доказанные заголовки без распространения на стек.
+        first.covers_throwable &= candidate.covers_throwable;
+        candidate.covers_throwable = first.covers_throwable;
+        if candidate != first {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 pub(super) fn log4j_xml(text: &str) -> Option<Palette> {
@@ -491,11 +499,13 @@ fn group(text: &str, delimiter: (u8, u8)) -> Option<(&str, &str)> {
     None
 }
 
-fn target(before: &str, inside: &str, after: &str) -> Option<SeverityTarget> {
+fn target(before: &str, inside: &str, after: &str) -> Option<(SeverityTarget, bool)> {
     // Только форматы, в которых позиция уровня/сообщения непосредственно
     // определена. Не выдумываем диапазон при условном или nested converter.
     let mut has_level = false;
     let mut has_message = false;
+    let mut message_newline = false;
+    let mut full_throwable = false;
     walk(inside, |name, _, _, options| {
         match name {
             "p" | "level" | "le" => {
@@ -510,8 +520,16 @@ fn target(before: &str, inside: &str, after: &str) -> Option<SeverityTarget> {
                 }
                 has_message = true;
             }
-            "d" | "date" | "t" | "thread" | "threadName" | "c" | "logger" | "n" | "throwable"
-            | "ex" | "exception" | "xEx" | "xThrowable" | "xException" => {
+            "n" => {
+                message_newline |= has_message && options.is_empty();
+            }
+            "throwable" | "ex" | "exception" | "xEx" | "xThrowable" | "xException" => {
+                if options.contains('%') {
+                    return None;
+                }
+                full_throwable |= message_newline && matches!(options, "" | "{full}");
+            }
+            "d" | "date" | "t" | "thread" | "threadName" | "c" | "logger" => {
                 if options.contains('%') {
                     return None;
                 }
@@ -520,18 +538,19 @@ fn target(before: &str, inside: &str, after: &str) -> Option<SeverityTarget> {
         }
         Some(())
     })?;
-    match (has_level, has_message) {
-        (true, true) => Some(
+    let target = match (has_level, has_message) {
+        (true, true) => {
             if before.trim().is_empty() && matches!(after.trim(), "" | "%n") {
                 SeverityTarget::Line
             } else {
                 SeverityTarget::LevelAndMessage
-            },
-        ),
-        (true, false) => Some(SeverityTarget::Level),
-        (false, true) => Some(SeverityTarget::Message),
-        _ => None,
-    }
+            }
+        }
+        (true, false) => SeverityTarget::Level,
+        (false, true) => SeverityTarget::Message,
+        _ => return None,
+    };
+    Some((target, target == SeverityTarget::Line && full_throwable))
 }
 
 fn log4j_pattern(pattern: &str, terminal: bool) -> Option<Palette> {
@@ -545,8 +564,8 @@ fn log4j_pattern(pattern: &str, terminal: bool) -> Option<Palette> {
     } else {
         (None, tail)
     };
-    let target = target(&pattern[..begin], inside, after)?;
-    match name {
+    let (target, covers_throwable) = target(&pattern[..begin], inside, after)?;
+    let mut palette = match name {
         "highlightError" if terminal && options.is_none() => Some(Palette {
             target,
             ..Palette::terminal()
@@ -555,10 +574,13 @@ fn log4j_pattern(pattern: &str, terminal: bool) -> Option<Palette> {
         "style" => style(options?).map(|s| Palette {
             source: LoggerProfileSource::Log4j2,
             target,
+            covers_throwable: false,
             styles: [s.visible(); 6],
         }),
         _ => None,
-    }
+    }?;
+    palette.covers_throwable = covers_throwable;
+    Some(palette)
 }
 
 fn log4j_options(options: Option<&str>, target: SeverityTarget) -> Option<Palette> {
@@ -675,8 +697,8 @@ fn logback_pattern(pattern: &str) -> Option<Palette> {
     let (begin, end) = converter(pattern, &["highlight"])?;
     let (inside, after) = group(&pattern[end..], (b'(', b')'))?;
     // Logback supports custom conversionRule, but those were rejected above.
-    Some(Palette::logback(
-        target(&pattern[..begin], inside, after)?,
-        false,
-    ))
+    let (target, covers_throwable) = target(&pattern[..begin], inside, after)?;
+    let mut palette = Palette::logback(target, false);
+    palette.covers_throwable = covers_throwable;
+    Some(palette)
 }

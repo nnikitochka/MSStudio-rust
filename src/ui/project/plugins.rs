@@ -1,7 +1,8 @@
 //! Представление панели плагинов поверх общей геометрии строк дерева.
 use super::{
     IslandScrollArea, RowGeometry, Studio, bold_label, color, control_action, glyph,
-    header_divider, interactive, layout_label, metrics, pos2, text, vec2,
+    header_divider, interactive, layout_label, layout_version_suffix, metrics, paint_tree_label,
+    pos2, text, vec2,
 };
 use crate::{
     localization::Key,
@@ -36,9 +37,9 @@ fn measure_row(row: &PluginRow) -> Option<MeasureRow> {
             depth: row.depth,
             bold: bold_label(row),
         }),
-        PluginRow::Name(name) => Some(MeasureRow {
+        PluginRow::Name { name, version } => Some(MeasureRow {
             label: name.clone(),
-            version: None,
+            version: version.clone(),
             depth: 0,
             bold: false,
         }),
@@ -83,16 +84,9 @@ fn content_width(studio: &Studio, ui: &Ui, panel: &PluginsModel) -> f32 {
                 row.bold,
                 color(studio.palette.primary),
             );
-            let suffix = row.version.as_ref().map_or(0., |version| {
-                layout_label(
-                    ui.painter(),
-                    &format!(" ({version})"),
-                    false,
-                    color(studio.palette.muted),
-                )
-                .size()
-                .x
-            });
+            let suffix =
+                layout_version_suffix(ui.painter(), row.version.as_deref(), studio.palette)
+                    .map_or(0., |suffix| suffix.size().x);
             RowGeometry::width(row.depth, label.size().x + suffix)
         })
         .fold(0., f32::max);
@@ -133,11 +127,11 @@ impl Studio {
             header.right_center() - vec2(metrics::PROJECT_HEADER_TOOLBAR_INSET + size / 2., 0.),
             vec2(size, size),
         );
-        let refresh = hide.translate(vec2(-size, 0.));
+        let status = super::header_notice(ui, header, hide, panel.notice, self);
         let heading = interactive(
             ui,
             "plugins-header",
-            header.with_max_x(refresh.left()),
+            header.with_max_x(status.left()),
             title,
         );
         if heading.double_clicked() {
@@ -154,31 +148,8 @@ impl Studio {
             self.palette,
             metrics::TREE_ICON_SIZE,
         ));
-        if let Some(control) = panel.refresh {
-            actions.extend(control_action(
-                ui,
-                "refresh-plugins",
-                refresh,
-                control,
-                self.localization,
-                self.palette,
-                metrics::TREE_ICON_SIZE,
-            ));
-        }
         header_divider(ui, header.intersect(rect), self.palette);
-        let mut body = rect.with_min_y(header.bottom());
-        if panel.incomplete {
-            let notice = body.with_max_y(body.top() + metrics::TREE_ROW_HEIGHT);
-            text(
-                &ui.painter().with_clip_rect(notice),
-                notice.left_center() + vec2(8., 0.),
-                Align2::LEFT_CENTER,
-                self.localization.text(Key::PluginsIncomplete),
-                metrics::SMALL_SIZE,
-                self.palette.muted,
-            );
-            body.min.y = notice.bottom();
-        }
+        let body = rect.with_min_y(header.bottom());
         if panel.rows.is_empty() {
             text(
                 &ui.painter().with_clip_rect(body),
@@ -289,8 +260,21 @@ impl Studio {
                                 actions,
                             );
                         }
-                        PluginRow::Name(name) => {
-                            let geometry = RowGeometry::new(row_rect, body, 0, false, 0.);
+                        PluginRow::Name { name, version } => {
+                            let label = layout_label(
+                                ui.painter(),
+                                name,
+                                false,
+                                color(self.palette.primary),
+                            );
+                            let suffix = layout_version_suffix(
+                                ui.painter(),
+                                version.as_deref(),
+                                self.palette,
+                            );
+                            let width = label.size().x
+                                + suffix.as_ref().map_or(0., |suffix| suffix.size().x);
+                            let geometry = RowGeometry::new(row_rect, body, 0, false, width);
                             glyph(
                                 ui.painter(),
                                 Icon::Plugin,
@@ -298,13 +282,12 @@ impl Studio {
                                 metrics::TREE_ICON_SIZE,
                                 self.palette.muted,
                             );
-                            text(
+                            paint_tree_label(
                                 ui.painter(),
                                 geometry.label,
-                                Align2::LEFT_CENTER,
-                                name,
-                                metrics::BODY_SIZE,
-                                self.palette.primary,
+                                label,
+                                suffix,
+                                self.palette,
                             );
                         }
                     }

@@ -33,6 +33,14 @@ impl SyntaxFormat {
     }
 }
 
+pub(super) enum SelectionLexeme {
+    Punctuation(Range<usize>),
+    Comment {
+        token: Range<usize>,
+        group: Range<usize>,
+    },
+}
+
 pub(crate) enum SyntaxAnalysis {
     Yaml(YamlAnalysis),
     Toml(TomlAnalysis),
@@ -118,6 +126,62 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Json(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Hocon(a) => a.selection_ranges(offset).for_each(&mut visit),
+        }
+    }
+
+    /// Токены, которые Tree-sitter обычно оставляет без именованного PSI-аналога.
+    /// Комментарий и цепочка соседних комментариев выбираются как в IDEA.
+    pub(super) fn selection_lexeme(&self, source: &str, offset: usize) -> Option<SelectionLexeme> {
+        use msstudio::{
+            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+            yaml::YamlHighlightKind as Y,
+        };
+        let parent = |range: &Range<usize>| {
+            let mut first = None;
+            self.selection_ranges(range.start, |node, _| {
+                if first.is_none() && node != *range {
+                    first = Some(node);
+                }
+            });
+            first
+        };
+        macro_rules! lexeme {
+            ($analysis:expr, $punctuation:expr, $comment:expr) => {{
+                let spans = &$analysis.highlights;
+                let index = spans.partition_point(|span| span.range.end <= offset);
+                let span = spans.get(index).filter(|span| span.range.contains(&offset))?;
+                if span.kind == $punctuation {
+                    Some(SelectionLexeme::Punctuation(span.range.clone()))
+                } else if span.kind == $comment {
+                    let mut group = span.range.clone();
+                    let owner = parent(&span.range);
+                    // PSI LineCommentSelectioner идёт по sibling-комментариям,
+                    // пропуская только пробельные узлы, но не соседние значения.
+                    for prev in spans[..index].iter().rev() {
+                        if prev.kind != $comment || parent(&prev.range) != owner
+                            || !source[prev.range.end..group.start].chars().all(char::is_whitespace) {
+                            break;
+                        }
+                        group.start = prev.range.start;
+                    }
+                    for next in &spans[index + 1..] {
+                        if next.kind != $comment || parent(&next.range) != owner
+                            || !source[group.end..next.range.start].chars().all(char::is_whitespace) {
+                            break;
+                        }
+                        group.end = next.range.end;
+                    }
+                    Some(SelectionLexeme::Comment { token: span.range.clone(), group })
+                } else { None }
+            }};
+        }
+        match self {
+            Self::Yaml(a) => lexeme!(a, Y::Punctuation, Y::Comment),
+            Self::Toml(a) => lexeme!(a, T::Punctuation, T::Comment),
+            Self::Properties(a) => lexeme!(a, P::Separator, P::Comment),
+            Self::Json(a) => lexeme!(a, J::Punctuation, J::Comment),
+            Self::Hocon(a) => lexeme!(a, H::Punctuation, H::Comment),
         }
     }
 

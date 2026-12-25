@@ -223,7 +223,7 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 painter.circle_filled(point((10., y)), 1.875 * scale, color(rgb));
             }
         }
-        Icon::Rerun | Icon::Refresh => {
+        Icon::Rerun => {
             // Геометрия 16×16 expui/run/widget/restart_dark.svg:
             // круговая стрелка, а не второй значок запуска.
             let arc: Vec<_> = (0..=24)

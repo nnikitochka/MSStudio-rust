@@ -118,7 +118,7 @@ fn exact_descriptor_paths_multi_platform_and_archive_budgets() {
         }
         let bytes = archive.finish().unwrap().into_inner();
         std::fs::write(&path, bytes).unwrap();
-        inspect(&File::open(&path).unwrap(), &mut (1024 * 1024), false)
+        inspect(&File::open(&path).unwrap(), &mut (8 * 1024 * 1024), false)
     };
     let valid = b"name: Both\nversion: 1.0\nmain: demo.Main";
     let velocity = br#"{"id":"both","main":"demo.Proxy"}"#;
@@ -140,7 +140,34 @@ fn exact_descriptor_paths_multi_platform_and_archive_budgets() {
     assert_eq!(plugins[0].platform, PluginPlatform::Bukkit);
     assert!(!complete);
 
+    // Большой реальный список команд и прав, больше прежних 32 КиБ и 4096 событий.
+    let mut large = "name: Large\nmain: demo.Main\nversion: 1.0\ncommands:\n".to_owned();
+    for i in 0..1800 {
+        large.push_str(&format!(
+            "  command{i}:\n    description: example command description\n"
+        ));
+    }
+    assert!(large.len() > 32 * 1024);
+    let (plugins, complete) = read(&[("plugin.yml", large.as_bytes())]).unwrap();
+    assert!(complete);
+    assert_eq!(plugins[0].name, "Large");
+    large.push('#');
+    large.extend(std::iter::repeat_n(
+        'x',
+        MAX_DESCRIPTOR as usize - large.len(),
+    ));
+    let (plugins, complete) = read(&[("plugin.yml", large.as_bytes())]).unwrap();
+    assert!(complete);
+    assert_eq!(plugins[0].name, "Large");
     let oversized = vec![b'x'; MAX_DESCRIPTOR as usize + 1];
     let error = read(&[("plugin.yml", oversized.as_slice())]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    let details = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<artifact_zip::EntryLimitExceeded>()
+        .unwrap();
+    assert_eq!(details.name, b"plugin.yml");
+    assert_eq!(details.size, MAX_DESCRIPTOR + 1);
+    assert_eq!(details.limit, MAX_DESCRIPTOR);
 }

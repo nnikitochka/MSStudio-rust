@@ -186,6 +186,76 @@ fn layout_label(painter: &Painter, label: &str, bold: bool, color: Color32) -> A
     )
 }
 
+fn layout_version_suffix(
+    painter: &Painter,
+    version: Option<&str>,
+    palette: &Palette,
+) -> Option<Arc<Galley>> {
+    version.map(|version| {
+        layout_label(
+            painter,
+            &format!(" ({version})"),
+            false,
+            color(palette.muted),
+        )
+    })
+}
+
+/// Та же геометрия и цвета для реальных каталогов и строк без каталога.
+fn paint_tree_label(
+    painter: &Painter,
+    at: Pos2,
+    label: Arc<Galley>,
+    suffix: Option<Arc<Galley>>,
+    palette: &Palette,
+) {
+    if let Some(suffix) = suffix {
+        painter.galley(
+            at + vec2(label.size().x, -suffix.size().y / 2.),
+            suffix,
+            color(palette.muted),
+        );
+    }
+    painter.galley(
+        at - vec2(0., label.size().y / 2.),
+        label,
+        color(palette.primary),
+    );
+}
+
+/// Статус подписки не добавляет строку над деревом: у обеих панелей
+/// единая фиксированная зона, раскрытие и смещение viewport не меняются.
+fn header_notice(
+    ui: &mut Ui,
+    header: Rect,
+    hide: Rect,
+    key: Option<crate::localization::Key>,
+    studio: &Studio,
+) -> Rect {
+    let status = Rect::from_center_size(
+        pos2(hide.left() - hide.width() / 2., header.center().y),
+        hide.size(),
+    );
+    if let Some(key) = key {
+        let description = studio.localization.text(key);
+        let response = ui.interact(
+            status,
+            ui.make_persistent_id("tree-watch-status"),
+            eframe::egui::Sense::hover(),
+        );
+        response.on_hover_text(description);
+        text(
+            &ui.painter().with_clip_rect(header),
+            status.center(),
+            Align2::CENTER_CENTER,
+            "!",
+            metrics::BODY_SIZE,
+            studio.palette.warning,
+        );
+    }
+    status
+}
+
 impl Studio {
     pub(super) fn project_panel(
         &self,
@@ -217,7 +287,13 @@ impl Studio {
                 metrics::PROJECT_HEADER_BUTTON_SIZE,
             ),
         );
-        let heading = interactive(ui, "project-header", header.with_max_x(hide.left()), title);
+        let status = header_notice(ui, header, hide, panel.notice, self);
+        let heading = interactive(
+            ui,
+            "project-header",
+            header.with_max_x(status.left()),
+            title,
+        );
         if heading.double_clicked() {
             actions.push(panel.maximize_action);
         } else if heading.clicked() {
@@ -538,14 +614,7 @@ impl Studio {
             bold_label(model),
             color(self.palette.primary),
         );
-        let suffix = version.map(|version| {
-            layout_label(
-                ui.painter(),
-                &format!(" ({version})"),
-                false,
-                color(self.palette.muted),
-            )
-        });
+        let suffix = layout_version_suffix(ui.painter(), version, self.palette);
         let label_width = galley.size().x + suffix.as_ref().map_or(0., |galley| galley.size().x);
         let (_, row) = ui.allocate_space(vec2(0., metrics::TREE_ROW_HEIGHT));
         // Пустая часть строки остаётся кликабельной, но не расширяет контент.
@@ -631,18 +700,7 @@ impl Studio {
             );
         }
         glyphs::tree_icon(painter, model.item, geometry.icon, self.palette);
-        if let Some(suffix) = suffix {
-            painter.galley(
-                geometry.label + vec2(galley.size().x, -suffix.size().y / 2.),
-                suffix,
-                color(self.palette.muted),
-            );
-        }
-        painter.galley(
-            geometry.label - vec2(0., galley.size().y / 2.),
-            galley,
-            color(self.palette.primary),
-        );
+        paint_tree_label(painter, geometry.label, galley, suffix, self.palette);
         if let Some((action, _, response)) = disclosure
             && response.clicked()
         {

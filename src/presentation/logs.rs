@@ -879,6 +879,7 @@ mod tests {
         );
         let scope = state.logs.scope.clone().unwrap();
         state.logs_watch_event(WatchEvent {
+            artifacts: false,
             scope,
             available: true,
         });

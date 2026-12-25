@@ -11,6 +11,9 @@ const NO_PARENT: u32 = u32::MAX;
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
     nodes: Vec<Span>,
+    // При ошибке остаются диапазоны корректных поддеревьев только для
+    // выделения; визуальные доказательства требуют полного разбора.
+    complete: bool,
     escapes: Vec<Range<u32>>,
     multiline_plain: Vec<Range<u32>>,
 }
@@ -35,9 +38,7 @@ impl Structure {
     }
 
     pub(crate) fn from_tree(root: Node<'_>, deadline: Instant) -> Self {
-        if root.has_error() {
-            return Self::default();
-        }
+        let complete = !root.has_error();
         let mut ranges = Vec::new();
         let mut escapes = Vec::new();
         let mut multiline_plain = Vec::new();
@@ -47,15 +48,17 @@ impl Structure {
             if Instant::now() >= deadline || ranges.len() + escapes.len() >= MAX_NODES {
                 return Self::default();
             }
-            if matches!(node.kind(), "plain_scalar" | "block_scalar")
+            let valid = !node.has_error();
+            if valid
+                && matches!(node.kind(), "plain_scalar" | "block_scalar")
                 && node.start_position().row < node.end_position().row
             {
                 let range = node.byte_range();
                 multiline_plain.push(range.start as u32..range.end as u32);
             }
-            if node.kind() == "escape_sequence" {
+            if valid && node.kind() == "escape_sequence" {
                 escapes.push(node.byte_range());
-            } else if node.is_named() && node.kind() != "string_content" {
+            } else if valid && node.is_named() && node.kind() != "string_content" {
                 let quoted = matches!(
                     node.kind(),
                     "string" | "quoted_key" | "single_quote_scalar" | "double_quote_scalar"
@@ -68,6 +71,7 @@ impl Structure {
             while !walk.goto_next_sibling() {
                 if !walk.goto_parent() {
                     let mut structure = Self::from_ranges(ranges);
+                    structure.complete = complete;
                     structure.set_escapes(escapes);
                     structure.multiline_plain = multiline_plain;
                     return structure;
@@ -110,6 +114,7 @@ impl Structure {
         }
         Self {
             nodes,
+            complete: true,
             escapes: Vec::new(),
             multiline_plain: Vec::new(),
         }
@@ -166,17 +171,18 @@ impl Structure {
     }
 
     pub(super) fn has_nodes(&self) -> bool {
-        !self.nodes.is_empty()
+        self.complete && !self.nodes.is_empty()
     }
 
     pub(super) fn protected_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
         self.nodes
             .iter()
-            .filter(|node| node.quoted)
+            .filter(|node| self.complete && node.quoted)
             .map(|node| node.start as usize..node.end as usize)
             .chain(
                 self.multiline_plain
                     .iter()
+                    .filter(|_| self.complete)
                     .map(|range| range.start as usize..range.end as usize),
             )
     }
