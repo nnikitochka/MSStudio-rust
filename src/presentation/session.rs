@@ -80,9 +80,10 @@ impl Presentation {
     fn panel_session(&self) -> PanelState {
         PanelState {
             visible: self.visible,
-            project_size: self.sizes.project,
-            terminal_size: self.sizes.terminal,
-            details_size: self.sizes.details,
+            project_size: self.sizes.project_width,
+            terminal_size: self.sizes.terminal_ratio,
+            details_size: self.sizes.details_width,
+            side_sizes_are_widths: true,
             maximized: self.maximized_panel.map(to_saved_panel),
             focus: match self.focus {
                 FocusTarget::Editor => None,
@@ -95,6 +96,7 @@ impl Presentation {
     }
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
+        debug_assert!(state.side_sizes_are_widths);
         self.visible = state.visible;
         self.sizes = PanelSizes::default();
         self.sizes.resize(PanelId::Project, state.project_size);
@@ -173,7 +175,11 @@ impl Presentation {
 
     /// Автоматически откроет последний доступный проект; без сохранённого
     /// проекта остаётся обычный диалог выбора.
-    pub(crate) fn load_session(&mut self, state: SessionState) -> Effect {
+    pub(crate) fn load_session(&mut self, mut state: SessionState) -> Effect {
+        // Старые доли переводятся один раз до восстановления любого проекта.
+        if state.resolve_side_widths() {
+            self.session_changed();
+        }
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
         self.apply_panel_session(&state.panels);
@@ -240,5 +246,45 @@ fn from_saved_panel(panel: SessionPanel) -> PanelId {
         SessionPanel::Project => PanelId::Project,
         SessionPanel::Terminal => PanelId::Terminal,
         SessionPanel::Details => PanelId::Details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_legacy_weights_records_preferred_side_widths_without_recomputing_after_resize() {
+        let mut presentation = Presentation::default();
+        let mut saved = SessionState::default();
+        saved.window.inner_size = [1440., 960.];
+        saved.panels.side_sizes_are_widths = false;
+        saved.panels.project_size = 2500;
+        saved.panels.details_size = 4000;
+        saved.panels.terminal_size = 5700;
+        let revision = presentation.session_revision();
+        let _ = presentation.load_session(saved);
+        assert!(presentation.session_revision() != revision);
+        let sizes = presentation.model().sizes;
+        assert_eq!(
+            (
+                sizes.project_width,
+                sizes.details_width,
+                sizes.terminal_ratio
+            ),
+            (340, 543, 5700)
+        );
+        let narrowed = presentation.session_snapshot(WindowState {
+            inner_size: [680., 420.],
+            ..Default::default()
+        });
+        assert!(narrowed.panels.side_sizes_are_widths);
+        assert_eq!(
+            (narrowed.panels.project_size, narrowed.panels.details_size),
+            (340, 543)
+        );
+        let mut restarted = Presentation::default();
+        let _ = restarted.load_session(narrowed);
+        assert_eq!(restarted.model().sizes, sizes);
     }
 }

@@ -18,6 +18,9 @@ pub use repository::SessionRepository;
 pub const MAX_PROJECTS: usize = 64;
 pub const MAX_TABS: usize = 256;
 pub const MAX_EXPANDED: usize = 4096;
+/// Предпочтительная ширина в логических единицах, не доля окна.
+pub const DEFAULT_SIDE_WIDTH: u16 = 275;
+pub const MAX_SIDE_WIDTH: u16 = 32_768;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 
@@ -99,9 +102,12 @@ pub enum SessionPanel {
 pub struct PanelState {
     /// Порядок: проект, терминал, информация.
     pub visible: [bool; 3],
+    /// Ширина боковых панелей в логических единицах; в прежних сессиях — доля.
     pub project_size: u16,
     pub terminal_size: u16,
     pub details_size: u16,
+    #[serde(default)]
+    pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
     /// None означает редактор.
     pub focus: Option<SessionPanel>,
@@ -113,9 +119,10 @@ impl Default for PanelState {
     fn default() -> Self {
         Self {
             visible: [true, true, false],
-            project_size: 2500,
+            project_size: DEFAULT_SIDE_WIDTH,
             terminal_size: 3300,
-            details_size: 2500,
+            details_size: DEFAULT_SIDE_WIDTH,
+            side_sizes_are_widths: true,
             maximized: None,
             focus: None,
             restore: None,
@@ -143,6 +150,26 @@ impl Default for WindowState {
 }
 
 impl SessionState {
+    /// Прежние сессии хранили относительные веса боковых панелей.
+    /// Переводим их по сохранённому нормальному окну, используя геометрию
+    /// именно старого формата: два рейла по 38 и два внешних отступа по 3.
+    /// Уже переведённые профили не зависят от дальнейших размеров окна.
+    pub fn resolve_side_widths(&mut self) -> bool {
+        const OLD_HORIZONTAL_CHROME: f32 = 82.;
+        const OLD_MIN_WINDOW_WIDTH: f32 = 680.;
+        let normal_width = self.window.inner_size[0];
+        let reference_width = (if normal_width.is_finite() {
+            normal_width.clamp(OLD_MIN_WINDOW_WIDTH, f32::from(MAX_SIDE_WIDTH))
+        } else {
+            WindowState::default().inner_size[0]
+        }) - OLD_HORIZONTAL_CHROME;
+        let mut changed = self.panels.resolve_side_widths(reference_width);
+        for project in &mut self.projects {
+            changed |= project.panels.resolve_side_widths(reference_width);
+        }
+        changed
+    }
+
     fn validate(&self) -> Result<(), SessionError> {
         if self.projects.len() > MAX_PROJECTS {
             return Err(SessionError::LimitExceeded);
@@ -224,10 +251,30 @@ impl ProjectSessionState {
 }
 
 impl PanelState {
+    fn resolve_side_widths(&mut self, reference_width: f32) -> bool {
+        if self.side_sizes_are_widths {
+            return false;
+        }
+        let to_width = |basis_points: u16| {
+            (reference_width * f32::from(basis_points.min(10_000)) / 10_000.)
+                .round()
+                .clamp(0., f32::from(MAX_SIDE_WIDTH)) as u16
+        };
+        self.project_size = to_width(self.project_size);
+        self.details_size = to_width(self.details_size);
+        self.side_sizes_are_widths = true;
+        true
+    }
+
     fn valid_sizes(&self) -> bool {
-        [self.project_size, self.terminal_size, self.details_size]
-            .into_iter()
-            .all(|size| size <= 10_000)
+        let side_limit = if self.side_sizes_are_widths {
+            MAX_SIDE_WIDTH
+        } else {
+            10_000
+        };
+        self.project_size <= side_limit
+            && self.details_size <= side_limit
+            && self.terminal_size <= 10_000
     }
 }
 

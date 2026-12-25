@@ -84,15 +84,16 @@ fn example(project: &Project) -> SessionState {
             root_revisions: Default::default(),
             panels: PanelState {
                 visible: [true, false, false],
-                project_size: 1900,
+                project_size: 190,
                 ..PanelState::default()
             },
         }],
         panels: PanelState {
             visible: [false, true, true],
-            project_size: 1200,
+            project_size: 120,
             terminal_size: 5300,
-            details_size: 1900,
+            details_size: 190,
+            side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
             restore: Some(([true, false, true], Some(SessionPanel::Project))),
@@ -129,6 +130,79 @@ fn roundtrip_preserves_session_and_not_file_contents_or_catalog() {
     assert_eq!(fs::read(catalog).unwrap(), catalog_before);
     assert_eq!(area.project_repo().open(&project.id()).unwrap(), project);
     assert_eq!(fs::read_dir(area.0.join("server")).unwrap().count(), 1);
+}
+
+#[test]
+fn old_ratio_session_resolves_all_profiles_once_without_losing_state() {
+    let area = TestArea::new();
+    let project = area.project();
+    let repo = area.repo();
+    let mut existing = example(&project);
+    let mut fixed =
+        ProjectSessionState::new(serde_json::from_value(serde_json::json!(999)).unwrap());
+    fixed.panels.project_size = 377;
+    fixed.panels.details_size = 312;
+    existing.projects.push(fixed.clone());
+    repo.save(&existing).unwrap();
+    let path = repo.storage_path().join("session.json");
+    // Имитируем настоящий старый JSON, в котором отсутствует признак единиц.
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let panels = &mut raw["state"]["panels"];
+    panels
+        .as_object_mut()
+        .unwrap()
+        .remove("side_sizes_are_widths");
+    panels["project_size"] = serde_json::json!(2500);
+    panels["details_size"] = serde_json::json!(1900);
+    let old_project = &mut raw["state"]["projects"][0]["panels"];
+    old_project
+        .as_object_mut()
+        .unwrap()
+        .remove("side_sizes_are_widths");
+    old_project["project_size"] = serde_json::json!(3500);
+    old_project["details_size"] = serde_json::json!(2000);
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let mut state = repo.load().unwrap();
+    assert!(!state.panels.side_sizes_are_widths && !state.projects[0].panels.side_sizes_are_widths);
+    assert_eq!(state.projects[1], fixed);
+    assert!(state.resolve_side_widths());
+    // Нормальная ширина 1440 − 82 = 1358, даже при максимизации окна.
+    assert_eq!(
+        (state.panels.project_size, state.panels.details_size),
+        (340, 258)
+    );
+    assert_eq!(
+        (
+            state.projects[0].panels.project_size,
+            state.projects[0].panels.details_size
+        ),
+        (475, 272)
+    );
+    assert_eq!(state.panels.terminal_size, existing.panels.terminal_size);
+    assert_eq!(
+        state.projects[0].panels.terminal_size,
+        existing.projects[0].panels.terminal_size
+    );
+    assert_eq!(state.projects[1], fixed);
+    assert_eq!(state.projects[0].tabs, existing.projects[0].tabs);
+    assert!(state.panels.side_sizes_are_widths && state.projects[0].panels.side_sizes_are_widths);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    state.window.inner_size[0] = 720.;
+    assert!(!state.resolve_side_widths());
+    assert_eq!(state.panels.project_size, 340);
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let mut invalid = state.clone();
+    invalid.panels.project_size = MAX_SIDE_WIDTH + 1;
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    let mut invalid = state.clone();
+    invalid.panels.terminal_size = 10_001;
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
+    let mut invalid = state.clone();
+    invalid.panels.side_sizes_are_widths = false;
+    invalid.panels.project_size = 10_001;
+    assert_eq!(repo.save(&invalid), Err(SessionError::InvalidState));
 }
 
 #[test]

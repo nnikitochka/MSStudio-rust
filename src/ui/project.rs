@@ -829,7 +829,7 @@ mod tests {
             let context = Context::default();
             let studio = Studio::demo(&context, Localization::russian(), false, false, false);
             let mut state = Presentation::default();
-            state.dispatch(Action::ResizePanel(PanelId::Project, 2000));
+            state.dispatch(Action::ResizePanel(PanelId::Project, 220));
             let mut panel = studio.presentation.model().project.unwrap();
             panel.epoch = 46;
             panel.root = Some(serde_json::from_value(serde_json::json!(1)).unwrap());

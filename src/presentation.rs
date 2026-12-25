@@ -15,7 +15,11 @@ pub(crate) use crate::workspace::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove,
 };
 pub(crate) use editing::EditExit;
-use msstudio::{config_search::SearchWorker, projects::ServerRootId};
+use msstudio::{
+    config_search::SearchWorker,
+    projects::ServerRootId,
+    session::{DEFAULT_SIDE_WIDTH, MAX_SIDE_WIDTH},
+};
 pub(crate) use panels::*;
 pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
@@ -63,29 +67,31 @@ pub(crate) enum FocusTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PanelSizes {
-    pub project: u16,
-    pub details: u16,
-    pub terminal: u16,
+    /// Предпочтительные ширины в логических единицах, без временного сжатия.
+    pub project_width: u16,
+    pub details_width: u16,
+    /// Высота нижней панели по-прежнему в базисных пунктах.
+    pub terminal_ratio: u16,
 }
 
 impl Default for PanelSizes {
     fn default() -> Self {
         Self {
-            project: 2500,
-            details: 2500,
-            terminal: 3300,
+            project_width: DEFAULT_SIDE_WIDTH,
+            details_width: DEFAULT_SIDE_WIDTH,
+            terminal_ratio: 3300,
         }
     }
 }
 
 impl PanelSizes {
-    fn resize(&mut self, panel: PanelId, basis_points: u16) -> bool {
-        let size = match panel {
-            PanelId::Project => &mut self.project,
-            PanelId::Terminal => &mut self.terminal,
-            PanelId::Details => &mut self.details,
+    fn resize(&mut self, panel: PanelId, value: u16) -> bool {
+        let (size, limit) = match panel {
+            PanelId::Project => (&mut self.project_width, MAX_SIDE_WIDTH),
+            PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
+            PanelId::Details => (&mut self.details_width, MAX_SIDE_WIDTH),
         };
-        let target = basis_points.min(10_000);
+        let target = value.min(limit);
         if *size == target {
             return false;
         }
@@ -140,6 +146,7 @@ pub(crate) enum Action {
     HideActivePanel,
     ToggleAllPanels,
     TogglePanelMaximized(PanelId),
+    /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
@@ -934,7 +941,7 @@ mod tests {
     #[test]
     fn panel_hiding_restores_layout_and_keeps_sizes() {
         let mut state = Presentation::default();
-        state.dispatch(Action::ResizePanel(PanelId::Project, 3100));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 310));
         state.dispatch(Action::TogglePanel(PanelId::Details));
         state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
         assert_eq!(state.model().maximized_panel, Some(PanelId::Details));
@@ -946,7 +953,7 @@ mod tests {
         state.dispatch(Action::ToggleAllPanels);
         let model = state.model();
         assert!(model.project.is_some() && model.details.is_some() && model.terminal.is_some());
-        assert_eq!(model.sizes.project, 3100);
+        assert_eq!(model.sizes.project_width, 310);
         state.dispatch(Action::FocusPanel(PanelId::Terminal));
         state.dispatch(Action::HideActivePanel);
         assert!(!state.panel_visible(PanelId::Terminal));

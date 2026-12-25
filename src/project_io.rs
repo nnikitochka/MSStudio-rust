@@ -3142,7 +3142,7 @@ mod tests {
             state.dispatch(Action::SetTreeScroll(roots[1], 20, 20)),
             Effect::None
         );
-        state.dispatch(Action::ResizePanel(PanelId::Project, 3500));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 350));
         state.dispatch(Action::HidePanel(PanelId::Terminal));
 
         let window = WindowState {
@@ -3171,11 +3171,11 @@ mod tests {
         );
         assert_eq!(project.tree_scroll, None);
         assert_eq!(project.panels.visible, [true, false, false]);
-        assert_eq!(project.panels.project_size, 3500);
+        assert_eq!(project.panels.project_size, 350);
 
         action(&mut state, &repo, Action::ManageProjects);
         project_action(&mut state, &repo, ProjectAction::Open(other_id));
-        state.dispatch(Action::ResizePanel(PanelId::Project, 1700));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 170));
         // Другой проект не должен менять сохранённые вкладки и размеры первого.
         let saved = state.session_snapshot(window.clone());
         assert_eq!(saved.last_project, Some(other_id));

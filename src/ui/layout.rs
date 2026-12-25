@@ -1,4 +1,5 @@
-use eframe::egui::{CursorIcon, PointerButton, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{CursorIcon, PointerButton, Rect, Sense, Ui, Vec2, pos2, vec2};
+use msstudio::session::MAX_SIDE_WIDTH;
 
 use crate::{
     presentation::{Action, PanelId, WorkbenchModel},
@@ -8,7 +9,8 @@ use crate::{
 use super::Studio;
 
 /// Геометрия и обработка divider принадлежат только egui-представлению.
-/// Модель сохраняет долю панели в базисных пунктах, не абсолютные пиксели.
+/// Боковые панели сохраняют предпочтительную логическую ширину,
+/// нижняя — долю высоты. Фактическое сжатие остаётся в представлении.
 pub(super) struct WorkbenchLayout {
     pub window: Rect,
     pub toolbar: Rect,
@@ -57,38 +59,63 @@ impl PanelDivider {
     }
 
     fn interact(self, ui: &mut Ui) -> Option<Action> {
+        let id = ui.make_persistent_id(("panel-divider", self.panel));
         let response = ui
-            .interact(
-                self.hit,
-                ui.make_persistent_id(("panel-divider", self.panel)),
-                Sense::drag(),
-            )
+            .interact(self.hit, id, Sense::drag())
             .on_hover_and_drag_cursor(self.direction());
-        if response.dragged_by(PointerButton::Primary) && !response.drag_started() {
-            // Суммарное смещение не подходит: доля панели обновляется на каждом кадре.
-            self.action(response.drag_delta())
-        } else {
-            None
+
+        if self.panel == PanelId::Terminal {
+            // Нижняя панель по-прежнему хранит долю, обновляем её покадрово.
+            return (response.dragged_by(PointerButton::Primary) && !response.drag_started())
+                .then(|| self.action(self.current_size, response.drag_delta()))
+                .flatten();
         }
+
+        // Для боковых панелей округляем полное перемещение от начала
+        // захвата, а не каждое дробное смещение мыши на HiDPI.
+        let start_id = id.with("side-width-at-start");
+        if response.drag_started_by(PointerButton::Primary) {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(start_id, self.current_size));
+            return None;
+        }
+        if response.drag_stopped_by(PointerButton::Primary) {
+            ui.ctx().data_mut(|data| data.remove::<f32>(start_id));
+            return None;
+        }
+        if !response.dragged_by(PointerButton::Primary) || response.drag_delta().x == 0. {
+            return None;
+        }
+        let start = ui.ctx().data(|data| data.get_temp::<f32>(start_id))?;
+        self.action(start, response.total_drag_delta()?)
     }
 
-    fn action(self, delta: eframe::egui::Vec2) -> Option<Action> {
+    fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project => delta.x,
             PanelId::Details => -delta.x,
             PanelId::Terminal => -delta.y,
         };
-        if change == 0.0 {
+        let maximum = self.max_size.max(0.);
+        let minimum = metrics::SPLITTER_MIN.min(maximum);
+        let size = (start + change).clamp(minimum, maximum);
+        if self.panel == PanelId::Terminal {
+            if change == 0. {
+                return None;
+            }
+            let ratio = ((size / self.total_size) * 10_000.0)
+                .round()
+                .clamp(0.0, 10_000.0) as u16;
+            return Some(Action::ResizePanel(self.panel, ratio));
+        }
+
+        let width = size.round().clamp(0., f32::from(MAX_SIDE_WIDTH)) as u16;
+        // Попытка выйти за границу временного сжатия не должна забывать
+        // сохранённую ширину, если разделитель практически не сдвинулся.
+        if size.round() == self.current_size.round() {
             return None;
         }
-        let size = (self.current_size + change).clamp(
-            metrics::SPLITTER_MIN,
-            self.max_size.max(metrics::SPLITTER_MIN),
-        );
-        let ratio = ((size / self.total_size) * 10_000.0)
-            .round()
-            .clamp(0.0, 10_000.0) as u16;
-        Some(Action::ResizePanel(self.panel, ratio))
+        Some(Action::ResizePanel(self.panel, width))
     }
 }
 
@@ -128,7 +155,7 @@ impl WorkbenchLayout {
             let height = if maxed == Some(PanelId::Terminal) {
                 maximum
             } else {
-                fraction_size(workbench.height(), model.sizes.terminal, maximum)
+                fraction_size(workbench.height(), model.sizes.terminal_ratio, maximum)
             };
             let panel = Rect::from_min_max(
                 pos2(workbench.left(), workbench.bottom() - height),
@@ -150,41 +177,53 @@ impl WorkbenchLayout {
 
         let project_visible = model.project.is_some();
         let details_visible = model.details.is_some();
-        let total_width = workbench.width();
-        let gaps = (u8::from(project_visible) + u8::from(details_visible)) as f32 * gap;
-        let available = (total_width - gaps - minimum).max(0.);
-        let project_max = (available - if details_visible { minimum } else { 0. }).max(minimum);
-        let details_max = (available - if project_visible { minimum } else { 0. }).max(minimum);
+        let total_width = workbench.width().max(0.);
+        let side_count = f32::from(u8::from(project_visible) + u8::from(details_visible));
+        // При обычных размерах зазор ровно 6; в крайних ограничениях
+        // сначала оставляем место редактору, не создавая отрицательных rect.
+        let side_gap = if side_count == 0. {
+            gap
+        } else {
+            gap.min((total_width - minimum).max(0.) / side_count)
+        };
+        let available = (total_width - side_count * side_gap - minimum).max(0.);
+        let side_min = minimum.min(available / side_count.max(1.));
+        let project_max = (available - if details_visible { side_min } else { 0. }).max(side_min);
+        let details_max = (available - if project_visible { side_min } else { 0. }).max(side_min);
+
         let mut project_width = if project_visible {
-            fraction_size(total_width, model.sizes.project, project_max)
+            f32::from(model.sizes.project_width).clamp(side_min, project_max)
         } else {
             0.
         };
         let mut details_width = if details_visible {
-            fraction_size(total_width, model.sizes.details, details_max)
+            f32::from(model.sizes.details_width).clamp(side_min, details_max)
         } else {
             0.
         };
 
-        // При слишком маленьком окне сжимается доступная часть обеих панелей,
-        // а сохранённые пользовательские пропорции не перезаписываются.
+        // При нехватке места пропорционально сжимаем только отображаемую
+        // часть, не записывая в модель временные размеры.
         if project_width + details_width > available {
-            let base = (u8::from(project_visible) + u8::from(details_visible)) as f32 * minimum;
-            let ratio = ((available - base) / (project_width + details_width - base)).clamp(0., 1.);
-            if project_visible {
-                project_width = minimum + (project_width - minimum) * ratio;
-            }
-            if details_visible {
-                details_width = minimum + (details_width - minimum) * ratio;
+            let base = side_count * side_min;
+            let spare = project_width + details_width - base;
+            if spare > 0. {
+                let ratio = ((available - base) / spare).clamp(0., 1.);
+                if project_visible {
+                    project_width = side_min + (project_width - side_min) * ratio;
+                }
+                if details_visible {
+                    details_width = side_min + (details_width - side_min) * ratio;
+                }
             }
         }
 
-        // IntelliJ stretch ограничивает размер панели splitter min/max,
-        // не удаляет другие видимые панели и не меняет сохранённый вес.
+        // Максимизация тоже временная: выбранная панель занимает доступное
+        // место, не изменяя сохранённую ширину ни одной из панелей.
         if maxed == Some(PanelId::Project) && project_visible {
-            project_width = available - details_width;
+            project_width = (available - details_width).max(0.);
         } else if maxed == Some(PanelId::Details) && details_visible {
-            details_width = available - project_width;
+            details_width = (available - project_width).max(0.);
         }
 
         let project = project_visible.then(|| {
@@ -192,7 +231,7 @@ impl WorkbenchLayout {
                 editor.min,
                 pos2(editor.left() + project_width, editor.bottom()),
             );
-            editor.min.x = panel.right() + gap;
+            editor.min.x = panel.right() + side_gap;
             dividers.push(PanelDivider::new(
                 PanelId::Project,
                 Rect::from_min_max(
@@ -210,7 +249,7 @@ impl WorkbenchLayout {
                 pos2(editor.right() - details_width, editor.top()),
                 editor.max,
             );
-            editor.max.x = panel.left() - gap;
+            editor.max.x = panel.left() - side_gap;
             dividers.push(PanelDivider::new(
                 PanelId::Details,
                 Rect::from_min_max(
@@ -421,9 +460,170 @@ mod tests {
     }
 
     #[test]
-    fn resizing_and_maximizing_preserve_saved_ratios_and_minimum_editor() {
+    fn side_widths_survive_window_resize_temporary_clamp_and_panel_visibility() {
         let mut state = Presentation::default();
-        state.dispatch(Action::ResizePanel(PanelId::Project, 4000));
+        state.dispatch(Action::TogglePanel(PanelId::Details));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 420));
+        state.dispatch(Action::ResizePanel(PanelId::Details, 340));
+        let desired = state.model().sizes;
+        let wide = Rect::from_min_size(pos2(0., 0.), vec2(1500., 900.));
+        let medium = Rect::from_min_size(pos2(30., 25.), vec2(1050., 650.));
+        let narrow = window();
+        let initial_revision = state.session_revision();
+
+        for rect in [wide, medium, wide] {
+            let layout = WorkbenchLayout::new(rect, &state.model());
+            assert_eq!(layout.project.unwrap().width(), 420.);
+            assert_eq!(layout.details.unwrap().width(), 340.);
+            assert!(layout.editor.width() >= metrics::SPLITTER_MIN);
+        }
+        let clamped = WorkbenchLayout::new(narrow, &state.model());
+        assert!(clamped.project.unwrap().width() < 420.);
+        assert!(clamped.details.unwrap().width() < 340.);
+        assert!(clamped.editor.width() >= metrics::SPLITTER_MIN - 0.01);
+        let divider = clamped
+            .dividers
+            .iter()
+            .find(|d| d.panel == PanelId::Project)
+            .unwrap();
+        // Не перезаписываем желаемую ширину при попытке выйти за текущую границу.
+        assert!(
+            divider
+                .action(divider.current_size, vec2(300., 0.))
+                .is_none()
+        );
+        assert_eq!(state.model().sizes, desired);
+        assert_eq!(state.session_revision(), initial_revision);
+
+        // Даже синтетическое окно, которое меньше нативного минимума,
+        // оставляет конечную неотрицательную геометрию.
+        let tiny = Rect::from_min_size(pos2(0., 0.), vec2(140., 420.));
+        let layout = WorkbenchLayout::new(tiny, &state.model());
+        assert!(layout.editor.width() >= metrics::SPLITTER_MIN - 0.01);
+        assert!(layout.project.unwrap().width() >= 0.);
+        assert!(layout.details.unwrap().width() >= 0.);
+
+        // Скрытие, растягивание и восстановление меняют только фактический вид.
+        state.dispatch(Action::HidePanel(PanelId::Details));
+        assert_eq!(
+            WorkbenchLayout::new(narrow, &state.model())
+                .project
+                .unwrap()
+                .width(),
+            420.
+        );
+        state.dispatch(Action::TogglePanel(PanelId::Details));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        assert!(
+            WorkbenchLayout::new(wide, &state.model())
+                .details
+                .unwrap()
+                .width()
+                > 340.
+        );
+        assert!(
+            WorkbenchLayout::new(narrow, &state.model()).editor.width()
+                >= metrics::SPLITTER_MIN - 0.01
+        );
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        state.dispatch(Action::ToggleAllPanels);
+        state.dispatch(Action::ToggleAllPanels);
+        let restored = WorkbenchLayout::new(wide, &state.model());
+        assert_eq!(restored.project.unwrap().width(), 420.);
+        assert_eq!(restored.details.unwrap().width(), 340.);
+        assert_eq!(state.model().sizes, desired);
+        assert!(restored.terminal.unwrap().height() > clamped.terminal.unwrap().height());
+    }
+
+    #[test]
+    fn side_splitter_uses_total_logical_movement_at_fractional_dpi() {
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(1180., 760.));
+        for (panel, direction) in [(PanelId::Project, 1.), (PanelId::Details, -1.)] {
+            let ctx = Context::default();
+            let mut state = Presentation::default();
+            state.dispatch(Action::TogglePanel(PanelId::Details));
+            let original = WorkbenchLayout::new(rect, &state.model());
+            let start = original
+                .dividers
+                .iter()
+                .find(|d| d.panel == panel)
+                .unwrap()
+                .hit
+                .center();
+            let width = |state: &Presentation| {
+                let layout = WorkbenchLayout::new(rect, &state.model());
+                match panel {
+                    PanelId::Project => layout.project.unwrap().width(),
+                    PanelId::Details => layout.details.unwrap().width(),
+                    PanelId::Terminal => unreachable!(),
+                }
+            };
+            let original_width = width(&state);
+            let mut time = 0.;
+            let mut frame = |state: &mut Presentation, events: Vec<Event>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&raw.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.25);
+                time += 0.05;
+                let output = ctx.run_ui(raw, |ui| {
+                    let layout = WorkbenchLayout::new(rect, &state.model());
+                    for action in layout
+                        .dividers
+                        .iter()
+                        .filter_map(|divider| divider.interact(ui))
+                    {
+                        state.dispatch(action);
+                    }
+                });
+                output.drop_without_applying_deltas();
+            };
+            frame(&mut state, vec![]);
+            frame(&mut state, vec![Event::PointerMoved(start)]);
+            frame(
+                &mut state,
+                vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            // Десять физических px на 125% — восемь логических, не десять.
+            for step in 1..=10 {
+                frame(
+                    &mut state,
+                    vec![Event::PointerMoved(
+                        start + vec2(direction * step as f32 * 0.8, 0.),
+                    )],
+                );
+            }
+            assert_eq!(width(&state), original_width + 8.);
+            frame(&mut state, vec![Event::PointerMoved(start)]);
+            assert_eq!(width(&state), original_width);
+            frame(
+                &mut state,
+                vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(width(&state), original_width);
+        }
+    }
+
+    #[test]
+    fn resizing_and_maximizing_preserve_saved_width_and_minimum_editor() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 400));
         let layout = WorkbenchLayout::new(window(), &state.model());
         let width = layout.project.unwrap().width();
         let divider = layout
@@ -431,7 +631,7 @@ mod tests {
             .iter()
             .find(|d| d.panel == PanelId::Project)
             .unwrap();
-        let action = divider.action(vec2(12., 0.)).unwrap();
+        let action = divider.action(width, vec2(12., 0.)).unwrap();
         state.dispatch(action);
         let new_width = WorkbenchLayout::new(window(), &state.model())
             .project
