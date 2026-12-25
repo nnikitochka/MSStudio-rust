@@ -622,7 +622,11 @@ impl Studio {
         ui.label(localization.text(Key::ProjectRootPath));
         let mut path = model.root_path.to_owned();
         ui.horizontal(|ui| {
-            let chooser_width = if cfg!(target_os = "linux") { 92. } else { 0. };
+            let chooser_width = if cfg!(any(target_os = "linux", windows)) {
+                92.
+            } else {
+                0.
+            };
             if ui
                 .add(
                     TextEdit::singleline(&mut path)
@@ -634,7 +638,7 @@ impl Studio {
             {
                 actions.push(ProjectAction::EditRootPath(path.clone()));
             }
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", windows))
                 && ui.button(localization.text(Key::ProjectBrowse)).clicked()
             {
                 actions.push(ProjectAction::Browse);

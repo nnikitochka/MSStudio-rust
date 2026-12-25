@@ -206,7 +206,7 @@ impl EditState {
     }
 
     fn editable(&self) -> bool {
-        cfg!(target_os = "linux") && self.encoding != TextEncoding::Mixed
+        cfg!(any(target_os = "linux", windows)) && self.encoding != TextEncoding::Mixed
             // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
             && (self.failure.is_none() || self.dirty())
     }

@@ -150,20 +150,15 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{Entry, EntryKind};
-    use crate::project_files::safe_open::{
-        is_indirect,
-        windows::{PinnedDir, valid_name},
-    };
-    use std::{
-        ffi::OsStr,
-        fs::{self, ReadDir},
-        io,
-        path::Path,
+    use crate::project_files::safe_open::windows::{PinnedDir, entries::DirEntries, valid_name};
+    use std::{ffi::OsStr, io, path::Path};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
     pub(in crate::project_files) struct Directory {
         path: PinnedDir,
-        entries: ReadDir,
+        entries: DirEntries,
     }
 
     impl Directory {
@@ -182,23 +177,25 @@ mod platform {
         pub(in crate::project_files) fn next_entry(&mut self) -> Option<io::Result<Entry>> {
             self.entries.next().map(|entry| {
                 let entry = entry?;
-                let name = entry.file_name();
-                let metadata = entry.metadata()?;
-                let kind = if !valid_name(&name) || is_indirect(&metadata) {
+                let kind = if !valid_name(&entry.name)
+                    || entry.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+                        != 0
+                {
                     EntryKind::Ignored
-                } else if metadata.is_dir() {
+                } else if entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     EntryKind::Directory
-                } else if metadata.is_file() {
-                    EntryKind::File
                 } else {
-                    EntryKind::Ignored
+                    EntryKind::File
                 };
-                Ok(Entry { name, kind })
+                Ok(Entry {
+                    name: entry.name,
+                    kind,
+                })
             })
         }
 
         fn read(path: PinnedDir) -> io::Result<Self> {
-            let entries = fs::read_dir(path.path())?;
+            let entries = DirEntries::new(&path);
             Ok(Self { path, entries })
         }
     }

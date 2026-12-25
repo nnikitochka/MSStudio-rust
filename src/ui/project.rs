@@ -570,18 +570,19 @@ impl Studio {
         let select_rect = disclosure
             .as_ref()
             .map_or(row, |(_, rect, _)| row.with_min_x(rect.right()));
-        let response = if matches!(model.id, TreeId::File(_)) && cfg!(target_os = "linux") {
-            use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
-            let response = ui.interact(
-                select_rect,
-                ui.make_persistent_id(("tree-row", model.id)),
-                Sense::click_and_drag(),
-            );
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-            response.on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            interactive(ui, ("tree-row", model.id), select_rect, label)
-        };
+        let response =
+            if matches!(model.id, TreeId::File(_)) && cfg!(any(target_os = "linux", windows)) {
+                use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
+                let response = ui.interact(
+                    select_rect,
+                    ui.make_persistent_id(("tree-row", model.id)),
+                    Sense::click_and_drag(),
+                );
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+                response.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                interactive(ui, ("tree-row", model.id), select_rect, label)
+            };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
         let drop_hovered = ui.is_enabled()
