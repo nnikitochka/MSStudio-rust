@@ -22,7 +22,8 @@ pub(crate) use projects::{
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel,
     MoveUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, UndoDecision,
+    UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -173,6 +174,9 @@ pub(crate) enum Action {
     OpenSearch,
     RevealFile(FileId),
     CopyFilePath(FileId, FilePathKind),
+    UndoTreeFile,
+    ResolveUndo(UndoDecision),
+    DismissUndoUncertain,
     CopyTreeFile(FileId),
     PasteTreeFile(Option<TreeId>),
     SelectTreeRoot,
@@ -588,6 +592,14 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.undo_active()
+            && !matches!(
+                action,
+                Action::ResolveUndo(_) | Action::DismissUndoUncertain | Action::Window(_)
+            )
+        {
+            return Effect::None;
+        }
         if self.move_active()
             && !matches!(
                 action,
@@ -740,6 +752,9 @@ impl Presentation {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed
             }
+            Action::UndoTreeFile => return self.request_undo(),
+            Action::ResolveUndo(decision) => return self.resolve_undo(decision),
+            Action::DismissUndoUncertain => return self.dismiss_undo_uncertain(),
             Action::CopyTreeFile(file) => return self.request_file_copy(file),
             Action::PasteTreeFile(target) => return self.request_paste(target),
             Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),

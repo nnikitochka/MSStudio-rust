@@ -19,12 +19,13 @@ use rustix::{
 use super::{DeleteFailure, Project, ProjectError, TrashRepository};
 use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root, valid_relative_path};
 use crate::projects::file_entry::linux::{
-    FileStamp, Identity, Revision, Source, fd_stat, identity, named_stat, revision,
+    FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
 };
 
 const PRIVATE_DIR: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
 const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
 
+#[derive(Debug)]
 struct Location {
     base: OwnedFd,
     base_path: PathBuf,
@@ -161,6 +162,7 @@ fn open_dir(
     Ok(Some(fd))
 }
 
+#[derive(Debug)]
 struct TrashDirs {
     files: OwnedFd,
     info: OwnedFd,
@@ -439,7 +441,7 @@ pub(super) fn move_file(
     relative: &Path,
     expected: &FileStamp,
     project: &Project,
-) -> Result<(), DeleteFailure> {
+) -> Result<Option<TrashReceipt>, DeleteFailure> {
     move_checked(
         repo,
         root,
@@ -457,7 +459,7 @@ fn move_checked(
     expected: &FileStamp,
     project: &Project,
     rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd, &OsStr) -> rustix::io::Result<()>,
-) -> Result<(), DeleteFailure> {
+) -> Result<Option<TrashReceipt>, DeleteFailure> {
     let source = Source::open(root, relative).map_err(|error| {
         if error == ProjectError::DeleteInvalidFile {
             ProjectError::DeleteChanged
@@ -542,7 +544,206 @@ fn move_checked(
             trash_path: destination,
         });
     }
-    Ok(())
+    // Receipt is optional if only retaining an extra descriptor fails.
+    // The successful trash mutation remains a success, but not undoable.
+    let Some(file_revision) = moved else {
+        return Err(DeleteFailure::Uncertain {
+            trash_path: destination,
+        });
+    };
+    let Some(info_revision) = reservation.sealed else {
+        return Ok(None);
+    };
+    let Ok(info_guard) = reservation.file.try_clone() else {
+        return Ok(None);
+    };
+    let info_name = reservation.name.clone();
+    let info_bytes = reservation.content.clone();
+    drop(reservation); // keep=true; never clear info while the file remains in Trash
+    Ok(Some(TrashReceipt {
+        location,
+        dirs,
+        name,
+        info_name,
+        info_guard,
+        info_revision,
+        info_bytes,
+        before: source.stamp,
+        original_path: source.path,
+        trash_path: destination,
+        original_guard: source.parent,
+        file_guard: source.file,
+        file_revision,
+    }))
+}
+
+/// Доступ только к нашей живой записи files/name + info/name.trashinfo.
+/// Дескриптор не используется для воскрешения записи, которую убрали извне.
+#[derive(Debug)]
+pub(in crate::projects) struct TrashReceipt {
+    location: Location,
+    dirs: TrashDirs,
+    name: OsString,
+    info_name: OsString,
+    info_guard: File,
+    info_revision: Revision,
+    info_bytes: Vec<u8>,
+    pub(in crate::projects) before: SourceStamp,
+    original_path: PathBuf,
+    trash_path: PathBuf,
+    original_guard: OwnedFd,
+    file_guard: OwnedFd,
+    file_revision: Revision,
+}
+impl PartialEq for TrashReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.trash_path == other.trash_path
+            && self.original_path == other.original_path
+            && self.before == other.before
+            && self.file_revision == other.file_revision
+            && self.info_revision == other.info_revision
+    }
+}
+impl Eq for TrashReceipt {}
+
+impl TrashReceipt {
+    pub(in crate::projects) fn path(&self) -> &Path {
+        &self.trash_path
+    }
+
+    fn info_current_at(&self, name: &OsStr, expected: Revision) -> bool {
+        let same_revision = || {
+            fd_stat(&self.info_guard).ok().map(|s| Revision::of(&s)) == Some(expected)
+                && revision(&self.dirs.info, name).ok() == Some(expected)
+        };
+        if !same_revision() {
+            return false;
+        }
+        let mut bytes = vec![0; self.info_bytes.len()];
+        self.info_guard.read_exact_at(&mut bytes, 0).is_ok()
+            && bytes == self.info_bytes
+            && same_revision()
+    }
+
+    fn trash_current(&self) -> bool {
+        self.dirs.current(&self.location)
+            && fd_stat(&self.file_guard).ok().map(|s| Revision::of(&s)) == Some(self.file_revision)
+            && revision(&self.dirs.files, &self.name).ok() == Some(self.file_revision)
+            && self.info_current_at(&self.info_name, self.info_revision)
+    }
+    fn parent_current(&self) -> bool {
+        self.original_path
+            .parent()
+            .and_then(|path| open_registered_root(path).ok())
+            .and_then(|dir| identity(&dir).ok())
+            == Some(self.before.parent)
+            && identity(&self.original_guard).ok() == Some(self.before.parent)
+    }
+
+    pub(in crate::projects) fn validate_restore(
+        &self,
+        root: &Path,
+        relative: &Path,
+    ) -> Result<(), ProjectError> {
+        if !valid_relative_path(relative)
+            || root.join(relative) != self.original_path
+            || !self.parent_current()
+            || !self.trash_current()
+        {
+            return Err(ProjectError::UndoChanged);
+        }
+        let name = relative.file_name().ok_or(ProjectError::UndoChanged)?;
+        match named_stat(&self.original_guard, name) {
+            Ok(_) => Err(ProjectError::UndoDestinationExists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(ProjectError::UndoUnavailable),
+        }
+    }
+
+    pub(in crate::projects) fn restore(
+        &self,
+        root: &Path,
+        relative: &Path,
+    ) -> Result<SourceStamp, DeleteFailure> {
+        let uncertain = || DeleteFailure::Uncertain {
+            trash_path: self.trash_path.clone(),
+        };
+        self.validate_restore(root, relative)?;
+        let name = relative.file_name().ok_or(ProjectError::UndoChanged)?;
+        if let Err(error) = fs::renameat_with(
+            &self.dirs.files,
+            &self.name,
+            &self.original_guard,
+            name,
+            RenameFlags::NOREPLACE,
+        ) {
+            if self.trash_current() && self.parent_current() {
+                if error == Errno::EXIST && named_stat(&self.original_guard, name).is_ok() {
+                    return Err(ProjectError::UndoDestinationExists.into());
+                }
+                if named_stat(&self.original_guard, name)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    return Err(ProjectError::UndoUnavailable.into());
+                }
+            }
+            return Err(uncertain());
+        }
+        let restored = revision(&self.original_guard, name).map_err(|_| uncertain())?;
+        let verified = self.file_revision.matches_after_move(restored)
+            && fd_stat(&self.file_guard).is_ok_and(|s| Revision::of(&s) == restored)
+            && self.parent_current()
+            && self.dirs.current(&self.location)
+            && named_stat(&self.dirs.files, &self.name)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && self.info_current_at(&self.info_name, self.info_revision);
+        if !verified
+            || fs::fsync(&self.original_guard).is_err()
+            || fs::fsync(&self.dirs.files).is_err()
+        {
+            return Err(uncertain());
+        }
+
+        // Изолируем только собственную проверенную запись info. После
+        // NOREPLACE сверяем inode, байты и имя ещё раз; при любой гонке
+        // сохраняем метаданные, никогда не удаляем содержимое files.
+        let mut retired = self.info_name.clone();
+        retired.push(".restored");
+        if !self.info_current_at(&self.info_name, self.info_revision)
+            || fs::renameat_with(
+                &self.dirs.info,
+                &self.info_name,
+                &self.dirs.info,
+                &retired,
+                RenameFlags::NOREPLACE,
+            )
+            .is_err()
+        {
+            return Err(uncertain());
+        }
+        let retired_revision = revision(&self.dirs.info, &retired).map_err(|_| uncertain())?;
+        if !self.info_revision.matches_after_move(retired_revision)
+            || !self.info_current_at(&retired, retired_revision)
+            || !self.dirs.current(&self.location)
+            || !self.parent_current()
+            || revision(&self.original_guard, name).ok() != Some(restored)
+            || !named_stat(&self.dirs.info, &self.info_name)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(uncertain());
+        }
+        if fs::unlinkat(&self.dirs.info, &retired, AtFlags::empty()).is_err()
+            || fs::fsync(&self.dirs.info).is_err()
+            || !self.parent_current()
+            || revision(&self.original_guard, name).ok() != Some(restored)
+        {
+            return Err(uncertain());
+        }
+        Ok(SourceStamp {
+            parent: self.before.parent,
+            file: restored,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -750,7 +951,9 @@ mod tests {
         assert!(!data.join("Trash").exists());
         let volume_trash = volume.join(format!(".Trash-{}", rustix::process::geteuid().as_raw()));
         assert!(!volume_trash.exists());
-        move_file(&native, &root, Path::new("x"), &stamp, &project).unwrap();
+        let receipt = move_file(&native, &root, Path::new("x"), &stamp, &project)
+            .unwrap()
+            .unwrap();
         assert!(!root.join("x").exists() && !data.join("Trash").exists());
         let moved = stdfs::read_dir(volume_trash.join("files"))
             .unwrap()
@@ -765,6 +968,16 @@ mod tests {
             stdfs::read_to_string(volume_trash.join("info").join(info))
                 .unwrap()
                 .starts_with("[Trash Info]\nPath=server/x\nDeletionDate=")
+        );
+        receipt.restore(&root, Path::new("x")).unwrap();
+        assert_eq!(stdfs::read(root.join("x")).unwrap(), b"volume data");
+        assert_eq!(
+            stdfs::read_dir(volume_trash.join("files")).unwrap().count(),
+            0
+        );
+        assert_eq!(
+            stdfs::read_dir(volume_trash.join("info")).unwrap().count(),
+            0
         );
     }
 }

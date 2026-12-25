@@ -6,7 +6,8 @@ use crate::{
     localization::Key,
     presentation::{
         Action, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel, MoveDialogModel,
-        MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls,
+        MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls, UndoDialogModel,
+        UndoUncertainModel,
     },
     theme::metrics,
 };
@@ -38,6 +39,79 @@ impl Studio {
             if ui.button(self.localization.text(key)).clicked() {
                 actions.push(action);
             }
+        }
+    }
+
+    pub(super) fn undo_modal(&mut self, ui: &mut Ui, model: UndoDialogModel) {
+        let mut action = None;
+        let response = Modal::new(Id::unique("file-undo-confirm"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectUndoTitle));
+                ui.weak(t.text(Key::ProjectUndoRoot).replace("{root}", &model.root));
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 260.).clamp(60., 250.))
+                    .show_island(ui, |ui| {
+                        ui.label(&model.path);
+                        if let Some(destination) = &model.destination {
+                            ui.weak(t.text(Key::ProjectMoveDestination));
+                            ui.label(destination);
+                        }
+                    });
+                ui.weak(t.text(model.body));
+                if let Some(error) = model.error {
+                    ui.label(t.text(error));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                        action = Some(model.cancel);
+                    }
+                    if ui.button(t.text(Key::ProjectUndoConfirm)).clicked() {
+                        action = Some(model.confirm);
+                    }
+                    if let Some(forget) = model.forget
+                        && ui
+                            .button(t.text(Key::ProjectUndoForget))
+                            .on_hover_text(t.text(Key::ProjectUndoForgetExplain))
+                            .clicked()
+                    {
+                        action = Some(forget);
+                    }
+                });
+            });
+        if response.should_close() {
+            action = Some(model.cancel);
+        }
+        if let Some(action) = action {
+            let effect = self.presentation.dispatch(action);
+            self.apply_effect(ui.ctx(), effect);
+        }
+    }
+
+    pub(super) fn undo_uncertain_modal(&mut self, ui: &mut Ui, model: UndoUncertainModel) {
+        let response = Modal::new(Id::unique("file-undo-uncertain"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectUndoUncertainTitle));
+                ui.label(t.text(Key::ProjectUndoUncertainBody));
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 230.).clamp(60., 250.))
+                    .show_island(ui, |ui| {
+                        for path in &model.paths {
+                            ui.label(path);
+                        }
+                    });
+                ui.button(t.text(Key::ProjectImportCancel)).clicked()
+            });
+        if response.inner || response.should_close() {
+            let effect = self.presentation.dispatch(model.close);
+            self.apply_effect(ui.ctx(), effect);
         }
     }
 

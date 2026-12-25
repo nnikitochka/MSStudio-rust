@@ -26,7 +26,7 @@ pub(super) fn execute(
     prepared: PreparedMove,
 ) -> ProjectCompletion {
     let prepared_aliases = prepared.aliases().clone();
-    let result = std::panic::catch_unwind(|| {
+    let recorded = std::panic::catch_unwind(|| {
         if prepared.request() != &task.request {
             return Err(ProjectError::MoveChanged.into());
         }
@@ -34,9 +34,14 @@ pub(super) fn execute(
             repository.as_ref().map_err(|e| *e)?,
             recovery.as_ref().map_err(|e| *e)?,
         );
-        service.commit(prepared)
+        service.commit_recorded(prepared)
     })
     .unwrap_or(Err(MoveFailure::Uncertain));
+    let (result, receipt) = match recorded {
+        Ok((value, receipt)) => (Ok(value), Some(receipt)),
+        Err(error) => (Err(error), None),
+    };
+
     let mut scan_failed = false;
     let mut trees = Vec::new();
     if matches!(
@@ -68,6 +73,7 @@ pub(super) fn execute(
         }
     }
     ProjectCompletion::Moved(MoveUpdate {
+        receipt,
         task,
         result,
         prepared_aliases,

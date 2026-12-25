@@ -34,7 +34,7 @@ pub(super) fn execute(
     prepared: PreparedDelete,
 ) -> ProjectCompletion {
     let aliases = prepared.aliases().to_vec();
-    let result = std::panic::catch_unwind(|| {
+    let recorded = std::panic::catch_unwind(|| {
         if prepared.request() != &task.request {
             return Err(ProjectError::DeleteChanged.into());
         }
@@ -43,9 +43,14 @@ pub(super) fn execute(
             recovery.as_ref().map_err(|e| *e)?,
             trash.as_ref().map_err(|e| *e)?,
         );
-        service.commit(prepared)
+        service.commit_recorded(prepared)
     })
     .unwrap_or(Err(DeleteFailure::Unknown));
+    let (result, receipt) = match recorded {
+        Ok((value, receipt)) => (Ok(value), receipt),
+        Err(error) => (Err(error), None),
+    };
+
     let needs_scan = matches!(
         &result,
         Ok(_)
@@ -80,6 +85,7 @@ pub(super) fn execute(
         }
     }
     ProjectCompletion::Deleted(DeleteUpdate {
+        receipt,
         task,
         result,
         trees,

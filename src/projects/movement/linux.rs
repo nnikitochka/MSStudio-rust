@@ -2,7 +2,7 @@
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::open_registered_root;
 use crate::projects::file_entry::linux::{
-    FileStamp, Identity, Revision, Source, fd_stat, identity, named_stat, revision,
+    FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
 };
 use rustix::{
     fd::OwnedFd,
@@ -11,8 +11,8 @@ use rustix::{
 use std::{ffi::OsStr, io, path::Path};
 
 #[derive(Debug)]
-pub(super) struct MoveStamp {
-    source: FileStamp,
+pub(in crate::projects) struct MoveStamp {
+    pub(in crate::projects) source: FileStamp,
     destination: Identity,
     destination_guard: OwnedFd,
 }
@@ -88,7 +88,7 @@ pub(super) fn execute(
     from: &Path,
     to: &Path,
     stamp: &MoveStamp,
-) -> Result<(), MoveFailure> {
+) -> Result<MoveStamp, MoveFailure> {
     execute_checked(root, from, to, stamp, |from, name, to| {
         fs::renameat_with(from, name, to, name, RenameFlags::NOREPLACE)
     })
@@ -100,7 +100,7 @@ fn execute_checked(
     to: &Path,
     stamp: &MoveStamp,
     rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd) -> rustix::io::Result<()>,
-) -> Result<(), MoveFailure> {
+) -> Result<MoveStamp, MoveFailure> {
     let source = source_open(root, from).map_err(|_| ProjectError::MoveChanged)?;
     let destination = open_destination(root, to).map_err(|_| ProjectError::MoveChanged)?;
     let dest_current = || {
@@ -178,7 +178,20 @@ fn execute_checked(
     if fs::fsync(&source.parent).is_err() || fs::fsync(&destination).is_err() {
         return Err(MoveFailure::Uncertain);
     }
-    Ok(())
+    let moved = moved.ok_or(MoveFailure::Uncertain)?;
+    // Именно проверенный inode/версия после rename, а не новый open по имени.
+    Ok(MoveStamp {
+        source: FileStamp {
+            stamp: SourceStamp {
+                parent: stamp.destination,
+                file: moved,
+            },
+            parent_guard: destination,
+            file_guard: source.file,
+        },
+        destination: stamp.source.stamp.parent,
+        destination_guard: source.parent,
+    })
 }
 
 #[cfg(test)]

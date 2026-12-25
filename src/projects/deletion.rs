@@ -104,19 +104,45 @@ impl<'a> FileDeletion<'a> {
     }
 
     pub fn commit(&self, prepared: PreparedDelete) -> Result<Vec<ProjectFileId>, DeleteFailure> {
+        self.commit_recorded(prepared).map(|(files, _)| files)
+    }
+
+    pub fn commit_recorded(
+        &self,
+        prepared: PreparedDelete,
+    ) -> Result<(Vec<ProjectFileId>, Option<super::UndoReceipt>), DeleteFailure> {
+        let (aliases, receipt) = self.commit_stamped(&prepared.request, &prepared.stamp)?;
+        #[cfg(target_os = "linux")]
+        let receipt = receipt
+            .map(|trash| super::UndoReceipt::deleted(prepared.request, trash, aliases.clone()));
+        #[cfg(not(target_os = "linux"))]
+        let receipt = {
+            let _ = receipt;
+            None
+        };
+        Ok((aliases, receipt))
+    }
+
+    pub(super) fn commit_stamped(
+        &self,
+        request: &DeleteRequest,
+        stamp: &FileStamp,
+    ) -> Result<(Vec<ProjectFileId>, Option<super::trash::TrashReceipt>), DeleteFailure> {
         self.projects
-            .with_project_exclusive(&prepared.request.project(), |project| {
-                let root = self.validate(project, &prepared.request)?;
-                self.ensure_no_drafts(project, &prepared.request, prepared.stamp.physical().file)?;
-                let aliases =
-                    self.aliases(project, &prepared.request, prepared.stamp.physical())?;
-                self.trash.move_file(
-                    root,
-                    prepared.request.source.relative_path(),
-                    &prepared.stamp,
-                    project,
-                )?;
-                Ok(aliases)
+            .with_project_exclusive(&request.project(), |project| {
+                let root = self.validate(project, request)?;
+                project
+                    .check_root(&request.binding.id())
+                    .map_err(|error| match error {
+                        ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                        _ => error,
+                    })?;
+                self.ensure_no_drafts(project, request, stamp.physical().file)?;
+                let aliases = self.aliases(project, request, stamp.physical())?;
+                let receipt =
+                    self.trash
+                        .move_file(root, request.source.relative_path(), stamp, project)?;
+                Ok((aliases, receipt))
             })
     }
 

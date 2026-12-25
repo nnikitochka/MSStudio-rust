@@ -25,6 +25,7 @@ mod file_copy;
 pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
 mod movement;
 mod path_display;
+mod undo;
 pub(crate) use deletion::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
 };
@@ -32,6 +33,7 @@ pub(crate) use movement::{
     MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, TreeMoveIntent,
     TreeMoveSeed,
 };
+pub(crate) use undo::{UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate};
 
 /// Внешний запуск не занимает очередь открытия проекта и автосохранения.
 #[derive(Debug, PartialEq)]
@@ -114,6 +116,7 @@ pub(crate) enum ProjectOperation {
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
+    UndoFile(Box<UndoTask>),
     PrepareCopy(Box<CopyTask>),
     PasteFile {
         clipboard: Arc<PreparedCopy>,
@@ -186,6 +189,7 @@ pub(crate) enum ProjectCompletion {
         result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
+    Undone(UndoUpdate),
     CopyPrepared {
         task: Box<CopyTask>,
         result: Result<Arc<PreparedCopy>, ProjectError>,
@@ -245,6 +249,8 @@ pub(super) struct Projects {
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
+    undo_history: Vec<undo::UndoEntry>,
+    undo: undo::UndoState,
     file_clipboard: Option<(u64, Arc<PreparedCopy>)>,
     copy_pending: Option<file_copy::CopyPending>,
     delete: deletion::DeleteState,
@@ -297,6 +303,7 @@ impl Projects {
                 Key::ProjectReadingFile
             }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+            ProjectOperation::UndoFile(_) => Key::ProjectUndoRunning,
             ProjectOperation::PrepareCopy(_) => Key::ProjectCopyChecking,
             ProjectOperation::PasteFile { .. } => Key::ProjectCopyPasting,
             ProjectOperation::PrepareMove(_) => Key::ProjectMoveChecking,
@@ -461,6 +468,7 @@ impl Presentation {
             || self.pending_import.is_some()
             || self.delete_active()
             || self.move_active()
+            || self.undo_active()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -770,7 +778,7 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
-        if self.delete_active() || self.move_active() {
+        if self.delete_active() || self.move_active() || self.undo_active() {
             return Effect::None;
         }
         if self.projects.visible
@@ -896,10 +904,38 @@ impl Presentation {
     }
 
     pub(crate) fn complete_project(&mut self, completion: ProjectCompletion) -> Effect {
-        if self.projects.busy.take().is_none() {
+        let Some(busy) = self.projects.busy.take() else {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
+        };
+        let barrier = match &completion {
+            ProjectCompletion::Opened(Ok(_))
+            | ProjectCompletion::Created(Ok(_))
+            | ProjectCompletion::Added(Ok(_)) => true,
+            ProjectCompletion::RootMaintained(Ok(RootUpdate::Removed { .. })) => true,
+            ProjectCompletion::RootMaintained(Ok(RootUpdate::Scanned { project, .. })) => self
+                .projects
+                .active_project()
+                .is_none_or(|old| old.check_catalog_snapshot(project).is_err()),
+            ProjectCompletion::Imported {
+                result: Ok(_) | Err(ProjectError::ImportRollbackFailed),
+                ..
+            } => true,
+            ProjectCompletion::Failed
+                if matches!(
+                    busy,
+                    Key::ProjectImporting | Key::ProjectRootChecking | Key::ProjectAddingRoot
+                ) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if barrier {
+            self.undo_barrier();
         }
         let completion = match completion {
+            ProjectCompletion::Undone(update) => return self.complete_undo(update),
+            ProjectCompletion::Failed if self.undo_worker_failed() => return Effect::Changed,
             ProjectCompletion::CopyPrepared { task, result } => {
                 return self.complete_copy_prepare(task, result);
             }
@@ -940,7 +976,8 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
-            ProjectCompletion::CopyPrepared { .. }
+            ProjectCompletion::Undone(_)
+            | ProjectCompletion::CopyPrepared { .. }
             | ProjectCompletion::Pasted(_)
             | ProjectCompletion::MovePrepared { .. }
             | ProjectCompletion::Moved(_)
@@ -1374,5 +1411,10 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::CopyHasDraft => Key::ProjectCopyHasDraft,
         ProjectError::CopyDraftUnverifiable => Key::ProjectCopyDraftUnverifiable,
         ProjectError::CopyUnavailable => Key::ProjectCopyUnavailable,
+        ProjectError::UndoChanged => Key::ProjectUndoChanged,
+        ProjectError::UndoDestinationExists => Key::ProjectUndoExists,
+        ProjectError::UndoUnavailable => Key::ProjectUndoUnavailable,
+        ProjectError::UndoHasDraft => Key::ProjectUndoHasDraft,
+        ProjectError::UndoDraftUnverifiable => Key::ProjectUndoDraftUnverifiable,
     }
 }

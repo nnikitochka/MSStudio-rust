@@ -26,6 +26,7 @@ use crate::{
 mod deletion;
 mod file_copy;
 mod movement;
+mod undo;
 
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
@@ -218,6 +219,7 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::UndoFile(task) => undo::execute(repository, recovery, trash, task),
         ProjectOperation::PrepareCopy(task) => file_copy::prepare(repository, recovery, task),
         ProjectOperation::PasteFile { clipboard, task } => {
             file_copy::paste(repository, recovery, clipboard, task)
@@ -4033,5 +4035,219 @@ mod tests {
             "source"
         );
         assert_eq!(repo.open(&project.id()).unwrap(), project);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_undo_modal_cancel_confirm_conflict_forget_and_import_barrier() {
+        use crate::{
+            localization::Key,
+            presentation::{PanelId, UndoDecision},
+        };
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        fs::create_dir_all(game.join("dest")).unwrap();
+        fs::write(game.join("x.txt"), "source").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("undo").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let root = project.roots()[0].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let file = panel
+            .rows
+            .iter()
+            .find_map(|r| match r.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let folder = panel
+            .rows
+            .iter()
+            .find_map(|r| match r.id {
+                TreeId::Folder(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeNode(TreeId::File(file)),
+        );
+        action(&mut state, &repo, Action::CopyTreeFile(file));
+        action(
+            &mut state,
+            &repo,
+            Action::PasteTreeFile(Some(TreeId::Folder(folder))),
+        );
+        assert!(game.join("dest/x.txt").exists());
+        action(&mut state, &repo, Action::FocusPanel(PanelId::Project));
+        assert_eq!(state.dispatch(Action::UndoTreeFile), Effect::Changed);
+        let dialog = state.undo_dialog_model().unwrap();
+        assert_eq!(dialog.path, "dest/x.txt");
+        assert!(dialog.error.is_none() && dialog.forget.is_none());
+        assert_eq!(state.dispatch(Action::ManageProjects), Effect::None);
+        assert!(state.import_target(panel.epoch, root, None).is_none());
+        assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
+        assert!(game.join("dest/x.txt").exists());
+        state.dispatch(Action::UndoTreeFile);
+        let dialog = state.undo_dialog_model().unwrap();
+        let effect = state.dispatch(dialog.confirm);
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::UndoFile(_))
+        ));
+        assert!(state.file_mutation_running());
+        assert_eq!(
+            state.dispatch(Action::Window(crate::presentation::WindowAction::Close)),
+            Effect::None
+        );
+        complete(&mut state, &repo, effect);
+        assert!(!game.join("dest/x.txt").exists());
+        assert_eq!(fs::read_to_string(game.join("x.txt")).unwrap(), "source");
+        assert_eq!(state.dispatch(Action::UndoTreeFile), Effect::Changed);
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectUndoEmpty, true))
+        ));
+
+        action(
+            &mut state,
+            &repo,
+            Action::PasteTreeFile(Some(TreeId::Folder(folder))),
+        );
+        fs::write(game.join("dest/x.txt"), "external edit").unwrap();
+        state.dispatch(Action::UndoTreeFile);
+        let dialog = state.undo_dialog_model().unwrap();
+        action(&mut state, &repo, dialog.confirm);
+        let failed = state.undo_dialog_model().unwrap();
+        assert!(matches!(failed.error, Some(Key::ProjectUndoChanged)));
+        assert_eq!(
+            fs::read_to_string(game.join("dest/x.txt")).unwrap(),
+            "external edit"
+        );
+        assert_eq!(state.dispatch(failed.forget.unwrap()), Effect::Changed);
+        assert!(state.undo_dialog_model().is_none());
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectUndoForgotten, true))
+        ));
+
+        fs::remove_file(game.join("dest/x.txt")).unwrap();
+        action(
+            &mut state,
+            &repo,
+            Action::PasteTreeFile(Some(TreeId::Folder(folder))),
+        );
+        let incoming = sandbox.0.join("external.txt");
+        fs::write(&incoming, "import").unwrap();
+        let target = state.import_target(panel.epoch, root, None).unwrap();
+        let effect = state.import_dropped(target, vec![incoming]);
+        complete(&mut state, &repo, effect);
+        assert!(game.join("external.txt").exists());
+        assert_eq!(state.dispatch(Action::UndoTreeFile), Effect::Changed);
+        assert!(state.undo_dialog_model().is_none());
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectUndoEmpty, true))
+        ));
+        assert!(game.join("dest/x.txt").exists());
+        assert_eq!(
+            state.dispatch(Action::ResolveUndo(UndoDecision::Forget)),
+            Effect::None
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn undo_refused_external_collision_refreshes_tree_and_missing_root_repairs() {
+        use crate::{localization::Key, presentation::PanelId};
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        fs::create_dir_all(game.join("dest")).unwrap();
+        fs::write(game.join("x.txt"), "source").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("undo").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let initial = state.model().project.unwrap();
+        let file = initial
+            .rows
+            .iter()
+            .find_map(|r| match r.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let folder = initial
+            .rows
+            .iter()
+            .find_map(|r| match r.id {
+                TreeId::Folder(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeNode(TreeId::File(file)),
+        );
+        action(&mut state, &repo, Action::PrepareDelete(file));
+        let confirm = state.delete_dialog_model().unwrap().confirm;
+        action(&mut state, &repo, confirm);
+        assert!(!game.join("x.txt").exists());
+        fs::write(game.join("x.txt"), "external").unwrap();
+        action(&mut state, &repo, Action::FocusPanel(PanelId::Project));
+        state.dispatch(Action::UndoTreeFile);
+        let confirm = state.undo_dialog_model().unwrap().confirm;
+        action(&mut state, &repo, confirm);
+        let refused = state.undo_dialog_model().unwrap();
+        assert!(matches!(refused.error, Some(Key::ProjectUndoExists)));
+        state.dispatch(refused.cancel);
+        assert!(
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.label.as_ref() == "x.txt")
+        );
+        assert_eq!(fs::read_to_string(game.join("x.txt")).unwrap(), "external");
+        let file = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .find_map(|r| match r.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        action(&mut state, &repo, Action::CopyTreeFile(file));
+        action(
+            &mut state,
+            &repo,
+            Action::PasteTreeFile(Some(TreeId::Folder(folder))),
+        );
+        state.dispatch(Action::UndoTreeFile);
+        let dialog = state.undo_dialog_model().unwrap();
+        let moved = sandbox.0.join("relocated");
+        fs::rename(&game, &moved).unwrap();
+        action(&mut state, &repo, dialog.confirm);
+        let refused = state.undo_dialog_model().unwrap();
+        state.dispatch(refused.cancel);
+        assert!(matches!(
+            state.model().project.unwrap().repair.unwrap().1.health,
+            Some(Key::ProjectRootMissing)
+        ));
+        assert_eq!(
+            fs::read_to_string(moved.join("dest/x.txt")).unwrap(),
+            "external"
+        );
     }
 }

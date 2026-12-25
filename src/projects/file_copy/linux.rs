@@ -7,7 +7,8 @@ use crate::projects::{
     file_entry::{
         PhysicalFile,
         linux::{
-            FileStamp, Identity, Revision, Source, fd_stat, identity, named_stat, physical_slot,
+            FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat,
+            physical_slot,
         },
     },
     import::unix::{StagedFile, Stamp},
@@ -149,7 +150,7 @@ pub(super) fn paste(
     project: &Project,
     copied: &PreparedCopy,
     request: &PasteRequest,
-) -> Result<CopiedFile, ProjectError> {
+) -> Result<(CopiedFile, FileStamp), ProjectError> {
     project.check_catalog_snapshot(&request.expected)?;
     project.check_binding(&request.binding)?;
     if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
@@ -251,8 +252,8 @@ pub(super) fn paste(
         return Err(ProjectError::ImportTargetInvalid);
     }
     absent(&target, source.name)?;
-    staged
-        .install(source.name, None, Stamp::of(&stat).permissions())
+    let published = staged
+        .install_pinned(source.name, None, Stamp::of(&stat).permissions())
         .map_err(|error| {
             if error == ProjectError::ImportDestinationChanged {
                 ProjectError::CopyExists
@@ -263,8 +264,31 @@ pub(super) fn paste(
     if !parent_current(&target_parent, destination_identity) || fs::fsync(&target).is_err() {
         return Err(ProjectError::ImportRollbackFailed);
     }
-    Ok(CopiedFile {
-        destination,
-        aliases,
-    })
+    let copied_revision =
+        Revision::of(&fd_stat(&published).map_err(|_| ProjectError::ImportRollbackFailed)?);
+    if !staged.published_current(source.name, &published)
+        || named_stat(&target, source.name)
+            .ok()
+            .map(|s| Revision::of(&s))
+            != Some(copied_revision)
+        || !parent_current(&target_parent, destination_identity)
+    {
+        return Err(ProjectError::ImportRollbackFailed);
+    }
+    drop(staged);
+    let stamp = FileStamp {
+        stamp: SourceStamp {
+            parent: destination_identity,
+            file: copied_revision,
+        },
+        parent_guard: target,
+        file_guard: published,
+    };
+    Ok((
+        CopiedFile {
+            destination,
+            aliases,
+        },
+        stamp,
+    ))
 }

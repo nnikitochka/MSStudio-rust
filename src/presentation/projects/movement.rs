@@ -37,6 +37,7 @@ pub(crate) struct MoveTask {
     pub folder: Option<FolderId>,
 }
 pub(crate) struct MoveUpdate {
+    pub(crate) receipt: Option<msstudio::projects::UndoReceipt>,
     pub task: Box<MoveTask>,
     pub result: Result<MovedFile, MoveFailure>,
     pub prepared_aliases: MovedFile,
@@ -77,6 +78,7 @@ impl Presentation {
     }
     pub(crate) fn file_mutation_running(&self) -> bool {
         self.delete_moving()
+            || self.undo_running()
             || self.paste_running()
             || matches!(self.projects.movement, MoveState::Moving(_))
     }
@@ -313,6 +315,11 @@ impl Presentation {
             return Effect::Changed;
         }
 
+        if update.result.is_ok() {
+            self.record_undo(update.receipt);
+        } else if matches!(update.result, Err(MoveFailure::Uncertain)) {
+            self.undo_barrier();
+        }
         let project = update.task.request.project();
         let mut scan_failed = update.scan_failed;
         let mut refreshed = update.prepared_aliases.source_aliases.clone();
@@ -390,6 +397,7 @@ impl Presentation {
                 true
             }
             MoveState::Moving(task) => {
+                self.undo_barrier();
                 let roots: Vec<_> = task
                     .request
                     .expected

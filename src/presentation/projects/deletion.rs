@@ -24,6 +24,7 @@ pub(crate) struct DeleteTask {
 }
 
 pub(crate) struct DeleteUpdate {
+    pub(crate) receipt: Option<msstudio::projects::UndoReceipt>,
     pub(crate) task: Box<DeleteTask>,
     pub(crate) result: Result<Vec<msstudio::projects::ProjectFileId>, DeleteFailure>,
     pub(crate) aliases: Vec<msstudio::projects::ProjectFileId>,
@@ -258,6 +259,14 @@ impl Presentation {
         {
             return Effect::Changed;
         }
+        if update.result.is_ok() {
+            self.record_undo(update.receipt);
+        } else if matches!(
+            update.result,
+            Err(DeleteFailure::Uncertain { .. } | DeleteFailure::Unknown)
+        ) {
+            self.undo_barrier();
+        }
         let mut changed = false;
         if let Ok(aliases) = &update.result {
             self.workspace.remove_deleted_sources(aliases);
@@ -295,6 +304,12 @@ impl Presentation {
                 ))
             }
             Err(DeleteFailure::Refused(error)) => {
+                if self
+                    .workspace
+                    .apply_root_failure(update.task.request.binding.id(), error)
+                {
+                    self.session_changed();
+                }
                 self.projects.delete_notice = Some((project, error_key(error)))
             }
             Err(DeleteFailure::Uncertain { trash_path }) => {
@@ -328,6 +343,7 @@ impl Presentation {
                 true
             }
             DeleteState::Moving(task) => {
+                self.undo_barrier();
                 self.note_uncertain(&task, None);
                 true
             }

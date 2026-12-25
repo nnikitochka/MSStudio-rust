@@ -112,6 +112,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::RevealFile(_)
         | Action::CopyFilePath(_, _)
         | Action::CopyTreeFile(_)
+        | Action::UndoTreeFile
         | Action::PasteTreeFile(_)
         | Action::SelectTreeRoot
         | Action::OpenFileExternally(_, _)
@@ -132,6 +133,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::MoveSwitcher(_)
         | Action::Window(WindowAction::ToggleMaximize)
         | Action::ResolveImport(_)
+        | Action::ResolveUndo(_)
+        | Action::DismissUndoUncertain
         | Action::ResolveMove(_)
         | Action::DismissMoveUncertain
         | Action::ResolveDelete(_)

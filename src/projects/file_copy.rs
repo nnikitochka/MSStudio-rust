@@ -77,11 +77,26 @@ impl<'a> FileCopy<'a> {
         source: &PreparedCopy,
         request: &PasteRequest,
     ) -> Result<CopiedFile, ProjectError> {
+        self.paste_recorded(source, request).map(|(file, _)| file)
+    }
+    pub fn paste_recorded(
+        &self,
+        source: &PreparedCopy,
+        request: &PasteRequest,
+    ) -> Result<(CopiedFile, super::UndoReceipt), ProjectError> {
         #[cfg(target_os = "linux")]
         {
             self.projects
                 .with_project_exclusive(&source.project(), |project| {
-                    linux::paste(self.recovery, project, source, request)
+                    let (copied, stamp) = linux::paste(self.recovery, project, source, request)?;
+                    let receipt = super::UndoReceipt::copied(
+                        request.expected.clone(),
+                        request.binding.clone(),
+                        copied.destination.clone(),
+                        stamp,
+                        copied.aliases.clone(),
+                    );
+                    Ok((copied, receipt))
                 })
         }
         #[cfg(not(target_os = "linux"))]

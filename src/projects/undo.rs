@@ -1,0 +1,414 @@
+//! Подтверждённая история файловых операций. Receipt не выполняет действие
+//! при Drop: он только удерживает ограниченный набор inode/родителей.
+use std::path::PathBuf;
+
+use super::{
+    DeleteFailure, DeleteRequest, FileDeletion, FileMovement, MoveFailure, MoveRequest, MovedFile,
+    Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
+    RootBinding, TrashRepository,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    MAX_DELETE_ALIAS_CANDIDATES,
+    file_entry::linux::{FileStamp, SourceStamp, physical_slot},
+    movement::MoveStamp,
+    trash::TrashReceipt,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UndoKind {
+    Copy,
+    Move,
+    Delete,
+}
+
+#[derive(Debug)]
+pub struct UndoReceipt {
+    expected: Project,
+    binding: RootBinding,
+    // Copy/Move: нынешнее имя; Delete: отсутствующее первоначальное имя.
+    file: ProjectFileId,
+    original: Option<ProjectFileId>,
+    kind: UndoKind,
+    affected: Vec<ProjectFileId>,
+    #[cfg(target_os = "linux")]
+    proof: Proof,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum Proof {
+    Copy(FileStamp),
+    Move {
+        before: SourceStamp,
+        reverse: MoveStamp,
+    },
+    Delete(Box<TrashReceipt>),
+}
+
+impl UndoReceipt {
+    pub fn project(&self) -> ProjectId {
+        self.expected.id()
+    }
+    pub fn expected(&self) -> &Project {
+        &self.expected
+    }
+    pub fn binding(&self) -> &RootBinding {
+        &self.binding
+    }
+    pub fn file(&self) -> &ProjectFileId {
+        &self.file
+    }
+    pub fn original(&self) -> Option<&ProjectFileId> {
+        self.original.as_ref()
+    }
+    pub fn affected(&self) -> &[ProjectFileId] {
+        &self.affected
+    }
+    pub fn kind(&self) -> UndoKind {
+        self.kind
+    }
+    pub fn diagnostic_paths(&self) -> Vec<PathBuf> {
+        let Some(root) = self
+            .expected
+            .roots()
+            .iter()
+            .find(|r| r.id() == self.binding.id())
+        else {
+            return Vec::new();
+        };
+        let mut paths = vec![root.path().join(self.file.relative_path())];
+        if let Some(original) = &self.original {
+            paths.push(root.path().join(original.relative_path()));
+        }
+        #[cfg(target_os = "linux")]
+        if let Proof::Delete(trash) = &self.proof {
+            paths.push(trash.path().to_path_buf());
+        }
+        paths
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn copied(
+        expected: Project,
+        binding: RootBinding,
+        file: ProjectFileId,
+        stamp: FileStamp,
+        affected: Vec<ProjectFileId>,
+    ) -> Self {
+        Self {
+            expected,
+            binding,
+            file,
+            original: None,
+            kind: UndoKind::Copy,
+            affected,
+            proof: Proof::Copy(stamp),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn moved(
+        request: MoveRequest,
+        before: SourceStamp,
+        reverse: MoveStamp,
+        affected: Vec<ProjectFileId>,
+    ) -> Self {
+        Self {
+            expected: request.expected,
+            binding: request.binding,
+            file: request.destination,
+            original: Some(request.source),
+            kind: UndoKind::Move,
+            affected,
+            proof: Proof::Move { before, reverse },
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn deleted(
+        request: DeleteRequest,
+        trash: TrashReceipt,
+        affected: Vec<ProjectFileId>,
+    ) -> Self {
+        Self {
+            expected: request.expected,
+            binding: request.binding,
+            file: request.source,
+            original: None,
+            kind: UndoKind::Delete,
+            affected,
+            proof: Proof::Delete(Box::new(trash)),
+        }
+    }
+
+    /// Verified inverse may change ctime of an earlier receipt's inode.
+    /// Rebase only the *exact pre-forward stamp* (not merely equal inode/
+    /// length/mtime). Never bless arbitrary external writes or replacements.
+    pub fn rebase(&mut self, update: &UndoRebase) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.project() != update.project
+                || self.binding != update.binding
+                || self.file != update.file
+            {
+                return;
+            }
+            let stamp = match &mut self.proof {
+                Proof::Copy(stamp) => stamp,
+                Proof::Move { reverse, .. } => &mut reverse.source,
+                Proof::Delete(_) => return,
+            };
+            if stamp.stamp == update.before
+                && update.before.parent == update.after.parent
+                && update.before.file.matches_after_move(update.after.file)
+            {
+                stamp.stamp = update.after;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = update;
+    }
+}
+
+#[derive(Debug)]
+pub struct UndoRebase {
+    #[cfg(target_os = "linux")]
+    project: ProjectId,
+    #[cfg(target_os = "linux")]
+    binding: RootBinding,
+    #[cfg(target_os = "linux")]
+    file: ProjectFileId,
+    #[cfg(target_os = "linux")]
+    before: SourceStamp,
+    #[cfg(target_os = "linux")]
+    after: SourceStamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UndoRequest {
+    pub protected: Vec<ProjectFileId>,
+    pub alias_candidates: Vec<ProjectFileId>,
+}
+
+#[derive(Debug)]
+pub enum UndoChange {
+    Removed(Vec<ProjectFileId>),
+    Moved {
+        destination: ProjectFileId,
+        aliases: MovedFile,
+    },
+    Restored {
+        file: ProjectFileId,
+        aliases: Vec<ProjectFileId>,
+    },
+}
+#[derive(Debug)]
+pub struct UndoOutcome {
+    pub change: UndoChange,
+    pub rebase: Option<UndoRebase>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum UndoFailure {
+    Refused(ProjectError),
+    Uncertain { additional: Option<PathBuf> },
+}
+impl From<ProjectError> for UndoFailure {
+    fn from(error: ProjectError) -> Self {
+        Self::Refused(error)
+    }
+}
+impl From<DeleteFailure> for UndoFailure {
+    fn from(error: DeleteFailure) -> Self {
+        match error {
+            DeleteFailure::Refused(error) => Self::Refused(error),
+            DeleteFailure::Uncertain { trash_path } => Self::Uncertain {
+                additional: Some(trash_path),
+            },
+            DeleteFailure::Unknown => Self::Uncertain { additional: None },
+        }
+    }
+}
+impl From<MoveFailure> for UndoFailure {
+    fn from(error: MoveFailure) -> Self {
+        match error {
+            MoveFailure::Refused(error) => Self::Refused(error),
+            MoveFailure::Uncertain => Self::Uncertain { additional: None },
+        }
+    }
+}
+
+pub struct FileUndo<'a> {
+    projects: &'a ProjectRepository,
+    recovery: &'a RecoveryRepository,
+    trash: &'a TrashRepository,
+}
+impl<'a> FileUndo<'a> {
+    pub fn new(
+        projects: &'a ProjectRepository,
+        recovery: &'a RecoveryRepository,
+        trash: &'a TrashRepository,
+    ) -> Self {
+        Self {
+            projects,
+            recovery,
+            trash,
+        }
+    }
+
+    pub fn apply(
+        &self,
+        receipt: &UndoReceipt,
+        request: &UndoRequest,
+    ) -> Result<UndoOutcome, UndoFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            match &receipt.proof {
+                Proof::Copy(stamp) => {
+                    let service = FileDeletion::new(self.projects, self.recovery, self.trash);
+                    let delete = DeleteRequest {
+                        expected: receipt.expected.clone(),
+                        binding: receipt.binding.clone(),
+                        source: receipt.file.clone(),
+                        protected: request.protected.clone(),
+                        alias_candidates: request.alias_candidates.clone(),
+                    };
+                    let (aliases, _) = service.commit_stamped(&delete, stamp)?;
+                    Ok(UndoOutcome {
+                        change: UndoChange::Removed(aliases),
+                        rebase: None,
+                    })
+                }
+                Proof::Move { before, reverse } => {
+                    let destination = receipt.original.clone().ok_or(ProjectError::UndoChanged)?;
+                    let movement = MoveRequest {
+                        expected: receipt.expected.clone(),
+                        binding: receipt.binding.clone(),
+                        source: receipt.file.clone(),
+                        destination: destination.clone(),
+                        protected: request.protected.clone(),
+                        alias_candidates: request.alias_candidates.clone(),
+                    };
+                    let service = FileMovement::new(self.projects, self.recovery);
+                    let (aliases, after) = service.commit_stamped(&movement, reverse)?;
+                    Ok(UndoOutcome {
+                        change: UndoChange::Moved {
+                            destination: destination.clone(),
+                            aliases,
+                        },
+                        rebase: Some(UndoRebase {
+                            project: receipt.project(),
+                            binding: receipt.binding.clone(),
+                            file: destination,
+                            before: *before,
+                            after: after.source.stamp,
+                        }),
+                    })
+                }
+                Proof::Delete(trash) => self.restore(receipt, request, trash),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                &self.projects,
+                &self.recovery,
+                &self.trash,
+                receipt,
+                request,
+            );
+            Err(ProjectError::UndoUnavailable.into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore(
+        &self,
+        receipt: &UndoReceipt,
+        request: &UndoRequest,
+        trash: &TrashReceipt,
+    ) -> Result<UndoOutcome, UndoFailure> {
+        self.projects
+            .with_project_exclusive(&receipt.project(), |project| {
+                project.check_catalog_snapshot(&receipt.expected)?;
+                project.check_binding(&receipt.binding)?;
+                project
+                    .check_root(&receipt.binding.id())
+                    .map_err(|error| match error {
+                        ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                        _ => error,
+                    })?;
+                if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
+                    return Err(ProjectError::DeleteAliasLimit.into());
+                }
+                let root = project.edit_root(&receipt.file)?;
+                trash.validate_restore(root, receipt.file.relative_path())?;
+                let original = root.join(receipt.file.relative_path());
+                let parent = trash.before.parent.physical();
+                let inode = trash.before.file.identity.physical();
+                let protects = |candidate_root: &std::path::Path,
+                                candidate: &ProjectFileId|
+                 -> Result<bool, ProjectError> {
+                    if candidate_root.join(candidate.relative_path()) == original {
+                        return Ok(true);
+                    }
+                    let (actual_parent, actual_file) =
+                        physical_slot(candidate_root, candidate.relative_path())
+                            .map_err(|_| ProjectError::UndoDraftUnverifiable)?;
+                    Ok(actual_file == Some(inode)
+                        || (actual_parent == parent
+                            && candidate.relative_path().file_name()
+                                == receipt.file.relative_path().file_name()))
+                };
+                let drafts = self.recovery.draft_locations(project)?;
+                for draft in &drafts {
+                    if (draft.project == project.id() && draft.file == receipt.file)
+                        || protects(&draft.root, &draft.file)?
+                    {
+                        return Err(ProjectError::UndoHasDraft.into());
+                    }
+                }
+                for file in &request.protected {
+                    if protects(
+                        project
+                            .edit_root(file)
+                            .map_err(|_| ProjectError::UndoDraftUnverifiable)?,
+                        file,
+                    )? {
+                        return Err(ProjectError::UndoHasDraft.into());
+                    }
+                }
+                let mut aliases = project.file_aliases(&receipt.file)?;
+                for candidate in &request.alias_candidates {
+                    if candidate.relative_path().file_name()
+                        == receipt.file.relative_path().file_name()
+                        && !aliases.contains(candidate)
+                        && project
+                            .edit_root(candidate)
+                            .and_then(|r| physical_slot(r, candidate.relative_path()))
+                            .is_ok_and(|(actual_parent, file)| {
+                                actual_parent == parent && file.is_none()
+                            })
+                    {
+                        aliases.push(candidate.clone());
+                    }
+                }
+                let after = trash.restore(root, receipt.file.relative_path())?;
+                Ok(UndoOutcome {
+                    change: UndoChange::Restored {
+                        file: receipt.file.clone(),
+                        aliases,
+                    },
+                    rebase: Some(UndoRebase {
+                        project: receipt.project(),
+                        binding: receipt.binding.clone(),
+                        file: receipt.file.clone(),
+                        before: trash.before,
+                        after,
+                    }),
+                })
+            })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

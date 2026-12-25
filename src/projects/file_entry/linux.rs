@@ -69,7 +69,7 @@ impl Revision {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::projects) struct SourceStamp {
     pub(in crate::projects) parent: Identity,
     pub(in crate::projects) file: Revision,

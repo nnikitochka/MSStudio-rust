@@ -217,6 +217,15 @@ impl<'a> StagedFile<'a> {
         previous: Option<Stamp>,
         permissions: Mode,
     ) -> Result<(), ProjectError> {
+        self.install_pinned(name, previous, permissions).map(drop)
+    }
+
+    pub(in crate::projects) fn install_pinned(
+        &mut self,
+        name: &OsStr,
+        previous: Option<Stamp>,
+        permissions: Mode,
+    ) -> Result<OwnedFd, ProjectError> {
         let fd = fs::openat(
             self.dir,
             &self.temporary,
@@ -292,7 +301,17 @@ impl<'a> StagedFile<'a> {
             }
             self.published = Some(Stamp::of(&changed));
         }
-        Ok(())
+        Ok(fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::projects) fn published_current(&self, name: &OsStr, fd: &OwnedFd) -> bool {
+        self.published.is_some_and(|stamp| {
+            fs::fstat(fd)
+                .ok()
+                .is_some_and(|stat| Stamp::of(&stat) == stamp)
+                && stamp_at(self.dir, name).ok().flatten() == Some(stamp)
+        })
     }
 
     /// Даже error от NOREPLACE не доказывает отсутствие публикации

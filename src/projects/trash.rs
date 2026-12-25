@@ -6,6 +6,11 @@ use super::{DeleteFailure, Project, ProjectError};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::TrashReceipt;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub(super) struct TrashReceipt;
 use super::file_entry::FileStamp;
 
 #[derive(Clone, Debug)]
@@ -68,7 +73,7 @@ impl TrashRepository {
         relative: &Path,
         stamp: &FileStamp,
         project: &Project,
-    ) -> Result<(), DeleteFailure> {
+    ) -> Result<Option<TrashReceipt>, DeleteFailure> {
         #[cfg(target_os = "linux")]
         {
             linux::move_file(self, root, relative, stamp, project)

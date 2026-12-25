@@ -20,6 +20,7 @@ pub(crate) struct PasteTask {
     pub request: PasteRequest,
 }
 pub(crate) struct PasteUpdate {
+    pub(crate) receipt: Option<msstudio::projects::UndoReceipt>,
     pub task: Box<PasteTask>,
     pub result: Result<CopiedFile, ProjectError>,
     pub trees: Vec<(ServerRootId, Result<ProjectTree, ProjectError>)>,
@@ -236,6 +237,11 @@ impl Presentation {
         {
             return Effect::Changed;
         }
+        if update.result.is_ok() {
+            self.record_undo(update.receipt);
+        } else if matches!(update.result, Err(ProjectError::ImportRollbackFailed)) {
+            self.undo_barrier();
+        }
         let mut changed = false;
         match &update.result {
             Ok(copied) => {
@@ -296,6 +302,7 @@ impl Presentation {
                 true
             }
             Some(CopyPending::Pasting(task)) => {
+                self.undo_barrier();
                 for root in task.request.expected.roots() {
                     self.workspace.refresh_import_root(root.id());
                 }

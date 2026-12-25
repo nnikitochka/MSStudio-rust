@@ -12,7 +12,7 @@ use super::{
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::MoveStamp;
+pub(super) use linux::MoveStamp;
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Eq, PartialEq)]
 struct MoveStamp;
@@ -167,30 +167,55 @@ impl<'a> FileMovement<'a> {
     }
 
     pub fn commit(&self, prepared: PreparedMove) -> Result<MovedFile, MoveFailure> {
+        self.commit_recorded(prepared).map(|(files, _)| files)
+    }
+
+    pub fn commit_recorded(
+        &self,
+        prepared: PreparedMove,
+    ) -> Result<(MovedFile, super::UndoReceipt), MoveFailure> {
         #[cfg(target_os = "linux")]
         {
-            self.projects
-                .with_project_exclusive(&prepared.request.project(), |project| {
-                    let root = self.validate(project, &prepared.request)?;
-                    let guard = prepared
-                        .stamp
-                        .guard(&prepared.source, &prepared.destination);
-                    self.ensure_no_drafts(project, &prepared.request, &guard)?;
-                    let aliases = guard.aliases(project, &prepared.request)?;
-                    linux::execute(
-                        root,
-                        prepared.request.source.relative_path(),
-                        prepared.request.destination.relative_path(),
-                        &prepared.stamp,
-                    )?;
-                    Ok(aliases)
-                })
+            let before = prepared.stamp.source.stamp;
+            let (aliases, reverse) = self.commit_stamped(&prepared.request, &prepared.stamp)?;
+            let affected = aliases
+                .source_aliases
+                .iter()
+                .chain(&aliases.destination_aliases)
+                .cloned()
+                .collect();
+            let receipt = super::UndoReceipt::moved(prepared.request, before, reverse, affected);
+            Ok((aliases, receipt))
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = prepared;
             Err(ProjectError::MoveUnavailable.into())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn commit_stamped(
+        &self,
+        request: &MoveRequest,
+        stamp: &MoveStamp,
+    ) -> Result<(MovedFile, MoveStamp), MoveFailure> {
+        self.projects
+            .with_project_exclusive(&request.project(), |project| {
+                let root = self.validate(project, request)?;
+                let source = root.join(request.source.relative_path());
+                let destination = root.join(request.destination.relative_path());
+                let guard = stamp.guard(&source, &destination);
+                self.ensure_no_drafts(project, request, &guard)?;
+                let aliases = guard.aliases(project, request)?;
+                let reverse = linux::execute(
+                    root,
+                    request.source.relative_path(),
+                    request.destination.relative_path(),
+                    stamp,
+                )?;
+                Ok((aliases, reverse))
+            })
     }
 
     #[cfg(target_os = "linux")]

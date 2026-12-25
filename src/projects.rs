@@ -30,6 +30,7 @@ mod stored_path;
 #[cfg(test)]
 mod tests;
 mod trash;
+mod undo;
 
 pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
@@ -48,6 +49,9 @@ pub use server_plugins::{
     PluginPlatform,
 };
 pub use trash::TrashRepository;
+pub use undo::{
+    FileUndo, UndoChange, UndoFailure, UndoKind, UndoOutcome, UndoRebase, UndoReceipt, UndoRequest,
+};
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_ROOTS: usize = 16;
@@ -383,6 +387,11 @@ pub enum ProjectError {
     CopyHasDraft,
     CopyDraftUnverifiable,
     CopyUnavailable,
+    UndoChanged,
+    UndoDestinationExists,
+    UndoUnavailable,
+    UndoHasDraft,
+    UndoDraftUnverifiable,
 }
 
 impl From<io::Error> for ProjectError {

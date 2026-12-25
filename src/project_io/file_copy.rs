@@ -26,14 +26,19 @@ pub(super) fn paste(
     clipboard: Arc<PreparedCopy>,
     task: Box<PasteTask>,
 ) -> ProjectCompletion {
-    let result = std::panic::catch_unwind(|| {
+    let recorded = std::panic::catch_unwind(|| {
         let service = FileCopy::new(
             repository.as_ref().map_err(|e| *e)?,
             recovery.as_ref().map_err(|e| *e)?,
         );
-        service.paste(&clipboard, &task.request)
+        service.paste_recorded(&clipboard, &task.request)
     })
     .unwrap_or(Err(ProjectError::ImportRollbackFailed));
+    let (result, receipt) = match recorded {
+        Ok((value, receipt)) => (Ok(value), Some(receipt)),
+        Err(error) => (Err(error), None),
+    };
+
     let mut scan_failed = false;
     let mut trees = Vec::new();
     if matches!(
@@ -58,6 +63,7 @@ pub(super) fn paste(
         }
     }
     ProjectCompletion::Pasted(PasteUpdate {
+        receipt,
         task,
         result,
         trees,

@@ -19,9 +19,10 @@ fn consume(
     events: &mut Vec<Event>,
     modifiers: Modifiers,
     state: &mut ShortcutState,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut copy = false;
     let mut paste = false;
+    let mut undo = false;
     events.retain(|event| match event {
         Event::Copy => {
             copy = true;
@@ -35,6 +36,16 @@ fn consume(
             }
             state.ctrl_seen |= ctrl(modifiers) || state.ctrl_down;
             state.paste_seen |= state.ctrl_seen;
+            false
+        }
+        Event::Key {
+            key: Key::Z,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if ctrl(*modifiers) => {
+            undo |= !repeat;
             false
         }
         Event::Key {
@@ -113,10 +124,10 @@ fn consume(
         _ => true,
     });
     state.ctrl_down = ctrl(modifiers);
-    (copy, paste)
+    (copy, paste, undo)
 }
 
-pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool) {
+pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, bool) {
     let id = Id::unique("project-file-clipboard-shortcut");
     let mut state = ctx
         .data(|d| d.get_temp::<ShortcutState>(id))
@@ -158,7 +169,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool) {
                 d.remove::<ShortcutState>(id);
             }
         });
-        return (false, false);
+        return (false, false, false);
     }
     let result = ctx.input_mut(|input| {
         // Semantic focus describes the previous painted frame. If current
@@ -205,7 +216,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool) {
                 ctrl_down: ctrl(input.modifiers),
                 ..Default::default()
             };
-            return (false, false);
+            return (false, false, false);
         }
         consume(&mut input.events, input.modifiers, &mut state)
     });
@@ -231,11 +242,11 @@ mod tests {
         let mods = Modifiers::CTRL;
         assert_eq!(
             consume(&mut vec![Event::Copy], mods, &mut state),
-            (true, false)
+            (true, false, false)
         );
         assert_eq!(
             consume(&mut vec![v_release(mods)], mods, &mut state),
-            (false, true)
+            (false, true, false)
         );
         assert_eq!(
             consume(
@@ -243,11 +254,11 @@ mod tests {
                 mods,
                 &mut state
             ),
-            (false, true)
+            (false, true, false)
         );
         assert_eq!(
             consume(&mut vec![v_release(mods)], mods, &mut state),
-            (false, false)
+            (false, false, false)
         );
         assert_eq!(
             consume(
@@ -259,7 +270,7 @@ mod tests {
                 Modifiers::NONE,
                 &mut state
             ),
-            (false, true)
+            (false, true, false)
         );
     }
     #[test]
@@ -281,7 +292,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), true), (false, false));
+                assert_eq!(take(ui.ctx(), true), (false, false, false));
                 assert!(ui.ctx().input(|input| {
                     input
                         .events
@@ -300,7 +311,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), true), (false, false));
+                assert_eq!(take(ui.ctx(), true), (false, false, false));
             },
         );
         out.drop_without_applying_deltas();
@@ -311,7 +322,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), false), (false, false));
+                assert_eq!(take(ui.ctx(), false), (false, false, false));
                 assert!(
                     ui.ctx()
                         .input(|input| input.events.iter().any(|e| matches!(e, Event::Copy)))
@@ -340,7 +351,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), false), (false, false));
+                assert_eq!(take(ui.ctx(), false), (false, false, false));
                 assert!(ui.ctx().input(|i| {
                     i.events
                         .iter()
@@ -356,7 +367,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), true), (false, false));
+                assert_eq!(take(ui.ctx(), true), (false, false, false));
             },
         );
         out.drop_without_applying_deltas();
@@ -371,9 +382,60 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(take(ui.ctx(), true), (false, true));
+                assert_eq!(take(ui.ctx(), true), (false, true, false));
             },
         );
         out.drop_without_applying_deltas();
+    }
+    #[test]
+    fn undo_only_tree_press_not_repeat_or_editor_or_ambiguous_focus() {
+        let z = |repeat| Event::Key {
+            key: Key::Z,
+            physical_key: Some(Key::Z),
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::CTRL,
+        };
+        let mut state = ShortcutState::default();
+        assert_eq!(
+            consume(&mut vec![z(false)], Modifiers::CTRL, &mut state),
+            (false, false, true)
+        );
+        assert_eq!(
+            consume(&mut vec![z(true)], Modifiers::CTRL, &mut state),
+            (false, false, false)
+        );
+        let ctx = Context::default();
+        let out = ctx.run_ui(egui_input(vec![z(false)]), |ui| {
+            assert_eq!(take(ui.ctx(), false), (false, false, false));
+            assert!(ui.ctx().input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::Key { key: Key::Z, .. }))
+            }));
+        });
+        out.drop_without_applying_deltas();
+        let out = ctx.run_ui(
+            egui_input(vec![
+                Event::PointerButton {
+                    pos: eframe::egui::pos2(200., 120.),
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                z(false),
+            ]),
+            |ui| {
+                assert_eq!(take(ui.ctx(), true), (false, false, false));
+            },
+        );
+        out.drop_without_applying_deltas();
+    }
+    fn egui_input(events: Vec<Event>) -> eframe::egui::RawInput {
+        eframe::egui::RawInput {
+            focused: true,
+            events,
+            ..Default::default()
+        }
     }
 }

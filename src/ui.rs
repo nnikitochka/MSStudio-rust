@@ -498,9 +498,12 @@ impl Studio {
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.file_keyboard_focus();
-        let (copy, paste) = project::clipboard::take(ui.ctx(), file_shortcuts);
-        if copy || paste {
-            let actions = self.presentation.tree_clipboard_actions(copy, paste);
+        let (copy, paste, undo) = project::clipboard::take(ui.ctx(), file_shortcuts);
+        if copy || paste || undo {
+            let mut actions = self.presentation.tree_clipboard_actions(copy, paste);
+            if undo {
+                actions.push(Action::UndoTreeFile);
+            }
             self.apply_actions(ui.ctx(), actions);
         }
         let target = (!project::drag::captured(ui.ctx()))
@@ -550,11 +553,24 @@ impl Studio {
         }
         if let Some(progress) = self
             .presentation
-            .move_progress()
+            .undo_progress()
+            .or_else(|| self.presentation.move_progress())
             .or_else(|| self.presentation.delete_progress())
         {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.project_status(ui, (progress, false), &mut Vec::new());
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(undo_dialog) = self.presentation.undo_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.undo_modal(ui, undo_dialog);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(uncertain) = self.presentation.undo_uncertain_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.undo_uncertain_modal(ui, uncertain);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
