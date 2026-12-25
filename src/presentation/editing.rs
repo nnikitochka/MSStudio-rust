@@ -21,7 +21,8 @@ impl Presentation {
     /// Только токен владельца: быстрый ввод не удерживает снимок текста
     /// перед правкой и не строит старую модель кадра.
     pub(crate) fn editor_input_target(&self) -> Option<(super::EditorBatch, bool)> {
-        if self.focus != FocusTarget::Editor
+        if self.log_active()
+            || self.focus != FocusTarget::Editor
             || self.maximized_panel.is_some()
             || self.show_menu
             || !self.can_open_search()
@@ -80,7 +81,9 @@ impl Presentation {
         let files = match action {
             Action::Window(WindowAction::Close) => open.to_vec(),
             Action::CloseFile(file) => vec![file],
-            Action::CloseFocusedContent if self.focus == FocusTarget::Editor => {
+            Action::CloseFocusedContent
+                if self.focus == FocusTarget::Editor && !self.log_active() =>
+            {
                 self.workspace.active_file().into_iter().collect()
             }
             Action::CloseFileGroup(file, group) => {

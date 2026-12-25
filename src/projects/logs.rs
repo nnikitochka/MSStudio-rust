@@ -1,0 +1,643 @@
+//! Только чтение прямых обычных файлов logs/. Точный снимок и ограниченные страницы.
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
+
+use super::{ProjectError, ProjectId, ProjectRepository, RootBinding, artifact_stamp::FileStamp};
+use crate::project_files::safe_open;
+
+pub const MAX_LOGS: usize = 4096;
+const MAX_ENTRIES: usize = 32768;
+pub const LOG_PAGE_BYTES: usize = 64 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogScope {
+    pub project: ProjectId,
+    pub binding: RootBinding,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogEntry {
+    pub relative: PathBuf,
+    pub name: Arc<str>,
+    pub archive: bool,
+    pub modified: SystemTime,
+    pub size: u64,
+    pub date: Option<Arc<str>>,
+    pub sequence: Option<Arc<str>>,
+}
+
+#[derive(Debug)]
+pub struct LogListing {
+    pub rows: Vec<LogEntry>,
+    pub missing: bool,
+    pub limited: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogError {
+    Project(ProjectError),
+    Io(io::ErrorKind),
+    Invalid,
+    Changed,
+    Archive,
+    Limit,
+    Cancelled,
+    Unsupported,
+}
+
+impl From<ProjectError> for LogError {
+    fn from(error: ProjectError) -> Self {
+        Self::Project(error)
+    }
+}
+impl From<io::Error> for LogError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+#[derive(Debug)]
+pub struct OpenLog {
+    scope: LogScope,
+    relative: PathBuf,
+    stamp: FileStamp,
+    /// Для архива — безымянная приватная распаковка; для обычного файла None.
+    archive: Option<File>,
+    length: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogPage {
+    pub offset: u64,
+    pub next: Option<u64>,
+    pub total: u64,
+    pub text: Arc<str>,
+    pub lossy: bool,
+}
+
+pub struct LogsRepository<'a> {
+    projects: &'a ProjectRepository,
+}
+
+fn cancelled(cancel: &AtomicBool) -> Result<(), LogError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(LogError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn log_kind(relative: &Path) -> Option<bool> {
+    let mut parts = relative.components();
+    if parts.next() != Some(Component::Normal("logs".as_ref())) {
+        return None;
+    }
+    let Component::Normal(name) = parts.next()? else {
+        return None;
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".log.gz") {
+        Some(true)
+    } else if name.ends_with(".log") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn archive_label(name: &str) -> (Option<Arc<str>>, Option<Arc<str>>) {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".log.gz")
+        .or_else(|| lower.strip_suffix(".log"));
+    let Some(stem) = stem else {
+        return (None, None);
+    };
+    let mut parts = stem.split('-');
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return (None, None);
+    };
+    let digits = |part: &str, len| part.len() == len && part.bytes().all(|c| c.is_ascii_digit());
+    if !digits(year, 4) || !digits(month, 2) || !digits(day, 2) {
+        return (None, None);
+    }
+    let seq = parts.next();
+    if parts.next().is_some()
+        || seq.is_some_and(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return (None, None);
+    }
+    (
+        Some(format!("{year}.{month}.{day}").into()),
+        seq.map(|s| format!("({s})").into()),
+    )
+}
+
+impl<'a> LogsRepository<'a> {
+    pub fn new(projects: &'a ProjectRepository) -> Self {
+        Self { projects }
+    }
+
+    fn check(&self, scope: &LogScope) -> Result<(), LogError> {
+        Ok(self.projects.with_project(&scope.project, |project| {
+            project.check_binding(&scope.binding)
+        })?)
+    }
+
+    pub fn list(&self, scope: &LogScope, cancel: &AtomicBool) -> Result<LogListing, LogError> {
+        self.check(scope)?;
+        cancelled(cancel)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let listing = list_regular(scope.binding.path(), cancel)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let listing = return Err(LogError::Unsupported);
+        self.check(scope)?;
+        Ok(listing)
+    }
+
+    pub fn open(
+        &self,
+        scope: LogScope,
+        relative: PathBuf,
+        previous: Option<Arc<OpenLog>>,
+        cancel: &AtomicBool,
+    ) -> Result<(Arc<OpenLog>, LogPage), LogError> {
+        self.check(&scope)?;
+        cancelled(cancel)?;
+        let compressed = log_kind(&relative).ok_or(LogError::Invalid)?;
+        let source = safe_open::open_regular_file(scope.binding.path(), &relative)?;
+        let stamp = FileStamp::for_file(&source)?;
+        if let Some(previous) = previous
+            && previous.scope == scope
+            && previous.relative == relative
+            && previous.stamp == stamp
+        {
+            let page = self.page(&previous, 0, cancel)?;
+            return Ok((previous, page));
+        }
+        let (archive, length) = if compressed {
+            #[cfg(unix)]
+            {
+                if stamp.len() > MAX_ARCHIVE_BYTES {
+                    return Err(LogError::Limit);
+                }
+                let mut destination = private_cache(self.projects.storage_path())?;
+                let length = unpack_archive(
+                    (&source).take(stamp.len()),
+                    &mut destination,
+                    MAX_ARCHIVE_BYTES,
+                    cancel,
+                )?;
+                (Some(destination), length)
+            }
+            #[cfg(not(unix))]
+            return Err(LogError::Unsupported);
+        } else {
+            (None, stamp.len())
+        };
+        let handle = Arc::new(OpenLog {
+            scope,
+            relative,
+            stamp,
+            archive,
+            length,
+        });
+        let page = self.page(&handle, 0, cancel)?;
+        Ok((handle, page))
+    }
+
+    pub fn page(
+        &self,
+        handle: &OpenLog,
+        offset: u64,
+        cancel: &AtomicBool,
+    ) -> Result<LogPage, LogError> {
+        self.check(&handle.scope)?;
+        cancelled(cancel)?;
+        if offset > handle.length {
+            return Err(LogError::Invalid);
+        }
+        let source = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        if FileStamp::for_file(&source)? != handle.stamp {
+            return Err(LogError::Changed);
+        }
+        let file = handle.archive.as_ref().unwrap_or(&source);
+        let count = (handle.length - offset).min((LOG_PAGE_BYTES + 4) as u64) as usize;
+        let mut bytes = vec![0u8; count];
+        read_exact_at(file, &mut bytes, offset)?;
+        cancelled(cancel)?;
+        let current = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        if FileStamp::for_file(&source)? != handle.stamp
+            || FileStamp::for_file(&current)? != handle.stamp
+        {
+            return Err(LogError::Changed);
+        }
+        self.check(&handle.scope)?;
+        // Предпочитаем полные строки. Для патологической длинной строки режем
+        // только по границе UTF-8. Все байты входят в одну из следующих страниц.
+        let mut end = count.min(LOG_PAGE_BYTES);
+        if count > LOG_PAGE_BYTES {
+            if let Some(newline) = bytes[..end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .filter(|&i| i >= end.saturating_sub(4096))
+            {
+                end = newline + 1;
+            } else {
+                while end > 0 && bytes[end] & 0b1100_0000 == 0b1000_0000 && LOG_PAGE_BYTES - end < 3
+                {
+                    end -= 1;
+                }
+            }
+        }
+        if end > 0 && end < count && bytes[end - 1] == b'\r' && bytes[end] == b'\n' {
+            end -= 1;
+        }
+        bytes.truncate(end);
+        let lossy = std::str::from_utf8(&bytes).is_err();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let next_offset = offset + end as u64;
+        Ok(LogPage {
+            offset,
+            next: (next_offset < handle.length).then_some(next_offset),
+            total: handle.length,
+            text: text.into(),
+            lossy,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+#[cfg(not(unix))]
+fn read_exact_at(_file: &File, _buffer: &mut [u8], _offset: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+struct CancellableRead<'a, R> {
+    source: R,
+    cancel: &'a AtomicBool,
+}
+#[cfg(unix)]
+impl<R: Read> Read for CancellableRead<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("log read cancelled"));
+        }
+        self.source.read(out)
+    }
+}
+#[cfg(unix)]
+fn unpack_archive(
+    input: impl Read,
+    mut destination: impl Write,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<u64, LogError> {
+    let mut decoder = flate2::read::MultiGzDecoder::new(CancellableRead {
+        source: input,
+        cancel,
+    });
+    let mut buffer = vec![0u8; LOG_PAGE_BYTES];
+    let mut length = 0u64;
+    loop {
+        cancelled(cancel)?;
+        let n = decoder.read(&mut buffer).map_err(|_| {
+            if cancel.load(Ordering::Relaxed) {
+                LogError::Cancelled
+            } else {
+                LogError::Archive
+            }
+        })?;
+        if n == 0 {
+            return Ok(length);
+        }
+        length += n as u64;
+        if length > limit {
+            return Err(LogError::Limit);
+        }
+        destination.write_all(&buffer[..n])?;
+    }
+}
+
+#[cfg(unix)]
+fn private_cache(storage: &Path) -> Result<File, LogError> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, sync::atomic::AtomicU64};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // В собственном хранилище, не в папке сервера и не в tmpfs. O_EXCL +
+    // 0600; немедленный unlink исключает stale cache и освобождает при Drop.
+    for _ in 0..64 {
+        let path = storage.join(format!(
+            ".log-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                fs::remove_file(&path)?;
+                return Ok(file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(LogError::Io(io::ErrorKind::AlreadyExists))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError> {
+    use rustix::fs::{self, Dir, Mode};
+    use std::os::unix::ffi::OsStrExt;
+    let root_fd = safe_open::open_registered_root(root)?;
+    let fd = match fs::openat(&root_fd, "logs", safe_open::OPEN_DIRECTORY, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            return Ok(LogListing {
+                rows: Vec::new(),
+                missing: true,
+                limited: false,
+            });
+        }
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    let mut dir = Dir::new(fd).map_err(io::Error::from)?;
+    let mut rows = Vec::new();
+    let mut entries = 0;
+    let mut limited = false;
+    while let Some(entry) = dir.read() {
+        cancelled(cancel)?;
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            limited = true;
+            break;
+        }
+        let entry = entry.map_err(io::Error::from)?;
+        let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        let relative = Path::new("logs").join(name);
+        let Some(archive) = log_kind(&relative) else {
+            continue;
+        };
+        // A listing needs only metadata. Never open a device/FIFO/socket
+        // masquerading as a log, including a concurrent replacement.
+        let stat = match fs::statat(
+            dir.fd().map_err(io::Error::from)?,
+            name,
+            fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::RegularFile => {
+                stat
+            }
+            _ => continue,
+        };
+        let duration = std::time::Duration::from_secs(stat.st_mtime.unsigned_abs());
+        let Some(seconds) = (if stat.st_mtime < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(duration)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(duration)
+        }) else {
+            continue;
+        };
+        let Ok(nanos) = u32::try_from(stat.st_mtime_nsec) else {
+            continue;
+        };
+        let Some(modified) = seconds.checked_add(std::time::Duration::new(0, nanos)) else {
+            continue;
+        };
+        let Ok(size) = u64::try_from(stat.st_size) else {
+            continue;
+        };
+        let name: Arc<str> = name
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_control() { '�' } else { c })
+            .collect::<String>()
+            .into();
+        let (date, sequence) = archive_label(&name);
+        rows.push(LogEntry {
+            relative,
+            name,
+            archive,
+            modified,
+            size,
+            date,
+            sequence,
+        });
+        if rows.len() == MAX_LOGS * 2 {
+            sort_rows(&mut rows);
+            rows.truncate(MAX_LOGS);
+            limited = true;
+        }
+    }
+    let actual = fs::openat(
+        &safe_open::open_registered_root(root)?,
+        "logs",
+        safe_open::OPEN_DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let before = fs::fstat(dir.fd().map_err(io::Error::from)?).map_err(io::Error::from)?;
+    let after = fs::fstat(&actual).map_err(io::Error::from)?;
+    if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+        return Err(LogError::Changed);
+    }
+    sort_rows(&mut rows);
+    if rows.len() > MAX_LOGS {
+        rows.truncate(MAX_LOGS);
+        limited = true;
+    }
+    Ok(LogListing {
+        rows,
+        missing: false,
+        limited,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sort_rows(rows: &mut [LogEntry]) {
+    rows.sort_unstable_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.relative.file_name().cmp(&b.relative.file_name()))
+    });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::projects::tests::TestArea;
+    use flate2::{Compression, write::GzEncoder};
+    use std::{
+        fs::FileTimes,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    fn fixture(area: &TestArea) -> (ProjectRepository, LogScope, PathBuf) {
+        let repo = area.repo();
+        let root = area.dir("server");
+        let project = repo.create("Logs").unwrap();
+        let project = repo.add_root(&project.id(), "A", &root).unwrap();
+        (
+            repo,
+            LogScope {
+                project: project.id(),
+                binding: project.roots()[0].binding(),
+            },
+            root,
+        )
+    }
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+    #[test]
+    fn listing_missing_direct_regular_case_and_stable_order() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        assert!(logs.list(&scope, &cancel).unwrap().missing);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        for (name, t) in [
+            ("2026-12-24-2.LOG.GZ", 2),
+            ("2026-12-24-1.log.gz", 2),
+            ("latest.log", 3),
+            ("ignore.txt", 4),
+        ] {
+            let file = File::create(dir.join(name)).unwrap();
+            file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(t)))
+                .unwrap();
+        }
+        fs::create_dir(dir.join("nested.log")).unwrap();
+        fs::write(dir.join("nested.log/inside.log"), "nested").unwrap();
+        std::os::unix::fs::symlink(dir.join("latest.log"), dir.join("fake.log")).unwrap();
+        let rows = logs.list(&scope, &cancel).unwrap().rows;
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["latest.log", "2026-12-24-1.log.gz", "2026-12-24-2.LOG.GZ"]
+        );
+        assert_eq!(rows[1].date.as_deref(), Some("2026.12.24"));
+        assert_eq!(rows[2].sequence.as_deref(), Some("(2)"));
+        assert_eq!(
+            logs.open(scope.clone(), PathBuf::from("logs/fake.log"), None, &cancel)
+                .unwrap_err(),
+            LogError::Io(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            logs.open(scope, PathBuf::from("logs/../latest.log"), None, &cancel)
+                .unwrap_err(),
+            LogError::Invalid
+        );
+    }
+
+    #[test]
+    fn read_pages_preserve_utf8_and_reuse_archive_without_resident_copy() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let mut original = "a".repeat(LOG_PAGE_BYTES - 1);
+        original.push_str("🦀");
+        original.push_str(&"β".repeat(LOG_PAGE_BYTES));
+        let plain = dir.join("latest.log");
+        fs::write(&plain, original.as_bytes()).unwrap();
+        let archive = dir.join("old.log.gz");
+        fs::write(&archive, gzip(original.as_bytes())).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        for relative in ["logs/latest.log", "logs/old.log.gz"] {
+            let (handle, mut page) = logs
+                .open(scope.clone(), relative.into(), None, &cancel)
+                .unwrap();
+            let original_handle = handle.clone();
+            let mut rebuilt = String::new();
+            loop {
+                assert!(!page.lossy);
+                assert!(page.text.len() <= LOG_PAGE_BYTES);
+                rebuilt.push_str(&page.text);
+                let Some(next) = page.next else {
+                    break;
+                };
+                page = logs.page(&handle, next, &cancel).unwrap();
+            }
+            assert_eq!(rebuilt, original);
+            let (reused, _) = logs
+                .open(scope.clone(), relative.into(), Some(handle), &cancel)
+                .unwrap();
+            assert!(Arc::ptr_eq(&original_handle, &reused));
+        }
+        let (handle, _) = logs
+            .open(scope.clone(), "logs/latest.log".into(), None, &cancel)
+            .unwrap();
+        fs::write(&plain, "changed").unwrap();
+        assert_eq!(
+            logs.page(&handle, 0, &cancel).unwrap_err(),
+            LogError::Changed
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            logs.open(scope, "logs/old.log.gz".into(), None, &cancel)
+                .unwrap_err(),
+            LogError::Cancelled
+        );
+        assert!(!fs::read_dir(repo.storage_path()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".log-cache-")
+        }));
+    }
+
+    #[test]
+    fn archive_limits_crc_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let compressed = gzip(b"abcdef");
+        let mut output = Vec::new();
+        assert_eq!(
+            unpack_archive(&compressed[..], &mut output, 6, &cancel),
+            Ok(6)
+        );
+        assert_eq!(output, b"abcdef");
+        let mut output = Vec::new();
+        assert_eq!(
+            unpack_archive(&compressed[..], &mut output, 5, &cancel),
+            Err(LogError::Limit)
+        );
+        let mut bad = compressed;
+        let end = bad.len() - 5;
+        bad[end] ^= 0xff;
+        assert_eq!(
+            unpack_archive(&bad[..], Vec::new(), 10, &cancel),
+            Err(LogError::Archive)
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            unpack_archive(&bad[..], Vec::new(), 10, &cancel),
+            Err(LogError::Cancelled)
+        );
+    }
+}

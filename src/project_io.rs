@@ -15,8 +15,8 @@ use msstudio::projects::{
 
 use crate::{
     presentation::{
-        ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ProjectCompletion,
-        ProjectOperation, RootChange, RootUpdate,
+        ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation, LogRequest,
+        LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -32,6 +32,7 @@ mod undo;
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    log_pending: Option<(u64, Receiver<LogResult>)>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -44,6 +45,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            log_pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
@@ -85,6 +87,65 @@ impl ProjectIo {
         {
             context.request_repaint();
         }
+    }
+
+    pub(crate) fn logs_pending(&self) -> bool {
+        self.log_pending.is_some()
+    }
+
+    pub(crate) fn submit_log(&mut self, context: &Context, request: LogRequest) {
+        debug_assert!(self.log_pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        self.log_pending = Some((request.serial, receiver));
+        let projects = self.repository.clone();
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-logs-io".into())
+            .spawn(move || {
+                use msstudio::projects::{LogError, LogsRepository};
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let projects = projects.map_err(LogError::Project)?;
+                    let repository = LogsRepository::new(&projects);
+                    match request.operation {
+                        LogOperation::List(scope) => repository
+                            .list(&scope, &request.cancel)
+                            .map(LogResult::List),
+                        LogOperation::Open {
+                            scope,
+                            entry,
+                            previous,
+                        } => repository
+                            .open(scope, entry.relative, previous, &request.cancel)
+                            .map(|(handle, page)| LogResult::Open(handle, page)),
+                        LogOperation::Page { handle, offset } => repository
+                            .page(&handle, offset, &request.cancel)
+                            .map(LogResult::Page),
+                    }
+                }))
+                .unwrap_or(Err(LogError::Invalid))
+                .unwrap_or_else(LogResult::Failed);
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_log_completed(&mut self) -> Option<(u64, LogResult)> {
+        let (serial, pending) = self.log_pending.as_ref()?;
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => {
+                LogResult::Failed(msstudio::projects::LogError::Invalid)
+            }
+            Err(TryRecvError::Empty) => return None,
+        };
+        let serial = *serial;
+        self.log_pending = None;
+        Some((serial, result))
     }
 
     pub(crate) fn submit_external(&mut self, context: &Context, request: ExternalOpenRequest) {

@@ -15,7 +15,9 @@ pub(super) struct WorkbenchLayout {
     pub window: Rect,
     pub toolbar: Rect,
     pub left_rail: Rect,
+    pub right_rail: Rect,
     pub project: Option<Rect>,
+    pub logs: Option<Rect>,
     pub editor: Rect,
     pub terminal: Option<Rect>,
     pub status: Rect,
@@ -91,6 +93,7 @@ impl PanelDivider {
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project => delta.x,
+            PanelId::Logs => -delta.x,
             PanelId::Terminal => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -134,11 +137,13 @@ impl WorkbenchLayout {
             pos2(window.left(), workbench.top()),
             pos2(workbench.left(), workbench.bottom()),
         );
-        // Правая узкая полоса остаётся частью симметричного chrome,
-        // но не содержит инструмента или интерактивного placeholder.
+        let right_rail = Rect::from_min_max(
+            pos2(workbench.right(), workbench.top()),
+            pos2(window.right(), workbench.bottom()),
+        );
         let workbench = workbench.shrink(metrics::ISLAND_INSET);
         let mut editor = workbench;
-        let mut dividers = Vec::with_capacity(2);
+        let mut dividers = Vec::with_capacity(3);
         let gap = metrics::ISLAND_GAP;
         let minimum = metrics::SPLITTER_MIN;
         let maxed = model.maximized_panel;
@@ -169,19 +174,68 @@ impl WorkbenchLayout {
             panel
         });
 
-        let project = model.project.as_ref().map(|_| {
-            let total_width = workbench.width().max(0.);
-            // При временном сжатии сначала оставляем место редактору.
-            let side_gap = gap.min((total_width - minimum).max(0.));
-            let available = (total_width - side_gap - minimum).max(0.);
-            let side_min = minimum.min(available);
-            let width = if maxed == Some(PanelId::Project) {
-                available
+        let total_width = workbench.width().max(0.);
+        let has_left = model.project.is_some();
+        let has_right = model.logs.is_some();
+        let side_count = u8::from(has_left) + u8::from(has_right);
+        let side_gap = if side_count == 0 {
+            0.
+        } else {
+            gap.min((total_width - minimum).max(0.) / f32::from(side_count))
+        };
+        let available = (total_width - side_gap * f32::from(side_count) - minimum).max(0.);
+        let side_min = if side_count == 0 {
+            0.
+        } else {
+            minimum.min(available / f32::from(side_count))
+        };
+        let preferred_left = if has_left {
+            f32::from(model.sizes.project_width).clamp(side_min, available.max(side_min))
+        } else {
+            0.
+        };
+        let preferred_right = if has_right {
+            f32::from(model.sizes.logs_width).clamp(side_min, available.max(side_min))
+        } else {
+            0.
+        };
+        let (left, right) = if has_left && has_right {
+            if maxed == Some(PanelId::Project) {
+                (available - side_min, side_min)
+            } else if maxed == Some(PanelId::Logs) {
+                (side_min, available - side_min)
+            } else if preferred_left + preferred_right > available {
+                let extras = ((preferred_left - side_min) + (preferred_right - side_min)).max(1.);
+                let left = side_min
+                    + (available - 2. * side_min).max(0.) * (preferred_left - side_min) / extras;
+                (left, available - left)
             } else {
-                f32::from(model.sizes.project_width).clamp(side_min, available)
-            };
-            let panel =
-                Rect::from_min_max(editor.min, pos2(editor.left() + width, editor.bottom()));
+                (preferred_left, preferred_right)
+            }
+        } else if has_left {
+            (
+                if maxed == Some(PanelId::Project) {
+                    available
+                } else {
+                    preferred_left
+                },
+                0.,
+            )
+        } else if has_right {
+            (
+                0.,
+                if maxed == Some(PanelId::Logs) {
+                    available
+                } else {
+                    preferred_right
+                },
+            )
+        } else {
+            (0., 0.)
+        };
+
+        let project = has_left.then(|| {
+            let panel = Rect::from_min_max(editor.min, pos2(editor.left() + left, editor.bottom()));
             editor.min.x = panel.right() + side_gap;
             dividers.push(PanelDivider::new(
                 PanelId::Project,
@@ -189,9 +243,24 @@ impl WorkbenchLayout {
                     pos2(panel.right(), panel.top()),
                     pos2(editor.left(), panel.bottom()),
                 ),
-                width,
+                left,
                 total_width,
-                available,
+                (available - right).max(0.),
+            ));
+            panel
+        });
+        let logs = has_right.then(|| {
+            let panel = Rect::from_min_max(pos2(editor.right() - right, editor.top()), editor.max);
+            editor.max.x = panel.left() - side_gap;
+            dividers.push(PanelDivider::new(
+                PanelId::Logs,
+                Rect::from_min_max(
+                    pos2(editor.right(), panel.top()),
+                    pos2(panel.left(), panel.bottom()),
+                ),
+                right,
+                total_width,
+                (available - left).max(0.),
             ));
             panel
         });
@@ -200,7 +269,9 @@ impl WorkbenchLayout {
             window,
             toolbar,
             left_rail,
+            right_rail,
             project,
+            logs,
             editor,
             terminal,
             status,
@@ -223,7 +294,8 @@ impl WorkbenchLayout {
         };
         [
             self.project.map(|rect| between(rect, true)),
-            Some(between(self.editor, false)),
+            Some(between(self.editor, self.logs.is_some())),
+            self.logs.map(|rect| between(rect, false)),
             self.terminal,
         ]
         .into_iter()
@@ -562,6 +634,39 @@ mod tests {
                 .unwrap()
                 .width(),
             new_width
+        );
+    }
+}
+
+#[cfg(test)]
+mod logs_layout_tests {
+    use super::*;
+    use crate::presentation::Presentation;
+    #[test]
+    fn simultaneous_right_and_left_panels_keep_preferred_sizes_on_compression() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 360));
+        state.dispatch(Action::TogglePanel(PanelId::Logs));
+        state.dispatch(Action::ResizePanel(PanelId::Logs, 330));
+        let model = state.model();
+        let full =
+            WorkbenchLayout::new(Rect::from_min_size(pos2(0., 0.), vec2(1280., 760.)), &model);
+        assert_eq!(full.logs.unwrap().width(), 330.);
+        assert_eq!(full.project.unwrap().width(), 360.);
+        let narrow =
+            WorkbenchLayout::new(Rect::from_min_size(pos2(0., 0.), vec2(640., 480.)), &model);
+        assert!(narrow.project.unwrap().right() <= narrow.editor.left());
+        assert!(narrow.editor.right() <= narrow.logs.unwrap().left());
+        assert!(narrow.editor.width() > 0.);
+        assert_eq!(model.sizes.logs_width, 330);
+        let right = full
+            .dividers
+            .iter()
+            .find(|d| d.panel == PanelId::Logs)
+            .unwrap();
+        assert_eq!(
+            right.action(330., vec2(-20., 0.)),
+            Some(Action::ResizePanel(PanelId::Logs, 350))
         );
     }
 }

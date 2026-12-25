@@ -83,6 +83,11 @@ impl Presentation {
             project_size: self.sizes.project_width,
             terminal_size: self.sizes.terminal_ratio,
             details_size: msstudio::session::DEFAULT_SIDE_WIDTH,
+            logs: msstudio::session::LogsPanelState {
+                visible: self.visible[2],
+                width: self.sizes.logs_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
+            },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.map(to_saved_panel),
             focus: match self.focus {
@@ -100,10 +105,11 @@ impl Presentation {
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
-        self.visible = [state.visible[0], state.visible[1]];
+        self.visible = [state.visible[0], state.visible[1], state.logs.visible];
         self.sizes = PanelSizes::default();
         self.sizes.resize(PanelId::Project, state.project_size);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
+        self.sizes.resize(PanelId::Logs, state.logs.width);
         self.maximized_panel = state
             .maximized
             .and_then(from_saved_panel)
@@ -118,7 +124,7 @@ impl Presentation {
             self.panel_history.push(panel);
         }
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
-            let visible = [visible[0], visible[1]];
+            let visible = [visible[0], visible[1], state.logs.restore_visible];
             visible.iter().any(|&v| v).then_some((
                 visible,
                 maximized
@@ -242,12 +248,14 @@ fn to_saved_panel(panel: PanelId) -> SessionPanel {
     match panel {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
+        PanelId::Logs => SessionPanel::Logs,
     }
 }
 fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
     match panel {
         SessionPanel::Project => Some(PanelId::Project),
         SessionPanel::Terminal => Some(PanelId::Terminal),
+        SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Details => None,
     }
 }

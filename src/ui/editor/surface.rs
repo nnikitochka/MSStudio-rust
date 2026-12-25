@@ -170,6 +170,10 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
+        | Action::OpenLog(..)
+        | Action::ActivateLog(_)
+        | Action::CloseLog(_)
+        | Action::SelectLog(..)
         | Action::OpenRunSettings(_)
         | Action::OpenMaterials(_)
         | Action::RunServer(_)
@@ -209,6 +213,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
+        | Action::RefreshLogs
+        | Action::PageLog(..)
         | Action::StopServer(_)
         | Action::ResizePanel(..)
         | Action::FocusEditor
