@@ -1054,6 +1054,13 @@ fn key_command(
             (Key::Z, false) => Some(EditorInput::Undo),
             (Key::Z, true) => Some(EditorInput::Redo),
             (Key::A, false) => Some(EditorInput::SelectAll),
+            (Key::Backspace | Key::Delete, false)
+                if mods.ctrl && !mods.mac_cmd && os == eframe::egui::os::OperatingSystem::Nix =>
+            {
+                Some(EditorInput::DeleteWord {
+                    backward: key == Key::Backspace,
+                })
+            }
             (Key::ArrowLeft, extend) if os == eframe::egui::os::OperatingSystem::Nix => {
                 Some(EditorInput::Move {
                     direction: EditorMove::WordLeft,
@@ -1185,6 +1192,30 @@ mod tests {
         )
         .drop_without_applying_deltas();
         batch
+    }
+
+    #[test]
+    fn linux_ctrl_delete_keys_route_distinct_word_operations_not_altgr() {
+        let nix = eframe::egui::os::OperatingSystem::Nix;
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        assert!(matches!(
+            key_command(Key::Backspace, ctrl, nix),
+            Some(EditorInput::DeleteWord { backward: true })
+        ));
+        assert!(matches!(
+            key_command(Key::Delete, ctrl, nix),
+            Some(EditorInput::DeleteWord { backward: false })
+        ));
+        let altgr = Modifiers { alt: true, ..ctrl };
+        assert!(key_command(Key::Backspace, altgr, nix).is_none());
+        assert!(matches!(
+            key_command(Key::Backspace, Modifiers::NONE, nix),
+            Some(EditorInput::Backspace)
+        ));
     }
 
     fn selected_fixture(anchor: usize, head: usize) -> EditorDocument {

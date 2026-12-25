@@ -81,6 +81,9 @@ pub(crate) enum EditorInput {
     Type(String),
     Backspace,
     Delete,
+    DeleteWord {
+        backward: bool,
+    },
     Undo,
     Redo,
     Copy,
@@ -326,6 +329,26 @@ impl ExperimentalState {
             self.expansion = None;
         }
         Ok(outcome)
+    }
+
+    fn delete_word(
+        &mut self,
+        backward: bool,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        let current = self.buffer.selections().primary();
+        let mut range = current.range();
+        if range.is_empty() {
+            let at = current.head;
+            let index = self.buffer.line_at(at).expect("действительная каретка");
+            let line = self.buffer.line_range(index).expect("строка существует");
+            range = navigation::word_deletion(self.buffer.text(), line, at, backward);
+        }
+        if range.is_empty() {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let selection = Selection::caret(range.start);
+        self.replace_tracked(range, "", selection, guard)
     }
 
     fn diagnostic(
@@ -776,6 +799,7 @@ impl Workspace {
                     }
                     EditorInput::Backspace => editor.delete(true, guard),
                     EditorInput::Delete => editor.delete(false, guard),
+                    EditorInput::DeleteWord { backward } => editor.delete_word(backward, guard),
                     EditorInput::Undo | EditorInput::Redo => {
                         let outcome = editor.buffer.dispatch_guarded(
                             revision,
@@ -1035,3 +1059,6 @@ mod structure_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod drag_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod word_delete_tests;

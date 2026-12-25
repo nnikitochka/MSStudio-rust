@@ -1,6 +1,7 @@
 //! Логические границы навигации по строкам и словам, без координат UI.
 use super::word_char;
 use std::ops::Range;
+use unicode_segmentation::GraphemeCursor;
 
 pub(crate) fn smart_line_edge(text: &str, line: Range<usize>, at: usize, home: bool) -> usize {
     let is_indent = |ch| matches!(ch, ' ' | '\t');
@@ -43,11 +44,13 @@ fn class(ch: char) -> Class {
         Class::Punctuation
     }
 }
-fn count_bytes(chars: impl Iterator<Item = char>) -> usize {
+fn count_bytes(chars: impl Iterator<Item = char>, skip_spaces: bool) -> usize {
     let mut chars = chars.peekable();
     let mut bytes = 0;
-    while let Some(ch) = chars.next_if(|&ch| class(ch) == Class::Space) {
-        bytes += ch.len_utf8();
+    if skip_spaces {
+        while let Some(ch) = chars.next_if(|&ch| class(ch) == Class::Space) {
+            bytes += ch.len_utf8();
+        }
     }
     if let Some(first) = chars.next() {
         bytes += first.len_utf8()
@@ -64,11 +67,52 @@ fn count_bytes(chars: impl Iterator<Item = char>) -> usize {
 pub(crate) fn word_edge(text: &str, at: usize, backward: bool) -> usize {
     if backward {
         let previous_end = text[..at].rfind('\n').unwrap_or(0);
-        at - count_bytes(text[previous_end..at].chars().rev())
+        at - count_bytes(text[previous_end..at].chars().rev(), true)
     } else {
         let next_start = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
-        at + count_bytes(text[at..next_start].chars())
+        at + count_bytes(text[at..next_start].chars(), true)
     }
+}
+
+/// При удалении вперёд IDEA останавливается и на начале, и на конце
+/// слова: пробелы не захватывают следующее слово. Назад выбирается начало.
+/// Перевод строки пересекаем только при старте на её физической границе.
+pub(crate) fn word_deletion(
+    text: &str,
+    line: Range<usize>,
+    byte: usize,
+    backward: bool,
+) -> Range<usize> {
+    let at = snap_grapheme(text, byte, backward);
+    if backward {
+        let start = if at == line.start {
+            at.saturating_sub(1)
+        } else {
+            at - count_bytes(text[line.start..at].chars().rev(), true)
+        };
+        snap_grapheme(text, start, false)..at
+    } else {
+        let end = if at == line.end {
+            (at + 1).min(text.len())
+        } else {
+            at + count_bytes(text[at..line.end].chars(), false)
+        };
+        at..snap_grapheme(text, end, true)
+    }
+}
+
+fn snap_grapheme(text: &str, byte: usize, after: bool) -> usize {
+    let cursor = || GraphemeCursor::new(byte, text.len(), true);
+    if cursor().is_boundary(text, 0).expect("полный UTF-8 текст") {
+        return byte;
+    }
+    let edge = if after {
+        cursor().next_boundary(text, 0)
+    } else {
+        cursor().prev_boundary(text, 0)
+    };
+    edge.expect("полный UTF-8 текст")
+        .expect("внутренний байт графемы")
 }
 
 #[cfg(test)]
