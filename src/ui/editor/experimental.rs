@@ -21,6 +21,7 @@ use super::{
     viewport::{CONTENT_TOP, VisualLine},
 };
 
+mod comment_link;
 pub(super) mod find_input;
 mod pointer;
 mod selection_rows;
@@ -38,6 +39,7 @@ struct Interaction {
     caret: usize,
     gesture: Gesture,
     text_drag: Option<text_drag::Drag>,
+    comment_link: comment_link::LinkGesture,
     skip_reveal: bool,
     preedit: String,
     preedit_active: bool,
@@ -66,6 +68,13 @@ impl Interaction {
         self.preedit_active = false;
         self.preedit.clear();
         had_composition
+    }
+
+    fn captures_pointer(&self, document: &crate::presentation::ExperimentalDocument) -> bool {
+        self.text_drag
+            .as_ref()
+            .is_some_and(|drag| drag.matches(document))
+            || self.comment_link.held(document.revision)
     }
 
     fn store(self, ctx: &Context) {
@@ -168,16 +177,14 @@ pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &ExperimentalInput)
         && ctx.input(|input| input.focused && input.viewport().visible() != Some(false))
 }
 
-pub(super) fn composition_active(ctx: &Context, owner: Id) -> bool {
+pub(in crate::ui) fn composition_active(ctx: &Context, owner: Id) -> bool {
     Interaction::lookup(ctx, owner).is_some_and(|state| state.owns_composition)
 }
 
-pub(super) fn text_drag_active(ctx: &Context, document: &EditorDocument) -> bool {
+pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool {
     let owner = super::editable::widget_id(document.epoch, document.id, document.generation);
     document.experimental.as_ref().is_some_and(|model| {
-        Interaction::lookup(ctx, owner)
-            .and_then(|state| state.text_drag)
-            .is_some_and(|drag| drag.matches(model))
+        Interaction::lookup(ctx, owner).is_some_and(|state| state.captures_pointer(model))
     })
 }
 
@@ -191,7 +198,10 @@ pub(in crate::ui) fn take_prepaint_input(
     let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
     if !typing_has_owner(ctx, &target)
         || !Interaction::lookup(ctx, owner).is_some_and(|state| {
-            !state.gesture.dragging() && state.text_drag.is_none() && !state.owns_composition
+            !state.gesture.dragging()
+                && state.text_drag.is_none()
+                && !state.comment_link.held(target.revision)
+                && !state.owns_composition
         })
     {
         return None;
@@ -261,7 +271,13 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
                     ctx,
                     super::editable::widget_id(doc.epoch, doc.id, doc.generation),
                 )
-                .is_some_and(|state| state.owns_composition || text_drag_active(ctx, doc))
+                .is_some_and(|state| {
+                    state.owns_composition
+                        || doc
+                            .experimental
+                            .as_ref()
+                            .is_some_and(|model| state.captures_pointer(model))
+                })
         })
 }
 
@@ -316,6 +332,7 @@ impl<'a> Surface<'a> {
             caret,
             gesture: Gesture::default(),
             text_drag: None,
+            comment_link: comment_link::LinkGesture::default(),
             skip_reveal: false,
             preedit: String::new(),
             preedit_active: false,
@@ -326,6 +343,7 @@ impl<'a> Surface<'a> {
             owns_composition: false,
         });
         state.gesture.reconcile(model.revision);
+        state.comment_link.reconcile(model.revision);
         if state
             .text_drag
             .as_ref()
@@ -338,7 +356,7 @@ impl<'a> Surface<'a> {
             if input.events.len() > MAX_PLATFORM_EVENTS {
                 return (focused, Vec::new(), true, None);
             }
-            let mut down = state.gesture.dragging() || state.text_drag.is_some();
+            let mut down = state.gesture.dragging() || state.captures_pointer(model);
             let mut hits = Vec::new();
             for event in &input.events {
                 let (pos, kind) = match *event {
@@ -373,6 +391,7 @@ impl<'a> Surface<'a> {
                         target: None,
                         selected_text: false,
                         drop_target: None,
+                        link: None,
                     });
                 }
             }
@@ -390,6 +409,7 @@ impl<'a> Surface<'a> {
                     target: None,
                     selected_text: false,
                     drop_target: None,
+                    link: None,
                 });
             }
             if down
@@ -403,6 +423,7 @@ impl<'a> Surface<'a> {
                     target: None,
                     selected_text: false,
                     drop_target: None,
+                    link: None,
                 });
             }
             (focused, hits, false, auto_drag)
@@ -422,6 +443,7 @@ impl<'a> Surface<'a> {
             state.cancel_composition();
             state.gesture.cancel();
             state.text_drag = None;
+            state.comment_link.cancel();
         }
         let old_caret = state.caret;
         let frame = ui.ctx().cumulative_frame_nr();
@@ -455,6 +477,28 @@ impl<'a> Surface<'a> {
         })
     }
 
+    pub(super) fn has_focus(&self) -> bool {
+        self.focused
+    }
+
+    pub(super) fn draws_current_caret(&self) -> bool {
+        self.focused
+            && !self.state.owns_composition
+            && !self
+                .state
+                .text_drag
+                .as_ref()
+                .is_some_and(text_drag::Drag::moving)
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.state.owns_composition
+    }
+
+    pub(super) fn links_current(&self) -> bool {
+        self.enabled && !self.composing() && self.active.document.analysis().is_some()
+    }
+
     pub(super) fn needs_reveal(&self) -> bool {
         self.focused
             && self.state.caret != self.old_caret
@@ -486,6 +530,7 @@ impl<'a> Surface<'a> {
         (index, cell_width): (usize, f32),
     ) {
         if self.enabled {
+            let links_current = self.links_current();
             let owns_press = |response: &Response| {
                 response.is_pointer_button_down_on()
                     || response.clicked_by(PointerButton::Primary)
@@ -515,17 +560,7 @@ impl<'a> Surface<'a> {
                             index,
                             cell_width,
                         )
-                        .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos))
-                            && !(self.active.document.analysis().is_some()
-                                && super::links::hit(
-                                    &visual.galley,
-                                    visual.range().start,
-                                    self.active.document.links(),
-                                    origin,
-                                    text_area,
-                                    hit.pos,
-                                )
-                                .is_some());
+                        .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos));
                     } else {
                         hit.record_drop(
                             &target,
@@ -534,6 +569,19 @@ impl<'a> Surface<'a> {
                             row.rect,
                             text_area.intersect(self.viewport_rect),
                         );
+                    }
+                    if links_current
+                        && matches!(hit.kind, PointerKind::Press | PointerKind::Release)
+                    {
+                        hit.link = super::links::hit(
+                            &visual.galley,
+                            visual.range().start,
+                            self.active.document.links(),
+                            origin,
+                            text_area,
+                            hit.pos,
+                        )
+                        .map(|hit| hit.range.clone());
                     }
                     hit.target = Some(target);
                 } else if number.rect.contains(hit.target_pos)
@@ -707,18 +755,21 @@ impl<'a> Surface<'a> {
             )
         });
         let time = ui.input(|input| input.time);
-        let drag = (self.focused && !self.state.owns_composition)
-            .then(|| {
-                text_drag::route(
-                    ui,
-                    &mut self.state.text_drag,
-                    &mut self.state.gesture,
-                    self.active.experimental.as_ref().expect("virtual document"),
-                    &self.pointer,
-                    (delay, distance),
-                )
-            })
-            .flatten();
+        let model = self.active.experimental.as_ref().expect("virtual document");
+        let drag = (self.focused
+            && !self.state.owns_composition
+            && !self.state.comment_link.held(model.revision))
+        .then(|| {
+            text_drag::route(
+                ui,
+                &mut self.state.text_drag,
+                &mut self.state.gesture,
+                model,
+                &self.pointer,
+                (delay, distance),
+            )
+        })
+        .flatten();
         if let Some(drag) = drag {
             drag.paint(ui, self.viewport_rect, color(palette.caret));
             self.state.skip_reveal = true;
@@ -727,7 +778,25 @@ impl<'a> Surface<'a> {
                 interrupt_ime = true;
             }
             commands.extend(drag.command);
+        } else if self.links_current()
+            && let Some(link) =
+                self.state
+                    .comment_link
+                    .route(ui, model.revision, &self.pointer, distance)
+        {
+            // Один явный переход не меняет диапазон и не делит пакет
+            // с вводом, который мог попасть в этот же кадр.
+            focused = true;
+            self.state.gesture.cancel();
+            self.state.skip_reveal = true;
+            if let comment_link::Outcome::Open(range) = link {
+                commands.clear();
+                commands.push(EditorInput::OpenCommentLink { range });
+            }
         } else if self.enabled {
+            if !self.links_current() {
+                self.state.comment_link.cancel();
+            }
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -1181,6 +1250,9 @@ mod tests {
                     for hit in &mut surface.pointer {
                         hit.target = Some(Hit::test_at(2));
                         hit.selected_text = true;
+                        hit.link = (hit.pos.x <= 120.)
+                            .then(|| document.document.links().first().cloned())
+                            .flatten();
                         hit.drop_target = rect.contains(hit.pos).then_some(text_drag::Target {
                             byte: 2,
                             caret: Rect::from_min_size(hit.pos, vec2(0., 20.)),
@@ -1249,7 +1321,7 @@ mod tests {
             )
             .is_none()
         );
-        assert!(text_drag_active(&ctx, &doc));
+        assert!(pointer_captured(&ctx, &doc));
         assert!(route(&ctx, &doc, true, false, vec![Event::PointerMoved(target)]).is_none());
         let release = route(
             &ctx,
@@ -1273,7 +1345,7 @@ mod tests {
                 copy: true,
             }]
         ));
-        assert!(!text_drag_active(&ctx, &doc));
+        assert!(!pointer_captured(&ctx, &doc));
         assert!(
             route(
                 &ctx,
@@ -1332,7 +1404,7 @@ mod tests {
             repeated.commands.as_slice(),
             [EditorInput::SetSelection { .. }]
         ));
-        assert!(!text_drag_active(&ctx, &doc));
+        assert!(!pointer_captured(&ctx, &doc));
     }
 
     #[test]
@@ -1444,6 +1516,134 @@ mod tests {
             } else {
                 assert!(release.is_none(), "unexpected drop for variant {variant}");
             }
+        }
+    }
+
+    fn linked_fixture() -> EditorDocument {
+        let mut document = selected_fixture(18, 5);
+        document.document = PreviewText::for_path(
+            "# https://example.invalid/a\nkey: true\n".into(),
+            Path::new("config.yml"),
+        );
+        document
+    }
+
+    #[test]
+    fn ctrl_link_uses_both_ends_of_the_click_preserves_selection_and_does_not_open_in_renderer() {
+        let doc = linked_fixture();
+        let pointer = pos2(100., 110.);
+        let range = doc.document.links()[0].clone();
+        for (start, end, outcome) in [
+            (Modifiers::CTRL, Modifiers::CTRL, true),
+            (Modifiers::CTRL, Modifiers::NONE, false),
+        ] {
+            let context = Context::default();
+            let press = route(
+                &context,
+                &doc,
+                true,
+                false,
+                vec![primary(pointer, true, start)],
+            );
+            assert!(press.is_none());
+            assert!(pointer_captured(&context, &doc));
+            let release = route(
+                &context,
+                &doc,
+                true,
+                false,
+                vec![primary(pointer, false, end)],
+            );
+            if outcome {
+                let input = release.unwrap().ok().unwrap();
+                assert!(
+                    matches!(input.commands.as_slice(), [EditorInput::OpenCommentLink { range: hit }] if hit == &range)
+                );
+                assert_eq!(input.revision, doc.experimental.as_ref().unwrap().revision);
+            } else {
+                assert!(release.is_none());
+            }
+            assert!(!pointer_captured(&context, &doc));
+        }
+        let context = Context::default();
+        let plain = route(
+            &context,
+            &doc,
+            true,
+            false,
+            vec![
+                primary(pointer, true, Modifiers::NONE),
+                primary(pointer, false, Modifiers::NONE),
+            ],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            plain.commands.as_slice(),
+            [EditorInput::SetCaret { .. }, EditorInput::PublishSelection]
+        ));
+    }
+
+    #[test]
+    fn link_capture_cancels_on_pointer_drag_modal_or_changed_revision() {
+        let pointer = pos2(100., 110.);
+        for variant in 0..4 {
+            let context = Context::default();
+            let mut doc = linked_fixture();
+            assert!(
+                route(
+                    &context,
+                    &doc,
+                    true,
+                    false,
+                    vec![primary(pointer, true, Modifiers::CTRL),]
+                )
+                .is_none()
+            );
+            let mut events = Vec::new();
+            if variant == 0 {
+                events.push(Event::PointerMoved(pos2(200., 110.)));
+            } else if variant == 1 {
+                events.push(key(Key::Escape, Modifiers::NONE));
+            } else if variant == 2 {
+                let other = EditorBuffer::new("new".into(), TextLimit::default()).unwrap();
+                doc.experimental.as_mut().unwrap().revision = other.revision();
+            }
+            events.push(primary(pointer, false, Modifiers::CTRL));
+            assert!(route(&context, &doc, true, variant == 3, events).is_none());
+        }
+    }
+
+    #[test]
+    fn visual_focus_is_owned_by_candidate_body_not_find_or_frozen_workbench() {
+        let context = Context::default();
+        let doc = fixture();
+        let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        for (active, find, frozen, expected) in [
+            (true, false, false, true),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, false, false, false),
+        ] {
+            context
+                .run_ui(RawInput::default(), |ui| {
+                    ui.scope_builder(
+                        if frozen {
+                            UiBuilder::new().disabled()
+                        } else {
+                            UiBuilder::new()
+                        },
+                        |ui| {
+                            let surface =
+                                Surface::new(ui, &doc, owner, rect, rect, active, find).unwrap();
+                            assert_eq!(surface.has_focus(), expected);
+                            assert_eq!(surface.draws_current_caret(), expected);
+                        },
+                    );
+                })
+                .drop_without_applying_deltas();
         }
     }
 
@@ -1688,6 +1888,7 @@ mod tests {
                 target: None,
                 selected_text: false,
                 drop_target: None,
+                link: None,
             });
             surface.pointer.push(PointerHit {
                 pos: pos2(450., 180.),
@@ -1696,6 +1897,7 @@ mod tests {
                 target: None,
                 selected_text: false,
                 drop_target: None,
+                link: None,
             });
             let index = doc.document.line_count() - 1;
             let visual = VisualLine::layout(

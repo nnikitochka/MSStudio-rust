@@ -68,6 +68,9 @@ pub(crate) enum EditorInput {
         range: Range<usize>,
         text: String,
     },
+    OpenCommentLink {
+        range: Range<usize>,
+    },
     DropSelection {
         source: Selection,
         target: usize,
@@ -109,6 +112,7 @@ pub(crate) enum EditorMove {
 pub(crate) struct ExperimentalFeedback {
     pub clipboard: Option<String>,
     pub primary: Option<String>,
+    pub link: Option<String>,
     pub changed: bool,
     pub text_changed: bool,
     pub find_resume: Option<usize>,
@@ -620,10 +624,12 @@ impl Workspace {
         // Hit-test при отпускании принадлежит отдельному жесту. Не
         // применяем соседний ввод, если UI прислал неоднозначный пакет.
         if input.commands.len() != 1
-            && input
-                .commands
-                .iter()
-                .any(|command| matches!(command, EditorInput::DropSelection { .. }))
+            && input.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    EditorInput::DropSelection { .. } | EditorInput::OpenCommentLink { .. }
+                )
+            })
         {
             feedback.error = Some(EditError::StaleRevision);
             return feedback;
@@ -742,6 +748,20 @@ impl Workspace {
                             feedback.find_resume = Some(editor.buffer.selections().primary().head);
                         }
                         outcome
+                    }
+                    EditorInput::OpenCommentLink { range } => {
+                        if let Some(AnalysisSnapshot::Authoritative(snapshot)) =
+                            &editor.metadata.analysis
+                            && snapshot.links.contains(&range)
+                            && let Some(address) = editor
+                                .buffer
+                                .text()
+                                .get(range)
+                                .filter(|address| msstudio::links::is_http_link(address))
+                        {
+                            feedback.link = Some(address.to_owned());
+                        }
+                        continue;
                     }
                     EditorInput::DropSelection {
                         source,
@@ -1059,6 +1079,9 @@ mod structure_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod drag_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod link_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod word_delete_tests;

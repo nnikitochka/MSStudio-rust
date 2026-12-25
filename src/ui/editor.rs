@@ -395,19 +395,36 @@ impl Studio {
         let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
-        let brace_paint = if editor_active && enabled && ui.input(|input| input.focused) {
-            brace_paint::BracePaint::new(&active.document, displayed_caret, &palette.editor)
-        } else {
-            None
-        };
-        let guide_paint = indent_guides::GuidePaint::new(
-            ui,
-            &active.document,
-            cell_width,
-            (editor_active && enabled && ui.input(|input| input.focused))
-                .then_some(displayed_caret),
-            &palette.editor,
+        let preview_focused = editor_active && ui.input(|input| input.focused);
+        let editor_focused = experiment
+            .as_ref()
+            .map_or(preview_focused, experimental::Surface::has_focus);
+        let ordinary_caret = experiment.as_ref().map_or(
+            preview_focused && enabled,
+            experimental::Surface::draws_current_caret,
         );
+        let single_caret = active
+            .experimental
+            .as_ref()
+            .is_none_or(|model| model.primary.head == model.primary.anchor);
+        let brace_paint = (ordinary_caret && single_caret)
+            .then(|| {
+                brace_paint::BracePaint::new(&active.document, displayed_caret, &palette.editor)
+            })
+            .flatten();
+        let guide_paint = experiment
+            .as_ref()
+            .is_none_or(|surface| !surface.composing())
+            .then(|| {
+                indent_guides::GuidePaint::new(
+                    ui,
+                    &active.document,
+                    cell_width,
+                    ordinary_caret.then_some(displayed_caret),
+                    &palette.editor,
+                )
+            })
+            .flatten();
         if enabled && active.reveal_caret {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
@@ -490,8 +507,7 @@ impl Studio {
                 let (row, response) =
                     content.allocate_exact_size(vec2(width, metrics::EDITOR_LINE_HEIGHT), sense);
                 let painter = content.painter();
-                let active_row =
-                    editor_active && content.input(|input| input.focused) && index + 1 == line;
+                let active_row = editor_focused && index + 1 == line;
                 if active_row {
                     painter.rect_filled(row, 0, color(palette.editor.current_line));
                     gutter.highlight(row);
@@ -547,13 +563,16 @@ impl Studio {
                     && let Some(hit) = find_link(position)
                 {
                     links::underline(painter, hit.rect, color(palette.editor.link));
-                    if authoritative {
+                    if experiment.as_ref().map_or(authoritative, |surface| {
+                        surface.links_current() && ui.input(|input| input.modifiers.ctrl)
+                    }) {
                         ui.ctx()
                             .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
                     }
                 }
                 let primary_clicked = response.clicked_by(eframe::egui::PointerButton::Primary);
-                if authoritative
+                if experiment.is_none()
+                    && authoritative
                     && (response.is_pointer_button_down_on() || primary_clicked)
                     && let Some((position, _)) = gesture.press
                     && let Some(hit) = find_link(position)
@@ -567,7 +586,8 @@ impl Studio {
                         displayed_caret,
                     );
                 }
-                let opened = authoritative
+                let opened = experiment.is_none()
+                    && authoritative
                     && primary_clicked
                     && gesture
                         .release

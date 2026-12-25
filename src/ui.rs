@@ -737,6 +737,9 @@ impl Studio {
         if let Some(text) = feedback.primary {
             context.send_cmd(eframe::egui::OutputCommand::TextSelectionSettled(text));
         }
+        if let Some(address) = feedback.link {
+            context.open_url(eframe::egui::OpenUrl::new_tab(address));
+        }
         feedback.changed || feedback.error.is_some()
     }
 
@@ -787,11 +790,19 @@ impl Studio {
         }
         // Во время того же кадра модель ещё содержит предыдущую проверку.
         // Не показываем её при изменении или незавершённом IME-вводе.
-        let syntax_current =
-            update.is_none()
-                && model.editor.document.as_ref().is_none_or(|document| {
+        let syntax_current = update.is_none()
+            && model.editor.document.as_ref().is_none_or(|document| {
+                if document.experimental.is_some() {
+                    let owner = editor::editable::widget_id(
+                        document.epoch,
+                        document.id,
+                        document.generation,
+                    );
+                    !editor::experimental::composition_active(ui.ctx(), owner)
+                } else {
                     !editor::editable::composition_active(ui.ctx(), document)
-                });
+                }
+            });
         self.status_bar(ui, layout.status, &model.status, syntax_current, actions);
         if let Some(menu) = &model.menu {
             self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);

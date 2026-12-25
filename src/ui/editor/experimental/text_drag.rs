@@ -91,6 +91,13 @@ pub(super) fn route(
     hits: &[PointerHit],
     (delay, distance): (f64, f32),
 ) -> Option<Outcome> {
+    if drag.is_none()
+        && !hits
+            .iter()
+            .any(|hit| hit.kind == PointerKind::Press && hit.selected_text)
+    {
+        return None;
+    }
     ui.input_mut(|input| {
         let mut press = None;
         let mut release = None;
@@ -122,7 +129,8 @@ pub(super) fn route(
                 || !input.pointer.primary_down()
                 || gesture.dragging()
                 || gesture.repeated(at, input.time, (delay, distance))
-                || !hit(at, PointerKind::Press).is_some_and(|hit| hit.selected_text)
+                || !hit(at, PointerKind::Press)
+                    .is_some_and(|hit| hit.selected_text && (!modifiers.ctrl || hit.link.is_none()))
                 || document.primary.anchor == document.primary.head
             {
                 return None;

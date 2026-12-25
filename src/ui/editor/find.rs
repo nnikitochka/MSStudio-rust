@@ -570,8 +570,8 @@ pub(super) fn render(
     } else {
         super::editable::composition_active(ui.ctx(), doc)
     };
-    let body_dragging = super::experimental::text_drag_active(ui.ctx(), doc);
-    let open = if enabled && !composing_document && !body_dragging {
+    let body_has_pointer = super::experimental::pointer_captured(ui.ctx(), doc);
+    let open = if enabled && !composing_document && !body_has_pointer {
         open_shortcut(ui)
     } else {
         None
@@ -629,7 +629,7 @@ pub(super) fn render(
         ui.memory_mut(|mem| mem.request_focus(query_id));
         selection(ui, query_id, &state.query);
     }
-    let body_captured = body_dragging || (doc.experimental.is_some() && composing_document);
+    let body_captured = body_has_pointer || (doc.experimental.is_some() && composing_document);
     let composing =
         enabled && !body_captured && observe_ime(ui, [query_id, replace_id], &mut state);
     let previous_field = ui

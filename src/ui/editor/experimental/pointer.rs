@@ -29,6 +29,7 @@ pub(super) struct PointerHit {
     pub target: Option<Hit>,
     pub selected_text: bool,
     pub drop_target: Option<super::text_drag::Target>,
+    pub link: Option<Range<usize>>,
 }
 
 impl PointerHit {
