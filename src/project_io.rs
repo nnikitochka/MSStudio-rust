@@ -133,9 +133,7 @@ impl ProjectIo {
         if std::thread::Builder::new()
             .name("msstudio-logs-io".into())
             .spawn(move || {
-                use msstudio::projects::{
-                    LogError, LoggerProfile, LoggerProfileSource, LogsRepository,
-                };
+                use msstudio::projects::{LogError, LoggerProfile, LogsRepository};
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let projects = projects.map_err(LogError::Project)?;
                     let repository = LogsRepository::new(&projects);
@@ -147,6 +145,7 @@ impl ProjectIo {
                             scope,
                             relative,
                             previous,
+                            profile,
                             hit,
                         } => {
                             let (handle, page) = repository.open_hit(
@@ -156,11 +155,17 @@ impl ProjectIo {
                                 hit.as_deref(),
                                 &request.cancel,
                             )?;
-                            let profile = std::sync::Arc::new(LoggerProfile::load(
-                                &projects,
-                                handle.scope(),
-                                &request.cancel,
-                            )?);
+                            let profile = if let Some(profile) = profile
+                                && profile.is_current(handle.scope())
+                            {
+                                profile
+                            } else {
+                                std::sync::Arc::new(LoggerProfile::load(
+                                    &projects,
+                                    handle.scope(),
+                                    &request.cancel,
+                                )?)
+                            };
                             Ok(LogResult::Open(handle, DisplayLogPage::new(page, profile)))
                         }
                         LogOperation::Search {
@@ -181,12 +186,9 @@ impl ProjectIo {
                             } else {
                                 repository.page(&handle, offset, &request.cancel)
                             }?;
-                            // Verified profiles re-use the exact stamped files;
-                            // an unverified fallback remains scoped to this open
-                            // viewer until the user explicitly reopens it.
-                            let profile = if profile.source() == LoggerProfileSource::AppFallback
-                                || profile.is_current(handle.scope())
-                            {
+                            // A positive or negatively resolved profile shares
+                            // the same typed scope and cheap candidate stamps.
+                            let profile = if profile.is_current(handle.scope()) {
                                 profile
                             } else {
                                 std::sync::Arc::new(LoggerProfile::load(

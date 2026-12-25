@@ -153,7 +153,14 @@ mod tests {
         let visible = parsed.text.as_ref();
         let start = visible.find('Б').unwrap();
         let end = visible.find("end").unwrap() + 3;
-        let job = job(visible, &parsed.spans, &[start..end], Some(0), &ISLAND_DARK);
+        let mark = start..end;
+        let job = job(
+            visible,
+            &parsed.spans,
+            std::slice::from_ref(&mark),
+            Some(0),
+            &ISLAND_DARK,
+        );
         assert_eq!(job.text, "plain АБ end C");
         let fmt = |byte: usize| {
             job.sections

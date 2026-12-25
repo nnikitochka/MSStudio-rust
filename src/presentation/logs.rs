@@ -30,6 +30,7 @@ pub(crate) enum LogOperation {
         scope: LogScope,
         relative: std::path::PathBuf,
         previous: Option<Arc<OpenLog>>,
+        profile: Option<Arc<LoggerProfile>>,
         hit: Option<Box<LogHit>>,
     },
     Page {
@@ -176,6 +177,9 @@ pub(super) struct LogsState {
     listing: Option<Arc<LogListing>>,
     notice: Option<Key>,
     viewer: Option<Viewer>,
+    /// A single current-scope profile survives closing/hiding the viewer.
+    /// Only the worker validates its physical evidence before re-use.
+    profile_cache: Option<Arc<LoggerProfile>>,
     queued: Option<LogRequest>,
     inflight: Option<Pending>,
     list_dirty: bool,
@@ -250,6 +254,7 @@ impl LogsState {
             self.cancel();
             self.scope = scope;
             self.viewer = None;
+            self.profile_cache = None;
             self.clear_list();
         } else if !shown && self.shown {
             self.cancel_background();
@@ -384,6 +389,7 @@ impl LogsState {
             scope,
             relative: entry.relative.clone(),
             previous,
+            profile: self.profile_cache.clone(),
             hit: hit.map(Box::new),
         });
         self.viewer = Some(Viewer {
@@ -488,6 +494,7 @@ impl LogsState {
             LogResult::Open(handle, page) => {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.handle = Some(handle);
+                    self.profile_cache = Some(page.profile.clone());
                     viewer.page = Some(page);
                     viewer.pending_offset = None;
                 }
@@ -504,6 +511,7 @@ impl LogsState {
                             viewer.previous.pop();
                         }
                     }
+                    self.profile_cache = Some(page.profile.clone());
                     viewer.page = Some(page);
                     viewer.pending_offset = None;
                 }
@@ -605,7 +613,7 @@ impl Presentation {
     }
     pub(crate) fn sync_logs(&mut self) -> bool {
         let shown = self.panel_visible(PanelId::Logs);
-        if !shown && self.logs.viewer.is_none() {
+        if !shown && self.logs.viewer.is_none() && self.logs.profile_cache.is_none() {
             return self.logs.sync(None, false);
         }
         let scope = self.log_scope();
@@ -851,11 +859,13 @@ mod tests {
         assert!(state.complete_log(
             request_b.serial,
             LogResult::List(LogListing {
-                rows: vec![entry],
+                rows: vec![entry.clone()],
                 missing: false,
                 limited: false
             })
         ));
+        let cached = Arc::new(LoggerProfile::fallback());
+        state.logs.profile_cache = Some(cached.clone());
         let generation = state.logs.model(true).generation;
         assert_eq!(
             state.dispatch(Action::OpenLog(generation, 0)),
@@ -864,6 +874,9 @@ mod tests {
         assert!(state.log_active());
         assert!(state.editor_input_target().is_none());
         let open = state.take_log_request().unwrap();
+        assert!(
+            matches!(&open.operation, LogOperation::Open { profile: Some(profile), .. } if Arc::ptr_eq(profile, &cached))
+        );
         let scope = state.logs.scope.clone().unwrap();
         state.logs_watch_event(WatchEvent {
             scope,
@@ -875,5 +888,37 @@ mod tests {
         assert!(!state.log_active());
         assert!(open.cancel.load(Ordering::Relaxed));
         assert!(!state.complete_log(open.serial, LogResult::Failed(LogError::Invalid)));
+        // Hiding the list releases its rows, not the one stamped profile.
+        state.dispatch(Action::HidePanel(PanelId::Logs));
+        state.sync_logs();
+        assert!(state.logs.listing.is_none());
+        assert!(Arc::ptr_eq(
+            state.logs.profile_cache.as_ref().unwrap(),
+            &cached
+        ));
+        state.dispatch(Action::TogglePanel(PanelId::Logs));
+        state.sync_logs();
+        let list = state.take_log_request().unwrap();
+        assert!(state.complete_log(
+            list.serial,
+            LogResult::List(LogListing {
+                rows: vec![entry],
+                missing: false,
+                limited: false,
+            })
+        ));
+        let generation = state.logs.model(true).generation;
+        assert_eq!(
+            state.dispatch(Action::OpenLog(generation, 0)),
+            Effect::Changed
+        );
+        let reopened = state.take_log_request().unwrap();
+        assert!(
+            matches!(&reopened.operation, LogOperation::Open { profile: Some(profile), .. } if Arc::ptr_eq(profile, &cached))
+        );
+        state.workspace.select_root(project.roots()[0].id());
+        state.sync_logs();
+        assert!(state.logs.profile_cache.is_none());
+        assert!(reopened.cancel.load(Ordering::Relaxed));
     }
 }
