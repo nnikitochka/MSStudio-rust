@@ -531,6 +531,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -609,6 +610,17 @@ impl Workspace {
 
     pub(crate) fn active_root(&self) -> Option<ServerRootId> {
         self.active_root
+    }
+
+    pub(crate) fn folder_path(
+        &self,
+        root: ServerRootId,
+        folder: FolderId,
+    ) -> Option<std::path::PathBuf> {
+        self.folders
+            .get(&folder)
+            .filter(|source| source.root_id() == root)
+            .map(|source| source.relative_path().to_owned())
     }
 
     pub(crate) fn select_root(&mut self, root: ServerRootId) -> bool {
@@ -717,9 +729,14 @@ impl Workspace {
             self.recent_files.retain(|&id| id != file);
             self.recent_files.insert(0, file);
             self.recent_files.truncate(MAX_RECENT_FILES);
-            if self.edits.has_experiment(file) {
+            if let Some(position) = self.edits.experimental_caret(file) {
                 let (line, column) = self.caret(file);
-                self.set_caret(file, line, column);
+                // В резидентном редакторе уже есть диапазон и внутренняя
+                // каретка. Синхронизация нужна лишь при восстановлении
+                // сохранённой позиции в новой модели, а не при смене вкладки.
+                if position != (line, column) {
+                    self.set_caret(file, line, column);
+                }
             }
         }
     }

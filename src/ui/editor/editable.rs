@@ -558,6 +558,9 @@ impl Studio {
                 plain_galley = Some(galley.clone());
                 galley
             };
+            // TextEdit takes selection colors from the current visuals. Keep
+            // them local to the editor: IDEA uses a distinct editor selection
+            // scheme from the tree/list selection.
             let current_line = ui.painter().add(Shape::Noop);
             let guides_layer = ui.painter().add(Shape::Noop);
             let search_shapes = ui.painter().add(Shape::Noop);

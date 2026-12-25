@@ -215,6 +215,52 @@ fn execute(
         ProjectOperation::BrowseDirectory(title) => {
             ProjectCompletion::Picked(choose_directory(title))
         }
+        ProjectOperation::CheckImport {
+            project,
+            root,
+            target,
+            sources,
+        } => {
+            let result = repository.clone().and_then(|repo| {
+                let project_data = repo.open(&project)?;
+                project_data.import_conflicts(root, target.as_deref(), &sources)
+            });
+            ProjectCompletion::ImportChecked {
+                project,
+                root,
+                target,
+                sources,
+                result,
+            }
+        }
+        ProjectOperation::Import {
+            project,
+            root,
+            target,
+            sources,
+            mode,
+        } => {
+            let result = repository
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|repo| {
+                    let project_data = repo.open(&project)?;
+                    project_data.import_files(root, target.as_deref(), &sources, mode)
+                });
+            let tree = match result.as_ref() {
+                Ok(_) => repository
+                    .clone()
+                    .and_then(|repo| repo.open(&project))
+                    .and_then(|project| project.scan_root(&root)),
+                Err(error) => Err(*error),
+            };
+            ProjectCompletion::Imported {
+                project,
+                root,
+                tree,
+                result,
+            }
+        }
     }
 }
 
@@ -1121,6 +1167,50 @@ mod tests {
                 .as_ref(),
             "value: new old old\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn experimental_structural_keys_keep_displayed_origin_and_publish_primary() {
+        use eframe::egui::{Event, Key, Modifiers, OutputCommand};
+        let source = "server:\n  name: \"hello world\"\n  port: 25565\nother: true\n";
+        let mut f = EditingFixture::for_file("server.yml", source);
+        f.state.configure_experimental_editor(true);
+        f.state.dispatch(Action::SetCaret(f.file, 2, 12));
+        let key = |shrink| Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL
+                | if shrink {
+                    Modifiers::SHIFT
+                } else {
+                    Modifiers::NONE
+                },
+        };
+        let (state, output) = crate::ui::workbench_frames_for_test(
+            f.state,
+            [
+                vec![],
+                vec![key(false)],
+                vec![],
+                vec![key(false)],
+                vec![],
+                vec![key(true)],
+            ],
+        );
+        let model = state.model().editor.document.unwrap();
+        let selection = model.experimental.unwrap();
+        assert_eq!(&model.document.text[selection.primary.range()], "hello");
+        assert_eq!(model.caret, (2, 12));
+        assert_eq!(selection.displayed_caret, source.find("hello").unwrap() + 2);
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, OutputCommand::TextSelectionSettled(text) if text == "hello")
+        }));
+        output.drop_without_applying_deltas();
+        assert_eq!(model.document.text.as_ref(), source);
+        assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
     }
 
     #[cfg(target_os = "linux")]

@@ -15,6 +15,7 @@ mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
 mod images;
+mod import;
 mod recovery;
 mod repository;
 mod server_artifacts;
@@ -24,6 +25,7 @@ mod stored_path;
 #[cfg(test)]
 mod tests;
 
+pub use import::{ImportConflicts, ImportMode};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
@@ -247,6 +249,12 @@ pub enum ProjectError {
     SaveUnsupported,
     RecoveryConflict,
     RecoveryLimit,
+    ImportSourceInvalid,
+    ImportTargetInvalid,
+    ImportDestinationInvalid,
+    ImportDestinationChanged,
+    ImportRollbackFailed,
+    ImportUnsupported,
 }
 
 impl From<io::Error> for ProjectError {

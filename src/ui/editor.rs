@@ -363,6 +363,9 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<Result<ExperimentalInput, crate::localization::Key>> {
         let palette = self.palette;
+        // Workspace возвращает визуальную координату каретки, а не
+        // конец структурного выделения. Не сканируем строку повторно.
+        let displayed_caret = active.caret;
         let owner = editable::widget_id(active.epoch, active.id, active.generation);
         let gesture = links::gesture(ui.ctx());
         let enabled = ui.is_enabled();
@@ -393,7 +396,7 @@ impl Studio {
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
         let brace_paint = if editor_active && enabled && ui.input(|input| input.focused) {
-            brace_paint::BracePaint::new(&active.document, active.caret, &palette.editor)
+            brace_paint::BracePaint::new(&active.document, displayed_caret, &palette.editor)
         } else {
             None
         };
@@ -401,13 +404,14 @@ impl Studio {
             ui,
             &active.document,
             cell_width,
-            (editor_active && enabled && ui.input(|input| input.focused)).then_some(active.caret),
+            (editor_active && enabled && ui.input(|input| input.focused))
+                .then_some(displayed_caret),
             &palette.editor,
         );
         if enabled && active.reveal_caret {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
-            let (line, column) = active.caret;
+            let (line, column) = displayed_caret;
             let visual = VisualLine::layout(
                 ui.painter(),
                 &active.document,
@@ -429,7 +433,7 @@ impl Studio {
             && let Some(surface) = &experiment
             && surface.needs_reveal()
         {
-            let (line, column) = active.caret;
+            let (line, column) = displayed_caret;
             let visual = VisualLine::layout(
                 ui.painter(),
                 &active.document,
@@ -465,7 +469,7 @@ impl Studio {
             });
         }
         let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
-            let (line, column) = active.caret;
+            let (line, column) = displayed_caret;
             let sense = if experiment.is_some() {
                 Sense::click_and_drag()
             } else {
@@ -560,7 +564,7 @@ impl Studio {
                         active.document.text.clone(),
                         hit.range,
                         None,
-                        active.caret,
+                        displayed_caret,
                     );
                 }
                 let opened = authoritative

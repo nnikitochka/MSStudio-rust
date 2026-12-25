@@ -60,6 +60,10 @@ impl DocumentCache {
         self.lru.retain(|&file| file != id);
         self.deferred.remove(&id);
     }
+
+    pub(super) fn forget(&mut self, id: FileId) {
+        self.remove(id);
+    }
 }
 
 impl Workspace {

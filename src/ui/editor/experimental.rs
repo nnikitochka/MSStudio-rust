@@ -34,7 +34,7 @@ const MAX_PREEDIT_VISIBLE: usize = 2048;
 struct Interaction {
     owner: Id,
     frame: u64,
-    head: usize,
+    caret: usize,
     gesture: Gesture,
     skip_reveal: bool,
     preedit: String,
@@ -120,7 +120,9 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::RetrySave(_)
         | Action::DismissProjectNotice
         | Action::MoveSwitcher(_)
-        | Action::Window(WindowAction::ToggleMaximize) => false,
+        | Action::Window(WindowAction::ToggleMaximize)
+        | Action::ImportDropped(_)
+        | Action::ResolveImport(_) => false,
     })
 }
 
@@ -132,6 +134,7 @@ pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
                 | EditorInput::SetSelection { .. }
                 | EditorInput::Move { .. }
                 | EditorInput::Diagnostic(_)
+                | EditorInput::ExpandSelection { .. }
                 | EditorInput::FindJump { .. }
                 | EditorInput::EndTyping
                 | EditorInput::PublishSelection
@@ -239,7 +242,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
 pub(super) struct Surface<'a> {
     active: &'a EditorDocument,
     state: Interaction,
-    old_head: usize,
+    old_caret: usize,
     skip_reveal: bool,
     auto_drag: Option<Pos2>,
     pointer: Vec<PointerHit>,
@@ -264,7 +267,7 @@ impl<'a> Surface<'a> {
         field_focus: bool,
     ) -> Option<Self> {
         let model = active.experimental.as_ref()?;
-        let head = model.primary.head;
+        let caret = model.displayed_caret;
         let saved = Interaction::previous(ui.ctx());
         let previous = saved.as_ref().filter(|previous| {
             previous.owner == owner
@@ -282,7 +285,7 @@ impl<'a> Surface<'a> {
         let mut state = previous.cloned().unwrap_or(Interaction {
             owner,
             frame: ui.ctx().cumulative_frame_nr(),
-            head,
+            caret,
             gesture: Gesture::default(),
             skip_reveal: false,
             preedit: String::new(),
@@ -366,19 +369,24 @@ impl<'a> Surface<'a> {
             state.cancel_composition();
             state.gesture.cancel();
         }
-        let old_head = state.head;
+        let old_caret = state.caret;
         let frame = ui.ctx().cumulative_frame_nr();
         let prepaint = ui.ctx().data(|data| {
             data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
                 == Some((owner, frame))
         });
         let skip_reveal = std::mem::take(&mut state.skip_reveal) && !prepaint;
-        state.head = head;
+        if prepaint {
+            // Клавиатурная навигация завершает старую серию щелчков,
+            // даже если текст и его ревизия остались прежними.
+            state.gesture.cancel();
+        }
+        state.caret = caret;
         state.frame = ui.ctx().cumulative_frame_nr();
         Some(Self {
             active,
             state,
-            old_head,
+            old_caret,
             skip_reveal,
             auto_drag,
             pointer,
@@ -395,7 +403,7 @@ impl<'a> Surface<'a> {
 
     pub(super) fn needs_reveal(&self) -> bool {
         self.focused
-            && self.state.head != self.old_head
+            && self.state.caret != self.old_caret
             && !self.state.gesture.dragging()
             && !self.skip_reveal
     }
@@ -551,7 +559,7 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn set_caret_rect(&mut self, visual: &VisualLine, origin: Pos2, row: Rect) {
-        self.caret_rect = visual.local_x(self.state.head).map(|local_x| {
+        self.caret_rect = visual.local_x(self.state.caret).map(|local_x| {
             (
                 Rect::from_min_size(
                     pos2(origin.x + local_x, row.top()),
@@ -750,7 +758,7 @@ impl<'a> Surface<'a> {
                 caret::paint_virtual(
                     ui,
                     self.state.owner,
-                    self.state.head,
+                    self.state.caret,
                     (rect, left),
                     self.viewport_rect,
                     !commands.is_empty()
@@ -878,6 +886,7 @@ fn publishes_keyboard_selection(command: &EditorInput) -> bool {
         EditorInput::SelectAll
             | EditorInput::Move { extend: true, .. }
             | EditorInput::Operation(_)
+            | EditorInput::ExpandSelection { .. }
             | EditorInput::Undo
             | EditorInput::Redo
     )
@@ -888,6 +897,9 @@ fn key_command(
     mods: Modifiers,
     os: eframe::egui::os::OperatingSystem,
 ) -> Option<EditorInput> {
+    if let Some(shrink) = super::selection::keys::expansion_key(key, mods) {
+        return Some(EditorInput::ExpandSelection { shrink });
+    }
     if let Some(direction) = super::selection::keys::diagnostic_key(key, mods) {
         return Some(EditorInput::Diagnostic(direction));
     }
@@ -967,6 +979,7 @@ mod tests {
             experimental: Some(ExperimentalDocument {
                 revision: buffer.revision(),
                 primary: Selection::caret(0),
+                displayed_caret: 0,
             }),
             encoding: Some(TextEncoding::Lf { bom: false }),
             document: PreviewText::for_path(buffer.text().to_owned(), Path::new("test.toml")),
@@ -1306,6 +1319,72 @@ mod tests {
     }
 
     #[test]
+    fn structural_selection_caret_uses_origin_not_directed_range_head() {
+        let ctx = Context::default();
+        let mut doc = fixture();
+        let model = doc.experimental.as_mut().unwrap();
+        model.primary = Selection { anchor: 4, head: 8 };
+        model.displayed_caret = 5;
+        let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 260.));
+        ctx.run_ui(RawInput::default(), |ui| {
+            let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
+            let visual = VisualLine::layout(
+                ui.painter(),
+                &doc.document,
+                0,
+                None,
+                &ISLAND_DARK.editor,
+                false,
+            );
+            let row = Rect::from_min_size(pos2(40., 20.), vec2(340., 22.));
+            let origin = visual.origin(row, 8.);
+            surface.set_caret_rect(&visual, origin, row);
+            assert_eq!(surface.state.caret, 5);
+            let (caret, _) = surface.caret_rect.unwrap();
+            assert_eq!(caret.left(), origin.x + visual.local_x(5).unwrap());
+            assert_ne!(caret.left(), origin.x + visual.local_x(8).unwrap());
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn ctrl_w_and_shift_ctrl_w_route_structural_selection_and_primary_only() {
+        let ctx = Context::default();
+        let doc = fixture();
+        let batch = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![
+                key(Key::W, Modifiers::CTRL),
+                key(Key::W, Modifiers::CTRL | Modifiers::SHIFT),
+            ],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            batch.commands.as_slice(),
+            [
+                EditorInput::ExpandSelection { shrink: false },
+                EditorInput::ExpandSelection { shrink: true },
+                EditorInput::PublishSelection,
+            ]
+        ));
+        assert!(!has_document_input(&batch));
+        assert!(
+            key_command(
+                Key::W,
+                Modifiers::CTRL | Modifiers::ALT,
+                eframe::egui::os::OperatingSystem::Nix
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn prepaint_keyboard_after_pointer_selection_can_reveal_a_distant_caret() {
         let ctx = Context::default();
         let mut doc = fixture();
@@ -1315,6 +1394,7 @@ mod tests {
         doc.experimental = Some(ExperimentalDocument {
             revision: buffer.revision(),
             primary: Selection::caret(0),
+            displayed_caret: 0,
         });
         let owner = super::super::editable::widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
@@ -1325,7 +1405,9 @@ mod tests {
             surface.state.store(ui.ctx());
         })
         .drop_without_applying_deltas();
-        doc.experimental.as_mut().unwrap().primary = Selection::caret(buffer.text().len());
+        let experimental = doc.experimental.as_mut().unwrap();
+        experimental.primary = Selection::caret(buffer.text().len());
+        experimental.displayed_caret = buffer.text().len();
         ctx.run_ui(RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.ctx().data_mut(|data| {

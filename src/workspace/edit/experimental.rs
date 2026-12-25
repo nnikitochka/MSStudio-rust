@@ -8,6 +8,9 @@ use msstudio::editor_engine::{
 };
 use unicode_segmentation::GraphemeCursor;
 
+mod structure;
+use structure::Expansion;
+
 use super::{Documents, EditState, MAX_EDIT_BYTES, TextEncoding};
 use crate::workspace::{
     AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxAnalysis, SyntaxSnapshot,
@@ -29,6 +32,7 @@ const MAX_LINE_COLUMNS: usize = 8192;
 pub(crate) struct ExperimentalDocument {
     pub revision: Revision,
     pub primary: Selection,
+    pub displayed_caret: usize,
 }
 
 pub(crate) struct ExperimentalInput {
@@ -44,6 +48,7 @@ pub(crate) enum EditorInput {
     SetSelection { anchor: usize, head: usize },
     PublishSelection,
     EndTyping,
+    ExpandSelection { shrink: bool },
     Operation(Operation),
     Diagnostic(DiagnosticDirection),
     FindJump { range: Range<usize>, select: bool },
@@ -89,6 +94,7 @@ pub(super) struct ExperimentalState {
     pub(super) buffer: EditorBuffer,
     pub(super) metadata: PreviewMetadata,
     pairs: Pairs,
+    expansion: Option<Expansion>,
 }
 
 impl ExperimentalState {
@@ -100,6 +106,7 @@ impl ExperimentalState {
             buffer: EditorBuffer::new(preview.text.to_string(), limit).ok()?,
             metadata: preview.metadata.clone(),
             pairs: Pairs::default(),
+            expansion: None,
         })
     }
 
@@ -128,17 +135,44 @@ impl ExperimentalState {
             .retain_selection(self.buffer.text(), selection.head, selection.anchor);
     }
 
+    fn displayed_caret(&self) -> usize {
+        let current = self.buffer.selections().primary();
+        self.expansion
+            .and_then(|trace| trace.origin(current))
+            .unwrap_or(current.head)
+    }
+
+    fn set_selection(&mut self, selection: Selection) -> Result<EditOutcome, EditError> {
+        let outcome = self
+            .buffer
+            .set_selections(self.buffer.revision(), &[selection], 0)?;
+        self.expansion = None;
+        Ok(outcome)
+    }
+
     fn select(&mut self, byte: usize, extend: bool) -> Result<EditOutcome, EditError> {
-        let selection = Selection {
+        self.set_selection(Selection {
             anchor: if extend {
                 self.buffer.selections().primary().anchor
             } else {
                 byte
             },
             head: byte,
+        })
+    }
+
+    fn expand(&mut self, shrink: bool) -> Result<EditOutcome, EditError> {
+        let current = self.buffer.selections().primary();
+        let Some((selection, trace)) =
+            Expansion::step(&self.preview(), current, self.expansion, shrink)
+        else {
+            return Ok(EditOutcome::Unchanged);
         };
-        self.buffer
-            .set_selections(self.buffer.revision(), &[selection], 0)
+        let outcome = self
+            .buffer
+            .set_selections(self.buffer.revision(), &[selection], 0)?;
+        self.expansion = trace;
+        Ok(outcome)
     }
 
     fn apply_operation(
@@ -180,6 +214,7 @@ impl ExperimentalState {
         if outcome == EditOutcome::TextChanged {
             self.pairs.edited(range, text.len());
         }
+        self.expansion = None;
         Ok(outcome)
     }
 
@@ -229,6 +264,7 @@ impl ExperimentalState {
             }
         }
         self.pairs = next;
+        self.expansion = None;
         Ok(outcome)
     }
 
@@ -263,6 +299,9 @@ impl ExperimentalState {
             let removed = before - self.buffer.text().len();
             self.pairs.edited(start..start + removed, 0);
         }
+        if outcome != EditOutcome::Unchanged {
+            self.expansion = None;
+        }
         Ok(outcome)
     }
 
@@ -270,7 +309,7 @@ impl ExperimentalState {
         &mut self,
         direction: DiagnosticDirection,
     ) -> Result<Option<EditOutcome>, EditError> {
-        let caret = self.buffer.selections().primary().head;
+        let caret = self.displayed_caret();
         let Some(target) =
             diagnostic::target_byte(self.buffer.text(), self.analysis(), caret, direction)
         else {
@@ -288,14 +327,10 @@ impl ExperimentalState {
             .text()
             .get(range.clone())
             .ok_or(EditError::InvalidBoundary)?;
-        let outcome = self.buffer.set_selections(
-            self.buffer.revision(),
-            &[Selection {
-                anchor: range.start,
-                head: if select { range.end } else { range.start },
-            }],
-            0,
-        )?;
+        let outcome = self.set_selection(Selection {
+            anchor: range.start,
+            head: if select { range.end } else { range.start },
+        })?;
         self.pairs.clear();
         Ok(outcome)
     }
@@ -322,7 +357,7 @@ impl ExperimentalState {
     }
 
     fn line_column(&self) -> (usize, usize) {
-        let head = self.buffer.selections().primary().head;
+        let head = self.displayed_caret();
         let line = self
             .buffer
             .line_at(head)
@@ -399,10 +434,19 @@ impl Documents {
             .and_then(|state| state.experimental.as_mut())
         {
             editor.pairs.clear();
+            editor.expansion = None;
             if editor.buffer.selections().primary().head != byte {
                 let _ = editor.select(byte, false);
             }
         }
+    }
+
+    pub(in crate::workspace) fn experimental_caret(&self, id: FileId) -> Option<(usize, usize)> {
+        self.states
+            .get(&id)?
+            .experimental
+            .as_ref()
+            .map(|editor| editor.line_column())
     }
 }
 
@@ -424,6 +468,7 @@ impl Workspace {
         Some(ExperimentalDocument {
             revision: editor.buffer.revision(),
             primary: editor.buffer.selections().primary(),
+            displayed_caret: editor.displayed_caret(),
         })
     }
 
@@ -513,6 +558,7 @@ impl Workspace {
                 })
                 .map(|_| editor.preview());
             for event in input.commands {
+                let displayed_before = editor.displayed_caret();
                 let revision = editor.buffer.revision();
                 let mut clipboard_on_change = None;
                 let mut max_columns = 0;
@@ -546,11 +592,7 @@ impl Workspace {
                             feedback.error = Some(EditError::StaleRevision);
                             break;
                         }
-                        let outcome = editor.buffer.set_selections(
-                            revision,
-                            &[Selection { anchor, head }],
-                            0,
-                        );
+                        let outcome = editor.set_selection(Selection { anchor, head });
                         if outcome.is_ok() {
                             editor.pairs.clear();
                         }
@@ -560,6 +602,7 @@ impl Workspace {
                         editor.pairs.clear();
                         continue;
                     }
+                    EditorInput::ExpandSelection { shrink } => editor.expand(shrink),
                     EditorInput::Diagnostic(direction) => {
                         editor.diagnostic(direction).map(|outcome| {
                             if outcome.is_some() {
@@ -609,14 +652,10 @@ impl Workspace {
                     }
                     EditorInput::SelectAll => {
                         let end = editor.buffer.text().len();
-                        editor.buffer.set_selections(
-                            revision,
-                            &[Selection {
-                                anchor: 0,
-                                head: end,
-                            }],
-                            0,
-                        )
+                        editor.set_selection(Selection {
+                            anchor: 0,
+                            head: end,
+                        })
                     }
                     EditorInput::Copy => {
                         if let Some(value) = editor_commands::copy_text(
@@ -663,12 +702,18 @@ impl Workspace {
                         );
                         if outcome.is_ok() {
                             editor.pairs.clear();
+                            if outcome != Ok(EditOutcome::Unchanged) {
+                                editor.expansion = None;
+                            }
                         }
                         outcome
                     }
                 };
                 if outcome.is_ok() {
                     editor.retain_pairs();
+                    // Даже при прежнем диапазоне завершившийся структурный
+                    // режим может визуально перенести каретку на его край.
+                    feedback.changed |= displayed_before != editor.displayed_caret();
                 }
                 match outcome {
                     Ok(EditOutcome::Unchanged) => {}
@@ -898,3 +943,6 @@ mod command_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod pair_and_navigation_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod structure_tests;

@@ -18,11 +18,13 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
-    ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+    ImportConflictModel, ImportResolution, ProjectAction, ProjectCompletion, ProjectManagerModel,
+    ProjectOperation,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
 };
+use std::path::PathBuf;
 
 use crate::localization::Localization;
 use search::SearchSession;
@@ -136,6 +138,8 @@ pub(crate) enum Action {
     ActivateSelectedTreeNode,
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
+    ImportDropped(Option<FolderId>),
+    ResolveImport(ImportResolution),
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
@@ -183,6 +187,15 @@ pub(crate) struct Presentation {
     pending_caret: Option<(FileId, usize, usize)>,
     reveal_caret: Option<FileId>,
     localization: Localization,
+    pending_import: Option<PendingImport>,
+}
+
+struct PendingImport {
+    project: msstudio::projects::ProjectId,
+    root: ServerRootId,
+    target: Option<PathBuf>,
+    sources: Vec<PathBuf>,
+    conflicts: msstudio::projects::ImportConflicts,
 }
 
 #[cfg(test)]
@@ -212,6 +225,7 @@ impl Presentation {
             pending_caret: None,
             reveal_caret: None,
             localization,
+            pending_import: None,
         }
     }
     #[cfg(test)]
@@ -639,6 +653,8 @@ impl Presentation {
                 self.workspace.toggle_folder(folder);
                 true
             }
+            Action::ImportDropped(_) => return Effect::None, // Пути передаёт адаптер нативного ввода.
+            Action::ResolveImport(resolution) => return self.resolve_import(resolution),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {

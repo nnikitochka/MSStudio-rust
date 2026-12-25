@@ -265,6 +265,14 @@ impl Studio {
             scroll = scroll.scroll_offset(offset);
         }
         let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
+        let mut drop_target = None;
+        let mut drop_hovered = false;
+        let external_drop = ui.input(|input| {
+            !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty()
+        });
+        let drop_position = self
+            .file_drop_position
+            .or_else(|| ui.input(|input| input.pointer.latest_pos()));
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное
@@ -301,10 +309,35 @@ impl Studio {
                 .with_max_y(origin + padding + end as f32 * height);
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
-                    self.tree_row(ui, body, row, panel.active, actions);
+                    let (_, row_bounds) = self.tree_row(ui, body, row, panel.active, actions);
+                    if external_drop
+                        && drop_position.is_some_and(|position| row_bounds.contains(position))
+                    {
+                        drop_target = match row.item {
+                            TreeItem::Folder { .. } => match row.id {
+                                TreeId::Folder(folder) => Some(folder),
+                                TreeId::File(_) => row.parent,
+                            },
+                            TreeItem::File(_) => row.parent,
+                        };
+                        drop_hovered = true;
+                    }
                 }
             });
         });
+        if drop_hovered && drop_target.is_some() {
+            ui.painter().rect_stroke(
+                body,
+                metrics::TREE_SELECTION_RADIUS,
+                eframe::egui::Stroke::new(1., color(self.palette.selection)),
+                eframe::egui::StrokeKind::Inside,
+            );
+        }
+        if ui.input(|input| !input.raw.dropped_files.is_empty())
+            && drop_position.is_some_and(|position| body.contains(position))
+        {
+            actions.push(Action::ImportDropped(drop_target));
+        }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if enabled
             && let Some(root) = panel.root
@@ -323,7 +356,7 @@ impl Studio {
         model: &ProjectRow,
         active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> (bool, Rect) {
         let label = model.label.as_ref();
         let galley = layout_label(
             ui.painter(),
@@ -365,6 +398,7 @@ impl Studio {
         let response = interactive(ui, ("tree-row", model.id), select_rect, label);
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
+        let drop_hovered = hovered && ui.input(|input| !input.raw.hovered_files.is_empty());
         if model.selected || hovered {
             ui.painter().rect_filled(
                 geometry.selection,
@@ -375,6 +409,8 @@ impl Studio {
                     } else {
                         self.palette.inactive_selection
                     }
+                } else if drop_hovered {
+                    self.palette.selection
                 } else {
                     self.palette.row_hover
                 }),
@@ -418,6 +454,7 @@ impl Studio {
                 ui.close();
             }
         });
+        (hovered, row)
     }
 }
 
@@ -463,6 +500,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
@@ -551,6 +589,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
@@ -666,6 +705,7 @@ mod tests {
                     depth: 0,
                     item: TreeItem::File(FileKind::Text),
                     selected: false,
+                    parent: None,
                     select_action: Action::Unavailable,
                     activate_action: Action::Unavailable,
                     disclosure_action: None,

@@ -142,6 +142,18 @@ impl PreviewText {
         current: Range<usize>,
         shrink: bool,
     ) -> Option<Range<usize>> {
+        self.selection_step_with_mode(anchor, current, shrink, self.highlight_analysis().is_none())
+    }
+
+    /// Собственный редактор знает формат и при ожидающей подсветке.
+    /// Структурные узлы всё равно доступны только из актуального анализа.
+    pub(in crate::workspace) fn selection_step_with_mode(
+        &self,
+        anchor: usize,
+        current: Range<usize>,
+        shrink: bool,
+        plain: bool,
+    ) -> Option<Range<usize>> {
         let source = &*self.text;
         if source.is_empty() || shrink && current.is_empty() {
             return None;
@@ -214,7 +226,6 @@ impl PreviewText {
                 .filter(|range| range.start < base.end)
                 .map_or(base.end, |range| range.start);
             if from <= probe && probe <= to && source.get(from..to).is_some() {
-                let plain = self.highlight_analysis().is_none();
                 consider(around(source, probe, from..to, |c| {
                     word_char(c) || plain && c == '\''
                 }));
