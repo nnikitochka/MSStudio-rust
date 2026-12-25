@@ -179,6 +179,7 @@ pub(crate) enum Action {
     OpenMaterials(ServerRootId),
     OpenRunSettings(ServerRootId),
     SearchLogs,
+    MeasureLogDurations(u64, [usize; msstudio::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
     OpenLog(u64, usize),
     ActivateLog(u64),
@@ -846,6 +847,9 @@ impl Presentation {
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::SearchLogs => return self.refresh_logs_search(),
+            Action::MeasureLogDurations(generation, rows, count) => {
+                return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);
+            }
             Action::SelectLog(generation, row) => return self.select_log(generation, row, false),
             Action::OpenLog(generation, row) => return self.select_log(generation, row, true),
             Action::ActivateLog(id) => self.activate_log(id),

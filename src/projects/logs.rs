@@ -16,8 +16,11 @@ use crate::project_files::safe_open;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::fs;
 
+mod duration;
+mod duration_cache;
 mod search;
 pub use super::directory_watch::WatchScope as LogScope;
+pub use duration::{DURATION_BATCH, LogDurationResult};
 pub use search::{LogHit, LogSearchResult, MAX_QUERY_CHARS};
 
 pub const MAX_LOGS: usize = 4096;
@@ -25,7 +28,7 @@ const MAX_ENTRIES: usize = 32768;
 pub const LOG_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct LogIdentity(FileStamp);
 
 #[derive(Clone, Debug, Eq, PartialEq)]

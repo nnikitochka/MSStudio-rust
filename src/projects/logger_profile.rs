@@ -24,7 +24,7 @@ pub enum Severity {
 }
 
 impl Severity {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         [
             ("TRACE", Self::Trace),
             ("FINEST", Self::Trace),
