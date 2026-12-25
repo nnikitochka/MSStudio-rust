@@ -62,6 +62,13 @@ impl TerminalPalette {
         }
     }
 
+    /// Resolve a stored ANSI index for read-only textual display, using the
+    /// same role-aware palette as the PTY (without any session OSC overrides).
+    pub fn ansi_color(&self, index: u8, background: bool) -> [u8; 3] {
+        let color = self.indexed(usize::from(index), background);
+        [color.r, color.g, color.b]
+    }
+
     fn indexed(&self, n: usize, background: bool) -> Rgb {
         match n {
             0..=15 => {

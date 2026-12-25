@@ -13,6 +13,8 @@ eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "d
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
 regex = "=1.13.2"
+# Только буквальные JAR-конфиги логгеров; DTD запрещён.
+roxmltree = "=0.21.3"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 saphyr = { version = "=0.4.1", default-features = false }
 saphyr-parser = "=0.4.1"

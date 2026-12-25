@@ -1,0 +1,7 @@
+# Цветовой parser хранимого текста — 26.12.2026
+
+Локальная ветка `feature/logs-colors`, база `e59c53b`. [Подтверждённые форматы, официальные источники и ограничения](../design/text-colors.md). Независимые от GUI данные; не изменяли ветку/код UI логов, работавшие параллельно.
+
+Проверен **точный доменный код** в автономном временном crate на тех же файлах (только std): `rustc --edition 2024 --test -D warnings`, **9/9 tests**, `clippy-driver --edition 2024 --test -D warnings --emit=metadata` и standalone rustfmt; `git diff --check` чист. Все локально на nn-ws, без запуска общего Cargo. Сценарии: обычный Unicode/URL/хэши/неизвестные теги и borrowed path; legacy 16+HEX и case aliases, повторный HEX, CMI static 3/6, Iridium SOLID; ANSI SGR 16/256/RGB, colon forms, resets, malformed и OSC/DCS inert; MiniMessage nested controls, escapes, false/reset, static gradient/rainbow/transition Unicode и nested colors; предел ranges/depth, 300 детерминированных смешанных hostile UTF-8 входов без raw escape/control (кроме LF/CR/TAB) в видимом тексте, независимые snapshots. Синтетические строки, реальные логи не трогали.
+
+Интеграционный код отображения, итоговые `cargo fmt/test/clippy/build` и нативный экран логов будут проверены на совмещённой ветке с live logs/Find и уровневой подсветкой. Этот отчёт **не** утверждает готовность нативной UI и полного Adventure/CMI/Iridium API; динамические компоненты и межстраничное восстановление стека вне этой задачи.

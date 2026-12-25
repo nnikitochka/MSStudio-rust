@@ -175,6 +175,13 @@ pub(in crate::ui) fn takes_escape(
     context: &Context,
     editor: &crate::presentation::EditorModel,
 ) -> bool {
+    if let Some(log) = editor.log.as_ref().filter(|log| log.active) {
+        return editor.active
+            && context.data_mut(|data| {
+                data.get_temp::<State>(state_id(log_widget(log.id)))
+                    .is_some_and(|state| state.mode.is_some())
+            });
+    }
     let Some(document) = &editor.document else {
         return false;
     };
@@ -213,7 +220,7 @@ fn initial_caret(doc: &EditorDocument) -> (usize, Option<&str>) {
     )
 }
 
-fn open_shortcut(ui: &Ui) -> Option<Mode> {
+fn open_shortcut(ui: &Ui, replace_shortcut: bool) -> Option<Mode> {
     let mut mode = None;
     ui.input_mut(|input| {
         input.events.retain(|event| {
@@ -230,7 +237,7 @@ fn open_shortcut(ui: &Ui) -> Option<Mode> {
             {
                 mode = match key {
                     KeyboardKey::F => Some(Mode::Find),
-                    KeyboardKey::R => Some(Mode::Replace),
+                    KeyboardKey::R if replace_shortcut => Some(Mode::Replace),
                     _ => return true,
                 };
                 false
@@ -389,20 +396,63 @@ pub(super) fn render(
     theme: &Palette,
 ) -> (Rect, EditorFind) {
     let widget = widget_id(doc.epoch, doc.id, doc.generation);
+    let target = FindTarget {
+        widget,
+        source: &doc.document.text,
+        editor_active,
+        editable: doc.editable,
+        replace_shortcut: true,
+        buffer: doc.editor_buffer.is_some(),
+        composing_document: super::surface::composition_active(ui.ctx(), widget),
+        body_has_pointer: super::surface::pointer_captured(ui.ctx(), doc),
+        seed: None,
+    };
+    render_target(ui, body, target, || initial_caret(doc), language, theme)
+}
+
+struct FindTarget<'a> {
+    widget: Id,
+    source: &'a TextSource,
+    editor_active: bool,
+    editable: bool,
+    replace_shortcut: bool,
+    buffer: bool,
+    composing_document: bool,
+    body_has_pointer: bool,
+    seed: Option<&'a str>,
+}
+
+fn render_target<'a>(
+    ui: &mut Ui,
+    body: Rect,
+    target: FindTarget<'a>,
+    initial: impl Fn() -> (usize, Option<&'a str>),
+    language: Localization,
+    theme: &Palette,
+) -> (Rect, EditorFind) {
+    let FindTarget {
+        widget,
+        source,
+        editor_active,
+        editable,
+        replace_shortcut,
+        buffer,
+        composing_document,
+        body_has_pointer,
+        seed,
+    } = target;
     let id = state_id(widget);
     let enabled = ui.is_enabled()
         && editor_active
         && !eframe::egui::Popup::is_any_open(ui.ctx())
-        && (doc.editor_buffer.is_none()
+        && (!buffer
             || ui.input(|input| input.focused && input.viewport().visible() != Some(false)));
     let mut state = ui
         .ctx()
         .data_mut(|data| data.get_temp::<State>(id))
         .unwrap_or_default();
-    let composing_document = super::surface::composition_active(ui.ctx(), widget);
-    let body_has_pointer = super::surface::pointer_captured(ui.ctx(), doc);
     let open = if enabled && !composing_document && !body_has_pointer {
-        open_shortcut(ui)
+        open_shortcut(ui, replace_shortcut)
     } else {
         None
     };
@@ -412,17 +462,18 @@ pub(super) fn render(
 
     // Не вычисляем координаты каретки, пока запрос и снимок неизменны.
     let mut caret = None;
-    if !doc.editable && state.mode == Some(Mode::Replace) {
+    if !editable && state.mode == Some(Mode::Replace) {
         state.mode = Some(Mode::Find);
     }
     if let Some(mode) = open {
-        state.mode = Some(if mode == Mode::Replace && !doc.editable {
+        state.mode = Some(if mode == Mode::Replace && !editable {
             Mode::Find
         } else {
             mode
         });
-        let (byte, selected) = initial_caret(doc);
+        let (byte, selected) = initial();
         caret = Some(byte);
+        let selected = selected.or_else(|| state.query.is_empty().then_some(seed).flatten());
         if let Some(selected) = selected {
             state.query = if !selected.contains(['\n', '\r'])
                 && selected.chars().nth(QUERY_LIMIT).is_none()
@@ -436,15 +487,15 @@ pub(super) fn render(
     }
     let needs_refresh = |state: &State| {
         !state.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.source.matches(&doc.document.text)
+            snapshot.source.matches(source)
                 && snapshot.query == state.query
                 && snapshot.options == state.options
         })
     };
     let advancing = enabled && state.resume.is_some() && needs_refresh(&state);
     if needs_refresh(&state) {
-        let byte = *caret.get_or_insert_with(|| initial_caret(doc).0);
-        state.refresh(&doc.document.text, byte);
+        let byte = *caret.get_or_insert_with(|| initial().0);
+        state.refresh(source, byte);
     }
 
     if let Some(byte) = caret
@@ -459,7 +510,7 @@ pub(super) fn render(
         ui.memory_mut(|mem| mem.request_focus(query_id));
         selection(ui, query_id, &state.query);
     }
-    let body_captured = body_has_pointer || (doc.editor_buffer.is_some() && composing_document);
+    let body_captured = body_has_pointer || (buffer && composing_document);
     let composing =
         enabled && !body_captured && observe_ime(ui, [query_id, replace_id], &mut state);
     let previous_field = bar::focused(ui.ctx(), widget);
@@ -486,7 +537,7 @@ pub(super) fn render(
                 widget,
                 language,
                 theme,
-                editable: doc.editable,
+                editable,
                 composing,
             },
         )
@@ -502,7 +553,7 @@ pub(super) fn render(
     if !enabled || body_captured {
         buttons = Intent::default();
     } else {
-        if buttons.toggle_mode && doc.editable && !composing {
+        if buttons.toggle_mode && editable && !composing {
             state.mode = Some(if state.mode == Some(Mode::Replace) {
                 Mode::Find
             } else {
@@ -559,8 +610,8 @@ pub(super) fn render(
     }
     let changed = needs_refresh(&state);
     if changed {
-        let byte = *caret.get_or_insert_with(|| initial_caret(doc).0);
-        state.refresh(&doc.document.text, byte);
+        let byte = *caret.get_or_insert_with(|| initial().0);
+        state.refresh(source, byte);
     }
     let step = keyboard.move_back.or(buttons.move_back);
     if let Some(back) = step {
@@ -573,13 +624,13 @@ pub(super) fn render(
     let mut rejected = false;
     if !composing
         && enabled
-        && doc.editable
+        && editable
         && state.mode == Some(Mode::Replace)
         && let Some(all) = keyboard.replace.or(buttons.replace)
         && let Some(snapshot) = &state.snapshot
     {
         edit = snapshot.matches.replacement(
-            &doc.document.text,
+            source,
             state.current,
             all,
             before_input.as_deref().unwrap_or(&state.replacement),
@@ -588,7 +639,7 @@ pub(super) fn render(
         rejected = edit.is_none() && state.current.is_some() && (!all || !snapshot.matches.limited);
         if edit
             .as_ref()
-            .is_some_and(|edit| doc.document.text[edit.range.clone()] == edit.text)
+            .is_some_and(|edit| source[edit.range.clone()] == edit.text)
         {
             edit = None;
             state.step(false);
@@ -611,4 +662,115 @@ pub(super) fn render(
         }
     }
     (body.with_min_y(bar.bottom()), frame)
+}
+
+fn log_widget(id: u64) -> Id {
+    Id::unique(("log-viewer-find", id))
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct LogMarks {
+    matches: Arc<Matches>,
+    current: Option<usize>,
+}
+impl LogMarks {
+    pub fn ranges(&self) -> &[Range<usize>] {
+        &self.matches.ranges
+    }
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.matches, &other.matches) && self.current == other.current
+    }
+}
+
+pub(in crate::ui) struct LogFindFrame {
+    pub marks: Option<LogMarks>,
+    pub jump: Option<Range<usize>>,
+}
+
+/// Same Find bar, keyboard model and match engine; no replacement mode,
+/// no EditorBatch or mutable configuration identity for log pages.
+pub(in crate::ui) struct LogFindTarget<'a> {
+    pub id: u64,
+    pub text: &'a Arc<str>,
+    pub editor_active: bool,
+    pub seed: Option<&'a str>,
+}
+pub(in crate::ui) fn render_log(
+    ui: &mut Ui,
+    body: Rect,
+    input: LogFindTarget<'_>,
+    language: Localization,
+    theme: &Palette,
+) -> (Rect, LogFindFrame) {
+    let LogFindTarget {
+        id,
+        text,
+        editor_active,
+        seed,
+    } = input;
+    let source = TextSource::Static(text.clone());
+    let widget = log_widget(id);
+    ui.interact(
+        body,
+        widget,
+        eframe::egui::Sense::focusable_noninteractive(),
+    );
+    let editor_active =
+        editor_active && ui.input(|i| i.focused && i.viewport().visible() != Some(false));
+    if !editor_active && let Some(field) = bar::focused(ui.ctx(), widget) {
+        ui.memory_mut(|mem| mem.surrender_focus(field));
+    }
+    let target = FindTarget {
+        widget,
+        source: &source,
+        editor_active,
+        editable: false,
+        replace_shortcut: false,
+        buffer: false,
+        composing_document: false,
+        body_has_pointer: false,
+        seed,
+    };
+    let (body, frame) = if editor_active {
+        render_target(ui, body, target, || (0, None), language, theme)
+    } else {
+        ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
+            render_target(ui, body, target, || (0, None), language, theme)
+        })
+        .inner
+    };
+    debug_assert!(frame.edit.is_none());
+    let marks = frame
+        .snapshot
+        .filter(|snapshot| snapshot.source.matches(&source))
+        .map(|snapshot| LogMarks {
+            matches: snapshot.matches,
+            current: frame.current,
+        });
+    (
+        body,
+        LogFindFrame {
+            marks,
+            jump: frame.jump,
+        },
+    )
+}
+pub(in crate::ui) fn retain_log_viewer(context: &Context, id: Option<u64>) {
+    let key = Id::unique("log-viewer-find-owner");
+    context.data_mut(|data| {
+        let old = data.get_temp::<u64>(key);
+        if old != id {
+            if let Some(old) = old {
+                release(data, log_widget(old));
+            }
+            if let Some(id) = id {
+                data.insert_temp(key, id);
+            } else {
+                data.remove::<u64>(key);
+            }
+        }
+    });
 }

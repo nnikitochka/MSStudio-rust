@@ -170,7 +170,7 @@ impl Presentation {
         if !self.file_keyboard_focus() {
             return actions;
         }
-        if let Some(target) = self.workspace.selected_node() {
+        if let Some(target) = self.focused_tree_node() {
             if absolute && self.tree_path_available(target) {
                 actions.push(match target {
                     TreeId::File(file) => Action::CopyFilePath(file, FilePathKind::Absolute),

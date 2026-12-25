@@ -15,8 +15,8 @@ use msstudio::projects::{
 
 use crate::{
     presentation::{
-        ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation, LogRequest,
-        LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
+        DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation,
+        LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -33,6 +33,8 @@ pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
     log_pending: Option<(u64, Receiver<LogResult>)>,
+    log_watcher: Option<msstudio::projects::LogWatcher>,
+    watch_scope: Option<msstudio::projects::LogScope>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -46,6 +48,8 @@ impl ProjectIo {
             repository,
             pending: None,
             log_pending: None,
+            log_watcher: None,
+            watch_scope: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
@@ -89,6 +93,33 @@ impl ProjectIo {
         }
     }
 
+    pub(crate) fn poll_log_watch(
+        &mut self,
+        context: &Context,
+        scope: Option<msstudio::projects::LogScope>,
+    ) -> Option<msstudio::projects::WatchEvent> {
+        use msstudio::projects::{LogWatcher, WatchEvent};
+        if self.watch_scope != scope {
+            self.watch_scope = scope.clone();
+            if scope.is_some() && self.log_watcher.is_none() {
+                let wake = context.clone();
+                match LogWatcher::new(move || wake.request_repaint()) {
+                    Ok(watcher) => self.log_watcher = Some(watcher),
+                    Err(_) => {
+                        return scope.map(|scope| WatchEvent {
+                            scope,
+                            available: false,
+                        });
+                    }
+                }
+            }
+            if let Some(watcher) = &mut self.log_watcher {
+                watcher.sync(scope);
+            }
+        }
+        self.log_watcher.as_ref().and_then(LogWatcher::take)
+    }
+
     pub(crate) fn logs_pending(&self) -> bool {
         self.log_pending.is_some()
     }
@@ -102,7 +133,7 @@ impl ProjectIo {
         if std::thread::Builder::new()
             .name("msstudio-logs-io".into())
             .spawn(move || {
-                use msstudio::projects::{LogError, LogsRepository};
+                use msstudio::projects::{LogError, LoggerProfile, LogsRepository};
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let projects = projects.map_err(LogError::Project)?;
                     let repository = LogsRepository::new(&projects);
@@ -112,14 +143,62 @@ impl ProjectIo {
                             .map(LogResult::List),
                         LogOperation::Open {
                             scope,
-                            entry,
+                            relative,
                             previous,
+                            profile,
+                            hit,
+                        } => {
+                            let (handle, page) = repository.open_hit(
+                                scope,
+                                relative,
+                                previous,
+                                hit.as_deref(),
+                                &request.cancel,
+                            )?;
+                            let profile = if let Some(profile) = profile
+                                && profile.is_current(handle.scope())
+                            {
+                                profile
+                            } else {
+                                std::sync::Arc::new(LoggerProfile::load(
+                                    &projects,
+                                    handle.scope(),
+                                    &request.cancel,
+                                )?)
+                            };
+                            Ok(LogResult::Open(handle, DisplayLogPage::new(page, profile)))
+                        }
+                        LogOperation::Search {
+                            scope,
+                            listing,
+                            query,
                         } => repository
-                            .open(scope, entry.relative, previous, &request.cancel)
-                            .map(|(handle, page)| LogResult::Open(handle, page)),
-                        LogOperation::Page { handle, offset } => repository
-                            .page(&handle, offset, &request.cancel)
-                            .map(LogResult::Page),
+                            .search(&scope, &listing, query, &request.cancel)
+                            .map(LogResult::Search),
+                        LogOperation::Page {
+                            handle,
+                            profile,
+                            offset,
+                            preceding,
+                        } => {
+                            let page = if preceding {
+                                repository.previous_page(&handle, offset, &request.cancel)
+                            } else {
+                                repository.page(&handle, offset, &request.cancel)
+                            }?;
+                            // A positive or negatively resolved profile shares
+                            // the same typed scope and cheap candidate stamps.
+                            let profile = if profile.is_current(handle.scope()) {
+                                profile
+                            } else {
+                                std::sync::Arc::new(LoggerProfile::load(
+                                    &projects,
+                                    handle.scope(),
+                                    &request.cancel,
+                                )?)
+                            };
+                            Ok(LogResult::Page(DisplayLogPage::new(page, profile)))
+                        }
                     }
                 }))
                 .unwrap_or(Err(LogError::Invalid))
@@ -1526,6 +1605,109 @@ mod tests {
         }
         complete(&mut state, &repo, list);
         check_list(&state);
+    }
+
+    #[test]
+    fn plugins_panel_groups_actual_folders_metadata_and_names_and_switches_roots() {
+        use crate::presentation::{PanelId, PluginRow};
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        for folder in ["ALPHA", "z-data", "b-unknown"] {
+            fs::create_dir_all(game.join("plugins").join(folder)).unwrap();
+        }
+        fs::write(game.join("plugins/ALPHA/config.yml"), "value: yes").unwrap();
+        fs::write(game.join("plugins/loose.yml"), "not a folder").unwrap();
+        fs::create_dir_all(game.join("not-plugin")).unwrap();
+        fs::create_dir_all(proxy.join("plugins/proxy-only")).unwrap();
+        for (jar, name, version) in [
+            ("unrelated.jar", "Alpha", "1.0"),
+            ("renamed.jar", "NoFolder", "2"),
+        ] {
+            let mut zip = ZipWriter::new(File::create(game.join("plugins").join(jar)).unwrap());
+            for descriptor in ["plugin.yml", "paper-plugin.yml"] {
+                zip.start_file(descriptor, SimpleFileOptions::default())
+                    .unwrap();
+                write!(
+                    zip,
+                    "name: {name}\nversion: '{version}'\nmain: demo.Plugin\n"
+                )
+                .unwrap();
+            }
+            drop(zip.finish().unwrap());
+        }
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("Test").unwrap().id();
+        let first = repo.add_root(&id, "game", &game).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let summarize = |state: &Presentation| {
+            let model = state.model();
+            assert!(model.project.is_none());
+            model
+                .plugins
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| match row {
+                    PluginRow::Tree { row, version } => format!(
+                        "{}:{}:{}",
+                        row.depth,
+                        row.label,
+                        version.as_deref().unwrap_or("")
+                    ),
+                    PluginRow::Separator => "---".to_owned(),
+                    PluginRow::Name(name) => format!("plugin:{name}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summarize(&state),
+            [
+                "0:ALPHA:1.0",
+                "---",
+                "0:b-unknown:",
+                "0:z-data:",
+                "---",
+                "plugin:NoFolder"
+            ]
+        );
+        let panel = state.model().plugins.unwrap();
+        let PluginRow::Tree { row, .. } = &panel.rows[0] else {
+            panic!("expected folder")
+        };
+        let disclosure = row.disclosure_action.unwrap();
+        action(&mut state, &repo, disclosure);
+        assert_eq!(summarize(&state)[1], "1:config.yml:");
+        let panel = state.model().plugins.unwrap();
+        let PluginRow::Tree { row, .. } = &panel.rows[1] else {
+            panic!("expected file")
+        };
+        let select = row.select_action;
+        let open = row.activate_action;
+        action(&mut state, &repo, select);
+        action(&mut state, &repo, open);
+        assert!(
+            state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .any(|tab| tab.name.as_ref() == "config.yml")
+        );
+        action(&mut state, &repo, Action::SelectRoot(second));
+        assert_eq!(summarize(&state), ["0:proxy-only:"]);
+        // Команда, выпущенная старой панелью, не открывает файл другой сборки.
+        assert_eq!(state.dispatch(open), Effect::None);
+        action(&mut state, &repo, Action::SelectRoot(first));
+        assert_eq!(summarize(&state)[1], "1:config.yml:");
     }
 
     #[cfg(any(target_os = "linux", windows))]

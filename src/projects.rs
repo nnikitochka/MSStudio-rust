@@ -19,6 +19,7 @@ mod file_copy;
 mod file_entry;
 mod images;
 mod import;
+mod logger_profile;
 mod logs;
 mod materials;
 mod movement;
@@ -42,7 +43,13 @@ pub use deletion::{
 };
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use import::{ImportConflicts, ImportMode};
-pub use logs::{LogEntry, LogError, LogListing, LogPage, LogScope, LogsRepository, OpenLog};
+pub use logger_profile::{
+    LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,
+};
+pub use logs::{
+    LOG_PAGE_BYTES, LogEntry, LogError, LogHit, LogIdentity, LogListing, LogPage, LogScope,
+    LogSearchResult, LogWatcher, LogsRepository, MAX_QUERY_CHARS, OpenLog, WatchEvent,
+};
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use naming::{

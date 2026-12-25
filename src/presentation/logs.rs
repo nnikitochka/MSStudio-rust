@@ -1,72 +1,169 @@
-//! Модель списка и единственной read-only вкладки логов, независимая от egui.
-use msstudio::projects::{LogEntry, LogError, LogListing, LogPage, LogScope, OpenLog};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
+//! Scoped, event-driven Logs list and bounded read-only viewer.
 use super::{Effect, FocusTarget, PanelId, Presentation};
 use crate::localization::Key;
+use msstudio::projects::{
+    LogEntry, LogError, LogHit, LogListing, LogScope, LogSearchResult, LoggerProfile,
+    MAX_QUERY_CHARS, OpenLog, WatchEvent,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+mod display;
+pub(crate) use display::DisplayLogPage;
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 pub(crate) enum LogOperation {
     List(LogScope),
+    Search {
+        scope: LogScope,
+        listing: Arc<LogListing>,
+        query: Arc<str>,
+    },
     Open {
         scope: LogScope,
-        entry: LogEntry,
+        relative: std::path::PathBuf,
         previous: Option<Arc<OpenLog>>,
+        profile: Option<Arc<LoggerProfile>>,
+        hit: Option<Box<LogHit>>,
     },
     Page {
         handle: Arc<OpenLog>,
+        profile: Arc<LoggerProfile>,
         offset: u64,
+        preceding: bool,
     },
 }
-
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    List,
+    Search,
+    Open,
+    Page,
+}
+impl LogOperation {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::List(_) => Kind::List,
+            Self::Search { .. } => Kind::Search,
+            Self::Open { .. } => Kind::Open,
+            Self::Page { .. } => Kind::Page,
+        }
+    }
+}
 #[derive(Debug)]
 pub(crate) struct LogRequest {
     pub serial: u64,
     pub cancel: Arc<AtomicBool>,
     pub operation: LogOperation,
 }
-
 pub(crate) enum LogResult {
     List(LogListing),
-    Open(Arc<OpenLog>, LogPage),
-    Page(LogPage),
+    Search(LogSearchResult),
+    Open(Arc<OpenLog>, DisplayLogPage),
+    Page(DisplayLogPage),
     Failed(LogError),
+}
+pub(crate) struct LogQueryEdit {
+    pub scope_generation: u64,
+    pub text: String,
 }
 
 #[derive(Clone)]
 pub(crate) struct LogsModel {
     pub generation: u64,
+    pub scope_generation: u64,
     pub listing: Option<Arc<LogListing>>,
     pub selected: Option<usize>,
+    pub query: Arc<str>,
+    pub content: Option<Arc<LogSearchResult>>,
+    pub search_pending: bool,
+    pub search_stale: bool,
+    pub search_error: bool,
     pub busy: bool,
     pub notice: Option<Key>,
+    pub watch_available: Option<bool>,
     pub active: bool,
     pub has_scope: bool,
 }
-
+impl LogsModel {
+    pub fn hit(&self, row: usize) -> Option<&LogHit> {
+        let entry = self.listing.as_ref()?.rows.get(row)?;
+        self.content
+            .as_ref()?
+            .hits
+            .binary_search_by(|h| h.relative().cmp(&entry.relative))
+            .ok()
+            .and_then(|index| self.content.as_ref()?.hits.get(index))
+            .filter(|h| h.matches_entry(entry))
+    }
+    pub fn name_rows(&self, query: &str) -> Vec<usize> {
+        let Some(listing) = &self.listing else {
+            return Vec::new();
+        };
+        let lower = query.to_lowercase();
+        listing
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| lower.is_empty() || row.name.to_lowercase().contains(&lower))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        let Some(listing) = &self.listing else {
+            return Vec::new();
+        };
+        if self.query.is_empty() {
+            return (0..listing.rows.len()).collect();
+        }
+        let lower = self.query.to_lowercase();
+        let mut names = Vec::new();
+        let mut contents = Vec::new();
+        // Name hits first; each group preserves list order.
+        for (i, row) in listing.rows.iter().enumerate() {
+            if row.name.to_lowercase().contains(&lower) {
+                names.push(i);
+            } else if self.hit(i).is_some() {
+                contents.push(i);
+            }
+        }
+        names.extend(contents);
+        names
+    }
+}
 #[derive(Clone)]
 pub(crate) struct LogViewerModel {
     pub id: u64,
     pub name: Arc<str>,
     pub active: bool,
-    pub page: Option<LogPage>,
+    pub page: Option<DisplayLogPage>,
     pub can_previous: bool,
     pub busy: bool,
     pub notice: Option<Key>,
+    pub seed_query: Option<Arc<str>>,
 }
-
 struct Viewer {
     id: u64,
     name: Arc<str>,
     active: bool,
     handle: Option<Arc<OpenLog>>,
-    page: Option<LogPage>,
+    page: Option<DisplayLogPage>,
     previous: Vec<u64>,
     pending_offset: Option<u64>,
     notice: Option<Key>,
+    seed_query: Option<Arc<str>>,
+}
+struct Pending {
+    serial: u64,
+    cancel: Arc<AtomicBool>,
+    kind: Kind,
 }
 
 #[derive(Default)]
@@ -74,15 +171,25 @@ pub(super) struct LogsState {
     scope: Option<LogScope>,
     shown: bool,
     generation: u64,
+    scope_generation: u64,
     serial: u64,
     selected: Option<usize>,
     listing: Option<Arc<LogListing>>,
     notice: Option<Key>,
     viewer: Option<Viewer>,
+    /// A single current-scope profile survives closing/hiding the viewer.
+    /// Only the worker validates its physical evidence before re-use.
+    profile_cache: Option<Arc<LoggerProfile>>,
     queued: Option<LogRequest>,
-    inflight: Option<(u64, Arc<AtomicBool>)>,
+    inflight: Option<Pending>,
+    list_dirty: bool,
+    watch_available: Option<bool>,
+    query: Arc<str>,
+    content: Option<Arc<LogSearchResult>>,
+    search_due: Option<Instant>,
+    search_stale: bool,
+    search_error: bool,
 }
-
 impl Drop for LogsState {
     fn drop(&mut self) {
         self.cancel();
@@ -91,30 +198,54 @@ impl Drop for LogsState {
 
 impl LogsState {
     fn cancel(&mut self) {
-        if let Some((_, cancel)) = self.inflight.take() {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(pending) = self.inflight.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
         }
         self.queued = None;
     }
+    fn cancel_background(&mut self) {
+        match self.inflight.as_ref().map(|p| p.kind) {
+            Some(Kind::List) => {
+                self.cancel();
+                self.list_dirty = true;
+            }
+            Some(Kind::Search) => {
+                self.cancel();
+                if !self.query.is_empty() {
+                    self.search_due = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
     fn request(&mut self, operation: LogOperation) {
-        self.cancel();
+        debug_assert!(self.inflight.is_none());
         self.serial = self.serial.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.inflight = Some((self.serial, cancel.clone()));
+        self.inflight = Some(Pending {
+            serial: self.serial,
+            cancel: cancel.clone(),
+            kind: operation.kind(),
+        });
         self.queued = Some(LogRequest {
             serial: self.serial,
             cancel,
             operation,
         });
     }
-    fn list(&mut self) {
-        let Some(scope) = self.scope.clone() else {
-            return;
-        };
-        self.notice = None;
+    fn clear_list(&mut self) {
+        self.listing = None;
         self.selected = None;
+        self.notice = None;
+        self.watch_available = None;
+        self.query = "".into();
+        self.content = None;
+        self.search_due = None;
+        self.search_stale = false;
+        self.search_error = false;
+        self.list_dirty = false;
         self.generation = self.generation.wrapping_add(1);
-        self.request(LogOperation::List(scope));
+        self.scope_generation = self.scope_generation.wrapping_add(1);
     }
     fn sync(&mut self, scope: Option<LogScope>, shown: bool) -> bool {
         let changed = self.scope != scope;
@@ -122,27 +253,118 @@ impl LogsState {
         if changed {
             self.cancel();
             self.scope = scope;
-            self.listing = None;
-            self.selected = None;
             self.viewer = None;
-            self.notice = None;
-            self.generation = self.generation.wrapping_add(1);
-        }
-        if shown && (changed || newly_shown) && self.inflight.is_none() {
-            self.list();
-        }
-        // Не продолжаем индексировать скрытую панель. Открытая вкладка
-        // остаётся доступной независимо от видимости списка.
-        if !shown && self.shown && self.viewer.is_none() {
-            self.cancel();
+            self.profile_cache = None;
+            self.clear_list();
+        } else if !shown && self.shown {
+            self.cancel_background();
+            self.clear_list();
         }
         self.shown = shown;
+        if shown && (changed || newly_shown) {
+            self.list_dirty = true;
+        }
+        self.tick(Instant::now());
         changed || newly_shown
     }
+    fn tick(&mut self, now: Instant) {
+        if !self.shown || self.inflight.is_some() {
+            return;
+        }
+        // User-due content search gets priority once a listing exists;
+        // continuous rotations/close-writes may not starve it.
+        if self.search_due.is_some_and(|due| due <= now)
+            && !self.query.is_empty()
+            && let Some(scope) = self.scope.clone()
+            && let Some(listing) = self.listing.clone()
+        {
+            self.search_due = None;
+            self.request(LogOperation::Search {
+                scope,
+                listing,
+                query: self.query.clone(),
+            });
+        } else if self.list_dirty
+            && let Some(scope) = self.scope.clone()
+        {
+            self.list_dirty = false;
+            self.notice = None;
+            self.request(LogOperation::List(scope));
+        }
+    }
+    fn deadline(&self) -> Option<Duration> {
+        (self.shown && self.inflight.is_none() && self.listing.is_some())
+            .then_some(self.search_due)
+            .flatten()
+            .map(|due| due.saturating_duration_since(Instant::now()))
+    }
+    fn query(&mut self, edit: LogQueryEdit) -> bool {
+        if !self.shown || edit.scope_generation != self.scope_generation {
+            return false;
+        }
+        let text: String = edit
+            .text
+            .chars()
+            .take(MAX_QUERY_CHARS)
+            .filter(|c| !matches!(c, '\0' | '\n' | '\r'))
+            .collect();
+        if self.query.as_ref() == text {
+            return false;
+        }
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|p| p.kind == Kind::Search)
+        {
+            self.cancel();
+        }
+        self.query = text.into();
+        self.selected = None;
+        self.content = None;
+        self.search_stale = false;
+        self.search_error = false;
+        self.search_due = (!self.query.is_empty()).then(|| Instant::now() + SEARCH_DEBOUNCE);
+        true
+    }
+    fn search_now(&mut self) -> bool {
+        if !self.shown
+            || self.query.is_empty()
+            || self
+                .inflight
+                .as_ref()
+                .is_some_and(|p| p.kind == Kind::Search)
+        {
+            return false;
+        }
+        self.search_due = Some(Instant::now());
+        self.search_error = false;
+        self.tick(Instant::now());
+        true
+    }
+    fn watch(&mut self, event: WatchEvent) -> bool {
+        if !self.shown || self.scope.as_ref() != Some(&event.scope) {
+            return false;
+        }
+        let changed = self.watch_available != Some(event.available);
+        self.watch_available = Some(event.available);
+        // Initial watcher-ready notification closes race with first listing;
+        // structural bursts coalesce while a viewer page/search is in flight.
+        self.list_dirty = true;
+        self.tick(Instant::now());
+        changed || self.inflight.as_ref().is_some_and(|p| p.kind == Kind::List)
+    }
     fn entry(&self, generation: u64, row: usize) -> Option<&LogEntry> {
-        (generation == self.generation && self.inflight.is_none() && self.shown)
+        (generation == self.generation && self.shown)
             .then(|| self.listing.as_ref()?.rows.get(row))
             .flatten()
+    }
+    fn content_hit(&self, entry: &LogEntry) -> Option<LogHit> {
+        self.content
+            .as_ref()?
+            .hits
+            .iter()
+            .find(|h| h.matches_entry(entry))
+            .cloned()
     }
     fn open(&mut self, generation: u64, row: usize) -> bool {
         let Some(entry) = self.entry(generation, row).cloned() else {
@@ -151,15 +373,24 @@ impl LogsState {
         let Some(scope) = self.scope.clone() else {
             return false;
         };
-        self.selected = Some(row);
-        let previous = self
-            .viewer
+        if self
+            .inflight
             .as_ref()
-            .and_then(|viewer| viewer.handle.clone());
+            .is_some_and(|p| matches!(p.kind, Kind::Open | Kind::Page))
+        {
+            return false;
+        }
+        self.cancel_background();
+        self.selected = Some(row);
+        let hit = self.content_hit(&entry);
+        let seed_query = hit.as_ref().map(|hit| hit.query().clone());
+        let previous = self.viewer.as_ref().and_then(|v| v.handle.clone());
         self.request(LogOperation::Open {
             scope,
-            entry: entry.clone(),
+            relative: entry.relative.clone(),
             previous,
+            profile: self.profile_cache.clone(),
+            hit: hit.map(Box::new),
         });
         self.viewer = Some(Viewer {
             id: self.serial,
@@ -170,13 +401,19 @@ impl LogsState {
             previous: Vec::new(),
             pending_offset: Some(0),
             notice: None,
+            seed_query,
         });
         true
     }
     fn page(&mut self, id: u64, forward: bool) -> bool {
-        if self.inflight.is_some() {
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, Kind::Open | Kind::Page))
+        {
             return false;
         }
+        self.cancel_background();
         let Some(viewer) = &mut self.viewer else {
             return false;
         };
@@ -189,28 +426,75 @@ impl LogsState {
         let Some(page) = &viewer.page else {
             return false;
         };
+        let preceding = !forward && viewer.previous.is_empty() && page.offset > 0;
         let Some(offset) = (if forward {
             page.next
+        } else if preceding {
+            Some(page.offset)
         } else {
             viewer.previous.last().copied()
         }) else {
             return false;
         };
+        let profile = page.profile.clone();
         viewer.pending_offset = Some(offset);
         viewer.notice = None;
-        self.request(LogOperation::Page { handle, offset });
+        self.request(LogOperation::Page {
+            handle,
+            profile,
+            offset,
+            preceding,
+        });
         true
     }
     fn complete(&mut self, serial: u64, result: LogResult) -> bool {
-        if !self.inflight.as_ref().is_some_and(|(id, _)| *id == serial) {
+        let Some(p) = self.inflight.as_ref().filter(|p| p.serial == serial) else {
             return false;
-        }
+        };
+        let kind = p.kind;
         self.inflight = None;
         match result {
-            LogResult::List(listing) => self.listing = Some(Arc::new(listing)),
+            LogResult::List(listing) => {
+                let changed = self.listing.as_ref().is_none_or(|old| {
+                    old.rows != listing.rows
+                        || old.missing != listing.missing
+                        || old.limited != listing.limited
+                });
+                if changed {
+                    let selected = self
+                        .selected
+                        .and_then(|i| self.listing.as_ref()?.rows.get(i))
+                        .map(|row| row.relative.clone());
+                    self.selected = selected
+                        .and_then(|path| listing.rows.iter().position(|row| row.relative == path));
+                    self.generation = self.generation.wrapping_add(1);
+                    if let Some(content) = &self.content {
+                        let hits = content
+                            .hits
+                            .iter()
+                            .filter(|hit| listing.rows.iter().any(|row| hit.matches_entry(row)))
+                            .cloned()
+                            .collect();
+                        self.content = Some(Arc::new(LogSearchResult {
+                            hits,
+                            searched: content.searched,
+                            failed: content.failed,
+                            limited: content.limited,
+                        }));
+                        self.search_stale = !self.query.is_empty();
+                    }
+                    self.listing = Some(Arc::new(listing));
+                }
+            }
+            LogResult::Search(result) => {
+                self.content = Some(Arc::new(result));
+                self.search_stale = false;
+                self.search_error = false;
+            }
             LogResult::Open(handle, page) => {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.handle = Some(handle);
+                    self.profile_cache = Some(page.profile.clone());
                     viewer.page = Some(page);
                     viewer.pending_offset = None;
                 }
@@ -219,8 +503,6 @@ impl LogsState {
                 if let Some(viewer) = &mut self.viewer {
                     if let Some(previous) = &viewer.page {
                         if page.offset > previous.offset {
-                            // Неограниченный plain и архивы с неполными страницами:
-                            // ограничиваем историю обратных переходов отдельно.
                             if viewer.previous.len() == 4096 {
                                 viewer.previous.remove(0);
                             }
@@ -229,20 +511,31 @@ impl LogsState {
                             viewer.previous.pop();
                         }
                     }
+                    self.profile_cache = Some(page.profile.clone());
                     viewer.page = Some(page);
                     viewer.pending_offset = None;
                 }
             }
-            LogResult::Failed(error) => {
-                if let Some(viewer) = &mut self.viewer
-                    && viewer.pending_offset.take().is_some()
-                {
-                    viewer.notice = Some(error_key(error));
-                } else {
-                    self.notice = Some(error_key(error));
+            LogResult::Failed(error) => match kind {
+                Kind::Search => self.search_error = true,
+                Kind::Open | Kind::Page => {
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.pending_offset = None;
+                        viewer.notice = Some(error_key(error));
+                    }
                 }
-            }
+                Kind::List => {
+                    self.notice = Some(error_key(error));
+                    self.listing = None;
+                    self.selected = None;
+                    self.generation = self.generation.wrapping_add(1);
+                    self.content = None;
+                    self.search_due = None;
+                    self.search_error = !self.query.is_empty();
+                }
+            },
         }
+        self.tick(Instant::now());
         true
     }
     pub(super) fn active(&self) -> bool {
@@ -264,12 +557,21 @@ impl LogsState {
         self.viewer.take().is_some()
     }
     pub(super) fn model(&self, active: bool) -> LogsModel {
+        let pending = self.inflight.as_ref().map(|p| p.kind);
         LogsModel {
             generation: self.generation,
+            scope_generation: self.scope_generation,
             listing: self.listing.clone(),
             selected: self.selected,
-            busy: self.inflight.is_some(),
+            query: self.query.clone(),
+            content: self.content.clone(),
+            search_pending: self.search_due.is_some() || pending == Some(Kind::Search),
+            search_stale: self.search_stale,
+            search_error: self.search_error,
+            busy: matches!(pending, Some(Kind::Open | Kind::Page))
+                || (self.listing.is_none() && pending == Some(Kind::List)),
             notice: self.notice,
+            watch_available: self.watch_available,
             active,
             has_scope: self.scope.is_some(),
         }
@@ -284,13 +586,14 @@ impl LogsState {
             } else {
                 None
             },
-            can_previous: !viewer.previous.is_empty(),
+            can_previous: !viewer.previous.is_empty()
+                || viewer.page.as_ref().is_some_and(|p| p.offset > 0),
             busy: viewer.pending_offset.is_some(),
             notice: viewer.notice,
+            seed_query: viewer.seed_query.clone(),
         })
     }
 }
-
 fn error_key(error: LogError) -> Key {
     match error {
         LogError::Changed => Key::LogsChanged,
@@ -299,7 +602,6 @@ fn error_key(error: LogError) -> Key {
         _ => Key::LogsError,
     }
 }
-
 impl Presentation {
     fn log_scope(&self) -> Option<LogScope> {
         let project = self.workspace.project_id()?;
@@ -311,16 +613,30 @@ impl Presentation {
     }
     pub(crate) fn sync_logs(&mut self) -> bool {
         let shown = self.panel_visible(PanelId::Logs);
-        // No root/path clone, retained listing or IO for a closed tool with
-        // no open viewer. The normal editor retains its former idle cost.
-        if !shown && self.logs.viewer.is_none() {
+        if !shown && self.logs.viewer.is_none() && self.logs.profile_cache.is_none() {
             return self.logs.sync(None, false);
         }
         let scope = self.log_scope();
         self.logs.sync(scope, shown)
     }
-
+    pub(crate) fn logs_watch_scope(&self) -> Option<LogScope> {
+        self.panel_visible(PanelId::Logs)
+            .then(|| self.logs.scope.clone())
+            .flatten()
+    }
+    pub(crate) fn logs_watch_event(&mut self, event: WatchEvent) -> bool {
+        self.sync_logs();
+        self.logs.watch(event)
+    }
+    pub(crate) fn logs_search_deadline(&self) -> Option<Duration> {
+        self.logs.deadline()
+    }
+    pub(crate) fn edit_log_query(&mut self, edit: LogQueryEdit) -> bool {
+        self.sync_logs();
+        self.logs.query(edit)
+    }
     pub(crate) fn take_log_request(&mut self) -> Option<LogRequest> {
+        self.logs.tick(Instant::now());
         self.logs.queued.take()
     }
     pub(crate) fn complete_log(&mut self, serial: u64, result: LogResult) -> bool {
@@ -330,13 +646,9 @@ impl Presentation {
     pub(crate) fn log_active(&self) -> bool {
         self.logs.active()
     }
-    pub(super) fn refresh_logs(&mut self) -> Effect {
+    pub(super) fn refresh_logs_search(&mut self) -> Effect {
         self.sync_logs();
-        if self.panel_visible(PanelId::Logs)
-            && self.logs.scope.is_some()
-            && self.logs.inflight.is_none()
-        {
-            self.logs.list();
+        if self.logs.search_now() {
             Effect::Changed
         } else {
             Effect::None
@@ -393,6 +705,97 @@ mod tests {
     use std::{fs, time::SystemTime};
 
     #[test]
+    fn due_search_is_not_starved_and_live_listing_keeps_query_and_selection() {
+        let path =
+            std::env::temp_dir().join(format!("msstudio-logs-live-model-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let root = path.join("server");
+        fs::create_dir(&root).unwrap();
+        let repo = ProjectRepository::new(path.join("metadata"));
+        let project = repo.create("Live").unwrap();
+        let project = repo.add_root(&project.id(), "A", &root).unwrap();
+        let scope = LogScope {
+            project: project.id(),
+            binding: project.roots()[0].binding(),
+        };
+        let entry = |name: &str| LogEntry {
+            relative: std::path::Path::new("logs").join(name),
+            name: name.into(),
+            archive: false,
+            modified: SystemTime::UNIX_EPOCH,
+            size: 1,
+            identity: None,
+            date: None,
+            sequence: None,
+        };
+        let a = entry("a.log");
+        let b = entry("b.log");
+        let mut state = LogsState::default();
+        state.scope = Some(scope.clone());
+        state.shown = true;
+        state.listing = Some(Arc::new(LogListing {
+            rows: vec![a.clone(), b.clone()],
+            missing: false,
+            limited: false,
+        }));
+        let generation = state.scope_generation;
+        assert!(state.query(LogQueryEdit {
+            scope_generation: generation,
+            text: "alpha".into()
+        }));
+        state.search_due = Some(Instant::now());
+        state.list_dirty = true;
+        state.tick(Instant::now());
+        let old = state.queued.take().unwrap();
+        assert!(matches!(old.operation, LogOperation::Search { .. }));
+        assert!(state.query(LogQueryEdit {
+            scope_generation: generation,
+            text: "beta".into()
+        }));
+        assert!(old.cancel.load(Ordering::Relaxed));
+        assert!(!state.complete(old.serial, LogResult::Failed(LogError::Cancelled)));
+        state.search_due = Some(Instant::now());
+        state.tick(Instant::now());
+        let query = state.queued.take().unwrap();
+        assert!(
+            matches!(&query.operation,LogOperation::Search{query,..} if query.as_ref()=="beta")
+        );
+        state.selected = Some(0);
+        assert!(state.complete(
+            query.serial,
+            LogResult::Search(LogSearchResult {
+                hits: vec![],
+                searched: 2,
+                failed: 0,
+                limited: false
+            })
+        ));
+        let list = state.queued.take().unwrap();
+        assert!(matches!(list.operation, LogOperation::List(_)));
+        assert!(state.complete(
+            list.serial,
+            LogResult::List(LogListing {
+                rows: vec![b, a],
+                missing: false,
+                limited: false
+            })
+        ));
+        assert_eq!(state.query.as_ref(), "beta");
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.scope_generation, generation);
+        assert!(state.search_stale);
+        assert!(state.inflight.is_none());
+        assert!(state.search_due.is_none());
+    }
+
+    #[test]
     fn old_list_completion_after_root_switch_does_not_replace_new_scope() {
         let path =
             std::env::temp_dir().join(format!("msstudio-logs-presentation-{}", std::process::id()));
@@ -438,6 +841,7 @@ mod tests {
             archive: false,
             modified: SystemTime::UNIX_EPOCH,
             size: 1,
+            identity: None,
             date: None,
             sequence: None,
         };
@@ -455,11 +859,13 @@ mod tests {
         assert!(state.complete_log(
             request_b.serial,
             LogResult::List(LogListing {
-                rows: vec![entry],
+                rows: vec![entry.clone()],
                 missing: false,
                 limited: false
             })
         ));
+        let cached = Arc::new(LoggerProfile::fallback());
+        state.logs.profile_cache = Some(cached.clone());
         let generation = state.logs.model(true).generation;
         assert_eq!(
             state.dispatch(Action::OpenLog(generation, 0)),
@@ -468,9 +874,51 @@ mod tests {
         assert!(state.log_active());
         assert!(state.editor_input_target().is_none());
         let open = state.take_log_request().unwrap();
+        assert!(
+            matches!(&open.operation, LogOperation::Open { profile: Some(profile), .. } if Arc::ptr_eq(profile, &cached))
+        );
+        let scope = state.logs.scope.clone().unwrap();
+        state.logs_watch_event(WatchEvent {
+            scope,
+            available: true,
+        });
+        assert!(!open.cancel.load(Ordering::Relaxed));
+        assert!(state.take_log_request().is_none());
         assert_eq!(state.dispatch(Action::CloseFocusedContent), Effect::Changed);
         assert!(!state.log_active());
         assert!(open.cancel.load(Ordering::Relaxed));
         assert!(!state.complete_log(open.serial, LogResult::Failed(LogError::Invalid)));
+        // Hiding the list releases its rows, not the one stamped profile.
+        state.dispatch(Action::HidePanel(PanelId::Logs));
+        state.sync_logs();
+        assert!(state.logs.listing.is_none());
+        assert!(Arc::ptr_eq(
+            state.logs.profile_cache.as_ref().unwrap(),
+            &cached
+        ));
+        state.dispatch(Action::TogglePanel(PanelId::Logs));
+        state.sync_logs();
+        let list = state.take_log_request().unwrap();
+        assert!(state.complete_log(
+            list.serial,
+            LogResult::List(LogListing {
+                rows: vec![entry],
+                missing: false,
+                limited: false,
+            })
+        ));
+        let generation = state.logs.model(true).generation;
+        assert_eq!(
+            state.dispatch(Action::OpenLog(generation, 0)),
+            Effect::Changed
+        );
+        let reopened = state.take_log_request().unwrap();
+        assert!(
+            matches!(&reopened.operation, LogOperation::Open { profile: Some(profile), .. } if Arc::ptr_eq(profile, &cached))
+        );
+        state.workspace.select_root(project.roots()[0].id());
+        state.sync_logs();
+        assert!(state.logs.profile_cache.is_none());
+        assert!(reopened.cancel.load(Ordering::Relaxed));
     }
 }

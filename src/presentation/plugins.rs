@@ -1,0 +1,402 @@
+//! Проекция снимка файлов и манифестов активной сборки. Не читает диск.
+use super::{
+    Action, Control, Effect, FocusTarget, Icon, PanelId, Presentation, ProjectRow, TreeItem,
+};
+use crate::{
+    localization::Key,
+    workspace::{FolderId, Node, TreeId, TreeMovement},
+};
+use msstudio::projects::{PluginJar, ServerRootId};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct PluginTarget {
+    root: ServerRootId,
+    epoch: u64,
+    node: TreeId,
+}
+
+pub(crate) enum PluginRow {
+    Tree {
+        row: ProjectRow,
+        version: Option<Arc<str>>,
+    },
+    Separator,
+    Name(Arc<str>),
+}
+
+pub(crate) struct PluginsModel {
+    pub root: Option<ServerRootId>,
+    pub epoch: u64,
+    pub active: bool,
+    pub rows: Vec<PluginRow>,
+    pub hide: Control,
+    pub refresh: Option<Control>,
+    pub incomplete: bool,
+}
+
+struct Plugin<'a> {
+    name: &'a str,
+    aliases: Vec<String>,
+    version: Option<&'a str>,
+    conflicting_versions: bool,
+}
+
+/// Один JAR может содержать несколько дескрипторов разных платформ.
+/// Одинаковое имя внутри одного архива не должно дублироваться в списке.
+fn inventory(jars: &[PluginJar]) -> Vec<Plugin<'_>> {
+    let mut plugins = Vec::new();
+    for jar in jars {
+        let mut per_jar = BTreeMap::<String, Plugin<'_>>::new();
+        for manifest in &jar.manifests {
+            let name = manifest.name.to_lowercase();
+            let plugin = per_jar.entry(name.clone()).or_insert_with(|| Plugin {
+                name: &manifest.name,
+                aliases: vec![name],
+                version: None,
+                conflicting_versions: false,
+            });
+            if let Some(id) = &manifest.id {
+                let id = id.to_lowercase();
+                if !plugin.aliases.contains(&id) {
+                    plugin.aliases.push(id);
+                }
+            }
+            if let Some(version) = manifest.version.as_deref() {
+                if plugin.version.is_some_and(|existing| existing != version) {
+                    plugin.conflicting_versions = true;
+                }
+                plugin.version = Some(version);
+            }
+        }
+        plugins.extend(per_jar.into_values());
+    }
+    plugins.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(b.name))
+    });
+    plugins
+}
+
+fn folder_matches<'a>(plugins: &'a [Plugin<'a>]) -> HashMap<&'a str, Vec<usize>> {
+    let mut aliases = HashMap::<&str, Vec<usize>>::new();
+    for (index, plugin) in plugins.iter().enumerate() {
+        for alias in &plugin.aliases {
+            aliases.entry(alias).or_default().push(index);
+        }
+    }
+    aliases
+}
+
+fn matched_version<'a>(plugins: &'a [Plugin<'a>], matches: &[usize]) -> Option<&'a str> {
+    let mut version = None;
+    for &index in matches {
+        let plugin = &plugins[index];
+        if plugin.conflicting_versions {
+            return None;
+        }
+        if let Some(candidate) = plugin.version {
+            if version.is_some_and(|existing| existing != candidate) {
+                return None;
+            }
+            version = Some(candidate);
+        }
+    }
+    version
+}
+
+impl Presentation {
+    pub(super) fn plugins_model(&self) -> PluginsModel {
+        let root = self.workspace.active_root();
+        let epoch = self.workspace.epoch();
+        let mut model = PluginsModel {
+            root,
+            epoch,
+            active: self.focus == FocusTarget::Panel(PanelId::Plugins),
+            rows: Vec::new(),
+            hide: Control::new(
+                Key::PluginsHide,
+                Icon::HideToolWindow,
+                Action::HidePanel(PanelId::Plugins),
+            ),
+            refresh: root.map(|root| Control {
+                enabled: !self.project_busy(),
+                ..Control::new(Key::PluginsRefresh, Icon::Refresh, Action::RetryRoot(root))
+            }),
+            incomplete: false,
+        };
+        let Some(root) = root else {
+            return model;
+        };
+        let health = self.workspace.root_health(root);
+        let artifacts = self
+            .projects
+            .active_project()
+            .and_then(|project| {
+                project.roots().iter().find(|r| {
+                    r.id() == root && self.workspace.root_binding(root) == Some(&r.binding())
+                })
+            })
+            .and_then(|r| r.artifacts());
+        model.incomplete = health != Some(crate::workspace::RootHealth::Ready)
+            || artifacts.is_none_or(|a| !a.plugins_complete());
+        if health.is_none_or(|h| h.unavailable()) {
+            return model;
+        }
+
+        let plugins = inventory(artifacts.map_or(&[], |a| a.plugins()));
+        let aliases = folder_matches(&plugins);
+        let mut seen = vec![false; plugins.len()];
+        let mut identified = Vec::new();
+        let mut unknown = Vec::new();
+        // Только настоящий каталог plugins в корне выбранной сборки.
+        if let Some(Node::Folder { children, .. }) =
+            self.workspace.nodes().iter().find(
+                |node| matches!(node, Node::Folder { name, .. } if name.as_ref() == "plugins"),
+            )
+        {
+            for node in children {
+                let Node::Folder { id, .. } = node else {
+                    continue;
+                };
+                let matches = self
+                    .workspace
+                    .folder_path(root, *id)
+                    .and_then(|path| path.file_name()?.to_str().map(str::to_lowercase))
+                    .and_then(|name| aliases.get(name.as_str()))
+                    .map_or(&[][..], Vec::as_slice);
+                if matches.is_empty() {
+                    unknown.push(node);
+                } else {
+                    for &index in matches {
+                        seen[index] = true;
+                    }
+                    identified.push((node, matched_version(&plugins, matches).map(Arc::from)));
+                }
+            }
+        }
+        for (node, version) in identified {
+            self.collect_plugin_rows(root, node, 0, None, version, &mut model.rows);
+        }
+        if !unknown.is_empty() && !model.rows.is_empty() {
+            model.rows.push(PluginRow::Separator);
+        }
+        for node in unknown {
+            self.collect_plugin_rows(root, node, 0, None, None, &mut model.rows);
+        }
+        if seen.iter().any(|&seen| !seen) && !model.rows.is_empty() {
+            model.rows.push(PluginRow::Separator);
+        }
+        for (plugin, matched) in plugins.iter().zip(seen) {
+            if !matched {
+                model.rows.push(PluginRow::Name(Arc::from(plugin.name)));
+            }
+        }
+        model
+    }
+
+    fn collect_plugin_rows(
+        &self,
+        root: ServerRootId,
+        node: &Node,
+        depth: usize,
+        parent: Option<FolderId>,
+        version: Option<Arc<str>>,
+        rows: &mut Vec<PluginRow>,
+    ) {
+        let (id, label, item, disclosure) = match node {
+            Node::Folder {
+                id,
+                name,
+                kind,
+                children,
+            } => (
+                TreeId::Folder(*id),
+                name.clone(),
+                TreeItem::Folder {
+                    expanded: self.workspace.is_expanded(*id),
+                    kind: *kind,
+                },
+                !children.is_empty(),
+            ),
+            Node::File(id) => {
+                let Some(meta) = self.workspace.file(*id) else {
+                    return;
+                };
+                (
+                    TreeId::File(*id),
+                    meta.name.clone(),
+                    TreeItem::File(meta.kind),
+                    false,
+                )
+            }
+        };
+        let target = PluginTarget {
+            root,
+            epoch: self.workspace.epoch(),
+            node: id,
+        };
+        rows.push(PluginRow::Tree {
+            row: ProjectRow {
+                id,
+                label,
+                depth,
+                parent,
+                item,
+                selected: self.plugin_selection == Some(target),
+                select_action: Action::SelectPluginNode(target),
+                activate_action: Action::ActivatePluginNode(target),
+                disclosure_action: disclosure.then_some(Action::TogglePluginFolder(target)),
+            },
+            version,
+        });
+        if let Node::Folder { id, children, .. } = node
+            && self.workspace.is_expanded(*id)
+        {
+            for child in children {
+                self.collect_plugin_rows(root, child, depth + 1, Some(*id), None, rows);
+            }
+        }
+    }
+
+    fn plugin_target_visible(&self, target: PluginTarget) -> bool {
+        self.panel_visible(PanelId::Plugins)
+            && self.workspace.active_root() == Some(target.root)
+            && self.workspace.epoch() == target.epoch
+            && self
+                .plugins_model()
+                .rows
+                .iter()
+                .any(|item| matches!(item, PluginRow::Tree {row, ..} if row.id == target.node))
+    }
+
+    /// Клавиатурные файловые команды адресуются только видимой строке своей панели.
+    pub(super) fn selected_plugin_node(&self) -> Option<TreeId> {
+        self.plugin_selection
+            .filter(|&target| self.plugin_target_visible(target))
+            .map(|target| target.node)
+    }
+
+    pub(super) fn focused_tree_node(&self) -> Option<TreeId> {
+        match self.focus {
+            FocusTarget::Panel(PanelId::Plugins) => self.selected_plugin_node(),
+            FocusTarget::Panel(PanelId::Project) => self.workspace.selected_node(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn select_plugin_node(&mut self, target: PluginTarget) -> bool {
+        if !self.plugin_target_visible(target) {
+            return false;
+        }
+        let changed = self.plugin_selection != Some(target);
+        self.plugin_selection = Some(target);
+        self.focus_panel(PanelId::Plugins) || changed
+    }
+
+    pub(super) fn toggle_plugin_folder(&mut self, target: PluginTarget) -> bool {
+        let TreeId::Folder(folder) = target.node else {
+            return false;
+        };
+        if !self.plugin_target_visible(target) || self.project_busy() || !self.plugins_model().rows.iter().any(|entry| matches!(entry, PluginRow::Tree {row, ..} if row.id == target.node && row.disclosure_action.is_some())) {
+            return false;
+        }
+        self.workspace.toggle_folder(folder);
+        self.select_plugin_node(target);
+        true
+    }
+
+    pub(super) fn activate_plugin_node(&mut self, target: PluginTarget) -> Effect {
+        if !self.plugin_target_visible(target) {
+            return Effect::None;
+        }
+        match target.node {
+            TreeId::Folder(_) => {
+                if self.toggle_plugin_folder(target) {
+                    Effect::Changed
+                } else {
+                    Effect::None
+                }
+            }
+            TreeId::File(file) => {
+                self.select_plugin_node(target);
+                self.open_file(file)
+            }
+        }
+    }
+
+    pub(super) fn move_plugin_selection(&mut self, movement: TreeMovement) -> bool {
+        if !self.panel_visible(PanelId::Plugins) {
+            return false;
+        }
+        let model = self.plugins_model();
+        let rows: Vec<_> = model
+            .rows
+            .iter()
+            .filter_map(|item| match item {
+                PluginRow::Tree { row, .. } => Some(row),
+                _ => None,
+            })
+            .collect();
+        let Some(root) = model.root else {
+            return false;
+        };
+        let selected = rows.iter().position(|row| row.selected);
+        let target = match (movement, selected) {
+            (TreeMovement::First, _) | (_, None) => rows.first().copied(),
+            (TreeMovement::Last, _) => rows.last().copied(),
+            (TreeMovement::Previous, Some(i)) => {
+                i.checked_sub(1).and_then(|i| rows.get(i)).copied()
+            }
+            (TreeMovement::Next, Some(i)) => rows.get(i + 1).copied(),
+            (TreeMovement::Left, Some(i)) => {
+                let row = rows[i];
+                if matches!(row.item, TreeItem::Folder { expanded: true, .. }) {
+                    return self.toggle_plugin_folder(PluginTarget {
+                        root,
+                        epoch: model.epoch,
+                        node: row.id,
+                    });
+                }
+                rows.iter()
+                    .find(|candidate| {
+                        row.parent
+                            .is_some_and(|parent| candidate.id == TreeId::Folder(parent))
+                    })
+                    .copied()
+            }
+            (TreeMovement::Right, Some(i)) => {
+                let row = rows[i];
+                if matches!(
+                    row.item,
+                    TreeItem::Folder {
+                        expanded: false,
+                        ..
+                    }
+                ) && row.disclosure_action.is_some()
+                {
+                    return self.toggle_plugin_folder(PluginTarget {
+                        root,
+                        epoch: model.epoch,
+                        node: row.id,
+                    });
+                }
+                rows.get(i + 1)
+                    .filter(|child| child.depth > row.depth)
+                    .copied()
+            }
+        };
+        target.is_some_and(|row| {
+            self.select_plugin_node(PluginTarget {
+                root,
+                epoch: model.epoch,
+                node: row.id,
+            })
+        })
+    }
+}

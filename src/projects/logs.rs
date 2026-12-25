@@ -13,6 +13,11 @@ use std::{
 use super::{ProjectError, ProjectId, ProjectRepository, RootBinding, artifact_stamp::FileStamp};
 use crate::project_files::safe_open;
 
+mod search;
+mod watch;
+pub use search::{LogHit, LogSearchResult, MAX_QUERY_CHARS};
+pub use watch::{LogWatcher, WatchEvent};
+
 pub const MAX_LOGS: usize = 4096;
 const MAX_ENTRIES: usize = 32768;
 pub const LOG_PAGE_BYTES: usize = 64 * 1024;
@@ -25,12 +30,16 @@ pub struct LogScope {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogIdentity(FileStamp);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogEntry {
     pub relative: PathBuf,
     pub name: Arc<str>,
     pub archive: bool,
     pub modified: SystemTime,
     pub size: u64,
+    pub identity: Option<LogIdentity>,
     pub date: Option<Arc<str>>,
     pub sequence: Option<Arc<str>>,
 }
@@ -73,6 +82,12 @@ pub struct OpenLog {
     /// Для архива — безымянная приватная распаковка; для обычного файла None.
     archive: Option<File>,
     length: u64,
+}
+
+impl OpenLog {
+    pub fn scope(&self) -> &LogScope {
+        &self.scope
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -174,17 +189,33 @@ impl<'a> LogsRepository<'a> {
         previous: Option<Arc<OpenLog>>,
         cancel: &AtomicBool,
     ) -> Result<(Arc<OpenLog>, LogPage), LogError> {
+        self.open_hit(scope, relative, previous, None, cancel)
+    }
+
+    pub fn open_hit(
+        &self,
+        scope: LogScope,
+        relative: PathBuf,
+        previous: Option<Arc<OpenLog>>,
+        hit: Option<&LogHit>,
+        cancel: &AtomicBool,
+    ) -> Result<(Arc<OpenLog>, LogPage), LogError> {
         self.check(&scope)?;
         cancelled(cancel)?;
         let compressed = log_kind(&relative).ok_or(LogError::Invalid)?;
         let source = safe_open::open_regular_file(scope.binding.path(), &relative)?;
         let stamp = FileStamp::for_file(&source)?;
+        let offset = match hit {
+            Some(hit) if hit.verified(&scope, &relative, &stamp) => hit.offset(),
+            Some(_) => return Err(LogError::Changed),
+            None => 0,
+        };
         if let Some(previous) = previous
             && previous.scope == scope
             && previous.relative == relative
             && previous.stamp == stamp
         {
-            let page = self.page(&previous, 0, cancel)?;
+            let page = self.page(&previous, offset, cancel)?;
             return Ok((previous, page));
         }
         let (archive, length) = if compressed {
@@ -207,6 +238,9 @@ impl<'a> LogsRepository<'a> {
         } else {
             (None, stamp.len())
         };
+        if hit.is_some_and(|hit| offset.saturating_add(hit.length as u64) > length) {
+            return Err(LogError::Changed);
+        }
         let handle = Arc::new(OpenLog {
             scope,
             relative,
@@ -214,7 +248,7 @@ impl<'a> LogsRepository<'a> {
             archive,
             length,
         });
-        let page = self.page(&handle, 0, cancel)?;
+        let page = self.page(&handle, offset, cancel)?;
         Ok((handle, page))
     }
 
@@ -222,6 +256,31 @@ impl<'a> LogsRepository<'a> {
         &self,
         handle: &OpenLog,
         offset: u64,
+        cancel: &AtomicBool,
+    ) -> Result<LogPage, LogError> {
+        self.page_from(handle, offset, false, cancel)
+    }
+    pub fn previous_page(
+        &self,
+        handle: &OpenLog,
+        before: u64,
+        cancel: &AtomicBool,
+    ) -> Result<LogPage, LogError> {
+        if before > handle.length {
+            return Err(LogError::Invalid);
+        }
+        self.page_from(
+            handle,
+            before.saturating_sub(LOG_PAGE_BYTES as u64),
+            true,
+            cancel,
+        )
+    }
+    fn page_from(
+        &self,
+        handle: &OpenLog,
+        offset: u64,
+        align_back: bool,
         cancel: &AtomicBool,
     ) -> Result<LogPage, LogError> {
         self.check(&handle.scope)?;
@@ -234,6 +293,29 @@ impl<'a> LogsRepository<'a> {
             return Err(LogError::Changed);
         }
         let file = handle.archive.as_ref().unwrap_or(&source);
+        // A verified literal hit and normal next offset are exact. Only
+        // an arbitrary backward fallback may start inside a valid UTF-8 scalar.
+        let mut offset = offset;
+        if align_back && offset > 0 && offset < handle.length {
+            let from = offset.saturating_sub(3);
+            let n = (handle.length - from).min(7) as usize;
+            let mut probe = [0u8; 7];
+            read_exact_at(file, &mut probe[..n], from)?;
+            let requested = (offset - from) as usize;
+            for start in 0..requested {
+                for end in requested + 1..=n.min(start + 4) {
+                    if let Ok(s) = std::str::from_utf8(&probe[start..end])
+                        && s.chars().count() == 1
+                    {
+                        offset = from + start as u64;
+                        break;
+                    }
+                }
+                if offset != from + requested as u64 {
+                    break;
+                }
+            }
+        }
         let count = (handle.length - offset).min((LOG_PAGE_BYTES + 4) as u64) as usize;
         let mut bytes = vec![0u8; count];
         read_exact_at(file, &mut bytes, offset)?;
@@ -457,6 +539,10 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
             archive,
             modified,
             size,
+            #[cfg(target_os = "linux")]
+            identity: FileStamp::for_stat(&stat).map(LogIdentity),
+            #[cfg(not(target_os = "linux"))]
+            identity: None,
             date,
             sequence,
         });
@@ -787,6 +873,29 @@ mod tests {
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(names.len(), expected);
         assert!(listing.rows.iter().all(|row| row.size == 8));
+    }
+
+    #[test]
+    fn sequential_pages_never_skip_malformed_bytes() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let mut bytes = vec![b'x'; LOG_PAGE_BYTES - 2];
+        bytes.extend([0x80; 10]);
+        bytes.extend(b"tail");
+        fs::write(dir.join("bad.log"), &bytes).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        let (handle, page) = logs
+            .open(scope, "logs/bad.log".into(), None, &cancel)
+            .unwrap();
+        let next = page.next.unwrap();
+        let second = logs.page(&handle, next, &cancel).unwrap();
+        assert_eq!(second.offset, next);
+        assert!(second.lossy);
+        assert_eq!(second.total, bytes.len() as u64);
+        assert_eq!(second.next, None);
     }
 
     #[test]

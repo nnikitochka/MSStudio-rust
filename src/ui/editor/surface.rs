@@ -210,10 +210,15 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::SelectTreeNode(_)
         | Action::ActivateTreeNode(_)
         | Action::ActivateSelectedTreeNode
+        | Action::SelectPluginNode(_)
+        | Action::ActivatePluginNode(_)
+        | Action::TogglePluginFolder(_)
+        | Action::ActivateSelectedPluginNode
+        | Action::MovePluginSelection(_)
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
-        | Action::RefreshLogs
+        | Action::SearchLogs
         | Action::PageLog(..)
         | Action::StopServer(_)
         | Action::ResizePanel(..)

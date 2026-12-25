@@ -12,5 +12,6 @@ pub mod properties;
 pub mod session;
 mod syntax;
 pub mod terminal;
+pub mod text_colors;
 pub mod toml;
 pub mod yaml;
