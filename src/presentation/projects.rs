@@ -257,9 +257,33 @@ pub(crate) enum ProjectAction {
     Close,
 }
 
+/// В списке выбора достаточно имени и идентификатора. Корни и снимки
+/// JAR-артефактов принадлежат только открытому проекту.
+pub(crate) struct ProjectListEntry {
+    id: ProjectId,
+    name: String,
+}
+
+impl ProjectListEntry {
+    fn from_project(project: &Project) -> Self {
+        Self {
+            id: project.id(),
+            name: project.name().into(),
+        }
+    }
+
+    pub(crate) fn id(&self) -> ProjectId {
+        self.id
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projects {
-    list: Vec<Project>,
+    list: Vec<ProjectListEntry>,
     active: Option<Project>,
     pub(super) visible: bool,
     add_root_only: bool,
@@ -295,7 +319,7 @@ pub(crate) struct ProjectManagerModel<'a> {
     pub add_root_only: bool,
     pub root_dialog: Option<RootDialog>,
     pub root_management_enabled: bool,
-    pub projects: &'a [Project],
+    pub projects: &'a [ProjectListEntry],
     pub active: Option<&'a Project>,
     pub project_name: &'a str,
     pub root_name: &'a str,
@@ -344,7 +368,7 @@ impl Projects {
 
     fn remember(&mut self, project: Project) {
         self.list.retain(|entry| entry.id() != project.id());
-        self.list.push(project.clone());
+        self.list.push(ProjectListEntry::from_project(&project));
         self.list
             .sort_by_cached_key(|entry| (entry.name().to_lowercase(), entry.id()));
         self.active = Some(project);
@@ -1049,7 +1073,12 @@ impl Presentation {
             | ProjectCompletion::Deleted(_) => {
                 unreachable!("handled above")
             }
-            ProjectCompletion::Listed(Ok(list)) => session.list = list,
+            ProjectCompletion::Listed(Ok(list)) => {
+                session.list = list
+                    .into_iter()
+                    .map(|project| ProjectListEntry::from_project(&project))
+                    .collect();
+            }
             ProjectCompletion::Opened(Ok((project, workspace))) => {
                 session.file_clipboard = None;
                 session.delete_notice = None;

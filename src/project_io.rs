@@ -1278,6 +1278,75 @@ mod tests {
         assert_eq!(project.roots()[1].artifacts(), root.artifacts());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn project_picker_keeps_names_and_ids_while_active_artifact_snapshot_changes() {
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let other = area.0.join("other");
+        fs::create_dir_all(game.join("plugins")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut jar = ZipWriter::new(File::create(game.join("plugins/demo.jar")).unwrap());
+        jar.start_file("plugin.yml", SimpleFileOptions::default())
+            .unwrap();
+        jar.write_all(b"name: DemoPlugin\nversion: '1.0'\nmain: demo.Plugin\n")
+            .unwrap();
+        drop(jar.finish().unwrap());
+
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let a = repo.create("Zulu").unwrap().id();
+        let b = repo.create("Alpha").unwrap().id();
+        repo.add_root(&a, "game", &game).unwrap();
+        repo.add_root(&b, "other", &other).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        let check_list = |state: &Presentation| {
+            let model = state.project_manager_model().unwrap();
+            assert_eq!(
+                model
+                    .projects
+                    .iter()
+                    .map(|entry| (entry.id(), entry.name()))
+                    .collect::<Vec<_>>(),
+                [(b, "Alpha"), (a, "Zulu")]
+            );
+        };
+        check_list(&state);
+
+        project_action(&mut state, &repo, ProjectAction::Open(a));
+        // Проверяем список сразу после remember, ещё до нового ответа каталога.
+        let list = state.dispatch(Action::ManageProjects);
+        check_list(&state);
+        {
+            let model = state.project_manager_model().unwrap();
+            let active = model.active.unwrap();
+            assert_eq!(active.id(), a);
+            let artifacts = active.roots()[0].artifacts().unwrap();
+            assert!(
+                artifacts
+                    .plugins()
+                    .iter()
+                    .flat_map(|jar| &jar.manifests)
+                    .any(|plugin| plugin.name == "DemoPlugin")
+            );
+        }
+        complete(&mut state, &repo, list);
+        project_action(&mut state, &repo, ProjectAction::Open(b));
+        let list = state.dispatch(Action::ManageProjects);
+        check_list(&state);
+        {
+            let model = state.project_manager_model().unwrap();
+            let active = model.active.unwrap();
+            assert_eq!(active.id(), b);
+            assert!(active.roots()[0].artifacts().unwrap().plugins().is_empty());
+        }
+        complete(&mut state, &repo, list);
+        check_list(&state);
+    }
+
     #[cfg(target_os = "linux")]
     struct EditingFixture {
         _sandbox: Sandbox,
