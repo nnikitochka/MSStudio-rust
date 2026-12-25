@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
-use eframe::egui::{Context, Id, Pos2, Rect};
+use eframe::egui::{Context, Id, Popup, Pos2, Rect};
 use msstudio::projects::ServerRootId;
 
 use crate::{
@@ -45,9 +45,19 @@ impl DropView {
         context.data_mut(|data| data.remove::<Arc<Self>>(Id::unique(VIEW)));
     }
 
+    fn visible(context: &Context) -> Option<Arc<Self>> {
+        // Контекстное меню или его подменю может закрывать строки дерева.
+        // Один и тот же запрет действует и для native drop, и для Started
+        // из Wayland, доставленного позже, чем был вычислен area.
+        if Popup::is_any_open(context) {
+            return None;
+        }
+        context.data(|data| data.get_temp::<Arc<Self>>(Id::unique(VIEW)))
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn surface_area(context: &Context) -> Option<Rect> {
-        let view = context.data(|data| data.get_temp::<Arc<Self>>(Id::unique(VIEW)))?;
+        let view = Self::visible(context)?;
         let zoom = context.zoom_factor();
         let scale = |p: Pos2| eframe::egui::pos2(p.x * zoom, p.y * zoom);
         Some(Rect::from_min_max(
@@ -70,7 +80,7 @@ impl DropView {
         presentation: &Presentation,
         position: Pos2,
     ) -> Option<ImportTarget> {
-        let view = context.data(|data| data.get_temp::<Arc<Self>>(Id::unique(VIEW)))?;
+        let view = Self::visible(context)?;
         presentation.import_target(view.epoch, view.root, view.folder_at(position)?)
     }
 }
@@ -163,6 +173,60 @@ impl DropQueue {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn popup_blocks_new_drop_targets_without_discarding_accepted_delivery() {
+        use crate::{
+            localization::Localization,
+            presentation::{Action, Effect, ProjectAction, ProjectCompletion},
+            workspace::Workspace,
+        };
+        use msstudio::projects::Project;
+
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "Synthetic",
+            "roots": [{"id": 1, "name": "Root", "path": "/synthetic-test-root"}]
+        }))
+        .unwrap();
+        let root = &project.roots()[0];
+        let mut workspace = Workspace::for_project(&project);
+        workspace.append_root(root, None, true);
+        let epoch = workspace.epoch();
+        let mut state = Presentation::new(Localization::russian());
+        assert!(matches!(
+            state.dispatch(Action::ManageProjects),
+            Effect::Project(_)
+        ));
+        state.complete_project(ProjectCompletion::Listed(Ok(vec![project.clone()])));
+        assert!(matches!(
+            state.dispatch_project(ProjectAction::Open(project.id())),
+            Effect::Project(_)
+        ));
+        let root = root.id();
+        state.complete_project(ProjectCompletion::Opened(Ok((project, workspace))));
+
+        let context = Context::default();
+        let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(100., 100.));
+        let position = Pos2::new(20., 20.);
+        DropView::new(epoch, root, bounds).show(&context);
+        let target = DropView::target(&context, &state, position).unwrap();
+        assert!(DropView::surface_area(&context).is_some());
+        let mut queue = DropQueue::default();
+        assert!(queue.started(target.clone(), 42));
+
+        Popup::open_id(&context, Id::unique("tree-context-menu"));
+        assert!(DropView::target(&context, &state, position).is_none());
+        assert!(DropView::surface_area(&context).is_none());
+        queue.retain_current(&state);
+        let paths = vec![PathBuf::from("/synthetic-source")];
+        assert!(queue.finished(42, Ok(paths.clone())).0);
+        assert_eq!(queue.pop_ready(), Some((target.clone(), paths)));
+
+        Popup::close_all(&context);
+        assert_eq!(DropView::target(&context, &state, position), Some(target));
+        assert!(DropView::surface_area(&context).is_some());
+    }
 
     #[test]
     fn reversed_payload_completion_keeps_distinct_targets_and_order() {

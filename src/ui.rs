@@ -853,10 +853,11 @@ impl eframe::App for Studio {
             self.workbench(ui);
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {
-                let area = (!eframe::egui::Popup::is_any_open(ui.ctx())
-                    && self.pending_edit_exit.is_none())
-                .then(|| file_drop::DropView::surface_area(ui.ctx()))
-                .flatten();
+                let area = self
+                    .pending_edit_exit
+                    .is_none()
+                    .then(|| file_drop::DropView::surface_area(ui.ctx()))
+                    .flatten();
                 drop.set_area(area);
             }
             // eframe принимает нативный запрос закрытия после UI. В том же

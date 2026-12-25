@@ -321,10 +321,9 @@ impl Studio {
         });
         if let Some(view) = drop_view {
             view.show(ui.ctx());
-            if self
-                .file_drop_position
-                .is_some_and(|position| body.contains(position))
-            {
+            if self.file_drop_position.is_some_and(|position| {
+                body.contains(position) && !eframe::egui::Popup::is_any_open(ui.ctx())
+            }) {
                 ui.painter().rect_stroke(
                     body,
                     metrics::TREE_SELECTION_RADIUS,
@@ -398,9 +397,10 @@ impl Studio {
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
         let drop_hovered = ui.is_enabled()
-            && self
-                .file_drop_position
-                .is_some_and(|position| row.intersect(viewport).contains(position));
+            && self.file_drop_position.is_some_and(|position| {
+                row.intersect(viewport).contains(position)
+                    && !eframe::egui::Popup::is_any_open(ui.ctx())
+            });
         if model.selected || hovered || drop_hovered {
             ui.painter().rect_filled(
                 geometry.selection,
