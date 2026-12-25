@@ -23,6 +23,9 @@ use msstudio::{
 };
 pub(crate) use panels::*;
 pub(crate) use projects::{
+    ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
+};
+pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, MaterialAction, MaterialDialogModel, MaterialDialogState,
@@ -155,6 +158,7 @@ pub(crate) enum Action {
     RemoveServerRoot(ServerRootId),
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
+    OpenRunSettings(ServerRootId),
     RunServer(ServerRootId),
     RerunServer(ServerRootId, msstudio::terminal::TabId),
     StopServer(msstudio::terminal::TabId),
@@ -640,6 +644,9 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
+        if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
+            return self.dispatch_action(action);
+        }
         match action {
             Action::RunServer(root) => return self.request_server_launch(root),
             Action::RerunServer(root, id) => {
@@ -680,6 +687,13 @@ impl Presentation {
                 Action::Window(_) => {}
                 _ => return Effect::None,
             }
+        }
+        if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_run_settings(RunSettingsAction::Cancel)
+            } else {
+                Effect::None
+            };
         }
         if self.projects.materials.is_some() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
@@ -784,6 +798,7 @@ impl Presentation {
             Action::RemoveServerRoot(root) => return self.open_root_dialog(root, true),
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
+            Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;

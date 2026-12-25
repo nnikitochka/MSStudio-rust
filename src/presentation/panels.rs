@@ -38,6 +38,7 @@ pub(crate) enum Icon {
     Run,
     Rerun,
     Stop,
+    More,
     Search,
     Settings,
     Restore,

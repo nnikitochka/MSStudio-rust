@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{ProjectId, RootBinding, ServerCore, ServerCoreKind};
+use super::{ProjectId, RootBinding, ServerCore, ServerCoreKind, ServerRunSettings};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerLaunch {
@@ -11,6 +11,7 @@ pub struct ServerLaunch {
     binding: RootBinding,
     core: ServerCore,
     name: Arc<str>,
+    settings: Option<Arc<ServerRunSettings>>,
 }
 
 impl ServerLaunch {
@@ -19,12 +20,18 @@ impl ServerLaunch {
         binding: RootBinding,
         core: &ServerCore,
         name: Arc<str>,
+        settings: Option<ServerRunSettings>,
     ) -> Option<Self> {
-        core.valid().then(|| Self {
+        (core.valid()
+            && settings
+                .as_ref()
+                .is_none_or(|value| value.validate().is_ok()))
+        .then(|| Self {
             project,
             binding,
             core: core.clone(),
             name,
+            settings: settings.map(Arc::new),
         })
     }
 
@@ -38,6 +45,10 @@ impl ServerLaunch {
 
     pub fn name(&self) -> &Arc<str> {
         &self.name
+    }
+
+    pub fn settings(&self) -> Option<&ServerRunSettings> {
+        self.settings.as_deref()
     }
 
     pub fn jar(&self) -> &Path {

@@ -533,6 +533,7 @@ impl Pane {
                     Failure::Shell => Key::TerminalShellError,
                     Failure::Java => Key::TerminalJavaError,
                     Failure::ServerJar => Key::TerminalServerJarError,
+                    Failure::ServerSettings => Key::RunSettingsChanged,
                     Failure::Pty => Key::TerminalPtyError,
                     Failure::Platform => Key::TerminalUnsupported,
                     Failure::Worker => Key::TerminalWorkerError,

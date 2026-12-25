@@ -141,6 +141,7 @@ impl ProjectRepository {
                 name: name.into(),
                 path,
                 revision: 0,
+                run_settings: None,
                 legacy_core: None,
                 artifacts: None,
             });
@@ -228,6 +229,53 @@ impl ProjectRepository {
                 .ok_or(ProjectError::ProjectNotFound)?;
             project.check_catalog_snapshot(expected)?;
             change(project)?;
+            Ok(project.clone())
+        })
+    }
+
+    /// Чтение только параметров указанной привязки, не перескан каталога/ядра.
+    pub fn load_run_settings(
+        &self,
+        project: ProjectId,
+        binding: &super::RootBinding,
+    ) -> Result<Option<super::ServerRunSettings>, ProjectError> {
+        self.with_project(&project, |project| {
+            project.check_binding(binding)?;
+            Ok(project.root(&binding.id())?.run_settings.clone())
+        })
+    }
+
+    /// CAS точной привязки и настроек; другие корни и внешний кэш не перезаписываем.
+    pub fn save_run_settings(
+        &self,
+        project_id: ProjectId,
+        binding: &super::RootBinding,
+        expected: Option<&super::ServerRunSettings>,
+        settings: super::ServerRunSettings,
+    ) -> Result<Project, ProjectError> {
+        let settings = settings
+            .clean()
+            .map_err(|_| ProjectError::InvalidRunSettings)?;
+        if let super::JavaRuntime::Local(path) = &settings.java {
+            let candidate = super::validate_local_java(path, binding.path())
+                .map_err(|_| ProjectError::InvalidRunSettings)?;
+            if candidate.path != *path {
+                return Err(ProjectError::InvalidRunSettings);
+            }
+        }
+        self.update(|catalog| {
+            let project = catalog
+                .projects
+                .iter_mut()
+                .find(|p| p.id == project_id)
+                .ok_or(ProjectError::ProjectNotFound)?;
+            project.check_run_settings(binding, expected)?;
+            let root = project
+                .roots
+                .iter_mut()
+                .find(|r| r.id == binding.id())
+                .ok_or(ProjectError::RootBindingChanged)?;
+            root.run_settings = Some(settings);
             Ok(project.clone())
         })
     }
@@ -385,6 +433,10 @@ impl Catalog {
                         .components()
                         .any(|part| matches!(part, Component::ParentDir))
                     || root.legacy_core.as_ref().is_some_and(|core| !core.valid())
+                    || root
+                        .run_settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.validate().is_err())
                     || !paths.insert(&root.path)
                 {
                     return Err(ProjectError::InvalidMetadata);

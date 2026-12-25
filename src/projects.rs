@@ -25,6 +25,7 @@ mod naming;
 mod recovery;
 mod repository;
 mod root_management;
+mod run_settings;
 mod server_artifacts;
 mod server_core;
 mod server_launch;
@@ -49,6 +50,11 @@ pub use naming::{
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
+pub use run_settings::{
+    HeapSize, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
+    MEMORY_STEP_MB, MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings, discover_java,
+    validate_local_java,
+};
 pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
 pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
@@ -117,6 +123,8 @@ pub struct ServerRoot {
     path: PathBuf,
     #[serde(default, skip_serializing_if = "is_zero")]
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_settings: Option<ServerRunSettings>,
     // Читается для совместимости со старым каталогом; данные инспекции
     // теперь сохраняются вместе, внутри самой переносимой сборки.
     #[serde(default, rename = "core", skip_serializing)]
@@ -167,6 +175,10 @@ impl ServerRoot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn run_settings(&self) -> Option<&ServerRunSettings> {
+        self.run_settings.as_ref()
     }
 
     pub fn core(&self) -> Option<&CoreDetection> {
@@ -230,6 +242,37 @@ impl Project {
                 .all(|(a, b)| a.name == b.name && a.binding() == b.binding())
         {
             return Err(ProjectError::RootBindingChanged);
+        }
+        Ok(())
+    }
+
+    pub fn apply_run_settings_snapshot(
+        &mut self,
+        binding: &RootBinding,
+        settings: Option<ServerRunSettings>,
+    ) -> Result<(), ProjectError> {
+        self.check_binding(binding)?;
+        if let Some(settings) = &settings {
+            settings
+                .validate()
+                .map_err(|_| ProjectError::InvalidRunSettings)?;
+        }
+        self.roots
+            .iter_mut()
+            .find(|r| r.id == binding.id)
+            .ok_or(ProjectError::RootBindingChanged)?
+            .run_settings = settings;
+        Ok(())
+    }
+
+    pub fn check_run_settings(
+        &self,
+        binding: &RootBinding,
+        expected: Option<&ServerRunSettings>,
+    ) -> Result<(), ProjectError> {
+        self.check_binding(binding)?;
+        if self.root(&binding.id)?.run_settings.as_ref() != expected {
+            return Err(ProjectError::RunSettingsChanged);
         }
         Ok(())
     }
@@ -360,6 +403,8 @@ pub enum ProjectError {
     ProjectNotFound,
     RootNotFound,
     RootBindingChanged,
+    RunSettingsChanged,
+    InvalidRunSettings,
     RootUnavailable(io::ErrorKind),
     RootHasDrafts,
     RootLimit,

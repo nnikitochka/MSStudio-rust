@@ -13,6 +13,7 @@ pub(crate) struct RunModel {
     pub binding: RootBinding,
     pub name: Arc<str>,
     pub core: Result<ServerCore, Key>,
+    pub settings_available: bool,
 }
 
 impl Presentation {
@@ -71,6 +72,8 @@ impl Presentation {
             binding: root.binding(),
             name: root.name().into(),
             core: self.launch_core(root).cloned(),
+            settings_available: self.root_actions_available()
+                && self.workspace.root_binding(root.id()) == Some(&root.binding()),
         })
     }
 
@@ -78,9 +81,9 @@ impl Presentation {
         self.projects
             .active_project()
             .is_some_and(|p| p.id() == target.project())
-            && self
-                .root_to_run()
-                .is_some_and(|root| &root.binding() == target.binding())
+            && self.root_to_run().is_some_and(|root| {
+                &root.binding() == target.binding() && root.run_settings() == target.settings()
+            })
     }
 
     pub(crate) fn revalidate_restart(
@@ -110,7 +113,13 @@ impl Presentation {
         self.projects
             .active_project()
             .and_then(|project| {
-                ServerLaunch::new(project.id(), target.binding(), core, target.name().into())
+                ServerLaunch::new(
+                    project.id(),
+                    target.binding(),
+                    core,
+                    target.name().into(),
+                    target.run_settings().cloned(),
+                )
             })
             .map_or(Effect::None, |launch| Effect::StartServer(Box::new(launch)))
     }
