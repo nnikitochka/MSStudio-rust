@@ -256,6 +256,9 @@ pub(crate) struct PreviewText {
     metadata: PreviewMetadata,
 }
 
+pub(crate) const MAX_EDITOR_LINES: usize = 25_000;
+pub(crate) const MAX_EDITOR_LINE_COLUMNS: usize = 65_536;
+
 impl PreviewText {
     #[cfg(test)]
     pub(crate) fn new(text: String) -> Self {
@@ -360,7 +363,7 @@ impl PreviewText {
         let analysis = self.analysis()?;
         let line = line.checked_sub(1)?;
         let column = column.checked_sub(1)?;
-        if line >= self.line_count() || column > 65_536 {
+        if line >= self.line_count() || column > MAX_EDITOR_LINE_COLUMNS {
             return None;
         }
         let range = self.line_range(line);
@@ -486,7 +489,8 @@ impl PreviewText {
     }
 
     pub(crate) fn pathological_editor_size(&self) -> bool {
-        self.line_count() > 25_000 || self.metadata.max_line_columns > 65_536
+        self.line_count() > MAX_EDITOR_LINES
+            || self.metadata.max_line_columns > MAX_EDITOR_LINE_COLUMNS
     }
 
     pub(crate) fn max_line_columns(&self) -> usize {

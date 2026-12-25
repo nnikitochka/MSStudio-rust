@@ -68,9 +68,10 @@ fn word_delete_stops_at_empty_edges_and_rejects_an_oversized_merged_row() {
         assert_eq!(f.snapshot(), ("a".into(), cursor));
         assert!(!f.workspace.edit_dirty(f.file));
     }
-    let text = format!("{}\n{}", "a".repeat(5000), "b".repeat(5000));
+    let half = MAX_EDITOR_LINE_COLUMNS / 2 + 1;
+    let text = format!("{}\n{}", "a".repeat(half), "b".repeat(half));
     let mut f = Fixture::new("x.txt", &text);
-    let cursor = Selection::caret(5000);
+    let cursor = Selection::caret(half);
     f.select(cursor);
     let revision = f.revision();
     let input = f.input(vec![E::DeleteWord { backward: false }]);

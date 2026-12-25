@@ -13,8 +13,8 @@ use structure::Expansion;
 
 use super::{Documents, EditState, MAX_EDIT_BYTES};
 use crate::workspace::{
-    AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxAnalysis, SyntaxSnapshot,
-    Workspace,
+    AnalysisSnapshot, FileId, MAX_EDITOR_LINE_COLUMNS, MAX_EDITOR_LINES, PreviewMetadata,
+    PreviewText, SyntaxAnalysis, SyntaxSnapshot, Workspace,
     editor_commands::{
         self, Operation,
         diagnostic::{self, DiagnosticDirection},
@@ -25,10 +25,6 @@ use crate::workspace::{
 };
 
 const MAX_COMMANDS: usize = 4096;
-const MAX_LINES: usize = 25_000;
-// Опытный viewport пока раскладывает не более этого числа колонок.
-// Файлы с более длинной строкой не переводим с обычного редактора.
-const MAX_LINE_COLUMNS: usize = 8192;
 
 pub(crate) struct ExperimentalDocument {
     pub revision: Revision,
@@ -167,7 +163,7 @@ pub(super) struct ExperimentalState {
 
 impl ExperimentalState {
     pub(super) fn new(preview: &PreviewText, limit: TextLimit) -> Option<Self> {
-        if preview.max_line_columns() > MAX_LINE_COLUMNS {
+        if preview.max_line_columns() > MAX_EDITOR_LINE_COLUMNS {
             return None;
         }
         Some(Self {
@@ -503,7 +499,7 @@ impl ExperimentalState {
         if exact.is_some_and(|(source, _)| source != selection) {
             return Err(EditError::StaleRevision);
         }
-        if rows == 0 || rows.unsigned_abs() as usize > MAX_LINES {
+        if rows == 0 || rows.unsigned_abs() as usize > MAX_EDITOR_LINES {
             return Err(EditError::InvalidBoundary);
         }
         let text = self.buffer.text();
@@ -774,8 +770,8 @@ impl Workspace {
                 let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
                 let guard = |impact: msstudio::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
-                    impact.lines <= MAX_LINES
-                        && max_columns <= MAX_LINE_COLUMNS
+                    impact.lines <= MAX_EDITOR_LINES
+                        && max_columns <= MAX_EDITOR_LINE_COLUMNS
                         && self.reserve_preview(
                             input.id,
                             impact.upper_retained_bytes + disk_bytes + metadata_bytes,
@@ -1197,3 +1193,6 @@ mod vertical_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod readonly_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod long_row_tests;

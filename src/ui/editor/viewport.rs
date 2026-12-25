@@ -10,13 +10,13 @@ use eframe::egui::{
 
 use crate::{
     theme::{EditorPalette, metrics},
-    workspace::PreviewText,
+    workspace::{PreviewText, TextSource},
 };
 
 use super::{color, document_layout, gutter, scroll, scroll::IslandScrollArea};
 
 /// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
-const MAX_VISIBLE_LINE_COLUMNS: usize = 8192;
+const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
 const END_PADDING: f32 = 8.;
 pub(super) const CONTENT_TOP: i8 = 6;
 
@@ -81,7 +81,11 @@ impl Viewport {
                 self.gutter.forward_wheel(parent, ui);
                 // Стартовая ширина по индексу документа, без раскладки
                 // невидимых строк. Видимый ряд может расширить её.
-                let columns = document.max_line_columns().min(MAX_VISIBLE_LINE_COLUMNS);
+                let columns = if full_rows(document) {
+                    document.max_line_columns()
+                } else {
+                    document.max_line_columns().min(MAX_PREVIEW_LINE_COLUMNS)
+                };
                 ui.set_min_width(text_inset() + self.cell_width * columns as f32 + END_PADDING);
                 draw_rows(ui, rows);
             },
@@ -95,6 +99,10 @@ impl Viewport {
             (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).max(0.),
         )
     }
+}
+
+fn full_rows(document: &PreviewText) -> bool {
+    matches!(&document.text, TextSource::Experimental(_))
 }
 
 fn text_inset() -> f32 {
@@ -120,20 +128,25 @@ impl VisualLine {
         demo: bool,
     ) -> Self {
         let range = document.line_range(line);
-        // Полную строку в пределах лимита никогда не прячем из-за
-        // смещения каретки в конец (в том числе в editable candidate).
-        let first_column = focus_column.map_or(0, window_start);
-        let first_column = if first_column != 0
-            && document.text[range.clone()]
-                .chars()
-                .nth(MAX_VISIBLE_LINE_COLUMNS)
-                .is_none()
-        {
-            0
+        let line = &document.text[range.clone()];
+        let (first_column, source, clipped_right, byte) = if full_rows(document) {
+            // Workspace допускает к редактированию только ограниченные
+            // строки. Не срезаем их по положению каретки: один настоящий
+            // X нужен для scrollbar, выбора и hit-test на всей строке.
+            (0, line, false, 0)
         } else {
-            first_column
+            let first_column = focus_column.map_or(0, window_start);
+            // У длинного read-only preview оставляем прежнее ограниченное
+            // окно; обычную строку, помещающуюся в него, не обрезаем.
+            let first_column =
+                if first_column != 0 && line.chars().nth(MAX_PREVIEW_LINE_COLUMNS).is_none() {
+                    0
+                } else {
+                    first_column
+                };
+            let (source, clipped_right, byte) = window(line, first_column);
+            (first_column, source, clipped_right, byte)
         };
-        let (source, clipped_right, byte) = window(&document.text[range.clone()], first_column);
         let offset = range.start + byte;
         let galley = painter.layout_job(document_layout(document, source, offset, palette, demo));
         Self {
@@ -241,8 +254,8 @@ fn byte_at_index(source: &str, index: usize) -> Option<usize> {
 
 fn window_start(column: usize) -> usize {
     let index = column.saturating_sub(1);
-    if index >= MAX_VISIBLE_LINE_COLUMNS - msstudio::config_search::MAX_QUERY_CHARS {
-        index.saturating_sub(MAX_VISIBLE_LINE_COLUMNS / 2)
+    if index >= MAX_PREVIEW_LINE_COLUMNS - msstudio::config_search::MAX_QUERY_CHARS {
+        index.saturating_sub(MAX_PREVIEW_LINE_COLUMNS / 2)
     } else {
         0
     }
@@ -251,7 +264,7 @@ fn window_start(column: usize) -> usize {
 fn window(line: &str, start_column: usize) -> (&str, bool, usize) {
     let start = byte_at_index(line, start_column).unwrap_or(line.len());
     let remaining = &line[start..];
-    let end = byte_at_index(remaining, MAX_VISIBLE_LINE_COLUMNS).unwrap_or(remaining.len());
+    let end = byte_at_index(remaining, MAX_PREVIEW_LINE_COLUMNS).unwrap_or(remaining.len());
     (&remaining[..end], end < remaining.len(), start)
 }
 
@@ -350,7 +363,7 @@ mod tests {
             assert!(!visual.first_fragment() && visual.clipped_right);
             assert_eq!(
                 visual.galley.text().chars().count(),
-                MAX_VISIBLE_LINE_COLUMNS
+                MAX_PREVIEW_LINE_COLUMNS
             );
             let target = document.text.find("needle").unwrap();
             let x = visual.local_x(target).unwrap();
@@ -370,6 +383,71 @@ mod tests {
             assert!(visual.caret_x(target_column, 8.).is_some());
         });
         assert_eq!(window_start(31), 0);
+    }
+
+    #[test]
+    fn bounded_candidate_long_line_keeps_a_single_coordinate_system() {
+        use msstudio::editor_engine::{EditorBuffer, TextLimit};
+
+        let source = format!("{}🐈\tneedle\nlast\n", "Ж".repeat(65_500));
+        let buffer = EditorBuffer::new(source, TextLimit::default()).unwrap();
+        let document =
+            PreviewText::for_engine_snapshot(buffer.view().clone(), Path::new("long.txt"));
+        let needle = document.text.find("needle").unwrap();
+        let (_, column) = document.line_column(needle);
+        assert!(column > MAX_PREVIEW_LINE_COLUMNS);
+        frame(1.25, |ui| {
+            let palette = &ISLAND_DARK.editor;
+            let viewport =
+                Viewport::new(ui, ui.max_rect().shrink(4.), document.line_count(), palette);
+            let line = VisualLine::layout(ui.painter(), &document, 0, Some(column), palette, false);
+            let x = line.local_x(needle).unwrap();
+            assert!(line.first_fragment() && !line.clipped_right);
+            assert_eq!(line.range(), document.line_range(0));
+            let (saved_x, saved_range) = (x, line.range());
+            assert!(line.caret_x(column, viewport.cell_width).unwrap() > 65_000.);
+            let layout_at_start =
+                VisualLine::layout(ui.painter(), &document, 0, None, palette, false);
+            assert_eq!(layout_at_start.local_x(needle), Some(saved_x));
+            assert_eq!(layout_at_start.range(), saved_range);
+
+            // Та же строка после горизонтального скролла: hit-test
+            // попадает в UTF-8 исходник, а не в начало условного окна.
+            let origin = pos2(110. - x, 60.);
+            let point = pos2(110., origin.y + line.galley.size().y * 0.5);
+            assert_eq!(line.hit(point, origin), (needle, column));
+            assert!(line.local_x(document.line_range(0).end).unwrap() + origin.x > 110.);
+
+            let (mut child, area) =
+                viewport.scroller(ui, "test-viewport", Id::unique("candidate-long"), None);
+            let output = viewport.show(
+                ui,
+                &mut child,
+                area.scroll_offset(vec2(x - 110., 0.)),
+                &document,
+                |row_ui, rows| {
+                    assert!(rows.len() <= document.line_count());
+                    for index in rows {
+                        let visual = VisualLine::layout(
+                            row_ui.painter(),
+                            &document,
+                            index,
+                            None,
+                            palette,
+                            false,
+                        );
+                        row_ui.allocate_exact_size(
+                            vec2(
+                                visual.width(viewport.cell_width),
+                                metrics::EDITOR_LINE_HEIGHT,
+                            ),
+                            Sense::hover(),
+                        );
+                    }
+                },
+            );
+            assert!(output.state.clamped_offset().x > 65_000.);
+        });
     }
 
     #[test]

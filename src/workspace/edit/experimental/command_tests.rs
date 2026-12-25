@@ -344,7 +344,7 @@ fn operation_token_and_budget_never_partially_edit_or_publish_clipboard() {
     f.run(vec![E::Undo]);
     assert_eq!(f.snapshot(), original);
 
-    let source = "x".repeat(MAX_LINE_COLUMNS);
+    let source = "x".repeat(MAX_EDITOR_LINE_COLUMNS);
     let mut f = Fixture::new("test.txt", &source);
     f.select(Selection {
         anchor: source.len(),

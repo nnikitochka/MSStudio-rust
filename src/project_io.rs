@@ -1415,7 +1415,12 @@ mod tests {
         f.state.configure_experimental_editor(true);
         let now = std::time::Instant::now();
         let target = f.root.join("config.yml");
-        let input = experimental_batch(&f.state, vec![E::Insert("x".repeat(8193))]);
+        let input = experimental_batch(
+            &f.state,
+            vec![E::Insert(
+                "x".repeat(crate::workspace::MAX_EDITOR_LINE_COLUMNS + 1),
+            )],
+        );
         let failure = f.state.apply_experimental_input(input, now);
         assert_eq!(
             failure.error,

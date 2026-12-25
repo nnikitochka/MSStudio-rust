@@ -126,7 +126,7 @@ fn stale_revision_direction_and_ambiguous_batch_do_not_touch_document() {
 
 #[test]
 fn invalid_utf8_target_and_oversized_copy_are_atomic_refusals() {
-    let source = format!("ё\n{}", "x".repeat(MAX_LINE_COLUMNS));
+    let source = format!("ё\n{}", "x".repeat(MAX_EDITOR_LINE_COLUMNS));
     let mut f = Fixture::new("config.txt", &source);
     let selection = Selection { anchor: 0, head: 2 };
     f.select(selection);

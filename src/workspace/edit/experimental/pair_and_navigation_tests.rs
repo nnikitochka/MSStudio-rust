@@ -188,7 +188,7 @@ fn pair_provenance_is_not_carried_across_undo_pointer_or_abandoned_typing_sessio
 
 #[test]
 fn overflowing_pair_or_invalid_replacement_does_not_change_provenance_or_undo() {
-    let source = " ".repeat(MAX_LINE_COLUMNS - 1);
+    let source = " ".repeat(MAX_EDITOR_LINE_COLUMNS - 1);
     let mut f = Fixture::new("config.json", &source);
     f.select(Selection::caret(source.len()));
     let initial = f.snapshot();
