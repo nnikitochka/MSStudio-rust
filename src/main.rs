@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 #[cfg(target_os = "linux")]
 mod linux_file_drop;
 #[cfg(target_os = "linux")]
@@ -24,6 +29,26 @@ fn main() -> eframe::Result {
     let smoke = std::env::args_os().any(|arg| arg == "--smoke");
     let empty_window = std::env::args_os().any(|arg| arg == "--empty-window");
     let diagnostics = smoke || std::env::args_os().any(|arg| arg == "--gpu-info");
+    #[cfg(all(windows, not(debug_assertions), not(test)))]
+    if diagnostics {
+        // Релизное GUI-приложение не открывает лишнюю консоль. Диагностика
+        // при запуске из shell использует родительскую; перенаправленные
+        // stderr handles остаются без изменений.
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+            },
+        };
+        // SAFETY: проверяем стандартный handle текущего процесса; AttachConsole
+        // не сохраняет указатели и при отсутствии консоли просто возвращает отказ.
+        unsafe {
+            let stderr = GetStdHandle(STD_ERROR_HANDLE);
+            if stderr.is_null() || stderr == INVALID_HANDLE_VALUE {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
