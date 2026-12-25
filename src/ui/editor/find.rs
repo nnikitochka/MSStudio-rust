@@ -570,7 +570,8 @@ pub(super) fn render(
     } else {
         super::editable::composition_active(ui.ctx(), doc)
     };
-    let open = if enabled && !composing_document {
+    let body_dragging = super::experimental::text_drag_active(ui.ctx(), doc);
+    let open = if enabled && !composing_document && !body_dragging {
         open_shortcut(ui)
     } else {
         None
@@ -628,13 +629,13 @@ pub(super) fn render(
         ui.memory_mut(|mem| mem.request_focus(query_id));
         selection(ui, query_id, &state.query);
     }
-    let body_composing = doc.experimental.is_some() && composing_document;
+    let body_captured = body_dragging || (doc.experimental.is_some() && composing_document);
     let composing =
-        enabled && !body_composing && observe_ime(ui, [query_id, replace_id], &mut state);
+        enabled && !body_captured && observe_ime(ui, [query_id, replace_id], &mut state);
     let previous_field = ui
         .memory(|mem| mem.focused())
         .filter(|id| *id == query_id || *id == replace_id);
-    let keyboard = if enabled && !body_composing {
+    let keyboard = if enabled && !body_captured {
         keyboard(ui, query_id, replace_id, composing)
     } else {
         Intent::default()
@@ -648,9 +649,9 @@ pub(super) fn render(
         ROW
     };
     let bar = body.with_max_y((body.top() + bar_height).min(body.bottom()));
-    let mut buttons = if body_composing {
-        // Пока IME принадлежит документу, поле поиска не может забрать
-        // его отложенный Commit при смешанном клике/вводе.
+    let mut buttons = if body_captured {
+        // Пока документ владеет IME или перетаскиванием, поле поиска
+        // не заимствует его события, в том числе Escape.
         ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
             controls(ui, bar, widget, &mut state, language, theme)
         })
@@ -658,7 +659,7 @@ pub(super) fn render(
     } else {
         controls(ui, bar, widget, &mut state, language, theme)
     };
-    if !enabled || body_composing {
+    if !enabled || body_captured {
         buttons = Intent::default();
     } else if (buttons.move_back.is_some() || buttons.replace.is_some())
         && let Some(previous_field) = previous_field

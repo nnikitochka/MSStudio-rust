@@ -18,6 +18,7 @@ use crate::workspace::{
     editor_commands::{
         self, Operation,
         diagnostic::{self, DiagnosticDirection},
+        drag::destination_selection,
         pairs::{self, Pairs},
     },
     navigation,
@@ -44,16 +45,38 @@ pub(crate) struct ExperimentalInput {
 }
 
 pub(crate) enum EditorInput {
-    SetCaret { byte: usize, extend: bool },
-    SetSelection { anchor: usize, head: usize },
+    SetCaret {
+        byte: usize,
+        extend: bool,
+    },
+    SetSelection {
+        anchor: usize,
+        head: usize,
+    },
     PublishSelection,
     EndTyping,
-    ExpandSelection { shrink: bool },
+    ExpandSelection {
+        shrink: bool,
+    },
     Operation(Operation),
     Diagnostic(DiagnosticDirection),
-    FindJump { range: Range<usize>, select: bool },
-    ReplaceRange { range: Range<usize>, text: String },
-    Move { direction: EditorMove, extend: bool },
+    FindJump {
+        range: Range<usize>,
+        select: bool,
+    },
+    ReplaceRange {
+        range: Range<usize>,
+        text: String,
+    },
+    DropSelection {
+        source: Selection,
+        target: usize,
+        copy: bool,
+    },
+    Move {
+        direction: EditorMove,
+        extend: bool,
+    },
     Insert(String),
     Type(String),
     Backspace,
@@ -356,6 +379,53 @@ impl ExperimentalState {
         Ok(outcome)
     }
 
+    fn drop_selection(
+        &mut self,
+        revision: Revision,
+        source: Selection,
+        target: usize,
+        copy: bool,
+        guard: impl FnOnce(EditImpact) -> bool,
+    ) -> Result<EditOutcome, EditError> {
+        // Выделение может измениться без новой ревизии текста. Одного
+        // совпадения байтовых границ недостаточно: проверяем и направление.
+        if self.buffer.selections().ranges() != [source] {
+            return Err(EditError::StaleRevision);
+        }
+        let range = source.range();
+        let Some(selection) =
+            destination_selection(self.buffer.text(), range.clone(), target, copy)?
+        else {
+            return Ok(EditOutcome::Unchanged);
+        };
+        // Не собираем замену с нетронутым текстом между исходником и целью.
+        // Копируем только перемещаемый фрагмент, затем фиксируем одну транзакцию.
+        let payload = self.buffer.text()[range.clone()].to_owned();
+        let insert = Replacement {
+            range: target..target,
+            text: &payload,
+        };
+        let outcome = if copy {
+            self.buffer
+                .apply_guarded(revision, &[insert], &[selection], 0, guard)?
+        } else {
+            let before = target < range.start;
+            let remove = Replacement { range, text: "" };
+            let edits = if before {
+                [insert, remove]
+            } else {
+                [remove, insert]
+            };
+            self.buffer
+                .apply_guarded(revision, &edits, &[selection], 0, guard)?
+        };
+        if outcome != EditOutcome::Unchanged {
+            self.pairs.clear();
+            self.expansion = None;
+        }
+        Ok(outcome)
+    }
+
     fn line_column(&self) -> (usize, usize) {
         let head = self.displayed_caret();
         let line = self
@@ -524,6 +594,17 @@ impl Workspace {
         {
             return feedback;
         }
+        // Hit-test при отпускании принадлежит отдельному жесту. Не
+        // применяем соседний ввод, если UI прислал неоднозначный пакет.
+        if input.commands.len() != 1
+            && input
+                .commands
+                .iter()
+                .any(|command| matches!(command, EditorInput::DropSelection { .. }))
+        {
+            feedback.error = Some(EditError::StaleRevision);
+            return feedback;
+        }
         // Забираем ровно состояние текущего файла: reserve может вытеснить
         // другие чистые вкладки, но проверяется до изменения текста/undo.
         let Some(mut state) = self.edits.states.remove(&input.id) else {
@@ -639,6 +720,11 @@ impl Workspace {
                         }
                         outcome
                     }
+                    EditorInput::DropSelection {
+                        source,
+                        target,
+                        copy,
+                    } => editor.drop_selection(input.revision, source, target, copy, guard),
                     EditorInput::PublishSelection => {
                         let range = editor.buffer.selections().primary().range();
                         if !range.is_empty() {
@@ -946,3 +1032,6 @@ mod pair_and_navigation_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod structure_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod drag_tests;

@@ -584,7 +584,7 @@ impl Studio {
                         origin,
                         &response,
                         &number_response,
-                        index,
+                        (index, cell_width),
                     );
                     surface.paint_selection(content, &visual, (origin, row), index, cell_width);
                     if index + 1 == line {

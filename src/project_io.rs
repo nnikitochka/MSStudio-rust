@@ -1234,6 +1234,59 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn experimental_text_drop_and_single_undo_preserve_disk_bom_crlf() {
+        use crate::presentation::EditorInput as E;
+        use msstudio::editor_engine::Selection;
+        let original = "\u{feff}title: ё🚀\r\nsecond: x\r\nlast: 42\r\n";
+        let moved = "\u{feff}second: x\r\nlast: 42\r\ntitle: ё🚀\r\n";
+        let mut f = EditingFixture::for_file("config.yml", original);
+        f.state.configure_experimental_editor(true);
+        let now = std::time::Instant::now();
+        let file = f.root.join("config.yml");
+        let primary = Selection {
+            anchor: 0,
+            head: "title: ё🚀\n".len(),
+        };
+        let input = experimental_batch(
+            &f.state,
+            vec![E::SetSelection {
+                anchor: primary.anchor,
+                head: primary.head,
+            }],
+        );
+        assert!(f.state.apply_experimental_input(input, now).changed);
+        let input = experimental_batch(
+            &f.state,
+            vec![E::DropSelection {
+                source: primary,
+                target: "title: ё🚀\nsecond: x\nlast: 42\n".len(),
+                copy: false,
+            }],
+        );
+        let feedback = f.state.apply_experimental_input(input, now);
+        assert!(feedback.text_changed && feedback.error.is_none());
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        for (command, bytes) in [(None, moved), (Some(E::Undo), original)] {
+            if let Some(command) = command {
+                let input = experimental_batch(&f.state, vec![command]);
+                assert!(f.state.apply_experimental_input(input, now).text_changed);
+            }
+            for phase in [SavePhase::Record, SavePhase::Commit] {
+                let job = f.state.next_save(now, true).0.unwrap();
+                assert_eq!(job.phase, phase);
+                f.save(job).unwrap();
+            }
+            assert_eq!(fs::read(&file).unwrap(), bytes.as_bytes());
+            assert!(!f.state.edit_pending(&[f.file]));
+        }
+        let doc = f.state.model().editor.document.unwrap();
+        assert_eq!(doc.experimental.unwrap().primary, primary);
+        let input = experimental_batch(&f.state, vec![E::Undo]);
+        assert!(!f.state.apply_experimental_input(input, now).changed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn experimental_editor_preserves_order_bom_crlf_and_late_record() {
         use crate::presentation::{EditorInput as E, EditorMove};
         let original = "\u{feff}value: old\r\nlater: 42\r\n";

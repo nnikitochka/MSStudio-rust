@@ -19,7 +19,7 @@ pub(super) struct Fill {
     shape: ShapeIdx,
 }
 
-fn bounds(
+pub(super) fn bounds(
     document: &PreviewText,
     selected: &Range<usize>,
     visual: &VisualLine,

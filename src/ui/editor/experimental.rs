@@ -24,6 +24,7 @@ use super::{
 pub(super) mod find_input;
 mod pointer;
 mod selection_rows;
+mod text_drag;
 
 use pointer::{Gesture, Hit, PointerHit, PointerKind};
 
@@ -36,6 +37,7 @@ struct Interaction {
     frame: u64,
     caret: usize,
     gesture: Gesture,
+    text_drag: Option<text_drag::Drag>,
     skip_reveal: bool,
     preedit: String,
     preedit_active: bool,
@@ -170,6 +172,15 @@ pub(super) fn composition_active(ctx: &Context, owner: Id) -> bool {
     Interaction::lookup(ctx, owner).is_some_and(|state| state.owns_composition)
 }
 
+pub(super) fn text_drag_active(ctx: &Context, document: &EditorDocument) -> bool {
+    let owner = super::editable::widget_id(document.epoch, document.id, document.generation);
+    document.experimental.as_ref().is_some_and(|model| {
+        Interaction::lookup(ctx, owner)
+            .and_then(|state| state.text_drag)
+            .is_some_and(|drag| drag.matches(model))
+    })
+}
+
 /// Обычный набор клавиш уже принадлежит этой поверхности. Его можно
 /// применить перед построением модели, не раскладывая предыдущий снимок.
 /// Мышь, IME и глобальные команды требуют обычного порядка обработки.
@@ -179,8 +190,9 @@ pub(in crate::ui) fn take_prepaint_input(
 ) -> Option<ExperimentalInput> {
     let owner = super::editable::widget_id(target.epoch, target.id, target.generation);
     if !typing_has_owner(ctx, &target)
-        || !Interaction::lookup(ctx, owner)
-            .is_some_and(|state| !state.gesture.dragging() && !state.owns_composition)
+        || !Interaction::lookup(ctx, owner).is_some_and(|state| {
+            !state.gesture.dragging() && state.text_drag.is_none() && !state.owns_composition
+        })
     {
         return None;
     }
@@ -249,7 +261,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
                     ctx,
                     super::editable::widget_id(doc.epoch, doc.id, doc.generation),
                 )
-                .is_some_and(|state| state.owns_composition)
+                .is_some_and(|state| state.owns_composition || text_drag_active(ctx, doc))
         })
 }
 
@@ -303,6 +315,7 @@ impl<'a> Surface<'a> {
             frame: ui.ctx().cumulative_frame_nr(),
             caret,
             gesture: Gesture::default(),
+            text_drag: None,
             skip_reveal: false,
             preedit: String::new(),
             preedit_active: false,
@@ -313,12 +326,19 @@ impl<'a> Surface<'a> {
             owns_composition: false,
         });
         state.gesture.reconcile(model.revision);
+        if state
+            .text_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.matches(model))
+        {
+            state.text_drag = None;
+        }
         let (window_focused, pointer, overflow, auto_drag) = ui.input(|input| {
             let focused = input.focused && input.viewport().visible() != Some(false);
             if input.events.len() > MAX_PLATFORM_EVENTS {
                 return (focused, Vec::new(), true, None);
             }
-            let mut down = state.gesture.dragging();
+            let mut down = state.gesture.dragging() || state.text_drag.is_some();
             let mut hits = Vec::new();
             for event in &input.events {
                 let (pos, kind) = match *event {
@@ -351,6 +371,8 @@ impl<'a> Surface<'a> {
                         },
                         kind,
                         target: None,
+                        selected_text: false,
+                        drop_target: None,
                     });
                 }
             }
@@ -366,6 +388,21 @@ impl<'a> Surface<'a> {
                     target_pos: bounded_pointer(pos, document_rect, viewport_rect),
                     kind: PointerKind::Auto,
                     target: None,
+                    selected_text: false,
+                    drop_target: None,
+                });
+            }
+            if down
+                && state.text_drag.is_some()
+                && let Some(pos) = input.pointer.latest_pos()
+            {
+                hits.push(PointerHit {
+                    pos,
+                    target_pos: pos,
+                    kind: PointerKind::Hover,
+                    target: None,
+                    selected_text: false,
+                    drop_target: None,
                 });
             }
             (focused, hits, false, auto_drag)
@@ -381,9 +418,10 @@ impl<'a> Surface<'a> {
                 || !state.logical_focus
                 || ui.memory(|memory| memory.has_focus(owner)));
         state.logical_focus = editor_active;
-        if !focused {
+        if !focused || overflow {
             state.cancel_composition();
             state.gesture.cancel();
+            state.text_drag = None;
         }
         let old_caret = state.caret;
         let frame = ui.ctx().cumulative_frame_nr();
@@ -421,6 +459,7 @@ impl<'a> Surface<'a> {
         self.focused
             && self.state.caret != self.old_caret
             && !self.state.gesture.dragging()
+            && self.state.text_drag.is_none()
             && !self.skip_reveal
     }
 
@@ -444,7 +483,7 @@ impl<'a> Surface<'a> {
         origin: Pos2,
         row: &Response,
         number: &Response,
-        index: usize,
+        (index, cell_width): (usize, f32),
     ) {
         if self.enabled {
             let owns_press = |response: &Response| {
@@ -457,7 +496,7 @@ impl<'a> Surface<'a> {
                 if text_area.contains(hit.target_pos)
                     && (hit.kind != PointerKind::Press || owns_press(row))
                 {
-                    hit.target = Some(Hit::from_visual(
+                    let target = Hit::from_visual(
                         &self.active.document,
                         visual,
                         origin,
@@ -465,7 +504,38 @@ impl<'a> Surface<'a> {
                         hit.target_pos,
                         index,
                         false,
-                    ));
+                    );
+                    if hit.kind == PointerKind::Press {
+                        let chosen = self.active.experimental.as_ref().expect("virtual document");
+                        hit.selected_text = selection_rows::bounds(
+                            &self.active.document,
+                            &chosen.primary.range(),
+                            visual,
+                            (origin, row.rect),
+                            index,
+                            cell_width,
+                        )
+                        .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos))
+                            && !(self.active.document.analysis().is_some()
+                                && super::links::hit(
+                                    &visual.galley,
+                                    visual.range().start,
+                                    self.active.document.links(),
+                                    origin,
+                                    text_area,
+                                    hit.pos,
+                                )
+                                .is_some());
+                    } else {
+                        hit.record_drop(
+                            &target,
+                            visual,
+                            origin,
+                            row.rect,
+                            text_area.intersect(self.viewport_rect),
+                        );
+                    }
+                    hit.target = Some(target);
                 } else if number.rect.contains(hit.target_pos)
                     && (hit.kind != PointerKind::Press || owns_press(number))
                 {
@@ -485,7 +555,15 @@ impl<'a> Surface<'a> {
                     if before_first || after_last {
                         // Между концом короткого файла и низом редактора нет
                         // галлеи, но уже захваченный drag продолжается до EOF.
-                        hit.target = Some(Hit::boundary(&self.active.document, index, after_last));
+                        let target = Hit::boundary(&self.active.document, index, after_last);
+                        hit.record_drop(
+                            &target,
+                            visual,
+                            origin,
+                            row.rect,
+                            ui.clip_rect().intersect(self.viewport_rect),
+                        );
+                        hit.target = Some(target);
                     }
                 }
             }
@@ -545,6 +623,23 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn auto_scroll(&self, ui: &Ui) {
+        if self.focused
+            && self
+                .state
+                .text_drag
+                .as_ref()
+                .is_some_and(text_drag::Drag::moving)
+        {
+            let [x, y] = self
+                .active
+                .scroll
+                .unwrap_or_default()
+                .map(|offset| offset as f32);
+            let height = f32::from(CONTENT_TOP)
+                + self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT;
+            text_drag::auto_scroll(ui, self.viewport_rect, vec2(x, y), height);
+            return;
+        }
         let Some(pos) = self.auto_drag.filter(|_| self.focused) else {
             return;
         };
@@ -598,6 +693,8 @@ impl<'a> Surface<'a> {
             commands.push(EditorInput::EndTyping);
         }
         if self.focused && self.overflow {
+            self.state.owned_last_frame = false;
+            self.state.store(ui.ctx());
             return Some(Err(Label::EditorExperimentalInputInterrupted));
         }
         let mut stale_commit = false;
@@ -610,7 +707,27 @@ impl<'a> Surface<'a> {
             )
         });
         let time = ui.input(|input| input.time);
-        if self.enabled {
+        let drag = (self.focused && !self.state.owns_composition)
+            .then(|| {
+                text_drag::route(
+                    ui,
+                    &mut self.state.text_drag,
+                    &mut self.state.gesture,
+                    self.active.experimental.as_ref().expect("virtual document"),
+                    &self.pointer,
+                    (delay, distance),
+                )
+            })
+            .flatten();
+        if let Some(drag) = drag {
+            drag.paint(ui, self.viewport_rect, color(palette.caret));
+            self.state.skip_reveal = true;
+            if drag.interrupt_ime {
+                self.state.invalid_ime_commit = true;
+                interrupt_ime = true;
+            }
+            commands.extend(drag.command);
+        } else if self.enabled {
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -771,20 +888,27 @@ impl<'a> Surface<'a> {
             ui.memory_mut(|memory| memory.request_focus(self.state.owner));
             if let Some((rect, left)) = self.caret_rect {
                 let frame = ui.ctx().cumulative_frame_nr();
-                caret::paint_virtual(
-                    ui,
-                    self.state.owner,
-                    self.state.caret,
-                    (rect, left),
-                    self.viewport_rect,
-                    !commands.is_empty()
-                        || ui.ctx().data(|data| {
-                            data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
-                                == Some((self.state.owner, frame))
-                        }),
-                    color(palette.caret),
-                );
-                paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
+                if !self
+                    .state
+                    .text_drag
+                    .as_ref()
+                    .is_some_and(text_drag::Drag::moving)
+                {
+                    caret::paint_virtual(
+                        ui,
+                        self.state.owner,
+                        self.state.caret,
+                        (rect, left),
+                        self.viewport_rect,
+                        !commands.is_empty()
+                            || ui.ctx().data(|data| {
+                                data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
+                                    == Some((self.state.owner, frame))
+                            }),
+                        color(palette.caret),
+                    );
+                    paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
+                }
                 let global = ui
                     .ctx()
                     .layer_transform_to_global(ui.layer_id())
@@ -1049,6 +1173,11 @@ mod tests {
                     // раскладки; сами границы проверяются тестами viewport.
                     for hit in &mut surface.pointer {
                         hit.target = Some(Hit::test_at(2));
+                        hit.selected_text = true;
+                        hit.drop_target = rect.contains(hit.pos).then_some(text_drag::Target {
+                            byte: 2,
+                            caret: Rect::from_min_size(hit.pos, vec2(0., 20.)),
+                        });
                     }
                     batch = surface.finish(child, &ISLAND_DARK.editor);
                 });
@@ -1056,6 +1185,235 @@ mod tests {
         )
         .drop_without_applying_deltas();
         batch
+    }
+
+    fn selected_fixture(anchor: usize, head: usize) -> EditorDocument {
+        let mut doc = fixture();
+        doc.experimental.as_mut().unwrap().primary = Selection { anchor, head };
+        doc
+    }
+
+    fn primary(at: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn selected_text_drag_owns_the_pointer_and_emits_one_revision_bound_drop() {
+        let ctx = Context::default();
+        let doc = selected_fixture(7, 5);
+        let source = pos2(100., 110.);
+        let target = pos2(140., 145.);
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![primary(source, true, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+        assert!(text_drag_active(&ctx, &doc));
+        assert!(route(&ctx, &doc, true, false, vec![Event::PointerMoved(target)]).is_none());
+        let release = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![primary(target, false, Modifiers::CTRL)],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert_eq!(
+            release.revision,
+            doc.experimental.as_ref().unwrap().revision
+        );
+        assert!(matches!(
+            release.commands.as_slice(),
+            [EditorInput::DropSelection {
+                source: Selection { anchor: 7, head: 5 },
+                target: 2,
+                copy: true,
+            }]
+        ));
+        assert!(!text_drag_active(&ctx, &doc));
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![primary(target, false, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn held_selection_stays_until_release_and_repeated_click_uses_regular_selection() {
+        let ctx = Context::default();
+        let doc = selected_fixture(7, 5);
+        let at = pos2(100., 110.);
+        assert!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![primary(at, true, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+        let click = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![primary(at, false, Modifiers::NONE)],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            click.commands.as_slice(),
+            [EditorInput::SetCaret {
+                byte: 2,
+                extend: false
+            }]
+        ));
+        let repeated = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![primary(at, true, Modifiers::NONE)],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            repeated.commands.as_slice(),
+            [EditorInput::SetSelection { .. }]
+        ));
+        assert!(!text_drag_active(&ctx, &doc));
+    }
+
+    #[test]
+    fn drop_never_mutates_on_ambiguous_cancelled_stale_or_outside_pointer() {
+        let source = pos2(100., 110.);
+        let target = pos2(140., 145.);
+        for conflict in [
+            key(Key::Escape, Modifiers::NONE),
+            Event::Text("x".into()),
+            Event::Ime(ImeEvent::Preedit {
+                text: "入力".into(),
+                active_range_chars: None,
+            }),
+            Event::Ime(ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+            primary(source, true, Modifiers::NONE),
+        ] {
+            let ctx = Context::default();
+            let doc = selected_fixture(7, 5);
+            assert!(
+                route(
+                    &ctx,
+                    &doc,
+                    true,
+                    false,
+                    vec![primary(source, true, Modifiers::NONE)]
+                )
+                .is_none()
+            );
+            assert!(
+                route(
+                    &ctx,
+                    &doc,
+                    true,
+                    false,
+                    vec![
+                        Event::PointerMoved(target),
+                        primary(target, false, Modifiers::NONE),
+                        conflict
+                    ]
+                )
+                .is_none()
+            );
+        }
+        let ctx = Context::default();
+        let doc = selected_fixture(7, 5);
+        let combined = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![
+                primary(source, true, Modifiers::NONE),
+                Event::PointerMoved(target),
+                primary(target, false, Modifiers::NONE),
+            ],
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(
+            combined
+                .commands
+                .iter()
+                .all(|command| !matches!(command, EditorInput::DropSelection { .. }))
+        );
+
+        for variant in 0..5 {
+            let ctx = Context::default();
+            let mut doc = if variant == 0 {
+                selected_fixture(1, 3)
+            } else {
+                selected_fixture(7, 5)
+            };
+            assert!(
+                route(
+                    &ctx,
+                    &doc,
+                    true,
+                    false,
+                    vec![primary(source, true, Modifiers::NONE)]
+                )
+                .is_none()
+            );
+            let mut at = target;
+            let mut frozen = false;
+            let mut active = true;
+            match variant {
+                1 => doc.generation += 1,
+                2 => frozen = true,
+                3 => at = pos2(550., 155.),
+                4 => active = false,
+                _ => {}
+            }
+            let release = route(
+                &ctx,
+                &doc,
+                active,
+                frozen,
+                vec![primary(at, false, Modifiers::NONE)],
+            );
+            if variant == 4 {
+                // Возврат provenance клавиатуры не является правкой.
+                assert!(
+                    matches!(release, Some(Ok(input)) if matches!(input.commands.as_slice(), [EditorInput::EndTyping]))
+                );
+            } else {
+                assert!(release.is_none(), "unexpected drop for variant {variant}");
+            }
+        }
     }
 
     #[test]
@@ -1295,8 +1653,18 @@ mod tests {
             surface.pointer.push(PointerHit {
                 pos: at,
                 target_pos: at,
-                kind: PointerKind::Move,
+                kind: PointerKind::Release,
                 target: None,
+                selected_text: false,
+                drop_target: None,
+            });
+            surface.pointer.push(PointerHit {
+                pos: pos2(450., 180.),
+                target_pos: at,
+                kind: PointerKind::Release,
+                target: None,
+                selected_text: false,
+                drop_target: None,
             });
             let index = doc.document.line_count() - 1;
             let visual = VisualLine::layout(
@@ -1324,12 +1692,17 @@ mod tests {
                 visual.origin(row_rect, 8.),
                 &row,
                 &number,
-                index,
+                (index, 8.),
             );
             assert_eq!(
                 surface.pointer[0].target.as_ref().map(|hit| hit.byte),
                 Some(doc.document.text.len())
             );
+            assert_eq!(
+                surface.pointer[0].drop_target.map(|hit| hit.byte),
+                Some(doc.document.text.len())
+            );
+            assert!(surface.pointer[1].drop_target.is_none());
         })
         .drop_without_applying_deltas();
     }

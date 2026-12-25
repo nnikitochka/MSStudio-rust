@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use crate::workspace::editor_commands::drag::destination_selection;
+
 /// Одно непрерывное изменение исходного текста. selection — новый диапазон
 /// именно вставленного payload, не перемещённого вместе с ним промежутка.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -15,36 +17,27 @@ pub(super) fn drop_plan(
     target: usize,
     copy: bool,
 ) -> Option<DropPlan> {
-    if range.is_empty()
-        || range.start > range.end
-        || !text.is_char_boundary(range.start)
-        || !text.is_char_boundary(range.end)
-        || !text.is_char_boundary(target)
-        || (range.start..=range.end).contains(&target)
-    {
-        return None;
-    }
+    let selection = destination_selection(text, range.clone(), target, copy)
+        .ok()??
+        .range();
     let payload = &text[range.clone()];
-    let len = payload.len();
-    let (replace, replacement, new_start) = if copy {
-        (target..target, payload.to_owned(), target)
+    let (replace, replacement) = if copy {
+        (target..target, payload.to_owned())
     } else if target < range.start {
         (
             target..range.end,
             format!("{payload}{}", &text[target..range.start]),
-            target,
         )
     } else {
         (
             range.start..target,
             format!("{}{payload}", &text[range.end..target]),
-            target - len,
         )
     };
     Some(DropPlan {
         range: replace,
         text: replacement,
-        selection: new_start..new_start + len,
+        selection,
     })
 }
 

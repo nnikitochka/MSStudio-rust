@@ -5,6 +5,7 @@ use crate::workspace::{SyntaxAnalysis, SyntaxFormat};
 
 mod comment;
 pub(crate) mod diagnostic;
+pub(crate) mod drag;
 mod enter;
 pub(crate) mod lexical;
 pub(crate) mod pairs;

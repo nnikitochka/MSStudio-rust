@@ -19,6 +19,7 @@ pub(super) enum PointerKind {
     Move,
     Release,
     Auto,
+    Hover,
 }
 
 pub(super) struct PointerHit {
@@ -26,6 +27,32 @@ pub(super) struct PointerHit {
     pub target_pos: Pos2,
     pub kind: PointerKind,
     pub target: Option<Hit>,
+    pub selected_text: bool,
+    pub drop_target: Option<super::text_drag::Target>,
+}
+
+impl PointerHit {
+    /// Целевая каретка требует действительной строки и реальной точки
+    /// внутри viewport, без подстановки ограниченной координаты мыши.
+    pub fn record_drop(
+        &mut self,
+        target: &Hit,
+        visual: &VisualLine,
+        origin: Pos2,
+        row: Rect,
+        area: Rect,
+    ) {
+        if matches!(self.kind, PointerKind::Release | PointerKind::Hover)
+            && area.contains(self.pos)
+            && let Some(local) = visual.local_x(target.byte)
+        {
+            let x = origin.x + local;
+            self.drop_target = Some(super::text_drag::Target {
+                byte: target.byte,
+                caret: row.with_min_x(x).with_max_x(x),
+            });
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -250,6 +277,14 @@ impl Gesture {
         self.completed = None;
     }
 
+    pub fn repeated(&self, at: Pos2, time: f64, (delay, distance): (f64, f32)) -> bool {
+        self.completed.as_ref().is_some_and(|previous| {
+            time >= previous.time
+                && time - previous.time <= delay
+                && previous.at.distance(at) <= distance
+        })
+    }
+
     pub fn press(
         &mut self,
         hit: &Hit,
@@ -262,11 +297,7 @@ impl Gesture {
         let count = if count_click && !hit.gutter {
             self.completed
                 .as_ref()
-                .filter(|prev| {
-                    time - prev.time <= delay
-                        && time >= prev.time
-                        && prev.at.distance(at) <= distance
-                })
+                .filter(|_| self.repeated(at, time, (delay, distance)))
                 .map_or(1, |prev| prev.count % 3 + 1)
         } else {
             1

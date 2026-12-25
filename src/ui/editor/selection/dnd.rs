@@ -77,7 +77,7 @@ fn clear(ui: &Ui, widget: Id) {
     ui.ctx().data_mut(|data| release(data, widget));
 }
 
-fn conflicting_input(event: &Event) -> bool {
+pub(in crate::ui::editor) fn conflicting_input(event: &Event) -> bool {
     match event {
         Event::Key {
             key, pressed: true, ..
