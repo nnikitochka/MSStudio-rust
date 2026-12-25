@@ -25,9 +25,11 @@ mod file_copy;
 pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
 mod materials;
 mod movement;
+mod naming;
 pub(crate) use materials::{
     MaterialAction, MaterialDialogModel, MaterialDialogState, MaterialTask,
 };
+pub(crate) use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
 mod path_picker;
 pub(crate) use path_picker::TreePathPicker;
@@ -91,6 +93,8 @@ pub(crate) struct ImportTarget {
 pub(crate) enum ProjectOperation {
     List,
     LoadMaterials(MaterialTask),
+    PrepareName(Box<NameTask>),
+    CommitName(Box<NameRun>),
     Create(String),
     Open {
         id: ProjectId,
@@ -177,6 +181,11 @@ pub(crate) enum RootUpdate {
 
 pub(crate) enum ProjectCompletion {
     Listed(Result<Vec<Project>, ProjectError>),
+    NamePrepared {
+        task: Box<NameTask>,
+        result: Result<Arc<msstudio::projects::PreparedName>, ProjectError>,
+    },
+    Named(NameUpdate),
     MaterialsLoaded {
         task: MaterialTask,
         result: Result<MaterialCatalog, MaterialError>,
@@ -268,6 +277,7 @@ pub(super) struct Projects {
     copy_pending: Option<file_copy::CopyPending>,
     delete: deletion::DeleteState,
     movement: movement::MoveState,
+    naming: naming::NameState,
     move_notice: Option<(ProjectId, Key)>,
     delete_notice: Option<(ProjectId, Key)>,
     opening_external: Option<ProjectId>,
@@ -307,6 +317,8 @@ impl Projects {
         self.busy = Some(match &operation {
             ProjectOperation::List => Key::ProjectsLoading,
             ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
+            ProjectOperation::PrepareName(_) => Key::ProjectNameChecking,
+            ProjectOperation::CommitName(_) => Key::ProjectNameRunning,
             ProjectOperation::Open { .. } => Key::ProjectOpening,
             ProjectOperation::Create(_) => Key::ProjectCreating,
             ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
@@ -485,6 +497,7 @@ impl Presentation {
             || self.undo_active()
             || self.projects.materials.is_some()
             || self.tree_path_picker.is_some()
+            || self.naming_active()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -939,6 +952,11 @@ impl Presentation {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         };
         let completion = match completion {
+            ProjectCompletion::NamePrepared { task, result } => {
+                return self.complete_name_prepare(*task, result);
+            }
+            ProjectCompletion::Named(update) => return self.complete_name(update),
+            ProjectCompletion::Failed if self.name_worker_failed() => return Effect::Changed,
             ProjectCompletion::MaterialsLoaded { task, result } => {
                 return self.complete_materials(task, result);
             }
@@ -1016,6 +1034,9 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
+            ProjectCompletion::NamePrepared { .. } | ProjectCompletion::Named(_) => {
+                unreachable!("name completion handled above")
+            }
             ProjectCompletion::MaterialsLoaded { .. } => {
                 unreachable!("material completion handled above")
             }
@@ -1444,6 +1465,14 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::MoveHasDraft => Key::ProjectMoveHasDraft,
         ProjectError::MoveDraftUnverifiable => Key::ProjectMoveDraftUnverifiable,
         ProjectError::MoveUnavailable => Key::ProjectMoveUnavailable,
+        ProjectError::NameInvalid => Key::ProjectEntryNameInvalid,
+        ProjectError::NameChanged => Key::ProjectNameChanged,
+        ProjectError::NameExists => Key::ProjectNameExists,
+        ProjectError::NameRegisteredRoot => Key::ProjectNameRegisteredRoot,
+        ProjectError::NamePrivateStorage => Key::ProjectNamePrivateStorage,
+        ProjectError::NameHasDraft => Key::ProjectNameHasDraft,
+        ProjectError::NameUnverifiable => Key::ProjectNameUnverifiable,
+        ProjectError::NameUnavailable => Key::ProjectNameUnavailable,
         ProjectError::CopyInvalid => Key::ProjectCopyInvalid,
         ProjectError::CopyChanged => Key::ProjectCopyChanged,
         ProjectError::CopyExists => Key::ProjectCopyExists,

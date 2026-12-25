@@ -86,7 +86,7 @@ impl Presentation {
             })
     }
 
-    fn destination(
+    pub(super) fn destination(
         &self,
         target: Option<TreeId>,
     ) -> Option<(&Project, RootBinding, Option<PathBuf>)> {

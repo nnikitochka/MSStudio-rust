@@ -1,0 +1,120 @@
+//! Форма имени над замороженным рабочим экраном.
+use super::{Studio, scroll::IslandScrollArea};
+use crate::{
+    localization::Key,
+    presentation::{NameAction, NameModel},
+};
+use eframe::egui::{
+    Context, Frame, Id, Modal, ScrollArea, TextEdit, Ui,
+    text::{CCursor, CCursorRange},
+};
+
+const FOCUSED: &str = "project-name-initial-focus";
+pub(super) fn clear_name_focus(ctx: &Context) {
+    ctx.data_mut(|data| data.remove::<bool>(Id::unique(FOCUSED)));
+}
+impl Studio {
+    pub(super) fn name_modal(&self, ui: &mut Ui, model: NameModel<'_>) -> Vec<NameAction> {
+        let mut actions = Vec::new();
+        let response = Modal::new(Id::unique("project-entry-name"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 450.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                match model {
+                    NameModel::Progress(key) => {
+                        clear_name_focus(ui.ctx());
+                        ui.label(t.text(key));
+                    }
+                    NameModel::Editing {
+                        title,
+                        context,
+                        name,
+                        select_end,
+                        enabled,
+                        error,
+                        folder_barrier,
+                        original,
+                    } => {
+                        ui.heading(t.text(title));
+                        ui.weak(context);
+                        if folder_barrier {
+                            ui.weak(t.text(Key::ProjectNameFolderBarrierExplain));
+                        }
+                        let mut value = name.to_owned();
+                        let mut output = TextEdit::singleline(&mut value)
+                            .id_salt("entry-name")
+                            .desired_width(ui.available_width())
+                            .hint_text(t.text(Key::ProjectEntryNameHint))
+                            .char_limit(256)
+                            .show(ui);
+                        if !ui.is_sizing_pass()
+                            && !ui.ctx().data(|data| {
+                                data.get_temp::<bool>(Id::unique(FOCUSED)).unwrap_or(false)
+                            })
+                        {
+                            output.response.request_focus();
+                            output.state.cursor.set_char_range(Some(CCursorRange::two(
+                                CCursor::new(0),
+                                CCursor::new(select_end),
+                            )));
+                            output.state.store(ui.ctx(), output.response.id);
+                            ui.ctx()
+                                .data_mut(|data| data.insert_temp(Id::unique(FOCUSED), true));
+                            ui.ctx().request_repaint();
+                        }
+                        let changed = output.response.changed();
+                        let can_submit = if changed {
+                            msstudio::projects::valid_entry_name(&value)
+                                && original != Some(value.as_str())
+                        } else {
+                            enabled
+                        };
+                        if changed {
+                            actions.push(NameAction::Edit(value));
+                        }
+                        if let Some(error) = error {
+                            ui.label(t.text(error));
+                        }
+                        let enter = output.response.lost_focus()
+                            && ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                                actions.push(NameAction::Cancel);
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_submit,
+                                    eframe::egui::Button::new(t.text(Key::ProjectNameApply)),
+                                )
+                                .clicked()
+                                || (enter && can_submit)
+                            {
+                                actions.push(NameAction::Submit);
+                            }
+                        });
+                    }
+                    NameModel::Uncertain(paths) => {
+                        ui.heading(t.text(Key::ProjectNameUncertainTitle));
+                        ui.label(t.text(Key::ProjectNameUncertainBody));
+                        ScrollArea::vertical()
+                            .max_height(240.)
+                            .show_island(ui, |ui| {
+                                for path in paths {
+                                    ui.label(path);
+                                }
+                            });
+                        if ui.button(t.text(Key::ProjectsClose)).clicked() {
+                            actions.push(NameAction::Cancel);
+                        }
+                    }
+                }
+            });
+        if response.should_close() {
+            actions.clear();
+            actions.push(NameAction::Cancel);
+        }
+        actions
+    }
+}

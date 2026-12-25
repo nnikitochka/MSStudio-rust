@@ -193,6 +193,16 @@ impl ProjectRepository {
         id: &ProjectId,
         action: impl FnOnce(&Project) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.with_catalog_project_exclusive(id, |project, _| action(project))
+    }
+
+    /// Согласованный снимок ссылок всех проектов для проверки вложенных
+    /// корней. Контейнер данных, без правил файловых операций.
+    pub(super) fn with_catalog_project_exclusive<T, E: From<ProjectError>>(
+        &self,
+        id: &ProjectId,
+        action: impl FnOnce(&Project, &[Project]) -> Result<T, E>,
+    ) -> Result<T, E> {
         let _lock = local_metadata::write_lock(&self.storage, LOCK_FILE).map_err(metadata_error)?;
         let catalog = self.load_locked()?;
         let project = catalog
@@ -200,7 +210,7 @@ impl ProjectRepository {
             .iter()
             .find(|p| p.id == *id)
             .ok_or(ProjectError::ProjectNotFound)?;
-        action(project)
+        action(project, &catalog.projects)
     }
 
     /// Оптимистическая транзакция: сравнить снимок связей под write-lock,

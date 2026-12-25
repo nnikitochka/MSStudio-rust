@@ -168,6 +168,7 @@ impl Presentation {
             .find(|r| r.id() == receipt.binding().id())?;
         let body = match receipt.kind() {
             UndoKind::Copy => Key::ProjectUndoCopyBody,
+            UndoKind::Create => Key::ProjectUndoCreateBody,
             UndoKind::Move => Key::ProjectUndoMoveBody,
             UndoKind::Delete => Key::ProjectUndoDeleteBody,
         };
@@ -221,7 +222,9 @@ impl Presentation {
             };
             return Effect::Changed;
         }
-        let Some(alias_candidates) = self.workspace.file_alias_candidates(entry.receipt.file())
+        let Some(alias_candidates) = self
+            .workspace
+            .file_alias_candidates_for(entry.receipt.file(), entry.receipt.original())
         else {
             self.projects.undo = UndoState::Confirming {
                 entry,

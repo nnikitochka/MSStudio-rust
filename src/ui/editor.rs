@@ -20,7 +20,7 @@ use super::{
     icons::{Icon, glyph},
     project::file_icon,
     scroll,
-    widgets::{color, section, text, text_width},
+    widgets::{color, header_divider, section, text, text_width},
 };
 
 mod brace_paint;
@@ -111,6 +111,7 @@ impl Studio {
             }
         });
 
+        header_divider(ui, tab_header.intersect(rect), self.palette);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
             pos2(rect.right() - 1., rect.bottom() - 2.),

@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_paste_menu},
+    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_menu},
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
 };
@@ -15,7 +15,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     scroll::IslandScrollArea,
-    widgets::{color, control_action, interactive, text},
+    widgets::{color, control_action, header_divider, interactive, text},
 };
 
 pub(super) mod clipboard;
@@ -201,6 +201,7 @@ impl Studio {
             self.palette,
             metrics::TREE_ICON_SIZE,
         ));
+        header_divider(ui, header.intersect(rect), self.palette);
         // Insets относятся к самому дереву, а не к острову или viewport.
         let body = rect.with_min_y(header.bottom());
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
@@ -436,7 +437,7 @@ impl Studio {
         }
         if enabled
             && !drag::captured(ui.ctx())
-            && let Some(command) = project_root_paste_menu(&self.presentation)
+            && let Some(entries) = project_root_menu(&self.presentation)
         {
             let content_end = output.inner_rect.top() + padding + panel.rows.len() as f32 * height
                 - output.state.clamped_offset().y;
@@ -450,7 +451,7 @@ impl Studio {
                 if response.clicked() || response.secondary_clicked() {
                     actions.push(Action::SelectTreeRoot);
                 }
-                self.project_blank_menu(&response, command, actions);
+                self.project_blank_menu(&response, entries, actions);
             }
         }
         if let Some(view) = drop_view.filter(|_| !drag::captured(ui.ctx())) {

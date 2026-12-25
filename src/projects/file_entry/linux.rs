@@ -161,6 +161,17 @@ pub(in crate::projects) struct Source<'a> {
 
 impl<'a> Source<'a> {
     pub(in crate::projects) fn open(root: &Path, relative: &'a Path) -> Result<Self, ProjectError> {
+        Self::open_kind(root, relative, FileType::RegularFile)
+    }
+
+    pub(in crate::projects) fn open_directory(
+        root: &Path,
+        relative: &'a Path,
+    ) -> Result<Self, ProjectError> {
+        Self::open_kind(root, relative, FileType::Directory)
+    }
+
+    fn open_kind(root: &Path, relative: &'a Path, kind: FileType) -> Result<Self, ProjectError> {
         if !valid_relative_path(relative) {
             return Err(ProjectError::DeleteInvalidFile);
         }
@@ -171,8 +182,8 @@ impl<'a> Source<'a> {
             .file_name()
             .ok_or(ProjectError::DeleteInvalidFile)?;
         let before = named_stat(&parent, name).map_err(|_| ProjectError::DeleteInvalidFile)?;
-        if FileType::from_raw_mode(before.stx_mode.into()) != FileType::RegularFile
-            || before.stx_nlink != 1
+        if FileType::from_raw_mode(before.stx_mode.into()) != kind
+            || (kind == FileType::RegularFile && before.stx_nlink != 1)
         {
             return Err(ProjectError::DeleteInvalidFile);
         }

@@ -1,7 +1,7 @@
 //! Описания содержимого панелей: локализационные ключи, данные,
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
-use msstudio::projects::ServerRootId;
+use msstudio::projects::{EntryKind, ServerRootId};
 use std::sync::Arc;
 
 use super::{
@@ -209,6 +209,10 @@ pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<Pr
     use ProjectMenuEntry::{Command, Separator, Submenu};
     let mut entries = Vec::new();
     let has_path = state.tree_path_available(row.id);
+    if state.file_tree_enabled() {
+        entries.push(new_group(state, Some(row.id)));
+        entries.push(Separator);
+    }
     let TreeId::File(id) = row.id else {
         if has_path {
             entries.push(Command(
@@ -227,6 +231,10 @@ pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<Pr
             && let Some(label) = row.disclosure_label()
         {
             entries.push(Command(ContextCommand::new(label, row.activate_action)));
+        }
+        if has_path && state.file_tree_enabled() {
+            entries.push(Separator);
+            entries.push(Command(rename_command(state, row.id)));
         }
         return entries;
     };
@@ -255,6 +263,11 @@ pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<Pr
             .enabled(!state.project_busy())
             .shortcut("Enter"),
     ));
+    // RenameElement перед неподдерживаемым RefactoringMenu.
+    if has_path && state.file_tree_enabled() {
+        entries.push(Separator);
+        entries.push(Command(rename_command(state, row.id)));
+    }
     // ProjectViewPopupMenuModifyGroup, затем SplitRevealGroup.
     entries.push(Separator);
     entries.push(Command(
@@ -288,11 +301,37 @@ fn paste_command(state: &Presentation, target: Option<TreeId>) -> ContextCommand
         .shortcut("Ctrl+V")
 }
 
+fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
+    ProjectMenuEntry::Submenu {
+        label: Key::TreeNew,
+        enabled: state.new_entry_available(target),
+        children: [
+            ContextCommand::new(Key::TreeNewFile, Action::NewEntry(EntryKind::File, target))
+                .icon(Icon::File),
+            ContextCommand::new(
+                Key::TreeNewFolder,
+                Action::NewEntry(EntryKind::Directory, target),
+            )
+            .icon(Icon::Folder),
+        ],
+    }
+}
+
+fn rename_command(state: &Presentation, target: TreeId) -> ContextCommand {
+    ContextCommand::new(Key::TreeRename, Action::RenameEntry(target))
+        .enabled(state.rename_available(target))
+        .shortcut("Shift+F6")
+}
+
 /// Контекст свободного места дерева адресован корню, не прежней строке.
-pub(crate) fn project_root_paste_menu(state: &Presentation) -> Option<ContextCommand> {
-    state
-        .file_tree_enabled()
-        .then(|| paste_command(state, None))
+pub(crate) fn project_root_menu(state: &Presentation) -> Option<Vec<ProjectMenuEntry>> {
+    state.file_tree_enabled().then(|| {
+        vec![
+            new_group(state, None),
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(paste_command(state, None)),
+        ]
+    })
 }
 
 #[derive(Clone, Copy)]
