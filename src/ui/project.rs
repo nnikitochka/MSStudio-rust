@@ -354,7 +354,7 @@ impl Studio {
                     ui,
                     ("tree-disclosure", model.id),
                     rect,
-                    self.localization.text(model.context.label),
+                    self.localization.text(model.context[0].label),
                 ),
             )
         });
@@ -407,15 +407,21 @@ impl Studio {
             actions.push(model.select_action);
         }
         response.context_menu(|ui| {
-            if ui
-                .add_enabled(
-                    model.context.enabled,
-                    eframe::egui::Button::new(self.localization.text(model.context.label)),
-                )
-                .clicked()
-            {
-                actions.push(model.context.action);
-                ui.close();
+            for command in &model.context {
+                if command.separator_before {
+                    ui.separator();
+                }
+                if ui
+                    .add_enabled(
+                        command.enabled,
+                        eframe::egui::Button::new(self.localization.text(command.label)),
+                    )
+                    .clicked()
+                {
+                    actions.push(command.action);
+                    ui.close();
+                    break;
+                }
             }
         });
     }
@@ -454,7 +460,7 @@ mod tests {
         let context = Context::default();
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
         let mut panel = studio.presentation.model().project.unwrap();
-        let command = panel.rows[0].context;
+        let command = panel.rows[0].context.clone();
         panel.epoch = 42;
         panel.rows = (0..220)
             .map(|id| ProjectRow {
@@ -466,7 +472,7 @@ mod tests {
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
-                context: command,
+                context: command.clone(),
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
@@ -542,7 +548,7 @@ mod tests {
         let mut panel = studio.presentation.model().project.unwrap();
         let game = serde_json::from_value(serde_json::json!(1)).unwrap();
         let proxy = serde_json::from_value(serde_json::json!(2)).unwrap();
-        let command = panel.rows[0].context;
+        let command = panel.rows[0].context.clone();
         panel.epoch = 44;
         panel.rows = (0..220)
             .map(|id| ProjectRow {
@@ -554,7 +560,7 @@ mod tests {
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
                 disclosure_action: None,
-                context: command,
+                context: command.clone(),
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
@@ -652,7 +658,7 @@ mod tests {
             let mut state = Presentation::default();
             state.dispatch(Action::ResizePanel(PanelId::Project, 2000));
             let mut panel = studio.presentation.model().project.unwrap();
-            let command = panel.rows[0].context;
+            let command = panel.rows[0].context.clone();
             panel.epoch = 46;
             panel.root = Some(serde_json::from_value(serde_json::json!(1)).unwrap());
             panel.rows = (0..100)
@@ -669,7 +675,7 @@ mod tests {
                     select_action: Action::Unavailable,
                     activate_action: Action::Unavailable,
                     disclosure_action: None,
-                    context: command,
+                    context: command.clone(),
                 })
                 .collect();
             panel.scroll = Some([if overflow { 37 } else { 0 }, 0]);

@@ -104,6 +104,13 @@ pub(crate) enum SwitchMovement {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum FilePathKind {
+    Name,
+    Relative,
+    Absolute,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum WindowAction {
     Minimize,
     ToggleMaximize,
@@ -144,6 +151,7 @@ pub(crate) enum Action {
     DismissProjectNotice,
     OpenSearch,
     RevealFile(FileId),
+    CopyFilePath(FileId, FilePathKind),
     CloseFile(FileId),
     CloseFocusedContent,
     CloseFileGroup(FileId, TabGroup),
@@ -162,6 +170,7 @@ pub(crate) enum Effect {
     Changed,
     Window(WindowAction),
     Project(ProjectOperation),
+    Clipboard(String),
 }
 
 pub(crate) struct Presentation {
@@ -665,6 +674,36 @@ impl Presentation {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed
             }
+            Action::CopyFilePath(file, kind) => {
+                let Some(meta) = self.workspace.file(file) else {
+                    return Effect::None;
+                };
+                let Some(source) = meta.source.as_ref() else {
+                    return Effect::None;
+                };
+                let value = match kind {
+                    FilePathKind::Name => Some(meta.name.to_string()),
+                    FilePathKind::Relative => {
+                        Some(source.relative_path().to_string_lossy().into_owned())
+                    }
+                    FilePathKind::Absolute => self
+                        .projects
+                        .active_project()
+                        .and_then(|project| {
+                            project
+                                .roots()
+                                .iter()
+                                .find(|root| root.id() == source.root_id())
+                        })
+                        .map(|root| {
+                            root.path()
+                                .join(source.relative_path())
+                                .to_string_lossy()
+                                .into_owned()
+                        }),
+                };
+                return value.map_or(Effect::None, Effect::Clipboard);
+            }
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
@@ -733,6 +772,36 @@ mod tests {
         assert_eq!(state.focus, FocusTarget::Editor);
         state.dispatch(Action::CloseFile(FileId::Commands));
         assert_eq!(state.workspace.open_files().len(), 3);
+    }
+
+    #[test]
+    fn file_context_menu_contains_open_and_path_actions_in_groups() {
+        let state = Presentation::default();
+        let row = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| matches!(row.id, TreeId::File(FileId::Commands)))
+            .unwrap();
+
+        assert_eq!(row.context.len(), 4);
+        assert_eq!(row.context[0].action, Action::ActivateTreeNode(row.id));
+        assert!(!row.context[0].separator_before);
+        assert_eq!(
+            row.context[1].action,
+            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
+        );
+        assert!(row.context[1].separator_before);
+        assert_eq!(
+            row.context[2].action,
+            Action::CopyFilePath(FileId::Commands, FilePathKind::Relative)
+        );
+        assert_eq!(
+            row.context[3].action,
+            Action::CopyFilePath(FileId::Commands, FilePathKind::Absolute)
+        );
     }
 
     #[test]

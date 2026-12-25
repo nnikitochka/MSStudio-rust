@@ -317,6 +317,7 @@ impl Studio {
                 self.project_io.submit(context, operation);
                 context.request_repaint();
             }
+            Effect::Clipboard(text) => context.copy_text(text),
         }
     }
 

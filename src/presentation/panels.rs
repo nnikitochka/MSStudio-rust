@@ -4,7 +4,10 @@
 use msstudio::projects::ServerRootId;
 use std::sync::Arc;
 
-use super::{Action, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget, WindowAction};
+use super::{
+    Action, FilePathKind, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget,
+    WindowAction,
+};
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
     localization::Key,
@@ -127,6 +130,7 @@ pub(crate) struct ContextCommand {
     pub label: Key,
     pub action: Action,
     pub enabled: bool,
+    pub separator_before: bool,
 }
 
 impl ContextCommand {
@@ -135,10 +139,17 @@ impl ContextCommand {
             label,
             action,
             enabled: true,
+            separator_before: false,
         }
     }
     fn enabled(self, enabled: bool) -> Self {
         Self { enabled, ..self }
+    }
+    fn separator(self) -> Self {
+        Self {
+            separator_before: true,
+            ..self
+        }
     }
 }
 
@@ -157,7 +168,7 @@ pub(crate) struct ProjectRow {
     pub select_action: Action,
     pub activate_action: Action,
     pub disclosure_action: Option<Action>,
-    pub context: ContextCommand,
+    pub context: Vec<ContextCommand>,
 }
 
 pub(crate) struct ProjectModel {
@@ -802,14 +813,14 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: (!children.is_empty()).then_some(Action::ToggleFolder(*id)),
-                    context: ContextCommand::new(
+                    context: vec![ContextCommand::new(
                         if expanded {
                             Key::TreeCollapse
                         } else {
                             Key::TreeExpand
                         },
                         Action::ActivateTreeNode(node_id),
-                    ),
+                    )],
                 });
                 if expanded {
                     collect_rows(workspace, children, depth + 1, rows);
@@ -829,7 +840,22 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
                     disclosure_action: None,
-                    context: ContextCommand::new(Key::TreeOpen, Action::ActivateTreeNode(node_id)),
+                    context: vec![
+                        ContextCommand::new(Key::TreeOpen, Action::ActivateTreeNode(node_id)),
+                        ContextCommand::new(
+                            Key::TreeCopyName,
+                            Action::CopyFilePath(*id, FilePathKind::Name),
+                        )
+                        .separator(),
+                        ContextCommand::new(
+                            Key::TreeCopyRelativePath,
+                            Action::CopyFilePath(*id, FilePathKind::Relative),
+                        ),
+                        ContextCommand::new(
+                            Key::TreeCopyAbsolutePath,
+                            Action::CopyFilePath(*id, FilePathKind::Absolute),
+                        ),
+                    ],
                 });
             }
         }
