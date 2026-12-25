@@ -3665,7 +3665,7 @@ mod tests {
         assert_eq!(state.dispatch(Action::SelectRoot(proxy_id)), Effect::None);
         complete(&mut state, &repo, effect);
         let dialog = state.delete_dialog_model().unwrap();
-        assert_eq!(dialog.path, game.join("same.txt").to_str().unwrap());
+        assert_eq!(dialog.path, "same.txt");
         assert_eq!(dialog.root, "Game");
         assert!(!repo.storage_path().join("Trash").exists());
         assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);

@@ -157,7 +157,7 @@ impl Presentation {
             .iter()
             .find(|r| r.id() == pending.task.request.binding.id())?;
         Some(DeleteDialogModel {
-            path: display_path(pending.prepared.path()),
+            path: display_path(pending.prepared.request().source.relative_path()),
             root: root.name().into(),
             confirm: Action::ResolveDelete(DeleteDecision::Trash),
             cancel: Action::ResolveDelete(DeleteDecision::Cancel),
