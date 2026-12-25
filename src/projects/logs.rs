@@ -84,6 +84,12 @@ pub struct OpenLog {
     length: u64,
 }
 
+impl OpenLog {
+    pub fn scope(&self) -> &LogScope {
+        &self.scope
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LogPage {
     pub offset: u64,

@@ -9,20 +9,30 @@ use crate::{
     ui::{editor::BOLD_BRACE_FONT, widgets::color},
 };
 
-fn resolve(palette: &Palette, value: Color, background: bool) -> Color32 {
+fn resolve(palette: &Palette, value: Color, background: bool, bold: bool) -> Color32 {
     let [r, g, b] = match value {
+        Color::Ansi(index) => palette.terminal.ansi_color(
+            if bold && !background && index < 8 {
+                index + 8
+            } else {
+                index
+            },
+            background,
+        ),
         Color::Indexed(index) => palette.terminal.ansi_color(index, background),
         Color::Rgb(rgb) => rgb,
     };
     Color32::from_rgb(r, g, b)
 }
 fn format_style(palette: &Palette, style: Style) -> TextFormat {
-    let mut foreground = style
-        .foreground
-        .map_or_else(|| color(palette.primary), |v| resolve(palette, v, false));
-    let mut background = style
-        .background
-        .map_or_else(|| color(palette.island), |v| resolve(palette, v, true));
+    let mut foreground = style.foreground.map_or_else(
+        || color(palette.primary),
+        |v| resolve(palette, v, false, style.bold),
+    );
+    let mut background = style.background.map_or_else(
+        || color(palette.island),
+        |v| resolve(palette, v, true, style.bold),
+    );
     if style.inverse {
         std::mem::swap(&mut foreground, &mut background);
     }
@@ -162,7 +172,7 @@ mod tests {
         assert_eq!(plain.color, color(ISLAND_DARK.primary));
         assert_eq!(plain.background, color(ISLAND_DARK.selection));
         let ansi = fmt(visible.find('C').unwrap());
-        assert_eq!(ansi.color, Color32::from_rgb(242, 116, 129));
+        assert_eq!(ansi.color, Color32::from_rgb(255, 107, 122));
         assert_eq!(ansi.background, Color32::from_rgb(255, 95, 0));
         assert_eq!(
             ansi.font_id.family,

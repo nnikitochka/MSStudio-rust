@@ -2,8 +2,8 @@
 use super::{Effect, FocusTarget, PanelId, Presentation};
 use crate::localization::Key;
 use msstudio::projects::{
-    LogEntry, LogError, LogHit, LogListing, LogScope, LogSearchResult, MAX_QUERY_CHARS, OpenLog,
-    WatchEvent,
+    LogEntry, LogError, LogHit, LogListing, LogScope, LogSearchResult, LoggerProfile,
+    MAX_QUERY_CHARS, OpenLog, WatchEvent,
 };
 use std::{
     sync::{
@@ -34,6 +34,7 @@ pub(crate) enum LogOperation {
     },
     Page {
         handle: Arc<OpenLog>,
+        profile: Arc<LoggerProfile>,
         offset: u64,
         preceding: bool,
     },
@@ -429,10 +430,12 @@ impl LogsState {
         }) else {
             return false;
         };
+        let profile = page.profile.clone();
         viewer.pending_offset = Some(offset);
         viewer.notice = None;
         self.request(LogOperation::Page {
             handle,
+            profile,
             offset,
             preceding,
         });

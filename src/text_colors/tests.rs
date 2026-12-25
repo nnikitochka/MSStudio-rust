@@ -100,8 +100,8 @@ fn ansi_colors_extended_and_styles_are_inert() {
     );
     assert_eq!(p.text, "ABCDEFtext!");
     let a = style_at(&p, 0);
-    assert_eq!(a.foreground, Some(Color::Indexed(1)));
-    assert_eq!(a.background, Some(Color::Indexed(4)));
+    assert_eq!(a.foreground, Some(Color::Ansi(1)));
+    assert_eq!(a.background, Some(Color::Ansi(4)));
     assert!(a.bold);
     let b = style_at(&p, 1);
     assert_eq!(b.foreground, Some(Color::Indexed(202)));
@@ -112,7 +112,7 @@ fn ansi_colors_extended_and_styles_are_inert() {
     assert_eq!(c.background, Some(Color::Indexed(100)));
     assert!(c.italic && c.underline && c.inverse && c.strikethrough);
     assert_eq!(style_at(&p, 3), Style::default());
-    assert_eq!(fg(&p, 4), Some(Color::Indexed(8)));
+    assert_eq!(fg(&p, 4), Some(Color::Ansi(8)));
     assert_eq!(style_at(&p, 5), Style::default());
     assert_runs(&p);
     let malformed = logs("x\x1b[38;2;999;1;2mA\x1b]unclosed\n\u{009b}32mБ\u{009b}0m\x1b[123");
@@ -120,7 +120,7 @@ fn ansi_colors_extended_and_styles_are_inert() {
     assert!(!malformed.text.contains('\x1b'));
     assert_eq!(
         fg(&malformed, malformed.text.find('Б').unwrap()),
-        Some(Color::Indexed(2))
+        Some(Color::Ansi(2))
     );
 }
 

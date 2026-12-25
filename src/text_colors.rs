@@ -10,6 +10,9 @@ mod mini_message;
 /// explicit RGB colors retain their literal RGB values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Color {
+    /// A named SGR color: foreground may brighten with bold, as in the PTY.
+    Ansi(u8),
+    /// An explicit 256-color index, independent of bold.
     Indexed(u8),
     Rgb([u8; 3]),
 }

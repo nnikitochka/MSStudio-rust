@@ -186,14 +186,14 @@ pub(super) fn apply(params: &str, state: &mut State) {
             24 => state.style.underline = false,
             27 => state.style.inverse = false,
             29 => state.style.strikethrough = false,
-            30..=37 => state.color(Color::Indexed((code - 30) as u8)),
-            90..=97 => state.color(Color::Indexed((code - 90 + 8) as u8)),
+            30..=37 => state.color(Color::Ansi((code - 30) as u8)),
+            90..=97 => state.color(Color::Ansi((code - 90 + 8) as u8)),
             39 => {
                 state.style.foreground = None;
                 state.paint = None;
             }
-            40..=47 => state.style.background = Some(Color::Indexed((code - 40) as u8)),
-            100..=107 => state.style.background = Some(Color::Indexed((code - 100 + 8) as u8)),
+            40..=47 => state.style.background = Some(Color::Ansi((code - 40) as u8)),
+            100..=107 => state.style.background = Some(Color::Ansi((code - 100 + 8) as u8)),
             49 => state.style.background = None,
             38 | 48 => {
                 let mode = fields.next().and_then(number);
