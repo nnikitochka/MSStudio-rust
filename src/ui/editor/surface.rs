@@ -1136,6 +1136,38 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Новый primary press в видимой пустой текстовой области ниже EOF.
+    /// Регистрируем отдельный hit target без выделения места в layout.
+    /// Существующий drag/drop по строкам и его boundary fallback не меняем.
+    pub(super) fn collect_eof_press(&mut self, ui: &Ui, tail: Option<Rect>) {
+        let Some(tail) = tail.filter(|_| self.enabled) else {
+            return;
+        };
+        let response = ui.interact(
+            tail,
+            self.state.owner.with("editor-eof-tail"),
+            eframe::egui::Sense::click_and_drag(),
+        );
+        let owns_press = response.is_pointer_button_down_on()
+            || response.clicked_by(PointerButton::Primary)
+            || response.drag_started_by(PointerButton::Primary);
+        if !owns_press {
+            return;
+        }
+        for hit in &mut self.pointer {
+            // Полуоткрытая правая/нижняя граница не принадлежит полосам.
+            if hit.kind == PointerKind::Press
+                && hit.target.is_none()
+                && !hit.task
+                && tail.contains(hit.pos)
+                && hit.pos.x < tail.right()
+                && hit.pos.y < tail.bottom()
+            {
+                hit.target = Some(Hit::eof(&self.active.document));
+            }
+        }
+    }
+
     pub(super) fn exclude_primary_scrollbar(
         &mut self,
         scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>,
@@ -3344,6 +3376,55 @@ mod tests {
                 EditorInput::PublishSelection
             ]
         ));
+    }
+
+    #[test]
+    fn owned_blank_tail_press_enters_existing_selection_path_and_not_scrollbars() {
+        let doc = fixture();
+        let document = Rect::from_min_max(pos2(20., 35.), pos2(400., 280.));
+        let viewport = document.with_min_x(80.);
+        let tail = super::super::viewport::eof_tail(Some(80.), viewport, vec2(600., 45.), viewport);
+        let owner = widget_id(doc.epoch, doc.id, doc.generation);
+        for (at, expected) in [
+            (pos2(91., 180.), true),
+            (pos2(350., 150.), true),
+            (pos2(44., 180.), false),
+            (pos2(200., 279.), false),
+        ] {
+            let ctx = Context::default();
+            let mut result = None;
+            for events in [
+                vec![],
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            ] {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(800., 480.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut surface =
+                            Surface::new(ui, &doc, owner, document, viewport, true, false).unwrap();
+                        surface.collect_eof_press(ui, tail);
+                        result = surface.finish(ui, &ISLAND_DARK.editor);
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            let pressed = result.and_then(Result::ok).is_some_and(|batch| batch.commands.iter().any(|command| {
+                matches!(command, EditorInput::SetCaret { byte, extend: false } if *byte == doc.document.text.len())
+            }));
+            assert_eq!(pressed, expected, "{at:?}");
+        }
     }
 
     #[test]

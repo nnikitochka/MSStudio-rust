@@ -672,6 +672,7 @@ impl Studio {
                 }
             });
         }
+        let mut eof_bottom = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -694,6 +695,9 @@ impl Studio {
                             metrics::EDITOR_LINE_HEIGHT,
                             sense,
                         );
+                        if index + 1 == projection.row_count() {
+                            eof_bottom = Some(row.bottom());
+                        }
                         gutter.number(index + 1, row.center().y, false);
                         let number = ui.interact(
                             gutter.hit_rect(row),
@@ -742,6 +746,9 @@ impl Studio {
                             metrics::EDITOR_LINE_HEIGHT,
                             sense,
                         );
+                        if index + 1 == projection.row_count() {
+                            eof_bottom = Some(row.bottom());
+                        }
                         if is_caret {
                             content.painter().rect_filled(
                                 row,
@@ -816,6 +823,9 @@ impl Studio {
                 } else {
                     viewport::document_row(content, width, visual.height(), sense)
                 };
+                if index + 1 == active.document.line_count() {
+                    eof_bottom = Some(row.bottom());
+                }
                 let painter = content.painter();
                 visual.decorate(painter, row);
                 let active_row = editor_focused && index + 1 == line;
@@ -1028,6 +1038,15 @@ impl Studio {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
         editor_surface.and_then(|mut surface| {
+            surface.collect_eof_press(
+                ui,
+                viewport::eof_tail(
+                    eof_bottom,
+                    output.inner_rect,
+                    output.content_size,
+                    gutter.content().intersect(ui.clip_rect()),
+                ),
+            );
             surface.exclude_primary_scrollbar(&output);
             let input = surface.finish(ui, &palette.editor);
             surface::find_input::merge(active, search, input)

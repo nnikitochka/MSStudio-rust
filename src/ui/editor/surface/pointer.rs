@@ -146,6 +146,18 @@ impl Hit {
         }
     }
 
+    /// Нажатие на пустой хвост viewport не относится к последнему
+    /// глифу/строке. Даже при повторном клике исходная точка — EOF.
+    pub(super) fn eof(document: &PreviewText) -> Self {
+        let byte = document.text.len();
+        Self {
+            byte,
+            word: byte..byte,
+            line: byte..byte,
+            gutter: false,
+        }
+    }
+
     pub(super) fn boundary(document: &PreviewText, index: usize, end: bool) -> Self {
         let line = whole_line(document, index);
         let byte = if end { line.end } else { line.start };
@@ -444,6 +456,30 @@ mod tests {
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
+
+    #[test]
+    fn blank_tail_is_canonical_eof_even_without_final_newline_or_with_unicode() {
+        for source in ["", "tail", "ключ: 🚀е\u{301}", "first\nlast\n", "line\n\n"] {
+            let document = PreviewText::for_path(source.into(), Path::new("a.yml"));
+            let hit = Hit::eof(&document);
+            assert_eq!(hit.byte, source.len());
+            assert_eq!(hit.word, source.len()..source.len());
+            assert_eq!(hit.line, source.len()..source.len());
+            let mut gesture = Gesture::default();
+            let from = pos2(70., 220.);
+            assert!(matches!(
+                gesture.press(&hit, from, 1., (0.3, 5.), false, true),
+                EditorInput::SetCaret { byte, extend: false } if byte == source.len()
+            ));
+            assert!(matches!(
+                gesture.move_to(&Hit::boundary(&document, 0, false), pos2(70., 40.), 5.),
+                Some(EditorInput::SetCaret {
+                    byte: 0,
+                    extend: true
+                })
+            ));
+        }
+    }
 
     #[test]
     fn numeric_sign_and_digits_share_actual_number_cell_across_formats_at_fractional_scale() {

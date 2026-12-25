@@ -169,6 +169,29 @@ pub(super) fn document_row(
     (rect, ui.interact(rect, id, sense))
 }
 
+/// Реально оставшаяся видимая текстовая область ниже последней
+/// нарисованной строки. Никакого дополнительного extent/прокрутки.
+pub(super) fn eof_tail(
+    bottom: Option<f32>,
+    inner: Rect,
+    content_size: Vec2,
+    visible: Rect,
+) -> Option<Rect> {
+    let bottom = bottom?;
+    let mut rect = inner.intersect(visible);
+    rect.min.y = rect.min.y.max(bottom);
+    // Плавающие полосы не уменьшают inner_rect. Та же зарезервированная
+    // область, что при hit-test PRIMARY/middle paste.
+    let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+    if content_size.y > inner.height() {
+        rect.max.x = rect.max.x.min(inner.right() - strip);
+    }
+    if content_size.x > inner.width() {
+        rect.max.y = rect.max.y.min(inner.bottom() - strip);
+    }
+    rect.is_positive().then_some(rect)
+}
+
 fn full_rows(document: &PreviewText) -> bool {
     matches!(&document.text, TextSource::Buffer(_))
 }
@@ -573,6 +596,27 @@ mod tests {
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
 
     use super::*;
+
+    #[test]
+    fn eof_tail_uses_actual_last_row_and_excludes_gutter_and_floating_bars() {
+        let inner = Rect::from_min_max(pos2(80., 30.), pos2(420., 300.));
+        let clip = Rect::from_min_max(pos2(85., 35.), pos2(400., 290.));
+        let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+        assert!(eof_tail(None, inner, vec2(100., 40.), clip).is_none());
+        assert!(eof_tail(Some(300.), inner, vec2(100., 400.), clip).is_none());
+        let ordinary = eof_tail(Some(76.), inner, vec2(100., 45.), clip).unwrap();
+        assert_eq!(ordinary, clip.with_min_y(76.));
+        let wrapped_bottom = 156.;
+        let scrolling = eof_tail(Some(wrapped_bottom), inner, vec2(700., 500.), inner).unwrap();
+        assert_eq!(scrolling.min, pos2(80., wrapped_bottom));
+        assert_eq!(
+            scrolling.max,
+            pos2(inner.right() - strip, inner.bottom() - strip)
+        );
+        assert!(!scrolling.contains(pos2(60., 250.)));
+        assert!(!scrolling.contains(pos2(300., 299.)));
+        assert!(!scrolling.contains(pos2(419., 200.)));
+    }
 
     fn frame(scale: f32, draw: impl FnMut(&mut Ui)) {
         let context = Context::default();
