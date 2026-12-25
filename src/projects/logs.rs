@@ -159,9 +159,9 @@ impl<'a> LogsRepository<'a> {
     pub fn list(&self, scope: &LogScope, cancel: &AtomicBool) -> Result<LogListing, LogError> {
         self.check(scope)?;
         cancelled(cancel)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let listing = list_regular(scope.binding.path(), cancel)?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let listing = return Err(LogError::Unsupported);
         self.check(scope)?;
         Ok(listing)
@@ -188,7 +188,7 @@ impl<'a> LogsRepository<'a> {
             return Ok((previous, page));
         }
         let (archive, length) = if compressed {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 if stamp.len() > MAX_ARCHIVE_BYTES {
                     return Err(LogError::Limit);
@@ -202,7 +202,7 @@ impl<'a> LogsRepository<'a> {
                 )?;
                 (Some(destination), length)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             return Err(LogError::Unsupported);
         } else {
             (None, stamp.len())
@@ -284,17 +284,33 @@ fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> 
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buffer, offset)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buffer = &mut buffer[n..];
+                offset += n as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at(_file: &File, _buffer: &mut [u8], _offset: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct CancellableRead<'a, R> {
     source: R,
     cancel: &'a AtomicBool,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<R: Read> Read for CancellableRead<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
@@ -303,7 +319,7 @@ impl<R: Read> Read for CancellableRead<'_, R> {
         self.source.read(out)
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unpack_archive(
     input: impl Read,
     mut destination: impl Write,
@@ -474,7 +490,129 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+fn private_cache(storage: &Path) -> Result<File, LogError> {
+    use crate::project_files::safe_open::windows::{FileOptions, PinnedDir};
+    use std::sync::atomic::AtomicU64;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Exclusive create and no sharing. The OS removes the temporary file when
+    // the last handle closes (including error/cancellation/process exit).
+    let root = PinnedDir::open(storage)?;
+    for _ in 0..64 {
+        let name = format!(
+            ".log-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut options = FileOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+        match root.open_file_flags(name.as_ref(), &mut options, FILE_FLAG_DELETE_ON_CLOSE) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(LogError::Io(io::ErrorKind::AlreadyExists))
+}
+
+#[cfg(windows)]
+fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError> {
+    use crate::project_files::safe_open::windows::{PinnedDir, entries::DirEntries, valid_name};
+    use std::time::Duration;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    fn modified_time(ticks: i64) -> Option<SystemTime> {
+        let ticks = ticks.checked_sub(116_444_736_000_000_000)?;
+        let abs = ticks.unsigned_abs();
+        let duration = Duration::new(abs / 10_000_000, ((abs % 10_000_000) * 100) as u32);
+        if ticks < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(duration)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(duration)
+        }
+    }
+    let root = PinnedDir::open(root)?;
+    let dir = match root.child("logs".as_ref()) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(LogListing {
+                rows: Vec::new(),
+                missing: true,
+                limited: false,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut rows = Vec::new();
+    let mut limited = false;
+    for (index, entry) in DirEntries::new(&dir).enumerate() {
+        cancelled(cancel)?;
+        if index >= MAX_ENTRIES {
+            limited = true;
+            break;
+        }
+        let entry = entry?;
+        if !valid_name(&entry.name)
+            || entry.attributes
+                & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+        {
+            continue;
+        }
+        let relative = Path::new("logs").join(&entry.name);
+        let (Some(archive), Some(modified)) =
+            (log_kind(&relative), modified_time(entry.last_write_time))
+        else {
+            continue;
+        };
+        let name: Arc<str> = entry
+            .name
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+            .collect::<String>()
+            .into();
+        let (date, sequence) = archive_label(&name);
+        rows.push(LogEntry {
+            relative,
+            name,
+            archive,
+            modified,
+            size: entry.size,
+            date,
+            sequence,
+        });
+        if rows.len() == MAX_LOGS * 2 {
+            sort_rows(&mut rows);
+            rows.truncate(MAX_LOGS);
+            limited = true;
+        }
+    }
+    sort_rows(&mut rows);
+    if rows.len() > MAX_LOGS {
+        rows.truncate(MAX_LOGS);
+        limited = true;
+    }
+    Ok(LogListing {
+        rows,
+        missing: false,
+        limited,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn sort_rows(rows: &mut [LogEntry]) {
     rows.sort_unstable_by(|a, b| {
         b.modified
@@ -483,7 +621,7 @@ fn sort_rows(rows: &mut [LogEntry]) {
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::projects::tests::TestArea;
@@ -533,7 +671,12 @@ mod tests {
         }
         fs::create_dir(dir.join("nested.log")).unwrap();
         fs::write(dir.join("nested.log/inside.log"), "nested").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("latest.log"), dir.join("fake.log")).unwrap();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(dir.join("latest.log"), dir.join("fake.log"))
+                .is_ok();
         let rows = logs.list(&scope, &cancel).unwrap().rows;
         let names: Vec<_> = rows.iter().map(|r| r.name.as_ref()).collect();
         assert_eq!(
@@ -542,11 +685,19 @@ mod tests {
         );
         assert_eq!(rows[1].date.as_deref(), Some("2026.12.24"));
         assert_eq!(rows[2].sequence.as_deref(), Some("(2)"));
+        #[cfg(unix)]
         assert_eq!(
             logs.open(scope.clone(), PathBuf::from("logs/fake.log"), None, &cancel)
                 .unwrap_err(),
             LogError::Io(io::ErrorKind::InvalidInput)
         );
+        #[cfg(windows)]
+        if linked {
+            assert!(
+                logs.open(scope.clone(), "logs/fake.log".into(), None, &cancel)
+                    .is_err()
+            );
+        }
         assert_eq!(
             logs.open(scope, PathBuf::from("logs/../latest.log"), None, &cancel)
                 .unwrap_err(),
@@ -610,6 +761,32 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".log-cache-")
         }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listing_reads_multiple_native_directory_buffers_without_duplicates() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let suffix = "x".repeat(128);
+        let expected = 400;
+        for index in 0..expected {
+            fs::write(dir.join(format!("{index:04}-{suffix}.log")), b"test log").unwrap();
+        }
+        let listing = LogsRepository::new(&repo)
+            .list(&scope, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(listing.rows.len(), expected);
+        assert!(!listing.limited);
+        let names = listing
+            .rows
+            .iter()
+            .map(|row| row.name.as_ref())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), expected);
+        assert!(listing.rows.iter().all(|row| row.size == 8));
     }
 
     #[test]

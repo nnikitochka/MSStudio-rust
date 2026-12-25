@@ -48,6 +48,8 @@ use windows_sys::{
 
 use super::is_indirect;
 
+pub(crate) mod entries;
+
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }

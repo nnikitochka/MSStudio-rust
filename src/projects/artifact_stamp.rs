@@ -14,6 +14,12 @@ pub(super) struct FileStamp {
     changed_seconds: i64,
     #[cfg(unix)]
     changed_nanos: i64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_id: [u8; 16],
+    #[cfg(windows)]
+    changed: i64,
 }
 
 impl FileStamp {
@@ -25,6 +31,10 @@ impl FileStamp {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        let identity = crate::project_files::safe_open::windows::file_identity(file)?;
+        #[cfg(windows)]
+        let changed = windows_change_time(file)?;
         Ok(Self {
             size: metadata.len(),
             modified_seconds: modified.as_secs(),
@@ -37,10 +47,37 @@ impl FileStamp {
             changed_seconds: metadata.ctime(),
             #[cfg(unix)]
             changed_nanos: metadata.ctime_nsec(),
+            #[cfg(windows)]
+            volume: identity.volume,
+            #[cfg(windows)]
+            file_id: identity.id,
+            #[cfg(windows)]
+            changed,
         })
     }
 
     pub fn len(&self) -> u64 {
         self.size
     }
+}
+
+#[cfg(windows)]
+fn windows_change_time(file: &File) -> io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ChangeTime)
 }
