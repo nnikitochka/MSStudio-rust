@@ -425,7 +425,7 @@ fn run_command(
         if !view.is_empty() {
             let mut term = shared.term.lock().unwrap();
             for op in view {
-                op.apply(&mut term);
+                op.apply_current(&mut term, &shared.mail.selection_epoch);
             }
             drop(term);
             let queue = shared.mail.queue.lock().unwrap();

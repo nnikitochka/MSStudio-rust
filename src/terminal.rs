@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
 };
@@ -15,7 +15,7 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Column, Point, Side},
+    index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{Config, Osc52, TermMode, viewport_to_point},
 };
@@ -262,8 +262,19 @@ enum ViewOp {
     Scrollback(ScrollbackAction),
     Bottom,
     Select(CellPosition, bool),
+    // One ordered local operation. Do not separately enqueue scrolling
+    // and a viewport-relative selection point against changing history.
+    AdvanceSelection(i32, u64),
 }
 impl ViewOp {
+    fn apply_current(self, term: &mut Term<Listener>, selection_epoch: &AtomicU64) {
+        if matches!(self, Self::AdvanceSelection(_, epoch) if epoch != selection_epoch.load(Ordering::Acquire))
+        {
+            return;
+        }
+        self.apply(term);
+    }
+
     fn apply(self, term: &mut Term<Listener>) {
         match self {
             Self::Scroll(delta) => term.scroll_display(Scroll::Delta(delta)),
@@ -272,6 +283,7 @@ impl ViewOp {
                 term.scroll_display(Scroll::Bottom);
                 term.selection = None;
             }
+            Self::AdvanceSelection(lines, _) => advance_selection(term, lines),
             Self::Select(pos, start) => {
                 let point = viewport_to_point(
                     term.grid().display_offset(),
@@ -294,6 +306,46 @@ impl ViewOp {
         }
     }
 }
+/// Продолжаем выделение от реальной последней точки VT после любой
+/// ротации истории. IDEA ScrollType.RELATIVE: одна строка вокруг каретки
+/// (для viewport меньше трёх строк оставляем точку видимой).
+fn advance_selection(term: &mut Term<Listener>, lines: i32) {
+    if lines == 0 || term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    let Some((point, side)) = term.selection.as_ref().map(Selection::endpoint) else {
+        return;
+    };
+    let first = term.topmost_line().0;
+    let last = term.bottommost_line().0;
+    let target = point.line.0.saturating_add(lines).clamp(first, last);
+    if target == point.line.0 {
+        return;
+    }
+    let column = point.column.0.min(term.columns() - 1);
+    let endpoint = Point::new(Line(target), Column(column));
+    let offset = term.grid().display_offset() as i32;
+    let rows = term.screen_lines() as i32;
+    let margin = i32::from(rows >= 3);
+    let top = -offset;
+    let bottom = top + rows - 1;
+    let new_top = if target < top + margin {
+        target - margin
+    } else if target > bottom - margin {
+        target - (rows - 1 - margin)
+    } else {
+        top
+    }
+    .clamp(first, 0);
+    term.selection
+        .as_mut()
+        .expect("existing selection")
+        .update(endpoint, side);
+    if new_top != top {
+        term.scroll_display(Scroll::Delta(top - new_top));
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelectionText {
     Empty,
@@ -346,6 +398,7 @@ struct Mailbox {
     overflow: AtomicBool,
     output_unavailable: AtomicBool,
     view_pending: AtomicBool,
+    selection_epoch: AtomicU64,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 impl Mailbox {
@@ -417,6 +470,7 @@ impl Shared {
             overflow: AtomicBool::new(false),
             output_unavailable: AtomicBool::new(false),
             view_pending: AtomicBool::new(false),
+            selection_epoch: AtomicU64::new(0),
             wake: Box::new(wake),
         });
         let config = Config {
@@ -516,6 +570,9 @@ impl Session {
         let current = *self.shared.mail.size.lock().unwrap();
         let mut queue = self.shared.mail.queue.lock().unwrap();
         if queue.resize.unwrap_or(current) != size {
+            // Геометрия жеста больше не совпадает с сеткой: отвергаем
+            // отложенные шаги ещё до worker reflow.
+            self.cancel_selection_advance();
             queue.resize = Some(size);
             drop(queue);
             self.notify();
@@ -568,7 +625,7 @@ impl Session {
                 .mail
                 .view_pending
                 .store(false, Ordering::Release);
-            op.apply(&mut term);
+            op.apply_current(&mut term, &self.shared.mail.selection_epoch);
             self.shared.mail.changed();
         }
     }
@@ -583,6 +640,24 @@ impl Session {
     }
     pub fn select(&self, pos: CellPosition, start: bool) {
         self.view(ViewOp::Select(pos, start));
+    }
+    /// Двигает активный конец локального выделения в истории; не посылает
+    /// клавиши, mouse-report или какие-либо другие байты в PTY.
+    pub fn advance_selection(&self, lines: i32) {
+        if lines != 0 {
+            self.view(ViewOp::AdvanceSelection(
+                lines,
+                self.shared.mail.selection_epoch.load(Ordering::Acquire),
+            ));
+        }
+    }
+    /// Не удаляем другие view-операции и не меняем их порядок. Уже
+    /// поставленные в очередь шаги от прежнего захвата становятся no-op.
+    pub fn cancel_selection_advance(&self) {
+        self.shared
+            .mail
+            .selection_epoch
+            .fetch_add(1, Ordering::AcqRel);
     }
     pub fn selection(&self) -> SelectionText {
         let Ok(term) = self.shared.term.try_lock() else {

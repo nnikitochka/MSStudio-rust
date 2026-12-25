@@ -24,6 +24,7 @@ use std::{
 mod input;
 mod links;
 mod scrollbar;
+mod selection_scroll;
 mod servers;
 mod tabs;
 pub(super) use servers::RunSlot;
@@ -90,6 +91,7 @@ struct MouseDrag {
     report: bool,
     mode: Mode,
     last: CellPosition,
+    selection: Option<selection_scroll::Gesture>,
 }
 #[derive(Default)]
 pub(super) struct Pane {
@@ -145,6 +147,7 @@ impl Pane {
     pub fn visible(&self, visible: bool) {
         self.panel_visible.set(visible);
         if !visible {
+            self.cancel_local_drag();
             self.links.borrow_mut().clear();
             self.scrollbar.borrow_mut().cancel();
         }
@@ -153,6 +156,17 @@ impl Pane {
             tab.value
                 .session
                 .visible(visible && Some(tab.id) == active && !tab.retiring);
+        }
+    }
+
+    fn cancel_local_drag(&self) {
+        if let Some(drag) = self.drag.get().filter(|drag| !drag.report) {
+            if let Some(gesture) = drag.selection.filter(|gesture| gesture.outside())
+                && let Some(tab) = self.sessions.get(gesture.tab())
+            {
+                tab.value.session.cancel_selection_advance();
+            }
+            self.drag.set(None);
         }
     }
 
@@ -567,6 +581,7 @@ impl Pane {
         // запускает reflow. Ни текстовые ячейки, ни их hit-test не лежат под ним.
         let body = body.shrink(5.).with_max_x(track.left());
         if !body.is_positive() {
+            self.cancel_local_drag();
             self.grid.set(None);
             self.scrollbar.borrow_mut().cancel();
             return;
@@ -612,6 +627,7 @@ impl Pane {
             actions.push(model.focus_action);
         }
         let Some(session) = self.session() else {
+            self.cancel_local_drag();
             self.scrollbar.borrow_mut().cancel();
             ui.painter().text(
                 body.left_top(),
@@ -635,6 +651,7 @@ impl Pane {
             }
         }
         let Some(screen) = cache.as_ref() else {
+            self.cancel_local_drag();
             self.scrollbar.borrow_mut().cancel();
             return;
         };
@@ -770,6 +787,9 @@ impl Pane {
             .scrollbar
             .borrow_mut()
             .draw(ui, scrollbar_view, |action| session.scrollback(action));
+        if screen.columns != grid.cols || screen.rows != grid.rows {
+            self.cancel_local_drag();
+        }
         if !scrollbar_claimed
             && ui.is_enabled()
             && owner
@@ -793,6 +813,16 @@ impl Pane {
             )
         {
             self.send(data);
+        }
+        if scrollbar_claimed
+            || !ui.is_enabled()
+            || !owner
+            || screen.columns != grid.cols
+            || screen.rows != grid.rows
+            || !ui.ctx().input(|i| i.focused)
+            || egui::Popup::is_any_open(ui.ctx())
+        {
+            self.cancel_local_drag();
         }
         if scrollbar_claimed
             || !ui.is_enabled()
@@ -899,6 +929,9 @@ impl Pane {
         let mut state = self.keys.borrow_mut();
         let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
         let owned = owner && focused;
+        if !owned || self.changes_owner() {
+            self.cancel_local_drag();
+        }
         if !owned {
             self.links.borrow_mut().clear();
         }
@@ -936,6 +969,9 @@ impl Pane {
             self.send(bytes);
         }
         if !owned || ambiguous {
+            if owned && !self.changes_owner() {
+                self.tick_selection(ctx, false);
+            }
             // Смена владельца блокирует потерянное нажатие V, но неоднозначный
             // клавиатурный пакет не отменяет фактический захват мыши в терминале.
             state.reset(ctx.input(|i| i.modifiers));
@@ -943,6 +979,7 @@ impl Pane {
         }
         let intents = ctx.input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode));
         if intents.contains(&Intent::NewTab) {
+            self.cancel_local_drag();
             state.reset(ctx.input(|i| i.modifiers));
             self.request.set(Some(Request::NewTab));
             return;
@@ -961,7 +998,38 @@ impl Pane {
                 _ => {}
             }
         }
+        self.tick_selection(ctx, true);
     }
+
+    fn tick_selection(&self, ctx: &Context, allow_step: bool) {
+        let Some(mut drag) = self.drag.get() else {
+            return;
+        };
+        let Some(gesture) = &mut drag.selection else {
+            return;
+        };
+        if !self.panel_visible.get() || !ctx.input(|i| i.pointer.primary_down()) {
+            self.cancel_local_drag();
+            return;
+        }
+        let cache = self.screen.borrow();
+        let Some(screen) = cache.as_ref() else { return };
+        let Some(tab) = self.sessions.active_id().filter(|id| *id == gesture.tab()) else {
+            self.cancel_local_drag();
+            return;
+        };
+        let tick = gesture.tick(screen, ctx.input(|i| i.time), allow_step);
+        if let Some(lines) = tick.lines
+            && let Some(tab) = self.sessions.get(tab)
+        {
+            tab.value.session.advance_selection(lines);
+        }
+        if let Some(delay) = tick.repaint {
+            ctx.request_repaint_after(delay);
+        }
+        self.drag.set(Some(drag));
+    }
+
     fn pointer(&self, ui: &mut Ui, response: &egui::Response, grid: Grid, screen: &Screen) {
         let Some(session) = self.session() else {
             return;
@@ -979,6 +1047,7 @@ impl Pane {
                         e,
                         Event::PointerButton { .. }
                             | Event::PointerMoved(_)
+                            | Event::PointerGone
                             | Event::MouseWheel { .. }
                     )
                 })
@@ -987,6 +1056,15 @@ impl Pane {
         });
         let hovered = response.contains_pointer();
         let id = self.sessions.active_id().expect("active terminal");
+        if self
+            .drag
+            .get()
+            .and_then(|drag| drag.selection)
+            .is_some_and(|gesture| !gesture.belongs(id, grid, response.rect, screen))
+        {
+            self.cancel_local_drag();
+        }
+        let now = ui.input(|i| i.time);
         let link_allowed = !mode.intersects(Mode::ALT_SCREEN | Mode::MOUSE_MODE)
             && !screen.mode.contains(Mode::ALT_SCREEN);
         let mut links = self.links.borrow_mut();
@@ -1022,6 +1100,7 @@ impl Pane {
                         && grid.rect.contains(pos)
                         && (response.is_pointer_button_down_on() || response.clicked_by(button))
                     {
+                        self.cancel_local_drag();
                         let point = grid.point(pos);
                         let report = mode.intersects(Mode::MOUSE_MODE)
                             && !modifiers.shift
@@ -1048,18 +1127,29 @@ impl Pane {
                             report,
                             mode,
                             last: point,
+                            selection: (!report && button == PointerButton::Primary).then(|| {
+                                selection_scroll::Gesture::new(id, grid, response.rect, screen)
+                            }),
                         }));
                     } else if !pressed
                         && let Some(drag) = self.drag.get().filter(|d| d.button == button)
                     {
                         let p = grid.point(pos);
+                        if drag.selection.is_some_and(|gesture| gesture.outside()) {
+                            session.cancel_selection_advance();
+                        }
                         if drag.report
                             && let Some(b) = input::mouse(button)
                             && let Some(bytes) =
                                 input::report(drag.mode, b, p.column, p.row, modifiers, true, false)
                         {
                             self.send(bytes);
-                        } else if !drag.report && button == PointerButton::Primary {
+                        } else if !drag.report
+                            && button == PointerButton::Primary
+                            && !drag
+                                .selection
+                                .is_some_and(|gesture| gesture.preserve_on_release(pos))
+                        {
                             session.select(p, false);
                         }
                         self.drag.set(None);
@@ -1068,7 +1158,19 @@ impl Pane {
                 Event::PointerMoved(pos) => {
                     if let Some(mut drag) = self.drag.get() {
                         let p = grid.point(pos);
-                        if p.column != drag.last.column
+                        let mut returned = false;
+                        if let Some(gesture) = &mut drag.selection {
+                            returned = gesture.outside();
+                            if gesture.moved(pos, screen, now) {
+                                self.drag.set(Some(drag));
+                                continue;
+                            }
+                            if returned {
+                                session.cancel_selection_advance();
+                            }
+                        }
+                        if returned
+                            || p.column != drag.last.column
                             || p.row != drag.last.row
                             || p.right_half != drag.last.right_half
                         {
@@ -1091,8 +1193,8 @@ impl Pane {
                                 session.select(p, false);
                             }
                             drag.last = p;
-                            self.drag.set(Some(drag));
                         }
+                        self.drag.set(Some(drag));
                     } else if hovered
                         && grid.rect.contains(pos)
                         && mode.contains(Mode::MOUSE_MOTION)
@@ -1109,6 +1211,16 @@ impl Pane {
                         ) {
                             self.send(bytes);
                         }
+                    }
+                }
+                Event::PointerGone => {
+                    // Уход за границу окна не равен потере native grab.
+                    // Продолжаем только с известным last distance и живым
+                    // LMB-захватом egui; иначе прекращаем локальный жест.
+                    if !response.dragged_by(PointerButton::Primary)
+                        || !ui.input(|i| i.pointer.primary_down() && i.focused)
+                    {
+                        self.cancel_local_drag();
                     }
                 }
                 Event::MouseWheel {
@@ -1159,6 +1271,11 @@ impl Pane {
                 }
                 _ => {}
             }
+        }
+        if ui.input(|i| !i.pointer.primary_down() || i.pointer.latest_pos().is_none())
+            && !response.dragged_by(PointerButton::Primary)
+        {
+            self.cancel_local_drag();
         }
         links.finish_frame(ui.ctx());
         if links.request_ready() {
@@ -1590,6 +1707,7 @@ mod tests {
                 column: 0,
                 right_half: false,
             },
+            selection: None,
         }));
         ctx.run_ui(egui::RawInput::default(), |ui| {
             pane.keyboard(ui.ctx(), true, false);

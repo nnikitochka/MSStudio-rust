@@ -369,3 +369,124 @@ fn scrollback_queue_keeps_order_across_clamped_endpoints() {
     }
     assert_eq!(term.grid().display_offset(), 0);
 }
+
+#[test]
+fn selection_advance_keeps_real_lead_anchor_and_relative_viewport() {
+    let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
+    let mut term = shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    for i in 0..25 {
+        parser.advance(&mut *term, format!("ROW{i:03}\r\n").as_bytes());
+    }
+    let start = CellPosition {
+        row: 3,
+        column: 3,
+        right_half: false,
+    };
+    ViewOp::Select(start, true).apply(&mut term);
+    assert_eq!(screen::snapshot(&term, &palette()).selection_line, Some(3));
+    ViewOp::AdvanceSelection(-2, 0).apply(&mut term);
+    assert_eq!(
+        term.selection.as_ref().unwrap().endpoint(),
+        (Point::new(Line(1), Column(3)), Side::Left)
+    );
+    assert_eq!(term.grid().display_offset(), 0);
+    ViewOp::AdvanceSelection(-3, 0).apply(&mut term);
+    assert_eq!(
+        term.selection.as_ref().unwrap().endpoint(),
+        (Point::new(Line(-2), Column(3)), Side::Left)
+    );
+    assert_eq!(term.grid().display_offset(), 3); // one row above lead
+    let selected = term.selection_to_string().unwrap();
+    assert!(selected.contains("ROW020"), "{selected}");
+    // New output rotates both real selection endpoints and the viewport. The
+    // next timer step starts from rotated lead, not a stale UI coordinate.
+    parser.advance(&mut *term, b"next\r\n");
+    assert_eq!(term.selection.as_ref().unwrap().endpoint().0.line, Line(-3));
+    assert_eq!(term.selection_to_string().unwrap(), selected);
+    ViewOp::AdvanceSelection(-2, 0).apply(&mut term);
+    assert_eq!(term.selection.as_ref().unwrap().endpoint().0.line, Line(-5));
+    let longer = term.selection_to_string().unwrap();
+    assert!(longer.ends_with(&selected), "{longer:?} vs {selected:?}");
+    // Return down through the original anchor, preserving direction and
+    // side. Both extreme requests clamp to actual physical history bounds.
+    ViewOp::AdvanceSelection(-i32::MAX, 0).apply(&mut term);
+    assert_eq!(
+        term.selection.as_ref().unwrap().endpoint().0.line,
+        term.topmost_line()
+    );
+    assert_eq!(term.grid().display_offset(), term.grid().history_size());
+    ViewOp::AdvanceSelection(i32::MAX, 0).apply(&mut term);
+    assert_eq!(
+        term.selection.as_ref().unwrap().endpoint(),
+        (Point::new(term.bottommost_line(), Column(3)), Side::Left)
+    );
+    assert_eq!(term.grid().display_offset(), 0);
+    assert!(shared.mail.queue.lock().unwrap().input.is_empty());
+    // An alternate-buffer switch rejects an already queued history operation.
+    parser.advance(&mut *term, b"\x1b[?1049h\x1b[?1006h\x1b[?1000hALT");
+    ViewOp::Select(start, true).apply(&mut term);
+    let lead = term.selection.as_ref().unwrap().endpoint();
+    ViewOp::AdvanceSelection(-9, 0).apply(&mut term);
+    assert_eq!(term.selection.as_ref().unwrap().endpoint(), lead);
+    assert_eq!(term.grid().display_offset(), 0);
+}
+
+#[test]
+fn selection_advance_is_an_ordered_view_operation_not_pty_input() {
+    let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
+    let session = Session {
+        shared,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        signal: None,
+        worker: None,
+    };
+    let start = CellPosition {
+        row: 3,
+        column: 4,
+        right_half: true,
+    };
+    session.select(start, true);
+    session.advance_selection(-4);
+    session.advance_selection(2);
+    session.select(CellPosition { row: 0, ..start }, false);
+    let mut queue = session.shared.mail.queue.lock().unwrap();
+    assert!(queue.input.is_empty());
+    let ops = std::mem::take(&mut queue.view);
+    assert!(matches!(ops[0], ViewOp::Select(_, true)));
+    assert!(matches!(ops[1], ViewOp::AdvanceSelection(-4, 0)));
+    assert!(matches!(ops[2], ViewOp::AdvanceSelection(2, 0)));
+    assert!(matches!(ops[3], ViewOp::Select(_, false)));
+    assert_eq!(ops.len(), 4);
+}
+
+#[test]
+fn canceled_timed_steps_are_rejected_even_after_worker_takes_batch() {
+    let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
+    let session = Session {
+        shared,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        signal: None,
+        worker: None,
+    };
+    let start = CellPosition {
+        row: 3,
+        column: 4,
+        right_half: true,
+    };
+    session.select(start, true);
+    session.advance_selection(-4);
+    let batch = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+    session.cancel_selection_advance();
+    session.select(CellPosition { row: 2, ..start }, false);
+    let later = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+    let mut term = session.shared.term.lock().unwrap();
+    for op in batch.into_iter().chain(later) {
+        op.apply_current(&mut term, &session.shared.mail.selection_epoch);
+    }
+    assert_eq!(
+        term.selection.as_ref().unwrap().endpoint(),
+        (Point::new(Line(2), Column(4)), Side::Right)
+    );
+    assert_eq!(term.grid().display_offset(), 0);
+}
