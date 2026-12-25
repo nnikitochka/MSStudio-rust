@@ -214,9 +214,50 @@ impl Input {
         }
     }
 }
+/// Локальные намерения полосы прокрутки, не байты ввода PTY.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollbackAction {
+    TopLine(usize),
+    Bottom,
+    PageUp,
+    PageDown,
+    Lines(i32),
+}
+impl ScrollbackAction {
+    fn absolute(self) -> bool {
+        matches!(self, Self::TopLine(_) | Self::Bottom)
+    }
+
+    fn apply(self, term: &mut Term<Listener>) {
+        // Нельзя применить запоздалый UI-жест к альтернативному экрану.
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let scroll = match self {
+            Self::TopLine(line) => {
+                let offset = term.grid().history_size().saturating_sub(line);
+                Scroll::Delta(offset as i32 - term.grid().display_offset() as i32)
+            }
+            Self::Bottom => Scroll::Bottom,
+            Self::PageUp => Scroll::PageUp,
+            Self::PageDown => Scroll::PageDown,
+            Self::Lines(lines) => Scroll::Delta(lines),
+        };
+        // В отличие от Bottom клавиатурного ввода, этот жест не снимает selection.
+        term.scroll_display(scroll);
+    }
+}
+
+// Opposite directions must remain ordered: clamping at either endpoint
+// makes (+n) followed by (-n) observably different from their sum.
+fn same_direction(old: i32, new: i32) -> bool {
+    old == 0 || new == 0 || old.signum() == new.signum()
+}
+
 #[derive(Clone, Copy)]
 enum ViewOp {
     Scroll(i32),
+    Scrollback(ScrollbackAction),
     Bottom,
     Select(CellPosition, bool),
 }
@@ -224,6 +265,7 @@ impl ViewOp {
     fn apply(self, term: &mut Term<Listener>) {
         match self {
             Self::Scroll(delta) => term.scroll_display(Scroll::Delta(delta)),
+            Self::Scrollback(action) => action.apply(term),
             Self::Bottom => {
                 term.scroll_display(Scroll::Bottom);
                 term.selection = None;
@@ -496,7 +538,18 @@ impl Session {
             let room = queue.view.len() < 64;
             self.shared.mail.view_pending.store(true, Ordering::Release);
             match (queue.view.back_mut(), op) {
-                (Some(ViewOp::Scroll(old)), ViewOp::Scroll(new)) => *old = old.saturating_add(new),
+                (Some(ViewOp::Scroll(old)), ViewOp::Scroll(new)) if same_direction(*old, new) => {
+                    *old = old.saturating_add(new)
+                }
+                (Some(ViewOp::Scrollback(old)), ViewOp::Scrollback(new))
+                    if old.absolute() && new.absolute() =>
+                {
+                    *old = new
+                }
+                (
+                    Some(ViewOp::Scrollback(ScrollbackAction::Lines(old))),
+                    ViewOp::Scrollback(ScrollbackAction::Lines(new)),
+                ) if same_direction(*old, new) => *old = old.saturating_add(new),
                 (Some(ViewOp::Select(old, false)), ViewOp::Select(new, false)) => *old = new,
                 _ if room => queue.view.push_back(op),
                 _ => {
@@ -520,6 +573,9 @@ impl Session {
     }
     pub fn bottom(&self) {
         self.view(ViewOp::Bottom);
+    }
+    pub fn scrollback(&self, action: ScrollbackAction) {
+        self.view(ViewOp::Scrollback(action));
     }
     pub fn select(&self, pos: CellPosition, start: bool) {
         self.view(ViewOp::Select(pos, start));

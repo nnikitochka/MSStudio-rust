@@ -254,3 +254,118 @@ fn compact_history_matches_dense_cells_rotation_selection_reflow_and_alt_screen(
     assert_eq!(cold.history_size(), HISTORY);
     assert!(cold.grid().history_storage().0 > 2900);
 }
+
+#[test]
+fn scrollback_actions_keep_selection_snap_to_live_history_and_follow_at_bottom() {
+    let palette = palette();
+    let shared = Shared::new(Size::new(30, 5, 8, 19), palette, || {});
+    let mut term = shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    for i in 0..30 {
+        parser.advance(&mut *term, format!("line {i}\r\n").as_bytes());
+    }
+    let history = term.grid().history_size();
+    assert!(history > 5);
+    ScrollbackAction::TopLine(0).apply(&mut term);
+    let frame = screen::snapshot(&term, &palette);
+    assert_eq!(frame.history_size, history);
+    assert_eq!(frame.scroll_offset, history);
+    ScrollbackAction::PageDown.apply(&mut term);
+    assert_eq!(term.grid().display_offset(), history - 5);
+    ViewOp::Select(
+        CellPosition {
+            row: 0,
+            column: 0,
+            right_half: false,
+        },
+        true,
+    )
+    .apply(&mut term);
+    ViewOp::Select(
+        CellPosition {
+            row: 0,
+            column: 3,
+            right_half: true,
+        },
+        false,
+    )
+    .apply(&mut term);
+    let selection = term.selection_to_string();
+    assert_eq!(selection.as_deref(), Some("line"));
+    let oldest_visible = screen::snapshot(&term, &palette).cells[0].character;
+    parser.advance(&mut *term, b"next output\r\n");
+    assert_eq!(term.grid().history_size(), history + 1);
+    assert_eq!(term.grid().display_offset(), history - 4);
+    assert_eq!(
+        screen::snapshot(&term, &palette).cells[0].character,
+        oldest_visible
+    );
+    assert_eq!(term.selection_to_string(), selection);
+    ScrollbackAction::Bottom.apply(&mut term);
+    assert_eq!(term.grid().display_offset(), 0);
+    assert_eq!(term.selection_to_string(), selection);
+    parser.advance(&mut *term, b"follow output\r\n");
+    assert_eq!(term.grid().display_offset(), 0);
+    ScrollbackAction::TopLine(7).apply(&mut term);
+    assert_eq!(term.grid().display_offset(), term.grid().history_size() - 7);
+    parser.advance(&mut *term, b"\x1b[?1049h\x1b[?1006h\x1b[?1000h");
+    let alternate = screen::snapshot(&term, &palette);
+    assert!(alternate.mode.contains(Mode::ALT_SCREEN));
+    assert_eq!(alternate.history_size, 0);
+    ScrollbackAction::TopLine(0).apply(&mut term);
+    ScrollbackAction::PageUp.apply(&mut term);
+    assert_eq!(term.grid().display_offset(), 0);
+    assert!(shared.mail.queue.lock().unwrap().input.is_empty());
+}
+
+#[test]
+fn scrollback_queue_keeps_order_across_clamped_endpoints() {
+    let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
+    let session = Session {
+        shared,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        signal: None,
+        worker: None,
+    };
+    {
+        let mut term = session.shared.term.lock().unwrap();
+        let mut parser: Processor = Processor::new();
+        for _ in 0..50 {
+            parser.advance(&mut *term, b"row\r\n");
+        }
+    }
+    // Queue requests before the worker can acquire a viewport; this includes
+    // rapid wheel reversals at the end of the range.
+    session.scrollback(ScrollbackAction::Lines(-5));
+    session.scrollback(ScrollbackAction::Lines(2));
+    session.scrollback(ScrollbackAction::Lines(3));
+    let ops = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+    assert_eq!(ops.len(), 2);
+    let mut term = session.shared.term.lock().unwrap();
+    for op in ops {
+        op.apply(&mut term);
+    }
+    assert_eq!(term.grid().display_offset(), 5);
+    term.scroll_display(Scroll::Top);
+    let history = term.grid().history_size();
+    drop(term);
+    session.scroll(5);
+    session.scroll(-3);
+    let ops = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+    assert_eq!(ops.len(), 2);
+    let mut term = session.shared.term.lock().unwrap();
+    for op in ops {
+        op.apply(&mut term);
+    }
+    assert_eq!(term.grid().display_offset(), history - 3);
+    drop(term);
+    session.scrollback(ScrollbackAction::TopLine(2));
+    session.scrollback(ScrollbackAction::Bottom);
+    let ops = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+    assert_eq!(ops.len(), 1);
+    let mut term = session.shared.term.lock().unwrap();
+    for op in ops {
+        op.apply(&mut term);
+    }
+    assert_eq!(term.grid().display_offset(), 0);
+}
