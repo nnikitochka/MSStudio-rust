@@ -583,7 +583,8 @@ impl Studio {
                 {
                     links::underline(painter, hit.rect, color(palette.editor.link));
                     if experiment.as_ref().map_or(authoritative, |surface| {
-                        surface.links_current() && ui.input(|input| input.modifiers.ctrl)
+                        surface.links_current()
+                            && (!active.editable || ui.input(|input| input.modifiers.ctrl))
                     }) {
                         ui.ctx()
                             .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);

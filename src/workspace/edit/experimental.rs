@@ -11,7 +11,7 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 mod structure;
 use structure::Expansion;
 
-use super::{Documents, EditState, MAX_EDIT_BYTES, TextEncoding};
+use super::{Documents, EditState, MAX_EDIT_BYTES};
 use crate::workspace::{
     AnalysisSnapshot, FileId, PreviewMetadata, PreviewText, SyntaxAnalysis, SyntaxSnapshot,
     Workspace,
@@ -99,6 +99,27 @@ pub(crate) enum EditorInput {
     Copy,
     Cut,
     SelectAll,
+}
+
+impl EditorInput {
+    pub(crate) fn permitted_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::SetCaret { .. }
+                | Self::SetSelection { .. }
+                | Self::PublishSelection
+                | Self::EndTyping
+                | Self::ExpandSelection { .. }
+                | Self::Diagnostic(_)
+                | Self::FindJump { .. }
+                | Self::OpenCommentLink { .. }
+                | Self::Move { .. }
+                | Self::MoveVertical { .. }
+                | Self::ScrollRows(_)
+                | Self::Copy
+                | Self::SelectAll
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -649,13 +670,11 @@ impl Workspace {
             else {
                 continue;
             };
-            if !state.editable() || preview.pathological_editor_size() {
+            let Some(limit) = state
+                .experimental_limit()
+                .filter(|_| !preview.pathological_editor_size())
+            else {
                 continue;
-            }
-            let limit = match state.encoding {
-                TextEncoding::Lf { bom } => TextLimit::new(MAX_EDIT_BYTES, false, bom),
-                TextEncoding::Crlf { bom } => TextLimit::new(MAX_EDIT_BYTES, true, bom),
-                TextEncoding::Mixed => continue,
             };
             let Some(candidate) = ExperimentalState::new(preview, limit) else {
                 continue;
@@ -711,6 +730,12 @@ impl Workspace {
             return feedback;
         };
         let editable = state.editable();
+        if !editable && !input.commands.iter().all(EditorInput::permitted_read_only) {
+            // Отказ всему пакету: до проверки разрешений не передаём ни
+            // выделение, ни буфер обмена, ни любую возможную правку текста.
+            self.edits.states.insert(input.id, state);
+            return feedback;
+        }
         let disk_bytes = state.disk_snapshot_bytes();
         let mut text_changed = false;
         if state
@@ -721,7 +746,6 @@ impl Workspace {
             feedback.error = Some(EditError::StaleRevision);
         }
         if let Some(editor) = state.experimental.as_mut()
-            && editable
             && editor.buffer.revision() == input.revision
         {
             // Прежний снимок нужен на пакет только для переноса реальных
@@ -731,11 +755,14 @@ impl Workspace {
                 .metadata
                 .analysis
                 .as_ref()
-                .filter(|snapshot| match snapshot {
-                    AnalysisSnapshot::Authoritative(snapshot)
-                    | AnalysisSnapshot::Projected(snapshot) => {
-                        snapshot.analysis.has_highlight_spans()
-                    }
+                .filter(|snapshot| {
+                    editable
+                        && match snapshot {
+                            AnalysisSnapshot::Authoritative(snapshot)
+                            | AnalysisSnapshot::Projected(snapshot) => {
+                                snapshot.analysis.has_highlight_spans()
+                            }
+                        }
                 })
                 .map(|_| editor.preview());
             for event in input.commands {
@@ -1167,3 +1194,6 @@ mod word_delete_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod vertical_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod readonly_tests;

@@ -42,6 +42,7 @@ struct Interaction {
     text_drag: Option<text_drag::Drag>,
     comment_link: comment_link::LinkGesture,
     vertical_goal: Option<vertical::Goal>,
+    editable: bool,
     skip_reveal: bool,
     preedit: String,
     preedit_active: bool,
@@ -358,6 +359,7 @@ impl<'a> Surface<'a> {
             text_drag: None,
             comment_link: comment_link::LinkGesture::default(),
             vertical_goal: None,
+            editable: active.editable,
             skip_reveal: false,
             preedit: String::new(),
             preedit_active: false,
@@ -367,6 +369,16 @@ impl<'a> Surface<'a> {
             invalid_ime_commit: interrupt_previous,
             owns_composition: false,
         });
+        // Переход в режим чтения сохраняет диапазон, но не продолжает
+        // незавершённый захват текста, ссылку или набор с прошлым правом.
+        if state.editable != active.editable {
+            state.gesture.cancel();
+            state.comment_link.cancel();
+            state.text_drag = None;
+            state.vertical_goal = None;
+            state.cancel_composition();
+            state.editable = active.editable;
+        }
         state.gesture.reconcile(model.revision);
         state.comment_link.reconcile(model.revision);
         if state
@@ -453,10 +465,8 @@ impl<'a> Surface<'a> {
             }
             (focused, hits, false, auto_drag)
         });
-        let enabled = ui.is_enabled()
-            && window_focused
-            && !eframe::egui::Popup::is_any_open(ui.ctx())
-            && active.editable;
+        let enabled =
+            ui.is_enabled() && window_focused && !eframe::egui::Popup::is_any_open(ui.ctx());
         let focused = enabled
             && editor_active
             && !field_focus
@@ -583,25 +593,28 @@ impl<'a> Surface<'a> {
                         index,
                         false,
                     );
-                    if hit.kind == PointerKind::Press {
-                        let chosen = self.active.experimental.as_ref().expect("virtual document");
-                        hit.selected_text = selection_rows::bounds(
-                            &self.active.document,
-                            &chosen.primary.range(),
-                            visual,
-                            (origin, row.rect),
-                            index,
-                            cell_width,
-                        )
-                        .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos));
-                    } else {
-                        hit.record_drop(
-                            &target,
-                            visual,
-                            origin,
-                            row.rect,
-                            text_area.intersect(self.viewport_rect),
-                        );
+                    if self.active.editable {
+                        if hit.kind == PointerKind::Press {
+                            let chosen =
+                                self.active.experimental.as_ref().expect("virtual document");
+                            hit.selected_text = selection_rows::bounds(
+                                &self.active.document,
+                                &chosen.primary.range(),
+                                visual,
+                                (origin, row.rect),
+                                index,
+                                cell_width,
+                            )
+                            .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos));
+                        } else {
+                            hit.record_drop(
+                                &target,
+                                visual,
+                                origin,
+                                row.rect,
+                                text_area.intersect(self.viewport_rect),
+                            );
+                        }
                     }
                     if links_current
                         && matches!(hit.kind, PointerKind::Press | PointerKind::Release)
@@ -637,13 +650,15 @@ impl<'a> Surface<'a> {
                         // Между концом короткого файла и низом редактора нет
                         // галлеи, но уже захваченный drag продолжается до EOF.
                         let target = Hit::boundary(&self.active.document, index, after_last);
-                        hit.record_drop(
-                            &target,
-                            visual,
-                            origin,
-                            row.rect,
-                            ui.clip_rect().intersect(self.viewport_rect),
-                        );
+                        if self.active.editable {
+                            hit.record_drop(
+                                &target,
+                                visual,
+                                origin,
+                                row.rect,
+                                ui.clip_rect().intersect(self.viewport_rect),
+                            );
+                        }
                         hit.target = Some(target);
                     }
                 }
@@ -790,6 +805,7 @@ impl<'a> Surface<'a> {
         let time = ui.input(|input| input.time);
         let model = self.active.experimental.as_ref().expect("virtual document");
         let drag = (self.focused
+            && self.active.editable
             && !self.state.owns_composition
             && !self.state.comment_link.held(model.revision))
         .then(|| {
@@ -813,10 +829,13 @@ impl<'a> Surface<'a> {
             }
             commands.extend(drag.command);
         } else if self.links_current()
-            && let Some(link) =
-                self.state
-                    .comment_link
-                    .route(ui, model.revision, &self.pointer, distance)
+            && let Some(link) = self.state.comment_link.route(
+                ui,
+                model.revision,
+                &self.pointer,
+                distance,
+                self.active.editable,
+            )
         {
             // Один явный переход не меняет диапазон и не делит пакет
             // с вводом, который мог попасть в этот же кадр.
@@ -913,6 +932,7 @@ impl<'a> Surface<'a> {
                             None
                         }
                         _ if !focused => None,
+                        Event::Ime(_) if !self.active.editable => return false,
                         Event::Ime(ImeEvent::Preedit { text, .. }) => {
                             self.state.preedit_active = !text.is_empty();
                             if self.state.preedit_active {
@@ -981,6 +1001,9 @@ impl<'a> Surface<'a> {
                     let Some(command) = command else {
                         return true;
                     };
+                    if !self.active.editable && !command.permitted_read_only() {
+                        return false;
+                    }
                     if !matches!(
                         command,
                         EditorInput::MoveVertical { .. }
@@ -1039,18 +1062,20 @@ impl<'a> Surface<'a> {
                     );
                     paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
                 }
-                let global = ui
-                    .ctx()
-                    .layer_transform_to_global(ui.layer_id())
-                    .unwrap_or_default();
-                ui.output_mut(|output| {
-                    output.ime = Some(IMEOutput {
-                        purpose: IMEPurpose::Normal,
-                        rect: global * self.viewport_rect,
-                        cursor_rect: global * rect,
-                        should_interrupt_composition: interrupt_ime,
+                if self.active.editable {
+                    let global = ui
+                        .ctx()
+                        .layer_transform_to_global(ui.layer_id())
+                        .unwrap_or_default();
+                    ui.output_mut(|output| {
+                        output.ime = Some(IMEOutput {
+                            purpose: IMEPurpose::Normal,
+                            rect: global * self.viewport_rect,
+                            cursor_rect: global * rect,
+                            should_interrupt_composition: interrupt_ime,
+                        });
                     });
-                });
+                }
             }
         } else if ui.is_enabled() {
             ui.memory_mut(|memory| memory.surrender_focus(self.state.owner));
@@ -1880,6 +1905,110 @@ mod tests {
             plain.commands.as_slice(),
             [EditorInput::SetCaret { .. }, EditorInput::PublishSelection]
         ));
+    }
+
+    #[test]
+    fn read_only_surface_routes_selection_copy_diagnostic_and_motion_but_not_edits() {
+        let ctx = Context::default();
+        let mut document = selected_fixture(0, 1);
+        document.editable = false;
+        let shift = Modifiers::SHIFT;
+        let ordinary = Modifiers::NONE;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let result = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![
+                Event::Copy,
+                Event::Cut,
+                Event::Paste("mutation".into()),
+                Event::Text("Ж".into()),
+                key(Key::Backspace, ordinary),
+                key(Key::Enter, ordinary),
+                key(Key::Z, ctrl),
+                Event::Ime(ImeEvent::Preedit {
+                    text: "ф".into(),
+                    active_range_chars: None,
+                }),
+                Event::Ime(ImeEvent::Commit("фи".into())),
+                key(Key::ArrowRight, shift),
+                key(Key::F2, ordinary),
+            ],
+        )
+        .and_then(Result::ok)
+        .expect("reader navigation");
+        assert!(matches!(
+            result.commands.as_slice(),
+            [
+                EditorInput::Copy,
+                EditorInput::Move {
+                    direction: EditorMove::Right,
+                    extend: true
+                },
+                EditorInput::Diagnostic(_),
+                EditorInput::PublishSelection
+            ]
+        ));
+        assert!(
+            Interaction::previous(&ctx)
+                .is_some_and(|state| !state.owns_composition && state.preedit.is_empty())
+        );
+    }
+
+    #[test]
+    fn read_only_comment_link_accepts_plain_click_and_cancels_when_capability_changes() {
+        let ctx = Context::default();
+        let mut document = linked_fixture();
+        let link = document.document.links().first().unwrap().clone();
+        let inside = pos2(100., 110.);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        // Изменение режима между press/release не продолжает старый захват.
+        assert!(
+            route(
+                &ctx,
+                &document,
+                true,
+                false,
+                vec![primary(inside, true, ctrl)]
+            )
+            .is_none()
+        );
+        document.editable = false;
+        assert!(
+            route(
+                &ctx,
+                &document,
+                true,
+                false,
+                vec![primary(inside, false, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+        // В read-only обычный клик действует как у TextEdit, без изменения выделения.
+        assert!(
+            route(
+                &ctx,
+                &document,
+                true,
+                false,
+                vec![primary(inside, true, Modifiers::NONE)]
+            )
+            .is_none()
+        );
+        let release = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![primary(inside, false, Modifiers::NONE)],
+        )
+        .and_then(Result::ok)
+        .expect("reader comment link");
+        assert!(
+            matches!(release.commands.as_slice(), [EditorInput::OpenCommentLink {range}] if *range == link)
+        );
     }
 
     #[test]

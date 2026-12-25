@@ -1,4 +1,4 @@
-//! Ctrl+клик над авторитетной ссылкой. Храним только ревизию и
+//! Клик над авторитетной ссылкой (Ctrl при редактировании). Только ревизия и
 //! диапазон; открытие передаётся модели вместе с остальными проверками.
 
 use std::ops::Range;
@@ -52,6 +52,7 @@ impl LinkGesture {
         revision: Revision,
         pointer: &[PointerHit],
         distance: f32,
+        needs_ctrl: bool,
     ) -> Option<Outcome> {
         let frame = ui.ctx().cumulative_frame_nr();
         if self.released_frame == Some(frame) {
@@ -119,7 +120,9 @@ impl LinkGesture {
             };
             if let Some((_, at, ctrl)) = press {
                 self.cancel();
-                let range = ctrl.then(|| link_at(at, PointerKind::Press)).flatten()?;
+                let range = (!needs_ctrl || ctrl)
+                    .then(|| link_at(at, PointerKind::Press))
+                    .flatten()?;
                 self.press = Some(Press {
                     revision,
                     range: range.clone(),
@@ -142,7 +145,7 @@ impl LinkGesture {
                 return Some(Outcome::Owned);
             }
             if let Some((_, at, ctrl)) = release {
-                let same_click = ctrl
+                let same_click = (!needs_ctrl || ctrl)
                     && at.distance(held.at) <= distance
                     && link_at(at, PointerKind::Release) == Some(&held.range);
                 let held = self.press.take().expect("active link press");

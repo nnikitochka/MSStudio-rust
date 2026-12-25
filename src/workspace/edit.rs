@@ -215,6 +215,20 @@ impl EditState {
             && (self.failure.is_none() || self.dirty())
     }
 
+    fn experimental_limit(&self) -> Option<TextLimit> {
+        // При восстановлении конфликта сохраняем доступ к черновику,
+        // но не меняем правила записи и не помечаем его редактируемым.
+        let recovered_conflict = self.failure == Some(ProjectError::SaveConflict) && !self.dirty();
+        if !(cfg!(target_os = "linux") && (self.editable() || recovered_conflict)) {
+            return None;
+        }
+        match self.encoding {
+            TextEncoding::Lf { bom } => Some(TextLimit::new(MAX_EDIT_BYTES, false, bom)),
+            TextEncoding::Crlf { bom } => Some(TextLimit::new(MAX_EDIT_BYTES, true, bom)),
+            TextEncoding::Mixed => None,
+        }
+    }
+
     fn durable(&self) -> bool {
         if self.experimental.is_some() {
             self.written_revision == Some(self.revision) && self.written.is_some()
@@ -336,18 +350,12 @@ pub(super) struct Documents {
 impl Workspace {
     pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
         if self.experimental_editor
-            && document.state.editable()
             && !document.preview.pathological_editor_size()
+            && let Some(limit) = document.state.experimental_limit()
+            && let Some(candidate) = ExperimentalState::new(&document.preview, limit)
         {
-            let limit = match document.state.encoding {
-                TextEncoding::Lf { bom } => TextLimit::new(MAX_EDIT_BYTES, false, bom),
-                TextEncoding::Crlf { bom } => TextLimit::new(MAX_EDIT_BYTES, true, bom),
-                TextEncoding::Mixed => unreachable!("смешанный формат неизменяем"),
-            };
-            if let Some(candidate) = ExperimentalState::new(&document.preview, limit) {
-                document.state.experimental = Some(Box::new(candidate));
-                document.state.raw = None;
-            }
+            document.state.experimental = Some(Box::new(candidate));
+            document.state.raw = None;
         }
         let bytes = document.state.experimental.as_ref().map_or_else(
             || document.preview.bytes() + document.state.bytes_extra(&document.preview),

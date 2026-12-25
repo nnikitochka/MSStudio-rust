@@ -25,7 +25,7 @@ impl Presentation {
 
     /// Только токен владельца: быстрый ввод не удерживает снимок текста
     /// перед правкой и не строит старую модель кадра.
-    pub(crate) fn experimental_input_target(&self) -> Option<super::ExperimentalInput> {
+    pub(crate) fn experimental_input_target(&self) -> Option<(super::ExperimentalInput, bool)> {
         if !self.experimental_editor
             || self.focus != FocusTarget::Editor
             || self.maximized_panel.is_some()
@@ -35,17 +35,17 @@ impl Presentation {
             return None;
         }
         let id = self.workspace.active_file()?;
-        if !self.workspace.can_edit(id) {
-            return None;
-        }
         let revision = self.workspace.experimental_document(id)?.revision;
-        Some(super::ExperimentalInput {
-            id,
-            epoch: self.workspace.epoch(),
-            generation: self.workspace.edit_generation(id),
-            revision,
-            commands: Vec::new(),
-        })
+        Some((
+            super::ExperimentalInput {
+                id,
+                epoch: self.workspace.epoch(),
+                generation: self.workspace.edit_generation(id),
+                revision,
+                commands: Vec::new(),
+            },
+            self.workspace.can_edit(id),
+        ))
     }
 
     pub(crate) fn apply_experimental_input(

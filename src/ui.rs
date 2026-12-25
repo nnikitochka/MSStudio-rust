@@ -520,14 +520,14 @@ impl Studio {
         if self.pending_edit_exit.is_some()
             || !target
                 .as_ref()
-                .is_some_and(|target| editor::experimental::typing_has_owner(ui.ctx(), target))
+                .is_some_and(|(target, _)| editor::experimental::typing_has_owner(ui.ctx(), target))
         {
             // Потеря владельца (включая окно/поиск/диалог) завершает
             // серию автопар без изменения текста и истории.
             self.presentation.end_experimental_typing();
         }
         if self.pending_edit_exit.is_none()
-            && let Some(target) = target
+            && let Some((target, true)) = target
             && let Some(input) = editor::experimental::take_prepaint_input(ui.ctx(), target)
             && self.apply_candidate_input(ui.ctx(), input)
         {
