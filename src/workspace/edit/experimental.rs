@@ -6,7 +6,7 @@ use msstudio::editor_engine::{
     Command, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement, Revision, Selection,
     TextLimit,
 };
-use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 mod structure;
 use structure::Expansion;
@@ -80,6 +80,13 @@ pub(crate) enum EditorInput {
         direction: EditorMove,
         extend: bool,
     },
+    MoveVertical {
+        rows: i32,
+        page_scroll: bool,
+        extend: bool,
+        exact: Option<(Selection, usize)>,
+    },
+    ScrollRows(i32),
     Insert(String),
     Type(String),
     Backspace,
@@ -100,8 +107,6 @@ pub(crate) enum EditorMove {
     Right,
     WordLeft,
     WordRight,
-    Up,
-    Down,
     Home,
     End,
     DocumentStart,
@@ -117,7 +122,16 @@ pub(crate) struct ExperimentalFeedback {
     pub text_changed: bool,
     pub find_resume: Option<usize>,
     pub reveal_caret: bool,
+    pub scroll_rows: i32,
+    pub scroll_revision: Option<Revision>,
     pub error: Option<EditError>,
+}
+
+impl ExperimentalFeedback {
+    fn scroll_by(&mut self, rows: i32) {
+        self.scroll_rows = self.scroll_rows.saturating_add(rows);
+        self.changed = true;
+    }
 }
 
 pub(super) struct ExperimentalState {
@@ -125,6 +139,9 @@ pub(super) struct ExperimentalState {
     pub(super) metadata: PreviewMetadata,
     pairs: Pairs,
     expansion: Option<Expansion>,
+    // Только запасная логическая колонка для смешанных пакетов.
+    // Реальный пиксельный X последовательной навигации хранит UI.
+    preferred_column: Option<usize>,
 }
 
 impl ExperimentalState {
@@ -137,6 +154,7 @@ impl ExperimentalState {
             metadata: preview.metadata.clone(),
             pairs: Pairs::default(),
             expansion: None,
+            preferred_column: None,
         })
     }
 
@@ -177,6 +195,7 @@ impl ExperimentalState {
             .buffer
             .set_selections(self.buffer.revision(), &[selection], 0)?;
         self.expansion = None;
+        self.preferred_column = None;
         Ok(outcome)
     }
 
@@ -453,6 +472,56 @@ impl ExperimentalState {
         Ok(outcome)
     }
 
+    fn move_vertical(
+        &mut self,
+        rows: i32,
+        extend: bool,
+        exact: Option<(Selection, usize)>,
+    ) -> Result<EditOutcome, EditError> {
+        let selection = self.buffer.selections().primary();
+        if exact.is_some_and(|(source, _)| source != selection) {
+            return Err(EditError::StaleRevision);
+        }
+        if rows == 0 || rows.unsigned_abs() as usize > MAX_LINES {
+            return Err(EditError::InvalidBoundary);
+        }
+        let text = self.buffer.text();
+        let at = selection.head;
+        let index = self.buffer.line_at(at).expect("действительная каретка");
+        let line = self.buffer.line_range(index).expect("строка существует");
+        let requested = index as i32 + rows;
+        let target = usize::try_from(requested)
+            .ok()
+            .and_then(|index| self.buffer.line_range(index));
+        let target = match target {
+            Some(target) => target,
+            None if requested < 0 => 0..0,
+            None => text.len()..text.len(),
+        };
+        let column = self
+            .preferred_column
+            .unwrap_or_else(|| text[line.start..at.min(line.end)].graphemes(true).count());
+        let destination = if let Some((_, byte)) = exact {
+            if !(target.start..=target.end).contains(&byte)
+                || !text.is_char_boundary(byte)
+                || !GraphemeCursor::new(byte, text.len(), true)
+                    .is_boundary(text, 0)
+                    .unwrap_or(false)
+            {
+                return Err(EditError::InvalidBoundary);
+            }
+            byte
+        } else {
+            text[target.clone()]
+                .grapheme_indices(true)
+                .nth(column)
+                .map_or(target.end, |(byte, _)| target.start + byte)
+        };
+        let outcome = self.select(destination, extend)?;
+        self.preferred_column = Some(column);
+        Ok(outcome)
+    }
+
     fn line_column(&self) -> (usize, usize) {
         let head = self.displayed_caret();
         let line = self
@@ -532,6 +601,7 @@ impl Documents {
         {
             editor.pairs.clear();
             editor.expansion = None;
+            editor.preferred_column = None;
             if editor.buffer.selections().primary().head != byte {
                 let _ = editor.select(byte, false);
             }
@@ -557,6 +627,7 @@ impl Workspace {
             .and_then(|state| state.experimental.as_mut())
         {
             editor.pairs.clear();
+            editor.preferred_column = None;
         }
     }
 
@@ -670,6 +741,7 @@ impl Workspace {
             for event in input.commands {
                 let displayed_before = editor.displayed_caret();
                 let revision = editor.buffer.revision();
+                let vertical = matches!(event, EditorInput::MoveVertical { .. });
                 let mut clipboard_on_change = None;
                 let mut max_columns = 0;
                 let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
@@ -710,6 +782,7 @@ impl Workspace {
                     }
                     EditorInput::EndTyping => {
                         editor.pairs.clear();
+                        editor.preferred_column = None;
                         continue;
                     }
                     EditorInput::ExpandSelection { shrink } => editor.expand(shrink),
@@ -779,6 +852,27 @@ impl Workspace {
                         let head = move_caret(&editor.buffer, direction, extend);
                         editor.select(head, extend)
                     }
+                    EditorInput::MoveVertical {
+                        rows,
+                        page_scroll,
+                        extend,
+                        exact,
+                    } => {
+                        if exact.is_some() && input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        let outcome = editor.move_vertical(rows, extend, exact);
+                        if page_scroll && outcome.is_ok() {
+                            feedback.scroll_by(rows);
+                        }
+                        outcome
+                    }
+                    EditorInput::ScrollRows(rows @ (-1 | 1)) => {
+                        feedback.scroll_by(rows);
+                        continue;
+                    }
+                    EditorInput::ScrollRows(_) => Err(EditError::InvalidBoundary),
                     EditorInput::SelectAll => {
                         let end = editor.buffer.text().len();
                         editor.set_selection(Selection {
@@ -840,6 +934,9 @@ impl Workspace {
                     }
                 };
                 if outcome.is_ok() {
+                    if !vertical {
+                        editor.preferred_column = None;
+                    }
                     editor.retain_pairs();
                     // Даже при прежнем диапазоне завершившийся структурный
                     // режим может визуально перенести каретку на его край.
@@ -884,6 +981,11 @@ impl Workspace {
                 ) {
                     editor.metadata = metadata;
                 }
+            }
+            if feedback.scroll_rows != 0 {
+                // Если после Page в том же пакете была принята правка,
+                // скролл принадлежит конечному снимку, а не старой версии.
+                feedback.scroll_revision = Some(editor.buffer.revision());
             }
             if feedback.changed {
                 self.carets.insert(input.id, editor.line_column());
@@ -957,33 +1059,10 @@ fn move_caret(buffer: &EditorBuffer, direction: EditorMove, extend: bool) -> usi
                 cursor.next_boundary(text, 0).ok().flatten().unwrap_or(at)
             }
         }
-        direction => {
+        EditorMove::Home | EditorMove::End => {
             let index = buffer.line_at(at).expect("действительная каретка");
             let line = buffer.line_range(index).expect("строка существует");
-            match direction {
-                EditorMove::Home | EditorMove::End => navigation::smart_line_edge(
-                    text,
-                    line,
-                    at,
-                    matches!(direction, EditorMove::Home),
-                ),
-                EditorMove::Up | EditorMove::Down => {
-                    let neighbor = if matches!(direction, EditorMove::Up) {
-                        index.checked_sub(1)
-                    } else {
-                        Some(index + 1)
-                    };
-                    let Some(target) = neighbor.and_then(|i| buffer.line_range(i)) else {
-                        return at;
-                    };
-                    let column = text[line.start..at.min(line.end)].chars().count();
-                    text[target.clone()]
-                        .char_indices()
-                        .nth(column)
-                        .map_or(target.end, |(pos, _)| target.start + pos)
-                }
-                _ => unreachable!("горизонтальное движение разобрано отдельно"),
-            }
+            navigation::smart_line_edge(text, line, at, matches!(direction, EditorMove::Home))
         }
     }
 }
@@ -1085,3 +1164,6 @@ mod link_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod word_delete_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod vertical_tests;

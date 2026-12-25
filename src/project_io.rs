@@ -1324,9 +1324,11 @@ mod tests {
                     direction: EditorMove::DocumentStart,
                     extend: false,
                 },
-                E::Move {
-                    direction: EditorMove::Down,
+                E::MoveVertical {
+                    rows: 1,
+                    page_scroll: false,
                     extend: true,
+                    exact: None,
                 },
                 E::Insert("значение: ё🚀\r\n".into()),
                 E::Backspace,
@@ -1346,9 +1348,11 @@ mod tests {
                     direction: EditorMove::DocumentStart,
                     extend: false,
                 },
-                E::Move {
-                    direction: EditorMove::Down,
+                E::MoveVertical {
+                    rows: 1,
+                    page_scroll: false,
                     extend: true,
+                    exact: None,
                 },
                 E::Insert("значение: более новое\n".into()),
                 E::Undo,

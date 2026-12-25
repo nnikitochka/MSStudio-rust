@@ -98,21 +98,7 @@ impl Hit {
         } else {
             None
         };
-        let logical_line = document.line_range(index);
-        let edges = grapheme_bounds(document, raw_byte, logical_line.clone());
-        let byte = if edges.start == edges.end {
-            raw_byte
-        } else {
-            let from = visual
-                .local_x(edges.start)
-                .map_or(cursor_x, |x| origin.x + x);
-            let to = visual.local_x(edges.end).map_or(cursor_x, |x| origin.x + x);
-            if (position.x - from).abs() <= (position.x - to).abs() {
-                edges.start
-            } else {
-                edges.end
-            }
-        };
+        let byte = nearest_grapheme(document, visual, origin, position, index, raw_byte);
         let within_text = row.top() <= position.y
             && position.y < row.bottom()
             && origin.x <= position.x
@@ -206,6 +192,30 @@ fn word_at(document: &PreviewText, at: usize, line: Range<usize>) -> Range<usize
     let start = grapheme_bounds(document, at - preceding, line.clone()).start;
     let end = grapheme_bounds(document, at + following, line).end;
     start..end
+}
+
+pub(super) fn nearest_grapheme(
+    document: &PreviewText,
+    visual: &VisualLine,
+    origin: Pos2,
+    position: Pos2,
+    index: usize,
+    byte: usize,
+) -> usize {
+    let edges = grapheme_bounds(document, byte, document.line_range(index));
+    if edges.is_empty() {
+        return byte;
+    }
+    let distance = |at| {
+        visual
+            .local_x(at)
+            .map_or(f32::INFINITY, |x| (position.x - (origin.x + x)).abs())
+    };
+    if distance(edges.start) <= distance(edges.end) {
+        edges.start
+    } else {
+        edges.end
+    }
 }
 
 fn grapheme_bounds(document: &PreviewText, at: usize, line: Range<usize>) -> Range<usize> {

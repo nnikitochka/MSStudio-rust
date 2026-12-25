@@ -395,6 +395,21 @@ impl Studio {
         let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
+        let page_delta = enabled
+            .then(|| {
+                experimental::vertical::take_page(
+                    ui.ctx(),
+                    owner,
+                    active.experimental.as_ref().map(|model| model.revision),
+                )
+            })
+            .flatten()
+            .filter(|_| {
+                experiment
+                    .as_ref()
+                    .is_some_and(experimental::Surface::has_focus)
+            });
+
         let preview_focused = editor_active && ui.input(|input| input.focused);
         let editor_focused = experiment
             .as_ref()
@@ -444,9 +459,13 @@ impl Studio {
             && let Some(offset) = saved_offset
         {
             scroll = scroll.scroll_offset(offset);
+        } else if let Some(delta) = page_delta {
+            let previous = saved_offset.unwrap_or_default();
+            scroll = scroll.scroll_offset(vec2(previous.x, (previous.y + delta).max(0.)));
         }
         if !active.restore_scroll
             && !active.reveal_caret
+            && page_delta.is_none()
             && let Some(surface) = &experiment
             && surface.needs_reveal()
         {

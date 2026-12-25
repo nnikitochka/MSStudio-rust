@@ -26,6 +26,7 @@ pub(super) mod find_input;
 mod pointer;
 mod selection_rows;
 mod text_drag;
+pub(in crate::ui) mod vertical;
 
 use pointer::{Gesture, Hit, PointerHit, PointerKind};
 
@@ -40,6 +41,7 @@ struct Interaction {
     gesture: Gesture,
     text_drag: Option<text_drag::Drag>,
     comment_link: comment_link::LinkGesture,
+    vertical_goal: Option<vertical::Goal>,
     skip_reveal: bool,
     preedit: String,
     preedit_active: bool,
@@ -165,6 +167,8 @@ pub(in crate::ui) fn has_document_input(input: &ExperimentalInput) -> bool {
             EditorInput::SetCaret { .. }
                 | EditorInput::SetSelection { .. }
                 | EditorInput::Move { .. }
+                | EditorInput::MoveVertical { .. }
+                | EditorInput::ScrollRows(_)
                 | EditorInput::Diagnostic(_)
                 | EditorInput::ExpandSelection { .. }
                 | EditorInput::FindJump { .. }
@@ -244,11 +248,25 @@ pub(in crate::ui) fn take_prepaint_input(
         target.commands.push(EditorInput::PublishSelection);
     }
     let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|data| data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame)));
+    let reset_goal = target
+        .commands
+        .iter()
+        .any(|command| !matches!(command, EditorInput::Copy));
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            Id::unique("editor-prepaint-activity"),
+            (owner, frame, reset_goal),
+        )
+    });
     Some(target)
 }
 
 fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bool {
+    if vertical::Motion::from_event(event, 0.).is_some()
+        || vertical::scroll_rows(event, os).is_some()
+    {
+        return false;
+    }
     match event {
         Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
         Event::ModifiersChanged(mods) => !mods.alt,
@@ -301,6 +319,7 @@ pub(super) struct Surface<'a> {
     focused: bool,
     viewport_rect: Rect,
     previous_owner: bool,
+    prepainted: bool,
     overflow: bool,
     interrupt_previous: bool,
 }
@@ -338,6 +357,7 @@ impl<'a> Surface<'a> {
             gesture: Gesture::default(),
             text_drag: None,
             comment_link: comment_link::LinkGesture::default(),
+            vertical_goal: None,
             skip_reveal: false,
             preedit: String::new(),
             preedit_active: false,
@@ -445,6 +465,7 @@ impl<'a> Surface<'a> {
                 || ui.memory(|memory| memory.has_focus(owner)));
         state.logical_focus = editor_active;
         if !focused || overflow {
+            state.vertical_goal = None;
             state.cancel_composition();
             state.gesture.cancel();
             state.text_drag = None;
@@ -453,11 +474,17 @@ impl<'a> Surface<'a> {
         let old_caret = state.caret;
         let frame = ui.ctx().cumulative_frame_nr();
         let prepaint = ui.ctx().data(|data| {
-            data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
-                == Some((owner, frame))
+            data.get_temp::<(Id, u64, bool)>(Id::unique("editor-prepaint-activity"))
+                .filter(|(id, at, _)| *id == owner && *at == frame)
         });
-        let skip_reveal = std::mem::take(&mut state.skip_reveal) && !prepaint;
-        if prepaint {
+        let prepainted = prepaint.is_some();
+        let skip_reveal = std::mem::take(&mut state.skip_reveal) && !prepainted;
+        if let Some((_, _, reset_goal)) = prepaint {
+            // Копирование не прерывает вертикальную серию: даже если
+            // каретка зажата короткой строкой, оставляем исходный X.
+            if reset_goal {
+                state.vertical_goal = None;
+            }
             // Клавиатурная навигация завершает старую серию щелчков,
             // даже если текст и его ревизия остались прежними.
             state.gesture.cancel();
@@ -477,6 +504,7 @@ impl<'a> Surface<'a> {
             focused,
             viewport_rect,
             previous_owner,
+            prepainted,
             overflow,
             interrupt_previous,
         })
@@ -776,6 +804,7 @@ impl<'a> Surface<'a> {
         })
         .flatten();
         if let Some(drag) = drag {
+            self.state.vertical_goal = None;
             drag.paint(ui, self.viewport_rect, color(palette.caret));
             self.state.skip_reveal = true;
             if drag.interrupt_ime {
@@ -792,6 +821,7 @@ impl<'a> Surface<'a> {
             // Один явный переход не меняет диапазон и не делит пакет
             // с вводом, который мог попасть в этот же кадр.
             focused = true;
+            self.state.vertical_goal = None;
             self.state.gesture.cancel();
             self.state.skip_reveal = true;
             if let comment_link::Outcome::Open(range) = link {
@@ -802,6 +832,18 @@ impl<'a> Surface<'a> {
             if !self.links_current() {
                 self.state.comment_link.cancel();
             }
+            let height = self.viewport_rect.height();
+            let plan = (focused && !self.state.owns_composition)
+                .then(|| {
+                    vertical::Plan::build(
+                        ui,
+                        self.active,
+                        height,
+                        self.state.vertical_goal,
+                        palette,
+                    )
+                })
+                .flatten();
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -874,6 +916,7 @@ impl<'a> Surface<'a> {
                         Event::Ime(ImeEvent::Preedit { text, .. }) => {
                             self.state.preedit_active = !text.is_empty();
                             if self.state.preedit_active {
+                                self.state.vertical_goal = None;
                                 if !self.state.owns_composition {
                                     commands.push(EditorInput::EndTyping);
                                 }
@@ -917,7 +960,16 @@ impl<'a> Surface<'a> {
                         }
                         Event::Cut if self.state.preedit_active => None,
                         _ => {
-                            let command = keyboard_event(event, os);
+                            let command =
+                                if let Some(motion) = vertical::Motion::from_event(event, height) {
+                                    let exact = plan.as_ref().filter(|plan| plan.motion == motion);
+                                    self.state.vertical_goal = exact.map(|plan| plan.goal);
+                                    Some(motion.command(exact.map(|plan| plan.exact)))
+                                } else if let Some(rows) = vertical::scroll_rows(event, os) {
+                                    Some(EditorInput::ScrollRows(rows))
+                                } else {
+                                    keyboard_event(event, os)
+                                };
                             if command.is_some() && self.state.owns_composition {
                                 // Вставка из буфера обмена или новая команда
                                 // после пустого preview отменяет старую IME.
@@ -929,6 +981,14 @@ impl<'a> Surface<'a> {
                     let Some(command) = command else {
                         return true;
                     };
+                    if !matches!(
+                        command,
+                        EditorInput::MoveVertical { .. }
+                            | EditorInput::ScrollRows(_)
+                            | EditorInput::Copy
+                    ) {
+                        self.state.vertical_goal = None;
+                    }
                     self.state.skip_reveal =
                         matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_));
                     if !self.state.skip_reveal {
@@ -951,6 +1011,7 @@ impl<'a> Surface<'a> {
                 && let Some(command) = self.state.gesture.move_to(target, hit.pos, distance)
             {
                 self.state.skip_reveal = true;
+                self.state.vertical_goal = None;
                 commands.push(command);
             }
         }
@@ -961,7 +1022,6 @@ impl<'a> Surface<'a> {
         if focused {
             ui.memory_mut(|memory| memory.request_focus(self.state.owner));
             if let Some((rect, left)) = self.caret_rect {
-                let frame = ui.ctx().cumulative_frame_nr();
                 if !self
                     .state
                     .text_drag
@@ -974,11 +1034,7 @@ impl<'a> Surface<'a> {
                         self.state.caret,
                         (rect, left),
                         self.viewport_rect,
-                        !commands.is_empty()
-                            || ui.ctx().data(|data| {
-                                data.get_temp::<(Id, u64)>(Id::unique("editor-prepaint-activity"))
-                                    == Some((self.state.owner, frame))
-                            }),
+                        !commands.is_empty() || self.prepainted,
                         color(palette.caret),
                     );
                     paint_preedit(ui, rect, self.viewport_rect, &self.state.preedit, palette);
@@ -1099,6 +1155,7 @@ fn publishes_keyboard_selection(command: &EditorInput) -> bool {
         command,
         EditorInput::SelectAll
             | EditorInput::Move { extend: true, .. }
+            | EditorInput::MoveVertical { extend: true, .. }
             | EditorInput::Operation(_)
             | EditorInput::ExpandSelection { .. }
             | EditorInput::Undo
@@ -1161,8 +1218,6 @@ fn key_command(
     let direction = match key {
         Key::ArrowLeft => EditorMove::Left,
         Key::ArrowRight => EditorMove::Right,
-        Key::ArrowUp => EditorMove::Up,
-        Key::ArrowDown => EditorMove::Down,
         Key::Home => EditorMove::Home,
         Key::End => EditorMove::End,
         Key::Backspace => return Some(EditorInput::Backspace),
@@ -1269,6 +1324,243 @@ mod tests {
         )
         .drop_without_applying_deltas();
         batch
+    }
+
+    #[test]
+    fn vertical_keys_preserve_shaped_x_through_a_short_row_with_shift() {
+        let ctx = Context::default();
+        let source = "a\tБx\nq\n0123456789\n";
+        let mut document = fixture();
+        document.document = PreviewText::for_path(source.into(), Path::new("x.txt"));
+        let start = Selection::caret(2);
+        let short_end = source.find("q\n").unwrap() + 1;
+        document.experimental.as_mut().unwrap().primary = start;
+        let first = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::ArrowDown, Modifiers::NONE)],
+        )
+        .and_then(Result::ok)
+        .expect("команды вертикальной навигации");
+        assert!(
+            matches!(first.commands.as_slice(), [EditorInput::MoveVertical {
+            rows: 1, page_scroll: false, extend: false, exact: Some((from, to))
+        }] if *from == start && *to == short_end)
+        );
+
+        let short = Selection::caret(short_end);
+        document.experimental.as_mut().unwrap().primary = short;
+        let model = document.experimental.as_ref().unwrap();
+        let mut target = Some(ExperimentalInput {
+            id: document.id,
+            epoch: document.epoch,
+            generation: document.generation,
+            revision: model.revision,
+            commands: Vec::new(),
+        });
+        ctx.run_ui(
+            RawInput {
+                events: vec![Event::Copy],
+                ..Default::default()
+            },
+            |ui| {
+                let input = take_prepaint_input(ui.ctx(), target.take().unwrap())
+                    .expect("copy uses the prepaint route");
+                assert!(matches!(input.commands.as_slice(), [EditorInput::Copy]));
+                let owner = super::super::editable::widget_id(
+                    document.epoch,
+                    document.id,
+                    document.generation,
+                );
+                let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+                let surface = Surface::new(ui, &document, owner, rect, rect, true, false).unwrap();
+                assert!(surface.state.vertical_goal.is_some());
+                assert!(surface.finish(ui, &ISLAND_DARK.editor).is_none());
+            },
+        )
+        .drop_without_applying_deltas();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let second = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::ShiftLeft, shift), key(Key::ArrowDown, shift)],
+        )
+        .and_then(Result::ok)
+        .expect("команды вертикальной навигации");
+        // После tab визуальный X дальше двух колонок; короткая строка
+        // не сбрасывает его до своей единственной колонки.
+        let long = short_end + 1;
+        let destination = match second.commands.as_slice() {
+            [
+                EditorInput::MoveVertical {
+                    rows: 1,
+                    page_scroll: false,
+                    extend: true,
+                    exact: Some((from, to)),
+                },
+                EditorInput::PublishSelection,
+            ] if *from == short && (*to > long + 2 && *to < long + 10) => *to,
+            _ => panic!("неожиданный пакет вертикальной навигации"),
+        };
+
+        // Горизонтальная команда завершает серию вертикальных движений.
+        document.experimental.as_mut().unwrap().primary = Selection {
+            anchor: short_end,
+            head: destination,
+        };
+        let _ = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::End, Modifiers::NONE)],
+        );
+        assert!(Interaction::previous(&ctx).unwrap().vertical_goal.is_none());
+    }
+
+    #[test]
+    fn mixed_page_uses_domain_order_and_plain_page_waits_for_the_viewport() {
+        let ctx = Context::default();
+        let document = fixture();
+        let os = eframe::egui::os::OperatingSystem::Nix;
+        assert!(!is_prepaint_event(&key(Key::PageDown, Modifiers::NONE), os));
+        assert!(!is_prepaint_event(&key(Key::ArrowUp, Modifiers::NONE), os));
+
+        let eof = document.document.text.len();
+        let page = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::PageDown, Modifiers::NONE)],
+        )
+        .and_then(Result::ok)
+        .expect("команды вертикальной навигации");
+        assert!(
+            matches!(page.commands.as_slice(), [EditorInput::MoveVertical {
+            rows: 11, page_scroll: true, extend: false, exact: Some((from, to))
+        }] if *from == Selection::caret(0) && *to == eof)
+        );
+        assert!(!has_document_input(&page));
+
+        let batch = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![
+                Event::Text("Ж".into()),
+                key(Key::PageUp, Modifiers::NONE),
+                key(Key::ArrowDown, Modifiers::NONE),
+            ],
+        )
+        .and_then(Result::ok)
+        .expect("команды вертикальной навигации");
+        assert!(matches!(batch.commands.as_slice(), [
+            EditorInput::Type(ch),
+            EditorInput::MoveVertical { rows: -11, page_scroll: true, exact: None, .. },
+            EditorInput::MoveVertical { rows: 1, page_scroll: false, exact: None, .. }
+        ] if ch == "Ж"));
+    }
+
+    #[test]
+    fn strict_vertical_arrows_use_document_edges_and_control_only_scrolls_viewport() {
+        let ctx = Context::default();
+        let mut document = selected_fixture(1, 1);
+        let source = "012\nabcdef";
+        document.document = PreviewText::for_path(source.into(), Path::new("x.txt"));
+        let up = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::ArrowUp, Modifiers::NONE)],
+        )
+        .and_then(Result::ok)
+        .expect("up");
+        assert!(
+            matches!(up.commands.as_slice(), [EditorInput::MoveVertical {
+            exact: Some((from, 0)), rows: -1, page_scroll: false, ..
+        }] if *from == Selection::caret(1))
+        );
+        assert!(Interaction::previous(&ctx).unwrap().vertical_goal.is_some());
+
+        document.experimental.as_mut().unwrap().primary = Selection::caret(0);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let event = key(Key::ArrowDown, ctrl);
+        let nix = eframe::egui::os::OperatingSystem::Nix;
+        assert!(!is_prepaint_event(&event, nix));
+        assert_eq!(vertical::scroll_rows(&event, nix), Some(1));
+        assert_eq!(
+            vertical::scroll_rows(&key(Key::ArrowDown, ctrl | Modifiers::SHIFT), nix),
+            None
+        );
+        if ctx.os() == nix {
+            let scroll = route(&ctx, &document, true, false, vec![event])
+                .and_then(Result::ok)
+                .expect("scroll");
+            assert!(matches!(
+                scroll.commands.as_slice(),
+                [EditorInput::ScrollRows(1)]
+            ));
+            assert!(Interaction::previous(&ctx).unwrap().vertical_goal.is_some());
+        }
+
+        document.experimental.as_mut().unwrap().primary = Selection::caret(5);
+        let down = route(
+            &ctx,
+            &document,
+            true,
+            false,
+            vec![key(Key::ArrowDown, Modifiers::NONE)],
+        )
+        .and_then(Result::ok)
+        .expect("down");
+        assert!(
+            matches!(down.commands.as_slice(), [EditorInput::MoveVertical {
+            exact: Some((from, to)), rows: 1, page_scroll: false, ..
+        }] if *from == Selection::caret(5) && *to == source.len())
+        );
+    }
+
+    #[test]
+    fn page_displacement_is_single_use_and_stamped_to_owner_revision_and_frame() {
+        let ctx = Context::default();
+        let document = fixture();
+        let revision = document.experimental.as_ref().unwrap().revision;
+        let owner = Id::unique("page-owner");
+        let run = |callback: &mut dyn FnMut()| {
+            ctx.run_ui(RawInput::default(), |_| callback())
+                .drop_without_applying_deltas()
+        };
+
+        run(&mut || vertical::remember_page(&ctx, owner, 2, revision));
+        run(&mut || {
+            assert_eq!(vertical::take_page(&ctx, owner, Some(revision)), Some(44.));
+            assert_eq!(vertical::take_page(&ctx, owner, Some(revision)), None);
+            vertical::remember_page(&ctx, owner, 2, revision);
+        });
+        run(&mut || {
+            assert_eq!(
+                vertical::take_page(&ctx, owner.with("other file"), Some(revision)),
+                None
+            );
+            assert_eq!(vertical::take_page(&ctx, owner, Some(revision)), None);
+            vertical::remember_page(&ctx, owner, 2, revision);
+        });
+        run(&mut || {
+            assert_eq!(vertical::take_page(&ctx, owner, None), None);
+            vertical::remember_page(&ctx, owner, 2, revision);
+        });
+        run(&mut || {});
+        run(&mut || assert_eq!(vertical::take_page(&ctx, owner, Some(revision)), None));
     }
 
     #[test]
@@ -2038,7 +2330,7 @@ mod tests {
         ctx.run_ui(RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.ctx().data_mut(|data| {
-                data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame))
+                data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame, true))
             });
             let surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             assert!(surface.needs_reveal());

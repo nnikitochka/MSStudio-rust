@@ -765,6 +765,14 @@ impl Studio {
         if let Some(address) = feedback.link {
             context.open_url(eframe::egui::OpenUrl::new_tab(address));
         }
+        if let Some(revision) = feedback.scroll_revision {
+            editor::experimental::vertical::remember_page(
+                context,
+                owner,
+                feedback.scroll_rows,
+                revision,
+            );
+        }
         feedback.changed || feedback.error.is_some()
     }
 
