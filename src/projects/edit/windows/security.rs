@@ -92,7 +92,7 @@ fn acl_value(acl: *mut ACL) -> io::Result<Option<Acl>> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct SecuritySnapshot {
+pub(in crate::projects) struct SecuritySnapshot {
     owner: Vec<u8>,
     group: Vec<u8>,
     dacl: Option<Acl>,
@@ -100,7 +100,7 @@ pub(super) struct SecuritySnapshot {
     control: u16,
 }
 impl SecuritySnapshot {
-    pub(super) fn read(file: &File) -> io::Result<Self> {
+    pub(in crate::projects) fn read(file: &File) -> io::Result<Self> {
         let mut owner = ptr::null_mut();
         let mut group = ptr::null_mut();
         let mut dacl = ptr::null_mut();

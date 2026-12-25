@@ -13,7 +13,7 @@ use windows::Win32::{
         CoTaskMemFree, CoUninitialize,
     },
     UI::Shell::{
-        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+        FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
         FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
         IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     },
@@ -223,11 +223,14 @@ pub(super) fn recycle(source: &Source<'_>) -> Recycle {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?;
             let operation: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            // Do not auto-confirm any Shell prompt. FOFX_RECYCLEONDELETE
+            // requests recycling rather than permanent deletion; an unsupported
+            // destination must be refused, never silently accepted as a nuke.
             operation.SetOperationFlags(
                 FOFX_RECYCLEONDELETE
                     | FOFX_EARLYFAILURE
                     | FOF_NOERRORUI
-                    | FOF_NOCONFIRMATION
+                    | FOF_WANTNUKEWARNING
                     | FOF_SILENT,
             )?;
             operation.DeleteItem(&item, &sink)?;

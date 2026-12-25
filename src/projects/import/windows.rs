@@ -4,6 +4,7 @@ use super::{ImportConflicts, ImportMode, ProjectError, numbered_name};
 use crate::project_files::safe_open::windows::{
     FileOptions, PinnedDir, remove_file, rename_file, valid_name,
 };
+use crate::projects::edit::windows::{check_shape, security::SecuritySnapshot};
 use crate::projects::file_entry::platform::{
     self as entry, identity, metadata_handle, named, revision,
 };
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 const DELETE: u32 = 0x10000;
 const GENERIC_READ: u32 = 0x80000000;
 const GENERIC_WRITE: u32 = 0x40000000;
@@ -156,12 +157,24 @@ impl<'a> StagedFile<'a> {
                 .open_file(
                     name,
                     FileOptions::new()
-                        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+                        .access_mode(GENERIC_READ | DELETE)
                         .share_mode(FILE_SHARE_READ),
                 )
                 .map_err(|_| ProjectError::ImportDestinationChanged)?;
             if revision(&old_handle)? != old {
                 return Err(ProjectError::ImportDestinationChanged);
+            }
+            // Replacing a file must not discard ADS/EAs, special attributes,
+            // hard-link aliases or explicit security metadata. Compare against
+            // the actual staged file, whose ACL is inherited from this parent.
+            check_shape(&old_handle).map_err(|_| ProjectError::ImportDestinationInvalid)?;
+            check_shape(&self.file).map_err(|_| ProjectError::ImportDestinationInvalid)?;
+            let original_security = SecuritySnapshot::read(&old_handle)
+                .map_err(|_| ProjectError::ImportDestinationInvalid)?;
+            let staged_security = SecuritySnapshot::read(&self.file)
+                .map_err(|_| ProjectError::ImportDestinationInvalid)?;
+            if original_security != staged_security || revision(&old_handle)? != old {
+                return Err(ProjectError::ImportDestinationInvalid);
             }
             let backup_name = temporary("backup");
             // No replacement of backup or destination, even if a concurrent process
@@ -339,5 +352,25 @@ mod tests {
         copy_files(&root, None, &files, &names, ImportMode::Rename).unwrap();
         assert_eq!(fs::read(root.join("x (1).txt")).unwrap(), b"third");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+    #[test]
+    fn windows_replace_refuses_target_with_alternate_stream() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let source = area.dir("input").join("x.txt");
+        let target = root.join("x.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"keep").unwrap();
+        let stream = root.join("x.txt:private");
+        fs::write(&stream, b"metadata").unwrap();
+        let names = [OsStr::new("x.txt")];
+        let files = [source];
+        let before = conflicts(&root, None, &files, &names).unwrap();
+        assert_eq!(
+            copy_files(&root, None, &files, &names, ImportMode::Replace(before)),
+            Err(ProjectError::ImportDestinationInvalid)
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(fs::read(&stream).unwrap(), b"metadata");
     }
 }
