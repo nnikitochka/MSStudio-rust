@@ -67,11 +67,6 @@ pub(crate) fn valid_relative_path(path: &Path) -> bool {
         })
 }
 
-#[cfg(windows)]
-pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
-    windows::PinnedDir::open(path).map(drop)
-}
-
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -150,8 +145,7 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
     }
     #[cfg(windows)]
     {
-        use std::fs::OpenOptions;
-        use std::os::windows::fs::OpenOptionsExt;
+        use windows::FileOptions;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let mut dir = windows::PinnedDir::open(root)?;
@@ -162,7 +156,7 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
             } else {
                 return dir.open_file(
                     name,
-                    OpenOptions::new()
+                    FileOptions::new()
                         .read(true)
                         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
                 );
