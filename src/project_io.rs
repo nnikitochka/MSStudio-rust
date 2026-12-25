@@ -1701,11 +1701,17 @@ mod tests {
         for (jar, name, version) in [
             ("unrelated.jar", "Alpha", "1.0"),
             ("renamed.jar", "NoFolder", "2"),
+            ("conflicting.jar", "Conflicting", "3"),
         ] {
             let mut zip = ZipWriter::new(File::create(game.join("plugins").join(jar)).unwrap());
             for descriptor in ["plugin.yml", "paper-plugin.yml"] {
                 zip.start_file(descriptor, SimpleFileOptions::default())
                     .unwrap();
+                let version = if name == "Conflicting" && descriptor == "paper-plugin.yml" {
+                    "4"
+                } else {
+                    version
+                };
                 write!(
                     zip,
                     "name: {name}\nversion: '{version}'\nmain: demo.Plugin\n"
@@ -1739,7 +1745,9 @@ mod tests {
                         version.as_deref().unwrap_or("")
                     ),
                     PluginRow::Separator => "---".to_owned(),
-                    PluginRow::Name(name) => format!("plugin:{name}"),
+                    PluginRow::Name { name, version } => {
+                        format!("plugin:{name}:{}", version.as_deref().unwrap_or(""))
+                    }
                 })
                 .collect::<Vec<_>>()
         };
@@ -1751,7 +1759,8 @@ mod tests {
                 "0:b-unknown:",
                 "0:z-data:",
                 "---",
-                "plugin:NoFolder"
+                "plugin:Conflicting:",
+                "plugin:NoFolder:2"
             ]
         );
         let panel = state.model().plugins.unwrap();

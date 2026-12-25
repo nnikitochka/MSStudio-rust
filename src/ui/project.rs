@@ -186,6 +186,43 @@ fn layout_label(painter: &Painter, label: &str, bold: bool, color: Color32) -> A
     )
 }
 
+fn layout_version_suffix(
+    painter: &Painter,
+    version: Option<&str>,
+    palette: &Palette,
+) -> Option<Arc<Galley>> {
+    version.map(|version| {
+        layout_label(
+            painter,
+            &format!(" ({version})"),
+            false,
+            color(palette.muted),
+        )
+    })
+}
+
+/// Та же геометрия и цвета для реальных каталогов и строк без каталога.
+fn paint_tree_label(
+    painter: &Painter,
+    at: Pos2,
+    label: Arc<Galley>,
+    suffix: Option<Arc<Galley>>,
+    palette: &Palette,
+) {
+    if let Some(suffix) = suffix {
+        painter.galley(
+            at + vec2(label.size().x, -suffix.size().y / 2.),
+            suffix,
+            color(palette.muted),
+        );
+    }
+    painter.galley(
+        at - vec2(0., label.size().y / 2.),
+        label,
+        color(palette.primary),
+    );
+}
+
 /// Статус подписки не добавляет строку над деревом: у обеих панелей
 /// единая фиксированная зона, раскрытие и смещение viewport не меняются.
 fn header_notice(
@@ -577,14 +614,7 @@ impl Studio {
             bold_label(model),
             color(self.palette.primary),
         );
-        let suffix = version.map(|version| {
-            layout_label(
-                ui.painter(),
-                &format!(" ({version})"),
-                false,
-                color(self.palette.muted),
-            )
-        });
+        let suffix = layout_version_suffix(ui.painter(), version, self.palette);
         let label_width = galley.size().x + suffix.as_ref().map_or(0., |galley| galley.size().x);
         let (_, row) = ui.allocate_space(vec2(0., metrics::TREE_ROW_HEIGHT));
         // Пустая часть строки остаётся кликабельной, но не расширяет контент.
@@ -669,18 +699,7 @@ impl Studio {
             );
         }
         glyphs::tree_icon(painter, model.item, geometry.icon, self.palette);
-        if let Some(suffix) = suffix {
-            painter.galley(
-                geometry.label + vec2(galley.size().x, -suffix.size().y / 2.),
-                suffix,
-                color(self.palette.muted),
-            );
-        }
-        painter.galley(
-            geometry.label - vec2(0., galley.size().y / 2.),
-            galley,
-            color(self.palette.primary),
-        );
+        paint_tree_label(painter, geometry.label, galley, suffix, self.palette);
         if let Some((action, _, response)) = disclosure
             && response.clicked()
         {
