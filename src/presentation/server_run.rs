@@ -1,12 +1,15 @@
 //! Модель запуска не рисует кнопки и не открывает процессы.
 use std::sync::Arc;
 
-use msstudio::projects::{CoreDetection, RootBinding, ServerCore, ServerLaunch, ServerRoot};
+use msstudio::projects::{
+    CoreDetection, ProjectId, RootBinding, ServerCore, ServerLaunch, ServerRoot,
+};
 
 use super::{Effect, Presentation, ServerRootId};
 use crate::localization::Key;
 
 pub(crate) struct RunModel {
+    pub project: ProjectId,
     pub binding: RootBinding,
     pub name: Arc<str>,
     pub core: Result<ServerCore, Key>,
@@ -64,10 +67,33 @@ impl Presentation {
     pub(super) fn server_run_model(&self) -> Option<RunModel> {
         let root = self.root_to_run()?;
         Some(RunModel {
+            project: self.projects.active_project()?.id(),
             binding: root.binding(),
             name: root.name().into(),
             core: self.launch_core(root).cloned(),
         })
+    }
+
+    pub(crate) fn restart_binding_matches(&self, target: &ServerLaunch) -> bool {
+        self.projects
+            .active_project()
+            .is_some_and(|p| p.id() == target.project())
+            && self
+                .root_to_run()
+                .is_some_and(|root| &root.binding() == target.binding())
+    }
+
+    pub(crate) fn revalidate_restart(
+        &mut self,
+        target: &ServerLaunch,
+    ) -> Option<Box<ServerLaunch>> {
+        if !self.restart_binding_matches(target) {
+            return None;
+        }
+        match self.request_server_launch(target.binding().id()) {
+            Effect::StartServer(current) if current.as_ref() == target => Some(current),
+            _ => None,
+        }
     }
 
     pub(super) fn request_server_launch(&mut self, root: ServerRootId) -> Effect {

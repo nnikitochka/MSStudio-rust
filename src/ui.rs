@@ -378,12 +378,69 @@ impl Studio {
                     self.activate_server_console(context);
                 }
             }
-            Effect::StopServer(id) => self.terminal.stop_server(id),
+            Effect::RerunServer(target, id) => {
+                if !cfg!(test) && !self.smoke && !self.empty_window {
+                    if self.terminal.begin_restart(*target, id) {
+                        if self.terminal.select_tab(context, id) {
+                            self.activate_server_console(context);
+                        }
+                    } else {
+                        self.presentation.session_notice(Key::ToolbarRerunCancelled);
+                    }
+                    context.request_repaint();
+                }
+            }
+            Effect::StopServer(id) => {
+                self.terminal.stop_server(id);
+                context.request_repaint();
+            }
             Effect::ShowServerConsole(id) => {
                 if self.terminal.select_tab(context, id) {
                     self.activate_server_console(context);
                 }
             }
+        }
+        self.reconcile_restart(context);
+    }
+
+    fn reconcile_restart(&mut self, context: &Context) {
+        if self
+            .terminal
+            .restart_target()
+            .is_some_and(|target| !self.presentation.restart_binding_matches(target))
+        {
+            self.terminal.cancel_restart();
+            self.presentation.session_notice(Key::ToolbarRerunCancelled);
+            context.request_repaint();
+        }
+    }
+
+    fn pump_restart(&mut self, context: &Context) {
+        self.reconcile_restart(context);
+        let target = match self.terminal.take_ready_restart(context) {
+            Ok(Some(target)) => target,
+            Ok(None) => return,
+            Err(key) => {
+                self.presentation.session_notice(key);
+                context.request_repaint();
+                return;
+            }
+        };
+        if self.pending_edit_exit.is_none()
+            && !self.close_permitted
+            && !context.input(|input| input.viewport().close_requested())
+            && let Some(current) = self.presentation.revalidate_restart(&target)
+            && self.terminal.start_server(
+                context,
+                *current,
+                self.project_io.repository(),
+                self.palette,
+            )
+        {
+            self.activate_server_console(context);
+        } else {
+            self.presentation.session_notice(Key::ToolbarRerunCancelled);
+            context.request_repaint();
         }
     }
 
@@ -1142,6 +1199,11 @@ impl eframe::App for Studio {
                 let effect = self.presentation.import_dropped(target, paths);
                 self.apply_effect(context, effect);
             }
+            // При свёрнутом окне нет UI-прохода и пользовательских действий
+            // с селектором/Stop; закрытие уже обработано pump_autosave.
+            if context.input(|input| input.viewport().minimized.unwrap_or(false)) {
+                self.pump_restart(context);
+            }
         }
     }
 
@@ -1174,6 +1236,7 @@ impl eframe::App for Studio {
                 ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
             }
             if ui.ctx().current_pass_index() == 0 {
+                self.pump_restart(ui.ctx());
                 self.observe_session(ui);
             }
         }

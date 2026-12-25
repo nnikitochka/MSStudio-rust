@@ -92,6 +92,7 @@ struct MouseDrag {
 #[derive(Default)]
 pub(super) struct Pane {
     sessions: Sessions<TerminalTab>,
+    restart: Option<servers::PendingRestart>,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
     grid: Cell<Option<Grid>>,
@@ -309,6 +310,9 @@ impl Pane {
     }
 
     pub fn request_close(&mut self, id: TabId, ctx: &Context) {
+        if self.cancel_restart_of(id) {
+            ctx.request_repaint();
+        }
         if self.confirm.is_some() || self.closing_window {
             return;
         }
@@ -326,6 +330,9 @@ impl Pane {
     }
 
     pub fn confirm_close(&mut self, close: Close, ctx: &Context) {
+        if close == Close::Window {
+            self.cancel_restart();
+        }
         if self.confirm.is_some() || self.closing_window {
             return;
         }
@@ -382,6 +389,7 @@ impl Pane {
     }
 
     pub fn shutdown(&mut self) {
+        self.cancel_restart();
         // All owned children are signaled before dropping any. Normal close
         // already waited asynchronously; teardown is only the existing fallback.
         for tab in self.sessions.tabs() {

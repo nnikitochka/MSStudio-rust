@@ -156,6 +156,7 @@ pub(crate) enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     RunServer(ServerRootId),
+    RerunServer(ServerRootId, msstudio::terminal::TabId),
     StopServer(msstudio::terminal::TabId),
     ShowServerConsole(msstudio::terminal::TabId),
     SetEditorScroll(FileId, u32, u32),
@@ -217,6 +218,10 @@ pub(crate) enum Effect {
     Clipboard(String),
     OpenExternal(ExternalOpenRequest),
     StartServer(Box<msstudio::projects::ServerLaunch>),
+    RerunServer(
+        Box<msstudio::projects::ServerLaunch>,
+        msstudio::terminal::TabId,
+    ),
     StopServer(msstudio::terminal::TabId),
     ShowServerConsole(msstudio::terminal::TabId),
 }
@@ -637,6 +642,12 @@ impl Presentation {
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
         match action {
             Action::RunServer(root) => return self.request_server_launch(root),
+            Action::RerunServer(root, id) => {
+                return match self.request_server_launch(root) {
+                    Effect::StartServer(target) => Effect::RerunServer(target, id),
+                    effect => effect,
+                };
+            }
             Action::StopServer(id) => return Effect::StopServer(id),
             Action::ShowServerConsole(id) => return Effect::ShowServerConsole(id),
             _ => {}
@@ -706,7 +717,10 @@ impl Presentation {
         }
         let changed = match action {
             Action::Unavailable => false,
-            Action::RunServer(_) | Action::StopServer(_) | Action::ShowServerConsole(_) => {
+            Action::RunServer(_)
+            | Action::RerunServer(..)
+            | Action::StopServer(_)
+            | Action::ShowServerConsole(_) => {
                 unreachable!("handled as a process effect")
             }
             // Мышиный stripe переключает видимость. Клавиатурный Activate сначала фокусирует.

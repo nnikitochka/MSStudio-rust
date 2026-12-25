@@ -623,6 +623,9 @@ impl Session {
             .as_ref()
             .is_none_or(|worker| worker.is_finished())
     }
+    pub fn worker_joined(&self) -> bool {
+        self.worker.is_none()
+    }
     pub fn finished(&mut self) -> bool {
         if self
             .worker

@@ -172,6 +172,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::RetryRoot(_)
         | Action::OpenMaterials(_)
         | Action::RunServer(_)
+        | Action::RerunServer(..)
         | Action::ShowServerConsole(_)
         | Action::ManageProjects
         | Action::OpenSearch
