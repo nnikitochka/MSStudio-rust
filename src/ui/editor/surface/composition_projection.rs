@@ -122,6 +122,18 @@ impl Projection {
             .then_some(self.first)
     }
 
+    pub(in crate::ui::editor) fn content_width(
+        &self,
+        painter: &Painter,
+        document: &PreviewText,
+        palette: &EditorPalette,
+    ) -> f32 {
+        (self.first..self.first + self.lines.len())
+            .filter_map(|row| self.layout(painter, document, row, palette))
+            .map(|line| line.width())
+            .fold(0., f32::max)
+    }
+
     pub fn caret_row(&self) -> usize {
         let at = self.caret_char();
         self.first

@@ -51,6 +51,9 @@ impl Studio {
         model: &EditorModel,
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
+        if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
+            viewport::width::clear(ui.ctx());
+        }
         // ScrollArea округляет начало содержимого до физического пикселя.
         // Та же точка отсчёта для верхней полосы сохраняет зазор на дробном масштабе.
         let tab_top = rect.top().round_to_pixels(ui.pixels_per_point()).round_ui();
@@ -476,6 +479,23 @@ impl Studio {
         }
         let matches = search.ranges(&active.document.text);
         let cell_width = viewport.cell_width;
+        if geometry.is_some() {
+            viewport::width::clear(ui.ctx());
+        }
+        let extent = geometry.is_none().then(|| {
+            let width = viewport::width::measure(
+                ui,
+                owner,
+                &active.document,
+                cell_width,
+                &palette.editor,
+                active.epoch == 0,
+                displayed_caret,
+            );
+            projection.as_ref().map_or(width, |projection| {
+                width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
+            })
+        });
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
         // Только один временный viewport для IME. Отмена/смена вкладки
         // не сохраняют его виртуальные координаты как положение документа.
@@ -487,6 +507,7 @@ impl Studio {
             ("editor-preview", owner)
         };
         let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
+        let mut requested_offset = None;
         let page_delta = enabled
             .then(|| {
                 surface::vertical::take_page(
@@ -559,11 +580,7 @@ impl Studio {
                     .map(|state| state.clamped_offset())
                     .unwrap_or_default()
                 };
-                scroll = scroll.scroll_offset(surface.reveal_offset(
-                    x,
-                    projection.caret_row(),
-                    previous,
-                ));
+                requested_offset = Some(surface.reveal_offset(x, projection.caret_row(), previous));
             }
         } else if enabled && (active.reveal_caret || markdown::take_mode_reveal(ui.ctx(), owner)) {
             // Прямой offset работает и для строки за пределами виртуализированного
@@ -584,7 +601,7 @@ impl Studio {
             } else {
                 viewport.reveal_offset(line - 1, x, active.document.line_count())
             };
-            scroll = scroll.scroll_offset(offset);
+            requested_offset = Some(offset);
             actions.push(Action::CaretRevealHandled(active.id));
         } else if (active.restore_scroll
             || editor_surface
@@ -592,10 +609,10 @@ impl Studio {
                 .is_some_and(surface::Surface::restore_projection))
             && let Some(offset) = saved_offset
         {
-            scroll = scroll.scroll_offset(offset);
+            requested_offset = Some(offset);
         } else if let Some(delta) = page_delta {
             let previous = saved_offset.unwrap_or_default();
-            scroll = scroll.scroll_offset(vec2(previous.x, (previous.y + delta).max(0.)));
+            requested_offset = Some(vec2(previous.x, (previous.y + delta).max(0.)));
         }
         if projection.is_none()
             && !active.restore_scroll
@@ -607,13 +624,35 @@ impl Studio {
             let (line, column) = displayed_caret;
             let visual = layout_line(ui.painter(), line - 1, Some(column));
             if let Some(x) = visual.caret_x(column, cell_width) {
-                scroll = scroll.scroll_offset(surface.reveal_line_offset(
+                requested_offset = Some(surface.reveal_line_offset(
                     x,
                     line - 1,
                     &visual,
                     saved_offset.unwrap_or_default(),
                 ));
             }
+        }
+        // Не рисуем с прежним X за пределами новой ширины файла
+        // или увеличенного окна. Ограничиваем и явно запрошенные reveal.
+        if let Some(width) = extent {
+            let max_x = (width - gutter.content().width()).max(0.);
+            if let Some(offset) = &mut requested_offset {
+                offset.x = offset.x.clamp(0., max_x);
+            } else {
+                let current = eframe::egui::scroll_area::State::load(
+                    ui.ctx(),
+                    scroll::state_id(role, scroll_owner),
+                )
+                .map_or(saved_offset.unwrap_or_default().x, |state| {
+                    state.clamped_offset().x
+                });
+                if current > max_x || max_x == 0. {
+                    scroll = scroll.horizontal_scroll_offset(current.clamp(0., max_x));
+                }
+            }
+        }
+        if let Some(offset) = requested_offset {
+            scroll = scroll.scroll_offset(offset);
         }
         if editor_surface.is_none()
             && enabled
@@ -649,11 +688,10 @@ impl Studio {
                             &palette.editor,
                             false,
                         );
-                        let (row, response) = content.allocate_exact_size(
-                            vec2(
-                                content.available_width().max(visual.width(cell_width)),
-                                metrics::EDITOR_LINE_HEIGHT,
-                            ),
+                        let (row, response) = viewport::document_row(
+                            content,
+                            visual.width(cell_width),
+                            metrics::EDITOR_LINE_HEIGHT,
                             sense,
                         );
                         gutter.number(index + 1, row.center().y, false);
@@ -698,11 +736,10 @@ impl Studio {
                         let Some(visual) = visual else {
                             continue;
                         };
-                        let (row, response) = content.allocate_exact_size(
-                            vec2(
-                                content.available_width().max(visual.width()),
-                                metrics::EDITOR_LINE_HEIGHT,
-                            ),
+                        let (row, response) = viewport::document_row(
+                            content,
+                            visual.width(),
+                            metrics::EDITOR_LINE_HEIGHT,
                             sense,
                         );
                         if is_caret {
@@ -770,9 +807,15 @@ impl Studio {
                 }
                 let range = visual.range();
                 let galley = &visual.galley;
-                let width = content.available_width().max(visual.width(cell_width));
-                let (row, response) =
-                    content.allocate_exact_size(vec2(width, visual.height()), sense);
+                let width = visual.width(cell_width);
+                let (row, response) = if live.is_some() {
+                    content.allocate_exact_size(
+                        vec2(content.available_width().max(width), visual.height()),
+                        sense,
+                    )
+                } else {
+                    viewport::document_row(content, width, visual.height(), sense)
+                };
                 let painter = content.painter();
                 visual.decorate(painter, row);
                 let active_row = editor_focused && index + 1 == line;
@@ -945,7 +988,14 @@ impl Studio {
         let output = if let Some(g) = &geometry {
             viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
         } else {
-            viewport.show(ui, &mut child, scroll, &active.document, draw_rows)
+            viewport.show(
+                ui,
+                &mut child,
+                scroll,
+                &active.document,
+                extent.expect("text extent"),
+                draw_rows,
+            )
         };
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());

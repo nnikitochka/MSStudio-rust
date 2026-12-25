@@ -15,6 +15,8 @@ use crate::{
 
 use super::{color, document_layout, gutter, markdown, scroll, scroll::IslandScrollArea};
 
+pub(super) mod width;
+
 /// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
 const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
 const END_PADDING: f32 = 8.;
@@ -77,6 +79,7 @@ impl Viewport {
         child: &mut Ui,
         area: ScrollArea,
         document: &PreviewText,
+        content_width: f32,
         draw_rows: impl FnOnce(&mut Ui, Range<usize>),
     ) -> ScrollAreaOutput<()> {
         child.spacing_mut().item_spacing.y = 0.;
@@ -93,19 +96,9 @@ impl Viewport {
                 .map_or_else(|| document.line_count(), |(rows, _)| rows),
             |ui, rows| {
                 self.gutter.forward_wheel(parent, ui);
-                // Стартовая ширина по индексу документа, без раскладки
-                // невидимых строк. Видимый ряд может расширить её.
-                let columns = self.projection_metrics.map_or_else(
-                    || {
-                        if full_rows(document) {
-                            document.max_line_columns()
-                        } else {
-                            document.max_line_columns().min(MAX_PREVIEW_LINE_COLUMNS)
-                        }
-                    },
-                    |(_, columns)| columns,
-                );
-                ui.set_min_width(text_inset() + self.cell_width * columns as f32 + END_PADDING);
+                // Только extent текста, не rounded ширина viewport и не
+                // доступная область клика пустого хвоста.
+                ui.set_min_width(content_width);
                 draw_rows(ui, rows);
             },
         )
@@ -161,6 +154,19 @@ impl Viewport {
             (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).clamp(0., max_y),
         )
     }
+}
+
+/// Зона пустого хвоста нужна для клика и выделения, но не должна
+/// расширять ScrollArea. Размещаем только высоту строки.
+pub(super) fn document_row(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    sense: eframe::egui::Sense,
+) -> (Rect, eframe::egui::Response) {
+    let (id, rect) = ui.allocate_space(vec2(0., height));
+    let rect = rect.with_max_x(ui.clip_rect().right().max(rect.left() + width));
+    (rect, ui.interact(rect, id, sense))
 }
 
 fn full_rows(document: &PreviewText) -> bool {
@@ -715,6 +721,15 @@ mod tests {
                 &mut child,
                 area.scroll_offset(vec2(x - 110., 0.)),
                 &document,
+                width::measure(
+                    ui,
+                    Id::unique("measure-test"),
+                    &document,
+                    viewport.cell_width,
+                    palette,
+                    false,
+                    (1, 1),
+                ),
                 |row_ui, rows| {
                     assert!(rows.len() <= document.line_count());
                     for index in rows {
@@ -741,6 +756,50 @@ mod tests {
     }
 
     #[test]
+    fn row_interaction_fills_viewport_without_extending_extent() {
+        let doc = PreviewText::for_path("key: true\nother: false".into(), Path::new("x.yml"));
+        for scale in [1.0, 1.25, 1.35] {
+            frame(scale, |ui| {
+                let viewport = Viewport::new(
+                    ui,
+                    Rect::from_min_size(pos2(19.2, 31.7), vec2(613.4, 260.)),
+                    doc.line_count(),
+                    &ISLAND_DARK.editor,
+                );
+                let width = width::measure(
+                    ui,
+                    Id::unique("short-test"),
+                    &doc,
+                    viewport.cell_width,
+                    &ISLAND_DARK.editor,
+                    false,
+                    (1, 1),
+                );
+                let (mut child, area) =
+                    viewport.scroller(ui, "test-viewport", Id::unique("short-test"), None);
+                let out = viewport.show(ui, &mut child, area, &doc, width, |ui, rows| {
+                    for _ in rows {
+                        let (row, response) = document_row(
+                            ui,
+                            width,
+                            metrics::EDITOR_LINE_HEIGHT,
+                            Sense::click_and_drag(),
+                        );
+                        assert!(row.right() >= ui.clip_rect().right());
+                        assert!(response.rect.right() >= ui.clip_rect().right());
+                    }
+                });
+                assert!(
+                    out.content_size.x < out.inner_rect.width(),
+                    "{scale} {:?}",
+                    out.content_size
+                );
+                assert_eq!(out.state.clamped_offset().x, 0.);
+            });
+        }
+    }
+
+    #[test]
     fn viewport_layout_visits_only_visible_rows_at_a_distant_scroll_offset() {
         let source = format!("# {}\n", "аб".repeat(128)) + &"small: true\n".repeat(30_000);
         let document = PreviewText::for_path(source, Path::new("test.txt"));
@@ -757,6 +816,15 @@ mod tests {
                 &mut child,
                 area.scroll_offset(offset),
                 &document,
+                width::measure(
+                    ui,
+                    Id::unique("measure-test"),
+                    &document,
+                    viewport.cell_width,
+                    &ISLAND_DARK.editor,
+                    false,
+                    (1, 1),
+                ),
                 |row_ui, rows| {
                     assert!(rows.start.abs_diff(range_start) <= 1, "{rows:?}");
                     assert!(rows.len() < 30, "{rows:?}");
