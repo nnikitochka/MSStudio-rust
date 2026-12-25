@@ -296,6 +296,7 @@ keys! {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ProjectImportWaylandUnavailable => "projects.import.error.wayland",
     ProjectPartialScan => "projects.scan.partial",
+    BuildWatchUnavailable => "project.panel.watch_unavailable",
     ProjectAbsolutePath => "projects.error.absolute_path",
     ProjectPickerUnavailable => "projects.error.picker",
     ProjectPreviewLimit => "projects.error.preview_limit",

@@ -202,7 +202,7 @@ impl ServerRoot {
     }
 }
 
-pub struct PluginSnapshot {
+pub struct BuildSnapshot {
     pub tree: Result<ProjectTree, ProjectError>,
     pub artifacts: Option<BuildArtifacts>,
 }

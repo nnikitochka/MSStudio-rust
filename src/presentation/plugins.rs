@@ -1,7 +1,4 @@
 //! Проекция снимка файлов и манифестов активной сборки. Не читает диск.
-mod live;
-pub(in crate::presentation) use live::PluginLive;
-pub(crate) use live::PluginRequest;
 
 use super::{
     Action, Control, Effect, FocusTarget, Icon, PanelId, Presentation, ProjectRow, TreeItem,
@@ -132,7 +129,6 @@ impl Presentation {
         let Some(root) = root else {
             return model;
         };
-        let health = self.workspace.root_health(root);
         let artifacts = self
             .projects
             .active_project()
@@ -142,11 +138,13 @@ impl Presentation {
                 })
             })
             .and_then(|r| r.artifacts());
-        model.notice = self.plugin_notice(
-            root,
-            health,
-            artifacts.is_none_or(|a| !a.plugins_complete()),
-        );
+        model.notice = match self.build_notice(root) {
+            Some(Key::BuildWatchUnavailable) => Some(Key::PluginsWatchUnavailable),
+            Some(_) => Some(Key::PluginsIncomplete),
+            None => artifacts
+                .is_none_or(|a| !a.plugins_complete())
+                .then_some(Key::PluginsIncomplete),
+        };
 
         let plugins = inventory(artifacts.map_or(&[], |a| a.plugins()));
         let aliases = folder_matches(&plugins);

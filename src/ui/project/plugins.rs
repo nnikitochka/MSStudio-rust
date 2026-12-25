@@ -133,7 +133,13 @@ impl Studio {
             header.right_center() - vec2(metrics::PROJECT_HEADER_TOOLBAR_INSET + size / 2., 0.),
             vec2(size, size),
         );
-        let heading = interactive(ui, "plugins-header", header.with_max_x(hide.left()), title);
+        let status = super::header_notice(ui, header, hide, panel.notice, self);
+        let heading = interactive(
+            ui,
+            "plugins-header",
+            header.with_max_x(status.left()),
+            title,
+        );
         if heading.double_clicked() {
             actions.push(Action::TogglePanelMaximized(PanelId::Plugins));
         } else if heading.clicked() {
@@ -149,19 +155,7 @@ impl Studio {
             metrics::TREE_ICON_SIZE,
         ));
         header_divider(ui, header.intersect(rect), self.palette);
-        let mut body = rect.with_min_y(header.bottom());
-        if let Some(key) = panel.notice {
-            let notice = body.with_max_y(body.top() + metrics::TREE_ROW_HEIGHT);
-            text(
-                &ui.painter().with_clip_rect(notice),
-                notice.left_center() + vec2(8., 0.),
-                Align2::LEFT_CENTER,
-                self.localization.text(key),
-                metrics::SMALL_SIZE,
-                self.palette.muted,
-            );
-            body.min.y = notice.bottom();
-        }
+        let body = rect.with_min_y(header.bottom());
         if panel.rows.is_empty() {
             text(
                 &ui.painter().with_clip_rect(body),

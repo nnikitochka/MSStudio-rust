@@ -11,7 +11,7 @@ pub struct WatchScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchDirectory {
     Logs,
-    Plugins,
+    Build,
 }
 
 #[derive(Clone, Debug)]
@@ -24,7 +24,7 @@ pub struct WatchEvent {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::{PluginFileState, logs::log_kind, server_core::is_jar};
+    use super::super::{BUILD_CACHE_DIR, PluginFileState, logs::log_kind, server_core::is_jar};
     use super::{WatchDirectory, WatchEvent, WatchScope};
     use crate::project_files::safe_open;
     use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
@@ -44,15 +44,10 @@ mod linux {
 
     const QUIET: Duration = Duration::from_millis(180);
     const MAX_DELAY: Duration = Duration::from_millis(800);
-    const MASK: u32 = libc::IN_CREATE
-        | libc::IN_DELETE
-        | libc::IN_MOVED_FROM
-        | libc::IN_MOVED_TO
-        | libc::IN_CLOSE_WRITE
-        | libc::IN_ATTRIB
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF
-        | libc::IN_ONLYDIR;
+    const NAMESPACE: u32 =
+        libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+    const STRUCTURE_MASK: u32 =
+        NAMESPACE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
     const SELF_EVENTS: u32 =
         libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW;
     #[derive(Clone, Default)]
@@ -89,7 +84,7 @@ mod linux {
                 .name(
                     match directory {
                         WatchDirectory::Logs => "msstudio-logs-watch",
-                        WatchDirectory::Plugins => "msstudio-plugins-watch",
+                        WatchDirectory::Build => "msstudio-build-watch",
                     }
                     .into(),
                 )
@@ -186,8 +181,15 @@ mod linux {
             // /proc/self/fd is our own handle, not a path from an untrusted log.
             let path = CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))
                 .map_err(io::Error::other)?;
-            // SAFETY: const mask, valid inotify fd, live NUL-terminated pointer.
-            let wd = unsafe { libc::inotify_add_watch(self.file.as_raw_fd(), path.as_ptr(), MASK) };
+            // Только корень сборки, непосредственно plugins или logs
+            // интересуются содержимым/атрибутами. В мирах и вложенных
+            // каталогах фильтруем в ядре: обычная запись не будит поток.
+            let mut mask = STRUCTURE_MASK | libc::IN_MASK_ADD;
+            if matches!(role, Role::Root | Role::Child) {
+                mask |= libc::IN_CLOSE_WRITE | libc::IN_ATTRIB;
+            }
+            // SAFETY: valid mask, inotify fd, live NUL-terminated pointer.
+            let wd = unsafe { libc::inotify_add_watch(self.file.as_raw_fd(), path.as_ptr(), mask) };
             if wd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -206,7 +208,7 @@ mod linux {
         fn retry() -> io::Error {
             io::Error::from(io::ErrorKind::WouldBlock)
         }
-        fn add_plugin_descendants(
+        fn add_build_descendants(
             &mut self,
             parent: &OwnedFd,
             entries: &mut usize,
@@ -216,7 +218,9 @@ mod linux {
             while let Some(entry) = reader.read() {
                 let entry = entry?;
                 let name = entry.file_name();
-                if matches!(name.to_bytes(), b"." | b"..") {
+                if matches!(name.to_bytes(), b"." | b"..")
+                    || depth == 0 && name.to_bytes() == BUILD_CACHE_DIR.as_bytes()
+                {
                     continue;
                 }
                 // Те же конечные бюджеты, что у снимка дерева, и отдельный
@@ -240,12 +244,16 @@ mod linux {
                 }
                 match fs::openat(parent, name, safe_open::OPEN_DIRECTORY, Mode::empty()) {
                     Ok(child) => {
-                        if self.add(&child, Role::Nested).is_err() {
+                        let role = if depth == 0 && name.to_bytes() == b"plugins" {
+                            Role::Child
+                        } else {
+                            Role::Nested
+                        };
+                        if self.add(&child, role).is_err() {
                             self.available = false;
                             continue;
                         }
-                        if let Err(error) = self.add_plugin_descendants(&child, entries, depth + 1)
-                        {
+                        if let Err(error) = self.add_build_descendants(&child, entries, depth + 1) {
                             self.available = false;
                             if error.kind() == io::ErrorKind::FileTooLarge {
                                 return Err(error);
@@ -265,7 +273,6 @@ mod linux {
         }
 
         fn arm(path: &Path, directory: WatchDirectory) -> io::Result<Self> {
-            let child_name = directory.child_name();
             let mut watches = Self::new()?;
             match safe_open::open_registered_root(path) {
                 Ok(root) => {
@@ -282,25 +289,22 @@ mod linux {
                             None
                         };
                     watches.add(&root, Role::Root)?;
-                    let child = match fs::openat(
-                        &root,
-                        child_name,
-                        safe_open::OPEN_DIRECTORY,
-                        Mode::empty(),
-                    ) {
-                        Ok(child) => {
-                            watches.add(&child, Role::Child)?;
-                            if directory == WatchDirectory::Plugins
-                                && watches.add_plugin_descendants(&child, &mut 0, 0).is_err()
-                            {
-                                watches.available = false;
-                            }
-                            Some(child)
-                        }
-                        Err(rustix::io::Errno::NOENT) => None,
-                        Err(_) => {
+                    let child = if directory == WatchDirectory::Build {
+                        if watches.add_build_descendants(&root, &mut 0, 0).is_err() {
                             watches.available = false;
-                            None
+                        }
+                        None
+                    } else {
+                        match fs::openat(&root, "logs", safe_open::OPEN_DIRECTORY, Mode::empty()) {
+                            Ok(child) => {
+                                watches.add(&child, Role::Child)?;
+                                Some(child)
+                            }
+                            Err(rustix::io::Errno::NOENT) => None,
+                            Err(_) => {
+                                watches.available = false;
+                                None
+                            }
                         }
                     };
                     // Ensure the inode we armed is still the actual path and
@@ -312,18 +316,20 @@ mod linux {
                     {
                         return Err(Self::retry());
                     }
-                    let fresh =
-                        fs::openat(&root, child_name, safe_open::OPEN_DIRECTORY, Mode::empty());
-                    match (child, fresh) {
-                        (Some(old), Ok(new)) => {
-                            let a = fs::fstat(&old).map_err(io::Error::from)?;
-                            let b = fs::fstat(&new).map_err(io::Error::from)?;
-                            if a.st_dev != b.st_dev || a.st_ino != b.st_ino {
-                                return Err(Self::retry());
+                    if directory == WatchDirectory::Logs {
+                        let fresh =
+                            fs::openat(&root, "logs", safe_open::OPEN_DIRECTORY, Mode::empty());
+                        match (child, fresh) {
+                            (Some(old), Ok(new)) => {
+                                let a = fs::fstat(&old).map_err(io::Error::from)?;
+                                let b = fs::fstat(&new).map_err(io::Error::from)?;
+                                if a.st_dev != b.st_dev || a.st_ino != b.st_ino {
+                                    return Err(Self::retry());
+                                }
                             }
+                            (None, Err(_)) => {}
+                            _ => return Err(Self::retry()),
                         }
-                        (None, Err(_)) => {}
-                        _ => return Err(Self::retry()),
                     }
                 }
                 Err(error)
@@ -367,13 +373,13 @@ mod linux {
             }
             Ok(watches)
         }
-        fn events(&mut self, directory: WatchDirectory) -> io::Result<(bool, bool, bool)> {
+        fn events(&mut self, directory: WatchDirectory) -> io::Result<Option<(bool, bool, bool)>> {
             let mut buf = [0u8; 16 * 1024];
             let n = match self.file.read(&mut buf) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => n,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok((false, false, false));
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
@@ -397,14 +403,17 @@ mod linux {
                 if mask & SELF_EVENTS != 0 {
                     dirty = true;
                     rearm = true;
-                    artifacts = true;
+                    // Замена обычного вложенного каталога не означает
+                    // изменения архива. При потере root/plugins/очереди
+                    // проверяем и метаданные.
+                    artifacts |= mask & libc::IN_Q_OVERFLOW != 0
+                        || self.roles.get(&wd).is_none_or(|roles| {
+                            roles.iter().any(|role| !matches!(role, Role::Nested))
+                        });
                     continue;
                 }
-                let namespace = mask
-                    & (libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO)
-                    != 0;
-                let directory_changed =
-                    (namespace || mask & libc::IN_ATTRIB != 0) && mask & libc::IN_ISDIR != 0;
+                let namespace = mask & NAMESPACE != 0;
+                let directory_changed = namespace && mask & libc::IN_ISDIR != 0;
                 for role in self.roles.get(&wd).into_iter().flatten() {
                     match role {
                         Role::Ancestor(expected) if expected == name => {
@@ -412,16 +421,21 @@ mod linux {
                             rearm = true;
                             artifacts = true;
                         }
-                        Role::Root if name == directory.child_name() => {
+                        Role::Root if directory == WatchDirectory::Logs && name == "logs" => {
                             dirty = true;
                             rearm = true;
                             artifacts = true;
                         }
-                        Role::Root
-                            if directory == WatchDirectory::Plugins && is_jar(Path::new(name)) =>
-                        {
-                            dirty = true;
-                            artifacts = true;
+                        Role::Root if directory == WatchDirectory::Build => {
+                            if name == BUILD_CACHE_DIR {
+                                continue;
+                            }
+                            let jar = mask & libc::IN_ISDIR == 0 && is_jar(Path::new(name));
+                            let plugins = name == "plugins";
+                            let root_changed = name.is_empty() && mask & libc::IN_ATTRIB != 0;
+                            dirty |= namespace || jar || plugins || root_changed;
+                            rearm |= directory_changed || plugins || root_changed;
+                            artifacts |= jar || plugins || root_changed;
                         }
                         Role::Child
                             if directory == WatchDirectory::Logs
@@ -429,29 +443,54 @@ mod linux {
                         {
                             dirty = true;
                         }
-                        Role::Child if directory == WatchDirectory::Plugins => {
-                            let jar = PluginFileState::from_path(Path::new(name)).is_some();
-                            dirty |= namespace || directory_changed || jar;
-                            rearm |= directory_changed;
-                            artifacts |= jar;
+                        Role::Child if directory == WatchDirectory::Build => {
+                            let jar = mask & libc::IN_ISDIR == 0
+                                && PluginFileState::from_path(Path::new(name)).is_some();
+                            let plugin_dir_changed = name.is_empty() && mask & libc::IN_ATTRIB != 0;
+                            dirty |= namespace || jar || plugin_dir_changed;
+                            rearm |= directory_changed || plugin_dir_changed;
+                            artifacts |= jar || plugin_dir_changed;
                         }
-                        Role::Nested if directory == WatchDirectory::Plugins => {
-                            dirty |= namespace || directory_changed;
+                        Role::Nested if directory == WatchDirectory::Build => {
+                            dirty |= namespace;
                             rearm |= directory_changed;
                         }
                         _ => {}
                     }
                 }
             }
-            Ok((dirty, rearm, artifacts))
+            Ok(Some((dirty, rearm, artifacts)))
         }
     }
-    fn arm(desired: &Desired, shared: &Shared, directory: WatchDirectory) -> Option<Watches> {
+    fn arm(
+        desired: &Desired,
+        shared: &Shared,
+        directory: WatchDirectory,
+        mut old: Option<Watches>,
+        mut artifacts: bool,
+    ) -> Option<Watches> {
         let scope = desired.scope.as_ref()?;
         for _ in 0..4 {
             match Watches::arm(scope.binding.path(), directory) {
                 Ok(watches) => {
-                    publish(shared, desired, watches.available, true);
+                    // Старый и новый дескрипторы перекрываются во времени.
+                    // Не теряем замену JAR в окне установки новой подписки и
+                    // не хешируем архивы лишь из-за нового каталога мира.
+                    if let Some(old) = &mut old {
+                        for i in 0..16 {
+                            match old.events(directory) {
+                                Ok(None) => break,
+                                Ok(Some((_, _, changed_archives))) => {
+                                    artifacts |= changed_archives || i == 15
+                                }
+                                Err(_) => {
+                                    artifacts = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    publish(shared, desired, watches.available, artifacts);
                     return Some(watches);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
@@ -472,7 +511,7 @@ mod linux {
             {
                 dirty = None;
                 if rearm {
-                    watches = arm(&desired, shared, directory);
+                    watches = arm(&desired, shared, directory, watches.take(), artifacts);
                 } else if let Some(watches) = &watches {
                     publish(shared, &desired, watches.available, artifacts);
                 }
@@ -518,7 +557,7 @@ mod linux {
                 if next.serial != desired.serial {
                     desired = next;
                     dirty = None;
-                    watches = arm(&desired, shared, directory);
+                    watches = arm(&desired, shared, directory, None, true);
                 }
                 // Priority to switching scope; the old descriptor is dropped.
                 continue;
@@ -533,7 +572,7 @@ mod linux {
                 && let Some(watches_now) = &mut watches
             {
                 match watches_now.events(directory) {
-                    Ok((true, rearm, artifacts)) => {
+                    Ok(Some((true, rearm, artifacts))) => {
                         let now = Instant::now();
                         dirty = Some(dirty.map_or(
                             (now, now, rearm, artifacts),
@@ -556,6 +595,70 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn build_watches_names_across_root_but_ordinary_writes_do_not_publish() {
+            let area = crate::projects::tests::TestArea::new();
+            let root = area.dir("server");
+            let nested = root.join("world/region");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::create_dir(root.join("plugins")).unwrap();
+            std::fs::create_dir(root.join(".msstudio")).unwrap();
+            let outside = area.dir("outside");
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            let region = nested.join("region.mca");
+            std::fs::write(&region, "old").unwrap();
+            std::fs::write(root.join("server.properties"), "old").unwrap();
+
+            let repo = area.repo();
+            let project = repo.create("Build").unwrap();
+            let project = repo.add_root(&project.id(), "A", &root).unwrap();
+            let scope = WatchScope {
+                project: project.id(),
+                binding: project.roots()[0].binding(),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut watcher = DirectoryWatcher::new(WatchDirectory::Build, move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            let wait = |watcher: &DirectoryWatcher, artifacts| {
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                let event = watcher.take().unwrap();
+                assert!(event.available);
+                assert_eq!(event.artifacts, artifacts);
+            };
+            watcher.sync(Some(scope));
+            wait(&watcher, true);
+            for _ in 0..10 {
+                std::fs::write(&region, "new").unwrap();
+                std::fs::write(root.join("server.properties"), "new").unwrap();
+                std::fs::write(root.join(".msstudio/artifacts.json"), "cache").unwrap();
+                std::fs::write(outside.join("outside.yml"), "outside").unwrap();
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+
+            std::fs::create_dir(nested.join("new")).unwrap();
+            wait(&watcher, false);
+            std::fs::write(nested.join("new/local.yml"), "x").unwrap();
+            wait(&watcher, false);
+            std::fs::rename(nested.join("new"), nested.join("moved")).unwrap();
+            wait(&watcher, false);
+            std::fs::remove_dir_all(nested.join("moved")).unwrap();
+            wait(&watcher, false);
+
+            // Метаданные проверяются лишь для непосредственных JAR.
+            std::fs::write(root.join("server.jar"), "fake").unwrap();
+            wait(&watcher, true);
+            std::fs::write(root.join("plugins/alpha.jar"), "fake").unwrap();
+            wait(&watcher, true);
+            std::fs::write(root.join("plugins/alpha.jar"), "changed").unwrap();
+            wait(&watcher, true);
+            std::fs::write(nested.join("ignored.jar"), "fake").unwrap();
+            wait(&watcher, false);
+            std::fs::write(nested.join("ignored.jar"), "changed").unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+        }
+
         #[test]
         fn create_rotate_delete_and_missing_dir_rearm() {
             let area = crate::projects::tests::TestArea::new();
@@ -605,16 +708,6 @@ mod linux {
 }
 #[cfg(target_os = "linux")]
 pub use linux::DirectoryWatcher;
-
-#[cfg(target_os = "linux")]
-impl WatchDirectory {
-    fn child_name(self) -> &'static str {
-        match self {
-            Self::Logs => "logs",
-            Self::Plugins => "plugins",
-        }
-    }
-}
 
 #[cfg(not(target_os = "linux"))]
 pub struct DirectoryWatcher;

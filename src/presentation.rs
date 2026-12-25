@@ -1,6 +1,7 @@
 //! Состояние рабочей области и обработка намерений пользователя.
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
+mod build_live;
 pub(crate) mod diagnostic;
 mod editing;
 mod logs;
@@ -17,6 +18,7 @@ pub(crate) use crate::workspace::editor_commands::{
 pub(crate) use crate::workspace::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove,
 };
+pub(crate) use build_live::BuildRequest;
 pub(crate) use editing::EditExit;
 pub(crate) use logs::{
     DisplayLogPage, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
@@ -27,7 +29,7 @@ use msstudio::{
     session::{DEFAULT_SIDE_WIDTH, MAX_SIDE_WIDTH},
 };
 pub(crate) use panels::*;
-pub(crate) use plugins::{PluginRequest, PluginRow, PluginsModel};
+pub(crate) use plugins::{PluginRow, PluginsModel};
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
 };
@@ -267,7 +269,7 @@ pub(crate) struct Presentation {
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     plugin_selection: Option<plugins::PluginTarget>,
-    plugin_live: plugins::PluginLive,
+    build_live: build_live::BuildLive,
     sizes: PanelSizes,
     maximized_panel: Option<PanelId>,
     show_menu: bool,
@@ -310,7 +312,7 @@ impl Presentation {
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             plugin_selection: None,
-            plugin_live: plugins::PluginLive::default(),
+            build_live: build_live::BuildLive::default(),
             sizes: PanelSizes::default(),
             maximized_panel: None,
             show_menu: false,

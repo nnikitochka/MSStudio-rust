@@ -617,7 +617,7 @@ impl Workspace {
             root_id,
             self.server_trees[index].name.clone(),
             tree.map_or(&[], ProjectTree::entries),
-            None,
+            false,
             &mut partial,
         );
         self.reindex_files();
@@ -634,58 +634,89 @@ impl Workspace {
         true
     }
 
-    /// Обновляет только ветку plugins в существующем рабочем дереве.
-    /// При исчезновении пути открытые вкладки остаются со своим буфером;
-    /// пользовательские записи и восстановление не входят в автообновление.
-    pub(crate) fn replace_plugins_snapshot(
+    /// Автообновление всего зарегистрированного корня. Не переоткрываем
+    /// документ и не сбрасываем выбранные/раскрытые неизменившиеся узлы.
+    pub(crate) fn replace_live_snapshot(
         &mut self,
         root: ServerRootId,
-        tree: Result<&ProjectTree, ProjectError>,
+        tree: Result<ProjectTree, ProjectError>,
     ) -> (bool, bool) {
         let Some(index) = self.server_trees.iter().position(|tree| tree.id == root) else {
             return (false, true);
         };
-        let Ok(tree) = tree else {
-            // Отказ чтения не доказывает, что ветка исчезла.
+        let Ok(mut tree) = tree else {
+            // Отказ открытия не доказывает исчезновение предыдущего дерева.
             return (false, true);
         };
-        let prefix = Path::new("plugins");
-        let position = self.server_trees[index].nodes.iter().position(|node| {
-            self.node_source(node)
-                .is_some_and(|source| source.relative_path() == prefix)
-        });
-        let current = position.map_or(&[][..], |index_in_root| {
-            std::slice::from_ref(&self.server_trees[index].nodes[index_in_root])
-        });
-        let entries = tree.entries();
-        let mut incomplete = tree.is_partial();
-        if self.same_tree(current, entries) {
-            return (false, incomplete);
+        if !tree.preserve_unreadable(|path| {
+            self.previous_children(&self.server_trees[index].nodes, path)
+        }) {
+            return (false, true);
         }
-        self.indexed_nodes = self.indexed_nodes.saturating_sub(count_nodes(current));
-        if let Some(position) = position {
-            self.server_trees[index].nodes.remove(position);
+        let mut partial = tree.is_partial();
+        let same = self.same_tree(&self.server_trees[index].nodes, tree.entries());
+        let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        if !same {
+            self.indexed_nodes = self
+                .indexed_nodes
+                .saturating_sub(count_nodes(&self.server_trees[index].nodes));
+            self.server_trees[index].nodes = self.reconcile_tree(
+                root,
+                self.server_trees[index].name.clone(),
+                tree.entries(),
+                true,
+                &mut partial,
+            );
+            self.reindex_files();
         }
-        let nodes = self.reconcile_tree(
-            root,
-            self.server_trees[index].name.clone(),
-            entries,
-            Some(prefix),
-            &mut incomplete,
-        );
-        // Корневые каталоги сортируются как в сканере: имя OS без потерь,
-        // после каталогов идут обычные файлы.
-        if let Some(plugins) = nodes.into_iter().next() {
-            let at = self.server_trees[index].nodes.partition_point(|node| {
-                matches!(node, Node::Folder { .. })
-                    && self
-                        .node_source(node)
-                        .is_some_and(|source| source.relative_path() < prefix)
-            });
-            self.server_trees[index].nodes.insert(at, plugins);
+        let health = if partial {
+            RootHealth::Partial
+        } else {
+            RootHealth::Ready
+        };
+        let health_changed = self.server_trees[index].health != health;
+        self.server_trees[index].health = health;
+        if partial && !was_partial {
+            self.partial_roots += 1;
+        } else if !partial && was_partial {
+            self.partial_roots = self.partial_roots.saturating_sub(1);
         }
-        self.reindex_files();
-        (true, incomplete)
+        (!same || health_changed, partial)
+    }
+
+    fn previous_children(&self, nodes: &[Node], path: &Path) -> Option<Vec<ProjectNode>> {
+        for node in nodes {
+            let Node::Folder { children, .. } = node else {
+                continue;
+            };
+            let relative = self.node_source(node)?.relative_path();
+            if relative == path {
+                return Some(
+                    children
+                        .iter()
+                        .filter_map(|node| self.indexed_node(node))
+                        .collect(),
+                );
+            }
+            if path.starts_with(relative) {
+                return self.previous_children(children, path);
+            }
+        }
+        None
+    }
+
+    fn indexed_node(&self, node: &Node) -> Option<ProjectNode> {
+        let relative = self.node_source(node)?.relative_path();
+        let kind = match node {
+            Node::Folder { children, .. } => NodeKind::Directory {
+                children: children
+                    .iter()
+                    .filter_map(|node| self.indexed_node(node))
+                    .collect(),
+            },
+            Node::File(_) => NodeKind::File(DiskKind::from_path(relative)),
+        };
+        Some(ProjectNode::from_indexed(relative.into(), kind))
     }
 
     fn node_source(&self, node: &Node) -> Option<&ProjectFileId> {
@@ -715,7 +746,7 @@ impl Workspace {
         root_id: ServerRootId,
         root_name: Arc<str>,
         entries: &[ProjectNode],
-        prefix: Option<&Path>,
+        retain_open: bool,
         partial: &mut bool,
     ) -> Vec<Node> {
         let mut files_by_source: HashMap<_, _> = self
@@ -723,18 +754,13 @@ impl Workspace {
             .iter()
             .filter_map(|(&id, meta)| {
                 let source = meta.source.as_ref()?;
-                (source.root_id() == root_id
-                    && prefix.is_none_or(|prefix| source.relative_path().starts_with(prefix)))
-                .then(|| (source.clone(), id))
+                (source.root_id() == root_id).then(|| (source.clone(), id))
             })
             .collect();
         let mut folders_by_source: HashMap<_, _> = self
             .folders
             .iter()
-            .filter(|(_, source)| {
-                source.root_id() == root_id
-                    && prefix.is_none_or(|prefix| source.relative_path().starts_with(prefix))
-            })
+            .filter(|(_, source)| source.root_id() == root_id)
             .map(|(&id, source)| (source.clone(), id))
             .collect();
         let nodes = self.convert_nodes(
@@ -748,7 +774,7 @@ impl Workspace {
         let unavailable: HashSet<_> = files_by_source.into_values().collect();
         for &id in &unavailable {
             if self.tab_has_pending_data(id)
-                || ((*partial || prefix.is_some()) && self.open_files.contains(&id))
+                || ((*partial || retain_open) && self.open_files.contains(&id))
             {
                 self.retained_files.insert(id);
             } else {
@@ -762,9 +788,8 @@ impl Workspace {
                 self.cache.forget(id);
             }
         }
-        self.recent_files.retain(|id| {
-            !unavailable.contains(id) || prefix.is_some() && self.open_files.contains(id)
-        });
+        self.recent_files
+            .retain(|id| !unavailable.contains(id) || retain_open && self.open_files.contains(id));
         // Папки не нужны отсутствующим вкладкам. Не накапливаем метаданные
         // прежних снимков даже при повторяющемся неполном сканировании.
         for id in folders_by_source.into_values() {

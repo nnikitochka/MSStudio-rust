@@ -299,18 +299,18 @@ impl ProjectRepository {
 
     /// Автообновление панели работает только с проверенной привязкой
     /// и не заменяет сохранённые настройки/каталог проекта.
-    pub fn inspect_plugins(
+    pub fn inspect_build(
         &self,
         scope: &super::WatchScope,
         check_artifacts: bool,
-    ) -> Result<super::PluginSnapshot, ProjectError> {
+    ) -> Result<super::BuildSnapshot, ProjectError> {
         self.with_project(&scope.project, |project| {
             project.check_binding(&scope.binding)?;
             let tree =
-                crate::project_files::ProjectTree::scan_registered_plugins(scope.binding.path());
-            let artifacts =
-                check_artifacts.then(|| server_artifacts::refresh(scope.binding.path()));
-            Ok(super::PluginSnapshot {
+                crate::project_files::ProjectTree::scan_registered_root(scope.binding.path());
+            let artifacts = (check_artifacts && tree.is_ok())
+                .then(|| server_artifacts::refresh(scope.binding.path()));
+            Ok(super::BuildSnapshot {
                 tree: tree.map_err(ProjectError::from),
                 artifacts,
             })

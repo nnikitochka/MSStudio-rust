@@ -132,41 +132,6 @@ impl ProjectTree {
         ))
     }
 
-    /// Снимок только plugins: автосмена содержимого конфигураций не
-    /// обходит миры/логи и не читает ни одного файла.
-    pub(crate) fn scan_registered_plugins(root: &Path) -> io::Result<Self> {
-        let directory = Directory::open_registered_root(root)?;
-        let name = OsStr::new("plugins");
-        let relative = Path::new(name);
-        let mut scan = Scan::new(ScanLimits::DEFAULT);
-        let entries = match directory.open_child(name) {
-            Ok(child) => {
-                scan.visited = 1;
-                vec![ProjectNode {
-                    relative_path: relative.into(),
-                    kind: NodeKind::Directory {
-                        children: scan.read_children(child, relative, 1),
-                    },
-                }]
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
-            root: root.into(),
-            entries,
-            issues: scan.issues,
-            omitted_issues: scan.omitted_issues,
-        })
-    }
-
     fn scan_directory(root: PathBuf, directory: Directory, limits: ScanLimits) -> Self {
         let mut scan = Scan::new(limits);
         let entries = scan.read_children(directory, Path::new(""), 0);
@@ -194,6 +159,53 @@ impl ProjectTree {
         self.omitted_issues
     }
 
+    /// В live-снимке ошибка чтения подкаталога не доказывает исчезновение
+    /// ранее виденных детей. Подставляем прежнюю ветку только в этом
+    /// каталоге; доступные соседи остаются новым результатом сканера.
+    /// При неизвестном месте ошибки/обрыве перечисления безопаснее
+    /// сохранить весь прежний снимок, а не угадывать отсутствующие пути.
+    pub fn preserve_unreadable(
+        &mut self,
+        mut previous: impl FnMut(&Path) -> Option<Vec<ProjectNode>>,
+    ) -> bool {
+        if self.omitted_issues != 0
+            || self.issues.iter().any(|issue| {
+                matches!(issue.kind, ScanIssueKind::Io(_))
+                    && issue.relative_path.as_os_str().is_empty()
+            })
+        {
+            return false;
+        }
+        let unreadable: std::collections::HashSet<_> = self
+            .issues
+            .iter()
+            .filter_map(|issue| {
+                matches!(issue.kind, ScanIssueKind::Io(_)).then_some(issue.relative_path.as_path())
+            })
+            .collect();
+        fn preserve(
+            entries: &mut [ProjectNode],
+            unreadable: &std::collections::HashSet<&Path>,
+            previous: &mut impl FnMut(&Path) -> Option<Vec<ProjectNode>>,
+        ) {
+            for entry in entries {
+                if let NodeKind::Directory { children } = &mut entry.kind {
+                    if unreadable.contains(entry.relative_path.as_path()) {
+                        if let Some(old) = previous(&entry.relative_path) {
+                            *children = old;
+                        }
+                    } else {
+                        preserve(children, unreadable, previous);
+                    }
+                }
+            }
+        }
+        if !unreadable.is_empty() {
+            preserve(&mut self.entries, &unreadable, &mut previous);
+        }
+        true
+    }
+
     pub fn is_partial(&self) -> bool {
         !self.issues.is_empty() || self.omitted_issues != 0
     }
@@ -206,6 +218,16 @@ pub struct ProjectNode {
 }
 
 impl ProjectNode {
+    /// Восстанавливаем узел из уже проверенного индексированного пути,
+    /// не открывая файловую систему для недоступной части снимка.
+    pub fn from_indexed(relative_path: PathBuf, kind: NodeKind) -> Self {
+        debug_assert!(safe_open::valid_relative_path(&relative_path));
+        Self {
+            relative_path,
+            kind,
+        }
+    }
+
     pub fn relative_path(&self) -> &Path {
         &self.relative_path
     }

@@ -186,6 +186,39 @@ fn layout_label(painter: &Painter, label: &str, bold: bool, color: Color32) -> A
     )
 }
 
+/// Статус подписки не добавляет строку над деревом: у обеих панелей
+/// единая фиксированная зона, раскрытие и смещение viewport не меняются.
+fn header_notice(
+    ui: &mut Ui,
+    header: Rect,
+    hide: Rect,
+    key: Option<crate::localization::Key>,
+    studio: &Studio,
+) -> Rect {
+    let status = Rect::from_center_size(
+        pos2(hide.left() - hide.width() / 2., header.center().y),
+        hide.size(),
+    );
+    if let Some(key) = key {
+        let description = studio.localization.text(key);
+        let response = ui.interact(
+            status,
+            ui.make_persistent_id("tree-watch-status"),
+            eframe::egui::Sense::hover(),
+        );
+        response.on_hover_text(description);
+        text(
+            &ui.painter().with_clip_rect(header),
+            status.center(),
+            Align2::CENTER_CENTER,
+            "!",
+            metrics::BODY_SIZE,
+            studio.palette.warning,
+        );
+    }
+    status
+}
+
 impl Studio {
     pub(super) fn project_panel(
         &self,
@@ -217,7 +250,13 @@ impl Studio {
                 metrics::PROJECT_HEADER_BUTTON_SIZE,
             ),
         );
-        let heading = interactive(ui, "project-header", header.with_max_x(hide.left()), title);
+        let status = header_notice(ui, header, hide, panel.notice, self);
+        let heading = interactive(
+            ui,
+            "project-header",
+            header.with_max_x(status.left()),
+            title,
+        );
         if heading.double_clicked() {
             actions.push(panel.maximize_action);
         } else if heading.clicked() {
