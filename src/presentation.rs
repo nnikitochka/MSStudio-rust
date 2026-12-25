@@ -6,6 +6,7 @@ mod editing;
 mod panels;
 mod projects;
 mod search;
+mod server_run;
 mod session;
 
 pub(crate) use crate::workspace::editor_commands::{
@@ -33,6 +34,7 @@ pub(crate) use projects::{
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
 };
+pub(crate) use server_run::RunModel;
 use std::path::PathBuf;
 
 use crate::localization::Localization;
@@ -158,6 +160,9 @@ pub(crate) enum Action {
     RemoveServerRoot(ServerRootId),
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
+    RunServer(ServerRootId),
+    StopServer(msstudio::terminal::TabId),
+    ShowServerConsole(msstudio::terminal::TabId),
     SetEditorScroll(FileId, u32, u32),
     ToggleMenu,
     CloseMenu,
@@ -216,6 +221,9 @@ pub(crate) enum Effect {
     Project(ProjectOperation),
     Clipboard(String),
     OpenExternal(ExternalOpenRequest),
+    StartServer(Box<msstudio::projects::ServerLaunch>),
+    StopServer(msstudio::terminal::TabId),
+    ShowServerConsole(msstudio::terminal::TabId),
 }
 
 pub(crate) struct Presentation {
@@ -632,6 +640,13 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
+        match action {
+            Action::RunServer(root) => return self.request_server_launch(root),
+            Action::StopServer(id) => return Effect::StopServer(id),
+            Action::ShowServerConsole(id) => return Effect::ShowServerConsole(id),
+            _ => {}
+        }
+
         let effect = self.dispatch_action(action);
         if effect == Effect::Changed && action.affects_session() {
             self.session_changed();
@@ -696,6 +711,9 @@ impl Presentation {
         }
         let changed = match action {
             Action::Unavailable => false,
+            Action::RunServer(_) | Action::StopServer(_) | Action::ShowServerConsole(_) => {
+                unreachable!("handled as a process effect")
+            }
             // Мышиный stripe переключает видимость. Клавиатурный Activate сначала фокусирует.
             Action::TogglePanel(panel) => {
                 self.show_menu = false;

@@ -62,6 +62,25 @@ impl<T> Sessions<T> {
         Some(id)
     }
 
+    pub fn replace(&mut self, id: TabId, create: impl FnOnce() -> T) -> Option<TabId> {
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id && !tab.retiring)?;
+        if self.next_id == u64::MAX {
+            return None;
+        }
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        *tab = Tab {
+            id,
+            value: create(),
+            retiring: false,
+        };
+        self.active = Some(id);
+        Some(id)
+    }
+
     pub fn active_id(&self) -> Option<TabId> {
         self.active
     }
@@ -129,6 +148,19 @@ impl<T> Sessions<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerun_reuses_the_slot_but_old_stop_id_cannot_target_the_new_child() {
+        let mut tabs = Sessions::default();
+        let old = tabs.open(|| "completed server").unwrap();
+        let other = tabs.open(|| "untouched shell").unwrap();
+        let new = tabs.replace(old, || "fresh server").unwrap();
+        assert_ne!(old, new);
+        assert_eq!(tabs.tabs().len(), 2);
+        assert_eq!(tabs.active_id(), Some(new));
+        assert!(tabs.get(old).is_none());
+        assert_eq!(tabs.get(other).unwrap().value, "untouched shell");
+    }
 
     #[test]
     fn stable_cap_selection_and_only_explicit_retirement() {

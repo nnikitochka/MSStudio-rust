@@ -39,10 +39,20 @@ impl Studio {
         left += gap;
         let mut right =
             self.window_controls(ui, rect.right(), middle, &model.window_controls, actions) - gap;
+        let run_slot = model
+            .server_run
+            .as_ref()
+            .map(|run| self.terminal.run_slot(&run.binding));
         if model.add_root.is_some() {
-            // Search/Settings остаются справа; плюс, активная сборка и доступ
-            // к скрытым именам важнее отключённых Run/Debug. Не занимаем drag.
-            let available = (right - left - 2. * button - metrics::TOOLBAR_DRAG_MIN - gap).max(0.);
+            // Оставляем место настоящим Run/Stop, поиску и нативному drag
+            // прежде, чем раздать оставшуюся ширину плашкам сборок.
+            let run_width = if run_slot.is_some() {
+                super::server_run::minimum_width()
+            } else {
+                0.
+            };
+            let available =
+                (right - left - 2. * button - metrics::TOOLBAR_DRAG_MIN - gap - run_width).max(0.);
             left = self.roots_widget(ui, left, middle, available, model, actions) + gap;
         }
         if !model.branch.is_empty() {
@@ -56,48 +66,25 @@ impl Studio {
             left = self.branch_widget(ui, left, middle, model, actions) + gap;
         }
 
-        // Правый action group в IDEA: Run configuration, Run, Debug, Stop, More,
-        // затем Search Everywhere и Settings. Обратный обход сохраняет этот порядок.
-        for (id, control) in [
-            ("settings", model.settings),
-            ("search", model.search),
-            ("run-more", model.more),
-            ("run-stop", model.stop),
-            ("run-debug", model.debug),
-            ("run", model.run),
-        ] {
-            let next_right = right - button - if id == "run-more" { gap } else { 0. };
+        for (id, control) in [("settings", model.settings), ("search", model.search)] {
+            let next_right = right - button;
             if next_right < left + metrics::TOOLBAR_DRAG_MIN {
                 break;
             }
             right = next_right;
             actions.extend(self.chrome_icon(ui, id, toolbar_cell(right, middle), control));
         }
-
-        // При узком окне скрываем только неработающий selector, оставляя
-        // неперекрывающиеся кнопки и область нативного перетаскивания.
-        let config = self.localization.text(model.run_configuration);
-        let width = text_width(ui.painter(), config, metrics::BODY_SIZE) + 32.;
-        if right - left > width + metrics::TOOLBAR_DRAG_MIN + 4. {
-            right -= width;
-            let item = Rect::from_min_size(pos2(right, middle - 15.), vec2(width, 30.));
-            control_response(ui, "run-configuration", item, config, false).on_hover_text(config);
-            text(
-                ui.painter(),
-                item.left_center() + vec2(6., 0.),
-                Align2::LEFT_CENTER,
-                config,
-                metrics::BODY_SIZE,
-                self.palette.muted,
+        if let (Some(run), Some(slot)) = (&model.server_run, run_slot) {
+            right = self.server_run_widget(
+                ui,
+                toolbar_cell(right, middle)
+                    .with_min_x(left + metrics::TOOLBAR_DRAG_MIN)
+                    .with_max_x(right),
+                run,
+                slot,
+                model,
+                actions,
             );
-            glyph(
-                ui.painter(),
-                Icon::ChevronDown,
-                item.right_center() - vec2(10., 0.),
-                14.,
-                self.palette.secondary,
-            );
-            right -= 4.;
         }
 
         if right > left {
