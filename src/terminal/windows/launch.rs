@@ -4,18 +4,21 @@ use super::{
     pty::{self, Console, Process},
 };
 use crate::{
-    project_files::safe_open::windows::{FileOptions, PinnedDir, file_identity},
+    project_files::safe_open::windows::{FileOptions, PinnedDir, file_identity, valid_name},
     projects::JavaRuntime,
 };
 use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf, Prefix},
+    ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Storage::FileSystem::FILE_SHARE_READ, System::SystemInformation::GetSystemDirectoryW,
+    Storage::FileSystem::FILE_SHARE_READ,
+    System::{Com::CoTaskMemFree, SystemInformation::GetSystemDirectoryW},
+    UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 
 struct Executable {
@@ -87,8 +90,85 @@ fn java_path(root: &PinnedDir, configured: Option<&JavaRuntime>) -> Result<Execu
             .ok_or(Failure::Java),
     }
 }
+/// Convert a verified local executable to an equivalent conventional DOS name.
+/// Legacy Windows PowerShell cannot initialize .NET when its image name/argv[0]
+/// carries a verbatim prefix; recent pwsh treats its Modules path as a UNC share.
+/// All ancestors remain pinned, and only unambiguous ordinary components pass.
+fn dos_application_path(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return None;
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return None,
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut result = PathBuf::from(format!("{}:\\", char::from(drive)));
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        if !valid_name(name) {
+            return None;
+        }
+        result.push(name);
+    }
+    (result.as_os_str().encode_wide().count() < 260).then_some(result)
+}
+impl Executable {
+    fn application_path(&self) -> PathBuf {
+        dos_application_path(&self.path).unwrap_or_else(|| self.path.clone())
+    }
+}
+fn modern_powershell() -> Option<Executable> {
+    // Ask Windows for the actual Program Files location, not the environment
+    // PATH (which may contain private toolchain pwsh.exe or a project binary).
+    let mut buffer = null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_ProgramFiles,
+            KF_FLAG_DONT_VERIFY as u32,
+            null_mut(),
+            &mut buffer,
+        )
+    };
+    if buffer.is_null() {
+        return None;
+    }
+    // SAFETY: success returns a task-allocator-owned NUL-terminated UTF-16
+    // string. Copy at most the maximum Windows path and always free the buffer.
+    let path = if hr >= 0 {
+        (0..32768)
+            .find(|&n| unsafe { *buffer.add(n) == 0 })
+            .map(|n| {
+                PathBuf::from(OsString::from_wide(unsafe {
+                    std::slice::from_raw_parts(buffer, n)
+                }))
+            })
+    } else {
+        None
+    };
+    unsafe { CoTaskMemFree(buffer.cast()) };
+    pin_executable(&path?.join(r"PowerShell\7\pwsh.exe"))
+}
+fn powershell_args() -> Vec<OsString> {
+    // Production is an ordinary interactive PowerShell, including the user's
+    // profiles. Synthetic tests must never run actual user profile commands.
+    let mut args = vec!["-NoLogo".into()];
+    if cfg!(test) {
+        args.push("-NoProfile".into());
+    }
+    args
+}
 fn shell() -> Result<(Executable, Vec<OsString>), Failure> {
-    // Native system executables only, no PATH/current-directory search.
+    // Stable installed PowerShell 7 first; native system PowerShell on older
+    // installations, cmd.exe only if neither PowerShell is available.
+    if let Some(exe) = modern_powershell() {
+        return Ok((exe, powershell_args()));
+    }
     let mut buffer = vec![0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     if length == 0 || length >= buffer.len() {
@@ -96,7 +176,8 @@ fn shell() -> Result<(Executable, Vec<OsString>), Failure> {
     }
     let system = PathBuf::from(OsString::from_wide(&buffer[..length]));
     pin_executable(&system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .map(|exe| (exe, vec!["-NoLogo".into(), "-NoProfile".into()]))
+        .filter(|exe| dos_application_path(&exe.path).is_some())
+        .map(|exe| (exe, powershell_args()))
         .or_else(|| pin_executable(&system.join("cmd.exe")).map(|exe| (exe, vec!["/d".into()])))
         .ok_or(Failure::Shell)
 }
@@ -208,7 +289,11 @@ impl Prepared {
         self.server.is_some()
     }
     pub(super) fn label(&self) -> Arc<str> {
-        self.executable.path.to_string_lossy().into_owned().into()
+        self.executable
+            .application_path()
+            .to_string_lossy()
+            .into_owned()
+            .into()
     }
     pub(super) fn path(&self) -> Arc<PathBuf> {
         Arc::new(self.cwd.path().to_owned())
@@ -216,7 +301,11 @@ impl Prepared {
     pub(super) fn spawn(self, console: &Console) -> Result<Process, Failure> {
         let spawn = || {
             console
-                .spawn(&self.executable.path, &self.args, self.cwd.path())
+                .spawn(
+                    &self.executable.application_path(),
+                    &self.args,
+                    self.cwd.path(),
+                )
                 .map_err(|_| Failure::Pty)
         };
         if let Some(server) = &self.server {
@@ -252,5 +341,28 @@ mod tests {
             root
         ));
         assert!(!inside(Path::new(r"\\?\C:\Minecraft\Root2\java.exe"), root));
+    }
+    #[test]
+    fn conventional_image_path_preserves_only_unambiguous_local_names() {
+        assert_eq!(
+            dos_application_path(Path::new(r"\\?\C:\Program Files\PowerShell\7\pwsh.exe")),
+            Some(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"))
+        );
+        for invalid in [
+            r"\\?\UNC\server\share\pwsh.exe",
+            r"\\.\C:\a.exe",
+            r"\\?\C:\bad.\pwsh.exe",
+            r"\\?\C:\bad \pwsh.exe",
+            r"\\?\C:\CON\pwsh.exe",
+            r"\\?\C:\foo.exe:stream",
+            r"\\?\C:\..\pwsh.exe",
+        ] {
+            assert!(
+                dos_application_path(Path::new(invalid)).is_none(),
+                "{invalid}"
+            );
+        }
+        let long = format!(r"\\?\C:\{}\pwsh.exe", "a".repeat(251));
+        assert!(dos_application_path(Path::new(&long)).is_none());
     }
 }
