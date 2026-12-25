@@ -340,13 +340,14 @@ impl PreviewText {
         }
     }
 
-    /// Соседняя реальная скобка только из актуального анализа.
+    /// Соседняя скобка из текущего анализа или строго доказанной
+    /// визуальной проекции: семантические действия это не используют.
     pub(crate) fn adjacent_brace(
         &self,
         line: usize,
         column: usize,
     ) -> Option<(usize, Option<usize>)> {
-        let analysis = self.analysis()?;
+        let analysis = self.highlight_analysis()?;
         let line = line.checked_sub(1)?;
         let column = column.checked_sub(1)?;
         if line >= self.line_count() || column > MAX_EDITOR_LINE_COLUMNS {

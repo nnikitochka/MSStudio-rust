@@ -623,7 +623,9 @@ impl Studio {
             }
         }
 
-        if syntax_current && let Some(syntax) = &model.syntax {
+        if let Some(syntax) = &model.syntax {
+            let pending = syntax.pending || !syntax_current;
+            let known_errors = if syntax_current { syntax.errors } else { 0 };
             let partial = syntax.limited || syntax.unavailable;
             let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
                 match syntax.format {
@@ -673,21 +675,34 @@ impl Studio {
                         Key::HoconUnavailable,
                     ),
                 };
-            let key = match (syntax.errors > 0, partial) {
-                (false, false) => ok,
-                (true, false) => errors,
-                (false, true) => incomplete,
-                (true, true) => incomplete_errors,
+            let key = if pending {
+                if known_errors > 0 {
+                    Key::SyntaxCheckingErrors
+                } else {
+                    Key::SyntaxChecking
+                }
+            } else {
+                match (known_errors > 0, partial) {
+                    (false, false) => ok,
+                    (true, false) => errors,
+                    (false, true) => incomplete,
+                    (true, true) => incomplete_errors,
+                }
             };
             let label = self
                 .localization
                 .text(key)
-                .replace("{count}", &syntax.errors.to_string());
+                .replace("{count}", &known_errors.to_string())
+                .replace("{format}", syntax.format.name());
             let width = text_width(&painter, &label, metrics::SMALL_SIZE);
             let hit =
                 Rect::from_min_size(pos2(right - width - 6., y - 11.), vec2(width + 12., 22.));
             control_response(ui, "status-syntax", hit, &label, false).on_hover_ui(|ui| {
                 ui.set_max_width(320.);
+                if pending {
+                    ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
+                    return;
+                }
                 ui.label(self.localization.text(explanation));
                 if let Some(first) = syntax.first_error {
                     ui.label(self.syntax_error_location(
@@ -704,8 +719,10 @@ impl Studio {
                     ui.label(self.localization.text(unavailable));
                 }
             });
-            let rgb = if syntax.errors > 0 {
+            let rgb = if known_errors > 0 {
                 palette.editor.error
+            } else if pending {
+                palette.muted
             } else if partial {
                 palette.warning
             } else {

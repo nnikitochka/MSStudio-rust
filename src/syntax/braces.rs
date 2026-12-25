@@ -66,6 +66,30 @@ impl BraceIndex {
         index
     }
 
+    /// Только при уже доказанной нейтральности правки. Проверяем, что
+    /// никакой исходный токен пары не изменён, и сдвигаем оба адреса.
+    pub(super) fn project(&self, change: &super::projection::Change) -> Option<Self> {
+        let map = |byte: u32| -> Option<u32> {
+            if byte == UNMATCHED {
+                return Some(UNMATCHED);
+            }
+            let byte = byte as usize;
+            u32::try_from(change.unchanged(byte..byte + 1)?.start).ok()
+        };
+        let tokens = self
+            .tokens
+            .iter()
+            .map(|token| {
+                Some(Brace {
+                    byte: map(token.byte)?,
+                    mate: map(token.mate)?,
+                    symbol: token.symbol,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { tokens })
+    }
+
     fn token(&self, byte: usize) -> Option<&Brace> {
         let byte = u32::try_from(byte).ok()?;
         self.tokens

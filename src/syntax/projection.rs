@@ -3,9 +3,34 @@
 
 use std::ops::Range;
 
-use super::{Analysis, Highlight, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES};
+use super::{Analysis, Diagnostic, Highlight, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES};
 
-struct Change {
+/// Проверяемая преемственность визуальных данных, не структуры анализатора.
+#[derive(Debug)]
+pub(crate) struct VisualEvidence<D> {
+    pub(crate) strings: Vec<Range<u32>>,
+    pub(super) certified: bool,
+    pub(super) errors: Vec<Diagnostic<D>>,
+}
+
+impl<D> Default for VisualEvidence<D> {
+    fn default() -> Self {
+        Self {
+            strings: Vec::new(),
+            certified: false,
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl<D> VisualEvidence<D> {
+    pub(super) fn bytes(&self) -> usize {
+        self.strings.capacity() * size_of::<Range<u32>>()
+            + self.errors.capacity() * size_of::<Diagnostic<D>>()
+    }
+}
+
+pub(super) struct Change {
     start: usize,
     old_end: usize,
     new_end: usize,
@@ -39,6 +64,28 @@ impl Change {
 
     fn shift(&self, byte: usize) -> usize {
         self.new_end + (byte - self.old_end)
+    }
+
+    pub(super) fn unchanged(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if range.end <= self.start {
+            Some(range)
+        } else if range.start >= self.old_end {
+            Some(self.shift(range.start)..self.shift(range.end))
+        } else {
+            None
+        }
+    }
+
+    fn inside(&self, range: &Range<usize>) -> bool {
+        range.start <= self.start && self.old_end <= range.end
+    }
+
+    fn mapped_region(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if self.inside(&range) {
+            Some(range.start..self.shift(range.end))
+        } else {
+            self.unchanged(range)
+        }
     }
 }
 
@@ -87,7 +134,23 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
         if before.len() > MAX_SOURCE_BYTES || after.len() > MAX_SOURCE_BYTES {
             return None;
         }
-        let change = Change::between(before, after);
+        self.project_colors(
+            before,
+            after,
+            &Change::between(before, after),
+            inheritable,
+            provisional_kind,
+        )
+    }
+
+    fn project_colors(
+        &self,
+        before: &str,
+        after: &str,
+        change: &Change,
+        inheritable: impl Fn(H) -> bool,
+        provisional_kind: impl Fn(H) -> H,
+    ) -> Option<Self> {
         let mut spans =
             Vec::with_capacity(self.highlights.len().saturating_add(2).min(MAX_HIGHLIGHTS));
         for token in &self.highlights {
@@ -153,6 +216,109 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
         Some(Self {
             highlights: spans,
             ..Self::default()
+        })
+    }
+}
+
+/// Достаточное, а не необходимое условие: простой положительный
+/// десятичный integer, допустимый и в TOML, без смены типа/границ токена.
+fn decimal_integer(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 19
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'))
+        && text.parse::<i64>().is_ok()
+}
+
+impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
+    /// Цвет переносится как обычно. Скобки и только независимые
+    /// диагностические метки — при сертификате грамматически нейтральной
+    /// правки. После опасного изменения доказательство теряется, даже
+    /// если следующая вставка выглядит как цифра по старому цвету.
+    pub fn project_highlights_with_visuals(
+        &self,
+        before: &str,
+        after: &str,
+        inheritable: impl Fn(H) -> bool,
+        provisional_kind: impl Fn(H) -> H,
+        number: H,
+        independent_error: impl Fn(D) -> bool,
+    ) -> Option<Self> {
+        if before.len() > MAX_SOURCE_BYTES || after.len() > MAX_SOURCE_BYTES {
+            return None;
+        }
+        let change = Change::between(before, after);
+        let mut projected =
+            self.project_colors(before, after, &change, inheritable, provisional_kind)?;
+        if !(self.structure.has_nodes() || self.visual_evidence.certified)
+            || !self.neutral_edit(before, after, &change, number)
+        {
+            return Some(projected);
+        }
+
+        let Some(braces) = self.braces.project(&change) else {
+            return Some(projected);
+        };
+        projected.braces = braces;
+        projected.visual_evidence.certified = true;
+        projected.visual_evidence.strings = self
+            .visual_evidence
+            .strings
+            .iter()
+            .filter_map(|range| {
+                let mapped = change.mapped_region(range.start as usize..range.end as usize)?;
+                Some(mapped.start as u32..mapped.end as u32)
+            })
+            .collect();
+
+        // Только заранее выбранный тип независимой ошибки. Не переиспользуем
+        // массив diagnostics новой ревизии для навигации и общего статуса.
+        projected.visual_evidence.errors = self
+            .display_diagnostics()
+            .iter()
+            .filter_map(|error| {
+                if !independent_error(error.kind) || error.range.is_empty() {
+                    return None;
+                }
+                Some(Diagnostic {
+                    range: change.unchanged(error.range.clone())?,
+                    kind: error.kind,
+                })
+            })
+            .collect();
+        Some(projected)
+    }
+
+    fn neutral_edit(&self, before: &str, after: &str, change: &Change, number: H) -> bool {
+        let start = self
+            .highlights
+            .partition_point(|token| token.range.end < change.start);
+        if self.highlights[start..]
+            .iter()
+            .take_while(|token| token.range.start <= change.start)
+            .any(|token| {
+                token.kind == number
+                    && change.inside(&token.range)
+                    && decimal_integer(&before[token.range.clone()])
+                    && change
+                        .mapped_region(token.range.clone())
+                        .is_some_and(|range| decimal_integer(&after[range]))
+            })
+        {
+            return true;
+        }
+        // Эти диапазоны получены не из цвета String (в TOML так окрашен
+        // и ключ), а из настоящих узлов string-value полного дерева.
+        // Кавычки и escape не участвуют; вставка/удаление только обычных
+        // символов, в том числе UTF-8. Свидетельство переносится далее лишь
+        // пока все принятые правки остаются нейтральными.
+        let strings = &self.visual_evidence.strings;
+        let index = strings.partition_point(|range| range.end as usize <= change.start);
+        strings.get(index).is_some_and(|range| {
+            (range.start as usize) < change.start
+                && change.old_end < range.end as usize
+                && word_fragment(&before[change.start..change.old_end])
+                && word_fragment(&after[change.start..change.new_end])
         })
     }
 }

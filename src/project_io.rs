@@ -2651,7 +2651,12 @@ mod tests {
         let preview = current.editor.document.unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(current.status.syntax.is_none());
+        assert!(
+            current
+                .status
+                .syntax
+                .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+        );
 
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
@@ -2716,7 +2721,12 @@ mod tests {
         let preview = current.editor.document.unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(current.status.syntax.is_none());
+        assert!(
+            current
+                .status
+                .syntax
+                .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+        );
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
         assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
@@ -2778,7 +2788,12 @@ mod tests {
         let preview = model.editor.document.unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(model.status.syntax.is_none());
+        assert!(
+            model
+                .status
+                .syntax
+                .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+        );
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
         assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
@@ -2841,7 +2856,12 @@ mod tests {
             assert_eq!(&*document.text, text);
             assert!(document.analysis().is_none());
             assert!(document.first_error().is_none());
-            assert!(current.status.syntax.is_none());
+            assert!(
+                current
+                    .status
+                    .syntax
+                    .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+            );
             let Some(SyntaxAnalysis::Yaml(analysis)) = document.highlight_analysis() else {
                 panic!("projected YAML expected");
             };
@@ -2913,7 +2933,12 @@ mod tests {
         let preview = model.editor.document.unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(model.status.syntax.is_none());
+        assert!(
+            model
+                .status
+                .syntax
+                .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+        );
         let Some(SyntaxAnalysis::Hocon(projected)) = preview.highlight_analysis() else {
             panic!("HOCON temporary highlights expected");
         };

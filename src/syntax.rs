@@ -5,6 +5,7 @@ pub(crate) use braces::BraceIndex;
 mod numeric;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
+use projection::VisualEvidence;
 mod selection;
 pub(crate) use selection::Structure;
 
@@ -29,6 +30,7 @@ pub struct Analysis<H, D> {
     pub diagnostics: Vec<Diagnostic<D>>,
     pub(crate) structure: Structure,
     pub(crate) braces: BraceIndex,
+    pub(crate) visual_evidence: VisualEvidence<D>,
 }
 
 impl<H, D> Default for Analysis<H, D> {
@@ -38,6 +40,7 @@ impl<H, D> Default for Analysis<H, D> {
             diagnostics: Vec::new(),
             structure: Structure::default(),
             braces: BraceIndex::default(),
+            visual_evidence: VisualEvidence::default(),
         }
     }
 }
@@ -68,12 +71,23 @@ impl<H, D> Analysis<H, D> {
         self.braces.adjacent(caret)
     }
 
+    /// Только визуальные ошибки; данные проекции не становятся результатом
+    /// нового анализа и не должны использоваться для семантических действий.
+    pub fn display_diagnostics(&self) -> &[Diagnostic<D>] {
+        if self.visual_evidence.certified {
+            &self.visual_evidence.errors
+        } else {
+            &self.diagnostics
+        }
+    }
+
     /// Объём выделенной памяти результатов без исходного текста.
     pub fn bytes(&self) -> usize {
         self.highlights.capacity() * size_of::<Highlight<H>>()
             + self.diagnostics.capacity() * size_of::<Diagnostic<D>>()
             + self.structure.bytes()
             + self.braces.bytes()
+            + self.visual_evidence.bytes()
     }
 }
 

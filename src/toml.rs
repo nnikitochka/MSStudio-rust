@@ -91,9 +91,12 @@ pub fn analyze(source: &str) -> TomlAnalysis {
     }
 
     match highlight::highlight(source, lexical, Instant::now() + PHASE_BUDGET) {
-        Ok((highlights, structure)) => {
+        Ok((highlights, structure, strings)) => {
             result.highlights = highlights;
             result.structure = structure;
+            if result.has_structure() {
+                result.visual_evidence.strings = strings;
+            }
         }
         Err(error) => {
             let kind = error.into();

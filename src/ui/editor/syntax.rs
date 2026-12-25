@@ -241,9 +241,9 @@ pub(super) fn errors_on_line(
     index: usize,
 ) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
     document
-        .analysis()
+        .highlight_analysis()
         .into_iter()
-        .flat_map(SyntaxAnalysis::diagnostics)
+        .flat_map(SyntaxAnalysis::display_diagnostics)
         .filter(move |diagnostic| {
             diagnostic.kind.is_error()
                 && document.line_index(diagnostic.range.start) <= index
@@ -332,7 +332,7 @@ impl Studio {
         index: usize,
         (visual, origin): (&VisualLine, Pos2),
     ) -> bool {
-        let Some(analysis) = document.analysis() else {
+        let Some(format) = document.syntax_format() else {
             return false;
         };
         let mut errors = errors_on_line(document, index).peekable();
@@ -364,14 +364,12 @@ impl Studio {
         }
         response.clone().on_hover_ui(|ui| {
             ui.set_max_width(360.);
+            if document.analysis().is_none() {
+                ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
+            }
             for diagnostic in errors_on_line(document, index) {
                 let (line, column) = document.line_column(diagnostic.range.start);
-                ui.label(self.syntax_error_location(
-                    analysis.format(),
-                    diagnostic.kind,
-                    line,
-                    column,
-                ));
+                ui.label(self.syntax_error_location(format, diagnostic.kind, line, column));
             }
         });
         true

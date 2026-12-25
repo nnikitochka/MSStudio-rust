@@ -984,14 +984,21 @@ impl Studio {
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);
         }
-        // Во время того же кадра модель ещё содержит предыдущую проверку.
-        // Не показываем её при изменении или незавершённом IME-вводе.
-        let syntax_current = update.is_none()
-            && model.editor.document.as_ref().is_none_or(|document| {
-                let owner =
-                    editor::surface::widget_id(document.epoch, document.id, document.generation);
-                !editor::surface::composition_active(ui.ctx(), owner)
-            });
+        // Если ещё предстоит применить текстовую правку, модель содержит
+        // прежнюю версию. Простое движение каретки/выделение не делает
+        // анализ устаревшим; незавершённый IME-ввод не валидирован.
+        let syntax_current = update.as_ref().is_none_or(|update| {
+            update.as_ref().map_or(true, |batch| {
+                batch
+                    .commands
+                    .iter()
+                    .all(crate::presentation::EditorInput::permitted_read_only)
+            })
+        }) && model.editor.document.as_ref().is_none_or(|document| {
+            let owner =
+                editor::surface::widget_id(document.epoch, document.id, document.generation);
+            !editor::surface::composition_active(ui.ctx(), owner)
+        });
         self.status_bar(ui, layout.status, &model.status, syntax_current, actions);
         if let Some(menu) = &model.menu {
             self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);

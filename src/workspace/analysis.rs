@@ -21,6 +21,18 @@ pub(crate) enum SyntaxFormat {
     Hocon,
 }
 
+impl SyntaxFormat {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Properties => "Properties",
+            Self::Json => "JSON",
+            Self::Hocon => "HOCON",
+        }
+    }
+}
+
 pub(crate) enum SyntaxAnalysis {
     Yaml(YamlAnalysis),
     Toml(TomlAnalysis),
@@ -172,8 +184,9 @@ impl SyntaxAnalysis {
         }
     }
 
-    /// Переносится только цвет на известные участки нового текста.
-    /// Красные лексические эффекты старой версии тоже снимаются:
+    /// Переносится цвет на известные участки нового текста, а при
+    /// сертификате нейтральной правки — независимые визуальные отметки.
+    /// Не подтверждённые красные лексические эффекты снимаются:
     /// ошибка могла уже исчезнуть, а новый парсер ещё не ответил.
     pub(crate) fn project_highlights(&self, before: &str, after: &str) -> Option<Self> {
         use msstudio::{
@@ -183,10 +196,17 @@ impl SyntaxAnalysis {
         };
         match self {
             Self::Yaml(a) => a
-                .project_highlights(before, after, |kind| kind != Y::Punctuation, |kind| kind)
+                .project_highlights_with_visuals(
+                    before,
+                    after,
+                    |kind| kind != Y::Punctuation,
+                    |kind| kind,
+                    Y::Number,
+                    |_| false,
+                )
                 .map(Self::Yaml),
             Self::Toml(a) => a
-                .project_highlights(
+                .project_highlights_with_visuals(
                     before,
                     after,
                     |kind| !matches!(kind, T::Escape | T::InvalidEscape | T::Punctuation),
@@ -197,6 +217,8 @@ impl SyntaxAnalysis {
                             kind
                         }
                     },
+                    T::Number,
+                    |kind| kind == TomlDiagnosticKind::DuplicateKey,
                 )
                 .map(Self::Toml),
             Self::Properties(a) => a
@@ -214,7 +236,7 @@ impl SyntaxAnalysis {
                 )
                 .map(Self::Properties),
             Self::Json(a) => a
-                .project_highlights(
+                .project_highlights_with_visuals(
                     before,
                     after,
                     |kind| !matches!(kind, J::Escape | J::InvalidEscape | J::Punctuation),
@@ -225,10 +247,12 @@ impl SyntaxAnalysis {
                             kind
                         }
                     },
+                    J::Number,
+                    |_| false,
                 )
                 .map(Self::Json),
             Self::Hocon(a) => a
-                .project_highlights(
+                .project_highlights_with_visuals(
                     before,
                     after,
                     |kind| {
@@ -244,6 +268,8 @@ impl SyntaxAnalysis {
                             kind
                         }
                     },
+                    H::Number,
+                    |_| false,
                 )
                 .map(Self::Hocon),
         }
@@ -299,6 +325,14 @@ impl SyntaxAnalysis {
     /// Общее представление диагностики не копирует диапазоны и не выделяет
     /// второй массив; сами результаты принадлежат конкретному парсеру.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
+        self.diagnostic_ranges(false)
+    }
+
+    pub(crate) fn display_diagnostics(&self) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
+        self.diagnostic_ranges(true)
+    }
+
+    fn diagnostic_ranges(&self, visual: bool) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
         let (yaml, toml, properties, json, hocon) = match self {
             Self::Yaml(analysis) => (
                 analysis.diagnostics.as_slice(),
@@ -309,7 +343,11 @@ impl SyntaxAnalysis {
             ),
             Self::Toml(analysis) => (
                 &[][..],
-                analysis.diagnostics.as_slice(),
+                if visual {
+                    analysis.display_diagnostics()
+                } else {
+                    analysis.diagnostics.as_slice()
+                },
                 &[][..],
                 &[][..],
                 &[][..],
@@ -383,5 +421,143 @@ impl SyntaxAnalysis {
                     HoconDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },
             }))
+    }
+}
+
+#[cfg(test)]
+mod visual_projection_tests {
+    use super::*;
+    use crate::workspace::PreviewText;
+    use std::{path::Path, sync::Arc};
+
+    fn document(text: &str, path: &str) -> PreviewText {
+        PreviewText::for_path(text.to_owned(), Path::new(path))
+    }
+
+    fn visual_errors(doc: &PreviewText) -> Vec<(Range<usize>, SyntaxDiagnosticKind)> {
+        doc.highlight_analysis()
+            .into_iter()
+            .flat_map(SyntaxAnalysis::display_diagnostics)
+            .map(|error| (error.range.clone(), error.kind))
+            .collect()
+    }
+
+    #[test]
+    fn toml_duplicate_key_stays_visible_through_independent_value_edits_only() {
+        let source = "name = \"hello\"\nbad = 1\nbad = 2\n";
+        let initial = document(source, "test.toml");
+        let expected = visual_errors(&initial);
+        assert!(matches!(
+            expected.as_slice(),
+            [(_, SyntaxDiagnosticKind::DuplicateKey)]
+        ));
+        // Repeated UTF-8 edits remain certified even before a worker returns.
+        let a = initial.projected_for_test(Arc::from(source.replace("hello", "helloz")));
+        let b = a.projected_for_test(Arc::from(source.replace("hello", "hellozЖ")));
+        let c = b.projected_for_test(Arc::from(source));
+        for (doc, increment) in [(&a, 1), (&b, 3), (&c, 0)] {
+            assert!(doc.analysis().is_none() && doc.first_error().is_none());
+            assert!(
+                doc.highlight_analysis()
+                    .unwrap()
+                    .diagnostics()
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                crate::presentation::diagnostic::target_byte(
+                    doc,
+                    0,
+                    crate::presentation::DiagnosticDirection::Next
+                )
+                .is_none()
+            );
+            assert_eq!(
+                visual_errors(doc),
+                expected
+                    .iter()
+                    .map(|(range, kind)| {
+                        (range.start + increment..range.end + increment, *kind)
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Reaching a key, quote, second source range or unknown escape
+        // invalidates the certificate. Later guessed colors cannot revive it.
+        for changed in [
+            source.replacen("bad", "good", 1),
+            source.replace("hello", r#"hell"o"#),
+            source.replace("hello", "hi\n"),
+            source.replace("\"hello\"", "\"\"\"hello"),
+            source.replace("name", "other").replace("hello", "helloz"),
+        ] {
+            let projected = initial.projected_for_test(Arc::from(changed));
+            let errors = visual_errors(&projected);
+            assert!(errors.is_empty(), "{}", projected.text);
+            let next =
+                projected.projected_for_test(Arc::from(projected.text.replace("hello", "helloz")));
+            assert!(visual_errors(&next).is_empty());
+        }
+        let number = initial.projected_for_test(Arc::from(source.replace("bad = 1", "bad = 13")));
+        assert_eq!(
+            visual_errors(&number),
+            expected
+                .iter()
+                .map(|(range, kind)| { (range.start + 1..range.end + 1, *kind) })
+                .collect::<Vec<_>>()
+        );
+        let quoted = document("\"bad\" = 1\n\"bad\" = 2\n", "test.toml");
+        assert!(!visual_errors(&quoted).is_empty());
+        let fixed = quoted.projected_for_test(Arc::from("\"other\" = 1\n\"bad\" = 2\n"));
+        assert!(
+            visual_errors(&fixed).is_empty(),
+            "quoted keys must not be certified as values"
+        );
+        let numeric = document("1 = 1\n1 = 2\n", "test.toml");
+        assert!(!visual_errors(&numeric).is_empty());
+        let fixed_numeric = numeric.projected_for_test(Arc::from("3 = 1\n1 = 2\n"));
+        assert!(
+            visual_errors(&fixed_numeric).is_empty(),
+            "numeric keys must not be certified"
+        );
+    }
+
+    #[test]
+    fn brace_projection_rebases_both_offsets_and_never_uses_unsafe_old_structure() {
+        for (path, source) in [
+            ("test.toml", "arr = [1, 2]"),
+            ("test.yaml", "arr: [1, 2]"),
+            ("test.json", "{\"arr\": [1, 2]}"),
+            ("test.conf", "arr = [1, 2]"),
+        ] {
+            let initial = document(source, path);
+            let start = source.find('[').unwrap();
+            let end = source.find(']').unwrap();
+            assert_eq!(
+                initial.adjacent_brace(1, end + 1),
+                Some((end, Some(start))),
+                "{path}"
+            );
+            let typed = source.replace("2]", "23]");
+            let projected = initial.projected_for_test(Arc::from(typed.as_str()));
+            assert!(projected.analysis().is_none());
+            assert_eq!(
+                projected.adjacent_brace(1, end + 2),
+                Some((end + 1, Some(start))),
+                "{path}"
+            );
+            let reverted = projected.projected_for_test(Arc::from(source));
+            assert_eq!(
+                reverted.adjacent_brace(1, end + 1),
+                Some((end, Some(start))),
+                "{path}"
+            );
+            let broken = reverted.projected_for_test(Arc::from(source.replace("2]", "2}")));
+            assert!(broken.adjacent_brace(1, start + 1).is_none());
+            let next_unknown =
+                broken.projected_for_test(Arc::from(broken.text.replace("2}", "23}")));
+            assert!(next_unknown.adjacent_brace(1, start + 1).is_none());
+        }
     }
 }

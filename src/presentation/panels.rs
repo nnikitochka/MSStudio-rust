@@ -454,6 +454,7 @@ pub(crate) struct DetailsModel {
 pub(crate) struct SyntaxStatus {
     pub format: SyntaxFormat,
     pub errors: usize,
+    pub pending: bool,
     pub limited: bool,
     pub unavailable: bool,
     pub first_error: Option<SyntaxErrorPosition>,
@@ -464,6 +465,7 @@ impl SyntaxStatus {
         let mut status = Self {
             format: analysis.format(),
             errors: 0,
+            pending: false,
             limited: false,
             unavailable: false,
             first_error,
@@ -480,6 +482,27 @@ impl SyntaxStatus {
             }
         }
         status
+    }
+
+    fn from_document(document: &PreviewText) -> Option<Self> {
+        if let Some(analysis) = document.analysis() {
+            return Some(Self::from_analysis(analysis, document.first_error()));
+        }
+        let format = document.syntax_format()?;
+        let errors = document.highlight_analysis().map_or(0, |analysis| {
+            analysis
+                .display_diagnostics()
+                .filter(|error| error.kind.is_error())
+                .count()
+        });
+        Some(Self {
+            format,
+            errors,
+            pending: true,
+            limited: false,
+            unavailable: false,
+            first_error: None,
+        })
     }
 }
 
@@ -839,11 +862,7 @@ impl WorkbenchModel {
                     .workspace
                     .active_file()
                     .and_then(|id| state.workspace.document(id))
-                    .and_then(|document| {
-                        document.analysis().map(|analysis| {
-                            SyntaxStatus::from_analysis(analysis, document.first_error())
-                        })
-                    }),
+                    .and_then(|document| SyntaxStatus::from_document(&document)),
                 line_ending: match state
                     .workspace
                     .active_file()
@@ -1058,5 +1077,28 @@ fn collect_rows(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod syntax_status_projection_tests {
+    use super::*;
+
+    #[test]
+    fn status_keeps_proven_error_as_pending_not_an_authoritative_result() {
+        let source = "name = \"hello\"\nbad = 1\nbad = 2\n";
+        let document = PreviewText::for_path(source.to_owned(), std::path::Path::new("test.toml"));
+        let original = SyntaxStatus::from_document(&document).unwrap();
+        assert_eq!(original.errors, 1);
+        assert!(!original.pending && original.first_error.is_some());
+        let next = document.projected_for_test(Arc::from(source.replace("hello", "helloz")));
+        let projected = SyntaxStatus::from_document(&next).unwrap();
+        assert!(projected.pending && projected.first_error.is_none());
+        assert_eq!(projected.errors, 1);
+        let unsafe_revision =
+            next.projected_for_test(Arc::from(source.replace("bad = 2", "other = 2")));
+        let pending = SyntaxStatus::from_document(&unsafe_revision).unwrap();
+        assert!(pending.pending && pending.first_error.is_none());
+        assert_eq!(pending.errors, 0);
     }
 }
