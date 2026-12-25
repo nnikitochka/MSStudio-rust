@@ -222,20 +222,25 @@ struct PreviewMetadata {
     analysis: Option<AnalysisSnapshot>,
     first_error: Option<SyntaxErrorPosition>,
     syntax_format: Option<SyntaxFormat>,
+    markdown_file: bool,
+    markdown: Option<Arc<msstudio::markdown::Document>>,
 }
 
 impl PreviewMetadata {
     fn bytes(&self) -> usize {
-        match &self.analysis {
-            Some(
-                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
-            ) => {
-                snapshot.analysis.bytes()
-                    + std::mem::size_of_val(snapshot.links.as_ref())
-                    + snapshot.indent_guides.bytes()
+        let markdown = self.markdown.as_ref().map_or(0, |doc| doc.bytes());
+        markdown
+            + match &self.analysis {
+                Some(
+                    AnalysisSnapshot::Authoritative(snapshot)
+                    | AnalysisSnapshot::Projected(snapshot),
+                ) => {
+                    snapshot.analysis.bytes()
+                        + std::mem::size_of_val(snapshot.links.as_ref())
+                        + snapshot.indent_guides.bytes()
+                }
+                None => 0,
             }
-            None => 0,
-        }
     }
 }
 
@@ -315,6 +320,10 @@ impl PreviewText {
     }
 
     fn analyze(mut self, path: &std::path::Path) -> Self {
+        self.metadata.markdown_file = msstudio::markdown::is_markdown(path);
+        if self.metadata.markdown_file {
+            self.metadata.markdown = msstudio::markdown::Document::parse(&self.text).map(Arc::new);
+        }
         if let Some(analysis) = SyntaxAnalysis::for_path(&self.text, path) {
             // Координаты первой ошибки считаются на worker даже у длинной
             // строки, а не при каждом кадре строки состояния.
@@ -335,6 +344,18 @@ impl PreviewText {
             )));
         }
         self
+    }
+
+    pub(crate) fn is_markdown(&self) -> bool {
+        self.metadata.markdown_file
+    }
+
+    pub(crate) fn markdown(&self) -> Option<&msstudio::markdown::Document> {
+        self.metadata.markdown.as_deref()
+    }
+
+    pub(crate) fn markdown_key(&self) -> Option<std::sync::Weak<msstudio::markdown::Document>> {
+        self.metadata.markdown.as_ref().map(Arc::downgrade)
     }
 
     /// Диагностика доступна только от анализатора именно этого текста.

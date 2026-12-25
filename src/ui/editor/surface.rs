@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    caret, color,
+    caret, color, markdown,
     viewport::{CONTENT_TOP, VisualLine},
 };
 
@@ -34,6 +34,13 @@ use pointer::{Gesture, Hit, PointerHit, PointerKind};
 
 const MAX_PLATFORM_EVENTS: usize = 4096;
 
+#[derive(Clone, Copy)]
+struct TaskPress {
+    revision: msstudio::editor_engine::Revision,
+    at: usize,
+    expected: char,
+    position: Pos2,
+}
 #[derive(Clone)]
 struct Interaction {
     owner: Id,
@@ -42,6 +49,7 @@ struct Interaction {
     revision: msstudio::editor_engine::Revision,
     gesture: Gesture,
     text_drag: Option<text_drag::Drag>,
+    task_press: Option<TaskPress>,
     comment_link: comment_link::LinkGesture,
     vertical_goal: Option<vertical::Goal>,
     editable: bool,
@@ -89,6 +97,9 @@ impl Interaction {
             .as_ref()
             .is_some_and(|drag| drag.matches(document))
             || self.comment_link.held(document.revision)
+            || self
+                .task_press
+                .is_some_and(|p| p.revision == document.revision)
     }
 
     fn store(self, ctx: &Context) {
@@ -111,6 +122,7 @@ pub(in crate::ui) fn release_inactive(
         state.cancel_composition();
         state.gesture.cancel();
         state.text_drag = None;
+        state.task_press = None;
         state.comment_link.cancel();
         state.vertical_goal = None;
         state.owned_last_frame = false;
@@ -118,8 +130,17 @@ pub(in crate::ui) fn release_inactive(
     }
 }
 
+pub(super) fn release_inactive_in_context(ctx: &Context) {
+    ctx.data_mut(|data| release_inactive(data, None));
+}
+
 pub(in crate::ui) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, owner: Id) {
     super::find::release(data, owner);
+    markdown::release(data, owner);
+    data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
+        "editor-markdown-preview",
+        owner,
+    ));
     data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
         "editor-preview",
         owner,
@@ -379,6 +400,9 @@ pub(super) struct Surface<'a> {
     pointer: Vec<PointerHit>,
     primary_paste: Option<primary_paste::Paste>,
     fills: Vec<selection_rows::Fill>,
+    markdown: Option<markdown::View>,
+    task_toggle: Option<(usize, char)>,
+    markdown_geometry: Option<std::sync::Arc<std::sync::Mutex<markdown::Geometry>>>,
     caret_rect: Option<(Rect, f32)>,
     composition_row: Option<composition::Row>,
     projection: Option<composition_projection::Projection>,
@@ -432,6 +456,7 @@ impl<'a> Surface<'a> {
             revision: model.revision,
             gesture: Gesture::default(),
             text_drag: None,
+            task_press: None,
             comment_link: comment_link::LinkGesture::default(),
             vertical_goal: None,
             editable: active.editable,
@@ -465,6 +490,13 @@ impl<'a> Surface<'a> {
             state.vertical_goal = None;
             state.cancel_composition();
             state.editable = active.editable;
+        }
+        if state
+            .task_press
+            .is_some_and(|p| p.revision != model.revision)
+            || !active.editable
+        {
+            state.task_press = None;
         }
         state.gesture.reconcile(model.revision);
         state.comment_link.reconcile(model.revision);
@@ -514,6 +546,7 @@ impl<'a> Surface<'a> {
                         kind,
                         target: None,
                         selected_text: false,
+                        task: false,
                         drop_target: None,
                         link: None,
                     });
@@ -532,6 +565,7 @@ impl<'a> Surface<'a> {
                     kind: PointerKind::Auto,
                     target: None,
                     selected_text: false,
+                    task: false,
                     drop_target: None,
                     link: None,
                 });
@@ -546,6 +580,7 @@ impl<'a> Surface<'a> {
                     kind: PointerKind::Hover,
                     target: None,
                     selected_text: false,
+                    task: false,
                     drop_target: None,
                     link: None,
                 });
@@ -574,6 +609,9 @@ impl<'a> Surface<'a> {
             state.gesture.cancel();
             state.text_drag = None;
             state.comment_link.cancel();
+            if !enabled || overflow {
+                state.task_press = None;
+            }
         }
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
@@ -656,6 +694,9 @@ impl<'a> Surface<'a> {
             pointer,
             primary_paste,
             fills: Vec::new(),
+            markdown: None,
+            task_toggle: None,
+            markdown_geometry: None,
             caret_rect: None,
             composition_row: None,
             projection,
@@ -772,6 +813,136 @@ impl<'a> Surface<'a> {
         )
     }
 
+    pub(super) fn set_markdown(
+        &mut self,
+        view: Option<markdown::View>,
+        geometry: Option<std::sync::Arc<std::sync::Mutex<markdown::Geometry>>>,
+    ) {
+        self.markdown = view;
+        self.markdown_geometry = geometry;
+    }
+    fn content_height(&self) -> f32 {
+        f32::from(CONTENT_TOP)
+            + self.markdown_geometry.as_ref().map_or_else(
+                || self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT,
+                |g| g.lock().unwrap().total(),
+            )
+    }
+    pub(super) fn reveal_line_offset(
+        &self,
+        x: f32,
+        index: usize,
+        visual: &VisualLine,
+        old: Vec2,
+    ) -> Vec2 {
+        if let Some(geometry) = &self.markdown_geometry {
+            let mut g = geometry.lock().unwrap();
+            g.set(index, visual.height());
+            let local = visual.local_rect(self.state.caret);
+            let y = g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
+                - local.map_or(0., |r| r.height() * 0.5);
+            vec2(
+                ensure_visible(x, old.x, self.viewport_rect.width(), 8.),
+                ensure_visible(
+                    y,
+                    old.y,
+                    self.viewport_rect.height(),
+                    local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height()),
+                ),
+            )
+        } else {
+            self.reveal_offset(x, index, old)
+        }
+    }
+    pub(super) fn task_widget(
+        &mut self,
+        ui: &Ui,
+        visual: &VisualLine,
+        origin: Pos2,
+        row: &Response,
+    ) {
+        if !self.enabled || !self.active.editable || self.composing() {
+            return;
+        }
+        let Some((rect, at, ch)) = visual.task_rect(origin) else {
+            return;
+        };
+        let revision = self.active.editor_buffer.as_ref().unwrap().revision;
+        let rect = rect.intersect(ui.clip_rect());
+        let response = ui.interact(
+            rect,
+            self.state.owner.with(("markdown-task", revision, at)),
+            eframe::egui::Sense::click(),
+        );
+        if response.hovered() {
+            ui.ctx()
+                .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+        }
+        let owns = |r: &Response| {
+            r.is_pointer_button_down_on()
+                || r.clicked_by(PointerButton::Primary)
+                || r.drag_started_by(PointerButton::Primary)
+        };
+        let clean = ui.input(|input| {
+            input.modifiers.is_none()
+                && input.raw.events.iter().all(|event| {
+                    matches!(
+                        event,
+                        Event::PointerButton {
+                            button: PointerButton::Primary,
+                            ..
+                        } | Event::PointerMoved(_)
+                            | Event::MouseMoved(_)
+                            | Event::ModifiersChanged(_)
+                            | Event::Key { pressed: false, .. }
+                            | Event::WindowFocused(true)
+                    )
+                })
+        });
+        let distance = ui
+            .ctx()
+            .options(|options| options.input_options.max_click_dist);
+        for hit in &mut self.pointer {
+            if hit.kind == PointerKind::Press
+                && rect.contains(hit.pos)
+                && clean
+                && (owns(&response) || owns(row))
+            {
+                self.state.task_press = Some(TaskPress {
+                    revision,
+                    at,
+                    expected: ch,
+                    position: hit.pos,
+                });
+                hit.task = true;
+            } else if let Some(press) = self
+                .state
+                .task_press
+                .filter(|p| p.at == at && p.expected == ch && p.revision == revision)
+            {
+                match hit.kind {
+                    PointerKind::Move | PointerKind::Release => {
+                        hit.task = true;
+                        if !clean
+                            || press.position.distance(hit.pos) > distance
+                            || hit.kind == PointerKind::Release
+                        {
+                            self.state.task_press = None;
+                            if clean
+                                && hit.kind == PointerKind::Release
+                                && rect.contains(hit.pos)
+                                && press.position.distance(hit.pos) <= distance
+                            {
+                                self.task_toggle = Some((at, ch));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub(super) fn collect_row_hits(
         &mut self,
         ui: &Ui,
@@ -811,6 +982,9 @@ impl<'a> Surface<'a> {
             };
             let text_area = row.rect.intersect(ui.clip_rect());
             for hit in &mut self.pointer {
+                if hit.task {
+                    continue;
+                }
                 if text_area.contains(hit.target_pos)
                     && (hit.kind != PointerKind::Press || owns_press(row))
                 {
@@ -830,15 +1004,28 @@ impl<'a> Surface<'a> {
                                 .editor_buffer
                                 .as_ref()
                                 .expect("virtual document");
-                            hit.selected_text = selection_rows::bounds(
-                                &self.active.document,
-                                &chosen.primary.range(),
-                                visual,
-                                (origin, row.rect),
-                                index,
-                                cell_width,
-                            )
-                            .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos));
+                            hit.selected_text = if visual.is_markdown() {
+                                selection_rows::mapped_bounds(
+                                    &self.active.document,
+                                    &chosen.primary.range(),
+                                    visual,
+                                    origin,
+                                    index,
+                                    cell_width,
+                                )
+                                .iter()
+                                .any(|r| r.intersect(text_area).contains(hit.pos))
+                            } else {
+                                selection_rows::bounds(
+                                    &self.active.document,
+                                    &chosen.primary.range(),
+                                    visual,
+                                    (origin, row.rect),
+                                    index,
+                                    cell_width,
+                                )
+                                .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos))
+                            };
                         } else {
                             hit.record_drop(
                                 &target,
@@ -850,6 +1037,7 @@ impl<'a> Surface<'a> {
                         }
                     }
                     if links_current
+                        && !visual.is_markdown()
                         && matches!(hit.kind, PointerKind::Press | PointerKind::Release)
                     {
                         hit.link = super::links::hit(
@@ -967,6 +1155,24 @@ impl<'a> Surface<'a> {
             .expect("virtual document")
             .primary
             .range();
+        if visual.is_markdown() {
+            let color = color(if self.focused {
+                crate::theme::ISLAND_DARK.editor.selection
+            } else {
+                crate::theme::ISLAND_DARK.editor.inactive_selection
+            });
+            for r in selection_rows::mapped_bounds(
+                &self.active.document,
+                &selected,
+                visual,
+                geometry.0,
+                index,
+                cell_width,
+            ) {
+                ui.painter().rect_filled(r, 2., color);
+            }
+            return;
+        }
         if let Some(fill) = selection_rows::Fill::reserve(
             ui,
             &self.active.document,
@@ -1017,8 +1223,7 @@ impl<'a> Surface<'a> {
                 .scroll
                 .unwrap_or_default()
                 .map(|offset| offset as f32);
-            let height = f32::from(CONTENT_TOP)
-                + self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT;
+            let height = self.content_height();
             text_drag::auto_scroll(ui, self.viewport_rect, vec2(x, y), height);
             return;
         }
@@ -1031,10 +1236,7 @@ impl<'a> Surface<'a> {
             pos.y - self.viewport_rect.bottom()
         };
         let old = self.active.scroll.map_or(0., |[_, y]| y as f32);
-        let max = (self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT
-            + f32::from(CONTENT_TOP)
-            - self.viewport_rect.height())
-        .max(0.);
+        let max = (self.content_height() - self.viewport_rect.height()).max(0.);
         if overflow < 0. && old <= 0. || overflow > 0. && old >= max - 1. {
             return;
         }
@@ -1052,11 +1254,16 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn set_caret_rect(&mut self, visual: &VisualLine, origin: Pos2, row: Rect) {
-        self.caret_rect = visual.local_x(self.state.caret).map(|local_x| {
+        self.caret_rect = visual.local_rect(self.state.caret).map(|local| {
+            let (y, height) = if visual.is_markdown() {
+                (origin.y + local.top(), local.height().max(13.))
+            } else {
+                (row.top(), metrics::EDITOR_LINE_HEIGHT)
+            };
             (
                 Rect::from_min_size(
-                    pos2(origin.x + local_x, row.top()),
-                    vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+                    pos2(origin.x + local.left(), y),
+                    vec2(metrics::EDITOR_CARET_WIDTH, height),
                 ),
                 origin.x,
             )
@@ -1068,6 +1275,27 @@ impl<'a> Surface<'a> {
         ui: &Ui,
         palette: &EditorPalette,
     ) -> Option<Result<EditorBatch, Label>> {
+        if let Some((at, expected)) = self.task_toggle {
+            self.state.task_press = None;
+            self.state.gesture.cancel();
+            self.state.editing_focus = true;
+            self.state.owned_last_frame = true;
+            ui.memory_mut(|m| m.request_focus(self.state.owner));
+            self.state.text_drag = None;
+            self.state.vertical_goal = None;
+            self.state.skip_reveal = true;
+            self.state.store(ui.ctx());
+            return Some(Ok(EditorBatch {
+                id: self.active.id,
+                epoch: self.active.epoch,
+                generation: self.active.generation,
+                revision: self.active.editor_buffer.as_ref().unwrap().revision,
+                commands: vec![EditorInput::ToggleMarkdownTask { at, expected }],
+            }));
+        }
+        if !self.enabled || ui.input(|input| !input.pointer.primary_down()) {
+            self.state.task_press = None;
+        }
         let mut focused = self.focused;
         let mut interrupt_ime = self.interrupt_previous;
         let mut commands = Vec::new();
@@ -1167,6 +1395,8 @@ impl<'a> Surface<'a> {
                         height,
                         self.state.vertical_goal,
                         palette,
+                        self.markdown,
+                        self.markdown_geometry.as_deref(),
                     )
                 })
                 .flatten();
@@ -1197,6 +1427,16 @@ impl<'a> Surface<'a> {
                             modifiers,
                             ..
                         } => {
+                            if self
+                                .pointer
+                                .iter()
+                                .any(|h| h.pos == *pos && h.kind == PointerKind::Press && h.task)
+                            {
+                                focused = true;
+                                interrupt_ime |= self.state.cancel_composition();
+                                self.state.gesture.cancel();
+                                return true;
+                            }
                             let target = hit(*pos, PointerKind::Press);
                             let was_focused = focused;
                             focused = target.is_some();
@@ -1369,7 +1609,10 @@ impl<'a> Surface<'a> {
                                 if let Some(motion) = vertical::Motion::from_event(event, height) {
                                     let exact = plan.as_ref().filter(|plan| plan.motion == motion);
                                     self.state.vertical_goal = exact.map(|plan| plan.goal);
-                                    Some(motion.command(exact.map(|plan| plan.exact)))
+                                    Some(exact.map_or_else(
+                                        || motion.command(None),
+                                        |plan| plan.command(),
+                                    ))
                                 } else if let Some(rows) = vertical::scroll_rows(event, os) {
                                     Some(EditorInput::ScrollRows(rows))
                                 } else {
@@ -3113,6 +3356,7 @@ mod tests {
                 kind: PointerKind::Release,
                 target: None,
                 selected_text: false,
+                task: false,
                 drop_target: None,
                 link: None,
             });
@@ -3122,6 +3366,7 @@ mod tests {
                 kind: PointerKind::Release,
                 target: None,
                 selected_text: false,
+                task: false,
                 drop_target: None,
                 link: None,
             });

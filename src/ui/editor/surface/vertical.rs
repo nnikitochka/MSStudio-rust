@@ -94,15 +94,27 @@ pub(super) struct Plan {
     pub motion: Motion,
     pub exact: (Selection, usize),
     pub goal: Goal,
+    logical_rows: i32,
+    visual_page: bool,
 }
 
 impl Plan {
+    pub fn command(&self) -> EditorInput {
+        EditorInput::MoveVertical {
+            rows: self.logical_rows,
+            page_scroll: self.motion.page_scroll && !self.visual_page,
+            extend: self.motion.extend,
+            exact: Some(self.exact),
+        }
+    }
     pub(super) fn build(
         ui: &Ui,
         active: &EditorDocument,
         height: f32,
         goal: Option<Goal>,
         palette: &EditorPalette,
+        markdown: Option<super::super::markdown::View>,
+        geometry: Option<&std::sync::Mutex<super::super::markdown::Geometry>>,
     ) -> Option<Self> {
         let motion = ui.input(|input| {
             let mut found = None;
@@ -132,25 +144,88 @@ impl Plan {
         let model = active.editor_buffer.as_ref()?;
         let source = model.primary;
         let doc = &active.document;
-        let row = doc.line_index(source.head);
+        let source_row = doc.line_index(source.head);
+        let layout = |row| {
+            markdown.map_or_else(
+                || VisualLine::layout(ui.painter(), doc, row, None, palette, false),
+                |v| v.layout(ui.painter(), doc, row, palette),
+            )
+        };
+        let source_visual = layout(source_row);
+        let row = source_row;
         let x = if let Some(goal) =
             goal.filter(|goal| goal.revision == model.revision && goal.expected == source)
         {
             goal.x
         } else {
-            let visual = VisualLine::layout(ui.painter(), doc, row, None, palette, false);
-            visual.local_x(source.head)?
+            source_visual.local_x(source.head)? + source_visual.layout_inset()
         };
-        let row = row as i32 + motion.rows;
+        let mut target_visual_row = None;
+        let mut row = row as i32 + motion.rows;
+        if markdown.is_some() && !motion.page_scroll {
+            let caret = source_visual.local_rect(source.head)?;
+            let sub = source_visual
+                .galley
+                .rows
+                .iter()
+                .position(|r| r.rect().y_range().contains(caret.center().y))
+                .unwrap_or(0);
+            let next = sub as i32 + motion.rows;
+            if next >= 0 && next < source_visual.galley.rows.len() as i32 {
+                row = source_row as i32;
+                target_visual_row = Some(next as usize);
+            } else if motion.rows < 0 {
+                target_visual_row = Some(usize::MAX);
+            } else {
+                target_visual_row = Some(0);
+            }
+        }
+        let page_y = if motion.page_scroll
+            && let Some(g) = geometry
+        {
+            let g = g.lock().unwrap();
+            let y = (g.top(source_row)
+                + source_visual.caret_y(source.head)
+                + height * motion.rows.signum() as f32)
+                .clamp(0., g.total());
+            row = g.row_at(y) as i32;
+            Some(y - g.top(row as usize))
+        } else {
+            None
+        };
         let destination = if let Ok(index) = usize::try_from(row)
             && index < doc.line_count()
         {
             // Одна целевая строка, даже если она сейчас за пределом viewport.
-            let visual = VisualLine::layout(ui.painter(), doc, index, None, palette, false);
+            let visual = layout(index);
             let origin = pos2(0., 0.);
-            let point = pos2(x, visual.galley.size().y / 2.);
+            let y = target_visual_row
+                .and_then(|i| {
+                    visual
+                        .galley
+                        .rows
+                        .get(i.min(visual.galley.rows.len().saturating_sub(1)))
+                })
+                .map_or(visual.galley.size().y / 2., |r| r.rect().center().y);
+            let y = page_y.map_or(y, |y| {
+                (y - (visual.height() - visual.galley.size().y) * 0.5)
+                    .clamp(0., visual.galley.size().y)
+            });
+            let point = pos2(x - visual.layout_inset(), y);
             let byte = visual.hit(point, origin).0;
-            nearest_grapheme(doc, &visual, origin, point, index, byte)
+            let dest = nearest_grapheme(doc, &visual, origin, point, index, byte);
+            // At a soft-wrap boundary the canonical affinity is the next
+            // visual row. Up from that boundary must not get stuck at its
+            // own byte when the prior row ends at the same position.
+            if markdown.is_some() && dest == source.head && motion.rows < 0 && source_row == index {
+                use unicode_segmentation::UnicodeSegmentation;
+                doc.text[doc.line_range(index).start..dest]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(dest, |(at, _)| doc.line_range(index).start + at)
+            } else {
+                dest
+            }
         } else if row < 0 {
             0
         } else {
@@ -158,6 +233,8 @@ impl Plan {
         };
         Some(Self {
             motion,
+            logical_rows: row - source_row as i32,
+            visual_page: page_y.is_some(),
             exact: (source, destination),
             goal: Goal {
                 revision: model.revision,

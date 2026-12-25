@@ -46,6 +46,30 @@ pub(super) fn bounds(
     (left < right).then(|| row.with_min_x(origin.x + left).with_max_x(origin.x + right))
 }
 
+pub(super) fn mapped_bounds(
+    document: &PreviewText,
+    selected: &Range<usize>,
+    visual: &VisualLine,
+    origin: Pos2,
+    index: usize,
+    cell_width: f32,
+) -> Vec<Rect> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let range = visual.range();
+    let start = selected.start.max(range.start);
+    let end = selected.end.min(range.end);
+    if start > end {
+        return Vec::new();
+    }
+    let newline = range.end == document.line_range(index).end
+        && selected.start <= end
+        && selected.end > end
+        && index + 1 < document.line_count();
+    visual.range_rects(start..end, origin, if newline { cell_width } else { 0. })
+}
+
 impl Fill {
     pub(super) fn reserve(
         ui: &Ui,

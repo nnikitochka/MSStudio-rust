@@ -1,6 +1,7 @@
 //! Presentation tokens. Changing the palette doesn't change layout or workspace state.
 
 pub(crate) struct Palette {
+    pub markdown: MarkdownPalette,
     pub window: u32,
     pub island: u32,
     pub alternate: u32,
@@ -103,6 +104,15 @@ pub(crate) struct EditorPalette {
 }
 
 pub(crate) const ISLAND_DARK: Palette = Palette {
+    markdown: MarkdownPalette {
+        text: 0xbcbec4,
+        syntax: 0x73767c,
+        link: 0x71a1fe,
+        code: 0x2b2d30,
+        quote: 0x3c506f,
+        highlight: 0x5a4a14,
+        divider: 0x60636a,
+    },
     window: 0x26282c,
     island: 0x191a1c,
     alternate: 0x212326,
@@ -323,4 +333,15 @@ pub(crate) mod metrics {
     pub const EDITOR_CARET_WIDTH: f32 = 2.;
     // IU-262: штатная каретка без Full line height — ascent 14 + descent 4.
     pub const EDITOR_CARET_HEIGHT: f32 = 18.;
+}
+/// Markdown reading colors from IDEA Islands Dark and MarkdownDarcula.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkdownPalette {
+    pub text: u32,
+    pub syntax: u32,
+    pub link: u32,
+    pub code: u32,
+    pub quote: u32,
+    pub highlight: u32,
+    pub divider: u32,
 }

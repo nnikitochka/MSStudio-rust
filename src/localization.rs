@@ -439,6 +439,8 @@ keys! {
     EditorDocumentLimit => "editor.autosave.document_limit",
     EditorInputInterrupted => "workspace.editor.input_interrupted",
     EditorRetry => "editor.autosave.retry",
+    MarkdownSource => "editor.markdown.source",
+    MarkdownLive => "editor.markdown.live",
     EditorFlushTitle => "editor.autosave.flush_title",
     EditorFlushPending => "editor.autosave.flush_pending",
     EditorFlushBlocked => "editor.autosave.flush_blocked",

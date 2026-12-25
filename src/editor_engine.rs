@@ -31,7 +31,7 @@ static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 
 /// Привязка операции к одному открытию и снимку текста. Отмена создаёт
 /// новую ревизию, даже если исходные байты совпали.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Revision {
     document: u64,
     sequence: u64,

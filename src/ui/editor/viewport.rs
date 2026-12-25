@@ -13,7 +13,7 @@ use crate::{
     workspace::{PreviewText, TextSource},
 };
 
-use super::{color, document_layout, gutter, scroll, scroll::IslandScrollArea};
+use super::{color, document_layout, gutter, markdown, scroll, scroll::IslandScrollArea};
 
 /// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
 const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
@@ -111,6 +111,44 @@ impl Viewport {
         )
     }
 
+    pub(super) fn show_markdown(
+        &self,
+        parent: &Ui,
+        child: &mut Ui,
+        area: ScrollArea,
+        geometry: &std::sync::Mutex<markdown::Geometry>,
+        draw_rows: impl FnOnce(&mut Ui, Range<usize>),
+    ) -> ScrollAreaOutput<()> {
+        use eframe::egui::UiBuilder;
+        child.spacing_mut().item_spacing.y = 0.;
+        area.content_margin(Margin {
+            left: 0,
+            right: 0,
+            top: CONTENT_TOP,
+            bottom: 0,
+        })
+        .show_island_viewport(child, |ui, visible| {
+            self.gutter.forward_wheel(parent, ui);
+            let (first, last, top, total) = {
+                let g = geometry.lock().unwrap();
+                let first = g.row_at(visible.top());
+                let last = (first + (visible.height() / 16.).ceil() as usize + 3).min(g.count());
+                (first, last, g.top(first), g.total())
+            };
+            let base = ui.max_rect();
+            let rect = base
+                .with_min_y(base.top() + top)
+                .with_max_y(base.top() + total);
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |content| {
+                content.skip_ahead_auto_ids(first);
+                content.set_min_width(self.gutter.content().width());
+                draw_rows(content, first..last);
+            });
+            let total = geometry.lock().unwrap().total();
+            ui.set_min_height(total);
+        })
+    }
+
     pub(super) fn reveal_offset(&self, line: usize, visual_x: f32, line_count: usize) -> Vec2 {
         let rect = self.gutter.content();
         // ScrollArea ограничивает offset только после раскладки. У конца файла
@@ -135,11 +173,20 @@ fn text_inset() -> f32 {
 
 /// Раскладка одной логической строки или окна внутри неё. Галлея —
 /// визуализация, но все адреса в API остаются байтами исходного документа.
+#[derive(Clone)]
 pub(super) struct VisualLine {
     pub(super) galley: Arc<Galley>,
     offset: usize,
     first_column: usize,
     clipped_right: bool,
+    markdown: Option<(
+        Arc<markdown::SourceMap>,
+        msstudio::markdown::Block,
+        f32,
+        f32,
+    )>,
+    task: Option<(usize, char, usize)>,
+    table: Option<Arc<markdown::TableVisual>>,
 }
 
 impl VisualLine {
@@ -172,17 +219,79 @@ impl VisualLine {
             (first_column, source, clipped_right, byte)
         };
         let offset = range.start + byte;
-        let galley = painter.layout_job(document_layout(document, source, offset, palette, demo));
+        let job = if first_column == 0
+            && !clipped_right
+            && let Some((_, spans)) = document
+                .markdown()
+                .and_then(|md| md.line(document.line_index(offset)))
+        {
+            markdown::source_job(source, spans, palette)
+        } else {
+            document_layout(document, source, offset, palette, demo)
+        };
+        let galley = painter.layout_job(job);
         Self {
             galley,
             offset,
             first_column,
             clipped_right,
+            markdown: None,
+            task: None,
+            table: None,
         }
     }
 
+    pub(super) fn markdown(
+        galley: Arc<Galley>,
+        map: markdown::SourceMap,
+        block: msstudio::markdown::Block,
+        height: f32,
+        inset: f32,
+        task: Option<(usize, char, usize)>,
+    ) -> Self {
+        Self {
+            offset: map.range().start,
+            galley,
+            first_column: 0,
+            clipped_right: false,
+            markdown: Some((Arc::new(map), block, height, inset)),
+            task,
+            table: None,
+        }
+    }
+
+    pub(super) fn with_table(mut self, table: markdown::TableVisual) -> Self {
+        self.table = Some(Arc::new(table));
+        self
+    }
+
+    pub(super) fn task_rect(&self, origin: Pos2) -> Option<(Rect, usize, char)> {
+        let (at, ch, start) = self.task?;
+        let (map, _, _, _) = self.markdown.as_ref()?;
+        let index = map.cursor(start)?;
+        let left = self.galley.pos_from_cursor(CCursor::new(index));
+        let right = self.galley.pos_from_cursor(CCursor::new(index + 1));
+        let rect = Rect::from_min_max(
+            origin + left.min.to_vec2(),
+            origin + vec2(right.left(), left.bottom()),
+        );
+        (rect.is_positive()).then_some((rect, at, ch))
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        self.markdown
+            .as_ref()
+            .map_or(metrics::EDITOR_LINE_HEIGHT, |(_, _, h, _)| *h)
+    }
+    pub(super) fn is_markdown(&self) -> bool {
+        self.markdown.is_some()
+    }
+
     pub(super) fn range(&self) -> Range<usize> {
-        self.offset..self.offset + self.galley.text().len()
+        self.markdown.as_ref().map_or_else(
+            || self.offset..self.offset + self.galley.text().len(),
+            |(m, _, _, _)| m.range(),
+        )
     }
 
     pub(super) fn first_fragment(&self) -> bool {
@@ -190,6 +299,9 @@ impl VisualLine {
     }
 
     fn inset(&self, cell_width: f32) -> f32 {
+        if let Some((_, _, _, inset)) = &self.markdown {
+            return *inset;
+        }
         text_inset()
             + if self.first_fragment() {
                 0.
@@ -199,7 +311,12 @@ impl VisualLine {
     }
 
     pub(super) fn width(&self, cell_width: f32) -> f32 {
-        self.inset(cell_width) + self.galley.size().x + END_PADDING
+        self.inset(cell_width)
+            + self
+                .table
+                .as_ref()
+                .map_or(self.galley.size().x, |t| t.width.max(self.galley.size().x))
+            + END_PADDING
     }
 
     pub(super) fn origin(&self, row: Rect, cell_width: f32) -> Pos2 {
@@ -209,26 +326,146 @@ impl VisualLine {
     /// Относительный X по реальным позициям глифов, не по средней ширине.
     /// Координаты вне окна (или внутри UTF-8 символа) не подменяют конец строки.
     pub(super) fn local_x(&self, byte: usize) -> Option<f32> {
-        let source = self.galley.text();
-        let byte = byte.checked_sub(self.offset)?;
-        if !source.is_char_boundary(byte) {
+        Some(self.local_rect(byte)?.left())
+    }
+
+    pub(super) fn local_rect(&self, byte: usize) -> Option<Rect> {
+        let index = if let Some((map, _, _, _)) = &self.markdown {
+            map.cursor(byte)?
+        } else {
+            let source = self.galley.text();
+            let at = byte.checked_sub(self.offset)?;
+            if !source.is_char_boundary(at) {
+                return None;
+            }
+            source[..at].chars().count()
+        };
+        let mut cursor = CCursor::new(index);
+        cursor.prefer_next_row = self.is_markdown();
+        Some(self.galley.pos_from_cursor(cursor))
+    }
+
+    pub(super) fn layout_inset(&self) -> f32 {
+        self.markdown.as_ref().map_or(0., |(_, _, _, inset)| *inset)
+    }
+    pub(super) fn caret_y(&self, byte: usize) -> f32 {
+        (self.height() - self.galley.size().y) * 0.5
+            + self.local_rect(byte).map_or(0., |r| r.center().y)
+    }
+
+    pub(super) fn glyph_byte(&self, pointer: Pos2, origin: Pos2) -> Option<usize> {
+        let (map, _, _, _) = self.markdown.as_ref()?;
+        if self
+            .table
+            .as_ref()
+            .is_some_and(|t| t.padding_hit(pointer.x - origin.x).is_some())
+        {
             return None;
         }
-        let cursor = CCursor::new(source[..byte].chars().count());
-        Some(self.galley.pos_from_cursor(cursor).left())
+        let cursor = self.galley.cursor_from_pos(pointer - origin);
+        let idx = cursor.index.0;
+        let edge = self.galley.pos_from_cursor(cursor);
+        map.glyph_at(if pointer.x < origin.x + edge.left() {
+            idx.saturating_sub(1)
+        } else {
+            idx
+        })
+    }
+
+    /// Range rectangles in each shaped row. Used by find and selection so
+    /// wrapping and concealed syntax never borrow raw-source Galley indices.
+    pub(super) fn range_rects(
+        &self,
+        selected: Range<usize>,
+        origin: Pos2,
+        newline: f32,
+    ) -> Vec<Rect> {
+        let Some((map, _, _, _)) = &self.markdown else {
+            return Vec::new();
+        };
+        let Some(start) = map.cursor(selected.start) else {
+            return Vec::new();
+        };
+        let Some(end) = map.cursor(selected.end) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        let mut at = 0;
+        for (i, row) in self.galley.rows.iter().enumerate() {
+            let count = row.char_count_excluding_newline().0;
+            let left = start.max(at);
+            let right = end.min(at + count);
+            let tail = if i + 1 == self.galley.rows.len() {
+                newline
+            } else {
+                0.
+            };
+            if left < right || (left == right && right == at + count && end >= right && tail > 0.) {
+                let x1 = row.pos.x + row.x_offset(eframe::egui::epaint::text::CharIndex(left - at));
+                let x2 = row.pos.x
+                    + row.x_offset(eframe::egui::epaint::text::CharIndex(right - at))
+                    + tail;
+                result.push(Rect::from_min_max(
+                    origin + vec2(x1, row.pos.y),
+                    origin + vec2(x2, row.pos.y + row.height()),
+                ));
+            }
+            at += count;
+        }
+        result
+    }
+
+    pub(super) fn decorate(&self, painter: &Painter, row: Rect) {
+        if let Some(table) = &self.table {
+            table.paint(painter, row, self.layout_inset());
+            return;
+        }
+        if let Some((_, block, _, _)) = &self.markdown
+            && (*block != msstudio::markdown::Block::Rule || self.galley.text().trim().is_empty())
+        {
+            markdown::decorate(painter, *block, row);
+        }
     }
 
     /// Координата для прежнего 1-based caret представления в Workspace.
     pub(super) fn caret_x(&self, column: usize, cell_width: f32) -> Option<f32> {
         let index = column.checked_sub(self.first_column + 1)?;
-        byte_at_index(self.galley.text(), index)?;
-        Some(self.inset(cell_width) + self.galley.pos_from_cursor(CCursor::new(index)).left())
+        let index = if let Some((map, _, _, _)) = &self.markdown {
+            map.column_cursor(index)?
+        } else {
+            byte_at_index(self.galley.text(), index)?;
+            index
+        };
+        let mut cursor = CCursor::new(index);
+        cursor.prefer_next_row = self.is_markdown();
+        Some(self.inset(cell_width) + self.galley.pos_from_cursor(cursor).left())
     }
 
     /// Ближайшая вставочная позиция в показанном фрагменте. За краем
     /// возвращается граница *окна*, не скрытый конец логической строки.
     /// Результат: абсолютный байт и 1-based колонка старого Workspace.
     pub(super) fn hit(&self, pointer: Pos2, origin: Pos2) -> (usize, usize) {
+        if let Some((map, _, _, _)) = &self.markdown {
+            if let Some(at) = self
+                .table
+                .as_ref()
+                .and_then(|t| t.padding_hit(pointer.x - origin.x))
+                && let Some(hit) = map.boundary(at)
+            {
+                return hit;
+            }
+            let mapped = map.source_at(self.galley.cursor_from_pos(pointer - origin).index.0);
+            if let Some(cell) = self
+                .table
+                .as_ref()
+                .and_then(|t| t.cell_range(pointer.x - origin.x))
+            {
+                return map
+                    .boundary(mapped.0.clamp(cell.start, cell.end))
+                    .unwrap_or(mapped);
+            }
+            return mapped;
+        }
         let source = self.galley.text();
         let index = if source.is_empty() || pointer.x < origin.x {
             0
@@ -265,6 +502,9 @@ impl VisualLine {
             ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
         }
         painter.galley(origin, self.galley.clone(), color(palette.text));
+        if let Some((rect, _, ch)) = self.task_rect(origin) {
+            markdown::paint_task(painter, rect, ch);
+        }
     }
 }
 
