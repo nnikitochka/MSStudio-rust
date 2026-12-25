@@ -213,9 +213,10 @@ impl Presentation {
         let MoveState::Confirming(pending) = &self.projects.movement else {
             return None;
         };
+        let request = pending.prepared.request();
         Some(MoveDialogModel {
-            source: display_path(pending.prepared.source()),
-            destination: display_path(pending.prepared.destination()),
+            source: display_path(request.source.relative_path()),
+            destination: display_path(request.destination.relative_path()),
             confirm: Action::ResolveMove(MoveDecision::Move),
             cancel: Action::ResolveMove(MoveDecision::Cancel),
         })

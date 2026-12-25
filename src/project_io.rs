@@ -3811,11 +3811,8 @@ mod tests {
         assert!(state.import_target_current(&target));
         complete(&mut state, &repo, effect);
         let dialog = state.move_dialog_model().unwrap();
-        assert_eq!(dialog.source, game.join("same.txt").to_str().unwrap());
-        assert_eq!(
-            dialog.destination,
-            game.join("dest/same.txt").to_str().unwrap()
-        );
+        assert_eq!(dialog.source, "same.txt");
+        assert_eq!(dialog.destination, "dest/same.txt");
         assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
         assert!(game.join("same.txt").exists() && !game.join("dest/same.txt").exists());
 
