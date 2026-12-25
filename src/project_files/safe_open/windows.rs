@@ -256,6 +256,7 @@ impl PinnedDir {
             let parent = Self {
                 path: self.path.parent().ok_or_else(invalid)?.to_owned(),
                 ancestors: self.ancestors[..self.ancestors.len() - 1].to_vec(),
+                share: self.share,
             };
             parent.open_relative(
                 self.path.file_name().ok_or_else(invalid)?,
@@ -398,7 +399,7 @@ impl FileOptions {
             read: false,
             write: false,
             create_new: false,
-            share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, /* FILE_SHARE_DELETE */
+            share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         }
     }
     pub(crate) fn read(&mut self, value: bool) -> &mut Self {

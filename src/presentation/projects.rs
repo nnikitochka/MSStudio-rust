@@ -598,7 +598,7 @@ impl Presentation {
                 Some(absolute.as_os_str())
             }
         };
-        let Some(path) = path.and_then(std::ffi::OsStr::to_str) else {
+        let Some(path) = path.and_then(path_display::path_text) else {
             self.projects.notice = Some(Key::ProjectPathNotUnicode);
             return Effect::Changed;
         };

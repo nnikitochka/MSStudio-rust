@@ -1,6 +1,6 @@
 //! Только чтение прямых обычных файлов logs/. Точный снимок и ограниченные страницы.
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -12,6 +12,9 @@ use std::{
 
 use super::{ProjectError, ProjectId, ProjectRepository, RootBinding, artifact_stamp::FileStamp};
 use crate::project_files::safe_open;
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use std::fs;
 
 mod search;
 mod watch;

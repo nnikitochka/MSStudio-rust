@@ -59,6 +59,17 @@ pub(crate) fn read_lock(
     lock_name: &str,
     file_name: &str,
 ) -> io::Result<Option<File>> {
+    // Windows возвращает PATH_NOT_FOUND и для попытки открыть дочернее
+    // имя обычного файла. Не считать повреждённое хранилище пустым.
+    #[cfg(windows)]
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if !meta.is_dir() || safe_open::is_indirect(&meta) => {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let lock = match open_lock(directory, lock_name, false) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

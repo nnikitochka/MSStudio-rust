@@ -284,6 +284,7 @@ pub(in crate::ui) fn frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
     use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         presentation::{FileKind, FolderKind},
@@ -342,7 +343,7 @@ mod tests {
         assert_eq!(folder_at(&rows, root, egui::pos2(5., 70.)).unwrap().0, None);
         assert!(folder_at(&rows, root, egui::pos2(105., 40.)).is_none());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn gesture_requires_owned_press_threshold_and_exact_primary_release() {
         use crate::{

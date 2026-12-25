@@ -1218,7 +1218,7 @@ mod tests {
                     Some(ProjectMenuEntry::Submenu { enabled: false, .. })
                 ));
                 let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
-                    assert_eq!(resolve()?, expected);
+                    assert_eq!(resolve()?, expected.canonicalize().unwrap());
                     assert_eq!(actual, target);
                     match target {
                         ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::OpenedParent),
@@ -1315,7 +1315,7 @@ mod tests {
             panic!("imported file must support external open");
         };
         let result = execute_external_open(Ok(repo.clone()), request, |resolve, _| {
-            assert_eq!(resolve()?, expected);
+            assert_eq!(resolve()?, expected.canonicalize().unwrap());
             Ok(ExternalOpenOutcome::Opened)
         });
         state.complete_external_open(result);
@@ -4727,7 +4727,13 @@ mod tests {
         complete(&mut state, &repo, effect);
         let dialog = state.move_dialog_model().unwrap();
         assert_eq!(dialog.source, "same.txt");
-        assert_eq!(dialog.destination, "dest/same.txt");
+        assert_eq!(
+            dialog.destination,
+            std::path::Path::new("dest")
+                .join("same.txt")
+                .to_str()
+                .unwrap()
+        );
         assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
         assert!(game.join("same.txt").exists() && !game.join("dest/same.txt").exists());
 
@@ -4779,7 +4785,7 @@ mod tests {
                 moved,
                 crate::presentation::FilePathKind::Absolute
             )),
-            Effect::Clipboard(game.join("dest/same.txt").to_str().unwrap().into())
+            Effect::Clipboard(game.join("dest").join("same.txt").to_str().unwrap().into())
         );
         let load = state.request_active_deferred();
         complete(&mut state, &repo, load);
