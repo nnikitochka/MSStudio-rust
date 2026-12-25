@@ -466,25 +466,6 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let mut child = section(ui, "log-viewer", rect, Layout::top_down(Align::Min));
-        child.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            ui.label(self.localization.text(Key::LogsReadOnly));
-            ui.weak(self.localization.text(Key::LogsFindPageScope));
-            if let Some(page) = &model.page {
-                use msstudio::projects::LoggerProfileSource;
-                let key = match page.profile.source() {
-                    LoggerProfileSource::Log4j2 => Key::LogsPaletteLog4j,
-                    LoggerProfileSource::TerminalConsoleAppender => Key::LogsPaletteTerminal,
-                    LoggerProfileSource::Logback => Key::LogsPaletteLogback,
-                    LoggerProfileSource::JulFallback => Key::LogsPaletteJul,
-                    LoggerProfileSource::AppFallback => Key::LogsPaletteFallback,
-                };
-                let response = ui.weak(self.localization.text(key));
-                if let Some(source) = page.profile.source_jar() {
-                    response.on_hover_text(source.to_string_lossy().into_owned());
-                }
-            }
-        });
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
