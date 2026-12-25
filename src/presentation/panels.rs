@@ -805,7 +805,7 @@ impl WorkbenchModel {
                 maximize_action: Action::TogglePanelMaximized(PanelId::Terminal),
                 hide: Control::new(
                     Key::TerminalHide,
-                    Icon::X,
+                    Icon::HideToolWindow,
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),

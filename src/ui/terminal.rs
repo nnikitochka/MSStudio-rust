@@ -12,8 +12,8 @@ use eframe::egui::{
 use msstudio::{
     projects::{ProjectError, ProjectRepository},
     terminal::{
-        CellPosition, Directory, Failure, Flags, Input, Mode, RGB, Screen, Session, Shape, Size,
-        Status, TerminalPalette,
+        CellPosition, Directory, Failure, Flags, Input, Mode, RGB, Screen, Session, Sessions,
+        Shape, Size, Status, Tab, TabId,
     },
 };
 use raw_window_handle::RawDisplayHandle;
@@ -22,19 +22,34 @@ use std::{
     time::Duration,
 };
 mod input;
+mod tabs;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    NewTab,
+    Select(TabId),
+    Close(TabId),
+    Copy(TabId),
+    Paste(TabId),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Request {
-    Start,
-    Stop,
-    Copy,
-    Paste,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Close {
-    Session,
+    Session(TabId),
     Window,
 }
+
+pub(super) enum Poll {
+    None,
+    Hide,
+    CloseWindow,
+}
+
+struct TerminalTab {
+    session: Session,
+    notice: Cell<Option<Key>>,
+}
+
 #[derive(Clone, Copy)]
 struct Grid {
     rect: Rect,
@@ -72,7 +87,8 @@ struct MouseDrag {
 }
 #[derive(Default)]
 pub(super) struct Pane {
-    session: Option<Session>,
+    sessions: Sessions<TerminalTab>,
+    panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
     grid: Cell<Option<Grid>>,
     size: Cell<Size>,
@@ -89,82 +105,232 @@ impl Pane {
     pub fn display(&self, display: Option<RawDisplayHandle>) {
         self.display.set(display);
     }
-    pub fn live(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.status().live())
-    }
     pub fn has_session(&self) -> bool {
-        self.session.is_some()
+        !self.sessions.is_empty()
     }
+
+    fn session(&self) -> Option<&Session> {
+        self.sessions.active().map(|tab| &tab.value.session)
+    }
+
+    fn active_running(&self) -> bool {
+        self.session()
+            .is_some_and(|session| matches!(session.status(), Status::Running { .. }))
+    }
+
+    fn active_live(&self) -> bool {
+        self.session()
+            .is_some_and(|session| session.status().live())
+    }
+
+    pub fn requires_window_close(&self) -> bool {
+        self.closing_window
+            || self.confirm.is_some()
+            || self.sessions.tabs().iter().any(|tab| {
+                tab.retiring
+                    || tab.value.session.status().live()
+                    || !tab.value.session.worker_done()
+            })
+    }
+
     pub fn visible(&self, visible: bool) {
-        if let Some(session) = &self.session {
-            session.visible(visible);
+        self.panel_visible.set(visible);
+        let active = self.sessions.active_id();
+        for tab in self.sessions.tabs() {
+            tab.value
+                .session
+                .visible(visible && Some(tab.id) == active && !tab.retiring);
         }
     }
+
+    fn release_input(&mut self, ctx: &Context) {
+        // Release old TUI focus/captured mouse before the active id changes.
+        self.keyboard(ctx, false, true);
+        let mods = ctx.input(|i| i.modifiers);
+        self.keys.get_mut().reset(mods);
+        self.drag.set(None);
+        self.screen.get_mut().take();
+        self.grid.set(None);
+        self.request.set(None);
+        ctx.output_mut(|out| {
+            if let Some(ime) = &mut out.ime {
+                ime.should_interrupt_composition = true;
+            }
+        });
+    }
+
+    fn set_notice(&self, notice: Key) {
+        if let Some(tab) = self.sessions.active() {
+            tab.value.notice.set(Some(notice));
+        } else {
+            self.notice.set(Some(notice));
+        }
+    }
+
     pub fn start(
         &mut self,
         context: &Context,
         directory: Directory,
         repository: Result<ProjectRepository, ProjectError>,
         palette: &Palette,
-    ) {
-        if self.live() {
-            return;
+    ) -> bool {
+        if self.closing_window || self.confirm.is_some() {
+            return false;
         }
-        if let Some(session) = &mut self.session
-            && !session.finished()
-        {
-            return;
+        if !self.sessions.can_open() {
+            self.set_notice(Key::TerminalSessionLimit);
+            context.request_repaint();
+            return false;
         }
-        let colors = TerminalPalette::from_rgb(
-            palette.primary,
-            palette.island,
-            palette.selection,
-            palette.primary,
-        );
+        self.release_input(context);
         let wake = context.clone();
-        self.session = Some(Session::start(
-            directory,
-            repository,
-            self.size.get(),
-            colors,
-            move || wake.request_repaint(),
-        ));
-        *self.screen.get_mut() = None;
+        let size = self.size.get();
+        let colors = palette.terminal;
+        let created = self.sessions.open(|| TerminalTab {
+            session: Session::start(directory, repository, size, colors, move || {
+                wake.request_repaint()
+            }),
+            notice: Cell::new(None),
+        });
         self.notice.set(None);
-        self.request.set(None);
-        self.keys.get_mut().v_sent = false;
+        self.visible(true);
         context.request_repaint();
+        created.is_some()
     }
+
+    pub fn select_tab(&mut self, context: &Context, id: TabId) -> bool {
+        if self.sessions.get(id).is_none_or(|tab| tab.retiring)
+            || self.closing_window
+            || self.confirm.is_some()
+        {
+            return false;
+        }
+        if self.sessions.active_id() != Some(id) {
+            self.release_input(context);
+            self.sessions.select(id);
+            self.visible(self.panel_visible.get());
+            context.request_repaint();
+        }
+        true
+    }
+
+    pub fn changes_owner(&self) -> bool {
+        matches!(
+            self.request.get(),
+            Some(Request::NewTab | Request::Select(_) | Request::Close(_))
+        )
+    }
+
+    pub fn blocks_editor_input(&self) -> bool {
+        match self.request.get() {
+            Some(Request::NewTab | Request::Select(_)) => true,
+            Some(Request::Close(id)) => self
+                .sessions
+                .get(id)
+                .is_some_and(|tab| tab.value.session.status().live()),
+            _ => false,
+        }
+    }
+
     pub fn take_request(&self) -> Option<Request> {
         self.request.take()
     }
-    pub fn poll(&mut self) -> bool {
-        if let Some(session) = &mut self.session {
-            if session.take_overflow() {
-                self.notice.set(Some(Key::TerminalInputLimit));
+
+    pub fn poll(&mut self, ctx: &Context) -> Poll {
+        let removed = self.sessions.poll(|tab| {
+            if tab.session.take_overflow() {
+                tab.notice.set(Some(Key::TerminalInputLimit));
             }
-            if session.finished() && self.closing_window {
-                self.closing_window = false;
-                return true;
+            tab.session.finished()
+        });
+        if self.closing_window && self.sessions.is_empty() {
+            self.closing_window = false;
+            return Poll::CloseWindow;
+        }
+        if removed {
+            ctx.request_repaint();
+            if self.sessions.is_empty() {
+                return Poll::Hide;
             }
         }
-        false
+        // A worker can signal final status just before returning, so only
+        // explicit retirement needs a short repaint until JoinHandle is ready.
+        if self.sessions.retiring() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        Poll::None
     }
+
+    pub fn request_close(&mut self, id: TabId, ctx: &Context) {
+        if self.confirm.is_some() || self.closing_window {
+            return;
+        }
+        let Some(tab) = self.sessions.get(id).filter(|tab| !tab.retiring) else {
+            return;
+        };
+        if tab.value.session.status().live() {
+            self.confirm_close(Close::Session(id), ctx);
+        } else {
+            self.stop(Close::Session(id), ctx);
+        }
+    }
+
     pub fn confirm_close(&mut self, close: Close, ctx: &Context) {
-        if self.confirm.is_none() && !self.closing_window {
+        if self.confirm.is_some() || self.closing_window {
+            return;
+        }
+        // A naturally exited worker may still be returning. Wait without a
+        // needless confirmation in that case, but confirm any live process.
+        if close == Close::Window
+            && !self
+                .sessions
+                .tabs()
+                .iter()
+                .any(|tab| tab.value.session.status().live())
+        {
+            self.stop(close, ctx);
+        } else {
+            self.keyboard(ctx, false, true);
             self.confirm = Some(close);
             ctx.request_repaint();
         }
     }
-    pub fn stop(&mut self, close: Close) {
-        if let Some(session) = &self.session {
-            session.stop();
-            self.closing_window = close == Close::Window;
+
+    fn stop(&mut self, close: Close, ctx: &Context) {
+        match close {
+            Close::Session(id) => {
+                if self.sessions.get(id).is_none_or(|tab| tab.retiring) {
+                    return;
+                }
+                if self.sessions.active_id() == Some(id) {
+                    self.release_input(ctx);
+                }
+                self.sessions.get(id).unwrap().value.session.stop();
+                self.sessions.retire(id);
+            }
+            Close::Window => {
+                self.release_input(ctx);
+                for tab in self.sessions.tabs() {
+                    tab.value.session.stop();
+                }
+                self.sessions.retire_all();
+                self.closing_window = true;
+            }
         }
+        self.visible(self.panel_visible.get());
+        ctx.request_repaint();
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
+
     pub fn shutdown(&mut self) {
-        self.session.take();
+        // All owned children are signaled before dropping any. Normal close
+        // already waited asynchronously; teardown is only the existing fallback.
+        for tab in self.sessions.tabs() {
+            tab.value.session.stop();
+        }
+        self.sessions = Sessions::default();
     }
+
     pub fn modal(&mut self, ui: &mut Ui, localization: Localization) {
         if self.closing_window {
             egui::Modal::new(egui::Id::unique("terminal-closing")).show(ui.ctx(), |ui| {
@@ -177,11 +343,13 @@ impl Pane {
         };
         let response = egui::Modal::new(egui::Id::unique("terminal-close")).show(ui.ctx(), |ui| {
             ui.set_max_width(360.);
-            ui.label(localization.text(if close == Close::Window {
-                Key::TerminalConfirmWindow
-            } else {
-                Key::TerminalConfirm
-            }));
+            let prompt = match close {
+                Close::Window => localization.text(Key::TerminalConfirmWindow).to_owned(),
+                Close::Session(id) => localization
+                    .text(Key::TerminalConfirm)
+                    .replace("{tab}", &Self::tab_name(localization, id)),
+            };
+            ui.label(prompt);
             ui.add_space(12.);
             ui.horizontal(|ui| {
                 if ui.button(localization.text(Key::TerminalCancel)).clicked() {
@@ -189,7 +357,7 @@ impl Pane {
                 }
                 if ui.button(localization.text(Key::TerminalClose)).clicked() {
                     self.confirm = None;
-                    self.stop(close);
+                    self.stop(close, ui.ctx());
                 }
             });
         });
@@ -197,12 +365,20 @@ impl Pane {
             self.confirm = None;
         }
     }
-    fn status_text(&self, l: Localization) -> String {
-        match self.session.as_ref().map(Session::status) {
-            None => l.text(Key::TerminalIdle).into(),
-            Some(Status::Starting) => l.text(Key::TerminalStarting).into(),
-            Some(Status::Closing) => l.text(Key::TerminalClosing).into(),
-            Some(Status::Running { shell, directory }) => format!(
+
+    fn tab_name(l: Localization, id: TabId) -> String {
+        l.text(Key::TerminalTab)
+            .replace("{id}", &id.number().to_string())
+    }
+
+    fn tab_status(tab: &Tab<TerminalTab>, l: Localization) -> String {
+        if tab.retiring {
+            return l.text(Key::TerminalClosing).into();
+        }
+        match tab.value.session.status() {
+            Status::Starting => l.text(Key::TerminalStarting).into(),
+            Status::Closing => l.text(Key::TerminalClosing).into(),
+            Status::Running { shell, directory } => format!(
                 "{} · {}",
                 std::path::Path::new(shell.as_ref())
                     .file_name()
@@ -210,11 +386,11 @@ impl Pane {
                     .to_string_lossy(),
                 directory.display()
             ),
-            Some(Status::Exited(code)) => l.text(Key::TerminalExited).replace(
+            Status::Exited(code) => l.text(Key::TerminalExited).replace(
                 "{code}",
                 &code.map_or_else(|| "—".into(), |c| c.to_string()),
             ),
-            Some(Status::Failed(failure)) => l
+            Status::Failed(failure) => l
                 .text(match failure {
                     Failure::Directory => Key::TerminalDirectoryError,
                     Failure::Shell => Key::TerminalShellError,
@@ -226,46 +402,35 @@ impl Pane {
                 .into(),
         }
     }
-    pub fn header(&self, ui: &mut Ui, rect: Rect, localization: Localization, palette: &Palette) {
-        let controls = Rect::from_min_max(
-            pos2((rect.right() - 220.).max(rect.left()), rect.top() + 6.),
-            pos2(rect.right() - 64., rect.bottom() - 6.),
-        );
-        let key = if self.live() {
-            Key::TerminalClose
+
+    fn status_text(&self, l: Localization) -> String {
+        if let Some(tab) = self.sessions.active() {
+            tab.value
+                .notice
+                .get()
+                .map(|key| l.text(key).to_owned())
+                .unwrap_or_else(|| Self::tab_status(tab, l))
+        } else if self.sessions.retiring() {
+            l.text(Key::TerminalClosing).into()
         } else {
-            Key::TerminalStart
-        };
-        if controls.is_positive()
-            && ui
-                .put(controls, egui::Button::new(localization.text(key)))
-                .clicked()
-        {
-            self.request.set(Some(if self.live() {
-                Request::Stop
-            } else {
-                Request::Start
-            }));
-        }
-        let status = self
-            .notice
-            .get()
-            .map(|key| localization.text(key).to_owned())
-            .unwrap_or_else(|| self.status_text(localization));
-        let clip = rect
-            .with_min_x(rect.left() + 100.)
-            .with_max_x(controls.left() - 8.);
-        if clip.is_positive() {
-            let painter = ui.painter().with_clip_rect(clip);
-            painter.text(
-                clip.left_center(),
-                Align2::LEFT_CENTER,
-                status,
-                FontId::proportional(metrics::SMALL_SIZE),
-                color(palette.muted),
-            );
+            self.notice
+                .get()
+                .map(|key| l.text(key).to_owned())
+                .unwrap_or_else(|| l.text(Key::TerminalIdle).into())
         }
     }
+
+    pub fn header(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        active: bool,
+        localization: Localization,
+        palette: &Palette,
+    ) {
+        tabs::draw(self, ui, rect, active, localization, palette);
+    }
+
     pub fn draw(
         &self,
         ui: &mut Ui,
@@ -275,7 +440,7 @@ impl Pane {
         palette: &Palette,
         actions: &mut Vec<crate::presentation::Action>,
     ) {
-        let owner = model.input_owner;
+        let owner = model.input_owner && !self.changes_owner();
         let body = body.shrink(5.);
         if !body.is_positive() {
             self.grid.set(None);
@@ -312,7 +477,7 @@ impl Pane {
         self.grid.set(Some(grid));
         let response = ui.interact(
             body,
-            ui.make_persistent_id("terminal-screen"),
+            ui.make_persistent_id(("terminal-screen", self.sessions.active_id())),
             Sense::click_and_drag(),
         );
         if ui.is_enabled()
@@ -321,17 +486,17 @@ impl Pane {
         {
             actions.push(model.focus_action);
         }
-        let Some(session) = &self.session else {
+        let Some(session) = self.session() else {
             ui.painter().text(
                 body.left_top(),
                 Align2::LEFT_TOP,
-                localization.text(Key::TerminalIdle),
+                self.status_text(localization),
                 font,
                 color(palette.muted),
             );
             return;
         };
-        if ui.is_enabled() && self.live() {
+        if ui.is_enabled() && self.active_live() {
             session.resize(size);
         }
         let mut cache = self.screen.borrow_mut();
@@ -339,20 +504,54 @@ impl Pane {
             if let Some(screen) = session.screen(cache.is_none()) {
                 *cache = Some(screen);
             }
-            if session.dirty() && ui.is_enabled() && self.live() {
+            if session.dirty() && ui.is_enabled() && self.active_live() {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
         }
         let Some(screen) = cache.as_ref() else {
             return;
         };
+        // An inactive tab may have exited at its previous dimensions. Keep
+        // its exact screen/history navigable in the clipped view; no UI reflow
+        // and no resize RPC to an already stopped worker.
+        let grid = if !self.active_live() {
+            Grid {
+                rect: Rect::from_min_size(
+                    body.min,
+                    vec2(screen.columns as f32 * cell.x, screen.rows as f32 * cell.y),
+                )
+                .intersect(body),
+                cols: screen.columns,
+                rows: screen.rows,
+                cell,
+            }
+        } else {
+            grid
+        };
+        self.grid.set(Some(grid));
         let painter = ui.painter().with_clip_rect(body);
         painter.rect_filled(body, 0., rgb(screen.background));
         // Fixed terminal cells: background runs and same-style ASCII glyph runs.
         paint_screen(&painter, grid, screen, model.active);
+        // Failure before any terminal output is visible even in a narrow
+        // header filled with four tabs. Existing output stays intact.
+        if matches!(session.status(), Status::Failed(_))
+            && screen
+                .cells
+                .iter()
+                .all(|cell| cell.character == ' ' && cell.combining.is_empty())
+        {
+            let galley = painter.layout(
+                self.status_text(localization),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(palette.warning),
+                (body.width() - 12.).max(1.),
+            );
+            painter.galley(body.min + vec2(6., 6.), galley, color(palette.warning));
+        }
         if ui.is_enabled()
             && owner
-            && self.live()
+            && self.active_running()
             && ui.ctx().input(|i| i.focused)
             && !egui::Popup::is_any_open(ui.ctx())
             && let Some(cursor) = screen.cursor
@@ -383,15 +582,15 @@ impl Pane {
                 let galley = painter.layout_no_wrap(
                     keys.preedit.clone(),
                     FontId::monospace(metrics::BODY_SIZE),
-                    color(palette.primary),
+                    rgb(palette.terminal.foreground),
                 );
                 let rect = Rect::from_min_size(cursor_rect.min, galley.size());
                 painter.rect_filled(rect, 0., color(palette.alternate));
-                painter.galley(rect.min, galley, color(palette.primary));
+                painter.galley(rect.min, galley, rgb(palette.terminal.foreground));
                 painter.hline(
                     rect.x_range(),
                     rect.bottom() - 1.,
-                    Stroke::new(1., color(palette.primary)),
+                    Stroke::new(1., rgb(palette.terminal.foreground)),
                 );
             }
         }
@@ -418,14 +617,25 @@ impl Pane {
         {
             self.send(data);
         }
-        if ui.is_enabled() && owner && !screen.mode.intersects(Mode::MOUSE_MODE) {
+        if ui.is_enabled()
+            && owner
+            && (!self.active_running() || !screen.mode.intersects(Mode::MOUSE_MODE))
+        {
             response.context_menu(|ui| {
                 if ui.button(localization.text(Key::TerminalCopy)).clicked() {
-                    self.request.set(Some(Request::Copy));
+                    self.request
+                        .set(self.sessions.active_id().map(Request::Copy));
                     ui.close();
                 }
-                if ui.button(localization.text(Key::TerminalPaste)).clicked() {
-                    self.request.set(Some(Request::Paste));
+                if ui
+                    .add_enabled(
+                        self.active_running(),
+                        egui::Button::new(localization.text(Key::TerminalPaste)),
+                    )
+                    .clicked()
+                {
+                    self.request
+                        .set(self.sessions.active_id().map(Request::Paste));
                     ui.close();
                 }
             });
@@ -435,36 +645,42 @@ impl Pane {
         self.screen.borrow().as_ref().map_or(Mode::NONE, |s| s.mode)
     }
     fn send(&self, bytes: Vec<u8>) {
-        if let Some(s) = &self.session
+        if let Some(s) = self.session()
             && !s.input(Input::Bytes(bytes))
         {
-            self.notice.set(Some(Key::TerminalInputLimit));
+            self.set_notice(Key::TerminalInputLimit);
         }
     }
+    pub fn owns(&self, id: TabId) -> bool {
+        self.sessions.active_id() == Some(id)
+    }
     pub fn copy(&self, ctx: &Context) {
-        if let Some(session) = &self.session {
+        if let Some(session) = self.session() {
             match session.selection() {
                 msstudio::terminal::SelectionText::Text(text) => ctx.copy_text(text),
                 msstudio::terminal::SelectionText::Busy => {
-                    self.notice.set(Some(Key::TerminalSelectionBusy))
+                    self.set_notice(Key::TerminalSelectionBusy)
                 }
                 msstudio::terminal::SelectionText::TooLarge => {
-                    self.notice.set(Some(Key::TerminalInputLimit))
+                    self.set_notice(Key::TerminalInputLimit)
                 }
                 _ => {}
             }
         }
     }
     fn paste_text(&self, text: String) {
-        if let Some(s) = &self.session
+        if let Some(s) = self.session()
             && !s.input(Input::Paste(text))
         {
-            self.notice.set(Some(Key::TerminalInputLimit));
+            self.set_notice(Key::TerminalInputLimit);
         }
     }
     pub fn paste(&self) {
+        if !self.active_running() {
+            return;
+        }
         let Some(display) = self.display.get() else {
-            self.notice.set(Some(Key::TerminalNoPaste));
+            self.set_notice(Key::TerminalNoPaste);
             return;
         };
         let mut clipboard = self.clipboard.borrow_mut();
@@ -475,7 +691,7 @@ impl Pane {
         if let Some(text) = clipboard.get().filter(|s| !s.is_empty()) {
             self.paste_text(text);
         } else {
-            self.notice.set(Some(Key::TerminalNoPaste));
+            self.set_notice(Key::TerminalNoPaste);
         }
     }
     /// Call after normal panel actions/hit test were collected, before dispatch.
@@ -483,11 +699,11 @@ impl Pane {
     pub fn keyboard(&self, ctx: &Context, owner: bool, ambiguous: bool) {
         let mode = self.mode();
         let mut state = self.keys.borrow_mut();
-        let owned =
-            owner && ctx.input(|i| i.focused) && self.live() && !egui::Popup::is_any_open(ctx);
-        let report_focus = owned && mode.contains(Mode::FOCUS_IN_OUT);
+        let owned = owner && ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
+        let running = self.active_running();
+        let report_focus = owned && running && mode.contains(Mode::FOCUS_IN_OUT);
         if report_focus != state.focus_reported {
-            if mode.contains(Mode::FOCUS_IN_OUT) {
+            if running && mode.contains(Mode::FOCUS_IN_OUT) {
                 self.send(if report_focus {
                     b"\x1b[I".to_vec()
                 } else {
@@ -496,8 +712,9 @@ impl Pane {
             }
             state.focus_reported = report_focus;
         }
-        if !owned
-            && let Some(drag) = self.drag.take().filter(|d| d.report)
+        let release_drag = !owned || self.drag.get().is_some_and(|drag| drag.report && !running);
+        if release_drag
+            && let Some(drag) = self.drag.take().filter(|d| d.report && running)
             && let Some(button) = input::mouse(drag.button)
             && let Some(bytes) = input::report(
                 drag.mode,
@@ -518,25 +735,35 @@ impl Pane {
             return;
         }
         let intents = ctx.input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode));
+        if intents.contains(&Intent::NewTab) {
+            state.reset(ctx.input(|i| i.modifiers));
+            self.request.set(Some(Request::NewTab));
+            return;
+        }
         for intent in intents {
             match intent {
-                Intent::Bytes(bytes) => {
-                    if let Some(session) = &self.session {
+                Intent::Bytes(bytes) if running => {
+                    if let Some(session) = self.session() {
                         session.bottom();
                     }
                     self.send(bytes);
                 }
-                Intent::Text(text) => self.paste_text(text),
+                Intent::Text(text) if running => self.paste_text(text),
                 Intent::Copy => self.copy(ctx),
-                Intent::Paste => self.paste(),
+                Intent::Paste if running => self.paste(),
+                _ => {}
             }
         }
     }
     fn pointer(&self, ui: &mut Ui, response: &egui::Response, grid: Grid, screen: &Screen) {
-        let Some(session) = &self.session else {
+        let Some(session) = self.session() else {
             return;
         };
-        let mode = screen.mode;
+        let mode = if self.active_running() {
+            screen.mode
+        } else {
+            Mode::NONE
+        };
         let events = ui.input(|i| {
             i.events
                 .iter()
@@ -711,6 +938,7 @@ enum Intent {
     Text(String),
     Copy,
     Paste,
+    NewTab,
 }
 impl KeyState {
     fn reset(&mut self, mods: Modifiers) {
@@ -763,6 +991,15 @@ fn reduce_input(
             ..
         } => {
             state.observe(*modifiers, *pressed);
+            if *key == KeyboardKey::T
+                && ((modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd)
+                    || (modifiers.mac_cmd && !modifiers.alt && !modifiers.ctrl))
+            {
+                if *pressed && !*repeat {
+                    intents.push(Intent::NewTab);
+                }
+                return false;
+            }
             if modifiers.ctrl
                 && modifiers.shift
                 && !modifiers.alt
@@ -1017,6 +1254,76 @@ mod tests {
             modifiers,
         }
     }
+    #[test]
+    fn empty_or_ended_terminal_shortcut_and_local_selection_keep_owner() {
+        let ctx = Context::default();
+        let pane = Pane::default();
+        let shifted = Modifiers::CTRL | Modifiers::SHIFT;
+        let shortcut = || Event::Key {
+            key: KeyboardKey::T,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: shifted,
+        };
+        // No running PTY is required for the explicit New Tab chord.
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![shortcut()],
+                ..Default::default()
+            },
+            |ui| {
+                pane.keyboard(ui.ctx(), false, false);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(pane.take_request().is_none());
+        // A held key across a focus transfer is not a new shortcut.
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![release(KeyboardKey::T, Modifiers::NONE)],
+                ..Default::default()
+            },
+            |ui| pane.keyboard(ui.ctx(), false, false),
+        )
+        .drop_without_applying_deltas();
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![shortcut(), Event::Text("old text".into())],
+                ..Default::default()
+            },
+            |ui| {
+                pane.keyboard(ui.ctx(), true, false);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(pane.changes_owner());
+        assert!(pane.blocks_editor_input());
+        assert_eq!(pane.take_request(), Some(Request::NewTab));
+        // A local selection on ended output survives idle keyboard passes
+        // between native mouse press/move/release.
+        pane.drag.set(Some(MouseDrag {
+            button: PointerButton::Primary,
+            report: false,
+            mode: Mode::NONE,
+            last: CellPosition {
+                row: 0,
+                column: 0,
+                right_half: false,
+            },
+        }));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            pane.keyboard(ui.ctx(), true, false);
+        })
+        .drop_without_applying_deltas();
+        assert!(pane.drag.get().is_some());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            pane.keyboard(ui.ctx(), false, true);
+        })
+        .drop_without_applying_deltas();
+        assert!(pane.drag.get().is_none());
+    }
+
     #[test]
     fn literal_ctrl_v_never_injects_clipboard_and_event_order_is_preserved() {
         let mut state = KeyState::default();

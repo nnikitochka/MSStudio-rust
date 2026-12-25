@@ -371,13 +371,26 @@ impl Studio {
             if self.pending_edit_exit.is_some() || self.guard_action(context, action) {
                 continue;
             }
+            let was_visible = self.presentation.terminal_visible();
+            let was_focused = self.presentation.terminal_focus();
             let effect = self.presentation.dispatch(action);
             self.apply_effect(context, effect);
-            if matches!(
-                action,
-                Action::ActivatePanel(PanelId::Terminal) | Action::TogglePanel(PanelId::Terminal)
-            ) && self.presentation.terminal_visible()
+            let visible = self.presentation.terminal_visible();
+            let focused = self.presentation.terminal_focus();
+            if was_focused && !focused {
+                self.terminal.keyboard(context, false, true);
+            }
+            // Only explicit workbench actions can initiate a first session.
+            // Session restore/loading and painting never create a PTY.
+            if visible
                 && !self.terminal.has_session()
+                && (!was_visible
+                    || !was_focused && focused
+                    || matches!(
+                        action,
+                        Action::ActivatePanel(PanelId::Terminal)
+                            | Action::TogglePanel(PanelId::Terminal)
+                    ))
             {
                 self.start_terminal(context);
             }
@@ -385,16 +398,17 @@ impl Studio {
         self.terminal.visible(self.presentation.terminal_visible());
     }
 
-    fn start_terminal(&mut self, context: &Context) {
+    fn start_terminal(&mut self, context: &Context) -> bool {
         // Тесты render моделируют tool window, не запускают пользовательскую оболочку.
         if !cfg!(test) && !self.smoke && !self.empty_window {
-            self.terminal.start(
+            return self.terminal.start(
                 context,
                 self.presentation.terminal_directory(),
                 self.project_io.repository(),
                 self.palette,
             );
         }
+        false
     }
 
     fn poll_project(&mut self, context: &Context) {
@@ -737,6 +751,7 @@ impl Studio {
             let repaint = match edit {
                 Ok(input)
                     if main_menu_open
+                        || self.terminal.blocks_editor_input()
                         || editor::surface::loses_input_owner(
                             &actions,
                             input.id,
@@ -801,16 +816,43 @@ impl Studio {
                     | Action::SetTreeScroll(..)
             )
         });
-        self.terminal
-            .keyboard(ui.ctx(), terminal_owner, terminal_ambiguity);
-        if let Some(request) = self.terminal.take_request() {
+        self.terminal.keyboard(
+            ui.ctx(),
+            terminal_owner,
+            terminal_ambiguity || self.terminal.changes_owner(),
+        );
+        // A tab click can coexist with the pointer batch, but not a competing
+        // panel/window action. Keep the owner switch and the following input
+        // tied to an explicit, stable tab id.
+        let terminal_action_safe = actions.iter().all(|a| {
+            matches!(
+                a,
+                Action::FocusPanel(PanelId::Terminal)
+                    | Action::SetEditorScroll(..)
+                    | Action::SetTreeScroll(..)
+            )
+        });
+        if let Some(request) = self.terminal.take_request()
+            && terminal_action_safe
+            && self.presentation.terminal_visible()
+        {
             match request {
-                terminal::Request::Start => self.start_terminal(ui.ctx()),
-                terminal::Request::Copy => self.terminal.copy(ui.ctx()),
-                terminal::Request::Paste => self.terminal.paste(),
-                terminal::Request::Stop => self
-                    .terminal
-                    .confirm_close(terminal::Close::Session, ui.ctx()),
+                terminal::Request::NewTab => {
+                    if self.start_terminal(ui.ctx()) {
+                        actions.push(Action::FocusPanel(PanelId::Terminal));
+                    }
+                }
+                terminal::Request::Select(id) => {
+                    if self.terminal.select_tab(ui.ctx(), id) {
+                        actions.push(Action::FocusPanel(PanelId::Terminal));
+                    }
+                }
+                terminal::Request::Close(id) => self.terminal.request_close(id, ui.ctx()),
+                terminal::Request::Copy(id) if self.terminal.owns(id) => {
+                    self.terminal.copy(ui.ctx())
+                }
+                terminal::Request::Paste(id) if self.terminal.owns(id) => self.terminal.paste(),
+                _ => {}
             }
         }
         self.apply_actions(ui.ctx(), actions);
@@ -959,11 +1001,20 @@ fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
 
 impl eframe::App for Studio {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
-        if self.terminal.poll() {
-            let action = Action::Window(crate::presentation::WindowAction::Close);
-            if !self.guard_action(context, action) {
-                let effect = self.presentation.dispatch(action);
+        match self.terminal.poll(context) {
+            terminal::Poll::None => {}
+            terminal::Poll::Hide => {
+                let effect = self
+                    .presentation
+                    .dispatch(Action::HidePanel(PanelId::Terminal));
                 self.apply_effect(context, effect);
+            }
+            terminal::Poll::CloseWindow => {
+                let action = Action::Window(crate::presentation::WindowAction::Close);
+                if !self.guard_action(context, action) {
+                    let effect = self.presentation.dispatch(action);
+                    self.apply_effect(context, effect);
+                }
             }
         }
         self.terminal.visible(

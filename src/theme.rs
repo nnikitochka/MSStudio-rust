@@ -42,6 +42,7 @@ pub(crate) struct Palette {
     #[cfg(test)]
     pub language: u32,
     pub editor: EditorPalette,
+    pub terminal: msstudio::terminal::TerminalPalette,
     pub tree: TreePalette,
 }
 
@@ -108,6 +109,21 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     outline: 0x33353b,
     // ManyIslandsDark: ToolWindow.Header.borderColor и EditorTabs.underTabsBorderColor.
     header_divider: 0x26282c,
+    // Reworked IDEA terminal (BlockTerminalColors, inherited Darcula scheme).
+    terminal: msstudio::terminal::TerminalPalette::with_ansi(
+        0xbcbec4,
+        0x191a1c,
+        0x214283,
+        0xbcbec4,
+        [
+            0x000000, 0xf27481, 0x6bcc62, 0xe0ce70, 0x5594fa, 0xc092fa, 0x47ccbd, 0xced0d6,
+            0x4e5157, 0xff6b7a, 0x67ff59, 0xffec1a, 0x3399ff, 0xd970ff, 0x40ffe9, 0xffffff,
+        ],
+        [
+            0x1e1f22, 0xba3f4b, 0x288720, 0xa66900, 0x134ebf, 0x843ae0, 0x008576, 0xced0d6,
+            0x4e5157, 0xff475a, 0x48e539, 0xffbf00, 0x1aafff, 0xb459ff, 0x22e5cf, 0xffffff,
+        ],
+    ),
     primary: 0xd1d3d9,
     muted: 0x9fa2a8,
     secondary: 0x73767c,
@@ -300,6 +316,8 @@ pub(crate) mod metrics {
     pub const FIND_BUTTON_SIZE: f32 = 22.;
     pub const FIND_ICON_SIZE: f32 = 16.;
     pub const FIND_BUTTON_RADIUS: f32 = 4.;
+    pub const TERMINAL_CAPTION_WIDTH: f32 = 100.;
+    pub const TERMINAL_HEADER_TRAILING: f32 = 48.;
     pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.
     pub const EDITOR_CARET_WIDTH: f32 = 2.;

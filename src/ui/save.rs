@@ -27,11 +27,7 @@ impl Studio {
         {
             return true;
         }
-        if action == Action::Window(WindowAction::Close)
-            && (self.terminal.live()
-                || self.terminal.closing_window
-                || self.terminal.confirm.is_some())
-        {
+        if action == Action::Window(WindowAction::Close) && self.terminal.requires_window_close() {
             self.terminal
                 .confirm_close(super::terminal::Close::Window, context);
             return true;

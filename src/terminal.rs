@@ -21,6 +21,7 @@ use alacritty_terminal::{
 };
 
 mod screen;
+mod tabs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 pub use alacritty_terminal::{
@@ -28,6 +29,7 @@ pub use alacritty_terminal::{
     vte::ansi::{CursorShape as Shape, Rgb as RGB},
 };
 pub use screen::{CellView, CursorView, Screen, TerminalPalette};
+pub use tabs::{MAX_SESSIONS, Sessions, Tab, TabId};
 
 pub const HISTORY: usize = 3_000;
 pub const MAX_COLS: u16 = 300;
@@ -518,6 +520,11 @@ impl Session {
             (self.shared.mail.wake)();
             self.notify();
         }
+    }
+    pub fn worker_done(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
     }
     pub fn finished(&mut self) -> bool {
         if self

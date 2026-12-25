@@ -26,11 +26,17 @@ impl Studio {
                 focus: model.focus_action,
                 maximize: model.maximize_action,
                 active: model.active,
+                title_width: Some(metrics::TERMINAL_CAPTION_WIDTH),
             },
             actions,
         );
-        self.terminal
-            .header(&mut ui, heading, self.localization, self.palette);
+        self.terminal.header(
+            &mut ui,
+            heading,
+            model.active,
+            self.localization,
+            self.palette,
+        );
         header_divider(&ui, heading, self.palette);
         let body = rect.with_min_y(heading.bottom());
         self.terminal.draw(
@@ -62,6 +68,7 @@ impl Studio {
                 focus: model.focus_action,
                 maximize: model.maximize_action,
                 active: model.active,
+                title_width: None,
             },
             actions,
         );
@@ -118,7 +125,10 @@ impl Studio {
         pane_heading(&painter, rect, heading.title, self.palette);
         let middle = rect.top() + metrics::PANE_HEADER_HEIGHT * 0.5;
         let hide_rect = toolbar_cell(rect.right() - 34., middle).intersect(header);
-        let title_rect = header.with_max_x(hide_rect.left().max(header.left()));
+        let title_end = heading.title_width.map_or(hide_rect.left(), |width| {
+            (header.left() + width).min(hide_rect.left())
+        });
+        let title_rect = header.with_max_x(title_end.max(header.left()));
         if title_rect.is_positive() {
             let response = ui.interact(
                 title_rect,
@@ -166,4 +176,5 @@ struct Heading<'a> {
     focus: Action,
     maximize: Action,
     active: bool,
+    title_width: Option<f32>,
 }
