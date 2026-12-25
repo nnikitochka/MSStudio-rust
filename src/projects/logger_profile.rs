@@ -126,8 +126,8 @@ impl Palette {
             source,
             target: SeverityTarget::Level,
             styles: [
-                None,
-                None,
+                Some(SeverityStyle::ansi(8, false)),
+                Some(SeverityStyle::ansi(8, false)),
                 None,
                 Some(SeverityStyle::ansi(11, false)),
                 Some(SeverityStyle::ansi(9, true)),
@@ -195,7 +195,9 @@ impl LoggerProfile {
 
     /// Относительный путь подтверждённого источника в сборке (не имя из лога).
     pub fn source_jar(&self) -> Option<&Path> {
-        self.evidence.as_ref().map(source::Evidence::source_jar)
+        self.evidence
+            .as_ref()
+            .and_then(source::Evidence::source_jar)
     }
 
     pub fn style(&self, severity: Severity) -> Option<SeverityStyle> {
