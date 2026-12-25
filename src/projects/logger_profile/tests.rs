@@ -449,3 +449,88 @@ fn refuses_oversized_logger_configuration_and_unverified_alias() {
         );
     }
 }
+
+#[test]
+fn proven_throwable_scope_colors_only_recognized_following_java_stack() {
+    let palette = config::log4j_xml(PAPER_XML).unwrap();
+    assert!(palette.covers_throwable);
+    let profile = LoggerProfile {
+        palette,
+        evidence: None,
+    };
+    let lines = [
+        "[21:02:03] [Server thread/ERROR]: событие",
+        "java.lang.IllegalStateException: diagnostic",
+        "\tat com.example.Server.run(Server.java:12) ~[server.jar:?]",
+        "\tat java.base@21/java.lang.Thread.run(Thread.java:1)",
+        "Caused by: com.example.WorldError: diagnostic",
+        "\tSuppressed: java.io.IOException: detail",
+        "\t... 10 more",
+        "\t... 2 common frames omitted",
+        "ordinary multiline continuation mentioning ERROR",
+        "\tat com.example.Unrelated.run(File.java:20)",
+        "[21:02:04] [Worker-Main/INFO]: ERROR mentioned, not a severity",
+        "java.lang.IllegalStateException: not attached to colored event",
+        "[21:02:05 WARN]: actual warning",
+        "SomeException: warning diagnostic",
+        "\t  at home",
+        "\tat com.example.Unrelated.run(File.java:20)",
+        "[21:02:06] [Worker/FATAL]: actual fatal",
+        "\tat com.example.Server.run(Server.java:12)",
+        "[21:02:07 SEVERE]: actual severe",
+        "\t... 1 more",
+        "[21:02:08] [Worker/error]: case insensitive header",
+        "Caused by: java.lang.Exception",
+        "[21:02:09] [Worker/INFO]: next event",
+        "\tat com.example.Unrelated.run(File.java:20)",
+    ];
+    let text = lines.join("\r\n");
+    let hits: Vec<_> = profile
+        .paint_ranges(&text)
+        .map(|(range, style)| (&text[range], style))
+        .collect();
+    let red = SeverityStyle::ansi(1, true);
+    let yellow = SeverityStyle::ansi(3, true);
+    let expected = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 16, 17, 18, 19, 20, 21]
+        .into_iter()
+        .map(|i| (lines[i], if matches!(i, 12 | 13) { yellow } else { red }))
+        .collect::<Vec<_>>();
+    assert_eq!(hits, expected);
+    // Даже повторный вызов для следующей страницы того же профиля начинается
+    // без доказанного предшествующего события.
+    let another_page =
+        "\tat java.base/java.lang.Thread.run(Thread.java:1)\nCaused by: java.lang.Exception";
+    assert!(profile.paint_ranges(another_page).next().is_none());
+    assert!(profile.paint_ranges("ERROR: text").next().is_none());
+}
+
+#[test]
+fn only_full_throwable_inside_agreed_line_pattern_proves_continuation() {
+    let without = PAPER_XML.replace("%xEx{full}", "");
+    let variants = [
+        without,
+        PAPER_XML.replace("%xEx{full}", "%xEx{none}"),
+        PAPER_XML.replacen("%xEx{full}", "", 1), // one selector does not color throwable
+        xml_console("%highlight{[%d{HH:mm:ss} %level]: %msg%n}%xEx{full}"),
+    ];
+    let text =
+        "[21:02:03] [Server thread/ERROR]: event\n\tat com.example.Server.run(Server.java:12)";
+    for xml in variants {
+        let palette = config::log4j_xml(&xml).unwrap();
+        assert!(!palette.covers_throwable);
+        let profile = LoggerProfile {
+            palette,
+            evidence: None,
+        };
+        assert_eq!(profile.paint_ranges(text).count(), 1);
+    }
+    let xml = xml_console("%highlight{[%d{HH:mm:ss} %level]: %msg%n%xEx{full}}");
+    let palette = config::log4j_xml(&xml).unwrap();
+    assert!(palette.covers_throwable);
+    let profile = LoggerProfile {
+        palette,
+        evidence: None,
+    };
+    assert_eq!(profile.paint_ranges(text).count(), 2);
+    assert_eq!(LoggerProfile::fallback().paint_ranges(text).count(), 1);
+}

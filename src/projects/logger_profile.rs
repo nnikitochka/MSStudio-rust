@@ -102,6 +102,7 @@ pub enum LoggerProfileSource {
 struct Palette {
     source: LoggerProfileSource,
     target: SeverityTarget,
+    covers_throwable: bool,
     styles: [Option<SeverityStyle>; 6],
 }
 
@@ -110,6 +111,7 @@ impl Palette {
         Self {
             source: LoggerProfileSource::TerminalConsoleAppender,
             target: SeverityTarget::Line,
+            covers_throwable: false,
             styles: [
                 None,
                 None,
@@ -125,6 +127,7 @@ impl Palette {
         Self {
             source,
             target: SeverityTarget::Level,
+            covers_throwable: false,
             styles: [
                 Some(SeverityStyle::ansi(8, false)),
                 Some(SeverityStyle::ansi(8, false)),
@@ -140,6 +143,7 @@ impl Palette {
         Self {
             source: LoggerProfileSource::Log4j2,
             target,
+            covers_throwable: false,
             styles: [
                 Some(SeverityStyle::ansi(0, false)),
                 Some(SeverityStyle::ansi(6, false)),
@@ -159,6 +163,7 @@ impl Palette {
                 LoggerProfileSource::Logback
             },
             target,
+            covers_throwable: false,
             styles: [
                 None,
                 None,
@@ -234,24 +239,46 @@ impl LoggerProfile {
         Ok(profile.unwrap_or_else(Self::fallback))
     }
 
-    /// Только якорные форматы заголовка; WARN/ERROR внутри сообщения не уровни.
-    /// Диапазоны относятся к переданному отображаемому UTF-8 тексту.
+    /// Якорные форматы заголовка, плюс распознаваемые Java stack trace
+    /// только внутри доказанного цветного throwable. Новая страница всегда
+    /// начинается без контекста предыдущего события.
     pub fn paint_ranges<'a>(
         &'a self,
         text: &'a str,
     ) -> impl Iterator<Item = (Range<usize>, SeverityStyle)> + 'a {
         let mut offset = 0;
+        let mut continuation = None;
         text.split_inclusive('\n').filter_map(move |raw| {
             let start = offset;
             offset += raw.len();
             let line = raw.trim_end_matches(['\r', '\n']);
-            let level = header::classify(line, self.source() == LoggerProfileSource::JulFallback)?;
-            let style = self.style(level.severity)?;
-            let range = match self.palette.target {
-                SeverityTarget::Level => level.token,
-                SeverityTarget::Message => level.message..line.len(),
-                SeverityTarget::LevelAndMessage => level.token.start..line.len(),
-                SeverityTarget::Line => 0..line.len(),
+            let (range, style) = if let Some(level) =
+                header::classify(line, self.source() == LoggerProfileSource::JulFallback)
+            {
+                let style = self.style(level.severity);
+                continuation = if self.palette.covers_throwable
+                    && matches!(
+                        level.severity,
+                        Severity::Warn | Severity::Error | Severity::Fatal
+                    ) {
+                    style
+                } else {
+                    None
+                };
+                let range = match self.palette.target {
+                    SeverityTarget::Level => level.token,
+                    SeverityTarget::Message => level.message..line.len(),
+                    SeverityTarget::LevelAndMessage => level.token.start..line.len(),
+                    SeverityTarget::Line => 0..line.len(),
+                };
+                (range, style?)
+            } else if let Some(style) = continuation
+                && header::throwable_line(line)
+            {
+                (0..line.len(), style)
+            } else {
+                continuation = None;
+                return None;
             };
             (!range.is_empty()).then_some((start + range.start..start + range.end, style))
         })

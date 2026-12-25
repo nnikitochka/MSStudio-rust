@@ -139,3 +139,61 @@ pub(super) fn classify(line: &str, jul: bool) -> Option<Header> {
     found.message = found.message.min(line.len());
     Some(found)
 }
+
+/// Строгий вид строк Java stack trace. Не классифицирует самостоятельные
+/// сообщения по словам "Error" или "at", а только структуру продолжения.
+pub(super) fn throwable_line(line: &str) -> bool {
+    let text = line.trim_start_matches([' ', '\t']);
+    let indented = text.len() != line.len();
+    let prefix = &text[..text.floor_char_boundary(text.len().min(512))];
+    if indented && let Some(frame) = prefix.strip_prefix("at ") {
+        // Java 9+ может добавить module/version, в Minecraft после скобок
+        // часто идут сведения о JAR. Достаточно доказанной сигнатуры кадра.
+        let Some((method, location)) = frame.split_once('(') else {
+            return false;
+        };
+        return method.contains('.')
+            && method.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '.' | '$' | '_' | '/' | '-' | '<' | '>' | '@')
+            })
+            && location
+                .split_once(')')
+                .is_some_and(|(file, _)| !file.trim().is_empty());
+    }
+    if indented && let Some(rest) = text.strip_prefix("... ") {
+        let Some((count, suffix)) = rest.split_once(' ') else {
+            return false;
+        };
+        return !count.is_empty()
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && matches!(suffix, "more" | "common frames omitted");
+    }
+    let class_line = prefix
+        .strip_prefix("Caused by: ")
+        .or_else(|| prefix.strip_prefix("Suppressed: "))
+        .unwrap_or(prefix);
+    let name = class_line
+        .split_once(':')
+        .map_or(class_line, |(name, _)| name);
+    exception_class(name)
+}
+
+fn exception_class(name: &str) -> bool {
+    let class = name.rsplit('.').next().unwrap_or(name);
+    // Bare "ERROR: ..." / user mentions don't look like an exception
+    // declaration. Qualified java.lang.Error is valid, as are simple
+    // IllegalStateException names commonly emitted by plugins.
+    let throwable_suffix = ["Exception", "Error", "Throwable"]
+        .into_iter()
+        .any(|suffix| {
+            class.ends_with(suffix) && (name.contains('.') || class.len() > suffix.len())
+        });
+    throwable_suffix
+        && name.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+                && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        })
+}
