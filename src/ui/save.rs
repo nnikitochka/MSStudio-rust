@@ -9,7 +9,10 @@ use crate::{
     workspace::FileId,
 };
 
-use super::Studio;
+use super::{
+    Studio,
+    modal_action::{self, Fields},
+};
 
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 
@@ -160,9 +163,29 @@ impl Studio {
         let mut retry = false;
         let mut leave = false;
         let mut cancel = false;
-        let response = Modal::new(Id::unique("editor-autosave-exit"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let can_leave_recorded = !self.project_io.saving()
+            || expired
+                && matches!(
+                    pending.intent,
+                    EditExit::Action(Action::Window(WindowAction::Close))
+                );
+        let can_leave = durable && (failure || expired) && can_leave_recorded;
+        let id = Id::unique("editor-autosave-exit");
+        let stage = if stale.is_some() {
+            pending
+                .confirm_stale_exit
+                .then(|| id.with(("stale-final", &pending.files)))
+        } else if failure != can_leave {
+            Some(id.with((if failure { "retry" } else { "leave" }, &pending.files)))
+        } else {
+            None
+        };
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            stage,
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -170,7 +193,7 @@ impl Studio {
                 if let Some(stale) = &stale {
                     if pending.confirm_stale_exit {
                         ui.label(t.text(Key::EditorStaleConfirmDescription));
-                        if ui.button(t.text(Key::EditorStaleConfirmExit)).clicked() {
+                        if primary.button(ui, t.text(Key::EditorStaleConfirmExit), true) {
                             discard = true;
                         }
                     } else {
@@ -208,20 +231,23 @@ impl Studio {
                 ui.horizontal(|ui| {
                     cancel = ui.button(t.text(Key::EditorFlushCancel)).clicked();
                     if failure {
-                        retry = ui.button(t.text(Key::EditorRetry)).clicked();
+                        retry = if stage.is_some() {
+                            primary.button(ui, t.text(Key::EditorRetry), true)
+                        } else {
+                            ui.button(t.text(Key::EditorRetry)).clicked()
+                        };
                     }
                     // Нельзя закрыть буфер, если свежая версия известна только в памяти.
-                    let can_leave_recorded = !self.project_io.saving()
-                        || expired
-                            && matches!(
-                                pending.intent,
-                                EditExit::Action(Action::Window(WindowAction::Close))
-                            );
-                    if durable && (failure || expired) && can_leave_recorded {
-                        leave = ui.button(t.text(Key::EditorFlushLeave)).clicked();
+                    if can_leave {
+                        leave = if stage.is_some() {
+                            primary.button(ui, t.text(Key::EditorFlushLeave), true)
+                        } else {
+                            ui.button(t.text(Key::EditorFlushLeave)).clicked()
+                        };
                     }
                 });
-            });
+            },
+        );
         if response.should_close() {
             cancel = true;
         }

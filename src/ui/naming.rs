@@ -1,5 +1,9 @@
 //! Форма имени над замороженным рабочим экраном.
-use super::{Studio, scroll::IslandScrollArea};
+use super::{
+    Studio,
+    modal_action::{self, Fields},
+    scroll::IslandScrollArea,
+};
 use crate::{
     localization::Key,
     presentation::{NameAction, NameModel},
@@ -16,9 +20,23 @@ pub(super) fn clear_name_focus(ctx: &Context) {
 impl Studio {
     pub(super) fn name_modal(&self, ui: &mut Ui, model: NameModel<'_>) -> Vec<NameAction> {
         let mut actions = Vec::new();
-        let response = Modal::new(Id::unique("project-entry-name"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("project-entry-name");
+        let stage = match &model {
+            NameModel::Editing {
+                title,
+                context,
+                original,
+                ..
+            } => Some(id.with(("editing", *title as u32, context, original))),
+            NameModel::Uncertain(_) => Some(id.with("uncertain")),
+            NameModel::Progress(_) => None,
+        };
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            stage,
+            Fields::SubmitSingleLine,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 450.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -77,20 +95,11 @@ impl Studio {
                         if let Some(error) = error {
                             ui.label(t.text(error));
                         }
-                        let enter = output.response.lost_focus()
-                            && ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
                                 actions.push(NameAction::Cancel);
                             }
-                            if ui
-                                .add_enabled(
-                                    can_submit,
-                                    eframe::egui::Button::new(t.text(Key::ProjectNameApply)),
-                                )
-                                .clicked()
-                                || (enter && can_submit)
-                            {
+                            if primary.button(ui, t.text(Key::ProjectNameApply), can_submit) {
                                 actions.push(NameAction::Submit);
                             }
                         });
@@ -105,12 +114,13 @@ impl Studio {
                                     ui.label(path);
                                 }
                             });
-                        if ui.button(t.text(Key::ProjectsClose)).clicked() {
+                        if primary.button(ui, t.text(Key::ProjectsClose), true) {
                             actions.push(NameAction::Cancel);
                         }
                     }
                 }
-            });
+            },
+        );
         if response.should_close() {
             actions.clear();
             actions.push(NameAction::Cancel);

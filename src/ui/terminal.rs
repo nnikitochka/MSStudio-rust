@@ -1,5 +1,8 @@
 //! Тонкое нативное представление VT-сетки и владение вводом одной панели.
-use super::widgets::color;
+use super::{
+    modal_action::{self, Fields},
+    widgets::color,
+};
 use crate::{
     localization::{Key, Localization},
     presentation::TerminalModel,
@@ -413,48 +416,66 @@ impl Pane {
         let Some(close) = self.confirm else {
             return;
         };
-        let response = egui::Modal::new(egui::Id::unique("terminal-close")).show(ui.ctx(), |ui| {
-            ui.set_max_width(360.);
-            let server_tab = match close {
-                Close::Session(id) => self
-                    .sessions
-                    .get(id)
-                    .filter(|tab| tab.value.server.is_some()),
-                Close::Window => None,
-            };
-            let prompt = match (close, server_tab) {
-                (Close::Window, _) => localization.text(Key::TerminalConfirmWindow).to_owned(),
-                (_, Some(tab)) => localization
-                    .text(Key::TerminalConfirmStopServer)
-                    .replace("{tab}", &Self::tab_name(localization, tab)),
-                (Close::Session(id), None) => {
-                    self.sessions.get(id).map_or_else(String::new, |tab| {
-                        localization
-                            .text(Key::TerminalConfirm)
-                            .replace("{tab}", &Self::tab_name(localization, tab))
-                    })
-                }
-            };
-            let is_server = server_tab.is_some();
-            ui.label(prompt);
-            ui.add_space(12.);
-            ui.horizontal(|ui| {
-                if ui.button(localization.text(Key::TerminalCancel)).clicked() {
-                    self.confirm = None;
-                }
-                let close_label = if is_server {
-                    Key::ToolbarStop
-                } else {
-                    Key::TerminalClose
+        let id = egui::Id::unique("terminal-close");
+        let stage = match close {
+            Close::Window => id.with("window"),
+            Close::Session(tab) => id.with(("session", tab)),
+        };
+        let mut cancel = false;
+        let mut accepted = false;
+        let response = modal_action::show(
+            egui::Modal::new(id),
+            ui.ctx(),
+            Some(stage),
+            Fields::Preserve,
+            |ui, primary| {
+                ui.set_max_width(360.);
+                let server_tab = match close {
+                    Close::Session(id) => self
+                        .sessions
+                        .get(id)
+                        .filter(|tab| tab.value.server.is_some()),
+                    Close::Window => None,
                 };
-                if ui.button(localization.text(close_label)).clicked() {
-                    self.confirm = None;
-                    self.stop(close, ui.ctx());
-                }
-            });
-        });
-        if response.should_close() {
+                let prompt = match (close, server_tab) {
+                    (Close::Window, _) => localization.text(Key::TerminalConfirmWindow).to_owned(),
+                    (_, Some(tab)) => localization
+                        .text(Key::TerminalConfirmStopServer)
+                        .replace("{tab}", &Self::tab_name(localization, tab)),
+                    (Close::Session(id), None) => {
+                        self.sessions.get(id).map_or_else(String::new, |tab| {
+                            localization
+                                .text(Key::TerminalConfirm)
+                                .replace("{tab}", &Self::tab_name(localization, tab))
+                        })
+                    }
+                };
+                let is_server = server_tab.is_some();
+                ui.label(prompt);
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    cancel = ui.button(localization.text(Key::TerminalCancel)).clicked();
+                    let close_label = if is_server {
+                        Key::ToolbarStop
+                    } else {
+                        Key::TerminalClose
+                    };
+                    accepted = primary.button(
+                        ui,
+                        localization.text(close_label),
+                        match close {
+                            Close::Window => true,
+                            Close::Session(tab) => self.sessions.get(tab).is_some(),
+                        },
+                    );
+                });
+            },
+        );
+        if response.should_close() || cancel {
             self.confirm = None;
+        } else if accepted {
+            self.confirm = None;
+            self.stop(close, ui.ctx());
         }
     }
 

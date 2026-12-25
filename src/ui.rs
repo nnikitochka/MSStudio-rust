@@ -19,6 +19,7 @@ mod file_drop;
 mod icons;
 mod layout;
 mod materials;
+mod modal_action;
 mod naming;
 mod project;
 mod projects;

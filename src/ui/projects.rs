@@ -12,7 +12,13 @@ use crate::{
     theme::metrics,
 };
 
-use super::{Studio, scroll::IslandScrollArea, widgets::color, window::modal_chrome_contains};
+use super::{
+    Studio,
+    modal_action::{self, Fields, Primary},
+    scroll::IslandScrollArea,
+    widgets::color,
+    window::modal_chrome_contains,
+};
 
 impl Studio {
     pub(super) fn root_context_menu(
@@ -52,9 +58,16 @@ impl Studio {
 
     pub(super) fn undo_modal(&mut self, ui: &mut Ui, model: UndoDialogModel) {
         let mut action = None;
-        let response = Modal::new(Id::unique("file-undo-confirm"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("file-undo-confirm");
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            model
+                .forget
+                .is_none()
+                .then(|| id.with((&model.root, &model.path, &model.destination))),
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -77,7 +90,12 @@ impl Studio {
                     if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
                         action = Some(model.cancel);
                     }
-                    if ui.button(t.text(Key::ProjectUndoConfirm)).clicked() {
+                    let confirm = if model.forget.is_none() {
+                        primary.button(ui, t.text(Key::ProjectUndoConfirm), true)
+                    } else {
+                        ui.button(t.text(Key::ProjectUndoConfirm)).clicked()
+                    };
+                    if confirm {
                         action = Some(model.confirm);
                     }
                     if let Some(forget) = model.forget
@@ -89,7 +107,8 @@ impl Studio {
                         action = Some(forget);
                     }
                 });
-            });
+            },
+        );
         if response.should_close() {
             action = Some(model.cancel);
         }
@@ -125,9 +144,13 @@ impl Studio {
 
     pub(super) fn move_modal(&mut self, ui: &mut Ui, model: MoveDialogModel) {
         let mut action = None;
-        let response = Modal::new(Id::unique("file-move-confirm"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("file-move-confirm");
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            Some(id.with((&model.source, &model.destination))),
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -145,11 +168,12 @@ impl Studio {
                     if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
                         action = Some(model.cancel);
                     }
-                    if ui.button(t.text(Key::ProjectMoveConfirm)).clicked() {
+                    if primary.button(ui, t.text(Key::ProjectMoveConfirm), true) {
                         action = Some(model.confirm);
                     }
                 });
-            });
+            },
+        );
         if response.should_close() {
             action = Some(model.cancel);
         }
@@ -186,9 +210,13 @@ impl Studio {
 
     pub(super) fn delete_modal(&mut self, ui: &mut Ui, model: DeleteDialogModel) {
         let mut action = None;
-        let response = Modal::new(Id::unique("file-delete-confirm"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("file-delete-confirm");
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            Some(id.with((&model.root, &model.path))),
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -207,11 +235,12 @@ impl Studio {
                     if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
                         action = Some(model.cancel);
                     }
-                    if ui.button(t.text(Key::ProjectDeleteConfirm)).clicked() {
+                    if primary.button(ui, t.text(Key::ProjectDeleteConfirm), true) {
                         action = Some(model.confirm);
                     }
                 });
-            });
+            },
+        );
         if response.should_close() {
             action = Some(model.cancel);
         }
@@ -222,9 +251,13 @@ impl Studio {
     }
 
     pub(super) fn delete_uncertain_modal(&mut self, ui: &mut Ui, model: DeleteUncertainModel) {
-        let response = Modal::new(Id::unique("file-delete-uncertain"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("file-delete-uncertain");
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            Some(id.with((&model.original, &model.trash_path))),
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let t = self.localization;
@@ -236,8 +269,9 @@ impl Studio {
                     ui.label(t.text(Key::ProjectDeletePossiblyPreserved));
                     ui.label(path);
                 }
-                ui.button(t.text(Key::ProjectsClose)).clicked()
-            });
+                primary.button(ui, t.text(Key::ProjectsClose), true)
+            },
+        );
         if response.inner || response.should_close() {
             let effect = self.presentation.dispatch(model.close);
             self.apply_effect(ui.ctx(), effect);
@@ -302,10 +336,27 @@ impl Studio {
             0.,
             eframe::egui::Color32::from_black_alpha(100),
         );
-        let response = Modal::new(Id::unique("project-manager"))
-            .backdrop_color(eframe::egui::Color32::TRANSPARENT)
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let id = Id::unique("project-manager");
+        let stage = if let Some(dialog) = model.root_dialog {
+            Some(id.with(("root-change", dialog.root, dialog.remove, model.root_path)))
+        } else if model.add_root_only {
+            Some(id.with((
+                "add-root",
+                model.active.map(|project| project.id()),
+                model.root_name,
+                model.root_path,
+            )))
+        } else {
+            None
+        };
+        let response = modal_action::show(
+            Modal::new(id)
+                .backdrop_color(eframe::egui::Color32::TRANSPARENT)
+                .frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            stage,
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 490.));
                 ui.spacing_mut().item_spacing = vec2(8., 7.);
                 ui.visuals_mut().text_cursor.blink = false;
@@ -344,24 +395,22 @@ impl Studio {
                                     if !dialog.remove {
                                         self.root_path_form(ui, &model, &mut actions);
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            dialog.remove || !model.root_path.is_empty(),
-                                            Button::new(localization.text(if dialog.remove {
-                                                Key::ProjectRootConfirmRemove
-                                            } else {
-                                                Key::ProjectRootConfirmRelink
-                                            })),
-                                        )
-                                        .clicked()
-                                    {
+                                    if primary.button(
+                                        ui,
+                                        localization.text(if dialog.remove {
+                                            Key::ProjectRootConfirmRemove
+                                        } else {
+                                            Key::ProjectRootConfirmRelink
+                                        }),
+                                        dialog.remove || !model.root_path.is_empty(),
+                                    ) {
                                         actions.push(ProjectAction::ConfirmRootChange);
                                     }
                                 }
                                 return;
                             }
                             if model.add_root_only {
-                                self.root_form(ui, &model, &mut actions);
+                                self.root_form(ui, &model, &mut actions, Some(primary));
                                 return;
                             }
                             ui.label(localization.text(Key::ProjectsSaved));
@@ -493,7 +542,7 @@ impl Studio {
                                             );
                                         }
                                     });
-                                self.root_form(ui, &model, &mut actions);
+                                self.root_form(ui, &model, &mut actions, None);
                             }
                         });
                     });
@@ -516,7 +565,8 @@ impl Studio {
                         }
                     },
                 );
-            });
+            },
+        );
         let chrome_click = response.backdrop_response.clicked()
             && ui
                 .input(|input| input.pointer.interact_pos())
@@ -532,6 +582,7 @@ impl Studio {
         ui: &mut Ui,
         model: &ProjectManagerModel<'_>,
         actions: &mut Vec<ProjectAction>,
+        primary: Option<&mut Primary>,
     ) {
         let localization = self.localization;
         ui.label(localization.text(Key::ProjectRootName));
@@ -549,13 +600,14 @@ impl Studio {
         }
         self.root_path_form(ui, model, actions);
         ui.weak(localization.text(Key::ProjectRootDescription));
-        if ui
-            .add_enabled(
-                !root_name.trim().is_empty() && !model.root_path.is_empty(),
-                Button::new(localization.text(Key::ProjectAddRoot)),
-            )
-            .clicked()
-        {
+        let enabled = !root_name.trim().is_empty() && !model.root_path.is_empty();
+        let label = localization.text(Key::ProjectAddRoot);
+        let submit = if let Some(primary) = primary {
+            primary.button(ui, label, enabled)
+        } else {
+            ui.add_enabled(enabled, Button::new(label)).clicked()
+        };
+        if submit {
             actions.push(ProjectAction::AddRoot);
         }
     }

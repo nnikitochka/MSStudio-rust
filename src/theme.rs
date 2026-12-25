@@ -37,6 +37,7 @@ pub(crate) struct Palette {
     pub on_accent: u32,
     pub danger: u32,
     pub success: u32,
+    pub dialog_primary: u32,
     pub warning: u32,
     pub scroll_thumb: u32,
     pub scroll_thumb_hover: u32,
@@ -172,6 +173,9 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     on_accent: 0xffffff,
     danger: 0xa63640,
     success: 0x73bd79,
+    // Явное решение владельца: положительное действие модального окна.
+    // Белый текст на тёмно-зелёной заливке, не цвет статуса.
+    dialog_primary: 0x2d764b,
     warning: 0xe7b570,
     // RGBA: ManyIslandsDark ScrollBar.Transparent и ScrollBarPainter для вкладок.
     scroll_thumb: 0x80808059,
