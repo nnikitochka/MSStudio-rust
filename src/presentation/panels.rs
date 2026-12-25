@@ -439,12 +439,9 @@ pub(crate) struct EditorModel {
 pub(crate) struct TerminalModel {
     pub title: Key,
     pub active: bool,
+    pub input_owner: bool,
     pub focus_action: Action,
     pub maximize_action: Action,
-    pub tab: Key,
-    pub heading: Key,
-    pub body: Key,
-    pub project: Arc<str>,
     pub hide: Control,
 }
 
@@ -803,12 +800,9 @@ impl WorkbenchModel {
             terminal: show_terminal.then_some(TerminalModel {
                 title: Key::TerminalTitle,
                 active: state.focus == FocusTarget::Panel(PanelId::Terminal),
+                input_owner: state.terminal_focus(),
                 focus_action: Action::FocusPanel(PanelId::Terminal),
                 maximize_action: Action::TogglePanelMaximized(PanelId::Terminal),
-                tab: Key::TerminalTab,
-                heading: Key::TerminalHeading,
-                body: Key::TerminalBody,
-                project: project_name.clone(),
                 hide: Control::new(
                     Key::TerminalHide,
                     Icon::X,
