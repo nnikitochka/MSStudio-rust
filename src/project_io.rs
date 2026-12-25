@@ -1797,6 +1797,114 @@ mod tests {
         assert_eq!(summarize(&state)[1], "1:config.yml:");
     }
 
+    #[test]
+    fn plugins_panel_hides_only_known_service_roots_without_matching_manifests() {
+        use crate::presentation::{PanelId, PluginRow};
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let server = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        let service = ".paper-remapped";
+        let ordinary = [
+            "Alpha",
+            "bStats",
+            "faststats",
+            "PluginMetrics",
+            ".private",
+            ".paper-remapped-backup",
+            "cache",
+            "libraries",
+            "spark",
+            "update",
+        ];
+        for name in std::iter::once(service).chain(ordinary) {
+            fs::create_dir_all(server.join("plugins").join(name)).unwrap();
+        }
+        // Тот же служебный шаблон внутри папки плагина — обычные его данные.
+        fs::create_dir_all(server.join("plugins/Alpha/.paper-remapped")).unwrap();
+        fs::write(
+            server.join("plugins/Alpha/.paper-remapped/data.yml"),
+            "keep",
+        )
+        .unwrap();
+        fs::create_dir_all(proxy.join("plugins/.paper-remapped")).unwrap();
+        let mut jar = ZipWriter::new(File::create(proxy.join("plugins/actual.jar")).unwrap());
+        jar.start_file("plugin.yml", SimpleFileOptions::default())
+            .unwrap();
+        jar.write_all(b"name: .paper-remapped\nversion: '1'\nmain: demo.Plugin\n")
+            .unwrap();
+        drop(jar.finish().unwrap());
+
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("Services").unwrap().id();
+        let first = repo.add_root(&id, "game", &server).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let rows = |state: &Presentation| {
+            state
+                .model()
+                .plugins
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|row| match row {
+                    PluginRow::Tree { row, version } => Some((row, version)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = rows(&state);
+        assert_eq!(initial.len(), ordinary.len());
+        for name in ordinary {
+            assert!(
+                initial.iter().any(|(row, _)| row.label.as_ref() == name),
+                "{name}"
+            );
+        }
+        let alpha = initial
+            .iter()
+            .find(|(row, _)| row.label.as_ref() == "Alpha")
+            .unwrap();
+        action(&mut state, &repo, alpha.0.disclosure_action.unwrap());
+        assert!(
+            rows(&state)
+                .iter()
+                .any(|(row, _)| row.depth == 1 && row.label.as_ref() == service)
+        );
+
+        // Файловое дерево по-прежнему содержит все настоящие каталоги.
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Project));
+        let plugins = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "plugins")
+            .unwrap();
+        action(&mut state, &repo, plugins.disclosure_action.unwrap());
+        let files = state.model().project.unwrap().rows;
+        assert!(
+            files
+                .iter()
+                .any(|row| row.depth == 1 && row.label.as_ref() == service)
+        );
+        assert!(server.join("plugins").join(service).is_dir());
+        // Настоящий манифест имеет приоритет над совпавшим служебным именем.
+        action(&mut state, &repo, Action::SelectRoot(second));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let proxy = rows(&state);
+        assert_eq!(proxy.len(), 1);
+        assert_eq!(proxy[0].0.label.as_ref(), service);
+        assert_eq!(proxy[0].1.as_deref(), Some("1"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn build_panels_follow_native_events_and_keep_drafts_focus_and_scope() {
@@ -1893,6 +2001,20 @@ mod tests {
         };
 
         assert!(apply(&mut io, &mut state)); // ready закрывает окно до установки watch
+        fs::create_dir(plugins.join(".paper-remapped")).unwrap();
+        assert!(!apply(&mut io, &mut state));
+        assert!(
+            !rows(&state)
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == ".paper-remapped")
+        );
+        fs::create_dir(plugins.join(".ordinary")).unwrap();
+        assert!(!apply(&mut io, &mut state));
+        assert!(
+            rows(&state)
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == ".ordinary")
+        );
         let first_row = rows(&state).into_iter().next().unwrap();
         assert_eq!(first_row.1.as_deref(), Some("1"));
         action(&mut state, &repo, first_row.0.disclosure_action.unwrap());

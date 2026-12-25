@@ -164,14 +164,18 @@ impl Presentation {
                 let Node::Folder { id, .. } = node else {
                     continue;
                 };
-                let matches = self
-                    .workspace
-                    .folder_path(root, *id)
-                    .and_then(|path| path.file_name()?.to_str().map(str::to_lowercase))
+                let path = self.workspace.folder_path(root, *id);
+                let name = path.as_deref().and_then(|path| path.file_name()?.to_str());
+                let matches = name
+                    .map(str::to_lowercase)
                     .and_then(|name| aliases.get(name.as_str()))
                     .map_or(&[][..], Vec::as_slice);
                 if matches.is_empty() {
-                    unknown.push(node);
+                    // Точное служебное имя Paper; не скрываем остальные
+                    // точечные каталоги и общие конфиги библиотек метрик.
+                    if name != Some(".paper-remapped") {
+                        unknown.push(node);
+                    }
                 } else {
                     for &index in matches {
                         seen[index] = true;
