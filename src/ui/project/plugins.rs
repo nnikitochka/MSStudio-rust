@@ -210,7 +210,7 @@ impl Studio {
         let width = content_width(self, ui, panel);
         let padding = metrics::TREE_VERTICAL_INSET;
         let row_height = metrics::TREE_ROW_HEIGHT;
-        let separator_height = 9.;
+        let separator_height = metrics::PLUGINS_GROUP_SEPARATOR_HEIGHT;
         let height = |row: &PluginRow| {
             if matches!(row, PluginRow::Separator) {
                 separator_height
@@ -246,10 +246,16 @@ impl Studio {
                 let row_rect = ui.max_rect().with_min_y(top).with_max_y(top + h);
                 if reveal && matches!(entry, PluginRow::Tree {row, ..} if Some(row.id) == selection)
                 {
+                    let clearance = if width > body.width() + 0.5 {
+                        f32::from(metrics::PANEL_BOTTOM_INSET).min(bottom_inset)
+                    } else {
+                        0.
+                    };
                     ui.scroll_to_rect(
                         row_rect
                             .with_min_x(ui.clip_rect().left())
-                            .with_max_x(ui.clip_rect().right()),
+                            .with_max_x(ui.clip_rect().right())
+                            .with_max_y(row_rect.bottom() + clearance),
                         None,
                     );
                 }
@@ -257,8 +263,8 @@ impl Studio {
                     match entry {
                         PluginRow::Separator => {
                             // Короткий внутренний разделитель групп, не граница заголовка.
-                            let left = body.left() + 12.;
-                            let right = body.right() - 12.;
+                            let left = body.left() + metrics::TREE_HORIZONTAL_INSET;
+                            let right = body.right() - metrics::TREE_HORIZONTAL_INSET;
                             if right > left {
                                 ui.painter().line_segment(
                                     [pos2(left, top + h / 2.), pos2(right, top + h / 2.)],
@@ -287,7 +293,7 @@ impl Studio {
                             let geometry = RowGeometry::new(row_rect, body, 0, false, 0.);
                             glyph(
                                 ui.painter(),
-                                Icon::Package,
+                                Icon::Plugin,
                                 geometry.icon.center(),
                                 metrics::TREE_ICON_SIZE,
                                 self.palette.muted,

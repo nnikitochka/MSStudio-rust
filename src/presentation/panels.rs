@@ -29,6 +29,7 @@ pub(crate) enum Icon {
     File,
     Image,
     Package,
+    Plugin,
     Terminal,
     Panel,
     X,
@@ -670,7 +671,7 @@ impl WorkbenchModel {
             rails: RailsModel {
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
                 project: Control::panel(Key::ProjectToggle, Icon::Folder, PanelId::Project, state),
-                plugins: Control::panel(Key::PluginsToggle, Icon::Package, PanelId::Plugins, state),
+                plugins: Control::panel(Key::PluginsToggle, Icon::Plugin, PanelId::Plugins, state),
                 terminal: Control::panel(
                     Key::TerminalToggle,
                     Icon::Terminal,
@@ -943,7 +944,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     } else {
                         Key::PluginsShow
                     },
-                    Icon::Package,
+                    Icon::Plugin,
                     Action::ActivatePanel(PanelId::Plugins),
                 ),
                 shortcut: "",
