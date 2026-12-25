@@ -1,0 +1,203 @@
+//! Сценарий удаления: типизированное намерение, проверка фактической
+//! привязки/черновика и передача одной подтверждённой версии файла в корзину.
+use std::path::{Path, PathBuf};
+
+use super::{
+    BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
+    RecoveryRepository, RootBinding, TrashRepository, trash::FileStamp,
+};
+
+pub const MAX_DELETE_ALIAS_CANDIDATES: usize = 4096;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeleteRequest {
+    pub expected: Project,
+    pub binding: RootBinding,
+    pub source: ProjectFileId,
+    pub protected: Vec<ProjectFileId>,
+    pub alias_candidates: Vec<ProjectFileId>,
+}
+
+impl DeleteRequest {
+    pub fn project(&self) -> ProjectId {
+        self.expected.id()
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct PreparedDelete {
+    request: DeleteRequest,
+    absolute: PathBuf,
+    stamp: FileStamp,
+    aliases: Vec<ProjectFileId>,
+}
+
+impl PreparedDelete {
+    pub fn request(&self) -> &DeleteRequest {
+        &self.request
+    }
+    pub fn aliases(&self) -> &[ProjectFileId] {
+        &self.aliases
+    }
+    pub fn path(&self) -> &Path {
+        &self.absolute
+    }
+}
+
+/// Ошибка после попытки переноса отличается от обычного отказа: запись могла
+/// остаться в корзине при невозможности безопасного обратного перемещения.
+#[derive(Debug, Eq, PartialEq)]
+pub enum DeleteFailure {
+    Refused(ProjectError),
+    Uncertain { trash_path: PathBuf },
+    Unknown,
+}
+
+impl From<ProjectError> for DeleteFailure {
+    fn from(error: ProjectError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+pub struct FileDeletion<'a> {
+    projects: &'a ProjectRepository,
+    recovery: &'a RecoveryRepository,
+    trash: &'a TrashRepository,
+}
+
+impl<'a> FileDeletion<'a> {
+    pub fn new(
+        projects: &'a ProjectRepository,
+        recovery: &'a RecoveryRepository,
+        trash: &'a TrashRepository,
+    ) -> Self {
+        Self {
+            projects,
+            recovery,
+            trash,
+        }
+    }
+
+    pub fn prepare(&self, request: DeleteRequest) -> Result<PreparedDelete, ProjectError> {
+        let project_id = request.project();
+        self.projects.with_project(&project_id, |project| {
+            let root = self.validate(project, &request)?;
+            project
+                .check_root(&request.binding.id())
+                .map_err(|error| match error {
+                    ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                    _ => error,
+                })?;
+            let stamp = self
+                .trash
+                .prepare(root, request.source.relative_path(), project)?;
+            self.ensure_no_drafts(project, &request, stamp.physical().file)?;
+            let aliases = self.aliases(project, &request, stamp.physical())?;
+            let absolute = root.join(request.source.relative_path());
+            Ok(PreparedDelete {
+                request,
+                absolute,
+                stamp,
+                aliases,
+            })
+        })
+    }
+
+    pub fn commit(&self, prepared: PreparedDelete) -> Result<Vec<ProjectFileId>, DeleteFailure> {
+        self.projects
+            .with_project_exclusive(&prepared.request.project(), |project| {
+                let root = self.validate(project, &prepared.request)?;
+                self.ensure_no_drafts(project, &prepared.request, prepared.stamp.physical().file)?;
+                let aliases =
+                    self.aliases(project, &prepared.request, prepared.stamp.physical())?;
+                self.trash.move_file(
+                    root,
+                    prepared.request.source.relative_path(),
+                    &prepared.stamp,
+                    project,
+                )?;
+                Ok(aliases)
+            })
+    }
+
+    fn validate<'p>(
+        &self,
+        project: &'p Project,
+        request: &DeleteRequest,
+    ) -> Result<&'p Path, ProjectError> {
+        if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
+            return Err(ProjectError::DeleteAliasLimit);
+        }
+        if request.binding.id() != request.source.root_id()
+            || request.source.relative_path().starts_with(BUILD_CACHE_DIR)
+        {
+            return Err(ProjectError::DeleteInvalidFile);
+        }
+        project.check_catalog_snapshot(&request.expected)?;
+        project.check_binding(&request.binding)?;
+        let root = project.edit_root(&request.source)?;
+        if root
+            .join(request.source.relative_path())
+            .components()
+            .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+        {
+            return Err(ProjectError::DeleteInvalidFile);
+        }
+        Ok(root)
+    }
+
+    fn ensure_no_drafts(
+        &self,
+        project: &Project,
+        request: &DeleteRequest,
+        target: super::trash::PhysicalFile,
+    ) -> Result<(), ProjectError> {
+        if self
+            .recovery
+            .has_draft_at_path(project, &request.source, target)?
+        {
+            return Err(ProjectError::DeleteHasDraft);
+        }
+        for source in &request.protected {
+            let physical = project
+                .edit_root(source)
+                .and_then(|root| super::trash::physical_entry(root, source.relative_path()));
+            match physical {
+                Ok(entry) if entry.file != target => {}
+                Ok(_) => return Err(ProjectError::DeleteHasDraft),
+                Err(_) => return Err(ProjectError::DeleteDraftUnverifiable),
+            }
+        }
+        Ok(())
+    }
+
+    fn aliases(
+        &self,
+        project: &Project,
+        request: &DeleteRequest,
+        target: super::trash::PhysicalEntry,
+    ) -> Result<Vec<ProjectFileId>, ProjectError> {
+        let mut aliases = project.file_aliases(&request.source)?;
+        for candidate in &request.alias_candidates {
+            if candidate.relative_path().file_name() != request.source.relative_path().file_name()
+                || aliases.contains(candidate)
+            {
+                continue;
+            }
+            // Bind-mounted file at a different parent remains a live entry
+            // after moving the original name. Only directory aliases share
+            // both the original parent and the file identity.
+            if project
+                .edit_root(candidate)
+                .and_then(|root| super::trash::physical_entry(root, candidate.relative_path()))
+                .is_ok_and(|entry| entry == target)
+            {
+                aliases.push(candidate.clone());
+            }
+        }
+        Ok(aliases)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

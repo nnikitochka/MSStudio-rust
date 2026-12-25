@@ -217,6 +217,11 @@ pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<Pr
         copy(Key::TreeCopyName, FilePathKind::Name),
         copy(Key::TreeCopyRelativePath, FilePathKind::Relative),
         copy(Key::TreeCopyAbsolutePath, FilePathKind::Absolute),
+        Separator,
+        Command(
+            ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
+                .enabled(state.delete_available(id)),
+        ),
     ]
 }
 

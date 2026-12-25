@@ -534,6 +534,24 @@ impl Studio {
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
+        if let Some(progress) = self.presentation.delete_progress() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.project_status(ui, (progress, false), &mut Vec::new());
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(model_delete) = self.presentation.delete_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.delete_modal(ui, model_delete);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(uncertain) = self.presentation.delete_uncertain_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.delete_uncertain_modal(ui, uncertain);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
         if let Some(import) = self.presentation.import_conflict_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.import_conflict_modal(ui, import);

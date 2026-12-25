@@ -7,7 +7,8 @@ use msstudio::{
     image_preview::ImagePreviewError,
     project_files::ProjectTree,
     projects::{
-        Project, ProjectError, ProjectFileId, ProjectId, RootBinding, ServerRoot, ServerRootId,
+        PreparedDelete, Project, ProjectError, ProjectFileId, ProjectId, RootBinding, ServerRoot,
+        ServerRootId,
     },
     session::ProjectSessionState,
 };
@@ -18,6 +19,11 @@ use crate::{
 };
 
 use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
+
+mod deletion;
+pub(crate) use deletion::{
+    DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
+};
 
 /// Внешний запуск не занимает очередь открытия проекта и автосохранения.
 #[derive(Debug, PartialEq)]
@@ -100,6 +106,11 @@ pub(crate) enum ProjectOperation {
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
+    PrepareDelete(Box<DeleteTask>),
+    MoveToTrash {
+        task: Box<DeleteTask>,
+        prepared: Box<PreparedDelete>,
+    },
     CheckImport {
         binding: RootBinding,
         project: ProjectId,
@@ -157,6 +168,11 @@ pub(crate) enum ProjectCompletion {
         result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
+    DeletePrepared {
+        task: Box<DeleteTask>,
+        result: Result<Box<PreparedDelete>, ProjectError>,
+    },
+    Deleted(DeleteUpdate),
     ImportChecked {
         binding: RootBinding,
         project: ProjectId,
@@ -201,6 +217,8 @@ pub(super) struct Projects {
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
+    delete: deletion::DeleteState,
+    delete_notice: Option<(ProjectId, Key)>,
     opening_external: Option<ProjectId>,
     external_notice: Option<(ProjectId, Key)>,
     pub(super) notice: Option<Key>,
@@ -247,6 +265,8 @@ impl Projects {
                 Key::ProjectReadingFile
             }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+            ProjectOperation::PrepareDelete(_) => Key::ProjectDeleteChecking,
+            ProjectOperation::MoveToTrash { .. } => Key::ProjectDeleteMoving,
             ProjectOperation::CheckImport { .. } => Key::ProjectImportChecking,
             ProjectOperation::Import { .. } => Key::ProjectImporting,
         });
@@ -388,6 +408,7 @@ impl Presentation {
         session
             .busy
             .map(|key| (key, false))
+            .or_else(|| self.delete_notice().map(|key| (key, true)))
             .or_else(|| session.notice.map(|key| (key, true)))
             .or_else(|| self.external_notice().map(|key| (key, true)))
             .or_else(|| {
@@ -399,7 +420,7 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
-        self.projects.visible || self.pending_import.is_some()
+        self.projects.visible || self.pending_import.is_some() || self.delete_active()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -515,7 +536,9 @@ impl Presentation {
     }
 
     pub(super) fn open_add_root(&mut self) -> Effect {
-        if self.projects.visible || self.project_busy() || self.projects.active_project().is_none()
+        if self.project_is_modal()
+            || self.project_busy()
+            || self.projects.active_project().is_none()
         {
             return Effect::None;
         }
@@ -610,7 +633,10 @@ impl Presentation {
     }
 
     pub(super) fn dismiss_project_notice(&mut self) -> Effect {
-        if self.projects.notice.take().is_some() {
+        if self.delete_notice().is_some() {
+            self.projects.delete_notice = None;
+            Effect::Changed
+        } else if self.projects.notice.take().is_some() {
             Effect::Changed
         } else if self.external_notice().is_some() {
             self.projects.external_notice = None;
@@ -701,6 +727,9 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
+        if self.delete_active() {
+            return Effect::None;
+        }
         if self.projects.visible
             && !self.project_busy()
             && matches!(action, ProjectAction::Open(_) | ProjectAction::Create)
@@ -827,6 +856,14 @@ impl Presentation {
         if self.projects.busy.take().is_none() {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         }
+        let completion = match completion {
+            ProjectCompletion::DeletePrepared { task, result } => {
+                return self.complete_delete_prepare(task, result);
+            }
+            ProjectCompletion::Deleted(update) => return self.complete_delete(update),
+            ProjectCompletion::Failed if self.delete_worker_failed() => return Effect::Changed,
+            other => other,
+        };
         let pending_read = self.projects.pending_read.take();
         let opening = matches!(
             completion,
@@ -850,8 +887,12 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
+            ProjectCompletion::DeletePrepared { .. } | ProjectCompletion::Deleted(_) => {
+                unreachable!("handled above")
+            }
             ProjectCompletion::Listed(Ok(list)) => session.list = list,
             ProjectCompletion::Opened(Ok((project, workspace))) => {
+                session.delete_notice = None;
                 session.remember(project);
                 session.visible = false;
                 session.notice = if workspace.recovery_incomplete {
@@ -878,6 +919,7 @@ impl Presentation {
                 }
             }
             ProjectCompletion::Created(Ok((project, workspace))) => {
+                session.delete_notice = None;
                 session.remember(project);
                 session.project_name.clear();
                 session.root_name.clear();
@@ -1250,5 +1292,12 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::ImportDestinationChanged => Key::ProjectImportChanged,
         ProjectError::ImportRollbackFailed => Key::ProjectImportRollbackFailed,
         ProjectError::ImportUnsupported => Key::ProjectImportUnsupported,
+        ProjectError::DeleteInvalidFile => Key::ProjectDeleteInvalid,
+        ProjectError::DeleteChanged => Key::ProjectDeleteChanged,
+        ProjectError::DeleteHasDraft => Key::ProjectDeleteHasDraft,
+        ProjectError::DeleteDraftUnverifiable => Key::ProjectDeleteDraftUnverifiable,
+        ProjectError::DeleteAliasLimit => Key::ProjectDeleteAliasLimit,
+        ProjectError::DeleteTrashUnavailable => Key::ProjectDeleteTrashUnavailable,
+        ProjectError::DeleteUnsupported => Key::ProjectDeleteUnsupported,
     }
 }

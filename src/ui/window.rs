@@ -135,7 +135,9 @@ impl Studio {
                     .filter(|action| Some(*action) == origin)
             })
         });
-        if let Some(action) = button {
+        if let Some(action) = button
+            && !(self.presentation.delete_moving() && action == WindowAction::Close)
+        {
             apply_window_action(ctx, action);
         } else if ui.input(|input| modal_drag_press(rect, input)) {
             ctx.stop_dragging();

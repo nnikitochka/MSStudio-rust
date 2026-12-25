@@ -22,6 +22,9 @@ pub(super) struct PendingExit {
 
 impl Studio {
     pub(super) fn guard_action(&mut self, context: &Context, action: Action) -> bool {
+        if self.presentation.delete_moving() && action == Action::Window(WindowAction::Close) {
+            return true;
+        }
         if self.close_permitted && action == Action::Window(WindowAction::Close) {
             return false;
         }

@@ -18,6 +18,7 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
+    DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, ProjectAction, ProjectCompletion, ProjectManagerModel,
     ProjectOperation, RootChange, RootUpdate,
@@ -156,6 +157,9 @@ pub(crate) enum Action {
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     ResolveImport(ImportResolution),
+    PrepareDelete(FileId),
+    ResolveDelete(DeleteDecision),
+    DismissDeleteUncertain,
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
@@ -577,6 +581,17 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.delete_active()
+            && !matches!(
+                action,
+                Action::ResolveDelete(_) | Action::DismissDeleteUncertain | Action::Window(_)
+            )
+        {
+            return Effect::None;
+        }
+        if self.delete_moving() && action == Action::Window(WindowAction::Close) {
+            return Effect::None;
+        }
         let changed = match action {
             Action::Unavailable => false,
             // Мышиный stripe переключает видимость. Клавиатурный Activate сначала фокусирует.
@@ -674,6 +689,9 @@ impl Presentation {
                 true
             }
             Action::ResolveImport(resolution) => return self.resolve_import(resolution),
+            Action::PrepareDelete(file) => return self.request_delete(file),
+            Action::ResolveDelete(decision) => return self.resolve_delete(decision),
+            Action::DismissDeleteUncertain => return self.dismiss_delete_uncertain(),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {
@@ -799,12 +817,16 @@ mod tests {
             ProjectMenuEntry::Command(name),
             ProjectMenuEntry::Command(relative),
             ProjectMenuEntry::Command(absolute),
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(delete),
         ] = menu.as_slice()
         else {
             panic!("unexpected tree menu");
         };
         assert_eq!(open.action, Action::ActivateTreeNode(row.id));
         assert!(open.enabled);
+        assert_eq!(delete.action, Action::PrepareDelete(FileId::Commands));
+        assert!(!delete.enabled);
         assert!(matches!(label, crate::localization::Key::TreeOpenIn));
         assert!(!enabled); // synthetic demo rows have no registered path
         assert_eq!(

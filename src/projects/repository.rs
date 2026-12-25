@@ -185,6 +185,24 @@ impl ProjectRepository {
         action(project)
     }
 
+    /// Изменение физических файлов, не каталога. Эксклюзивная блокировка
+    /// сериализует с читающими транзакциями save/import и сменой привязки.
+    /// Доменный сценарий получает только сохранённый снимок.
+    pub(super) fn with_project_exclusive<T, E: From<ProjectError>>(
+        &self,
+        id: &ProjectId,
+        action: impl FnOnce(&Project) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _lock = local_metadata::write_lock(&self.storage, LOCK_FILE).map_err(metadata_error)?;
+        let catalog = self.load_locked()?;
+        let project = catalog
+            .projects
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or(ProjectError::ProjectNotFound)?;
+        action(project)
+    }
+
     /// Оптимистическая транзакция: сравнить снимок связей под write-lock,
     /// изменить модель и записать каталог целиком, не теряя чужие изменения.
     pub(super) fn update_project(

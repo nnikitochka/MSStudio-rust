@@ -29,6 +29,9 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 rustix = { version = "=1.1.7", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# .trashinfo требует локального календарного времени; libc уже в графе.
+# Не запускаем date: fork временно наследует advisory locks других workers.
+libc = "=0.2.192"
 libloading = "=0.8.9"
 rustix = { version = "=1.1.7", features = ["event"] }
 raw-window-handle = "=0.6.2"

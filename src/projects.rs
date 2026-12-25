@@ -11,6 +11,7 @@ use crate::project_files::{ProjectTree, safe_open};
 
 mod artifact_stamp;
 mod artifact_zip;
+mod deletion;
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
@@ -25,7 +26,11 @@ mod server_plugins;
 mod stored_path;
 #[cfg(test)]
 mod tests;
+mod trash;
 
+pub use deletion::{
+    DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
+};
 pub use import::{ImportConflicts, ImportMode};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
@@ -37,6 +42,7 @@ pub use server_plugins::{
     PluginDependency, PluginFileState, PluginLoadOrder, PluginLoadPhase, PluginManifest,
     PluginPlatform,
 };
+pub use trash::TrashRepository;
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_ROOTS: usize = 16;
@@ -217,6 +223,21 @@ impl Project {
         Ok(())
     }
 
+    /// Точные логические ссылки на один и тот же абсолютный путь в
+    /// пересекающихся корнях проекта (имена ОС не преобразуются в UTF-8).
+    pub fn file_aliases(&self, source: &ProjectFileId) -> Result<Vec<ProjectFileId>, ProjectError> {
+        let absolute = self.edit_root(source)?.join(source.relative_path());
+        Ok(self
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let relative = absolute.strip_prefix(root.path()).ok()?;
+                safe_open::valid_relative_path(relative)
+                    .then(|| ProjectFileId::new(root.id(), relative.into()))
+            })
+            .collect())
+    }
+
     pub fn check_root(&self, id: &ServerRootId) -> Result<(), ProjectError> {
         let root = self.root(id)?;
         crate::project_files::check_registered_root(root.path())?;
@@ -337,6 +358,13 @@ pub enum ProjectError {
     ImportDestinationChanged,
     ImportRollbackFailed,
     ImportUnsupported,
+    DeleteInvalidFile,
+    DeleteChanged,
+    DeleteHasDraft,
+    DeleteDraftUnverifiable,
+    DeleteAliasLimit,
+    DeleteTrashUnavailable,
+    DeleteUnsupported,
 }
 
 impl From<io::Error> for ProjectError {

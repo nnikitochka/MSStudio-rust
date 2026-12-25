@@ -35,6 +35,91 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn pending_sources(&self) -> Vec<ProjectFileId> {
+        self.open_files
+            .iter()
+            .filter(|&&id| self.tab_has_pending_data(id))
+            .filter_map(|id| self.files.get(id)?.source.clone())
+            .collect()
+    }
+
+    pub(crate) fn delete_alias_candidates(
+        &self,
+        source: &ProjectFileId,
+    ) -> Option<Vec<ProjectFileId>> {
+        let mut candidates = HashSet::new();
+        for meta in self.files.values() {
+            if let Some(candidate) = meta.source.as_ref()
+                && candidate.relative_path().file_name() == source.relative_path().file_name()
+            {
+                candidates.insert(candidate.clone());
+                if candidates.len() > msstudio::projects::MAX_DELETE_ALIAS_CANDIDATES {
+                    return None;
+                }
+            }
+        }
+        Some(candidates.into_iter().collect())
+    }
+
+    pub(crate) fn sources_have_pending_data(&self, sources: &[ProjectFileId]) -> bool {
+        self.open_files.iter().any(|id| {
+            self.files
+                .get(id)
+                .and_then(|meta| meta.source.as_ref())
+                .is_some_and(|source| sources.contains(source))
+                && self.tab_has_pending_data(*id)
+        })
+    }
+
+    /// После подтверждённого переноса физический путь перестаёт быть
+    /// индексированным, даже если последующий scan завершился ошибкой или
+    /// имя занял новый файл. Его старый FileId/кеш не переезжают в новый inode.
+    pub(crate) fn remove_deleted_sources(&mut self, sources: &[ProjectFileId]) {
+        let ids: HashSet<_> = self
+            .files
+            .iter()
+            .filter_map(|(&id, meta)| sources.contains(meta.source.as_ref()?).then_some(id))
+            .collect();
+        let open: Vec<_> = self
+            .open_files
+            .iter()
+            .copied()
+            .filter(|id| ids.contains(id))
+            .collect();
+        for id in open {
+            if self.tab_has_pending_data(id) {
+                self.retained_files.insert(id);
+            } else {
+                self.close(id);
+            }
+        }
+        for &id in &ids {
+            if self.tab_has_pending_data(id) {
+                continue;
+            }
+            self.retained_files.remove(&id);
+            self.files.remove(&id);
+            self.previews.remove(&id);
+            self.images.remove(&id);
+            self.forget_edit(id);
+            self.carets.remove(&id);
+            self.cache.forget(id);
+        }
+        self.file_order.retain(|id| !ids.contains(id));
+        self.recent_files.retain(|id| !ids.contains(id));
+        if self
+            .selected_node
+            .is_some_and(|node| matches!(node, TreeId::File(id) if ids.contains(&id)))
+        {
+            self.selected_node = None;
+        }
+        for root in &mut self.server_trees {
+            self.indexed_nodes = self
+                .indexed_nodes
+                .saturating_sub(prune_files(&mut root.nodes, &ids));
+        }
+    }
+
     /// При неполном откате затронутые имена неизвестны. Перечитываем
     /// только чистые редакторские снимки корня; черновики не трогаем.
     pub(crate) fn refresh_import_root(&mut self, root: msstudio::projects::ServerRootId) {
@@ -469,6 +554,22 @@ fn scan_health(
             }
         }
     }
+}
+
+fn prune_files(nodes: &mut Vec<Node>, ids: &HashSet<FileId>) -> usize {
+    let mut removed = 0;
+    nodes.retain_mut(|node| match node {
+        Node::File(id) if ids.contains(id) => {
+            removed += 1;
+            false
+        }
+        Node::Folder { children, .. } => {
+            removed += prune_files(children, ids);
+            true
+        }
+        _ => true,
+    });
+    removed
 }
 
 fn collect_files(nodes: &[Node], files: &mut Vec<FileId>) {

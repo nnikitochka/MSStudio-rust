@@ -88,6 +88,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::CloseFocusedContent
         | Action::CloseFileGroup(..)
         | Action::SelectRoot(_)
+        | Action::PrepareDelete(_)
         | Action::AddServerRoot
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
@@ -126,7 +127,9 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::DismissProjectNotice
         | Action::MoveSwitcher(_)
         | Action::Window(WindowAction::ToggleMaximize)
-        | Action::ResolveImport(_) => false,
+        | Action::ResolveImport(_)
+        | Action::ResolveDelete(_)
+        | Action::DismissDeleteUncertain => false,
     })
 }
 

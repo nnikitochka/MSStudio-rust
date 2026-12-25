@@ -4,7 +4,10 @@ use eframe::egui::{Area, Button, Frame, Id, Modal, Order, ScrollArea, TextEdit, 
 
 use crate::{
     localization::Key,
-    presentation::{Action, ImportConflictModel, ProjectAction, ProjectManagerModel, RootControls},
+    presentation::{
+        Action, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel, ProjectAction,
+        ProjectManagerModel, RootControls,
+    },
     theme::metrics,
 };
 
@@ -35,6 +38,66 @@ impl Studio {
             if ui.button(self.localization.text(key)).clicked() {
                 actions.push(action);
             }
+        }
+    }
+
+    pub(super) fn delete_modal(&mut self, ui: &mut Ui, model: DeleteDialogModel) {
+        let mut action = None;
+        let response = Modal::new(Id::unique("file-delete-confirm"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectDeleteTitle));
+                ui.label(
+                    t.text(Key::ProjectDeleteBody)
+                        .replace("{root}", &model.root),
+                );
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 230.).clamp(60., 250.))
+                    .show_island(ui, |ui| {
+                        ui.label(&model.path);
+                    });
+                ui.weak(t.text(Key::ProjectDeleteExplain));
+                ui.horizontal(|ui| {
+                    if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                        action = Some(model.cancel);
+                    }
+                    if ui.button(t.text(Key::ProjectDeleteConfirm)).clicked() {
+                        action = Some(model.confirm);
+                    }
+                });
+            });
+        if response.should_close() {
+            action = Some(model.cancel);
+        }
+        if let Some(action) = action {
+            let effect = self.presentation.dispatch(action);
+            self.apply_effect(ui.ctx(), effect);
+        }
+    }
+
+    pub(super) fn delete_uncertain_modal(&mut self, ui: &mut Ui, model: DeleteUncertainModel) {
+        let response = Modal::new(Id::unique("file-delete-uncertain"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectDeleteUncertainTitle));
+                ui.label(t.text(Key::ProjectDeleteUncertainBody));
+                ui.label(t.text(Key::ProjectDeleteOriginal));
+                ui.label(&model.original);
+                if let Some(path) = &model.trash_path {
+                    ui.label(t.text(Key::ProjectDeletePossiblyPreserved));
+                    ui.label(path);
+                }
+                ui.button(t.text(Key::ProjectsClose)).clicked()
+            });
+        if response.inner || response.should_close() {
+            let effect = self.presentation.dispatch(model.close);
+            self.apply_effect(ui.ctx(), effect);
         }
     }
 

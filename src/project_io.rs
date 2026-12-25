@@ -10,7 +10,7 @@ use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
     Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
-    RootMaintenance,
+    RootMaintenance, TrashRepository,
 };
 
 use crate::{
@@ -23,11 +23,14 @@ use crate::{
     },
 };
 
+mod deletion;
+
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
+    trash: Result<TrashRepository, ProjectError>,
     saving: Option<(SaveJob, Receiver<SaveResult>)>,
     queued: Option<ProjectOperation>,
 }
@@ -39,6 +42,7 @@ impl ProjectIo {
             pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
+            trash: TrashRepository::default_local(),
             saving: None,
             queued: None,
         }
@@ -60,12 +64,13 @@ impl ProjectIo {
         self.pending = Some(receiver);
         let repository = self.repository.clone();
         let recovery = self.recovery.clone();
+        let trash = self.trash.clone();
         let wake = context.clone();
         if std::thread::Builder::new()
             .name("msstudio-project-io".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute(repository, recovery, operation)
+                    execute(repository, recovery, trash, operation)
                 }))
                 .unwrap_or(ProjectCompletion::Failed);
                 if sender.send(result).is_ok() {
@@ -207,9 +212,16 @@ fn unavailable_root(
 fn execute(
     repository: Result<ProjectRepository, ProjectError>,
     recovery: Result<RecoveryRepository, ProjectError>,
+    trash: Result<TrashRepository, ProjectError>,
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::PrepareDelete(task) => {
+            deletion::prepare(repository, recovery, trash, task)
+        }
+        ProjectOperation::MoveToTrash { task, prepared } => {
+            deletion::execute(repository, recovery, trash, task, *prepared)
+        }
         ProjectOperation::List => {
             ProjectCompletion::Listed(repository.and_then(|repo| repo.list()))
         }
@@ -638,6 +650,9 @@ mod tests {
             Ok(RecoveryRepository::new(
                 repo.storage_path().join("recovery-tests"),
             )),
+            Ok(TrashRepository::home_only(
+                repo.storage_path().to_path_buf(),
+            )),
             operation,
         ));
         complete(state, repo, effect);
@@ -694,10 +709,14 @@ mod tests {
                 ProjectMenuEntry::Command(name),
                 ProjectMenuEntry::Command(relative),
                 ProjectMenuEntry::Command(absolute),
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(delete),
             ] = menu.as_slice()
             else {
                 panic!("expected available file menu");
             };
+            assert!(delete.enabled);
+            assert!(matches!(delete.action, Action::PrepareDelete(_)));
             for command in [name, relative] {
                 assert_eq!(
                     state.dispatch(command.action),
@@ -980,9 +999,14 @@ mod tests {
         drop(zip.finish().unwrap());
 
         let op = ProjectOperation::Open { id, restore: None };
-        let ProjectCompletion::Opened(Ok((project, _))) =
-            execute(Ok(repo.clone()), recovery.clone(), op)
-        else {
+        let ProjectCompletion::Opened(Ok((project, _))) = execute(
+            Ok(repo.clone()),
+            recovery.clone(),
+            Ok(TrashRepository::home_only(
+                repo.storage_path().to_path_buf(),
+            )),
+            op,
+        ) else {
             panic!("expected successful open");
         };
         assert!(
@@ -1001,9 +1025,14 @@ mod tests {
             name: "proxy".to_owned(),
             path: proxy,
         };
-        let ProjectCompletion::Added(Ok((project, root, _))) =
-            execute(Ok(repo.clone()), recovery, op)
-        else {
+        let ProjectCompletion::Added(Ok((project, root, _))) = execute(
+            Ok(repo.clone()),
+            recovery,
+            Ok(TrashRepository::home_only(
+                repo.storage_path().to_path_buf(),
+            )),
+            op,
+        ) else {
             panic!("expected successful add");
         };
         assert_eq!(root.core(), Some(&CoreDetection::Unknown));
@@ -1071,6 +1100,9 @@ mod tests {
             let completion = execute(
                 Ok(self.repo.clone()),
                 Ok(self.recovery.clone()),
+                Ok(TrashRepository::home_only(
+                    self.repo.storage_path().to_path_buf(),
+                )),
                 ProjectOperation::Open {
                     id: self.project_id,
                     restore: None,
@@ -3555,5 +3587,146 @@ mod tests {
         complete(&mut state, &repo, effect);
         assert!(state.model().project.unwrap().repair.is_some());
         assert_eq!(fs::read_to_string(incoming).unwrap(), "copy source");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_dispatch_modal_cancel_dirty_and_clean_tab_reconciliation() {
+        use crate::{
+            localization::Key,
+            presentation::{
+                DeleteDecision, ExternalOpenTarget, ProjectMenuEntry, project_row_menu,
+            },
+        };
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        let proxy = sandbox.0.join("proxy");
+        fs::create_dir_all(game.join("folder")).unwrap();
+        fs::create_dir(&proxy).unwrap();
+        fs::write(game.join("same.txt"), "first").unwrap();
+        fs::write(proxy.join("same.txt"), "other").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("Delete").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let project = repo.add_root(&project.id(), "Proxy", &proxy).unwrap();
+        let game_id = project.roots()[0].id();
+        let proxy_id = project.roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let folder = panel
+            .rows
+            .iter()
+            .find(|row| matches!(row.id, TreeId::Folder(_)))
+            .unwrap();
+        assert!(!project_row_menu(&state, folder).iter().any(|entry| matches!(entry, ProjectMenuEntry::Command(c) if matches!(c.action, Action::PrepareDelete(_)))));
+        let TreeId::File(first) = panel
+            .rows
+            .iter()
+            .find(|row| row.label.as_ref() == "same.txt")
+            .unwrap()
+            .id
+        else {
+            panic!("expected a file")
+        };
+        let target = state.import_target(panel.epoch, game_id, None).unwrap();
+        action(&mut state, &repo, Action::OpenFile(first));
+        action(&mut state, &repo, Action::SelectRoot(proxy_id));
+        let TreeId::File(other) = state.model().project.unwrap().rows[0].id else {
+            panic!("expected other file")
+        };
+        action(&mut state, &repo, Action::OpenFile(other));
+        action(&mut state, &repo, Action::SelectRoot(game_id));
+        let effect = state.dispatch(Action::PrepareDelete(first));
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::PrepareDelete(_))
+        ));
+        assert!(state.delete_progress().is_some());
+        assert!(state.import_target(panel.epoch, game_id, None).is_none());
+        assert_eq!(
+            state.import_dropped(target.clone(), vec![proxy.join("same.txt")]),
+            Effect::None
+        );
+        assert_eq!(state.dispatch(Action::ManageProjects), Effect::None);
+        assert_eq!(
+            state.dispatch(Action::OpenFileExternally(
+                first,
+                ExternalOpenTarget::FileManager
+            )),
+            Effect::None
+        );
+        assert_eq!(state.dispatch(Action::SelectRoot(proxy_id)), Effect::None);
+        complete(&mut state, &repo, effect);
+        let dialog = state.delete_dialog_model().unwrap();
+        assert_eq!(dialog.path, game.join("same.txt").to_str().unwrap());
+        assert_eq!(dialog.root, "Game");
+        assert!(!repo.storage_path().join("Trash").exists());
+        assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
+        assert!(state.delete_dialog_model().is_none() && game.join("same.txt").exists());
+        action(&mut state, &repo, Action::OpenFile(first));
+        assert!(state.update_text(first, "draft edit".into(), std::time::Instant::now()));
+        assert_eq!(
+            state.dispatch(Action::PrepareDelete(first)),
+            Effect::Changed
+        );
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectDeleteHasDraft, true))
+        ));
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        // Нормальное автосохранение делает файл снова допустимым к удалению.
+        for _ in 0..2 {
+            let job = state.next_save(std::time::Instant::now(), true).0.unwrap();
+            let result = execute_save(Ok(repo.clone()), Ok(recovery.clone()), job);
+            assert_eq!(result.result, Ok(()));
+            assert!(state.finish_save(result));
+        }
+        action(&mut state, &repo, Action::PrepareDelete(first));
+        let dialog = state.delete_dialog_model().unwrap();
+        let effect = state.dispatch(dialog.confirm);
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::MoveToTrash { .. })
+        ));
+        assert!(state.delete_moving());
+        assert_eq!(state.dispatch(Action::ManageProjects), Effect::None);
+        assert_eq!(
+            state.dispatch(Action::ResolveDelete(DeleteDecision::Cancel)),
+            Effect::None
+        );
+        assert_eq!(
+            state.dispatch(Action::Window(crate::presentation::WindowAction::Close)),
+            Effect::None
+        );
+        complete(&mut state, &repo, effect);
+        assert!(!game.join("same.txt").exists());
+        assert_eq!(fs::read_to_string(proxy.join("same.txt")).unwrap(), "other");
+        let tabs = state.model().editor.tabs;
+        assert_eq!(tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [other]);
+        assert!(
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| row.label.as_ref() != "same.txt")
+        );
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectFileTrashed, true))
+        ));
+        assert!(!state.delete_moving());
+        let trash_files = repo.storage_path().join("Trash/files");
+        let moved = fs::read_dir(trash_files)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(moved).unwrap(), "draft edit");
+        assert_eq!(repo.open(&project.id()).unwrap(), project);
     }
 }

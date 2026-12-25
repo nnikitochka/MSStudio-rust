@@ -42,6 +42,15 @@ impl RecoveryRepository {
         Ok(Vec::new())
     }
 
+    pub(super) fn has_draft_at_path(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+        _: super::trash::PhysicalFile,
+    ) -> Result<bool, ProjectError> {
+        Err(ProjectError::DeleteUnsupported)
+    }
+
     pub fn recover(
         &self,
         _: &Project,
