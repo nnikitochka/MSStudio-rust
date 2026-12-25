@@ -6,7 +6,8 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem},
+    localization::Key,
+    presentation::{Action, ExternalOpenTarget, FileKind, ProjectModel, ProjectRow, TreeItem},
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
 };
@@ -411,7 +412,28 @@ impl Studio {
                 if command.separator_before {
                     ui.separator();
                 }
-                if ui
+                if command.submenu {
+                    ui.menu_button(self.localization.text(command.label), |ui| {
+                        let Action::OpenFileExternally(file, _) = command.action else {
+                            return;
+                        };
+                        for (key, target) in [
+                            (
+                                Key::TreeRevealInFileManager,
+                                ExternalOpenTarget::FileManager,
+                            ),
+                            (
+                                Key::TreeOpenAssociatedApplication,
+                                ExternalOpenTarget::AssociatedApplication,
+                            ),
+                        ] {
+                            if ui.button(self.localization.text(key)).clicked() {
+                                actions.push(Action::OpenFileExternally(file, target));
+                                ui.close();
+                            }
+                        }
+                    });
+                } else if ui
                     .add_enabled(
                         command.enabled,
                         eframe::egui::Button::new(self.localization.text(command.label)),

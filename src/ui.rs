@@ -318,6 +318,11 @@ impl Studio {
                 context.request_repaint();
             }
             Effect::Clipboard(text) => context.copy_text(text),
+            Effect::OpenExternal(path, target) => {
+                if let Err(error) = crate::platform_open::open(&path, target) {
+                    eprintln!("Не удалось открыть файл во внешнем приложении: {error}");
+                }
+            }
         }
     }
 

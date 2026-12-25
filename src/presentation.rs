@@ -111,6 +111,12 @@ pub(crate) enum FilePathKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ExternalOpenTarget {
+    FileManager,
+    AssociatedApplication,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum WindowAction {
     Minimize,
     ToggleMaximize,
@@ -152,6 +158,7 @@ pub(crate) enum Action {
     OpenSearch,
     RevealFile(FileId),
     CopyFilePath(FileId, FilePathKind),
+    OpenFileExternally(FileId, ExternalOpenTarget),
     CloseFile(FileId),
     CloseFocusedContent,
     CloseFileGroup(FileId, TabGroup),
@@ -171,6 +178,7 @@ pub(crate) enum Effect {
     Window(WindowAction),
     Project(ProjectOperation),
     Clipboard(String),
+    OpenExternal(std::path::PathBuf, ExternalOpenTarget),
 }
 
 pub(crate) struct Presentation {
@@ -704,6 +712,24 @@ impl Presentation {
                 };
                 return value.map_or(Effect::None, Effect::Clipboard);
             }
+            Action::OpenFileExternally(file, target) => {
+                let Some(source) = self
+                    .workspace
+                    .file(file)
+                    .and_then(|meta| meta.source.as_ref())
+                else {
+                    return Effect::None;
+                };
+                let Some(root) = self.projects.active_project().and_then(|project| {
+                    project
+                        .roots()
+                        .iter()
+                        .find(|root| root.id() == source.root_id())
+                }) else {
+                    return Effect::None;
+                };
+                return Effect::OpenExternal(root.path().join(source.relative_path()), target);
+            }
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
@@ -786,20 +812,26 @@ mod tests {
             .find(|row| matches!(row.id, TreeId::File(FileId::Commands)))
             .unwrap();
 
-        assert_eq!(row.context.len(), 4);
+        assert_eq!(row.context.len(), 5);
         assert_eq!(row.context[0].action, Action::ActivateTreeNode(row.id));
         assert!(!row.context[0].separator_before);
-        assert_eq!(
-            row.context[1].action,
-            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
-        );
+        assert!(matches!(
+            row.context[1].label,
+            crate::localization::Key::TreeOpenIn
+        ));
+        assert!(row.context[1].submenu);
         assert!(row.context[1].separator_before);
         assert_eq!(
             row.context[2].action,
+            Action::CopyFilePath(FileId::Commands, FilePathKind::Name)
+        );
+        assert!(row.context[2].separator_before);
+        assert_eq!(
+            row.context[3].action,
             Action::CopyFilePath(FileId::Commands, FilePathKind::Relative)
         );
         assert_eq!(
-            row.context[3].action,
+            row.context[4].action,
             Action::CopyFilePath(FileId::Commands, FilePathKind::Absolute)
         );
     }

@@ -5,8 +5,8 @@ use msstudio::projects::ServerRootId;
 use std::sync::Arc;
 
 use super::{
-    Action, FilePathKind, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget,
-    WindowAction,
+    Action, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, PanelSizes, Presentation,
+    SwitchTarget, WindowAction,
 };
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
@@ -131,6 +131,7 @@ pub(crate) struct ContextCommand {
     pub action: Action,
     pub enabled: bool,
     pub separator_before: bool,
+    pub submenu: bool,
 }
 
 impl ContextCommand {
@@ -140,6 +141,7 @@ impl ContextCommand {
             action,
             enabled: true,
             separator_before: false,
+            submenu: false,
         }
     }
     fn enabled(self, enabled: bool) -> Self {
@@ -148,6 +150,13 @@ impl ContextCommand {
     fn separator(self) -> Self {
         Self {
             separator_before: true,
+            ..self
+        }
+    }
+
+    fn submenu(self) -> Self {
+        Self {
+            submenu: true,
             ..self
         }
     }
@@ -842,6 +851,15 @@ fn collect_rows(workspace: &Workspace, nodes: &[Node], depth: usize, rows: &mut 
                     disclosure_action: None,
                     context: vec![
                         ContextCommand::new(Key::TreeOpen, Action::ActivateTreeNode(node_id)),
+                        ContextCommand::new(
+                            Key::TreeOpenIn,
+                            Action::OpenFileExternally(
+                                *id,
+                                ExternalOpenTarget::AssociatedApplication,
+                            ),
+                        )
+                        .separator()
+                        .submenu(),
                         ContextCommand::new(
                             Key::TreeCopyName,
                             Action::CopyFilePath(*id, FilePathKind::Name),
