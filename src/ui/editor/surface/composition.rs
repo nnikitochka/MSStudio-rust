@@ -44,6 +44,10 @@ pub(super) struct Target<'a> {
 
 impl Preview {
     pub fn update(&mut self, text: &str, active: Option<Range<usize>>) {
+        if text.is_empty() {
+            self.clear();
+            return;
+        }
         let limit = text.floor_char_boundary(MAX_VISIBLE_BYTES.min(text.len()));
         let raw = &text[..limit];
         self.text.clear();

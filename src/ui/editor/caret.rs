@@ -56,6 +56,10 @@ impl Blink {
     }
 }
 
+pub(super) fn clear(ctx: &eframe::egui::Context) {
+    ctx.data_mut(|data| data.remove::<Blink>(Id::unique("config-editor-caret")));
+}
+
 pub(super) fn paint_virtual(
     ui: &Ui,
     widget: Id,
@@ -77,7 +81,7 @@ pub(super) fn paint_virtual(
         )
     });
     if !focused {
-        ui.ctx().data_mut(|data| data.remove::<Blink>(state_id));
+        clear(ui.ctx());
         return;
     }
     let frame = ui.ctx().cumulative_frame_nr();

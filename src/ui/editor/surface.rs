@@ -39,6 +39,7 @@ struct Interaction {
     owner: Id,
     frame: u64,
     caret: usize,
+    revision: msstudio::editor_engine::Revision,
     gesture: Gesture,
     text_drag: Option<text_drag::Drag>,
     comment_link: comment_link::LinkGesture,
@@ -392,7 +393,8 @@ pub(super) struct Surface<'a> {
     focused: bool,
     viewport_rect: Rect,
     previous_owner: bool,
-    prepainted: bool,
+    prepaint_activity: bool,
+    revision_changed: bool,
     overflow: bool,
     interrupt_previous: bool,
 }
@@ -427,6 +429,7 @@ impl<'a> Surface<'a> {
             owner,
             frame: ui.ctx().cumulative_frame_nr(),
             caret,
+            revision: model.revision,
             gesture: Gesture::default(),
             text_drag: None,
             comment_link: comment_link::LinkGesture::default(),
@@ -623,6 +626,8 @@ impl<'a> Surface<'a> {
             && previous_projection.is_some_and(|stamp| stamp != (model.revision, model.primary));
         state.projected = projecting.then_some((model.revision, model.primary));
         let old_caret = state.caret;
+        let revision_changed = state.revision != model.revision;
+        state.revision = model.revision;
         let frame = ui.ctx().cumulative_frame_nr();
         let prepaint = ui.ctx().data(|data| {
             data.get_temp::<(Id, u64, bool)>(Id::unique("editor-prepaint-activity"))
@@ -665,7 +670,8 @@ impl<'a> Surface<'a> {
             focused,
             viewport_rect,
             previous_owner,
-            prepainted,
+            prepaint_activity: prepaint.is_some_and(|(_, _, activity)| activity),
+            revision_changed,
             overflow,
             interrupt_previous,
         })
@@ -1069,6 +1075,7 @@ impl<'a> Surface<'a> {
             commands.push(EditorInput::EndTyping);
         }
         if self.focused && self.overflow {
+            caret::clear(ui.ctx());
             self.state.owned_last_frame = false;
             self.state.store(ui.ctx());
             return Some(Err(Label::EditorInputInterrupted));
@@ -1261,20 +1268,33 @@ impl<'a> Surface<'a> {
                             if surrounding_blocked {
                                 return false;
                             }
-                            composition_activity = true;
+                            // Wayland подтверждает даже пустое состояние IME
+                            // после обновления позиции каретки. Без видимого
+                            // изменения это не активность пользователя и не
+                            // повод запускать следующий кадр.
+                            if text.is_empty()
+                                && self.state.preedit.is_empty()
+                                && !self.state.preedit_active
+                            {
+                                return false;
+                            }
+                            let mut next = composition::Preview::default();
+                            next.update(text, active_range_chars.clone());
+                            composition_activity |= next != self.state.preedit;
                             self.state.preedit_active = !text.is_empty();
                             if self.state.preedit_active {
                                 self.state.vertical_goal = None;
                                 if !self.state.owns_composition {
                                     commands.push(EditorInput::EndTyping);
+                                    composition_activity = true;
                                 }
                                 self.state.invalid_ime_commit = false;
                                 self.state.owns_composition = true;
                                 self.state.composition_revision = Some(model.revision);
                             }
-                            self.state.preedit.update(text, active_range_chars.clone());
-                            self.state.projection_dirty =
-                                self.preview_rendered.as_ref() != Some(&self.state.preedit);
+                            self.state.preedit = next;
+                            self.state.projection_dirty = self.preview_rendered.as_ref()
+                                != (!self.state.preedit.is_empty()).then_some(&self.state.preedit);
                             return false;
                         }
                         Event::Ime(ImeEvent::DeleteSurrounding {
@@ -1303,6 +1323,12 @@ impl<'a> Surface<'a> {
                             })
                         }
                         Event::Ime(ImeEvent::Commit(text)) => {
+                            if text.is_empty()
+                                && !self.state.owns_composition
+                                && self.state.preedit.is_empty()
+                            {
+                                return false;
+                            }
                             composition_activity = true;
                             let valid_owner = !self.state.invalid_ime_commit
                                 && (self.previous_owner || self.state.owns_composition);
@@ -1438,7 +1464,15 @@ impl<'a> Surface<'a> {
                             self.state.caret,
                             (rect, left),
                             self.viewport_rect,
-                            composition_activity || !commands.is_empty() || self.prepainted,
+                            composition_activity
+                                || interrupt_ime
+                                || !self.previous_owner
+                                || self.revision_changed
+                                || self.prepaint_activity
+                                || commands.iter().any(wakes_caret)
+                                || self.pointer.iter().any(|hit| {
+                                    hit.kind == PointerKind::Press && hit.target.is_some()
+                                }),
                             color(palette.caret),
                         );
                     } else {
@@ -1472,8 +1506,11 @@ impl<'a> Surface<'a> {
                     });
                 }
             }
-        } else if ui.is_enabled() {
-            ui.memory_mut(|memory| memory.surrender_focus(self.state.owner));
+        } else {
+            caret::clear(ui.ctx());
+            if ui.is_enabled() {
+                ui.memory_mut(|memory| memory.surrender_focus(self.state.owner));
+            }
         }
         self.state.store(ui.ctx());
         if stale_commit {
@@ -1543,6 +1580,18 @@ fn keyboard_event(event: &mut Event, os: eframe::egui::os::OperatingSystem) -> O
         } => key_command(*key, *modifiers, os),
         _ => None,
     }
+}
+
+/// Эти команды обслуживают состояние, буфер обмена или прокрутку,
+/// но не перемещают каретку и не редактируют документ.
+fn wakes_caret(command: &EditorInput) -> bool {
+    !matches!(
+        command,
+        EditorInput::EndTyping
+            | EditorInput::PublishSelection
+            | EditorInput::Copy
+            | EditorInput::ScrollRows(_)
+    )
 }
 
 fn publishes_keyboard_selection(command: &EditorInput) -> bool {
