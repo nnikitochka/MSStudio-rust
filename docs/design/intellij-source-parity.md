@@ -54,7 +54,7 @@
 
 ## Отличие локального Java-форка от upstream IDEA
 
-У пользовательского Java-форка есть собственные продуктовые окна: `Files` (слева), `Plugins` (слева), `Logs` (справа), `Hex` (снизу), регистрация в `msstudio-customization/ide-customization/resources/intellij.msstudio.ide.customization.xml:26–42`. `ProjectFrameCapabilitiesProvider.kt:16–29` ограничивает стандартный Project для server folder. Это отдельные функции продукта, а не универсальная геометрия нового UI. Текущий Rust shell с демонстрационными Project, Terminal и File Details не реализует эти продуктовые сервисы и не выдаёт Details за Structure либо Logs. Добавление самих сервисов — отдельная согласованная задача.
+У пользовательского Java-форка есть собственные продуктовые окна: `Files` (слева), `Plugins` (слева), `Logs` (справа), `Hex` (снизу), регистрация в `msstudio-customization/ide-customization/resources/intellij.msstudio.ide.customization.xml:26–42`. `ProjectFrameCapabilitiesProvider.kt:16–29` ограничивает стандартный Project для server folder. Это отдельные функции продукта, а не универсальная геометрия нового UI. Текущий Rust shell с Project и Terminal не реализует эти продуктовые сервисы. Прежняя демонстрационная File Details удалена по решению владельца; не подменяем ею Structure либо Logs. Добавление самих сервисов — отдельная согласованная задача.
 
 ## Область подтверждения
 

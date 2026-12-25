@@ -136,7 +136,6 @@ pub(crate) struct ToolbarModel {
 pub(crate) struct RailsModel {
     pub project: Control,
     pub terminal: Control,
-    pub details: Control,
 }
 
 pub(crate) struct MenuItem {
@@ -145,7 +144,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 4],
+    pub items: [MenuItem; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -439,18 +438,6 @@ pub(crate) struct TerminalModel {
     pub hide: Control,
 }
 
-pub(crate) struct DetailsModel {
-    pub title: Key,
-    pub active: bool,
-    pub focus_action: Action,
-    pub maximize_action: Action,
-    pub hide: Control,
-    pub empty: Key,
-    pub notice: Key,
-    pub file_name: Option<Arc<str>>,
-    pub language: Option<&'static str>,
-}
-
 pub(crate) struct SyntaxStatus {
     pub format: SyntaxFormat,
     pub errors: usize,
@@ -529,7 +516,6 @@ pub(crate) struct WorkbenchModel {
     pub menu: Option<MenuModel>,
     pub project: Option<ProjectModel>,
     pub editor: EditorModel,
-    pub details: Option<DetailsModel>,
     pub terminal: Option<TerminalModel>,
     pub status: StatusModel,
     pub focus: FocusTarget,
@@ -597,7 +583,6 @@ impl WorkbenchModel {
         let open_files = state.workspace.open_files();
         let show_project = state.panel_visible(PanelId::Project);
         let show_terminal = state.panel_visible(PanelId::Terminal);
-        let show_details = state.panel_visible(PanelId::Details);
         Self {
             toolbar: ToolbarModel {
                 roots: state
@@ -652,12 +637,6 @@ impl WorkbenchModel {
                     Key::TerminalToggle,
                     Icon::Terminal,
                     PanelId::Terminal,
-                    state,
-                ),
-                details: Control::panel(
-                    Key::FileDetailsToggle,
-                    Icon::Panel,
-                    PanelId::Details,
                     state,
                 ),
             },
@@ -799,28 +778,6 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),
-            details: show_details.then_some(DetailsModel {
-                title: Key::FileDetailsTitle,
-                active: state.focus == FocusTarget::Panel(PanelId::Details),
-                focus_action: Action::FocusPanel(PanelId::Details),
-                maximize_action: Action::TogglePanelMaximized(PanelId::Details),
-                hide: Control::new(
-                    Key::FileDetailsHide,
-                    Icon::X,
-                    Action::HidePanel(PanelId::Details),
-                ),
-                empty: Key::FileDetailsEmpty,
-                notice: state
-                    .workspace
-                    .active_file()
-                    .map_or(Key::FileDetailsPreview, |id| {
-                        image_notice.unwrap_or_else(|| {
-                            super::editing::status_label(state.workspace.edit_status(id))
-                        })
-                    }),
-                file_name: active.map(|doc| doc.name.clone()),
-                language: active.map(|doc| doc.language),
-            }),
             status: StatusModel {
                 project: project_name.clone(),
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
@@ -904,8 +861,7 @@ impl WorkbenchModel {
 pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
     let show_project = state.panel_visible(PanelId::Project);
     let show_terminal = state.panel_visible(PanelId::Terminal);
-    let show_details = state.panel_visible(PanelId::Details);
-    let any_visible = show_project || show_terminal || show_details;
+    let any_visible = show_project || show_terminal;
     MenuModel {
         items: [
             MenuItem {
@@ -939,18 +895,6 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
                 shortcut: "Alt+F12",
-            },
-            MenuItem {
-                control: Control::new(
-                    if show_details {
-                        Key::HideDetails
-                    } else {
-                        Key::ShowDetails
-                    },
-                    Icon::Panel,
-                    Action::TogglePanel(PanelId::Details),
-                ),
-                shortcut: "",
             },
             MenuItem {
                 control: Control {
@@ -997,7 +941,6 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
         tools: [
             (PanelId::Project, Key::ProjectTitle),
             (PanelId::Terminal, Key::TerminalTitle),
-            (PanelId::Details, Key::FileDetailsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

@@ -954,13 +954,7 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<editor::DocumentUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
-        self.rails(
-            ui,
-            layout.left_rail,
-            layout.right_rail,
-            &model.rails,
-            actions,
-        );
+        self.rails(ui, layout.left_rail, &model.rails, actions);
         for rect in layout.island_surfaces() {
             island(ui, rect, self.palette);
         }
@@ -978,9 +972,6 @@ impl Studio {
         } else {
             self.editor(ui, layout.editor, &model.editor, actions)
         };
-        if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
-            self.details_panel(ui, rect, panel, actions);
-        }
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);
         }

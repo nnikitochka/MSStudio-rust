@@ -15,10 +15,8 @@ pub(super) struct WorkbenchLayout {
     pub window: Rect,
     pub toolbar: Rect,
     pub left_rail: Rect,
-    pub right_rail: Rect,
     pub project: Option<Rect>,
     pub editor: Rect,
-    pub details: Option<Rect>,
     pub terminal: Option<Rect>,
     pub status: Rect,
     dividers: Vec<PanelDivider>,
@@ -93,7 +91,6 @@ impl PanelDivider {
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project => delta.x,
-            PanelId::Details => -delta.x,
             PanelId::Terminal => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -137,14 +134,11 @@ impl WorkbenchLayout {
             pos2(window.left(), workbench.top()),
             pos2(workbench.left(), workbench.bottom()),
         );
-        let right_rail = Rect::from_min_max(
-            pos2(workbench.right(), workbench.top()),
-            pos2(window.right(), workbench.bottom()),
-        );
-
+        // Правая узкая полоса остаётся частью симметричного chrome,
+        // но не содержит инструмента или интерактивного placeholder.
         let workbench = workbench.shrink(metrics::ISLAND_INSET);
         let mut editor = workbench;
-        let mut dividers = Vec::with_capacity(3);
+        let mut dividers = Vec::with_capacity(2);
         let gap = metrics::ISLAND_GAP;
         let minimum = metrics::SPLITTER_MIN;
         let maxed = model.maximized_panel;
@@ -175,62 +169,19 @@ impl WorkbenchLayout {
             panel
         });
 
-        let project_visible = model.project.is_some();
-        let details_visible = model.details.is_some();
-        let total_width = workbench.width().max(0.);
-        let side_count = f32::from(u8::from(project_visible) + u8::from(details_visible));
-        // При обычных размерах зазор ровно 6; в крайних ограничениях
-        // сначала оставляем место редактору, не создавая отрицательных rect.
-        let side_gap = if side_count == 0. {
-            gap
-        } else {
-            gap.min((total_width - minimum).max(0.) / side_count)
-        };
-        let available = (total_width - side_count * side_gap - minimum).max(0.);
-        let side_min = minimum.min(available / side_count.max(1.));
-        let project_max = (available - if details_visible { side_min } else { 0. }).max(side_min);
-        let details_max = (available - if project_visible { side_min } else { 0. }).max(side_min);
-
-        let mut project_width = if project_visible {
-            f32::from(model.sizes.project_width).clamp(side_min, project_max)
-        } else {
-            0.
-        };
-        let mut details_width = if details_visible {
-            f32::from(model.sizes.details_width).clamp(side_min, details_max)
-        } else {
-            0.
-        };
-
-        // При нехватке места пропорционально сжимаем только отображаемую
-        // часть, не записывая в модель временные размеры.
-        if project_width + details_width > available {
-            let base = side_count * side_min;
-            let spare = project_width + details_width - base;
-            if spare > 0. {
-                let ratio = ((available - base) / spare).clamp(0., 1.);
-                if project_visible {
-                    project_width = side_min + (project_width - side_min) * ratio;
-                }
-                if details_visible {
-                    details_width = side_min + (details_width - side_min) * ratio;
-                }
-            }
-        }
-
-        // Максимизация тоже временная: выбранная панель занимает доступное
-        // место, не изменяя сохранённую ширину ни одной из панелей.
-        if maxed == Some(PanelId::Project) && project_visible {
-            project_width = (available - details_width).max(0.);
-        } else if maxed == Some(PanelId::Details) && details_visible {
-            details_width = (available - project_width).max(0.);
-        }
-
-        let project = project_visible.then(|| {
-            let panel = Rect::from_min_max(
-                editor.min,
-                pos2(editor.left() + project_width, editor.bottom()),
-            );
+        let project = model.project.as_ref().map(|_| {
+            let total_width = workbench.width().max(0.);
+            // При временном сжатии сначала оставляем место редактору.
+            let side_gap = gap.min((total_width - minimum).max(0.));
+            let available = (total_width - side_gap - minimum).max(0.);
+            let side_min = minimum.min(available);
+            let width = if maxed == Some(PanelId::Project) {
+                available
+            } else {
+                f32::from(model.sizes.project_width).clamp(side_min, available)
+            };
+            let panel =
+                Rect::from_min_max(editor.min, pos2(editor.left() + width, editor.bottom()));
             editor.min.x = panel.right() + side_gap;
             dividers.push(PanelDivider::new(
                 PanelId::Project,
@@ -238,27 +189,9 @@ impl WorkbenchLayout {
                     pos2(panel.right(), panel.top()),
                     pos2(editor.left(), panel.bottom()),
                 ),
-                project_width,
+                width,
                 total_width,
-                available - details_width,
-            ));
-            panel
-        });
-        let details = details_visible.then(|| {
-            let panel = Rect::from_min_max(
-                pos2(editor.right() - details_width, editor.top()),
-                editor.max,
-            );
-            editor.max.x = panel.left() - side_gap;
-            dividers.push(PanelDivider::new(
-                PanelId::Details,
-                Rect::from_min_max(
-                    pos2(editor.right(), panel.top()),
-                    pos2(panel.left(), panel.bottom()),
-                ),
-                details_width,
-                total_width,
-                available - project_width,
+                available,
             ));
             panel
         });
@@ -267,10 +200,8 @@ impl WorkbenchLayout {
             window,
             toolbar,
             left_rail,
-            right_rail,
             project,
             editor,
-            details,
             terminal,
             status,
             dividers,
@@ -292,8 +223,7 @@ impl WorkbenchLayout {
         };
         [
             self.project.map(|rect| between(rect, true)),
-            Some(between(self.editor, self.details.is_some())),
-            self.details.map(|rect| between(rect, false)),
+            Some(between(self.editor, false)),
             self.terminal,
         ]
         .into_iter()
@@ -335,16 +265,13 @@ mod tests {
 
     #[test]
     fn all_panels_fit_minimum_window_with_island_gaps() {
-        let mut state = Presentation::default();
-        state.dispatch(Action::TogglePanel(PanelId::Details));
+        let state = Presentation::default();
         let layout = WorkbenchLayout::new(window(), &state.model());
         let project = layout.project.unwrap();
-        let details = layout.details.unwrap();
         let terminal = layout.terminal.unwrap();
         assert!(layout.editor.width() >= metrics::SPLITTER_MIN);
         assert!(layout.editor.height() > 0.);
         assert!((layout.editor.left() - project.right() - metrics::ISLAND_GAP).abs() < 0.01);
-        assert!((details.left() - layout.editor.right() - metrics::ISLAND_GAP).abs() < 0.01);
         assert!((terminal.top() - layout.editor.bottom() - metrics::ISLAND_GAP).abs() < 0.01);
         assert_eq!(metrics::ISLAND_GAP, 6.);
         for divider in &layout.dividers {
@@ -355,7 +282,7 @@ mod tests {
             };
             assert!((thickness - 6.).abs() < 0.01);
         }
-        for rect in [project, layout.editor, details, terminal, layout.status] {
+        for rect in [project, layout.editor, terminal, layout.status] {
             assert!(layout.window.contains_rect(rect));
         }
     }
@@ -462,9 +389,7 @@ mod tests {
     #[test]
     fn side_widths_survive_window_resize_temporary_clamp_and_panel_visibility() {
         let mut state = Presentation::default();
-        state.dispatch(Action::TogglePanel(PanelId::Details));
-        state.dispatch(Action::ResizePanel(PanelId::Project, 420));
-        state.dispatch(Action::ResizePanel(PanelId::Details, 340));
+        state.dispatch(Action::ResizePanel(PanelId::Project, 620));
         let desired = state.model().sizes;
         let wide = Rect::from_min_size(pos2(0., 0.), vec2(1500., 900.));
         let medium = Rect::from_min_size(pos2(30., 25.), vec2(1050., 650.));
@@ -473,13 +398,11 @@ mod tests {
 
         for rect in [wide, medium, wide] {
             let layout = WorkbenchLayout::new(rect, &state.model());
-            assert_eq!(layout.project.unwrap().width(), 420.);
-            assert_eq!(layout.details.unwrap().width(), 340.);
+            assert_eq!(layout.project.unwrap().width(), 620.);
             assert!(layout.editor.width() >= metrics::SPLITTER_MIN);
         }
         let clamped = WorkbenchLayout::new(narrow, &state.model());
-        assert!(clamped.project.unwrap().width() < 420.);
-        assert!(clamped.details.unwrap().width() < 340.);
+        assert!(clamped.project.unwrap().width() < 620.);
         assert!(clamped.editor.width() >= metrics::SPLITTER_MIN - 0.01);
         let divider = clamped
             .dividers
@@ -501,36 +424,32 @@ mod tests {
         let layout = WorkbenchLayout::new(tiny, &state.model());
         assert!(layout.editor.width() >= metrics::SPLITTER_MIN - 0.01);
         assert!(layout.project.unwrap().width() >= 0.);
-        assert!(layout.details.unwrap().width() >= 0.);
 
-        // Скрытие, растягивание и восстановление меняют только фактический вид.
-        state.dispatch(Action::HidePanel(PanelId::Details));
-        assert_eq!(
+        // Скрытие и максимизация не изменяют предпочтительную ширину.
+        state.dispatch(Action::HidePanel(PanelId::Project));
+        assert!(
             WorkbenchLayout::new(narrow, &state.model())
                 .project
-                .unwrap()
-                .width(),
-            420.
+                .is_none()
         );
-        state.dispatch(Action::TogglePanel(PanelId::Details));
-        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        state.dispatch(Action::TogglePanel(PanelId::Project));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Project));
         assert!(
             WorkbenchLayout::new(wide, &state.model())
-                .details
+                .project
                 .unwrap()
                 .width()
-                > 340.
+                > 620.
         );
         assert!(
             WorkbenchLayout::new(narrow, &state.model()).editor.width()
                 >= metrics::SPLITTER_MIN - 0.01
         );
-        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Project));
         state.dispatch(Action::ToggleAllPanels);
         state.dispatch(Action::ToggleAllPanels);
         let restored = WorkbenchLayout::new(wide, &state.model());
-        assert_eq!(restored.project.unwrap().width(), 420.);
-        assert_eq!(restored.details.unwrap().width(), 340.);
+        assert_eq!(restored.project.unwrap().width(), 620.);
         assert_eq!(state.model().sizes, desired);
         assert!(restored.terminal.unwrap().height() > clamped.terminal.unwrap().height());
     }
@@ -538,10 +457,10 @@ mod tests {
     #[test]
     fn side_splitter_uses_total_logical_movement_at_fractional_dpi() {
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(1180., 760.));
-        for (panel, direction) in [(PanelId::Project, 1.), (PanelId::Details, -1.)] {
+        {
+            let panel = PanelId::Project;
             let ctx = Context::default();
             let mut state = Presentation::default();
-            state.dispatch(Action::TogglePanel(PanelId::Details));
             let original = WorkbenchLayout::new(rect, &state.model());
             let start = original
                 .dividers
@@ -552,11 +471,7 @@ mod tests {
                 .center();
             let width = |state: &Presentation| {
                 let layout = WorkbenchLayout::new(rect, &state.model());
-                match panel {
-                    PanelId::Project => layout.project.unwrap().width(),
-                    PanelId::Details => layout.details.unwrap().width(),
-                    PanelId::Terminal => unreachable!(),
-                }
+                layout.project.unwrap().width()
             };
             let original_width = width(&state);
             let mut time = 0.;
@@ -599,9 +514,7 @@ mod tests {
             for step in 1..=10 {
                 frame(
                     &mut state,
-                    vec![Event::PointerMoved(
-                        start + vec2(direction * step as f32 * 0.8, 0.),
-                    )],
+                    vec![Event::PointerMoved(start + vec2(step as f32 * 0.8, 0.))],
                 );
             }
             assert_eq!(width(&state), original_width + 8.);
