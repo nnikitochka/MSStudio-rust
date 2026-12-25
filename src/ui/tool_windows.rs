@@ -1,6 +1,6 @@
 use super::{
     Studio,
-    widgets::{color, control_action, section, text, toolbar_cell},
+    widgets::{color, control_action, header_divider, section, text, toolbar_cell},
 };
 use crate::{
     presentation::{Action, Control, DetailsModel, TerminalModel},
@@ -31,6 +31,7 @@ impl Studio {
         );
         self.terminal
             .header(&mut ui, heading, self.localization, self.palette);
+        header_divider(&ui, heading, self.palette);
         let body = rect.with_min_y(heading.bottom());
         self.terminal.draw(
             &mut ui,
