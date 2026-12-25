@@ -871,20 +871,22 @@ impl Workspace {
             // Прежний снимок нужен на пакет только для переноса реальных
             // цветовых диапазонов. Например, при ResourceLimit их может
             // вообще не быть; тогда не вынуждаем ядро копировать документ.
-            let before = editor
-                .metadata
-                .analysis
-                .as_ref()
-                .filter(|snapshot| {
-                    editable
-                        && match snapshot {
-                            AnalysisSnapshot::Authoritative(snapshot)
-                            | AnalysisSnapshot::Projected(snapshot) => {
-                                snapshot.analysis.has_highlight_spans()
-                            }
-                        }
-                })
-                .map(|_| editor.preview());
+            let before =
+                (editable
+                    && (editor
+                        .metadata
+                        .indent_guides
+                        .as_ref()
+                        .is_some_and(|guides| !guides.is_empty())
+                        || editor.metadata.analysis.as_ref().is_some_and(
+                            |snapshot| match snapshot {
+                                AnalysisSnapshot::Authoritative(snapshot)
+                                | AnalysisSnapshot::Projected(snapshot) => {
+                                    snapshot.analysis.has_highlight_spans()
+                                }
+                            },
+                        )))
+                .then(|| editor.preview());
             for event in input.commands {
                 let displayed_before = editor.displayed_caret();
                 let revision = editor.buffer.revision();
@@ -1129,6 +1131,7 @@ impl Workspace {
                             editor.metadata.max_line_columns.max(max_columns);
                         editor.metadata.first_error = None;
                         editor.metadata.analysis = None;
+                        editor.metadata.indent_guides = None;
                         if let Some(value) = clipboard_on_change {
                             feedback.clipboard = Some(value);
                         }
@@ -1141,12 +1144,11 @@ impl Workspace {
                     }
                 }
             }
-            if text_changed
-                && let Some(before) = before
-                && let Some(analysis) = before.projected_analysis(editor.buffer.text())
-            {
+            if text_changed && let Some(before) = before {
+                let current = editor.preview();
                 let mut metadata = editor.metadata.clone();
-                metadata.analysis = Some(analysis);
+                metadata.analysis = before.projected_analysis(&current.text);
+                metadata.indent_guides = before.projected_guides(&current);
                 if self.reserve_preview(
                     input.id,
                     editor.retained_with_metadata(&metadata) + disk_bytes,

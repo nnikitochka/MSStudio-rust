@@ -116,6 +116,12 @@ impl Projection {
         }
     }
 
+    /// Только локальная композиция в одной строке имеет прежний source-row.
+    pub fn inline_source_row(&self, visual: usize) -> Option<usize> {
+        (self.first == self.last && self.lines.len() == 1 && visual == self.first)
+            .then_some(self.first)
+    }
+
     pub fn caret_row(&self) -> usize {
         let at = self.caret_char();
         self.first

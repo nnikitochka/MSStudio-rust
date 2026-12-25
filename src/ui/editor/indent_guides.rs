@@ -48,6 +48,33 @@ impl<'a> GuidePaint<'a> {
     }
 
     pub(super) fn row(&self, index: usize, rect: Rect, clip: Rect, shapes: &mut Vec<Shape>) {
+        self.paint_row(index, rect, clip, shapes, |column| {
+            self.guides.can_draw(index, column)
+        });
+    }
+
+    pub(super) fn projected_row(
+        &self,
+        index: usize,
+        source: &str,
+        rect: Rect,
+        clip: Rect,
+        shapes: &mut Vec<Shape>,
+    ) {
+        let (chars, width) = crate::workspace::guides::whitespace_width(source);
+        self.paint_row(index, rect, clip, shapes, |column| {
+            chars == source.len() || column <= width
+        });
+    }
+
+    fn paint_row(
+        &self,
+        index: usize,
+        rect: Rect,
+        clip: Rect,
+        shapes: &mut Vec<Shape>,
+        can_draw: impl Fn(u32) -> bool,
+    ) {
         let mut guides = self.guides.at(index).peekable();
         if guides.peek().is_none() {
             return;
@@ -64,7 +91,7 @@ impl<'a> GuidePaint<'a> {
         }
         // row.left() — начало текста, а не поля номеров.
         for guide in guides {
-            if !self.guides.can_draw(index, guide.column) {
+            if !can_draw(guide.column) {
                 continue;
             }
             let x = snap(rect.left() + guide.column as f32 * self.cell - 2.);
@@ -109,6 +136,49 @@ mod tests {
             visit(&clipped.shape, fill, clipped.clip_rect, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn unchanged_rows_paint_identically_during_pending_and_exact_analysis() {
+        let path = std::path::Path::new("x.yml");
+        let text = "root:\n  child:\n    value: 1\n    other: 2\n";
+        let initial = PreviewText::for_path(text.into(), path);
+        let pending = initial.projected_for_test(text.replace("value: 1", "value: 123").into());
+        let exact = PreviewText::for_path(pending.text.to_string(), path);
+        let context = Context::default();
+        let _studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let palette = &ISLAND_DARK.editor;
+        let mut baseline = None;
+        for document in [&initial, &pending, &exact] {
+            let frame = context.run_ui(RawInput::default(), |ui| {
+                let paint = GuidePaint::new(ui, document, 8., Some((2, 3)), palette).unwrap();
+                for index in 0..document.line_count() {
+                    let mut shapes = Vec::new();
+                    let rect =
+                        Rect::from_min_size(pos2(40., 20. + index as f32 * 22.), vec2(400., 22.));
+                    if index == 2 && document.analysis().is_none() {
+                        // Тот же отступ в виртуальной строке IME.
+                        paint.projected_row(
+                            index,
+                            "    value: 123",
+                            rect,
+                            ui.clip_rect(),
+                            &mut shapes,
+                        );
+                    } else {
+                        paint.row(index, rect, ui.clip_rect(), &mut shapes);
+                    }
+                    ui.painter().extend(shapes);
+                }
+            });
+            let shapes = geometry(&frame, color(palette.guide_active));
+            assert_eq!(shapes.len(), 3);
+            if let Some(expected) = &baseline {
+                assert_eq!(&shapes, expected);
+            } else {
+                baseline = Some(shapes);
+            }
+        }
     }
 
     #[test]

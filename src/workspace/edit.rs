@@ -598,7 +598,16 @@ impl Workspace {
             (_, Ok(()), None) if latest => state.failure = Some(ProjectError::InvalidText),
             _ => {}
         }
-        if latest && let Some(preview) = analysis {
+        if latest && let Some(mut preview) = analysis {
+            // Отсутствие достоверной структуры (например, недописанная
+            // кавычка) не отменяет уже перенесённую геометрию этой ревизии.
+            // Подтверждённый пустой индекс, напротив, заменяет прежний.
+            if let Some(editor) = state.editor_buffer.as_ref()
+                && matches!(&preview.text, super::TextSource::Buffer(snapshot) if snapshot.revision() == editor.buffer.revision())
+                && preview.metadata.indent_guides.is_none()
+            {
+                preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
+            }
             let bytes = state.editor_buffer.as_ref().map_or_else(
                 || preview.bytes() + state.bytes_extra(&preview),
                 |editor| {

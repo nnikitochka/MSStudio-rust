@@ -434,19 +434,18 @@ impl Studio {
                 brace_paint::BracePaint::new(&active.document, displayed_caret, &palette.editor)
             })
             .flatten();
-        let guide_paint = editor_surface
-            .as_ref()
-            .is_none_or(|surface| !surface.composing())
-            .then(|| {
-                indent_guides::GuidePaint::new(
-                    ui,
-                    &active.document,
-                    cell_width,
-                    ordinary_caret.then_some(displayed_caret),
-                    &palette.editor,
-                )
-            })
-            .flatten();
+        let guide_caret = ordinary_caret
+            || editor_focused
+                && editor_surface
+                    .as_ref()
+                    .is_some_and(surface::Surface::composing);
+        let guide_paint = indent_guides::GuidePaint::new(
+            ui,
+            &active.document,
+            cell_width,
+            guide_caret.then_some(displayed_caret),
+            &palette.editor,
+        );
         // До show_rows вычисляем только одну дополнительную строку,
         // если активная IME-каретка оказалась за видимой областью.
         let mut projection_caret_line = projection.as_ref().and_then(|projection| {
@@ -591,6 +590,18 @@ impl Studio {
                             &number,
                             (source, cell_width),
                         );
+                        if let Some(guides) = &guide_paint
+                            && visual.first_fragment()
+                        {
+                            let mut shapes = Vec::new();
+                            guides.row(
+                                source,
+                                row.with_min_x(origin.x),
+                                content.painter().clip_rect(),
+                                &mut shapes,
+                            );
+                            content.painter().extend(shapes);
+                        }
                         visual.paint(content.painter(), origin, row, &palette.editor);
                     } else {
                         let visual = if is_caret {
@@ -634,6 +645,19 @@ impl Studio {
                             visual.origin(row),
                             (index, projection.row_count()),
                         );
+                        if let Some(guides) = &guide_paint
+                            && let Some(source) = projection.inline_source_row(index)
+                        {
+                            let mut shapes = Vec::new();
+                            guides.projected_row(
+                                source,
+                                visual.galley.text(),
+                                row.with_min_x(visual.origin(row).x),
+                                content.painter().clip_rect(),
+                                &mut shapes,
+                            );
+                            content.painter().extend(shapes);
+                        }
                         if let Some(caret) = visual.paint(
                             content,
                             row,

@@ -138,22 +138,12 @@ pub(crate) struct FileMetadata {
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
-    indent_guides: guides::IndentGuides,
 }
 
 impl SyntaxSnapshot {
-    fn new(analysis: SyntaxAnalysis, text: &str, authoritative: bool) -> Arc<Self> {
+    fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
         let links = analysis.detect_links(text).into_boxed_slice();
-        let indent_guides = if authoritative {
-            guides::IndentGuides::build(&analysis, text)
-        } else {
-            guides::IndentGuides::default()
-        };
-        Arc::new(Self {
-            analysis,
-            links,
-            indent_guides,
-        })
+        Arc::new(Self { analysis, links })
     }
 }
 
@@ -220,22 +210,25 @@ impl TextSource {
 struct PreviewMetadata {
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
+    // Геометрия проецируется на текущую ревизию отдельно от семантики.
+    indent_guides: Option<Arc<guides::IndentGuides>>,
     first_error: Option<SyntaxErrorPosition>,
     syntax_format: Option<SyntaxFormat>,
 }
 
 impl PreviewMetadata {
     fn bytes(&self) -> usize {
-        match &self.analysis {
+        let syntax = match &self.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
-            ) => {
-                snapshot.analysis.bytes()
-                    + std::mem::size_of_val(snapshot.links.as_ref())
-                    + snapshot.indent_guides.bytes()
-            }
+            ) => snapshot.analysis.bytes() + std::mem::size_of_val(snapshot.links.as_ref()),
             None => 0,
-        }
+        };
+        syntax
+            + self
+                .indent_guides
+                .as_ref()
+                .map_or(0, |guides| guides.bytes())
     }
 }
 
@@ -330,8 +323,10 @@ impl PreviewText {
                     }
                 });
             self.metadata.syntax_format = Some(analysis.format());
+            self.metadata.indent_guides =
+                guides::IndentGuides::build(&analysis, &self.text).map(Arc::new);
             self.metadata.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
-                analysis, &self.text, true,
+                analysis, &self.text,
             )));
         }
         self
@@ -367,16 +362,13 @@ impl PreviewText {
         analysis.adjacent_brace(byte)
     }
 
-    /// Только актуальный структурный анализ может определять направляющие.
+    /// Визуальный индекс только текущего текста, включая безопасный перенос
+    /// прежних уровней. Семантические действия не используют эту проекцию.
     pub(crate) fn indent_guides(&self) -> Option<&guides::IndentGuides> {
-        match &self.metadata.analysis {
-            Some(AnalysisSnapshot::Authoritative(snapshot))
-                if !snapshot.indent_guides.is_empty() =>
-            {
-                Some(&snapshot.indent_guides)
-            }
-            _ => None,
-        }
+        self.metadata
+            .indent_guides
+            .as_deref()
+            .filter(|guides| !guides.is_empty())
     }
 
     /// Подсветка остаётся при вводе, даже пока проверяется новая версия.
@@ -398,7 +390,14 @@ impl PreviewText {
     fn projected_analysis(&self, text: &str) -> Option<AnalysisSnapshot> {
         self.highlight_analysis()
             .and_then(|analysis| analysis.project_highlights(&self.text, text))
-            .map(|analysis| AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, text, false)))
+            .map(|analysis| AnalysisSnapshot::Projected(SyntaxSnapshot::new(analysis, text)))
+    }
+
+    fn projected_guides(&self, document: &Self) -> Option<Arc<guides::IndentGuides>> {
+        self.metadata
+            .indent_guides
+            .as_ref()
+            .map(|guides| guides.project(self, document))
     }
 
     /// Фикстура ожидающего анализа использует тот же перенос, что и буфер.
@@ -407,6 +406,7 @@ impl PreviewText {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
         document.metadata.analysis = self.projected_analysis(&document.text);
+        document.metadata.indent_guides = self.projected_guides(&document);
         document
     }
 

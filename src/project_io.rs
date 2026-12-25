@@ -2216,6 +2216,109 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn indent_guides_survive_edit_and_exact_analysis_without_stale_semantics() {
+        use crate::presentation::EditorInput as E;
+        let source = "root:\n  child:\n    value: 1\n    other: 2\n  sibling:\n    last: 3";
+        let mut f = EditingFixture::for_file("config.yml", source);
+        let now = std::time::Instant::now();
+        let geometry = |state: &Presentation| {
+            let doc = state.model().editor.document.unwrap().document;
+            let index = doc.indent_guides().unwrap();
+            (0..doc.line_count())
+                .map(|row| index.at(row).map(|g| g.column).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let expected = geometry(&f.state);
+        let at = source.find("value: 1").unwrap() + "value: 1".len();
+        let input = editor_batch(
+            &f.state,
+            vec![
+                E::SetCaret {
+                    byte: at,
+                    extend: false,
+                },
+                E::Insert("2".into()),
+            ],
+        );
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        let doc = f.state.model().editor.document.unwrap().document;
+        assert!(doc.analysis().is_none());
+        assert_eq!(geometry(&f.state), expected);
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .analysis()
+                .is_some()
+        );
+        assert_eq!(geometry(&f.state), expected);
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+
+        // Незакрытая кавычка влияет на последующие строки. Сохраняются
+        // только прежние подтверждённые отступы до границы, и в кадре
+        // exact диагностики эти отступы не исчезают.
+        let current = f.state.model().editor.document.unwrap().document;
+        let start = current.text.find("other: 2").unwrap() + "other: ".len();
+        let input = editor_batch(
+            &f.state,
+            vec![E::ReplaceRange {
+                range: start..start + 1,
+                text: "\"".into(),
+            }],
+        );
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        let partial = geometry(&f.state);
+        assert_eq!(partial[2], vec![2]);
+        assert_eq!(partial[3], vec![2]);
+        assert!(partial[5].is_empty());
+        f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
+        let exact = f.state.model().editor.document.unwrap().document;
+        assert!(exact.first_error().is_some() && exact.analysis().is_some());
+        assert_eq!(geometry(&f.state), partial);
+        f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
+
+        let input = editor_batch(
+            &f.state,
+            vec![E::ReplaceRange {
+                range: start..start + 1,
+                text: "2".into(),
+            }],
+        );
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
+        assert_eq!(geometry(&f.state), expected);
+        f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
+
+        // Авторитетно пустая структура удаляет прежние линии.
+        let input = editor_batch(
+            &f.state,
+            vec![E::ReplaceRange {
+                range: 0..source.len() + 1,
+                text: "flat: true".into(),
+            }],
+        );
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
+        assert!(
+            f.state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .indent_guides()
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn editor_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
         let mut f = EditingFixture::new();
