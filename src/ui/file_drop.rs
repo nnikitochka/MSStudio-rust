@@ -51,7 +51,7 @@ impl DropView {
         // Контекстное меню или его подменю может закрывать строки дерева.
         // Один и тот же запрет действует и для native drop, и для Started
         // из Wayland, доставленного позже, чем был вычислен area.
-        if Popup::is_any_open(context) {
+        if Popup::is_any_open(context) || super::project::drag::captured(context) {
             return None;
         }
         context.data(|data| data.get_temp::<Arc<Self>>(Id::unique(VIEW)))

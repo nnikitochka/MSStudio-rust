@@ -482,16 +482,21 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         self.poll_project(ui.ctx());
-        let effect = self.presentation.request_active_deferred();
-        self.apply_effect(ui.ctx(), effect);
-        let effect = self.presentation.request_active_image();
-        self.apply_effect(ui.ctx(), effect);
-        let can_open_search =
-            self.presentation.can_open_search() && !eframe::egui::Popup::is_any_open(ui.ctx());
+        if !project::drag::captured(ui.ctx()) {
+            let effect = self.presentation.request_active_deferred();
+            self.apply_effect(ui.ctx(), effect);
+            let effect = self.presentation.request_active_image();
+            self.apply_effect(ui.ctx(), effect);
+        }
+        let can_open_search = !project::drag::captured(ui.ctx())
+            && self.presentation.can_open_search()
+            && !eframe::egui::Popup::is_any_open(ui.ctx());
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
-        let target = self.presentation.experimental_input_target();
+        let target = (!project::drag::captured(ui.ctx()))
+            .then(|| self.presentation.experimental_input_target())
+            .flatten();
         if self.pending_edit_exit.is_some()
             || !target
                 .as_ref()
@@ -534,9 +539,25 @@ impl Studio {
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
-        if let Some(progress) = self.presentation.delete_progress() {
+        if let Some(progress) = self
+            .presentation
+            .move_progress()
+            .or_else(|| self.presentation.delete_progress())
+        {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.project_status(ui, (progress, false), &mut Vec::new());
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(move_dialog) = self.presentation.move_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.move_modal(ui, move_dialog);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(uncertain) = self.presentation.move_uncertain_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.move_uncertain_modal(ui, uncertain);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
@@ -570,7 +591,9 @@ impl Studio {
             return;
         }
 
-        self.shortcuts(ui.ctx(), &model, &mut actions);
+        if !project::drag::captured(ui.ctx()) {
+            self.shortcuts(ui.ctx(), &model, &mut actions);
+        }
         // В первом кадре Ctrl+Tab уже блокируем фон, даже пока команда
         // открытия Switcher ещё не дошла до модели. Нельзя лишь отбросить
         // Action после отрисовки: TextEdit и ScrollArea меняют свое состояние.
@@ -656,6 +679,14 @@ impl Studio {
         if let Some(status) = self.presentation.project_status() {
             self.project_status(ui, status, &mut actions);
         }
+        if project::drag::captured(ui.ctx()) {
+            actions.retain(|action| {
+                matches!(
+                    action,
+                    Action::PrepareMove(_) | Action::ToggleFolder(_) | Action::SetTreeScroll(..)
+                )
+            });
+        }
         self.apply_actions(ui.ctx(), actions);
     }
 
@@ -711,8 +742,18 @@ impl Studio {
         }
         if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
             self.project_panel(ui, rect, panel, actions);
+        } else {
+            project::drag::cancel(ui.ctx());
         }
-        let update = self.editor(ui, layout.editor, &model.editor, actions);
+        let update = if project::drag::captured(ui.ctx()) {
+            ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                ui.set_opacity(1.);
+                let _ = self.editor(ui, layout.editor, &model.editor, &mut Vec::new());
+            });
+            None
+        } else {
+            self.editor(ui, layout.editor, &model.editor, actions)
+        };
         if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
             self.details_panel(ui, rect, panel, actions);
         }
@@ -855,6 +896,7 @@ impl eframe::App for Studio {
                     .session_notice(Key::ProjectImportWaylandUnavailable);
             }
             if self.pending_edit_exit.is_none()
+                && !project::drag::captured(context)
                 && self.presentation.can_start_import()
                 && let Some((target, paths)) = self.file_drops.pop_ready()
             {

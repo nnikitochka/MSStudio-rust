@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod deletion;
+mod movement;
 
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
@@ -216,6 +217,10 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::PrepareMove(task) => movement::prepare(repository, recovery, task),
+        ProjectOperation::MoveFile { task, prepared } => {
+            movement::execute(repository, recovery, task, *prepared)
+        }
         ProjectOperation::PrepareDelete(task) => {
             deletion::prepare(repository, recovery, trash, task)
         }
@@ -3728,5 +3733,200 @@ mod tests {
             .path();
         assert_eq!(fs::read_to_string(moved).unwrap(), "draft edit");
         assert_eq!(repo.open(&project.id()).unwrap(), project);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn internal_move_dispatch_cancel_commit_preserves_tab_order_and_other_root() {
+        use crate::{
+            localization::Key,
+            presentation::{ExternalOpenTarget, MoveDecision, TreeMoveIntent},
+        };
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        let proxy = sandbox.0.join("proxy");
+        fs::create_dir_all(game.join("dest")).unwrap();
+        fs::create_dir(&proxy).unwrap();
+        fs::write(game.join("same.txt"), "source").unwrap();
+        fs::write(proxy.join("same.txt"), "other").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("Move").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let project = repo.add_root(&project.id(), "Proxy", &proxy).unwrap();
+        let game_id = project.roots()[0].id();
+        let proxy_id = project.roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let folder = panel
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::Folder(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let first = panel
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        action(&mut state, &repo, Action::OpenFile(first));
+        action(&mut state, &repo, Action::SelectRoot(proxy_id));
+        let TreeId::File(other) = state.model().project.unwrap().rows[0].id else {
+            panic!("proxy file");
+        };
+        action(&mut state, &repo, Action::OpenFile(other));
+        action(&mut state, &repo, Action::SelectRoot(game_id));
+        action(&mut state, &repo, Action::OpenFile(first));
+        let seed = state.tree_move_seed(first).unwrap();
+        let intent = TreeMoveIntent {
+            seed,
+            folder: Some(folder),
+        };
+        assert!(!state.tree_move_target_valid(TreeMoveIntent { seed, folder: None }));
+        let target = state.import_target(panel.epoch, game_id, None).unwrap();
+        let effect = state.dispatch(Action::PrepareMove(intent));
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::PrepareMove(_))
+        ));
+        assert!(state.move_progress().is_some());
+        assert_eq!(state.dispatch(Action::ManageProjects), Effect::None);
+        assert_eq!(state.dispatch(Action::SelectRoot(proxy_id)), Effect::None);
+        assert_eq!(
+            state.dispatch(Action::OpenFileExternally(
+                first,
+                ExternalOpenTarget::FileManager
+            )),
+            Effect::None
+        );
+        assert_eq!(
+            state.import_dropped(target.clone(), vec![proxy.join("same.txt")]),
+            Effect::None
+        );
+        assert!(state.import_target_current(&target));
+        complete(&mut state, &repo, effect);
+        let dialog = state.move_dialog_model().unwrap();
+        assert_eq!(dialog.source, game.join("same.txt").to_str().unwrap());
+        assert_eq!(
+            dialog.destination,
+            game.join("dest/same.txt").to_str().unwrap()
+        );
+        assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
+        assert!(game.join("same.txt").exists() && !game.join("dest/same.txt").exists());
+
+        assert!(state.update_text(first, "dirty text".into(), std::time::Instant::now()));
+        assert_eq!(state.dispatch(Action::PrepareMove(intent)), Effect::Changed);
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectMoveHasDraft, true))
+        ));
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        for _ in 0..2 {
+            let job = state.next_save(std::time::Instant::now(), true).0.unwrap();
+            let result = execute_save(Ok(repo.clone()), Ok(recovery.clone()), job);
+            assert_eq!(result.result, Ok(()));
+            assert!(state.finish_save(result));
+        }
+        action(&mut state, &repo, Action::PrepareMove(intent));
+        let dialog = state.move_dialog_model().unwrap();
+        let effect = state.dispatch(dialog.confirm);
+        assert!(matches!(
+            effect,
+            Effect::Project(ProjectOperation::MoveFile { .. })
+        ));
+        assert!(state.file_mutation_running());
+        assert_eq!(
+            state.dispatch(Action::ResolveMove(MoveDecision::Cancel)),
+            Effect::None
+        );
+        assert_eq!(
+            state.dispatch(Action::Window(crate::presentation::WindowAction::Close)),
+            Effect::None
+        );
+        complete(&mut state, &repo, effect);
+        assert!(!game.join("same.txt").exists());
+        assert_eq!(
+            fs::read_to_string(game.join("dest/same.txt")).unwrap(),
+            "dirty text"
+        );
+        assert_eq!(fs::read_to_string(proxy.join("same.txt")).unwrap(), "other");
+        assert!(state.tree_move_seed(first).is_none());
+        let tabs = state.model().editor.tabs;
+        assert_eq!(tabs.len(), 2);
+        let moved = tabs[0].id;
+        assert_ne!(moved, first);
+        assert_eq!(tabs[1].id, other);
+        assert!(tabs[0].selected);
+        assert_eq!(
+            state.dispatch(Action::CopyFilePath(
+                moved,
+                crate::presentation::FilePathKind::Absolute
+            )),
+            Effect::Clipboard(game.join("dest/same.txt").to_str().unwrap().into())
+        );
+        let load = state.request_active_deferred();
+        complete(&mut state, &repo, load);
+        assert!(state.model().editor.document.is_some());
+        assert_eq!(repo.open(&project.id()).unwrap(), project);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_root_during_confirmation_uses_existing_repair_state() {
+        use crate::{localization::Key, presentation::TreeMoveIntent};
+        let sandbox = Sandbox::new();
+        let game = sandbox.0.join("game");
+        fs::create_dir_all(game.join("dest")).unwrap();
+        fs::write(game.join("x.txt"), "source").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project = repo.create("Move").unwrap();
+        let project = repo.add_root(&project.id(), "Game", &game).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        let panel = state.model().project.unwrap();
+        let folder = panel
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::Folder(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let first = panel
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::File(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let seed = state.tree_move_seed(first).unwrap();
+        action(
+            &mut state,
+            &repo,
+            Action::PrepareMove(TreeMoveIntent {
+                seed,
+                folder: Some(folder),
+            }),
+        );
+        let dialog = state.move_dialog_model().unwrap();
+        let relocated = sandbox.0.join("relocated");
+        fs::rename(&game, &relocated).unwrap();
+        action(&mut state, &repo, dialog.confirm);
+        assert!(matches!(
+            state.model().project.unwrap().repair.unwrap().1.health,
+            Some(Key::ProjectRootMissing)
+        ));
+        assert_eq!(
+            fs::read_to_string(relocated.join("x.txt")).unwrap(),
+            "source"
+        );
+        assert!(!relocated.join("dest/x.txt").exists());
     }
 }

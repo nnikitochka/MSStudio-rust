@@ -1,6 +1,7 @@
 //! Типизированные действия удаления. Путь/версия фиксируются до модального
 //! подтверждения; worker повторяет доменные проверки перед переносом.
-use std::path::{Path, PathBuf};
+use super::path_display::display_path;
+use std::path::PathBuf;
 
 use msstudio::{
     project_files::ProjectTree,
@@ -63,26 +64,6 @@ pub(crate) struct DeleteUncertainModel {
     pub(crate) close: Action,
 }
 
-// Нативный путь передаётся исполнителю без потерь; в подтверждении
-// управляющие и непредставимые байты видны как escape, а не U+FFFD.
-fn display_path(path: &Path) -> String {
-    use unicode_general_category::{GeneralCategory, get_general_category};
-    let needs_escape =
-        |c: char| c.is_control() || get_general_category(c) == GeneralCategory::Format;
-    if let Some(text) = path.to_str().filter(|s| !s.chars().any(needs_escape)) {
-        return text.to_owned();
-    }
-    let mut display = String::new();
-    for c in format!("{path:?}").chars() {
-        if needs_escape(c) {
-            display.extend(c.escape_unicode());
-        } else {
-            display.push(c);
-        }
-    }
-    display
-}
-
 impl Presentation {
     pub(in crate::presentation) fn delete_active(&self) -> bool {
         !matches!(self.projects.delete, DeleteState::Idle)
@@ -134,7 +115,7 @@ impl Presentation {
         let Some((project, root, source)) = self.registered_file(file) else {
             return Effect::None;
         };
-        let Some(alias_candidates) = self.workspace.delete_alias_candidates(source) else {
+        let Some(alias_candidates) = self.workspace.file_alias_candidates(source) else {
             self.projects.delete_notice = Some((project.id(), Key::ProjectDeleteAliasLimit));
             return Effect::Changed;
         };
@@ -150,6 +131,7 @@ impl Presentation {
             },
         };
         self.projects.delete_notice = None;
+        self.projects.move_notice = None;
         if self.delete_has_pending(&task) {
             self.projects.delete_notice =
                 Some((task.request.project(), Key::ProjectDeleteHasDraft));

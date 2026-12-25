@@ -12,6 +12,13 @@ pub struct RecoveryDraft {
     pub text: String,
 }
 
+/// Валидированная привязка записи журнала без текста конфигурации.
+pub(super) struct DraftLocation {
+    pub project: super::ProjectId,
+    pub file: ProjectFileId,
+    pub root: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecoveryRepository {
     storage: PathBuf,
@@ -42,12 +49,7 @@ impl RecoveryRepository {
         Ok(Vec::new())
     }
 
-    pub(super) fn has_draft_at_path(
-        &self,
-        _: &Project,
-        _: &ProjectFileId,
-        _: super::trash::PhysicalFile,
-    ) -> Result<bool, ProjectError> {
+    pub(super) fn draft_locations(&self, _: &Project) -> Result<Vec<DraftLocation>, ProjectError> {
         Err(ProjectError::DeleteUnsupported)
     }
 

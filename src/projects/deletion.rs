@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
-    RecoveryRepository, RootBinding, TrashRepository, trash::FileStamp,
+    RecoveryRepository, RootBinding, TrashRepository, file_entry::FileStamp,
 };
 
 pub const MAX_DELETE_ALIAS_CANDIDATES: usize = 4096;
@@ -150,18 +150,31 @@ impl<'a> FileDeletion<'a> {
         &self,
         project: &Project,
         request: &DeleteRequest,
-        target: super::trash::PhysicalFile,
+        target: super::file_entry::PhysicalFile,
     ) -> Result<(), ProjectError> {
-        if self
-            .recovery
-            .has_draft_at_path(project, &request.source, target)?
-        {
+        let source_path = project
+            .edit_root(&request.source)?
+            .join(request.source.relative_path());
+        let drafts = self.recovery.draft_locations(project)?;
+        if drafts.iter().any(|draft| {
+            draft.root.join(draft.file.relative_path()) == source_path
+                || (draft.project == project.id() && draft.file == request.source)
+        }) {
             return Err(ProjectError::DeleteHasDraft);
+        }
+        // Физическая защита alias остаётся в сценарии мутации, а не
+        // в репозитории журнала. Недоступный черновик — отказ.
+        for draft in drafts {
+            match super::file_entry::physical_entry(&draft.root, draft.file.relative_path()) {
+                Ok(entry) if entry.file != target => {}
+                Ok(_) => return Err(ProjectError::DeleteHasDraft),
+                Err(_) => return Err(ProjectError::DeleteDraftUnverifiable),
+            }
         }
         for source in &request.protected {
             let physical = project
                 .edit_root(source)
-                .and_then(|root| super::trash::physical_entry(root, source.relative_path()));
+                .and_then(|root| super::file_entry::physical_entry(root, source.relative_path()));
             match physical {
                 Ok(entry) if entry.file != target => {}
                 Ok(_) => return Err(ProjectError::DeleteHasDraft),
@@ -175,7 +188,7 @@ impl<'a> FileDeletion<'a> {
         &self,
         project: &Project,
         request: &DeleteRequest,
-        target: super::trash::PhysicalEntry,
+        target: super::file_entry::PhysicalEntry,
     ) -> Result<Vec<ProjectFileId>, ProjectError> {
         let mut aliases = project.file_aliases(&request.source)?;
         for candidate in &request.alias_candidates {
@@ -189,7 +202,7 @@ impl<'a> FileDeletion<'a> {
             // both the original parent and the file identity.
             if project
                 .edit_root(candidate)
-                .and_then(|root| super::trash::physical_entry(root, candidate.relative_path()))
+                .and_then(|root| super::file_entry::physical_entry(root, candidate.relative_path()))
                 .is_ok_and(|entry| entry == target)
             {
                 aliases.push(candidate.clone());

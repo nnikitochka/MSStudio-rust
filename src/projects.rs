@@ -15,8 +15,10 @@ mod deletion;
 mod edit;
 #[cfg(all(test, target_os = "linux"))]
 mod edit_tests;
+mod file_entry;
 mod images;
 mod import;
+mod movement;
 mod recovery;
 mod repository;
 mod root_management;
@@ -32,6 +34,7 @@ pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
 };
 pub use import::{ImportConflicts, ImportMode};
+pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
@@ -365,6 +368,13 @@ pub enum ProjectError {
     DeleteAliasLimit,
     DeleteTrashUnavailable,
     DeleteUnsupported,
+    MoveInvalid,
+    MoveChanged,
+    MoveDestinationExists,
+    MoveCrossMount,
+    MoveHasDraft,
+    MoveDraftUnverifiable,
+    MoveUnavailable,
 }
 
 impl From<io::Error> for ProjectError {

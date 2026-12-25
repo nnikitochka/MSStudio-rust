@@ -1,0 +1,270 @@
+//! Сценарий перемещения одной записи внутри сборки. Каталог и recovery
+//! координируются отдельно от платформенной операции переименования.
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+use super::{BUILD_CACHE_DIR, MAX_DELETE_ALIAS_CANDIDATES, file_entry::PhysicalFile};
+use super::{
+    Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
+    RootBinding,
+};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::MoveStamp;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Eq, PartialEq)]
+struct MoveStamp;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveRequest {
+    pub expected: Project,
+    pub binding: RootBinding,
+    pub source: ProjectFileId,
+    pub destination: ProjectFileId,
+    pub protected: Vec<ProjectFileId>,
+    pub alias_candidates: Vec<ProjectFileId>,
+}
+impl MoveRequest {
+    pub fn project(&self) -> ProjectId {
+        self.expected.id()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MovedFile {
+    pub source_aliases: Vec<ProjectFileId>,
+    pub destination_aliases: Vec<ProjectFileId>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct PreparedMove {
+    request: MoveRequest,
+    source: PathBuf,
+    destination: PathBuf,
+    stamp: MoveStamp,
+    aliases: MovedFile,
+}
+impl PreparedMove {
+    pub fn request(&self) -> &MoveRequest {
+        &self.request
+    }
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+    pub fn aliases(&self) -> &MovedFile {
+        &self.aliases
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MoveFailure {
+    Refused(ProjectError),
+    // После syscall нельзя всегда доказать, в каком имени сохранились байты.
+    Uncertain,
+}
+impl From<ProjectError> for MoveFailure {
+    fn from(error: ProjectError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+/// Физическая защита обеих записей, даже если назначения пока нет.
+/// Идентичность родителя + исходные байты basename переживают bind aliases.
+#[cfg(target_os = "linux")]
+struct MoveGuard<'a> {
+    pub source_path: &'a Path,
+    pub destination_path: &'a Path,
+    pub source_parent: PhysicalFile,
+    pub destination_parent: PhysicalFile,
+    pub source_file: PhysicalFile,
+}
+
+#[cfg(target_os = "linux")]
+impl MoveGuard<'_> {
+    fn protects(&self, root: &Path, relative: &Path) -> Result<bool, ProjectError> {
+        let path = root.join(relative);
+        if path == self.source_path || path == self.destination_path {
+            return Ok(true);
+        }
+        let (parent, file) = super::file_entry::linux::physical_slot(root, relative)
+            .map_err(|_| ProjectError::MoveDraftUnverifiable)?;
+        Ok(file == Some(self.source_file)
+            || (relative.file_name() == self.source_path.file_name()
+                && (parent == self.source_parent || parent == self.destination_parent)))
+    }
+
+    fn aliases(&self, project: &Project, request: &MoveRequest) -> Result<MovedFile, ProjectError> {
+        let mut result = MovedFile {
+            source_aliases: project.file_aliases(&request.source)?,
+            destination_aliases: project.file_aliases(&request.destination)?,
+        };
+        for candidate in &request.alias_candidates {
+            if candidate.relative_path().file_name() != request.source.relative_path().file_name() {
+                continue;
+            }
+            if let Ok((parent, file)) = project.edit_root(candidate).and_then(|root| {
+                super::file_entry::linux::physical_slot(root, candidate.relative_path())
+            }) {
+                let aliases = if parent == self.source_parent && file == Some(self.source_file) {
+                    &mut result.source_aliases
+                } else if parent == self.destination_parent && file.is_none() {
+                    &mut result.destination_aliases
+                } else {
+                    continue;
+                };
+                if !aliases.contains(candidate) {
+                    aliases.push(candidate.clone());
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub struct FileMovement<'a> {
+    projects: &'a ProjectRepository,
+    recovery: &'a RecoveryRepository,
+}
+impl<'a> FileMovement<'a> {
+    pub fn new(projects: &'a ProjectRepository, recovery: &'a RecoveryRepository) -> Self {
+        Self { projects, recovery }
+    }
+
+    pub fn prepare(&self, request: MoveRequest) -> Result<PreparedMove, ProjectError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.projects.with_project(&request.project(), |project| {
+                let root = self.validate(project, &request)?;
+                let stamp = linux::prepare(
+                    root,
+                    request.source.relative_path(),
+                    request.destination.relative_path(),
+                )?;
+                let source = root.join(request.source.relative_path());
+                let destination = root.join(request.destination.relative_path());
+                let guard = stamp.guard(&source, &destination);
+                self.ensure_no_drafts(project, &request, &guard)?;
+                let aliases = guard.aliases(project, &request)?;
+                Ok(PreparedMove {
+                    request,
+                    source,
+                    destination,
+                    stamp,
+                    aliases,
+                })
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.projects, &self.recovery, request);
+            Err(ProjectError::MoveUnavailable)
+        }
+    }
+
+    pub fn commit(&self, prepared: PreparedMove) -> Result<MovedFile, MoveFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            self.projects
+                .with_project_exclusive(&prepared.request.project(), |project| {
+                    let root = self.validate(project, &prepared.request)?;
+                    let guard = prepared
+                        .stamp
+                        .guard(&prepared.source, &prepared.destination);
+                    self.ensure_no_drafts(project, &prepared.request, &guard)?;
+                    let aliases = guard.aliases(project, &prepared.request)?;
+                    linux::execute(
+                        root,
+                        prepared.request.source.relative_path(),
+                        prepared.request.destination.relative_path(),
+                        &prepared.stamp,
+                    )?;
+                    Ok(aliases)
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = prepared;
+            Err(ProjectError::MoveUnavailable.into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate<'p>(
+        &self,
+        project: &'p Project,
+        request: &MoveRequest,
+    ) -> Result<&'p Path, ProjectError> {
+        if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
+            return Err(ProjectError::DeleteAliasLimit);
+        }
+        if request.source.root_id() != request.destination.root_id()
+            || request.source.root_id() != request.binding.id()
+            || request.source == request.destination
+            || request.source.relative_path().file_name()
+                != request.destination.relative_path().file_name()
+        {
+            return Err(ProjectError::MoveInvalid);
+        }
+        project.check_catalog_snapshot(&request.expected)?;
+        project.check_binding(&request.binding)?;
+        let root = project.edit_root(&request.source)?;
+        project.edit_root(&request.destination)?;
+        if [&request.source, &request.destination]
+            .into_iter()
+            .any(|file| {
+                root.join(file.relative_path())
+                    .components()
+                    .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+            })
+        {
+            return Err(ProjectError::MoveInvalid);
+        }
+        project
+            .check_root(&request.binding.id())
+            .map_err(|error| match error {
+                ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                _ => error,
+            })?;
+        Ok(root)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_no_drafts(
+        &self,
+        project: &Project,
+        request: &MoveRequest,
+        guard: &MoveGuard<'_>,
+    ) -> Result<(), ProjectError> {
+        let drafts = self.recovery.draft_locations(project)?;
+        if drafts.iter().any(|draft| {
+            draft.project == project.id()
+                && (draft.file == request.source || draft.file == request.destination)
+                || draft.root.join(draft.file.relative_path()) == guard.source_path
+                || draft.root.join(draft.file.relative_path()) == guard.destination_path
+        }) {
+            return Err(ProjectError::MoveHasDraft);
+        }
+        for draft in drafts {
+            if guard.protects(&draft.root, draft.file.relative_path())? {
+                return Err(ProjectError::MoveHasDraft);
+            }
+        }
+        for file in &request.protected {
+            let root = project
+                .edit_root(file)
+                .map_err(|_| ProjectError::MoveDraftUnverifiable)?;
+            if guard.protects(root, file.relative_path())? {
+                return Err(ProjectError::MoveHasDraft);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

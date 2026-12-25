@@ -43,7 +43,7 @@ impl Workspace {
             .collect()
     }
 
-    pub(crate) fn delete_alias_candidates(
+    pub(crate) fn file_alias_candidates(
         &self,
         source: &ProjectFileId,
     ) -> Option<Vec<ProjectFileId>> {
@@ -118,6 +118,85 @@ impl Workspace {
                 .indexed_nodes
                 .saturating_sub(prune_files(&mut root.nodes, &ids));
         }
+    }
+
+    /// Переносится только ссылка чистой вкладки, а не содержимое/история.
+    /// Устаревший FileId назначения также не может пережить замену имени.
+    pub(crate) fn apply_moved_file(
+        &mut self,
+        destination: &ProjectFileId,
+        aliases: &msstudio::projects::MovedFile,
+        trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
+    ) -> bool {
+        let old_order = self.open_files.clone();
+        let old_active = self.active_file;
+        let old_source_tabs: HashSet<_> = old_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self.tab_has_pending_data(*id)
+                    && self
+                        .files
+                        .get(id)
+                        .and_then(|meta| meta.source.as_ref())
+                        .is_some_and(|source| aliases.source_aliases.contains(source))
+            })
+            .collect();
+        let mut obsolete = aliases.source_aliases.clone();
+        obsolete.extend(aliases.destination_aliases.iter().cloned());
+        self.remove_deleted_sources(&obsolete);
+        for (root, tree) in trees {
+            self.replace_root_snapshot(*root, tree.as_ref().map(Some).map_err(|err| *err));
+        }
+        // Даже при лимите сканера можно оставить лёгкую ссылку на известное
+        // новое имя. Она прочитается заново и покажет ошибку при его исчезновении.
+        let indexed = self
+            .file_order
+            .iter()
+            .copied()
+            .find(|id| self.files.get(id).and_then(|m| m.source.as_ref()) == Some(destination));
+        let new_id = if old_source_tabs.is_empty() {
+            indexed
+        } else {
+            indexed
+                .or_else(|| self.register_recovery_file(destination))
+                .and_then(|id| {
+                    if self.defer_tab(id, false) {
+                        Some(id)
+                    } else {
+                        if indexed.is_none() {
+                            self.retained_files.remove(&id);
+                            self.files.remove(&id);
+                        }
+                        None
+                    }
+                })
+        };
+        if let Some(new_id) = new_id {
+            if !old_source_tabs.is_empty() {
+                let mut order = Vec::new();
+                for id in old_order {
+                    let mapped = if old_source_tabs.contains(&id) {
+                        new_id
+                    } else {
+                        id
+                    };
+                    if self.open_files.contains(&mapped) && !order.contains(&mapped) {
+                        order.push(mapped);
+                    }
+                }
+                self.open_files = order;
+                if old_active.is_some_and(|id| old_source_tabs.contains(&id)) {
+                    self.set_active(Some(new_id));
+                } else if old_active.is_some_and(|id| self.open_files.contains(&id)) {
+                    self.set_active(old_active);
+                }
+            }
+            if indexed.is_some() {
+                self.reveal_file(new_id);
+            }
+        }
+        indexed.is_some() && (old_source_tabs.is_empty() || new_id.is_some())
     }
 
     /// При неполном откате затронутые имена неизвестны. Перечитываем

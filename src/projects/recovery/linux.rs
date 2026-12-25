@@ -86,47 +86,29 @@ impl RecoveryRepository {
         Ok(files)
     }
 
-    /// Не восстанавливаем и не очищаем записи при проверке удаления. Один
-    /// физический путь может быть зарегистрирован в другом проекте или корне.
-    pub(in crate::projects) fn has_draft_at_path(
+    /// Снимок валидированных привязок всех записей журнала. Не проверяем
+    /// серверные файлы под lock журнала и не отдаём содержимое черновиков.
+    /// Вызывающий use-case держит соответствующую каталожную транзакцию.
+    pub(in crate::projects) fn draft_locations(
         &self,
         project: &Project,
-        source: &ProjectFileId,
-        target: crate::projects::trash::PhysicalFile,
-    ) -> Result<bool, ProjectError> {
-        let expected = Identity::new(project, source)?;
-        let path = expected.root.join(source.relative_path());
+    ) -> Result<Vec<super::DraftLocation>, ProjectError> {
         let Some(storage) = self.locked_storage(project, false)? else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
+        let mut result = Vec::new();
         for (name, _) in storage.entries()? {
             if name.to_str().is_some_and(|name| name.ends_with(".draft"))
                 && let Some(draft) = storage.read(&name)?
             {
-                if draft
-                    .identity
-                    .root
-                    .join(draft.identity.file.relative_path())
-                    == path
-                    || (draft.identity.project == expected.project
-                        && draft.identity.file == expected.file)
-                {
-                    return Ok(true);
-                }
-                // Другой bind mount не меняет dev/inode или nlink. Если
-                // черновик недоступен, невозможно доказать, что это не тот
-                // же физический файл: отказ, а не угадывание.
-                match crate::projects::trash::physical_entry(
-                    &draft.identity.root,
-                    draft.identity.file.relative_path(),
-                ) {
-                    Ok(entry) if entry.file != target => {}
-                    Ok(_) => return Ok(true),
-                    Err(_) => return Err(ProjectError::DeleteDraftUnverifiable),
-                }
+                result.push(super::DraftLocation {
+                    project: draft.identity.project,
+                    file: draft.identity.file,
+                    root: draft.identity.root,
+                });
             }
         }
-        Ok(false)
+        Ok(result)
     }
 
     /// Сверяет черновик с текущим файлом. После завершившегося rename и сбоя

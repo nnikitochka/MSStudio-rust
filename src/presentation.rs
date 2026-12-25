@@ -20,8 +20,9 @@ pub(crate) use panels::*;
 pub(crate) use projects::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
-    ImportResolution, ImportTarget, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation, RootChange, RootUpdate,
+    ImportResolution, ImportTarget, MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel,
+    MoveUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+    RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -157,6 +158,9 @@ pub(crate) enum Action {
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
     ResolveImport(ImportResolution),
+    PrepareMove(TreeMoveIntent),
+    ResolveMove(MoveDecision),
+    DismissMoveUncertain,
     PrepareDelete(FileId),
     ResolveDelete(DeleteDecision),
     DismissDeleteUncertain,
@@ -581,6 +585,14 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.move_active()
+            && !matches!(
+                action,
+                Action::ResolveMove(_) | Action::DismissMoveUncertain | Action::Window(_)
+            )
+        {
+            return Effect::None;
+        }
         if self.delete_active()
             && !matches!(
                 action,
@@ -589,7 +601,7 @@ impl Presentation {
         {
             return Effect::None;
         }
-        if self.delete_moving() && action == Action::Window(WindowAction::Close) {
+        if self.file_mutation_running() && action == Action::Window(WindowAction::Close) {
             return Effect::None;
         }
         let changed = match action {
@@ -689,6 +701,9 @@ impl Presentation {
                 true
             }
             Action::ResolveImport(resolution) => return self.resolve_import(resolution),
+            Action::PrepareMove(intent) => return self.request_move(intent),
+            Action::ResolveMove(decision) => return self.resolve_move(decision),
+            Action::DismissMoveUncertain => return self.dismiss_move_uncertain(),
             Action::PrepareDelete(file) => return self.request_delete(file),
             Action::ResolveDelete(decision) => return self.resolve_delete(decision),
             Action::DismissDeleteUncertain => return self.dismiss_delete_uncertain(),

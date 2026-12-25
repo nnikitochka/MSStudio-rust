@@ -21,6 +21,7 @@ use super::{
     widgets::{color, control_action, interactive, text},
 };
 
+pub(super) mod drag;
 mod glyphs;
 
 /// Геометрия одной строки IDEA при обычной плотности. Модель передаёт только
@@ -206,6 +207,7 @@ impl Studio {
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
         if let Some((path, controls)) = &panel.repair {
+            drag::cancel(ui.ctx());
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(body.shrink(8.))
@@ -277,6 +279,17 @@ impl Studio {
         } else {
             None
         };
+        let drag_scroll = if enabled {
+            drag::scroll_delta(ui.ctx(), body)
+        } else {
+            0.
+        };
+        if drag_scroll != 0.
+            && let Some(state) = State::load(ui.ctx(), normal_id)
+        {
+            scroll =
+                scroll.vertical_scroll_offset((state.clamped_offset().y + drag_scroll).max(0.));
+        }
         let height = metrics::TREE_ROW_HEIGHT;
         let padding = metrics::TREE_VERTICAL_INSET;
         let content_height = panel.rows.len() as f32 * height + padding * 2.;
@@ -288,6 +301,8 @@ impl Studio {
         let mut drop_view = panel.root.filter(|_| enabled).map(|root| {
             super::file_drop::DropView::new(panel.epoch, root, panel.root_revision, body)
         });
+        let wants_drag_rows = enabled && panel.root.is_some() && drag::wants_rows(ui.ctx());
+        let mut drag_rows = Vec::new();
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное
@@ -324,7 +339,18 @@ impl Studio {
                 .with_max_y(origin + padding + end as f32 * height);
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
-                    let (_, row_bounds) = self.tree_row(ui, body, row, panel.active, actions);
+                    let (_, row_bounds, owns_press) =
+                        self.tree_row(ui, body, row, panel.active, actions);
+                    if wants_drag_rows {
+                        let bounds = row_bounds.intersect(ui.clip_rect()).intersect(body);
+                        if bounds.is_positive() {
+                            drag_rows.push(drag::HitRow {
+                                row,
+                                rect: bounds,
+                                owns_press,
+                            });
+                        }
+                    }
                     if let Some(view) = &mut drop_view {
                         let folder = match row.id {
                             TreeId::Folder(folder) => Some(folder),
@@ -335,7 +361,81 @@ impl Studio {
                 }
             });
         });
-        if let Some(view) = drop_view {
+        let mut viewport = output.inner_rect.intersect(body).intersect(ui.clip_rect());
+        // Floating bars рисуются поверх content_rect. Их полоса не является
+        // ни строкой файла, ни свободным местом для переноса в корень.
+        let scrollbar_strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET + 1.;
+        if output.content_size.y > output.inner_rect.height() + 0.5 {
+            viewport.max.x = (viewport.max.x - scrollbar_strip).max(viewport.min.x);
+        }
+        if output.content_size.x > output.inner_rect.width() + 0.5 {
+            viewport.max.y = (viewport.max.y - scrollbar_strip).max(viewport.min.y);
+        }
+        let mut move_actions = Vec::new();
+        let visual = drag::frame(
+            ui.ctx(),
+            &self.presentation,
+            viewport,
+            &drag_rows,
+            ui.layer_id(),
+            enabled && panel.root.is_some(),
+            &mut move_actions,
+        );
+        if drag::captured(ui.ctx()) {
+            actions.clear();
+            actions.append(&mut move_actions);
+            super::file_drop::DropView::clear(ui.ctx());
+        }
+        if let Some(visual) = visual {
+            use eframe::egui::{CursorIcon, LayerId, Order, Stroke, StrokeKind};
+            if let Some(destination) = visual.destination {
+                ui.painter().with_clip_rect(viewport).rect_stroke(
+                    destination.shrink(1.),
+                    metrics::TREE_SELECTION_RADIUS,
+                    Stroke::new(1.5, color(self.palette.tab_border)),
+                    StrokeKind::Inside,
+                );
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+            }
+            let painter = ui
+                .ctx()
+                .layer_painter(LayerId::new(Order::Tooltip, Id::unique("tree-drag-ghost")));
+            let galley = layout_label(&painter, &visual.label, false, color(self.palette.primary));
+            let bounds = Rect::from_min_size(
+                visual.position + vec2(14., 12.),
+                galley.size() + vec2(16., 8.),
+            );
+            painter.rect_filled(
+                bounds,
+                metrics::TREE_SELECTION_RADIUS,
+                color(self.palette.popup),
+            );
+            painter.rect_stroke(
+                bounds,
+                metrics::TREE_SELECTION_RADIUS,
+                Stroke::new(1., color(self.palette.outline)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                bounds.min + vec2(8., 4.),
+                galley,
+                color(self.palette.primary),
+            );
+        }
+        let drag_scroll_next = drag::scroll_delta(ui.ctx(), viewport);
+        if drag_scroll_next != 0. && drag::captured(ui.ctx()) {
+            let offset = output.state.clamped_offset().y;
+            if (drag_scroll_next < 0. && offset > 0.)
+                || (drag_scroll_next > 0.
+                    && offset < (output.content_size.y - output.inner_rect.height()).max(0.))
+            {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        }
+        if let Some(view) = drop_view.filter(|_| !drag::captured(ui.ctx())) {
             view.show(ui.ctx());
             if self.file_drop_position.is_some_and(|position| {
                 body.contains(position) && !eframe::egui::Popup::is_any_open(ui.ctx())
@@ -366,7 +466,7 @@ impl Studio {
         model: &ProjectRow,
         active: bool,
         actions: &mut Vec<Action>,
-    ) -> (bool, Rect) {
+    ) -> (bool, Rect, bool) {
         let label = model.label.as_ref();
         let galley = layout_label(
             ui.painter(),
@@ -409,7 +509,18 @@ impl Studio {
         let select_rect = disclosure
             .as_ref()
             .map_or(row, |(_, rect, _)| row.with_min_x(rect.right()));
-        let response = interactive(ui, ("tree-row", model.id), select_rect, label);
+        let response = if matches!(model.id, TreeId::File(_)) && cfg!(target_os = "linux") {
+            use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
+            let response = ui.interact(
+                select_rect,
+                ui.make_persistent_id(("tree-row", model.id)),
+                Sense::click_and_drag(),
+            );
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            interactive(ui, ("tree-row", model.id), select_rect, label)
+        };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
         let drop_hovered = ui.is_enabled()
@@ -460,8 +571,8 @@ impl Studio {
         } else if response.clicked() || response.secondary_clicked() {
             actions.push(model.select_action);
         }
-        if !model.has_context_menu() {
-            return (hovered, row);
+        if !model.has_context_menu() || drag::captured(ui.ctx()) {
+            return (hovered, row, response.is_pointer_button_down_on());
         }
         response.context_menu(|ui| {
             for entry in project_row_menu(&self.presentation, model) {
@@ -499,7 +610,7 @@ impl Studio {
                 }
             }
         });
-        (hovered, row)
+        (hovered, row, response.is_pointer_button_down_on())
     }
 
     fn project_menu_command(

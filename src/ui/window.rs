@@ -136,7 +136,7 @@ impl Studio {
             })
         });
         if let Some(action) = button
-            && !(self.presentation.delete_moving() && action == WindowAction::Close)
+            && !(self.presentation.file_mutation_running() && action == WindowAction::Close)
         {
             apply_window_action(ctx, action);
         } else if ui.input(|input| modal_drag_press(rect, input)) {

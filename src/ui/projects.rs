@@ -5,8 +5,8 @@ use eframe::egui::{Area, Button, Frame, Id, Modal, Order, ScrollArea, TextEdit, 
 use crate::{
     localization::Key,
     presentation::{
-        Action, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel, ProjectAction,
-        ProjectManagerModel, RootControls,
+        Action, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel, MoveDialogModel,
+        MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls,
     },
     theme::metrics,
 };
@@ -38,6 +38,67 @@ impl Studio {
             if ui.button(self.localization.text(key)).clicked() {
                 actions.push(action);
             }
+        }
+    }
+
+    pub(super) fn move_modal(&mut self, ui: &mut Ui, model: MoveDialogModel) {
+        let mut action = None;
+        let response = Modal::new(Id::unique("file-move-confirm"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectMoveTitle));
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 230.).clamp(60., 250.))
+                    .show_island(ui, |ui| {
+                        ui.weak(t.text(Key::ProjectMoveSource));
+                        ui.label(&model.source);
+                        ui.weak(t.text(Key::ProjectMoveDestination));
+                        ui.label(&model.destination);
+                    });
+                ui.weak(t.text(Key::ProjectMoveExplain));
+                ui.horizontal(|ui| {
+                    if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                        action = Some(model.cancel);
+                    }
+                    if ui.button(t.text(Key::ProjectMoveConfirm)).clicked() {
+                        action = Some(model.confirm);
+                    }
+                });
+            });
+        if response.should_close() {
+            action = Some(model.cancel);
+        }
+        if let Some(action) = action {
+            let effect = self.presentation.dispatch(action);
+            self.apply_effect(ui.ctx(), effect);
+        }
+    }
+
+    pub(super) fn move_uncertain_modal(&mut self, ui: &mut Ui, model: MoveUncertainModel) {
+        let response = Modal::new(Id::unique("file-move-uncertain"))
+            .frame(Frame::popup(ui.style()).inner_margin(16))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                let t = self.localization;
+                ui.heading(t.text(Key::ProjectMoveUncertainTitle));
+                ui.label(t.text(Key::ProjectMoveUncertainBody));
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 230.).clamp(60., 250.))
+                    .show_island(ui, |ui| {
+                        ui.weak(t.text(Key::ProjectMoveSource));
+                        ui.label(&model.source);
+                        ui.weak(t.text(Key::ProjectMoveDestination));
+                        ui.label(&model.destination);
+                    });
+                ui.button(t.text(Key::ProjectImportCancel)).clicked()
+            });
+        if response.inner || response.should_close() {
+            let effect = self.presentation.dispatch(model.close);
+            self.apply_effect(ui.ctx(), effect);
         }
     }
 

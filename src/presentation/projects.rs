@@ -7,8 +7,8 @@ use msstudio::{
     image_preview::ImagePreviewError,
     project_files::ProjectTree,
     projects::{
-        PreparedDelete, Project, ProjectError, ProjectFileId, ProjectId, RootBinding, ServerRoot,
-        ServerRootId,
+        PreparedDelete, PreparedMove, Project, ProjectError, ProjectFileId, ProjectId, RootBinding,
+        ServerRoot, ServerRootId,
     },
     session::ProjectSessionState,
 };
@@ -21,8 +21,14 @@ use crate::{
 use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
 
 mod deletion;
+mod movement;
+mod path_display;
 pub(crate) use deletion::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
+};
+pub(crate) use movement::{
+    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, TreeMoveIntent,
+    TreeMoveSeed,
 };
 
 /// Внешний запуск не занимает очередь открытия проекта и автосохранения.
@@ -106,6 +112,11 @@ pub(crate) enum ProjectOperation {
         source: ProjectFileId,
     },
     BrowseDirectory(&'static str),
+    PrepareMove(Box<MoveTask>),
+    MoveFile {
+        task: Box<MoveTask>,
+        prepared: Box<PreparedMove>,
+    },
     PrepareDelete(Box<DeleteTask>),
     MoveToTrash {
         task: Box<DeleteTask>,
@@ -168,6 +179,11 @@ pub(crate) enum ProjectCompletion {
         result: Result<LoadedFile, ImagePreviewError>,
     },
     Picked(Result<Option<PathBuf>, ()>),
+    MovePrepared {
+        task: Box<MoveTask>,
+        result: Result<Box<PreparedMove>, ProjectError>,
+    },
+    Moved(MoveUpdate),
     DeletePrepared {
         task: Box<DeleteTask>,
         result: Result<Box<PreparedDelete>, ProjectError>,
@@ -218,6 +234,8 @@ pub(super) struct Projects {
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
     delete: deletion::DeleteState,
+    movement: movement::MoveState,
+    move_notice: Option<(ProjectId, Key)>,
     delete_notice: Option<(ProjectId, Key)>,
     opening_external: Option<ProjectId>,
     external_notice: Option<(ProjectId, Key)>,
@@ -265,6 +283,8 @@ impl Projects {
                 Key::ProjectReadingFile
             }
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
+            ProjectOperation::PrepareMove(_) => Key::ProjectMoveChecking,
+            ProjectOperation::MoveFile { .. } => Key::ProjectMoveMoving,
             ProjectOperation::PrepareDelete(_) => Key::ProjectDeleteChecking,
             ProjectOperation::MoveToTrash { .. } => Key::ProjectDeleteMoving,
             ProjectOperation::CheckImport { .. } => Key::ProjectImportChecking,
@@ -408,6 +428,7 @@ impl Presentation {
         session
             .busy
             .map(|key| (key, false))
+            .or_else(|| self.move_notice().map(|key| (key, true)))
             .or_else(|| self.delete_notice().map(|key| (key, true)))
             .or_else(|| session.notice.map(|key| (key, true)))
             .or_else(|| self.external_notice().map(|key| (key, true)))
@@ -420,7 +441,10 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
-        self.projects.visible || self.pending_import.is_some() || self.delete_active()
+        self.projects.visible
+            || self.pending_import.is_some()
+            || self.delete_active()
+            || self.move_active()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -633,7 +657,10 @@ impl Presentation {
     }
 
     pub(super) fn dismiss_project_notice(&mut self) -> Effect {
-        if self.delete_notice().is_some() {
+        if self.move_notice().is_some() {
+            self.projects.move_notice = None;
+            Effect::Changed
+        } else if self.delete_notice().is_some() {
             self.projects.delete_notice = None;
             Effect::Changed
         } else if self.projects.notice.take().is_some() {
@@ -727,7 +754,7 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
-        if self.delete_active() {
+        if self.delete_active() || self.move_active() {
             return Effect::None;
         }
         if self.projects.visible
@@ -857,6 +884,11 @@ impl Presentation {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         }
         let completion = match completion {
+            ProjectCompletion::MovePrepared { task, result } => {
+                return self.complete_move_prepare(task, result);
+            }
+            ProjectCompletion::Moved(update) => return self.complete_move(update),
+            ProjectCompletion::Failed if self.move_worker_failed() => return Effect::Changed,
             ProjectCompletion::DeletePrepared { task, result } => {
                 return self.complete_delete_prepare(task, result);
             }
@@ -887,12 +919,16 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
-            ProjectCompletion::DeletePrepared { .. } | ProjectCompletion::Deleted(_) => {
+            ProjectCompletion::MovePrepared { .. }
+            | ProjectCompletion::Moved(_)
+            | ProjectCompletion::DeletePrepared { .. }
+            | ProjectCompletion::Deleted(_) => {
                 unreachable!("handled above")
             }
             ProjectCompletion::Listed(Ok(list)) => session.list = list,
             ProjectCompletion::Opened(Ok((project, workspace))) => {
                 session.delete_notice = None;
+                session.move_notice = None;
                 session.remember(project);
                 session.visible = false;
                 session.notice = if workspace.recovery_incomplete {
@@ -920,6 +956,7 @@ impl Presentation {
             }
             ProjectCompletion::Created(Ok((project, workspace))) => {
                 session.delete_notice = None;
+                session.move_notice = None;
                 session.remember(project);
                 session.project_name.clear();
                 session.root_name.clear();
@@ -1299,5 +1336,12 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::DeleteAliasLimit => Key::ProjectDeleteAliasLimit,
         ProjectError::DeleteTrashUnavailable => Key::ProjectDeleteTrashUnavailable,
         ProjectError::DeleteUnsupported => Key::ProjectDeleteUnsupported,
+        ProjectError::MoveInvalid => Key::ProjectMoveInvalid,
+        ProjectError::MoveChanged => Key::ProjectMoveChanged,
+        ProjectError::MoveDestinationExists => Key::ProjectMoveExists,
+        ProjectError::MoveCrossMount => Key::ProjectMoveCrossMount,
+        ProjectError::MoveHasDraft => Key::ProjectMoveHasDraft,
+        ProjectError::MoveDraftUnverifiable => Key::ProjectMoveDraftUnverifiable,
+        ProjectError::MoveUnavailable => Key::ProjectMoveUnavailable,
     }
 }
