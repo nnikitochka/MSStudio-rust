@@ -13,7 +13,10 @@ use msstudio::projects::{
 };
 
 use crate::{
-    presentation::{ProjectCompletion, ProjectOperation},
+    presentation::{
+        ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ProjectCompletion,
+        ProjectOperation,
+    },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
     },
@@ -22,6 +25,7 @@ use crate::{
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     saving: Option<(SaveJob, Receiver<SaveResult>)>,
     queued: Option<ProjectOperation>,
@@ -32,6 +36,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            opening_external: None,
             recovery: RecoveryRepository::default_local(),
             saving: None,
             queued: None,
@@ -66,6 +71,41 @@ impl ProjectIo {
         {
             context.request_repaint();
         }
+    }
+
+    pub(crate) fn submit_external(&mut self, context: &Context, request: ExternalOpenRequest) {
+        debug_assert!(self.opening_external.is_none());
+        let (sender, receiver) = mpsc::channel();
+        self.opening_external = Some(receiver);
+        let repository = self.repository.clone();
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-external-open".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    execute_external_open(repository, request, crate::platform_open::open)
+                })
+                .unwrap_or(Err(ExternalOpenError::HandlerFailed));
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_external_opened(
+        &mut self,
+    ) -> Option<Result<ExternalOpenOutcome, ExternalOpenError>> {
+        let result = match self.opening_external.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(ExternalOpenError::HandlerFailed),
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.opening_external = None;
+        Some(result)
     }
 
     pub(crate) fn take_completed(&mut self) -> Option<ProjectCompletion> {
@@ -128,6 +168,23 @@ impl ProjectIo {
         }
         Some(result)
     }
+}
+
+fn execute_external_open(
+    repository: Result<ProjectRepository, ProjectError>,
+    request: ExternalOpenRequest,
+    open: impl FnOnce(
+        &crate::platform_open::CheckedPath<'_>,
+        crate::presentation::ExternalOpenTarget,
+    ) -> Result<ExternalOpenOutcome, ExternalOpenError>,
+) -> Result<ExternalOpenOutcome, ExternalOpenError> {
+    let repo = repository.map_err(|_| ExternalOpenError::FileUnavailable)?;
+    let resolve = || {
+        repo.open(&request.project)
+            .and_then(|project| project.external_file_path(&request.source))
+            .map_err(|_| ExternalOpenError::FileUnavailable)
+    };
+    open(&resolve, request.target)
 }
 
 fn execute(
@@ -420,6 +477,200 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
+        use crate::{
+            localization::Key,
+            presentation::{ExternalOpenTarget, ProjectMenuEntry, project_row_menu},
+        };
+
+        let sandbox = Sandbox::new();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        for name in ["game", "proxy"] {
+            let path = sandbox.0.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("config.yml"), name).unwrap();
+            repo.add_root(&project_id, name, &path).unwrap();
+        }
+        let project = repo.open(&project_id).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+
+        for root in project.roots() {
+            action(&mut state, &repo, Action::SelectRoot(root.id()));
+            let tree = state.model().project.unwrap();
+            let [row] = tree.rows.as_slice() else {
+                panic!("each build has one file");
+            };
+            let menu = project_row_menu(&state, row);
+            let [
+                ProjectMenuEntry::Command(_),
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Submenu {
+                    enabled: true,
+                    children,
+                    ..
+                },
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(name),
+                ProjectMenuEntry::Command(relative),
+                ProjectMenuEntry::Command(absolute),
+            ] = menu.as_slice()
+            else {
+                panic!("expected available file menu");
+            };
+            for command in [name, relative] {
+                assert_eq!(
+                    state.dispatch(command.action),
+                    Effect::Clipboard("config.yml".into())
+                );
+            }
+            let expected = root.path().join("config.yml");
+            assert_eq!(
+                state.dispatch(absolute.action),
+                Effect::Clipboard(expected.to_str().unwrap().into())
+            );
+            for (command, target) in children.iter().zip([
+                ExternalOpenTarget::FileManager,
+                ExternalOpenTarget::AssociatedApplication,
+            ]) {
+                let Effect::OpenExternal(request) = state.dispatch(command.action) else {
+                    panic!("expected typed external operation");
+                };
+                assert_eq!(request.project, project_id);
+                assert_eq!(request.source.root_id(), root.id());
+                assert_eq!(
+                    request.source.relative_path(),
+                    std::path::Path::new("config.yml")
+                );
+                assert_eq!(state.dispatch(command.action), Effect::None);
+                assert!(matches!(
+                    state.project_status(),
+                    Some((Key::ProjectOpeningExternal, false))
+                ));
+                assert!(matches!(
+                    project_row_menu(&state, row).get(2),
+                    Some(ProjectMenuEntry::Submenu { enabled: false, .. })
+                ));
+                let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
+                    assert_eq!(resolve()?, expected);
+                    assert_eq!(actual, target);
+                    match target {
+                        ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::OpenedParent),
+                        ExternalOpenTarget::AssociatedApplication => {
+                            Err(ExternalOpenError::HandlerFailed)
+                        }
+                    }
+                });
+                state.complete_external_open(result);
+                match target {
+                    ExternalOpenTarget::FileManager => assert!(matches!(
+                        state.project_status(),
+                        Some((Key::ProjectExternalOpenedParent, true))
+                    )),
+                    ExternalOpenTarget::AssociatedApplication => assert!(matches!(
+                        state.project_status(),
+                        Some((Key::ProjectExternalHandlerFailed, true))
+                    )),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_non_unicode_paths_does_not_replace_original_bytes() {
+        use crate::{localization::Key, presentation::FilePathKind};
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("server");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join(OsStr::from_bytes(b"config-\xff.yml")),
+            "key: true",
+        )
+        .unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        repo.add_root(&id, "server", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        let project = state.model().project.unwrap();
+        let [row] = project.rows.as_slice() else {
+            panic!("expected one file");
+        };
+        let TreeId::File(file) = row.id else {
+            panic!("expected one file");
+        };
+        for kind in [
+            FilePathKind::Name,
+            FilePathKind::Relative,
+            FilePathKind::Absolute,
+        ] {
+            assert_eq!(
+                state.dispatch(Action::CopyFilePath(file, kind)),
+                Effect::Changed
+            );
+            assert!(matches!(
+                state.project_status(),
+                Some((Key::ProjectPathNotUnicode, true))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_launch_rejects_replaced_file_ancestor_and_root() {
+        use crate::presentation::ExternalOpenTarget;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("server");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let name = "config.yml";
+        let file = nested.join(name);
+        fs::write(&file, "actual").unwrap();
+        let outside = sandbox.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(name), "outside").unwrap();
+
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&id, "root", &root).unwrap();
+        let request = || ExternalOpenRequest {
+            project: id,
+            source: ProjectFileId::new(project.roots()[0].id(), PathBuf::from("nested").join(name)),
+            target: ExternalOpenTarget::AssociatedApplication,
+        };
+        let assert_denied = || {
+            assert_eq!(
+                execute_external_open(Ok(repo.clone()), request(), |resolve, _| {
+                    let path = resolve()?;
+                    panic!("redirected file must not reach launcher: {path:?}")
+                }),
+                Err(ExternalOpenError::FileUnavailable)
+            );
+        };
+
+        fs::remove_file(&file).unwrap();
+        symlink(outside.join(name), &file).unwrap();
+        assert_denied();
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        symlink(&outside, &nested).unwrap();
+        assert_denied();
+        fs::remove_file(&nested).unwrap();
+        fs::remove_dir(&root).unwrap();
+        symlink(&outside, &root).unwrap();
+        assert_denied();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

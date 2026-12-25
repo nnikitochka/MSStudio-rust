@@ -18,7 +18,8 @@ pub(crate) use editing::EditExit;
 use msstudio::{config_search::SearchWorker, projects::ServerRootId};
 pub(crate) use panels::*;
 pub(crate) use projects::{
-    ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+    ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ProjectAction, ProjectCompletion,
+    ProjectManagerModel, ProjectOperation,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -104,6 +105,19 @@ pub(crate) enum SwitchMovement {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum FilePathKind {
+    Name,
+    Relative,
+    Absolute,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ExternalOpenTarget {
+    FileManager,
+    AssociatedApplication,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum WindowAction {
     Minimize,
     ToggleMaximize,
@@ -144,6 +158,8 @@ pub(crate) enum Action {
     DismissProjectNotice,
     OpenSearch,
     RevealFile(FileId),
+    CopyFilePath(FileId, FilePathKind),
+    OpenFileExternally(FileId, ExternalOpenTarget),
     CloseFile(FileId),
     CloseFocusedContent,
     CloseFileGroup(FileId, TabGroup),
@@ -162,6 +178,8 @@ pub(crate) enum Effect {
     Changed,
     Window(WindowAction),
     Project(ProjectOperation),
+    Clipboard(String),
+    OpenExternal(ExternalOpenRequest),
 }
 
 pub(crate) struct Presentation {
@@ -665,6 +683,10 @@ impl Presentation {
                 let changed = self.workspace.reveal_file(file);
                 self.show_panel(PanelId::Project) || changed
             }
+            Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
+            Action::OpenFileExternally(file, target) => {
+                return self.request_external_open(file, target);
+            }
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
@@ -733,6 +755,57 @@ mod tests {
         assert_eq!(state.focus, FocusTarget::Editor);
         state.dispatch(Action::CloseFile(FileId::Commands));
         assert_eq!(state.workspace.open_files().len(), 3);
+    }
+
+    #[test]
+    fn file_context_menu_contains_open_and_path_actions_in_groups() {
+        let state = Presentation::default();
+        let row = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| matches!(row.id, TreeId::File(FileId::Commands)))
+            .unwrap();
+
+        let menu = project_row_menu(&state, &row);
+        let [
+            ProjectMenuEntry::Command(open),
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Submenu {
+                label,
+                enabled,
+                children,
+            },
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(name),
+            ProjectMenuEntry::Command(relative),
+            ProjectMenuEntry::Command(absolute),
+        ] = menu.as_slice()
+        else {
+            panic!("unexpected tree menu");
+        };
+        assert_eq!(open.action, Action::ActivateTreeNode(row.id));
+        assert!(open.enabled);
+        assert!(matches!(label, crate::localization::Key::TreeOpenIn));
+        assert!(!enabled); // synthetic demo rows have no registered path
+        assert_eq!(
+            children[0].action,
+            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
+        );
+        assert_eq!(
+            children[1].action,
+            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
+        );
+        for (command, kind) in [
+            (name, FilePathKind::Name),
+            (relative, FilePathKind::Relative),
+            (absolute, FilePathKind::Absolute),
+        ] {
+            assert_eq!(command.action, Action::CopyFilePath(FileId::Commands, kind));
+            assert!(!command.enabled);
+        }
     }
 
     #[test]

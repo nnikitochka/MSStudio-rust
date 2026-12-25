@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux_graphics;
 mod localization;
+mod platform_open;
 mod presentation;
 mod project_io;
 mod session_io;

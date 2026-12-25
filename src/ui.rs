@@ -317,6 +317,11 @@ impl Studio {
                 self.project_io.submit(context, operation);
                 context.request_repaint();
             }
+            Effect::Clipboard(text) => context.copy_text(text),
+            Effect::OpenExternal(request) => {
+                self.project_io.submit_external(context, request);
+                context.request_repaint();
+            }
         }
     }
 
@@ -331,6 +336,9 @@ impl Studio {
     }
 
     fn poll_project(&mut self, context: &Context) {
+        if let Some(result) = self.project_io.take_external_opened() {
+            self.presentation.complete_external_open(result);
+        }
         if let Some(result) = self.project_io.take_completed() {
             let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
