@@ -6,9 +6,15 @@ pub(in crate::ui) enum RunSlot {
     Previous,
     Unavailable,
     Finishing,
-    Starting(TabId),
+    Starting,
     Running(TabId),
-    Stopping(TabId),
+    Stopping,
+    Restarting(TabId),
+}
+
+pub(super) struct PendingRestart {
+    previous: TabId,
+    target: ServerLaunch,
 }
 
 impl Pane {
@@ -27,10 +33,18 @@ impl Pane {
 
     pub(in crate::ui) fn run_slot(&self, binding: &RootBinding) -> RunSlot {
         match self.server_tab(binding) {
+            Some(tab)
+                if self
+                    .restart
+                    .as_ref()
+                    .is_some_and(|pending| pending.previous == tab.id) =>
+            {
+                RunSlot::Restarting(tab.id)
+            }
             Some(tab) => match tab.value.session.status() {
-                Status::Starting => RunSlot::Starting(tab.id),
+                Status::Starting => RunSlot::Starting,
                 Status::Running { .. } => RunSlot::Running(tab.id),
-                Status::Stopping | Status::Closing => RunSlot::Stopping(tab.id),
+                Status::Stopping | Status::Closing => RunSlot::Stopping,
                 Status::Exited(_) | Status::Failed(_) if tab.value.session.worker_done() => {
                     RunSlot::Previous
                 }
@@ -62,6 +76,78 @@ impl Pane {
         )
     }
 
+    pub(in crate::ui) fn begin_restart(&mut self, target: ServerLaunch, id: TabId) -> bool {
+        if self.restart.is_some() || self.closing_window || self.confirm.is_some() {
+            return false;
+        }
+        if !matches!(self.run_slot(target.binding()), RunSlot::Running(current) if current == id) {
+            return false;
+        }
+        let Some(tab) = self.server_tab(target.binding()).filter(|tab| tab.id == id) else {
+            return false;
+        };
+        if !tab.value.session.terminate() {
+            return false;
+        }
+        self.restart = Some(PendingRestart {
+            previous: id,
+            target,
+        });
+        true
+    }
+
+    pub(in crate::ui) fn restart_target(&self) -> Option<&ServerLaunch> {
+        self.restart.as_ref().map(|pending| &pending.target)
+    }
+
+    pub(in crate::ui) fn cancel_restart(&mut self) -> bool {
+        self.restart.take().is_some()
+    }
+
+    pub(super) fn cancel_restart_of(&mut self, id: TabId) -> bool {
+        self.restart
+            .as_ref()
+            .is_some_and(|pending| pending.previous == id)
+            && self.cancel_restart()
+    }
+
+    /// Вызывается после обработки действий текущего кадра. Только успешный
+    /// reap и join разрешают ровно один последующий запуск; отказ SIGTERM
+    /// (снова Running), Failed и удаление старой вкладки отменяют намерение.
+    pub(in crate::ui) fn take_ready_restart(
+        &mut self,
+        context: &Context,
+    ) -> Result<Option<ServerLaunch>, Key> {
+        let Some(pending) = self.restart.as_ref() else {
+            return Ok(None);
+        };
+        let phase = self
+            .sessions
+            .get(pending.previous)
+            .filter(|tab| !tab.retiring)
+            .map(|tab| {
+                (
+                    tab.value.session.status(),
+                    tab.value.session.worker_joined(),
+                )
+            });
+        match phase {
+            Some((Status::Stopping, _)) => Ok(None),
+            Some((Status::Exited(_), false)) => {
+                // Штатный terminal.poll должен присоединить уже завершившийся worker.
+                context.request_repaint();
+                Ok(None)
+            }
+            Some((Status::Exited(_), true)) if !self.closing_window && self.confirm.is_none() => {
+                Ok(self.restart.take().map(|pending| pending.target))
+            }
+            _ => {
+                self.cancel_restart();
+                Err(Key::ToolbarRerunCancelled)
+            }
+        }
+    }
+
     pub(in crate::ui) fn live_server_tab(&self) -> Option<TabId> {
         self.sessions
             .tabs()
@@ -70,7 +156,10 @@ impl Pane {
             .map(|tab| tab.id)
     }
 
-    pub(in crate::ui) fn stop_server(&self, id: TabId) {
+    pub(in crate::ui) fn stop_server(&mut self, id: TabId) {
+        if self.cancel_restart_of(id) {
+            return;
+        }
         if let Some(tab) = self
             .sessions
             .get(id)

@@ -22,6 +22,9 @@ pub(super) struct PendingExit {
 
 impl Studio {
     pub(super) fn guard_action(&mut self, context: &Context, action: Action) -> bool {
+        if action == Action::Window(WindowAction::Close) {
+            self.terminal.cancel_restart();
+        }
         if self.presentation.file_mutation_running()
             && action == Action::Window(WindowAction::Close)
         {

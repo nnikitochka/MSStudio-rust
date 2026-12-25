@@ -195,6 +195,18 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             path(&[(7.5, 10.), (12.5, 10.)]);
             path(&[(7.5, 13.), (12.5, 13.)]);
         }
+        Icon::Rerun => {
+            // Геометрия 16×16 expui/run/widget/restart_dark.svg:
+            // круговая стрелка, а не второй значок запуска.
+            let arc: Vec<_> = (0..=24)
+                .map(|step| {
+                    let angle = (-45. + -290. * step as f32 / 24.).to_radians();
+                    (10. + 6.875 * angle.cos(), 10. + 6.875 * angle.sin())
+                })
+                .collect();
+            path(&arc);
+            path(&[(16.25, 1.875), (16.25, 6.875), (11.25, 6.875)]);
+        }
         Icon::Run => path(&[
             (16.88, 8.92),
             (17.35, 9.40),

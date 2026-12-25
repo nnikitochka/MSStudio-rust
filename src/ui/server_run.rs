@@ -1,5 +1,7 @@
 //! Правая группа заголовка по RedesignedRunWidget: только доступные возможности.
-use eframe::egui::{FontId, Popup, Rect, Response, ScrollArea, Ui, text::LayoutJob, vec2};
+use eframe::egui::{
+    AsIdSalt, FontId, Popup, Rect, Response, ScrollArea, Ui, text::LayoutJob, vec2,
+};
 
 use super::{
     Studio,
@@ -33,25 +35,35 @@ impl Studio {
         let middle = bounds.center().y;
         let width = metrics::TOOLBAR_BUTTON_SIZE;
         let mut right = bounds.right() - metrics::RUN_WIDGET_TRAILING;
-        let (stop, running) = match slot {
-            RunSlot::Running(id) => (Some(id), true),
-            RunSlot::Stopping(_) => (None, true),
-            _ => (None, false),
+        let (stop, running, cancel) = match slot {
+            RunSlot::Running(id) => (Some(id), true, false),
+            RunSlot::Restarting(id) => (Some(id), true, true),
+            RunSlot::Stopping => (None, true, false),
+            _ => (None, false, false),
         };
         if right - 2. * width < bounds.left() {
             return bounds.right();
         }
-        // InactiveStopActionPlaceholder в IDEA: пустая, некликабельная
-        // ячейка. Повторный клик по Run никогда не попадает на новый Stop.
+        // Отдельная ячейка Stop остаётся на своём месте во всех состояниях.
         right -= width;
         if running {
             let response = run_button(
                 ui,
-                "stop-server",
+                (
+                    "stop-server",
+                    run.project,
+                    run.binding.id(),
+                    run.binding.revision(),
+                    run.binding.path(),
+                    stop,
+                    cancel,
+                ),
                 toolbar_cell(right, middle),
                 Icon::Stop,
                 stop.is_some().then_some(self.palette.run_stop),
-                self.localization.text(if stop.is_some() {
+                self.localization.text(if cancel {
+                    Key::ToolbarRerunCancel
+                } else if stop.is_some() {
                     Key::ToolbarStop
                 } else {
                     Key::ToolbarRunStopping
@@ -64,7 +76,7 @@ impl Studio {
             }
         }
 
-        let (action, label) = match slot {
+        let (action, label, icon) = match slot {
             RunSlot::Ready | RunSlot::Previous => match run.core.as_ref() {
                 Ok(_) => (
                     Some(Action::RunServer(run.binding.id())),
@@ -73,14 +85,23 @@ impl Studio {
                     } else {
                         Key::ToolbarRun
                     },
+                    Icon::Run,
                 ),
-                Err(&key) => (None, key),
+                Err(&key) => (None, key, Icon::Run),
             },
-            RunSlot::Starting(id) => (Some(Action::ShowServerConsole(id)), Key::ToolbarRunStarting),
-            RunSlot::Running(id) => (Some(Action::ShowServerConsole(id)), Key::ToolbarRunConsole),
-            RunSlot::Stopping(id) => (Some(Action::ShowServerConsole(id)), Key::ToolbarRunStopping),
-            RunSlot::Unavailable => (None, Key::TerminalSessionLimit),
-            RunSlot::Finishing => (None, Key::TerminalClosing),
+            RunSlot::Running(id) => match run.core.as_ref() {
+                Ok(_) => (
+                    Some(Action::RerunServer(run.binding.id(), id)),
+                    Key::ToolbarRerun,
+                    Icon::Rerun,
+                ),
+                Err(&key) => (None, key, Icon::Rerun),
+            },
+            RunSlot::Restarting(_) => (None, Key::ToolbarRerunPending, Icon::Rerun),
+            RunSlot::Starting => (None, Key::ToolbarRunStarting, Icon::Run),
+            RunSlot::Stopping => (None, Key::ToolbarRunStopping, Icon::Rerun),
+            RunSlot::Unavailable => (None, Key::TerminalSessionLimit, Icon::Run),
+            RunSlot::Finishing => (None, Key::TerminalClosing, Icon::Run),
         };
         let message = self.localization.text(label);
         let description = match run.core.as_ref() {
@@ -95,15 +116,28 @@ impl Studio {
         right -= width;
         let response = run_button(
             ui,
-            "run-server",
+            (
+                "run-server",
+                run.project,
+                run.binding.id(),
+                run.binding.revision(),
+                run.binding.path(),
+                action,
+            ),
             toolbar_cell(right, middle),
-            Icon::Run,
-            running.then_some(self.palette.run_active),
+            icon,
+            (running && action.is_some()).then_some(self.palette.run_active),
             &description,
             action.is_some(),
             self.palette,
         );
-        if let Some(action) = action.filter(|_| response.clicked()) {
+        if let Some(action) = action.filter(|action| {
+            if matches!(action, Action::RerunServer(..)) {
+                single_click(&response)
+            } else {
+                response.clicked()
+            }
+        }) {
             actions.push(action);
         }
 
@@ -195,7 +229,7 @@ impl Studio {
 )]
 fn run_button(
     ui: &mut Ui,
-    id: &str,
+    id: impl AsIdSalt,
     rect: Rect,
     icon: Icon,
     fill: Option<u32>,
@@ -243,7 +277,87 @@ fn chrome_background(
     }
 }
 
+// Первое действие Run уже исполнено; продолжение того же жеста
+// не превращается в запрос перезапуска при быстром старте JVM.
+fn single_click(response: &Response) -> bool {
+    response.clicked() && !response.double_clicked() && !response.triple_clicked()
+}
+
 fn darken(rgb: u32, alpha: u32) -> u32 {
     let scale = |shift| ((rgb >> shift) & 0xffu32) * (255u32 - alpha) / 255u32;
     (scale(16) << 16) | (scale(8) << 8) | scale(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ISLAND_DARK;
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, pos2};
+
+    fn frame(context: &Context, at: f64, id: (&str, u64), press: Option<bool>) -> (bool, bool) {
+        let point = pos2(15., 15.);
+        let mut events = vec![Event::PointerMoved(point)];
+        if let Some(pressed) = press {
+            events.push(Event::PointerButton {
+                pos: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let mut result = (false, false);
+        context
+            .run_ui(
+                RawInput {
+                    time: Some(at),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(120., 60.))),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = run_button(
+                        ui,
+                        id,
+                        Rect::from_min_size(pos2(0., 0.), vec2(30., 30.)),
+                        Icon::Rerun,
+                        None,
+                        "test",
+                        true,
+                        &ISLAND_DARK,
+                    );
+                    result = (response.clicked(), single_click(&response));
+                },
+            )
+            .drop_without_applying_deltas();
+        result
+    }
+
+    #[test]
+    fn rerun_ignores_continuation_of_run_click_but_accepts_deliberate_single_click() {
+        let context = Context::default();
+        let run = ("run", 1);
+        let rerun = ("rerun", 1);
+        frame(&context, 1., run, None);
+        frame(&context, 1.1, run, Some(true));
+        assert_eq!(frame(&context, 1.12, run, Some(false)), (true, true));
+        frame(&context, 1.14, rerun, None);
+        frame(&context, 1.19, rerun, Some(true));
+        assert_eq!(frame(&context, 1.21, rerun, Some(false)), (true, false));
+        frame(&context, 1.26, rerun, Some(true));
+        assert_eq!(frame(&context, 1.28, rerun, Some(false)), (true, false));
+        frame(&context, 2., rerun, Some(true));
+        assert_eq!(frame(&context, 2.02, rerun, Some(false)), (true, true));
+    }
+
+    #[test]
+    fn press_on_previous_server_cannot_be_released_on_new_target() {
+        let context = Context::default();
+        let a = ("rerun", 1);
+        let b = ("rerun", 2);
+        frame(&context, 1., a, None);
+        frame(&context, 1.1, a, Some(true));
+        frame(&context, 1.12, b, None);
+        assert_eq!(frame(&context, 1.2, b, Some(false)), (false, false));
+    }
 }

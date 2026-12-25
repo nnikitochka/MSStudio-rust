@@ -94,6 +94,9 @@ impl Capture {
                     }
                     map.push((text.len(), i));
                     if cell.flags.contains(Flags::HIDDEN)
+                        // The renderer bounds combining marks at 32. Never
+                        // open a URL assembled from a possibly truncated cell.
+                        || cell.combining.len() >= 32
                         || self
                             .osc_links
                             .get(osc)

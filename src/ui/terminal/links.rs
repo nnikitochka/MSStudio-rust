@@ -69,7 +69,6 @@ impl Gesture {
         grid: Grid,
         tab: TabId,
         can_press: bool,
-        ambiguous: bool,
     ) -> bool {
         let frame = response.ctx.cumulative_frame_nr();
         if self.released_frame == Some(frame) {
@@ -81,16 +80,13 @@ impl Gesture {
                 }
             );
         }
-        if ambiguous {
-            self.cancel_press();
-        }
         match event {
             Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
                 pressed: true,
                 modifiers,
-            } if can_press && !ambiguous && pure_ctrl(*modifiers) => {
+            } if can_press && pure_ctrl(*modifiers) => {
                 if let Some(target) = hit(screen, grid, *pos) {
                     self.ready = None;
                     self.requested = false;
@@ -266,8 +262,7 @@ mod tests {
                             &screen,
                             grid,
                             id,
-                            true,
-                            false
+                            true
                         ));
                     }
                 },
@@ -275,17 +270,14 @@ mod tests {
         }
         let _ = ctx.run_ui(input(event(false, true)), |ui| {
             let response = ui.interact(grid.rect, Id::unique("test-link"), Sense::click_and_drag());
-            // Different session cannot release the old target even if text matches.
+            // The caller cancels even in a keyboard-only frame, without
+            // invoking the pointer reducer. A later release cannot open.
+            assert!(ambiguous(&[Event::Text("x".into())]));
+            gesture.cancel_press();
+            assert!(gesture.press.as_ref().unwrap().canceled);
+            // A different session also cannot release the old target.
             gesture.reconcile(&screen, grid, other);
-            assert!(gesture.route(
-                &event(false, true),
-                &response,
-                &screen,
-                grid,
-                other,
-                false,
-                false
-            ));
+            assert!(gesture.route(&event(false, true), &response, &screen, grid, other, false));
             assert!(!gesture.request_ready());
         });
         assert!(ambiguous(&[event(true, true), Event::PointerGone]));
