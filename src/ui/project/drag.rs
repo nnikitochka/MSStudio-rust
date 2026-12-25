@@ -439,7 +439,7 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        for scenario in 0..6 {
+        for scenario in 0..7 {
             let ctx = Context::default();
             let mut time = 0.;
             let mut step = |events: Vec<Event>, owned: bool, source_visible: bool| {
@@ -585,6 +585,22 @@ mod tests {
                         folder: Some(b)
                     })]
                 ),
+                // Focus потерян в середине удержания: позднее
+                // отпускание после возвращения в окно не переносит файл.
+                6 => {
+                    assert!(step(vec![Event::WindowFocused(false)], true, true).is_empty());
+                    assert!(
+                        step(
+                            vec![
+                                Event::WindowFocused(true),
+                                pointer(last, PointerButton::Primary, false)
+                            ],
+                            true,
+                            true
+                        )
+                        .is_empty()
+                    );
+                }
                 _ => unreachable!(),
             }
         }
