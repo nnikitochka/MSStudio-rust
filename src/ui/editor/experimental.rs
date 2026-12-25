@@ -23,6 +23,7 @@ use super::{
 
 mod comment_link;
 mod composition;
+pub(in crate::ui::editor) mod composition_projection;
 pub(super) mod find_input;
 mod pointer;
 mod primary_paste;
@@ -52,6 +53,13 @@ struct Interaction {
     owned_last_frame: bool,
     invalid_ime_commit: bool,
     interrupt_ime_next: bool,
+    composition_revision: Option<msstudio::editor_engine::Revision>,
+    projected: Option<(
+        msstudio::editor_engine::Revision,
+        msstudio::editor_engine::Selection,
+    )>,
+    projection_dirty: bool,
+    discard_projection_wheel: bool,
     owns_composition: bool,
 }
 
@@ -72,6 +80,7 @@ impl Interaction {
         self.owns_composition = false;
         self.preedit_active = false;
         self.preedit.clear();
+        self.composition_revision = None;
         had_composition
     }
 
@@ -203,6 +212,19 @@ pub(in crate::ui) fn invalidate_composition(ctx: &Context, owner: Id) {
     }
 }
 
+pub(in crate::ui) fn advance_composition(
+    ctx: &Context,
+    owner: Id,
+    revision: msstudio::editor_engine::Revision,
+) {
+    if let Some(mut state) = Interaction::lookup(ctx, owner)
+        && state.owns_composition
+    {
+        state.composition_revision = Some(revision);
+        state.store(ctx);
+    }
+}
+
 pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool {
     let owner = super::editable::widget_id(document.epoch, document.id, document.generation);
     document.experimental.as_ref().is_some_and(|model| {
@@ -330,6 +352,14 @@ pub(super) struct Surface<'a> {
     fills: Vec<selection_rows::Fill>,
     caret_rect: Option<(Rect, f32)>,
     composition_row: Option<composition::Row>,
+    projection: Option<composition_projection::Projection>,
+    preview_rendered: Option<composition::Preview>,
+    projecting: bool,
+    projection_changed: bool,
+    projection_started: bool,
+    restore_projection: bool,
+    reveal_projection_exit: bool,
+    projection_cursor: Option<Rect>,
     enabled: bool,
     focused: bool,
     viewport_rect: Rect,
@@ -382,10 +412,19 @@ impl<'a> Surface<'a> {
             owned_last_frame: false,
             invalid_ime_commit: interrupt_previous,
             interrupt_ime_next: false,
+            composition_revision: None,
+            projected: None,
+            projection_dirty: false,
+            discard_projection_wheel: saved
+                .as_ref()
+                .is_some_and(|state| state.projected.is_some() || state.discard_projection_wheel),
             owns_composition: false,
         });
-        let interrupt_previous =
+        let mut interrupt_previous =
             interrupt_previous || std::mem::take(&mut state.interrupt_ime_next);
+        if state.owns_composition && state.composition_revision != Some(model.revision) {
+            interrupt_previous |= state.cancel_composition();
+        }
         // Переход в режим чтения сохраняет диапазон, но не продолжает
         // незавершённый захват текста, ссылку или набор с прошлым правом.
         if state.editable != active.editable {
@@ -505,6 +544,56 @@ impl<'a> Surface<'a> {
             state.text_drag = None;
             state.comment_link.cancel();
         }
+        let previous_projection = state.projected;
+        let mut preview = state.preedit.clone();
+        if focused && active.editable && !overflow {
+            ui.input(|input| {
+                // Только чистый пакет preedit можно показать сразу. При
+                // Commit/click оставляем прежнюю проекцию до применения
+                // команды Workspace, не мигая исходным содержимым.
+                if input.events.iter().all(|event| {
+                    matches!(
+                        event,
+                        Event::Ime(ImeEvent::Preedit { .. })
+                            | Event::ModifiersChanged(_)
+                            | Event::PointerMoved(_)
+                            | Event::WindowFocused(true)
+                            | Event::Key { pressed: false, .. }
+                    )
+                }) {
+                    for event in &input.events {
+                        if let Event::Ime(ImeEvent::Preedit {
+                            text,
+                            active_range_chars,
+                        }) = event
+                            && !matches!(text.as_str(), "\n" | "\r")
+                        {
+                            preview.update(text, active_range_chars.clone());
+                        }
+                    }
+                }
+            });
+        }
+        let projection_changed = std::mem::take(&mut state.projection_dirty)
+            || preview != state.preedit
+            || previous_projection != Some((model.revision, model.primary));
+        let preview_rendered = (!preview.is_empty()).then(|| preview.clone());
+        let projection = (focused && active.editable && !overflow)
+            .then(|| {
+                composition_projection::Projection::new(&active.document, model.primary, preview)
+            })
+            .flatten();
+        let projecting = projection.is_some();
+        let projection_started = projecting && previous_projection.is_none();
+        let restore_projection = previous_projection.is_some() && !projecting;
+        if projecting {
+            state.discard_projection_wheel = false;
+        } else if restore_projection {
+            state.discard_projection_wheel = true;
+        }
+        let reveal_projection_exit = restore_projection
+            && previous_projection.is_some_and(|stamp| stamp != (model.revision, model.primary));
+        state.projected = projecting.then_some((model.revision, model.primary));
         let old_caret = state.caret;
         let frame = ui.ctx().cumulative_frame_nr();
         let prepaint = ui.ctx().data(|data| {
@@ -536,6 +625,14 @@ impl<'a> Surface<'a> {
             fills: Vec::new(),
             caret_rect: None,
             composition_row: None,
+            projection,
+            preview_rendered,
+            projecting,
+            projection_changed,
+            projection_started,
+            restore_projection,
+            reveal_projection_exit,
+            projection_cursor: None,
             enabled,
             focused,
             viewport_rect,
@@ -552,6 +649,7 @@ impl<'a> Surface<'a> {
 
     pub(super) fn draws_current_caret(&self) -> bool {
         self.focused
+            && !self.projecting
             && !self.state.owns_composition
             && !self
                 .state
@@ -561,7 +659,58 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn composing(&self) -> bool {
-        self.state.owns_composition
+        self.projecting || self.state.owns_composition
+    }
+
+    pub(super) fn take_projection(&mut self) -> Option<composition_projection::Projection> {
+        self.projection.take()
+    }
+
+    pub(super) fn discard_projection_wheel(&mut self, ui: &Ui) {
+        if self.state.discard_projection_wheel && !self.projecting {
+            // egui продолжает выдавать сглаженную часть предыдущего
+            // wheel и после смены ScrollArea. Она принадлежала временному
+            // виду, пока не поступит новое физическое движение колеса.
+            ui.input_mut(|input| {
+                if input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::MouseWheel { .. }))
+                {
+                    self.state.discard_projection_wheel = false;
+                } else {
+                    input.smooth_scroll_delta = Vec2::ZERO;
+                }
+            });
+        }
+    }
+
+    pub(super) fn update_projection_viewport(&mut self, rect: Rect) {
+        self.viewport_rect = rect;
+    }
+
+    pub(super) fn projection_changed(&self) -> bool {
+        self.projection_changed
+    }
+
+    pub(super) fn projection_started(&self) -> bool {
+        self.projection_started
+    }
+
+    pub(super) fn restore_projection(&self) -> bool {
+        self.restore_projection
+    }
+
+    pub(super) fn reveal_projection_exit(&self) -> bool {
+        self.reveal_projection_exit
+    }
+
+    pub(super) fn set_projection_cursor(&mut self, rect: Rect) {
+        self.projection_cursor = Some(rect);
+    }
+
+    pub(super) fn set_projection_cursor_if_missing(&mut self, rect: Rect) {
+        self.projection_cursor.get_or_insert(rect);
     }
 
     pub(super) fn links_current(&self) -> bool {
@@ -640,7 +789,7 @@ impl<'a> Surface<'a> {
                         index,
                         false,
                     );
-                    if self.active.editable {
+                    if self.active.editable && !self.projecting {
                         if hit.kind == PointerKind::Press {
                             let chosen =
                                 self.active.experimental.as_ref().expect("virtual document");
@@ -697,7 +846,7 @@ impl<'a> Surface<'a> {
                         // Между концом короткого файла и низом редактора нет
                         // галлеи, но уже захваченный drag продолжается до EOF.
                         let target = Hit::boundary(&self.active.document, index, after_last);
-                        if self.active.editable {
+                        if self.active.editable && !self.projecting {
                             hit.record_drop(
                                 &target,
                                 visual,
@@ -708,6 +857,50 @@ impl<'a> Surface<'a> {
                         }
                         hit.target = Some(target);
                     }
+                }
+            }
+        }
+    }
+
+    pub(super) fn collect_projected_hits(
+        &mut self,
+        ui: &Ui,
+        line: &composition_projection::ProjectedLine,
+        (body, number): (&Response, &Response),
+        origin: Pos2,
+        (index, count): (usize, usize),
+    ) {
+        let doc = &self.active.document;
+        if let Some(paste) = &mut self.primary_paste {
+            paste.hit_mapped(
+                ui,
+                body,
+                (index == 0, index + 1 == count),
+                doc.text.len(),
+                |at| Hit::from_projected(doc, line.source_hit(doc, at, origin), false).byte,
+            );
+        }
+        let owns = |response: &Response| {
+            response.is_pointer_button_down_on()
+                || response.clicked_by(PointerButton::Primary)
+                || response.drag_started_by(PointerButton::Primary)
+        };
+        for hit in &mut self.pointer {
+            let at = hit.target_pos;
+            let may_hit = |response: &Response| hit.kind != PointerKind::Press || owns(response);
+            if body.rect.intersect(ui.clip_rect()).contains(at) && may_hit(body) {
+                hit.target = Some(Hit::from_projected(
+                    doc,
+                    line.source_hit(doc, at, origin),
+                    false,
+                ));
+            } else if number.rect.contains(at) && may_hit(number) {
+                hit.target = Some(Hit::from_projected(doc, line.source_boundary(), true));
+            } else if hit.kind != PointerKind::Press && hit.target.is_none() {
+                if index == 0 && at.y < body.rect.top() {
+                    hit.target = Some(Hit::boundary(doc, 0, false));
+                } else if index + 1 == count && at.y >= body.rect.bottom() {
+                    hit.target = Some(Hit::boundary(doc, doc.line_count() - 1, true));
                 }
             }
         }
@@ -867,6 +1060,7 @@ impl<'a> Surface<'a> {
             .and_then(|paste| paste.command(ui, model.primary));
         let drag = (primary.is_none()
             && self.focused
+            && !self.projecting
             && self.active.editable
             && !self.state.owns_composition
             && !self.state.comment_link.held(model.revision))
@@ -1041,8 +1235,11 @@ impl<'a> Surface<'a> {
                                 }
                                 self.state.invalid_ime_commit = false;
                                 self.state.owns_composition = true;
+                                self.state.composition_revision = Some(model.revision);
                             }
                             self.state.preedit.update(text, active_range_chars.clone());
+                            self.state.projection_dirty =
+                                self.preview_rendered.as_ref() != Some(&self.state.preedit);
                             return false;
                         }
                         Event::Ime(ImeEvent::DeleteSurrounding {
@@ -1077,6 +1274,7 @@ impl<'a> Surface<'a> {
                             let had_composition = self.state.owns_composition;
                             self.state.preedit.clear();
                             self.state.owns_composition = false;
+                            self.state.composition_revision = None;
                             self.state.preedit_active = false;
                             if !valid_owner && text.is_empty() {
                                 return false;
@@ -1173,7 +1371,24 @@ impl<'a> Surface<'a> {
         }
         if focused {
             ui.memory_mut(|memory| memory.request_focus(self.state.owner));
-            if let Some((rect, left)) = self.caret_rect {
+            if self.projecting {
+                if self.active.editable
+                    && let Some(rect) = self.projection_cursor
+                {
+                    let global = ui
+                        .ctx()
+                        .layer_transform_to_global(ui.layer_id())
+                        .unwrap_or_default();
+                    ui.output_mut(|output| {
+                        output.ime = Some(IMEOutput {
+                            purpose: IMEPurpose::Normal,
+                            rect: global * self.viewport_rect,
+                            cursor_rect: global * rect,
+                            should_interrupt_composition: interrupt_ime,
+                        })
+                    });
+                }
+            } else if let Some((rect, left)) = self.caret_rect {
                 let mut ime_rect = rect;
                 if !self
                     .state
@@ -2469,6 +2684,64 @@ mod tests {
             route(&ctx, &doc, true, false, vec![commit()]),
             Some(Err(Label::EditorExperimentalInputInterrupted))
         ));
+    }
+
+    #[test]
+    fn projected_composition_revision_can_only_advance_after_accepted_surrounding() {
+        let ctx = Context::default();
+        let mut doc = fixture();
+        let preedit = || {
+            Event::Ime(ImeEvent::Preedit {
+                text: "one\ntwo".into(),
+                active_range_chars: Some(4..4),
+            })
+        };
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        let owner = Interaction::previous(&ctx).unwrap().owner;
+        let mut buffer = EditorBuffer::new("x".into(), TextLimit::default()).unwrap();
+        let current = buffer.revision();
+        buffer
+            .apply_guarded(
+                current,
+                &[msstudio::editor_engine::Replacement {
+                    range: 0..1,
+                    text: "y",
+                }],
+                &[Selection::caret(1)],
+                0,
+                |_| true,
+            )
+            .unwrap();
+        let next = buffer.revision();
+        assert_ne!(doc.experimental.as_ref().unwrap().revision, next);
+        doc.experimental.as_mut().unwrap().revision = next;
+        // An external revision without an accepted surrounding callback must
+        // invalidate the previously composed text.
+        assert!(matches!(
+            route(
+                &ctx,
+                &doc,
+                true,
+                false,
+                vec![Event::Ime(ImeEvent::Commit("stale".into()))]
+            ),
+            Some(Err(Label::EditorExperimentalInputInterrupted))
+        ));
+        let _ = route(&ctx, &doc, true, false, vec![preedit()]);
+        advance_composition(&ctx, owner, current);
+        doc.experimental.as_mut().unwrap().revision = current;
+        let accepted = route(
+            &ctx,
+            &doc,
+            true,
+            false,
+            vec![Event::Ime(ImeEvent::Commit("confirmed".into()))],
+        )
+        .and_then(Result::ok)
+        .expect("guarded surrounding advances composition");
+        assert!(
+            matches!(accepted.commands.as_slice(),[EditorInput::ImeCommit(text)] if text=="confirmed")
+        );
     }
 
     #[test]

@@ -767,8 +767,14 @@ impl Studio {
         let feedback = self
             .presentation
             .apply_experimental_input(input, Instant::now());
-        if surrounding && (!feedback.surrounding_applied || feedback.error.is_some()) {
-            editor::experimental::invalidate_composition(context, owner);
+        if surrounding {
+            if !feedback.surrounding_applied || feedback.error.is_some() {
+                editor::experimental::invalidate_composition(context, owner);
+            } else if let Some((target, true)) = self.presentation.experimental_input_target()
+                && editor::editable::widget_id(target.epoch, target.id, target.generation) == owner
+            {
+                editor::experimental::advance_composition(context, owner, target.revision);
+            }
         }
         if feedback.error.is_none()
             && let Some(byte) = feedback.find_resume

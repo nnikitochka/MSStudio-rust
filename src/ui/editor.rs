@@ -380,21 +380,43 @@ impl Studio {
         } else {
             (rect, find::EditorFind::default())
         };
-        let viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
-        let gutter = &viewport.gutter;
+        let mut viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
         let mut experiment = experimental::Surface::new(
             ui,
             active,
             owner,
             rect,
-            gutter.content(),
+            viewport.gutter.content(),
             editor_active,
             search.field_focus,
         );
+        let projection = experiment
+            .as_mut()
+            .and_then(experimental::Surface::take_projection);
+        if let Some(projection) = &projection {
+            if projection.row_count() != active.document.line_count() {
+                viewport = Viewport::new(ui, rect, projection.row_count(), &palette.editor);
+            }
+            viewport.project(projection.metrics());
+            if let Some(surface) = &mut experiment {
+                surface.update_projection_viewport(viewport.gutter.content());
+            }
+        }
+        let gutter = &viewport.gutter;
+        if let Some(surface) = &mut experiment {
+            surface.discard_projection_wheel(ui);
+        }
         let matches = search.ranges(&active.document.text);
         let cell_width = viewport.cell_width;
         let saved_offset = active.scroll.map(|[x, y]| vec2(x as f32, y as f32));
-        let (mut child, mut scroll) = viewport.scroller(ui, "editor-preview", owner, saved_offset);
+        // Только один временный viewport для IME. Отмена/смена вкладки
+        // не сохраняют его виртуальные координаты как положение документа.
+        let (role, scroll_owner) = if projection.is_some() {
+            ("editor-ime-projection", Id::unique("active-editor-ime"))
+        } else {
+            ("editor-preview", owner)
+        };
+        let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
         let page_delta = enabled
             .then(|| {
                 experimental::vertical::take_page(
@@ -440,7 +462,41 @@ impl Studio {
                 )
             })
             .flatten();
-        if enabled && active.reveal_caret {
+        // До show_rows вычисляем только одну дополнительную строку,
+        // если активная IME-каретка оказалась за видимой областью.
+        let mut projection_caret_line = projection.as_ref().and_then(|projection| {
+            projection.layout(
+                ui.painter(),
+                &active.document,
+                projection.caret_row(),
+                &palette.editor,
+            )
+        });
+        let projection_caret_x = projection_caret_line
+            .as_ref()
+            .and_then(|line| line.caret_x());
+        if let Some(projection) = &projection {
+            if let Some(surface) = &experiment
+                && surface.projection_changed()
+                && let Some(x) = projection_caret_x
+            {
+                let previous = if surface.projection_started() {
+                    saved_offset.unwrap_or_default()
+                } else {
+                    eframe::egui::scroll_area::State::load(
+                        ui.ctx(),
+                        scroll::state_id(role, scroll_owner),
+                    )
+                    .map(|state| state.clamped_offset())
+                    .unwrap_or_default()
+                };
+                scroll = scroll.scroll_offset(surface.reveal_offset(
+                    x,
+                    projection.caret_row(),
+                    previous,
+                ));
+            }
+        } else if enabled && active.reveal_caret {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
             let (line, column) = displayed_caret;
@@ -455,7 +511,10 @@ impl Studio {
             let x = visual.caret_x(column, cell_width).unwrap_or(0.);
             scroll = scroll.scroll_offset(viewport.reveal_offset(line - 1, x));
             actions.push(Action::CaretRevealHandled(active.id));
-        } else if active.restore_scroll
+        } else if (active.restore_scroll
+            || experiment
+                .as_ref()
+                .is_some_and(experimental::Surface::restore_projection))
             && let Some(offset) = saved_offset
         {
             scroll = scroll.scroll_offset(offset);
@@ -463,11 +522,12 @@ impl Studio {
             let previous = saved_offset.unwrap_or_default();
             scroll = scroll.scroll_offset(vec2(previous.x, (previous.y + delta).max(0.)));
         }
-        if !active.restore_scroll
+        if projection.is_none()
+            && !active.restore_scroll
             && !active.reveal_caret
             && page_delta.is_none()
             && let Some(surface) = &experiment
-            && surface.needs_reveal()
+            && (surface.needs_reveal() || surface.reveal_projection_exit())
         {
             let (line, column) = displayed_caret;
             let visual = VisualLine::layout(
@@ -505,6 +565,100 @@ impl Studio {
             });
         }
         let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
+            if let Some(projection) = &projection
+                && let Some(surface) = &mut experiment
+            {
+                for index in rows {
+                    let is_caret = index == projection.caret_row();
+                    let sense = Sense::click_and_drag();
+                    if let Some(source) = projection.source_row(index) {
+                        let visual = VisualLine::layout(
+                            content.painter(),
+                            &active.document,
+                            source,
+                            None,
+                            &palette.editor,
+                            false,
+                        );
+                        let (row, response) = content.allocate_exact_size(
+                            vec2(
+                                content.available_width().max(visual.width(cell_width)),
+                                metrics::EDITOR_LINE_HEIGHT,
+                            ),
+                            sense,
+                        );
+                        gutter.number(index + 1, row.center().y, false);
+                        let number = ui.interact(
+                            gutter.hit_rect(row),
+                            owner.with(("ime-line-number", index)),
+                            sense,
+                        );
+                        let origin = visual.origin(row, cell_width);
+                        surface.collect_row_hits(
+                            content,
+                            &visual,
+                            origin,
+                            &response,
+                            &number,
+                            (source, cell_width),
+                        );
+                        visual.paint(content.painter(), origin, row, &palette.editor);
+                    } else {
+                        let visual = if is_caret {
+                            projection_caret_line.take()
+                        } else {
+                            projection.layout(
+                                content.painter(),
+                                &active.document,
+                                index,
+                                &palette.editor,
+                            )
+                        };
+                        let Some(visual) = visual else {
+                            continue;
+                        };
+                        let (row, response) = content.allocate_exact_size(
+                            vec2(
+                                content.available_width().max(visual.width()),
+                                metrics::EDITOR_LINE_HEIGHT,
+                            ),
+                            sense,
+                        );
+                        if is_caret {
+                            content.painter().rect_filled(
+                                row,
+                                0,
+                                color(palette.editor.current_line),
+                            );
+                            gutter.highlight(row);
+                        }
+                        gutter.number(index + 1, row.center().y, is_caret);
+                        let number = ui.interact(
+                            gutter.hit_rect(row),
+                            owner.with(("ime-line-number", index)),
+                            sense,
+                        );
+                        surface.collect_projected_hits(
+                            content,
+                            &visual,
+                            (&response, &number),
+                            visual.origin(row),
+                            (index, projection.row_count()),
+                        );
+                        if let Some(caret) = visual.paint(
+                            content,
+                            row,
+                            gutter.content(),
+                            owner,
+                            surface.projection_changed(),
+                            &palette.editor,
+                        ) {
+                            surface.set_projection_cursor(caret);
+                        }
+                    }
+                }
+                return;
+            }
             let (line, column) = displayed_caret;
             let sense = if experiment.is_some() {
                 Sense::click_and_drag()
@@ -670,8 +824,30 @@ impl Studio {
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }
+        if let Some(projection) = &projection
+            && let Some(surface) = &mut experiment
+            && let Some(x) = projection_caret_x
+        {
+            // Реальный адрес IME-каретки нужен платформе и за пределами
+            // viewport, если пользователь прокрутил композицию вручную.
+            let offset = output.state.clamped_offset();
+            let at = output.inner_rect.min
+                + vec2(
+                    x - offset.x,
+                    f32::from(viewport::CONTENT_TOP)
+                        + projection.caret_row() as f32 * metrics::EDITOR_LINE_HEIGHT
+                        - offset.y,
+                );
+            surface.set_projection_cursor_if_missing(Rect::from_min_size(
+                at,
+                vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+            ));
+        }
         let offset = super::scroll_offset(output.state.clamped_offset());
-        if enabled && active.epoch != 0 && (active.restore_scroll || active.scroll != Some(offset))
+        if projection.is_none()
+            && enabled
+            && active.epoch != 0
+            && (active.restore_scroll || active.scroll != Some(offset))
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
@@ -971,6 +1147,200 @@ mod tests {
                 .0
                 .iter()
                 .any(|a| matches!(a, Action::CaretRevealHandled(file) if *file==active.id))
+        );
+    }
+
+    #[test]
+    fn multiline_ime_projects_visible_rows_without_persisting_scroll_or_editing_then_escape_restores()
+     {
+        use crate::{
+            localization::Localization,
+            presentation::{EditorInput, ExperimentalDocument},
+            workspace::{FileId, TextEncoding},
+        };
+        use eframe::egui::{
+            Context, Event, ImeEvent, Key, Modifiers, RawInput, Shape, scroll_area::State,
+        };
+        use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
+
+        let context = Context::default();
+        let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let source = format!(
+            "{}first old\n{}last tail\n{}",
+            "before\n".repeat(20),
+            "middle\n".repeat(100),
+            "after\n".repeat(200)
+        );
+        let start = source.find("old").unwrap();
+        let end = source.find(" tail").unwrap();
+        let buffer = EditorBuffer::new(source.clone(), TextLimit::default()).unwrap();
+        let document =
+            PreviewText::for_engine_snapshot(buffer.view().clone(), std::path::Path::new("x.txt"));
+        let mut active = EditorDocument {
+            epoch: 1,
+            id: FileId::Live(7),
+            generation: 1,
+            editable: true,
+            experimental: Some(ExperimentalDocument {
+                revision: buffer.revision(),
+                primary: Selection {
+                    anchor: start,
+                    head: end,
+                },
+                displayed_caret: end,
+            }),
+            encoding: Some(TextEncoding::Lf { bom: false }),
+            document,
+            caret: (122, 5),
+            scroll: Some([0, 400]),
+            restore_scroll: true,
+            reveal_caret: false,
+        };
+        let rect = Rect::from_min_size(pos2(20., 50.), vec2(640., 390.));
+        let owner = editable::widget_id(active.epoch, active.id, active.generation);
+        let source_scroll = scroll::state_id("editor-preview", owner);
+        let ime_scroll = scroll::state_id("editor-ime-projection", Id::unique("active-editor-ime"));
+        let frame = |active: &EditorDocument, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let mut response = None;
+            let output = context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 500.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    response = studio.virtual_document(ui, rect, active, true, &mut actions);
+                },
+            );
+            (actions, response, output)
+        };
+        let (_, _, output) = frame(&active, vec![]);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            State::load(&context, source_scroll)
+                .unwrap()
+                .clamped_offset()
+                .y,
+            400.
+        );
+        active.restore_scroll = false;
+        let (actions, response, output) = frame(
+            &active,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "甲\n🐈\n字".into(),
+                active_range_chars: Some(2..2),
+            })],
+        );
+        assert!(matches!(
+            response.and_then(Result::ok).unwrap().commands.as_slice(),
+            [EditorInput::EndTyping]
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetEditorScroll(..)))
+        );
+        assert_eq!(
+            State::load(&context, source_scroll)
+                .unwrap()
+                .clamped_offset()
+                .y,
+            400.
+        );
+        assert!(
+            State::load(&context, ime_scroll)
+                .unwrap()
+                .clamped_offset()
+                .y
+                < 1000.
+        );
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(texts.contains(&"first 甲") && texts.contains(&"🐈") && texts.contains(&"字 tail"));
+        assert!(!texts.contains(&"middle"));
+        let caret = output.platform_output.ime.as_ref().unwrap().cursor_rect;
+        assert!(rect.contains(caret.center()));
+        output.drop_without_applying_deltas();
+        let initial_ime = State::load(&context, ime_scroll).unwrap().clamped_offset();
+        let (actions, _, output) = frame(
+            &active,
+            vec![
+                Event::PointerMoved(rect.center()),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -80.),
+                    modifiers: Modifiers::NONE,
+                    source: eframe::egui::MouseWheelSource::Wheel,
+                    phase: eframe::egui::TouchPhase::Move,
+                },
+            ],
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetEditorScroll(..)))
+        );
+        assert_eq!(
+            State::load(&context, source_scroll)
+                .unwrap()
+                .clamped_offset()
+                .y,
+            400.
+        );
+        assert_ne!(
+            State::load(&context, ime_scroll).unwrap().clamped_offset(),
+            initial_ime
+        );
+        output.drop_without_applying_deltas();
+
+        let (actions, response, output) = frame(
+            &active,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(response.is_none());
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetEditorScroll(..)))
+        );
+        output.drop_without_applying_deltas();
+        for _ in 0..5 {
+            let (actions, response, output) = frame(&active, vec![]);
+            assert!(response.is_none());
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::SetEditorScroll(..)))
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(
+            State::load(&context, source_scroll)
+                .unwrap()
+                .clamped_offset()
+                .y,
+            400.
+        );
+        assert_eq!(&*active.document.text, source.as_str());
+        assert_eq!(
+            active.experimental.as_ref().unwrap().primary,
+            Selection {
+                anchor: start,
+                head: end
+            }
         );
     }
 

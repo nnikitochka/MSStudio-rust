@@ -80,25 +80,40 @@ impl Paste {
         origin: Pos2,
         index: usize,
     ) {
+        self.hit_mapped(
+            ui,
+            row,
+            (index == 0, index + 1 == document.line_count()),
+            document.text.len(),
+            |position| {
+                let byte = visual.hit(position, origin).0;
+                nearest_grapheme(document, visual, origin, position, index, byte)
+            },
+        );
+    }
+
+    pub fn hit_mapped(
+        &mut self,
+        ui: &Ui,
+        row: &Response,
+        (first, last): (bool, bool),
+        text_len: usize,
+        source_hit: impl FnOnce(Pos2) -> usize,
+    ) {
         if self.target.is_some() {
             return;
         }
         let visible = ui.clip_rect();
         if row.rect.intersect(visible).contains(self.local) && row.contains_pointer() {
-            let byte = visual.hit(self.local, origin).0;
-            self.target = Some(nearest_grapheme(
-                document, visual, origin, self.local, index, byte,
-            ));
+            self.target = Some(source_hit(self.local));
         } else {
-            // Отсутствие текста ниже короткого файла не превращает
-            // кликабельное пустое место внутри редактора в другую панель.
-            let before = index == 0 && self.local.y < row.rect.top();
-            let after = index + 1 == document.line_count() && self.local.y >= row.rect.bottom();
+            let before = first && self.local.y < row.rect.top();
+            let after = last && self.local.y >= row.rect.bottom();
             if (before || after)
                 && visible.contains(self.local)
                 && ui.rect_contains_pointer(visible)
             {
-                self.target = Some(if before { 0 } else { document.text.len() });
+                self.target = Some(if before { 0 } else { text_len });
             }
         }
     }

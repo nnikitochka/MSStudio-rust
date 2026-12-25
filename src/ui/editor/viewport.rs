@@ -23,6 +23,7 @@ pub(super) const CONTENT_TOP: i8 = 6;
 pub(super) struct Viewport {
     pub(super) gutter: gutter::Gutter,
     pub(super) cell_width: f32,
+    projection_metrics: Option<(usize, usize)>,
 }
 
 impl Viewport {
@@ -37,7 +38,15 @@ impl Viewport {
             )
             .size()
             .x;
-        Self { gutter, cell_width }
+        Self {
+            gutter,
+            cell_width,
+            projection_metrics: None,
+        }
+    }
+
+    pub(super) fn project(&mut self, metrics: (usize, usize)) {
+        self.projection_metrics = Some(metrics);
     }
 
     pub(super) fn scroller(
@@ -76,16 +85,22 @@ impl Viewport {
         .show_island_rows(
             child,
             metrics::EDITOR_LINE_HEIGHT,
-            document.line_count(),
+            self.projection_metrics
+                .map_or_else(|| document.line_count(), |(rows, _)| rows),
             |ui, rows| {
                 self.gutter.forward_wheel(parent, ui);
                 // Стартовая ширина по индексу документа, без раскладки
                 // невидимых строк. Видимый ряд может расширить её.
-                let columns = if full_rows(document) {
-                    document.max_line_columns()
-                } else {
-                    document.max_line_columns().min(MAX_PREVIEW_LINE_COLUMNS)
-                };
+                let columns = self.projection_metrics.map_or_else(
+                    || {
+                        if full_rows(document) {
+                            document.max_line_columns()
+                        } else {
+                            document.max_line_columns().min(MAX_PREVIEW_LINE_COLUMNS)
+                        }
+                    },
+                    |(_, columns)| columns,
+                );
                 ui.set_min_width(text_inset() + self.cell_width * columns as f32 + END_PADDING);
                 draw_rows(ui, rows);
             },

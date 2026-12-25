@@ -128,6 +128,27 @@ impl Hit {
         }
     }
 
+    pub(super) fn from_projected(document: &PreviewText, byte: usize, gutter: bool) -> Self {
+        let index = document.line_index(byte);
+        let logical = document.line_range(index);
+        let line = whole_line(document, index);
+        let byte = if gutter {
+            logical.start
+        } else {
+            grapheme_bounds(document, byte.min(logical.end), logical.clone()).start
+        };
+        Self {
+            byte,
+            word: if gutter {
+                byte..byte
+            } else {
+                word_at(document, byte, logical)
+            },
+            line,
+            gutter,
+        }
+    }
+
     pub(super) fn boundary(document: &PreviewText, index: usize, end: bool) -> Self {
         let line = whole_line(document, index);
         let byte = if end { line.end } else { line.start };

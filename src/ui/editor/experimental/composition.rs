@@ -19,10 +19,10 @@ use super::super::{caret, color, document_layout};
 
 const MAX_VISIBLE_BYTES: usize = 2048;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Preview {
-    text: String,
-    active: Option<Range<usize>>,
+    pub(super) text: String,
+    pub(super) active: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,15 +44,33 @@ pub(super) struct Target<'a> {
 
 impl Preview {
     pub fn update(&mut self, text: &str, active: Option<Range<usize>>) {
-        let line = text.lines().next().unwrap_or_default();
-        let limit = line.floor_char_boundary(MAX_VISIBLE_BYTES.min(line.len()));
+        let limit = text.floor_char_boundary(MAX_VISIBLE_BYTES.min(text.len()));
+        let raw = &text[..limit];
         self.text.clear();
-        self.text.push_str(&line[..limit]);
-        let columns = self.text.chars().count();
-        self.active = active.and_then(|range| {
-            (range.start <= range.end && range.start <= columns)
-                .then(|| range.start..range.end.min(columns))
-        });
+        // Индексы платформы заданы Unicode scalar. Сохраняем их смысл
+        // даже при схлопывании CRLF в один видимый перевод строки.
+        let raw_columns = raw.chars().count();
+        let active = active.filter(|range| range.start <= range.end && range.start <= raw_columns);
+        let mut normalized = 0;
+        let mut start = None;
+        let mut end = None;
+        let mut previous_cr = false;
+        for (index, ch) in raw.chars().enumerate() {
+            if let Some(range) = &active {
+                if index == range.start {
+                    start = Some(normalized);
+                }
+                if index == range.end {
+                    end = Some(normalized);
+                }
+            }
+            if ch != '\n' || !previous_cr {
+                self.text.push(if ch == '\r' { '\n' } else { ch });
+                normalized += 1;
+            }
+            previous_cr = ch == '\r';
+        }
+        self.active = active.map(|_| start.unwrap_or(normalized)..end.unwrap_or(normalized));
     }
 
     pub fn clear(&mut self) {
@@ -105,6 +123,16 @@ impl Preview {
     }
 
     pub fn paint(&self, ui: &Ui, target: Target<'_>, palette: &EditorPalette) -> Rect {
+        if let Some((line, _)) = self.text.split_once('\n') {
+            // Редкий смешанный пакет ещё не построил новую проекцию
+            // кадра; до следующего repaint показываем лишь первую строку.
+            if line.is_empty() {
+                return target.caret;
+            }
+            let mut first = Self::default();
+            first.update(line, self.active.clone());
+            return first.paint(ui, target, palette);
+        }
         let painter = ui.painter_at(target.clip);
         let row_layout = target.row.and_then(|row| {
             self.single_row(
@@ -184,7 +212,7 @@ impl Preview {
     }
 }
 
-fn append_fragment(job: &mut LayoutJob, fragment: LayoutJob) {
+pub(super) fn append_fragment(job: &mut LayoutJob, fragment: LayoutJob) {
     let offset = job.text.len();
     job.text.push_str(&fragment.text);
     job.sections
@@ -315,7 +343,7 @@ mod tests {
     #[test]
     fn preedit_range_is_bounded_in_scalars_and_single_row_replaces_only_the_selection() {
         let mut preview = Preview::default();
-        preview.update("Ж🐈字\nignored", Some(1..9));
+        preview.update("Ж🐈字", Some(1..9));
         assert_eq!(preview.text, "Ж🐈字");
         assert_eq!(preview.active, Some(1..3));
         let doc = PreviewText::for_path("key: old, tail".into(), Path::new("x.txt"));
@@ -336,6 +364,9 @@ mod tests {
                 .all(|pair| pair[0].byte_range.end == pair[1].byte_range.start)
         );
 
+        preview.update("Ж\r\n🐈\r字", Some(3..5));
+        assert_eq!(preview.text, "Ж\n🐈\n字");
+        assert_eq!(preview.active, Some(2..4));
         preview.update(&"Ж".repeat(4096), Some(1023..2048));
         assert_eq!(preview.text.len(), MAX_VISIBLE_BYTES);
         assert_eq!(preview.active, Some(1023..1024));
