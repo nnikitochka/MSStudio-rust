@@ -84,42 +84,32 @@ impl Hit {
             };
         }
         let raw_byte = visual.hit(position, origin).0;
-        // Выбираем символ, чья реальная ячейка под мышью, а не только
-        // ближайшую вставочную позицию (правая половина минуса/цифры).
-        let cursor_x = visual.local_x(raw_byte).map_or(0., |x| origin.x + x);
+        let logical = document.line_range(index);
         let fragment = visual.range();
-        let symbol = if position.x < cursor_x && raw_byte > fragment.start {
-            document.text[..raw_byte]
-                .char_indices()
-                .next_back()
-                .map(|(at, _)| at)
-        } else if raw_byte < fragment.end {
-            Some(raw_byte)
-        } else {
-            None
-        };
         let byte = nearest_grapheme(document, visual, origin, position, index, raw_byte);
-        let within_text = row.top() <= position.y
-            && position.y < row.bottom()
-            && origin.x <= position.x
-            && position.x < origin.x + visual.galley.size().x;
-        let word = symbol.filter(|_| within_text).map_or(byte..byte, |at| {
-            if let Some(number) = document
-                .analysis()
-                .and_then(|analysis| analysis.number_at(at))
-                && let Some(literal) = document.text.get(number.clone())
-            {
-                let end = number.start + literal.trim_end_matches([' ', '\t', '\x0c']).len();
-                if let (Some(left), Some(right)) =
-                    (visual.local_x(number.start), visual.local_x(end))
-                    && origin.x + left <= position.x
-                    && position.x < origin.x + right
-                {
-                    return number.start..end;
+        let symbol =
+            if !row.contains(position) || position.y >= row.bottom() || position.x < origin.x {
+                None
+            } else if position.x < origin.x + visual.galley.size().x {
+                // Реальная ячейка под мышью, а не только ближайшая вставочная
+                // позиция: правая половина минуса/цифры остаётся частью числа.
+                let cursor_x = visual.local_x(raw_byte).map_or(0., |x| origin.x + x);
+                if position.x < cursor_x && raw_byte > fragment.start {
+                    document.text[..raw_byte]
+                        .char_indices()
+                        .next_back()
+                        .map(|(at, _)| at)
+                } else {
+                    (raw_byte < fragment.end).then_some(raw_byte)
                 }
-            }
-            word_at(document, at, document.line_range(index))
-        });
+            } else if fragment.end == logical.end {
+                // За последним глифом слово выбирается с конца настоящей
+                // строки. Каретка одного клика остаётся в физическом конце.
+                last_nonblank(document, logical.clone()).filter(|at| fragment.contains(at))
+            } else {
+                None
+            };
+        let word = symbol.map_or(byte..byte, |at| token_at(document, at, logical));
         Self {
             byte,
             word,
@@ -178,6 +168,30 @@ fn whole_line(document: &PreviewText, index: usize) -> Range<usize> {
     } else {
         line.end
     }
+}
+
+fn last_nonblank(document: &PreviewText, line: Range<usize>) -> Option<usize> {
+    let (offset, _) = document.text[line.clone()]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_whitespace())?;
+    Some(grapheme_bounds(document, line.start + offset, line).start)
+}
+
+fn token_at(document: &PreviewText, at: usize, line: Range<usize>) -> Range<usize> {
+    if let Some(number) = document
+        .analysis()
+        .and_then(|analysis| analysis.number_at(at))
+        && number.start >= line.start
+        && number.end <= line.end
+        && let Some(literal) = document.text.get(number.clone())
+    {
+        let end = number.start + literal.trim_end_matches([' ', '\t', '\x0c']).len();
+        if (number.start..end).contains(&at) {
+            return number.start..end;
+        }
+    }
+    word_at(document, at, line)
 }
 
 fn word_at(document: &PreviewText, at: usize, line: Range<usize>) -> Range<usize> {
@@ -550,6 +564,89 @@ mod tests {
             for fraction in [0.2, 0.8] {
                 assert_eq!(word_at(&stale, at, fraction), word_at(&plain, at, fraction));
             }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn double_click_after_line_selects_last_token_without_moving_single_click() {
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        ctx.run_ui(RawInput::default(), |ui| {
+            for (file, source, index, expected) in [
+                ("a.yml", "n: -1\r\nnext: word\r\n", 0, "-1"),
+                ("a.toml", "n = -12.5e-2", 0, "-12.5e-2"),
+                ("a.properties", "n=-1  \t\n", 0, "-1"),
+                ("a.json", "[\n  -1\n]\n", 1, "-1"),
+                ("a.conf", "n = -1\n", 0, "-1"),
+                ("a.json", "[-1]", 0, "]"),
+                ("a.yml", "value: \"-1\"\n", 0, "\""),
+                ("a.yml", "# number -1\n", 0, "1"),
+                ("a.txt", "доброе кафе\u{301}  ", 0, "кафе\u{301}"),
+                ("a.txt", "person 👩‍💻", 0, "👩‍💻"),
+                ("a.txt", "text\n\nnext", 1, ""),
+                ("a.txt", "text\n  \t\nnext", 1, ""),
+            ] {
+                let document = PreviewText::for_path(source.into(), Path::new(file));
+                let visual = VisualLine::layout(
+                    ui.painter(),
+                    &document,
+                    index,
+                    None,
+                    &ISLAND_DARK.editor,
+                    false,
+                );
+                let row = Rect::from_min_size(pos2(40., 50.), vec2(420., 22.));
+                let origin = visual.origin(row, 8.) - vec2(16., 0.);
+                // Начало текста сдвинуто влево как при горизонтальной прокрутке.
+                let at = pos2(origin.x + visual.galley.size().x + 24., row.center().y);
+                let hit = Hit::from_visual(&document, &visual, origin, row, at, index, false);
+                let mut gesture = Gesture::default();
+                let timings = (0.5, 6.);
+                assert!(
+                    matches!(gesture.press(&hit, at, 0.0, timings, false, true),
+                        EditorInput::SetCaret { byte, .. } if byte == document.line_range(index).end),
+                    "{file}: {source:?}"
+                );
+                assert!(gesture.release(at, 0.02, 6.));
+                let EditorInput::SetSelection { anchor, head } =
+                    gesture.press(&hit, at, 0.1, timings, false, true)
+                else {
+                    panic!("double click must select {file}: {source:?}");
+                };
+                assert_eq!(&source[anchor..head], expected, "{file}: {source:?}");
+                assert!(gesture.release(at, 0.12, 6.));
+                assert!(
+                    matches!(gesture.press(&hit, at, 0.2, timings, false, true),
+                        EditorInput::SetSelection { anchor, head } if (anchor..head) == whole_line(&document, index)),
+                    "{file}: {source:?}"
+                );
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn line_end_selection_requires_the_real_end_and_current_syntax() {
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        ctx.run_ui(RawInput::default(), |ui| {
+            let stale = PreviewText::for_path("n: -1\n".into(), Path::new("a.yml"))
+                .projected_for_test("n: -2\n".into());
+            assert!(stale.analysis().is_none());
+            let hit_at = |document: &PreviewText, x: f32, y: f32| {
+                let visual =
+                    VisualLine::layout(ui.painter(), document, 0, None, &ISLAND_DARK.editor, false);
+                let row = Rect::from_min_size(pos2(12., 50.), vec2(100_000., 22.));
+                let origin = visual.origin(row, 8.);
+                Hit::from_visual(document, &visual, origin, row, pos2(x, y), 0, false).word
+            };
+            assert_eq!(&stale.text[hit_at(&stale, 300., 60.)], "2");
+            assert!(hit_at(&stale, 13., 60.).is_empty(), "left inset");
+            assert!(hit_at(&stale, 300., 73.).is_empty(), "outside row");
+
+            let clipped = PreviewText::for_path("word ".repeat(1_800), Path::new("a.txt"));
+            assert!(hit_at(&clipped, 99_999., 60.).is_empty(), "clipped preview");
         })
         .drop_without_applying_deltas();
     }
