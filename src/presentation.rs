@@ -20,10 +20,11 @@ pub(crate) use panels::*;
 pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
-    ImportResolution, ImportTarget, MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel,
-    MoveUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, UndoDecision,
-    UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
+    ImportResolution, ImportTarget, MaterialAction, MaterialDialogModel, MaterialDialogState,
+    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, PasteTask,
+    PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel, ProjectOperation,
+    RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, UndoDecision, UndoDialogModel, UndoTask,
+    UndoUncertainModel, UndoUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -149,6 +150,7 @@ pub(crate) enum Action {
     ChangeRootPath(ServerRootId),
     RemoveServerRoot(ServerRootId),
     RetryRoot(ServerRootId),
+    OpenMaterials(ServerRootId),
     SetEditorScroll(FileId, u32, u32),
     ToggleMenu,
     CloseMenu,
@@ -592,6 +594,13 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if self.projects.materials.is_some() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_material(MaterialAction::Close)
+            } else {
+                Effect::None
+            };
+        }
         if self.undo_active()
             && !matches!(
                 action,
@@ -681,6 +690,7 @@ impl Presentation {
             Action::ChangeRootPath(root) => return self.open_root_dialog(root, false),
             Action::RemoveServerRoot(root) => return self.open_root_dialog(root, true),
             Action::RetryRoot(root) => return self.retry_root(root),
+            Action::OpenMaterials(root) => return self.open_materials(root),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;

@@ -88,6 +88,7 @@ impl Control {
 pub(crate) struct RootControls {
     pub health: Option<Key>,
     pub commands: [(Key, Action); 3],
+    pub materials: Action,
     pub enabled: bool,
 }
 
@@ -104,6 +105,7 @@ fn root_controls(state: &Presentation, id: ServerRootId) -> RootControls {
             (Key::ProjectRootRetry, Action::RetryRoot(id)),
             (Key::ProjectRootRemove, Action::RemoveServerRoot(id)),
         ],
+        materials: Action::OpenMaterials(id),
         enabled: state.root_actions_available(),
     }
 }

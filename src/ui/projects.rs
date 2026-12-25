@@ -27,6 +27,14 @@ impl Studio {
                 ui.close();
             }
         }
+        ui.separator();
+        if ui
+            .button(self.localization.text(Key::MaterialsOpen))
+            .clicked()
+        {
+            actions.push(controls.materials);
+            ui.close();
+        }
     }
 
     pub(super) fn root_repair_buttons(
@@ -452,6 +460,17 @@ impl Studio {
                                                             .clicked()
                                                         {
                                                             actions.push(ProjectAction::CheckRoot(
+                                                                root.id(),
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                localization
+                                                                    .text(Key::MaterialsOpen),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ProjectAction::Materials(
                                                                 root.id(),
                                                             ));
                                                         }

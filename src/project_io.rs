@@ -9,8 +9,8 @@ use std::{
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
-    Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
-    RootMaintenance, TrashRepository,
+    MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId, ProjectRepository,
+    RecoveryRepository, RootBinding, RootMaintenance, TrashRepository,
 };
 
 use crate::{
@@ -219,6 +219,12 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::LoadMaterials(task) => {
+            let result = repository
+                .map_err(MaterialError::Project)
+                .and_then(|repo| MaterialCatalog::load(&repo, task.project, &task.binding));
+            ProjectCompletion::MaterialsLoaded { task, result }
+        }
         ProjectOperation::UndoFile(task) => undo::execute(repository, recovery, trash, task),
         ProjectOperation::PrepareCopy(task) => file_copy::prepare(repository, recovery, task),
         ProjectOperation::PasteFile { clipboard, task } => {

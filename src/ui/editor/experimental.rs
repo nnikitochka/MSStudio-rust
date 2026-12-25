@@ -94,6 +94,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
+        | Action::OpenMaterials(_)
         | Action::ManageProjects
         | Action::OpenSearch
         | Action::ToggleMenu

@@ -19,6 +19,7 @@ mod file_copy;
 mod file_entry;
 mod images;
 mod import;
+mod materials;
 mod movement;
 mod recovery;
 mod repository;
@@ -37,6 +38,7 @@ pub use deletion::{
 };
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use import::{ImportConflicts, ImportMode};
+pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;

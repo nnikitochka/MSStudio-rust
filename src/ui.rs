@@ -18,6 +18,7 @@ mod editor;
 mod file_drop;
 mod icons;
 mod layout;
+mod materials;
 mod project;
 mod projects;
 mod save;
@@ -541,6 +542,15 @@ impl Studio {
         if self.pending_edit_exit.is_some() {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.edit_exit_modal(ui);
+            return;
+        }
+        if let Some(materials) = self.presentation.material_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            for action in self.material_modal(ui, materials) {
+                let effect = self.presentation.dispatch_material(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
         if let Some(projects) = self.presentation.project_manager_model() {

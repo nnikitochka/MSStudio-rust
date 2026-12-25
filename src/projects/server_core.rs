@@ -7,7 +7,7 @@ use crate::project_files::{registered_root_files, safe_open};
 
 use super::stored_path;
 
-mod jar;
+pub(super) mod jar;
 mod signatures;
 #[cfg(test)]
 mod tests;
