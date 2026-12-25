@@ -37,6 +37,7 @@ pub(crate) enum Icon {
     Branch,
     Run,
     Rerun,
+    Refresh,
     Stop,
     More,
     Search,
@@ -59,7 +60,7 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    fn new(label: Key, icon: Icon, action: Action) -> Self {
+    pub(super) fn new(label: Key, icon: Icon, action: Action) -> Self {
         Self {
             label,
             icon,
@@ -137,6 +138,7 @@ pub(crate) struct ToolbarModel {
 
 pub(crate) struct RailsModel {
     pub project: Control,
+    pub plugins: Control,
     pub terminal: Control,
 }
 
@@ -146,7 +148,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 3],
+    pub items: [MenuItem; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -540,6 +542,7 @@ pub(crate) struct WorkbenchModel {
     pub rails: RailsModel,
     pub menu: Option<MenuModel>,
     pub project: Option<ProjectModel>,
+    pub plugins: Option<super::PluginsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
     pub status: StatusModel,
@@ -658,6 +661,7 @@ impl WorkbenchModel {
             },
             rails: RailsModel {
                 project: Control::panel(Key::ProjectToggle, Icon::Folder, PanelId::Project, state),
+                plugins: Control::panel(Key::PluginsToggle, Icon::Package, PanelId::Plugins, state),
                 terminal: Control::panel(
                     Key::TerminalToggle,
                     Icon::Terminal,
@@ -666,6 +670,9 @@ impl WorkbenchModel {
                 ),
             },
             menu: state.show_menu.then(|| workbench_menu(state)),
+            plugins: state
+                .panel_visible(PanelId::Plugins)
+                .then(|| state.plugins_model()),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
                 collect_rows(
@@ -882,7 +889,8 @@ impl WorkbenchModel {
 pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
     let show_project = state.panel_visible(PanelId::Project);
     let show_terminal = state.panel_visible(PanelId::Terminal);
-    let any_visible = show_project || show_terminal;
+    let show_plugins = state.panel_visible(PanelId::Plugins);
+    let any_visible = show_project || show_terminal || show_plugins;
     MenuModel {
         items: [
             MenuItem {
@@ -916,6 +924,22 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
                 shortcut: "Alt+F12",
+            },
+            MenuItem {
+                control: Control::new(
+                    if show_plugins {
+                        if state.focus == FocusTarget::Panel(PanelId::Plugins) {
+                            Key::PluginsHide
+                        } else {
+                            Key::PluginsFocus
+                        }
+                    } else {
+                        Key::PluginsShow
+                    },
+                    Icon::Package,
+                    Action::ActivatePanel(PanelId::Plugins),
+                ),
+                shortcut: "",
             },
             MenuItem {
                 control: Control {
@@ -962,6 +986,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
         tools: [
             (PanelId::Project, Key::ProjectTitle),
             (PanelId::Terminal, Key::TerminalTitle),
+            (PanelId::Plugins, Key::PluginsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

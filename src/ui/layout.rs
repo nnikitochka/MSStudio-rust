@@ -90,7 +90,7 @@ impl PanelDivider {
 
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
-            PanelId::Project => delta.x,
+            PanelId::Project | PanelId::Plugins => delta.x,
             PanelId::Terminal => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -169,22 +169,32 @@ impl WorkbenchLayout {
             panel
         });
 
-        let project = model.project.as_ref().map(|_| {
+        let side_panel = model
+            .project
+            .as_ref()
+            .map(|_| PanelId::Project)
+            .or_else(|| model.plugins.as_ref().map(|_| PanelId::Plugins));
+        let project = side_panel.map(|panel_id| {
             let total_width = workbench.width().max(0.);
             // При временном сжатии сначала оставляем место редактору.
             let side_gap = gap.min((total_width - minimum).max(0.));
             let available = (total_width - side_gap - minimum).max(0.);
             let side_min = minimum.min(available);
-            let width = if maxed == Some(PanelId::Project) {
+            let width = if maxed == Some(panel_id) {
                 available
             } else {
-                f32::from(model.sizes.project_width).clamp(side_min, available)
+                f32::from(if panel_id == PanelId::Plugins {
+                    model.sizes.plugins_width
+                } else {
+                    model.sizes.project_width
+                })
+                .clamp(side_min, available)
             };
             let panel =
                 Rect::from_min_max(editor.min, pos2(editor.left() + width, editor.bottom()));
             editor.min.x = panel.right() + side_gap;
             dividers.push(PanelDivider::new(
-                PanelId::Project,
+                panel_id,
                 Rect::from_min_max(
                     pos2(panel.right(), panel.top()),
                     pos2(editor.left(), panel.bottom()),

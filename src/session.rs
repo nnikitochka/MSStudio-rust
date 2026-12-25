@@ -96,6 +96,7 @@ pub enum SessionPanel {
     Terminal,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
+    Plugins,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +109,12 @@ pub struct PanelState {
     pub terminal_size: u16,
     /// Зарезервированное поле v1; после нормализации не задаёт раскладку.
     pub details_size: u16,
+    #[serde(default = "default_plugins_width")]
+    pub plugins_size: u16,
+    #[serde(default)]
+    pub plugins_visible: bool,
+    #[serde(default)]
+    pub plugins_restore_visible: bool,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
@@ -117,6 +124,10 @@ pub struct PanelState {
     pub restore: Option<([bool; 3], Option<SessionPanel>)>,
 }
 
+fn default_plugins_width() -> u16 {
+    DEFAULT_SIDE_WIDTH
+}
+
 impl Default for PanelState {
     fn default() -> Self {
         Self {
@@ -124,6 +135,9 @@ impl Default for PanelState {
             project_size: DEFAULT_SIDE_WIDTH,
             terminal_size: 3300,
             details_size: DEFAULT_SIDE_WIDTH,
+            plugins_size: DEFAULT_SIDE_WIDTH,
+            plugins_visible: false,
+            plugins_restore_visible: false,
             side_sizes_are_widths: true,
             maximized: None,
             focus: None,
@@ -276,7 +290,7 @@ impl PanelState {
         }
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
             visible[2] = false;
-            visible[..2].iter().any(|&v| v).then_some((
+            (visible[..2].iter().any(|&v| v) || self.plugins_restore_visible).then_some((
                 visible,
                 maximized.filter(|&panel| panel != SessionPanel::Details),
             ))
@@ -307,6 +321,7 @@ impl PanelState {
         };
         self.project_size <= side_limit
             && self.details_size <= side_limit
+            && self.plugins_size <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
     }
 }
