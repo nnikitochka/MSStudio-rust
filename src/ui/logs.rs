@@ -45,6 +45,26 @@ fn duration_label(
     label
 }
 
+/// Keep the filename and sequence ahead of the optional duration. The
+/// reserved right edge is already outside the independent content-hit badge.
+fn duration_badge_rect(
+    row: Rect,
+    left: f32,
+    right: f32,
+    title_width: f32,
+    seq_width: f32,
+    duration_width: f32,
+) -> Option<Rect> {
+    let width = duration_width + 2. * metrics::LOG_DURATION_PADDING;
+    if left + title_width + seq_width + metrics::LOG_DURATION_GAP + width > right {
+        return None;
+    }
+    Some(Rect::from_center_size(
+        pos2(right - width * 0.5, row.center().y),
+        vec2(width, metrics::LOG_DURATION_HEIGHT),
+    ))
+}
+
 impl Studio {
     pub(super) fn logs_panel(
         &self,
@@ -350,51 +370,64 @@ impl Studio {
                 let duration = model
                     .duration(i)
                     .map(|d| duration_label(&self.localization, d));
-                // Separate the right-hand content-hit badge; clip name and
-                // reserve the sequence, with the duration omitted if no room.
+                // Name + sequence stay together on the left. The outlined
+                // duration is aligned to the free right edge, only when it
+                // fits without clipping either label or the content-hit badge.
                 let seq_width = entry
                     .sequence
                     .as_ref()
                     .map_or(0., |s| text_width(&painter, s, 14.) + 5.);
-                let duration_width = duration
-                    .as_ref()
-                    .map_or(0., |s| text_width(&painter, s, 12.) + 5.);
-                let show_duration =
-                    duration.is_some() && right - left >= seq_width + duration_width + 40.;
-                let suffix_width = seq_width + if show_duration { duration_width } else { 0. };
-                let name_right = (right - suffix_width).max(left);
-                let name_painter =
-                    painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
-                let galley = name_painter.layout_no_wrap(
+                let galley = painter.layout_no_wrap(
                     label.to_owned(),
                     FontId::proportional(14.),
                     color(self.palette.primary),
                 );
-                let mut x = left + galley.size().x.min(name_right - left);
+                let badge = duration.as_ref().and_then(|duration| {
+                    duration_badge_rect(
+                        row,
+                        left,
+                        right,
+                        galley.size().x,
+                        seq_width,
+                        text_width(&painter, duration, 12.),
+                    )
+                });
+                let labels_right =
+                    badge.map_or(right, |badge| badge.left() - metrics::LOG_DURATION_GAP);
+                let name_right = (labels_right - seq_width).max(left);
+                let name_painter =
+                    painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
+                let x = left + galley.size().x.min(name_right - left);
                 name_painter.galley(
                     pos2(left, row.center().y - galley.size().y * 0.5),
                     galley,
                     color(self.palette.primary),
                 );
-                let suffix_painter = painter.with_clip_rect(row.with_min_x(left).with_max_x(right));
-                if show_duration && let Some(duration) = &duration {
-                    text(
-                        &suffix_painter,
-                        pos2(x + 5., row.center().y),
-                        Align2::LEFT_CENTER,
-                        duration,
-                        12.,
-                        self.palette.muted,
-                    );
-                    x += duration_width;
-                }
                 if let Some(seq) = &entry.sequence {
+                    let seq_painter =
+                        painter.with_clip_rect(row.with_min_x(left).with_max_x(labels_right));
                     text(
-                        &suffix_painter,
+                        &seq_painter,
                         pos2(x + 5., row.center().y),
                         Align2::LEFT_CENTER,
                         seq,
                         14.,
+                        self.palette.muted,
+                    );
+                }
+                if let (Some(badge), Some(duration)) = (badge, &duration) {
+                    painter.rect_stroke(
+                        badge,
+                        metrics::LOG_DURATION_RADIUS,
+                        egui::Stroke::new(1., color(self.palette.log_duration_border)),
+                        egui::StrokeKind::Inside,
+                    );
+                    text(
+                        &painter,
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        duration,
+                        12.,
                         self.palette.muted,
                     );
                 }
@@ -735,5 +768,26 @@ fn same_styles(
         (None, None) => true,
         (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod duration_badge_tests {
+    use super::*;
+
+    #[test]
+    fn duration_badge_is_right_aligned_after_sequence_and_yields_when_tight() {
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(250., metrics::TREE_ROW_HEIGHT));
+        let badge = duration_badge_rect(row, 22., 246., 74., 21., 45.).unwrap();
+        assert_eq!(badge.right(), 246.);
+        assert_eq!(badge.center().y, row.center().y);
+        assert!(badge.height() < row.height());
+        assert_eq!(badge.width(), 45. + 2. * metrics::LOG_DURATION_PADDING);
+        assert!(badge.left() >= 22. + 74. + 21. + metrics::LOG_DURATION_GAP);
+        // Content-hit consumes the right strip; duration stays to its left.
+        let hit = duration_badge_rect(row, 22., 198., 74., 21., 45.).unwrap();
+        assert_eq!(hit.right(), 198.);
+        assert!(duration_badge_rect(row, 22., 150., 74., 21., 45.).is_none());
+        assert!(duration_badge_rect(row, 22., 246., 210., 21., 45.).is_none());
     }
 }
