@@ -245,29 +245,25 @@ pub(super) fn recycle(source: &Source<'_>) -> Recycle {
         return Recycle::Uncertain(None);
     };
     let recycled = outcome.path.take();
-    if performed.is_ok() && outcome.completed && outcome.attempted {
-        if let Some(path) = recycled.as_ref() {
-            // PostDeleteItem reports the concrete Recycle Bin entry. Verify
-            // physical identity, including bytes revision, not only its name.
-            if let Some(parent) = path.parent().and_then(|p| PinnedDir::open(p).ok()) {
-                if let Some(name) = path.file_name() {
-                    if let Ok(file) = parent.open_file(
-                        name,
-                        FileOptions::new()
-                            .read(true)
-                            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
-                    ) {
-                        if let Ok(current) = revision(&file) {
-                            if source.stamp.file.matches_after_move(current)
-                                && revision(&guard).ok() == Some(current)
-                            {
-                                return Recycle::Verified(parent.path().join(name));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // PostDeleteItem сообщает конкретный элемент системной корзины.
+    // Проверяем физическую идентичность и версию, не только его имя.
+    if performed.is_ok()
+        && outcome.completed
+        && outcome.attempted
+        && let Some(path) = recycled.as_ref()
+        && let Some(parent) = path.parent().and_then(|p| PinnedDir::open(p).ok())
+        && let Some(name) = path.file_name()
+        && let Ok(file) = parent.open_file(
+            name,
+            FileOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
+        )
+        && let Ok(current) = revision(&file)
+        && source.stamp.file.matches_after_move(current)
+        && revision(&guard).ok() == Some(current)
+    {
+        return Recycle::Verified(parent.path().join(name));
     }
     if source.unchanged() && recycled.is_none() {
         Recycle::Refused

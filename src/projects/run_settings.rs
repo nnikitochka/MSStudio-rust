@@ -1,9 +1,12 @@
 //! Настройки конкретной сборки; аргументы — отдельные строки argv, не shell.
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
+
+#[cfg(any(not(windows), test))]
+use std::fs;
 
 pub const MIN_MEMORY_MB: u32 = 128;
 pub const MAX_MEMORY_MB: u32 = 65536;
@@ -461,17 +464,18 @@ pub fn discover_java(root: &Path) -> Vec<JavaCandidate> {
             let Ok(pinned) = crate::project_files::safe_open::windows::PinnedDir::open(&dir) else {
                 continue;
             };
-            if let Ok(entries) = fs::read_dir(pinned.path()) {
-                for entry in entries.take(remaining) {
-                    remaining -= 1;
-                    if let Ok(entry) = entry {
-                        if entry
-                            .file_type()
-                            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-                        {
-                            add(entry.path());
-                        }
-                    }
+            use crate::project_files::safe_open::windows::{entries::DirEntries, valid_name};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            for entry in DirEntries::new(&pinned).take(remaining) {
+                remaining -= 1;
+                if let Ok(entry) = entry
+                    && valid_name(&entry.name)
+                    && entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                    && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
+                    add(pinned.path().join(entry.name));
                 }
             }
         }

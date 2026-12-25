@@ -244,10 +244,7 @@ impl Watch {
             let data = unsafe {
                 std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), bytes as usize)
             };
-            match parse_notifications(data, &self.role) {
-                Ok(value) => value,
-                Err(_) => (true, true),
-            }
+            parse_notifications(data, &self.role).unwrap_or((true, true))
         };
         if self.start().is_err() {
             return (true, true);
@@ -290,8 +287,10 @@ fn parse_notifications(data: &[u8], role: &Role) -> io::Result<(bool, bool)> {
             return Err(invalid());
         }
         let name: Vec<u16> = remaining[12..12 + length]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         dirty |= role.matches(&name);
         if next == 0 {
