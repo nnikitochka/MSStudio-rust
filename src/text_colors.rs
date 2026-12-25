@@ -46,6 +46,9 @@ pub struct FormatPolicy {
     pub mini_message: bool,
     /// Plain #RRGGBB is ambiguous in logs; opt in for known markup.
     pub bare_hex: bool,
+    /// A physical LF/CRLF ends all markup scopes for stored log records.
+    /// Generic multiline text may opt out; wrapping is not a line boundary.
+    pub line_scoped: bool,
 }
 
 impl FormatPolicy {
@@ -55,6 +58,7 @@ impl FormatPolicy {
         legacy_ampersand: true,
         mini_message: true,
         bare_hex: false,
+        line_scoped: true,
     };
 
     pub const MINIMESSAGE: Self = Self {
@@ -63,6 +67,7 @@ impl FormatPolicy {
         legacy_ampersand: false,
         mini_message: true,
         bare_hex: false,
+        line_scoped: false,
     };
 }
 
@@ -433,6 +438,29 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
         let tail = &source[at..];
         let ch = tail.chars().next().unwrap();
         let n = ch.len_utf8();
+        if policy.line_scoped
+            && (ch == '\n' || ch == '\r' && tail.as_bytes().get(1) == Some(&b'\n'))
+        {
+            let delimiter = if ch == '\r' { 2 } else { 1 };
+            if state.explicit || !frames.is_empty() {
+                // Finish the actual styled run and any unclosed gradient
+                // BEFORE the stored line separator. The next log record
+                // starts unformatted, so its header can infer its own level.
+                builder.begin(source, start);
+                builder.emit(&source[start..at], state);
+                if !frames.is_empty() {
+                    close_frames(&mut frames, &mut builder, 0);
+                }
+                state = State::default();
+                builder.emit(&source[at..at + delimiter], state);
+                start = at + delimiter;
+            }
+            // In the plain path simply scan over the separator, preserving
+            // the borrowed text and avoiding allocations per line.
+            at += delimiter;
+            in_url = false;
+            continue;
+        }
         if ch == '\n'
             && frames.is_empty()
             && state.explicit

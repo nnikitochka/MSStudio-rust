@@ -201,6 +201,55 @@ mod tests {
     }
 
     #[test]
+    fn each_log_record_infers_its_level_after_unclosed_previous_color() {
+        let raw: Arc<str> = concat!(
+            "[12:00:00] [Server thread/INFO]: Using §btranslated by §6MenaR\r\n",
+            "[12:00:01] [Server thread/INFO]: ordinary ERROR words\n",
+            "[12:00:02] [Server thread/WARN]: actual warn &aexplicit &rneutral\n",
+            "[12:00:03] [Server thread/ERROR]: actual error <red>tail\n",
+            "[12:00:04] [Server thread/INFO]: ordinary text\n",
+            "[12:00:05] [Server thread/DEBUG]: \x1b[33mcolored\n",
+            "[12:00:06] [Server thread/ERROR]: actual error again\n",
+            "ordinary raw ERROR message\n"
+        )
+        .into();
+        let data = DisplayLogPage::new(page(77, raw.clone()), Arc::new(LoggerProfile::fallback()));
+        assert_eq!((data.offset, data.next, data.total), (77, Some(177), 277));
+        assert!(
+            data.visible
+                .contains("Using translated by MenaR\r\n[12:00:01]")
+        );
+        let spans = data.styles.as_deref().unwrap();
+        let style = |byte: usize| {
+            spans
+                .iter()
+                .find(|span| span.range.contains(&byte))
+                .map(|span| span.style)
+        };
+        let at = |marker: &str| data.visible.find(marker).unwrap();
+        assert_eq!(
+            style(at("MenaR")).unwrap().foreground,
+            Some(Color::Rgb([255, 170, 0]))
+        );
+        assert_eq!(style(at("ordinary ERROR")), None);
+        let warn = at("/WARN") + 1;
+        assert_eq!(style(warn).unwrap().foreground, Some(Color::Ansi(11)));
+        let error = at("/ERROR") + 1;
+        assert_eq!(style(error).unwrap().foreground, Some(Color::Ansi(9)));
+        assert_eq!(
+            style(at("explicit")).unwrap().foreground,
+            Some(Color::Rgb([85, 255, 85]))
+        );
+        assert_eq!(style(at("neutral")), Some(Style::default()));
+        assert_eq!(style(at("ordinary text")), None);
+        let last_error = data.visible.rfind("/ERROR").unwrap() + 1;
+        assert_eq!(style(last_error).unwrap().foreground, Some(Color::Ansi(9)));
+        assert!(style(last_error).unwrap().bold);
+        assert_eq!(style(at("ordinary raw ERROR")), None);
+        assert!(!data.limited);
+    }
+
+    #[test]
     fn fallback_only_anchored_header_and_range_budget_preserve_recorded() {
         let raw: Arc<str> =
             "[12:34:56] [Server thread/WARN]: This ERROR is a word\nplain WARN not header".into();
