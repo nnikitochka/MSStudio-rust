@@ -89,6 +89,7 @@ pub enum Failure {
     Shell,
     Java,
     ServerJar,
+    ServerSettings,
     Pty,
     Platform,
     Worker,

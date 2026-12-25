@@ -170,6 +170,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
+        | Action::OpenRunSettings(_)
         | Action::OpenMaterials(_)
         | Action::RunServer(_)
         | Action::RerunServer(..)

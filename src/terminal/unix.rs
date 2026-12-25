@@ -298,7 +298,7 @@ fn run(
                 },
                 Ok(repository.clone()),
             )?;
-            let (command, version) = super::java::command(&target, &cwd, &path)?;
+            let (command, version, java_version) = super::java::command(&target, &cwd, &path)?;
             run_command(
                 shared,
                 control,
@@ -313,11 +313,19 @@ fn run(
                         .with_project(&target.project(), |project| {
                             use rustix::fs::fstat;
                             project.check_binding(target.binding())?;
+                            if project
+                                .check_run_settings(target.binding(), target.settings())
+                                .is_err()
+                            {
+                                return Ok(Err(Failure::ServerSettings));
+                            }
                             let current = open_registered_root(target.binding().path())?;
                             let a = fstat(&current).map_err(io::Error::from)?;
                             let b = fstat(&cwd).map_err(io::Error::from)?;
                             Ok(if a.st_dev != b.st_dev || a.st_ino != b.st_ino {
                                 Err(Failure::Directory)
+                            } else if !super::java::same_java(&command, &java_version) {
+                                Err(Failure::Java)
                             } else if !super::java::same_jar(&cwd, &target, &version) {
                                 Err(Failure::ServerJar)
                             } else {

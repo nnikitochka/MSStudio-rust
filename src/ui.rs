@@ -22,6 +22,7 @@ mod materials;
 mod naming;
 mod project;
 mod projects;
+mod run_settings;
 mod save;
 mod scroll;
 mod search;
@@ -726,6 +727,15 @@ impl Studio {
             return;
         }
         project::menu::clear_picker_anchor(ui.ctx());
+        if let Some(settings) = self.presentation.run_settings_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            for action in self.run_settings_modal(ui, settings) {
+                let effect = self.presentation.dispatch_run_settings(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
         if let Some(materials) = self.presentation.material_dialog_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.material_modal(ui, materials) {

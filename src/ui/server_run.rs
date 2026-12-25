@@ -18,7 +18,7 @@ use crate::{
 
 pub(super) const fn minimum_width() -> f32 {
     metrics::RUN_WIDGET_TRAILING
-        + 2. * metrics::TOOLBAR_BUTTON_SIZE
+        + 3. * metrics::TOOLBAR_BUTTON_SIZE
         + metrics::RUN_WIDGET_SELECTOR_MIN
 }
 
@@ -41,39 +41,79 @@ impl Studio {
             RunSlot::Stopping => (None, true, false),
             _ => (None, false, false),
         };
-        if right - 2. * width < bounds.left() {
+        if right - 3. * width < bounds.left() {
             return bounds.right();
         }
-        // Отдельная ячейка Stop остаётся на своём месте во всех состояниях.
+        // More располагается справа от Stop, как у старого ServerRunFlagsAction.
         right -= width;
-        if running {
-            let response = run_button(
-                ui,
-                (
-                    "stop-server",
-                    run.project,
-                    run.binding.id(),
-                    run.binding.revision(),
-                    run.binding.path(),
-                    stop,
-                    cancel,
-                ),
-                toolbar_cell(right, middle),
-                Icon::Stop,
-                stop.is_some().then_some(self.palette.run_stop),
-                self.localization.text(if cancel {
-                    Key::ToolbarRerunCancel
-                } else if stop.is_some() {
-                    Key::ToolbarStop
-                } else {
-                    Key::ToolbarRunStopping
-                }),
-                stop.is_some(),
-                self.palette,
-            );
-            if let Some(id) = stop.filter(|_| response.clicked()) {
-                actions.push(Action::StopServer(id));
-            }
+        let more = toolbar_cell(right, middle);
+        let more_label = self.localization.text(Key::ToolbarMore);
+        let more_response = control_response(
+            ui,
+            (
+                "run-more",
+                run.project,
+                run.binding.id(),
+                run.binding.revision(),
+                run.binding.path(),
+            ),
+            more,
+            more_label,
+            run.settings_available,
+        );
+        chrome_background(
+            ui,
+            more,
+            &more_response,
+            run.settings_available,
+            None,
+            self.palette,
+        );
+        glyph(
+            ui.painter(),
+            Icon::More,
+            more.center(),
+            16.,
+            if run.settings_available {
+                self.palette.run_more
+            } else {
+                self.palette.secondary
+            },
+        );
+        if more_response.on_hover_text(more_label).clicked() && run.settings_available {
+            actions.push(Action::OpenRunSettings(run.binding.id()));
+        }
+
+        // Stop виден во всех состояниях. Неактивная клетка не принимает клик.
+        right -= width;
+        let response = run_button(
+            ui,
+            (
+                "stop-server",
+                run.project,
+                run.binding.id(),
+                run.binding.revision(),
+                run.binding.path(),
+                stop,
+                cancel,
+            ),
+            toolbar_cell(right, middle),
+            Icon::Stop,
+            stop.is_some().then_some(self.palette.run_stop),
+            self.localization.text(if cancel {
+                Key::ToolbarRerunCancel
+            } else if stop.is_some() {
+                Key::ToolbarStop
+            } else if running {
+                Key::ToolbarRunStopping
+            } else {
+                Key::ToolbarStopInactive
+            }),
+            stop.is_some(),
+            self.palette,
+        );
+        if let Some(id) = stop.filter(|_| response.clicked()) {
+            actions.push(Action::StopServer(id));
         }
 
         let (action, label, icon) = match slot {

@@ -195,6 +195,12 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             path(&[(7.5, 10.), (12.5, 10.)]);
             path(&[(7.5, 13.), (12.5, 13.)]);
         }
+        Icon::More => {
+            // actions/more_dark.svg: три заполненных круга 16×16, r=1.5.
+            for y in [4.375, 10., 15.625] {
+                painter.circle_filled(point((10., y)), 1.875 * scale, color(rgb));
+            }
+        }
         Icon::Rerun => {
             // Геометрия 16×16 expui/run/widget/restart_dark.svg:
             // круговая стрелка, а не второй значок запуска.

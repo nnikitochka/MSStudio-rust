@@ -222,6 +222,41 @@ fn execute(
     match operation {
         ProjectOperation::PrepareName(task) => naming::prepare(repository, recovery, task),
         ProjectOperation::CommitName(run) => naming::execute(repository, recovery, run),
+        ProjectOperation::LoadRunSettings(task) => {
+            let result =
+                repository.and_then(|repo| repo.load_run_settings(task.project, &task.binding));
+            ProjectCompletion::RunSettingsLoaded { task, result }
+        }
+        ProjectOperation::DiscoverRunJava(task) => {
+            let candidates = msstudio::projects::discover_java(task.binding.path());
+            ProjectCompletion::RunJavaDiscovered { task, candidates }
+        }
+        ProjectOperation::AddRunJavaPath { task, path } => {
+            let result =
+                msstudio::projects::validate_local_java(&path, task.binding.path()).map(Some);
+            ProjectCompletion::RunJavaPicked { task, result }
+        }
+        ProjectOperation::BrowseRunJava { task, title } => {
+            let result = choose_directory(title)
+                .map_err(|_| msstudio::projects::RunSettingsError::Java)
+                .and_then(|path| {
+                    path.map(|path| {
+                        msstudio::projects::validate_local_java(&path, task.binding.path())
+                    })
+                    .transpose()
+                });
+            ProjectCompletion::RunJavaPicked { task, result }
+        }
+        ProjectOperation::SaveRunSettings {
+            task,
+            expected,
+            settings,
+        } => {
+            let result = repository.and_then(|repo| {
+                repo.save_run_settings(task.project, &task.binding, expected.as_ref(), settings)
+            });
+            ProjectCompletion::RunSettingsSaved { task, result }
+        }
         ProjectOperation::LoadMaterials(task) => {
             let result = repository
                 .map_err(MaterialError::Project)

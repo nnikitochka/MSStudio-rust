@@ -33,6 +33,7 @@ pub(crate) use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
 mod path_picker;
 pub(crate) use path_picker::TreePathPicker;
+mod run_settings;
 mod undo;
 pub(crate) use deletion::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
@@ -40,6 +41,9 @@ pub(crate) use deletion::{
 pub(crate) use movement::{
     MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, TreeMoveIntent,
     TreeMoveSeed,
+};
+pub(crate) use run_settings::{
+    ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab, RunSettingsTask,
 };
 pub(crate) use undo::{UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate};
 
@@ -93,6 +97,21 @@ pub(crate) struct ImportTarget {
 pub(crate) enum ProjectOperation {
     List,
     LoadMaterials(MaterialTask),
+    LoadRunSettings(RunSettingsTask),
+    DiscoverRunJava(RunSettingsTask),
+    AddRunJavaPath {
+        task: RunSettingsTask,
+        path: PathBuf,
+    },
+    BrowseRunJava {
+        task: RunSettingsTask,
+        title: &'static str,
+    },
+    SaveRunSettings {
+        task: RunSettingsTask,
+        expected: Option<msstudio::projects::ServerRunSettings>,
+        settings: msstudio::projects::ServerRunSettings,
+    },
     PrepareName(Box<NameTask>),
     CommitName(Box<NameRun>),
     Create(String),
@@ -186,6 +205,23 @@ pub(crate) enum ProjectCompletion {
         result: Result<Arc<msstudio::projects::PreparedName>, ProjectError>,
     },
     Named(NameUpdate),
+    RunSettingsLoaded {
+        task: RunSettingsTask,
+        result: Result<Option<msstudio::projects::ServerRunSettings>, ProjectError>,
+    },
+    RunJavaDiscovered {
+        task: RunSettingsTask,
+        candidates: Vec<msstudio::projects::JavaCandidate>,
+    },
+    RunJavaPicked {
+        task: RunSettingsTask,
+        result:
+            Result<Option<msstudio::projects::JavaCandidate>, msstudio::projects::RunSettingsError>,
+    },
+    RunSettingsSaved {
+        task: RunSettingsTask,
+        result: Result<Project, ProjectError>,
+    },
     MaterialsLoaded {
         task: MaterialTask,
         result: Result<MaterialCatalog, MaterialError>,
@@ -289,6 +325,7 @@ pub(super) struct Projects {
     add_root_only: bool,
     root_dialog: Option<RootDialog>,
     pub(super) materials: Option<materials::MaterialDialog>,
+    pub(super) run_settings: Option<run_settings::RunSettingsDialog>,
     project_name: String,
     root_name: String,
     root_path: String,
@@ -341,6 +378,11 @@ impl Projects {
         self.busy = Some(match &operation {
             ProjectOperation::List => Key::ProjectsLoading,
             ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
+            ProjectOperation::LoadRunSettings(_) => Key::RunSettingsLoading,
+            ProjectOperation::DiscoverRunJava(_) => Key::RunSettingsDiscovering,
+            ProjectOperation::AddRunJavaPath { .. } => Key::RunSettingsCheckingJava,
+            ProjectOperation::BrowseRunJava { .. } => Key::RunSettingsChoosingJava,
+            ProjectOperation::SaveRunSettings { .. } => Key::RunSettingsSaving,
             ProjectOperation::PrepareName(_) => Key::ProjectNameChecking,
             ProjectOperation::CommitName(_) => Key::ProjectNameRunning,
             ProjectOperation::Open { .. } => Key::ProjectOpening,
@@ -520,6 +562,7 @@ impl Presentation {
             || self.move_active()
             || self.undo_active()
             || self.projects.materials.is_some()
+            || self.projects.run_settings.is_some()
             || self.tree_path_picker.is_some()
             || self.naming_active()
     }
@@ -981,6 +1024,30 @@ impl Presentation {
             }
             ProjectCompletion::Named(update) => return self.complete_name(update),
             ProjectCompletion::Failed if self.name_worker_failed() => return Effect::Changed,
+            ProjectCompletion::RunSettingsLoaded { task, result } => {
+                return self.complete_run_settings_load(task, result);
+            }
+            ProjectCompletion::RunJavaDiscovered { task, candidates } => {
+                return self.complete_run_java(task, candidates);
+            }
+            ProjectCompletion::RunJavaPicked { task, result } => {
+                return self.complete_run_java_pick(task, result);
+            }
+            ProjectCompletion::RunSettingsSaved { task, result } => {
+                return self.complete_run_settings_save(task, result);
+            }
+            ProjectCompletion::Failed
+                if matches!(
+                    busy,
+                    Key::RunSettingsLoading
+                        | Key::RunSettingsDiscovering
+                        | Key::RunSettingsCheckingJava
+                        | Key::RunSettingsChoosingJava
+                        | Key::RunSettingsSaving
+                ) =>
+            {
+                return self.run_settings_worker_failed();
+            }
             ProjectCompletion::MaterialsLoaded { task, result } => {
                 return self.complete_materials(task, result);
             }
@@ -1060,6 +1127,12 @@ impl Presentation {
         match completion {
             ProjectCompletion::NamePrepared { .. } | ProjectCompletion::Named(_) => {
                 unreachable!("name completion handled above")
+            }
+            ProjectCompletion::RunSettingsLoaded { .. }
+            | ProjectCompletion::RunJavaDiscovered { .. }
+            | ProjectCompletion::RunJavaPicked { .. }
+            | ProjectCompletion::RunSettingsSaved { .. } => {
+                unreachable!("run settings completion handled above")
             }
             ProjectCompletion::MaterialsLoaded { .. } => {
                 unreachable!("material completion handled above")
@@ -1462,6 +1535,8 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::DuplicateRootName => Key::ProjectDuplicateRootName,
         ProjectError::DuplicateRootPath => Key::ProjectDuplicateRootPath,
         ProjectError::RootBindingChanged => Key::ProjectRootBindingChanged,
+        ProjectError::RunSettingsChanged => Key::RunSettingsChanged,
+        ProjectError::InvalidRunSettings => Key::RunSettingsInvalidJava,
         ProjectError::RootUnavailable(kind) => root_health_key(ProjectError::Io(kind)),
         ProjectError::RootHasDrafts => Key::ProjectRootHasDrafts,
         ProjectError::RootLimit => Key::ProjectRootLimit,

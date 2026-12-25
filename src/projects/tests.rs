@@ -524,3 +524,117 @@ fn root_maintenance_never_detaches_existing_durable_draft() {
     assert_eq!(linked.read_text(&file).unwrap(), "draft");
     assert!(journal.list(&linked).unwrap().is_empty());
 }
+
+#[test]
+fn run_settings_are_per_root_cas_and_legacy_absence_is_preserved() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let project = repo.create("Run").unwrap();
+    let project = repo
+        .add_root(&project.id(), "Game", &area.dir("game"))
+        .unwrap();
+    let project = repo
+        .add_root(&project.id(), "Proxy", &area.dir("proxy"))
+        .unwrap();
+    let a = project.roots()[0].binding();
+    let b = project.roots()[1].binding();
+    assert_eq!(repo.load_run_settings(project.id(), &a).unwrap(), None);
+    assert_eq!(repo.load_run_settings(project.id(), &b).unwrap(), None);
+    assert!(ServerRunSettings::legacy().jvm_arguments().is_empty());
+    let saved = ServerRunSettings {
+        program: vec!["--label two words".into(), "dup".into(), "dup".into()],
+        ..Default::default()
+    };
+    let snapshot = repo
+        .save_run_settings(project.id(), &a, None, saved.clone())
+        .unwrap();
+    assert_eq!(snapshot.roots()[1].run_settings(), None);
+    assert_eq!(
+        area.repo().load_run_settings(project.id(), &a).unwrap(),
+        Some(saved.clone())
+    );
+    assert_eq!(
+        area.repo()
+            .save_run_settings(project.id(), &a, None, ServerRunSettings::legacy()),
+        Err(ProjectError::RunSettingsChanged)
+    );
+    let second = ServerRunSettings::legacy();
+    repo.save_run_settings(project.id(), &b, None, second.clone())
+        .unwrap();
+    assert_eq!(
+        repo.load_run_settings(project.id(), &a).unwrap(),
+        Some(saved.clone())
+    );
+    assert_eq!(
+        repo.load_run_settings(project.id(), &b).unwrap(),
+        Some(second)
+    );
+    let journal = RecoveryRepository::new(area.0.join("drafts"));
+    let moved = area.dir("moved");
+    let repaired = RootMaintenance::new(&repo, &journal)
+        .relink(&repo.open(&project.id()).unwrap(), a.id(), &moved)
+        .unwrap();
+    assert_eq!(
+        repo.load_run_settings(project.id(), &a),
+        Err(ProjectError::RootBindingChanged)
+    );
+    assert_eq!(
+        repo.save_run_settings(project.id(), &a, Some(&saved), ServerRunSettings::legacy()),
+        Err(ProjectError::RootBindingChanged)
+    );
+    assert_eq!(repaired.roots()[0].run_settings(), Some(&saved));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_settings_java_is_explicit_local_executable_and_reads_bounded_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let area = TestArea::new();
+    let root = area.dir("server");
+    let home = area.dir("jdk");
+    fs::create_dir(home.join("bin")).unwrap();
+    let java = home.join("bin/java");
+    fs::write(&java, b"#!/bin/sh\nexit 99\n").unwrap();
+    assert_eq!(
+        validate_local_java(&home, &root),
+        Err(RunSettingsError::Java)
+    );
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        home.join("release"),
+        b"JAVA_VERSION=\"21.0.4\"\nIMPLEMENTOR=\"Test Vendor\"\n",
+    )
+    .unwrap();
+    let candidate = validate_local_java(&home, &root).unwrap();
+    assert_eq!(candidate.path, java);
+    assert_eq!(candidate.label, "Test Vendor 21.0.4");
+    fs::write(home.join("release"), vec![b'x'; 17 * 1024]).unwrap();
+    assert_eq!(validate_local_java(&java, &root).unwrap().label, "jdk (?)");
+    assert_eq!(
+        validate_local_java(&java, &home),
+        Err(RunSettingsError::Java)
+    );
+    assert_eq!(
+        validate_local_java(Path::new("jdk/bin/java"), &root),
+        Err(RunSettingsError::Java)
+    );
+    let repo = area.repo();
+    let project = repo.create("Run").unwrap();
+    let project = repo.add_root(&project.id(), "Game", &root).unwrap();
+    let binding = project.roots()[0].binding();
+    let settings = ServerRunSettings {
+        java: JavaRuntime::Local(java.clone()),
+        ..Default::default()
+    };
+    repo.save_run_settings(project.id(), &binding, None, settings.clone())
+        .unwrap();
+    fs::remove_file(java).unwrap();
+    assert_eq!(
+        repo.load_run_settings(project.id(), &binding).unwrap(),
+        Some(settings.clone())
+    );
+    assert_eq!(
+        repo.save_run_settings(project.id(), &binding, Some(&settings), settings.clone()),
+        Err(ProjectError::InvalidRunSettings)
+    );
+}
