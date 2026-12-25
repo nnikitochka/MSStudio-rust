@@ -386,7 +386,7 @@ impl Studio {
                                     project.roots().iter().find(|r| r.id() == dialog.root)
                                 }) {
                                     ui.label(root.name());
-                                    ui.weak(root.path().display().to_string());
+                                    ui.weak(crate::presentation::display_native_path(root.path()));
                                     ui.label(localization.text(if dialog.remove {
                                         Key::ProjectRootRemoveDescription
                                     } else {
@@ -482,7 +482,9 @@ impl Studio {
                                     .show_island(ui, |ui| {
                                         for root in project.roots() {
                                             ui.label(root.name());
-                                            ui.weak(root.path().display().to_string());
+                                            ui.weak(crate::presentation::display_native_path(
+                                                root.path(),
+                                            ));
                                             ui.add_enabled_ui(
                                                 model.root_management_enabled,
                                                 |ui| {

@@ -481,7 +481,7 @@ impl Studio {
                 };
                 let response = ui.weak(self.localization.text(key));
                 if let Some(source) = page.profile.source_jar() {
-                    response.on_hover_text(source.to_string_lossy().into_owned());
+                    response.on_hover_text(crate::presentation::display_native_path(source));
                 }
             }
         });

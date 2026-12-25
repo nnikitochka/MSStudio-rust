@@ -26,6 +26,8 @@ use std::{
 };
 mod input;
 mod links;
+#[cfg(windows)]
+mod nerd_font;
 mod scrollbar;
 mod selection_scroll;
 mod servers;
@@ -102,6 +104,8 @@ pub(super) struct Pane {
     restart: Option<servers::PendingRestart>,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
+    #[cfg(windows)]
+    nerd_font: nerd_font::NerdFont,
     grid: Cell<Option<Grid>>,
     size: Cell<Size>,
     request: Cell<Option<Request>>,
@@ -521,7 +525,7 @@ impl Pane {
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy(),
-                directory.display()
+                crate::presentation::display_native_path(&directory)
             ),
             Status::Exited(code) => l.text(Key::TerminalExited).replace(
                 "{code}",
@@ -666,6 +670,8 @@ impl Pane {
         let mut cache = self.screen.borrow_mut();
         if ui.is_enabled() || cache.is_none() {
             if let Some(screen) = session.screen(cache.is_none()) {
+                #[cfg(windows)]
+                self.nerd_font.request_if_needed(ui.ctx(), &screen);
                 *cache = Some(screen);
             }
             if session.dirty() && ui.is_enabled() && self.active_live() {
@@ -710,13 +716,16 @@ impl Pane {
             .then(|| ui.input(|i| i.pointer.hover_pos()))
             .flatten()
             .and_then(|pos| links::hit(screen, grid, pos));
+        #[cfg(windows)]
+        let nerd = self.nerd_font.font(ui.ctx(), metrics::BODY_SIZE);
         paint_screen(
             &painter,
             grid,
             screen,
+            #[cfg(windows)]
+            nerd.as_ref(),
             model.active,
-            links_enabled,
-            hovered_link,
+            (links_enabled, hovered_link),
             color(palette.editor.link),
         );
         if let Some(link) = hovered_link {
@@ -1488,11 +1497,12 @@ fn paint_screen(
     painter: &egui::Painter,
     grid: Grid,
     screen: &Screen,
+    #[cfg(windows)] nerd: Option<&FontId>,
     active: bool,
-    links_enabled: bool,
-    hovered: Option<&msstudio::terminal::TerminalLink>,
+    links: (bool, Option<&msstudio::terminal::TerminalLink>),
     blue: Color32,
 ) {
+    let (links_enabled, hovered) = links;
     let link_at = |i: usize| {
         let c = &screen.cells[i];
         (links_enabled && !screen.links.is_empty())
@@ -1613,6 +1623,17 @@ fn paint_screen(
             )
         } else {
             FontId::monospace(metrics::BODY_SIZE)
+        };
+        #[cfg(windows)]
+        let font = if let Some(nerd) = nerd
+            && nerd_font::private_use(c.character)
+            && painter
+                .ctx()
+                .fonts_mut(|fonts| fonts.has_glyph(nerd, c.character))
+        {
+            nerd.clone()
+        } else {
+            font
         };
         let mut format = egui::TextFormat::simple(font, fg);
         format.italics = c.flags.contains(Flags::ITALIC);

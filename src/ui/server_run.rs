@@ -148,7 +148,7 @@ impl Studio {
             Ok(core) => format!(
                 "{} · {}\n{}",
                 run.name,
-                run.binding.path().join(&core.jar).display(),
+                crate::presentation::display_native_path(&run.binding.path().join(&core.jar)),
                 message
             ),
             Err(_) => format!("{}\n{}", run.name, message),

@@ -720,10 +720,8 @@ impl WorkbenchModel {
                             .roots()
                             .iter()
                             .find(|r| r.id() == id)?
-                            .path()
-                            .display()
-                            .to_string();
-                        Some((path, controls))
+                            .path();
+                        Some((super::display_native_path(path), controls))
                     }),
                     epoch: state.workspace.epoch(),
                     scroll: state.workspace.tree_scroll(),

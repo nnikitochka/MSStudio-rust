@@ -31,6 +31,7 @@ pub(crate) use materials::{
 };
 pub(crate) use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
+pub(crate) use path_display::display_native_path;
 mod path_picker;
 pub(crate) use path_picker::TreePathPicker;
 mod run_settings;
@@ -723,7 +724,9 @@ impl Presentation {
         self.projects.add_root_only = false;
         self.projects.root_dialog = Some(RootDialog { root, remove });
         self.projects.notice = blocked.then_some(Key::ProjectRootHasDrafts);
-        self.projects.root_path = path.to_string_lossy().into_owned();
+        self.projects.root_path = path_display::path_text(path.as_os_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         self.projects.picked_path = Some(path);
         Effect::Changed
     }
@@ -1365,7 +1368,9 @@ impl Presentation {
                 }
             }
             ProjectCompletion::Picked(Ok(Some(path))) => {
-                session.root_path = path.to_string_lossy().into_owned();
+                session.root_path = path_display::path_text(path.as_os_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
                 session.picked_path = Some(path);
             }
             ProjectCompletion::Picked(Ok(None)) => {}

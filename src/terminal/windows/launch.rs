@@ -90,11 +90,11 @@ fn java_path(root: &PinnedDir, configured: Option<&JavaRuntime>) -> Result<Execu
             .ok_or(Failure::Java),
     }
 }
-/// Convert a verified local executable to an equivalent conventional DOS name.
+/// Convert a verified local path to an equivalent conventional DOS name.
 /// Legacy Windows PowerShell cannot initialize .NET when its image name/argv[0]
 /// carries a verbatim prefix; recent pwsh treats its Modules path as a UNC share.
 /// All ancestors remain pinned, and only unambiguous ordinary components pass.
-fn dos_application_path(path: &Path) -> Option<PathBuf> {
+fn dos_local_path(path: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return None;
@@ -120,7 +120,7 @@ fn dos_application_path(path: &Path) -> Option<PathBuf> {
 }
 impl Executable {
     fn application_path(&self) -> PathBuf {
-        dos_application_path(&self.path).unwrap_or_else(|| self.path.clone())
+        dos_local_path(&self.path).unwrap_or_else(|| self.path.clone())
     }
 }
 fn modern_powershell() -> Option<Executable> {
@@ -176,7 +176,7 @@ fn shell() -> Result<(Executable, Vec<OsString>), Failure> {
     }
     let system = PathBuf::from(OsString::from_wide(&buffer[..length]));
     pin_executable(&system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .filter(|exe| dos_application_path(&exe.path).is_some())
+        .filter(|exe| dos_local_path(&exe.path).is_some())
         .map(|exe| (exe, powershell_args()))
         .or_else(|| pin_executable(&system.join("cmd.exe")).map(|exe| (exe, vec!["/d".into()])))
         .ok_or(Failure::Shell)
@@ -304,7 +304,7 @@ impl Prepared {
                 .spawn(
                     &self.executable.application_path(),
                     &self.args,
-                    self.cwd.path(),
+                    &dos_local_path(self.cwd.path()).unwrap_or_else(|| self.cwd.path().to_owned()),
                 )
                 .map_err(|_| Failure::Pty)
         };
@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn conventional_image_path_preserves_only_unambiguous_local_names() {
         assert_eq!(
-            dos_application_path(Path::new(r"\\?\C:\Program Files\PowerShell\7\pwsh.exe")),
+            dos_local_path(Path::new(r"\\?\C:\Program Files\PowerShell\7\pwsh.exe")),
             Some(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"))
         );
         for invalid in [
@@ -357,12 +357,9 @@ mod tests {
             r"\\?\C:\foo.exe:stream",
             r"\\?\C:\..\pwsh.exe",
         ] {
-            assert!(
-                dos_application_path(Path::new(invalid)).is_none(),
-                "{invalid}"
-            );
+            assert!(dos_local_path(Path::new(invalid)).is_none(), "{invalid}");
         }
         let long = format!(r"\\?\C:\{}\pwsh.exe", "a".repeat(251));
-        assert!(dos_application_path(Path::new(&long)).is_none());
+        assert!(dos_local_path(Path::new(&long)).is_none());
     }
 }
