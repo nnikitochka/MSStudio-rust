@@ -372,7 +372,7 @@ impl<'a> StagedFile<'a> {
     }
     fn finish(&mut self, original: &OsStr) -> Result<(), ProjectError> {
         if let Some(backup) = &self.backup {
-            if remove_file(&backup.file).is_err() {
+            if backup.current(self.dir).is_none() || remove_file(&backup.file).is_err() {
                 self.report_backup(original);
                 return Err(ProjectError::ImportRollbackFailed);
             }
