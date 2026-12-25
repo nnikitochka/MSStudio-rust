@@ -6,6 +6,7 @@ pub(crate) struct Palette {
     pub island: u32,
     pub alternate: u32,
     pub outline: u32,
+    pub log_duration_border: u32,
     pub header_divider: u32,
     pub primary: u32,
     pub muted: u32,
@@ -123,6 +124,7 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     island: 0x191a1c,
     alternate: 0x212326,
     outline: 0x33353b,
+    log_duration_border: 0x4c4f56,
     // ManyIslandsDark: ToolWindow.Header.borderColor и EditorTabs.underTabsBorderColor.
     header_divider: 0x26282c,
     // Reworked IDEA terminal (BlockTerminalColors, inherited Darcula scheme).
@@ -283,6 +285,10 @@ pub(crate) mod metrics {
     pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
     pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    pub const LOG_DURATION_HEIGHT: f32 = 18.;
+    pub const LOG_DURATION_PADDING: f32 = 4.5;
+    pub const LOG_DURATION_RADIUS: f32 = 4.;
+    pub const LOG_DURATION_GAP: f32 = 5.;
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
     pub const PROJECT_MENU_OUTER_X: i8 = 7;
