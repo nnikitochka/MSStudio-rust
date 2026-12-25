@@ -41,6 +41,11 @@ pub(super) fn start(
                 Ok(Err(failure)) => Status::Failed(failure),
                 Err(_) => Status::Failed(Failure::Worker),
             };
+            // The final viewport and all logical history remain inspectable,
+            // but no row reserve is needed after the worker finishes.
+            if let Ok(mut term) = shared.term.lock() {
+                term.grid_mut().truncate();
+            }
             shared.mail.queue.lock().unwrap().view.clear();
             shared.mail.view_pending.store(false, Ordering::Release);
             shared.mail.status(status);
@@ -311,6 +316,7 @@ fn run_command(
     let mut parser: Processor = Processor::new();
     let mut buffer = [0; 16 * 1024];
     let mut ingress = OscGuard::default();
+    let mut history_reserve = HistoryReserve::default();
     let mut pending = Vec::new();
     let mut written = 0;
     loop {
@@ -326,6 +332,7 @@ fn run_command(
             pty.resize(size).map_err(|_| Failure::Pty)?;
             *shared.mail.size.lock().unwrap() = size;
             shared.term.lock().unwrap().resize(size);
+            history_reserve.resized();
             shared.mail.changed();
         }
         if !view.is_empty() {
@@ -408,7 +415,13 @@ fn run_command(
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match pty.master().read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    parse(shared, &mut parser, &mut ingress, &buffer[..n])?;
+                    parse(
+                        shared,
+                        &mut parser,
+                        &mut ingress,
+                        &mut history_reserve,
+                        &buffer[..n],
+                    )?;
                 }
                 Ok(_) => hung_up = true,
                 Err(e)
@@ -425,7 +438,13 @@ fn run_command(
             // on a descendant keeping the slave open after the shell exits.
             for _ in 0..64 {
                 match pty.master().read(&mut buffer) {
-                    Ok(n) if n > 0 => parse(shared, &mut parser, &mut ingress, &buffer[..n])?,
+                    Ok(n) if n > 0 => parse(
+                        shared,
+                        &mut parser,
+                        &mut ingress,
+                        &mut history_reserve,
+                        &buffer[..n],
+                    )?,
                     _ => break,
                 }
             }
@@ -500,11 +519,13 @@ fn parse(
     shared: &Shared,
     parser: &mut Processor,
     guard: &mut OscGuard,
+    reserve: &mut HistoryReserve,
     bytes: &[u8],
 ) -> Result<(), Failure> {
     guard.check(bytes)?;
     let mut term = shared.term.lock().unwrap();
     parser.advance(&mut *term, bytes);
+    reserve.trim_full(&mut term);
     // Cheap guard for pathological repeated combining marks at the active cell;
     // upstream per-cell storage otherwise grows without a bound. Not a complete
     // byte bound against arbitrary distributed escape sequences/combining data.

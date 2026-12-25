@@ -75,3 +75,52 @@ fn stop_never_overwrites_already_exited_status() {
     session.stop();
     assert_eq!(session.status(), Status::Exited(Some(0)));
 }
+
+#[test]
+fn trim_engine_reserve_preserves_entire_history_cursor_and_selection() {
+    use alacritty_terminal::index::{Column, Line, Point, Side};
+    let palette = palette();
+    let shared = Shared::new(Size::new(30, 7, 8, 19), palette, || {});
+    let mut term = shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    // The alternate screen resize reproduces the upstream over-allocation.
+    parser.advance(&mut *term, b"\x1b[?1049h");
+    term.resize(Size::new(30, 11, 8, 19));
+    parser.advance(&mut *term, b"\x1b[?1049l");
+    for i in 0..HISTORY + 100 {
+        parser.advance(
+            &mut *term,
+            format!("\r\n\x1b[31mline-{i}\x1b[0m wide 界").as_bytes(),
+        );
+    }
+    assert_eq!(term.grid().history_size(), HISTORY);
+    term.scroll_display(Scroll::Delta(900));
+    let point = Point::new(Line(-900), Column(0));
+    let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+    selection.update(Point::new(Line(-899), Column(7)), Side::Right);
+    term.selection = Some(selection);
+    let before = term.selection_to_string();
+    let cursor = term.grid().cursor.point;
+    let offset = term.grid().display_offset();
+    let cells = (-(HISTORY as i32)..term.screen_lines() as i32)
+        .flat_map(|row| (0..term.columns()).map(move |column| (Line(row), Column(column))))
+        .map(|(row, column)| term.grid()[row][column].clone())
+        .collect::<Vec<_>>();
+    let mut reserve = HistoryReserve::default();
+    reserve.trim_full(&mut term);
+    assert!(reserve.trimmed);
+    assert_eq!(term.grid().history_size(), HISTORY);
+    assert_eq!(term.grid().cursor.point, cursor);
+    assert_eq!(term.grid().display_offset(), offset);
+    assert_eq!(term.selection_to_string(), before);
+    for (i, (row, column)) in (-(HISTORY as i32)..term.screen_lines() as i32)
+        .flat_map(|row| (0..term.columns()).map(move |column| (Line(row), Column(column))))
+        .enumerate()
+    {
+        assert_eq!(term.grid()[row][column], cells[i]);
+    }
+    // More output still rotates normally and retains the full configured cap.
+    parser.advance(&mut *term, b"\r\nAFTER-TRIM");
+    reserve.trim_full(&mut term);
+    assert_eq!(term.grid().history_size(), HISTORY);
+}

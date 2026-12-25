@@ -36,6 +36,31 @@ pub const MAX_INPUT: usize = 64 * 1024;
 const QUEUE_LIMIT: usize = 256 * 1024;
 const COMMAND_LIMIT: usize = 256;
 
+/// The engine grows history storage in 1000-row chunks; once the configured
+/// history is saturated, no further reserve is needed for normal scrolling.
+/// Preserve all logical rows, cursor, selection and capacity limit. Do not
+/// shrink on every output or while the alternate screen is active.
+#[derive(Default)]
+struct HistoryReserve {
+    trimmed: bool,
+}
+impl HistoryReserve {
+    fn resized(&mut self) {
+        self.trimmed = false;
+    }
+    fn trim_full<T: EventListener>(&mut self, term: &mut Term<T>) {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        if term.grid().history_size() < HISTORY {
+            self.trimmed = false;
+        } else if !self.trimmed {
+            term.grid_mut().truncate();
+            self.trimmed = true;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Directory {
     Home,
