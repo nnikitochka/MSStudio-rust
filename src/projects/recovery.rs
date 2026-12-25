@@ -43,7 +43,10 @@ impl RecoveryRepository {
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(any(target_os = "linux", windows)))]
 impl RecoveryRepository {
     pub fn list(&self, _: &Project) -> Result<Vec<ProjectFileId>, ProjectError> {
         Ok(Vec::new())

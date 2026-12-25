@@ -21,7 +21,11 @@ impl Project {
         {
             linux::replace_text(root, id.relative_path(), expected, updated)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            windows::replace_text(root, id.relative_path(), expected, updated)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = root;
             Err(ProjectError::SaveUnsupported)
@@ -317,3 +321,6 @@ pub(super) mod linux {
         }
     }
 }
+
+#[cfg(windows)]
+pub(super) mod windows;
