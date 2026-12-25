@@ -6,8 +6,8 @@ use crate::projects::{
     file_entry::{
         PhysicalFile,
         platform::{
-            FileStamp, Identity, SHARE_ALL, Source, SourceStamp, identity, metadata_handle, named,
-            revision,
+            FileStamp, Identity, SHARE_ALL, Source, SourceStamp, actual_name, identity,
+            metadata_handle, named, revision,
         },
         same_name,
     },
@@ -281,7 +281,17 @@ impl NameGuard {
             {
                 return Err(ProjectError::NameUnverifiable);
             }
-            absent(&parent, new_name)?;
+            let same_slot = old_name.is_some_and(|old| old != new_name && same_name(old, new_name))
+                && self.source_directory.is_some_and(|source| {
+                    named(&parent, new_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|f| identity(&f).ok())
+                        .is_some_and(|id| id.physical() == source)
+                });
+            if !same_slot {
+                absent(&parent, new_name)?;
+            }
             let alias = make_alias(candidate)?;
             if !aliases.contains(&alias) {
                 aliases.push(alias);
@@ -332,7 +342,6 @@ pub(super) fn execute(
     if identity(parent.handle()).ok() != Some(proof.parent) {
         return Err(ProjectError::NameChanged.into());
     }
-    absent(&parent, name)?;
     match intent {
         NameIntent::Rename {
             source,
@@ -346,8 +355,24 @@ pub(super) fn execute(
             let handle = original
                 .mutation_handle()
                 .map_err(|_| ProjectError::NameChanged)?;
+            let case_only = original.name != name
+                && same_name(original.name, name)
+                && original.stamp.parent == proof.parent
+                && named(&parent, name)
+                    .ok()
+                    .flatten()
+                    .and_then(|f| revision(&f).ok())
+                    == Some(original.stamp.file)
+                && actual_name(&handle).is_ok_and(|actual| actual == original.name);
+            if !case_only {
+                absent(&parent, name)?;
+            }
             if let Err(error) = rename_file(&handle, &parent, name, false) {
                 if original.unchanged() {
+                    if case_only && actual_name(&handle).is_ok_and(|actual| actual == original.name)
+                    {
+                        return Err(ProjectError::NameUnavailable.into());
+                    }
                     return Err(create_error(error, &parent, name));
                 }
                 return Err(NameFailure::Uncertain);
@@ -359,7 +384,13 @@ pub(super) fn execute(
                     .flatten()
                     .and_then(|f| revision(&f).ok())
                     != Some(current)
-                || !matches!(named(&parent, original.name), Ok(None))
+                || if case_only {
+                    actual_name(&handle)
+                        .ok()
+                        .is_none_or(|actual| actual != name)
+                } else {
+                    !matches!(named(&parent, original.name), Ok(None))
+                }
             {
                 return Err(NameFailure::Uncertain);
             }
@@ -369,6 +400,7 @@ pub(super) fn execute(
             kind: EntryKind::Directory,
             ..
         } => {
+            absent(&parent, name)?;
             let dir = parent
                 .create_child(name)
                 .map_err(|e| create_error(e, &parent, name))?;
@@ -387,6 +419,7 @@ pub(super) fn execute(
             kind: EntryKind::File,
             ..
         } => {
+            absent(&parent, name)?;
             let file = parent
                 .open_file(
                     name,
@@ -463,5 +496,17 @@ mod tests {
         execute(&root, &proof, &rename, Path::new("other")).unwrap();
         assert_eq!(fs::read(root.join("other/inside")).unwrap(), b"keep");
         assert!(!root.join("folder").exists());
+        let rename = NameIntent::Rename {
+            source: ProjectFileId::new(id, "other".into()),
+            kind: EntryKind::Directory,
+        };
+        let proof = NameProof::prepare(&root, &rename).unwrap();
+        execute(&root, &proof, &rename, Path::new("Other")).unwrap();
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "Other")
+        );
+        assert_eq!(fs::read(root.join("Other/inside")).unwrap(), b"keep");
     }
 }

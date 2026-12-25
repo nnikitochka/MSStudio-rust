@@ -5,10 +5,11 @@ use crate::project_files::safe_open::{
     windows::{FileOptions, PinnedDir, file_identity, valid_name},
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io,
     os::windows::{
+        ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -17,7 +18,7 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
 };
 
 pub(in crate::projects) const SHARE_ALL: u32 =
@@ -123,6 +124,31 @@ impl FileStamp {
         identity(&self.parent_guard).ok() == Some(self.stamp.parent)
             && revision(&self.file_guard).ok() == Some(self.stamp.file)
     }
+}
+
+/// Only used for case-only rename, where reopening the former spelling
+/// resolves the same NTFS entry. Ask the live handle for its exact spelling.
+pub(in crate::projects) fn actual_name(file: &File) -> io::Result<OsString> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: valid owned handle, bounded writable UTF-16 output buffer.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            0,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length >= buffer.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+    path.file_name()
+        .map(OsStr::to_owned)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
 pub(in crate::projects) fn metadata_handle(path: &Path) -> io::Result<File> {

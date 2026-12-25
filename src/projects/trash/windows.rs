@@ -327,3 +327,36 @@ mod tests {
         assert!(!receipt.path().exists());
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Использует настоящую системную корзину только для уникального синтетического файла; при отказе восстановления элемент может остаться в корзине."]
+fn windows_native_recycle_roundtrip() {
+    use crate::projects::tests::TestArea;
+    let area = TestArea::new();
+    let root = area.dir("root");
+    let repo = area.repo();
+    let project = repo.create("synthetic recycle probe").unwrap();
+    let project = repo.add_root(&project.id(), "game", &root).unwrap();
+    let name = Path::new("msstudio-recycle-fixture.txt");
+    let path = root.join(name);
+    std::fs::write(&path, b"MS Studio synthetic Recycle Bin roundtrip").unwrap();
+    let trash = TrashRepository::default_local().unwrap();
+    let prepared = prepare(&trash, &root, name, &project).unwrap();
+    let receipt = move_file(&trash, &root, name, &prepared, &project)
+        .expect("synthetic recycle failed")
+        .expect("verified receipt");
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(receipt.path()).unwrap(),
+        b"MS Studio synthetic Recycle Bin roundtrip"
+    );
+    receipt
+        .restore(&root, name)
+        .expect("synthetic restore failed; file remains in system Recycle Bin");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"MS Studio synthetic Recycle Bin roundtrip"
+    );
+    assert!(!receipt.path().exists());
+}

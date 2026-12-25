@@ -2,8 +2,10 @@
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::windows::{PinnedDir, rename_file};
 use crate::projects::file_entry::platform::{
-    FileStamp, Identity, Source, SourceStamp, identity, metadata_handle, named, revision,
+    FileStamp, Identity, Source, SourceStamp, actual_name, identity, metadata_handle, named,
+    revision,
 };
+use crate::projects::file_entry::same_name;
 use std::{ffi::OsStr, fs::File, io, path::Path};
 
 #[derive(Debug)]
@@ -11,10 +13,13 @@ pub(in crate::projects) struct MoveStamp {
     pub source: FileStamp,
     destination: Identity,
     destination_guard: File,
+    case_only: bool,
 }
 impl PartialEq for MoveStamp {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.destination == other.destination
+        self.source == other.source
+            && self.destination == other.destination
+            && self.case_only == other.case_only
     }
 }
 impl Eq for MoveStamp {}
@@ -38,9 +43,18 @@ fn open_destination(root: &Path, to: &Path) -> Result<PinnedDir, ProjectError> {
     PinnedDir::open(&root.join(to.parent().ok_or(ProjectError::MoveInvalid)?))
         .map_err(|_| ProjectError::MoveInvalid)
 }
-fn absent(dir: &PinnedDir, name: &OsStr) -> Result<(), ProjectError> {
+fn target_state(source: &Source<'_>, dir: &PinnedDir, name: &OsStr) -> Result<bool, ProjectError> {
     match named(dir, name) {
-        Ok(None) => Ok(()),
+        Ok(None) => Ok(false),
+        Ok(Some(file))
+            if source.name != name
+                && same_name(source.name, name)
+                && identity(dir.handle()).ok() == Some(source.stamp.parent)
+                && revision(&file).ok() == Some(source.stamp.file)
+                && actual_name(&source.file).is_ok_and(|actual| actual == source.name) =>
+        {
+            Ok(true)
+        }
         Ok(Some(_)) => Err(ProjectError::MoveDestinationExists),
         Err(_) => Err(ProjectError::MoveUnavailable),
     }
@@ -56,7 +70,7 @@ pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, 
         return Err(ProjectError::MoveCrossMount);
     }
     let name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
-    absent(&dest, name)?;
+    let case_only = target_state(&source, &dest, name)?;
     if !source.unchanged() {
         return Err(ProjectError::MoveChanged);
     }
@@ -64,6 +78,7 @@ pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, 
         source: source.pin()?,
         destination,
         destination_guard: metadata_handle(dest.path())?,
+        case_only,
     })
 }
 pub(super) fn execute(
@@ -85,12 +100,17 @@ pub(super) fn execute(
     let handle = source
         .mutation_handle()
         .map_err(|_| ProjectError::MoveChanged)?;
-    absent(&dest, name)?;
+    if target_state(&source, &dest, name)? != stamp.case_only {
+        return Err(ProjectError::MoveChanged.into());
+    }
     if !source.unchanged() {
         return Err(ProjectError::MoveChanged.into());
     }
     if let Err(error) = rename_file(&handle, &dest, name, false) {
         if source.unchanged() {
+            if stamp.case_only && actual_name(&handle).is_ok_and(|actual| actual == source.name) {
+                return Err(ProjectError::MoveUnavailable.into());
+            }
             if error.kind() == io::ErrorKind::AlreadyExists
                 || matches!(named(&dest, name), Ok(Some(_)))
             {
@@ -109,7 +129,13 @@ pub(super) fn execute(
             .flatten()
             .and_then(|f| revision(&f).ok())
             != Some(moved)
-        || !matches!(named(&source.parent, source.name), Ok(None))
+        || if stamp.case_only {
+            actual_name(&handle)
+                .ok()
+                .is_none_or(|actual| actual != name)
+        } else {
+            !matches!(named(&source.parent, source.name), Ok(None))
+        }
     {
         return Err(MoveFailure::Uncertain);
     }
@@ -131,6 +157,7 @@ pub(super) fn execute(
         },
         destination: stamp.source.stamp.parent,
         destination_guard,
+        case_only: stamp.case_only,
     })
 }
 #[cfg(test)]
@@ -153,6 +180,36 @@ mod tests {
         execute(&root, to, from, &reverse).unwrap();
         assert_eq!(fs::read(root.join(from)).unwrap(), b"bytes");
         assert!(!root.join(to).exists());
+    }
+    #[test]
+    fn windows_case_only_file_rename_and_undo_verify_spelling() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        fs::write(root.join("lower.txt"), b"safe").unwrap();
+        let from = Path::new("lower.txt");
+        let to = Path::new("Lower.txt");
+        let forward = prepare(&root, from, to).unwrap();
+        let reverse = execute(&root, from, to, &forward).unwrap();
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "Lower.txt"
+        );
+        execute(&root, to, from, &reverse).unwrap();
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "lower.txt"
+        );
+        assert_eq!(fs::read(root.join(from)).unwrap(), b"safe");
     }
     #[test]
     fn windows_move_rejects_late_collision_and_hardlink() {
