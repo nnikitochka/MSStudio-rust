@@ -17,7 +17,9 @@ pub(crate) use crate::workspace::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove,
 };
 pub(crate) use editing::EditExit;
-pub(crate) use logs::{LogOperation, LogRequest, LogResult, LogViewerModel, LogsModel};
+pub(crate) use logs::{
+    LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
+};
 use msstudio::{
     config_search::SearchWorker,
     projects::ServerRootId,
@@ -166,7 +168,7 @@ pub(crate) enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     OpenRunSettings(ServerRootId),
-    RefreshLogs,
+    SearchLogs,
     SelectLog(u64, usize),
     OpenLog(u64, usize),
     ActivateLog(u64),
@@ -818,7 +820,7 @@ impl Presentation {
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
-            Action::RefreshLogs => return self.refresh_logs(),
+            Action::SearchLogs => return self.refresh_logs_search(),
             Action::SelectLog(generation, row) => return self.select_log(generation, row, false),
             Action::OpenLog(generation, row) => return self.select_log(generation, row, true),
             Action::ActivateLog(id) => self.activate_log(id),

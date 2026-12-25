@@ -51,6 +51,7 @@ impl Studio {
         model: &EditorModel,
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
+        find::retain_log_viewer(ui.ctx(), model.log.as_ref().map(|log| log.id));
         if model.log.as_ref().is_none_or(|log| !log.active) {
             super::logs::clear_viewer_cache(ui.ctx());
         }

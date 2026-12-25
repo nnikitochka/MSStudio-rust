@@ -519,6 +519,12 @@ impl Studio {
         if self.presentation.sync_logs() {
             context.request_repaint();
         }
+        let watch_scope = self.presentation.logs_watch_scope();
+        if let Some(event) = self.project_io.poll_log_watch(context, watch_scope)
+            && self.presentation.logs_watch_event(event)
+        {
+            context.request_repaint();
+        }
         if let Some((serial, result)) = self.project_io.take_log_completed()
             && self.presentation.complete_log(serial, result)
         {
@@ -528,6 +534,9 @@ impl Studio {
             && let Some(request) = self.presentation.take_log_request()
         {
             self.project_io.submit_log(context, request);
+        }
+        if let Some(delay) = self.presentation.logs_search_deadline() {
+            context.request_repaint_after(delay);
         }
     }
 
@@ -860,7 +869,8 @@ impl Studio {
             self.apply_actions(ui.ctx(), actions);
             return;
         }
-        let update = self.draw_workbench(ui, &layout, &model, &mut actions);
+        let mut log_queries = Vec::new();
+        let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut log_queries);
         let has_other_tabs = model.editor.tabs.len() > 1;
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
@@ -977,6 +987,13 @@ impl Studio {
                 _ => {}
             }
         }
+        if !project::drag::captured(ui.ctx()) {
+            for edit in log_queries {
+                if self.presentation.edit_log_query(edit) {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         self.apply_actions(ui.ctx(), actions);
     }
 
@@ -1032,7 +1049,7 @@ impl Studio {
     fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {
         ui.scope_builder(UiBuilder::new().disabled(), |ui| {
             ui.set_opacity(1.);
-            let _ = self.draw_workbench(ui, layout, model, &mut Vec::new());
+            let _ = self.draw_workbench(ui, layout, model, &mut Vec::new(), &mut Vec::new());
         });
     }
 
@@ -1042,6 +1059,7 @@ impl Studio {
         layout: &WorkbenchLayout,
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
+        log_queries: &mut Vec<crate::presentation::LogQueryEdit>,
     ) -> Option<editor::DocumentUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
         self.rails(
@@ -1060,7 +1078,7 @@ impl Studio {
             project::drag::cancel(ui.ctx());
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
-            self.logs_panel(ui, rect, panel, actions);
+            self.logs_panel(ui, rect, panel, actions, log_queries);
         }
         let update = if project::drag::captured(ui.ctx()) {
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
