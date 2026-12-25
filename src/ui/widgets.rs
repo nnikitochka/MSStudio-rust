@@ -96,6 +96,26 @@ pub(super) fn island(ui: &Ui, rect: Rect, palette: &Palette) {
         .rect_filled(rect, metrics::ISLAND_RADIUS, color(palette.island));
 }
 
+// Последний целый физический пиксель внутри шапки: не меняет ни её
+// высоту, ни положение содержимого и не рисуется поверх зазора островов.
+fn header_divider_rect(header: Rect, ppp: f32) -> Rect {
+    let left = (header.left() * ppp).ceil();
+    let right = (header.right() * ppp).floor();
+    let bottom = (header.bottom() * ppp).floor();
+    Rect::from_min_max(
+        Pos2::new(left / ppp, (bottom - 1.) / ppp),
+        Pos2::new(right / ppp, bottom / ppp),
+    )
+}
+
+pub(super) fn header_divider(ui: &Ui, header: Rect, palette: &Palette) {
+    let line = header_divider_rect(header, ui.pixels_per_point());
+    if line.is_positive() && line.top() >= header.top() {
+        ui.painter()
+            .rect_filled(line, 0., color(palette.header_divider));
+    }
+}
+
 pub(super) fn section(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, layout: Layout) -> Ui {
     let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
     child.set_clip_rect(ui.clip_rect().intersect(rect));
@@ -325,5 +345,31 @@ mod tests {
                 );
             })
             .drop_without_applying_deltas();
+    }
+}
+
+#[cfg(test)]
+mod header_divider_tests {
+    use super::*;
+
+    #[test]
+    fn header_divider_is_one_physical_pixel_inside_each_island() {
+        let header = Rect::from_min_max(Pos2::new(43., 43.), Pos2::new(310.25, 84.));
+        let editor = header.translate(egui::vec2(header.width() + metrics::ISLAND_GAP, 0.));
+        for ppp in [1., 1.25, 1.5, 2.] {
+            let project_line = header_divider_rect(header, ppp);
+            let editor_line = header_divider_rect(editor, ppp);
+            for (bounds, line) in [(header, project_line), (editor, editor_line)] {
+                assert!(bounds.contains_rect(line));
+                assert!((line.height() * ppp - 1.).abs() < 0.0001);
+                assert!(bounds.bottom() - line.bottom() < 1. / ppp);
+                for coordinate in [line.left(), line.right(), line.top(), line.bottom()] {
+                    let px = coordinate * ppp;
+                    assert!((px - px.round()).abs() < 0.0001);
+                }
+            }
+            assert_eq!(project_line.bottom(), editor_line.bottom());
+            assert!(project_line.right() < editor_line.left());
+        }
     }
 }

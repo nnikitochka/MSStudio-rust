@@ -15,7 +15,7 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     scroll::IslandScrollArea,
-    widgets::{color, control_action, interactive, text},
+    widgets::{color, control_action, header_divider, interactive, text},
 };
 
 pub(super) mod clipboard;
@@ -201,6 +201,7 @@ impl Studio {
             self.palette,
             metrics::TREE_ICON_SIZE,
         ));
+        header_divider(ui, header.intersect(rect), self.palette);
         // Insets относятся к самому дереву, а не к острову или viewport.
         let body = rect.with_min_y(header.bottom());
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной

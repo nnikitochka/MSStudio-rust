@@ -5,6 +5,7 @@ pub(crate) struct Palette {
     pub island: u32,
     pub alternate: u32,
     pub outline: u32,
+    pub header_divider: u32,
     pub primary: u32,
     pub muted: u32,
     pub secondary: u32,
@@ -97,6 +98,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     island: 0x191a1c,
     alternate: 0x212326,
     outline: 0x33353b,
+    // ManyIslandsDark: ToolWindow.Header.borderColor и EditorTabs.underTabsBorderColor.
+    header_divider: 0x26282c,
     primary: 0xd1d3d9,
     muted: 0x9fa2a8,
     secondary: 0x73767c,
