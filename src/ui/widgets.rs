@@ -43,9 +43,9 @@ fn font_definitions() -> egui::FontDefinitions {
         let data = egui::FontData::from_static(bytes);
         #[cfg(windows)]
         let data = data.tweak(egui::epaint::text::FontTweak {
-            // При 100% DPI сохраняем исходные начертания и advances, но
-            // привязываем контуры к пиксельной сетке. Один atlas-вариант
-            // на glyph вместо четырёх дробных горизонтальных смещений.
+            // При 13 px инструкции Inter опускают верх «т» на пиксель
+            // относительно «н» и «п». У Mono сохраняем привязку к сетке.
+            hinting: Some(!name.starts_with("inter-reference")),
             hinting_target: egui::epaint::text::HintingTarget::Smooth(
                 egui::epaint::text::SmoothHinting {
                     preserve_linear_metrics: false,
@@ -95,6 +95,13 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
         widget.bg_stroke.color = color(palette.outline);
         widget.fg_stroke.color = color(palette.icon);
         widget.corner_radius = metrics::CONTROL_RADIUS.into();
+    }
+    #[cfg(windows)]
+    {
+        // На тёмном фоне стандартная кривая egui усиливает полупрозрачные
+        // края штрихов (50% покрытия превращается в 75% непрозрачности).
+        visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.8);
     }
     context.set_visuals(visuals);
     context.global_style_mut(|style| {
@@ -328,6 +335,41 @@ mod tests {
                                 "{operator}"
                             );
                         }
+                    }
+                });
+            })
+            .drop_without_applying_deltas();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inter_lowercase_stems_align_at_native_dpi() {
+        let context = egui::Context::default();
+        configure_theme(&context, &crate::theme::ISLAND_DARK);
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                ui.ctx().fonts_mut(|fonts| {
+                    let row = fonts.layout_no_wrap(
+                        "тнпш".into(),
+                        FontId::proportional(13.),
+                        Color32::WHITE,
+                    );
+                    let atlas = fonts.image();
+                    for glyph in &row.rows[0].glyphs {
+                        let uv = glyph.uv_rect;
+                        let mut ink = (uv.min[1]..uv.max[1]).filter(|&y| {
+                            (uv.min[0]..uv.max[0])
+                                .any(|x| atlas[(x as usize, y as usize)].a() >= 128)
+                        });
+                        let top = ink.next().unwrap();
+                        let bottom = ink.next_back().unwrap();
+                        let baseline = uv.min[1] as i32 - uv.offset.y as i32;
+                        assert_eq!(
+                            (top as i32 - baseline, bottom as i32 - baseline),
+                            (-7, -1),
+                            "{}",
+                            glyph.chr
+                        );
                     }
                 });
             })
