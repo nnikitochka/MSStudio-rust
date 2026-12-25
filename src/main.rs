@@ -87,6 +87,13 @@ fn main() -> eframe::Result {
         localization.text(Key::WindowTitle),
         options,
         Box::new(|context| {
+            #[cfg(windows)]
+            if let Some(window) = context.winit_window() {
+                use egui_winit::winit::platform::windows::WindowExtWindows;
+                // Тень окна без рамки сдвигает клиентскую область winit на 1 px.
+                // DXGI растягивает кадр по вертикали, размывая текст и линии.
+                window.set_undecorated_shadow(false);
+            }
             #[cfg(target_os = "linux")]
             graphics.mark_app_started();
             if diagnostics && let Some(render_state) = &context.wgpu_render_state {
