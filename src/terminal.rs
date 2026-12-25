@@ -10,7 +10,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use crate::projects::{ProjectError, ProjectId, ProjectRepository, RootBinding};
+use crate::projects::{ProjectError, ProjectId, ProjectRepository, RootBinding, ServerLaunch};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
@@ -20,6 +20,8 @@ use alacritty_terminal::{
     term::{Config, Osc52, TermMode, viewport_to_point},
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod java;
 mod screen;
 mod tabs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -73,10 +75,18 @@ pub enum Directory {
     Unavailable,
 }
 
+/// Процесс задаётся типом, а не инструкцией, напечатанной в оболочке.
+pub enum Program {
+    Shell(Directory),
+    Server(ServerLaunch),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     Directory,
     Shell,
+    Java,
+    ServerJar,
     Pty,
     Platform,
     Worker,
@@ -90,13 +100,20 @@ pub enum Status {
         shell: Arc<str>,
         directory: Arc<PathBuf>,
     },
+    Stopping,
     Closing,
     Exited(Option<i32>),
     Failed(Failure),
 }
 impl Status {
     pub fn live(&self) -> bool {
-        matches!(self, Self::Starting | Self::Running { .. } | Self::Closing)
+        matches!(
+            self,
+            Self::Starting | Self::Running { .. } | Self::Stopping | Self::Closing
+        )
+    }
+    pub fn accepts_input(&self) -> bool {
+        matches!(self, Self::Running { .. } | Self::Stopping)
     }
 }
 
@@ -247,6 +264,7 @@ struct Queue {
     bytes: usize,
     resize: Option<Size>,
     stop: bool,
+    terminate: bool,
 }
 impl Queue {
     fn push(&mut self, input: Input) -> bool {
@@ -282,6 +300,7 @@ struct Mailbox {
     visible: AtomicBool,
     dirty: AtomicBool,
     overflow: AtomicBool,
+    output_unavailable: AtomicBool,
     view_pending: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -352,6 +371,7 @@ impl Shared {
             visible: AtomicBool::new(true),
             dirty: AtomicBool::new(true),
             overflow: AtomicBool::new(false),
+            output_unavailable: AtomicBool::new(false),
             view_pending: AtomicBool::new(false),
             wake: Box::new(wake),
         });
@@ -377,7 +397,7 @@ pub struct Session {
 }
 impl Session {
     pub fn start(
-        directory: Directory,
+        program: Program,
         repository: Result<ProjectRepository, ProjectError>,
         size: Size,
         palette: TerminalPalette,
@@ -386,7 +406,7 @@ impl Session {
         let shared = Shared::new(size, palette, wake);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let (signal, worker) = match unix::start(shared.clone(), directory, repository) {
+            let (signal, worker) = match unix::start(shared.clone(), program, repository) {
                 Ok((signal, worker)) => (Some(signal), Some(worker)),
                 Err(_) => {
                     shared.mail.status(Status::Failed(Failure::Worker));
@@ -401,7 +421,7 @@ impl Session {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (directory, repository);
+            let _ = (program, repository);
             shared.mail.status(Status::Failed(Failure::Platform));
             Self {
                 shared,
@@ -427,7 +447,7 @@ impl Session {
         }
     }
     pub fn input(&self, input: Input) -> bool {
-        if !matches!(self.status(), Status::Running { .. }) {
+        if !self.status().accepts_input() {
             return false;
         }
         let accepted = self.shared.mail.queue.lock().unwrap().push(input);
@@ -438,6 +458,12 @@ impl Session {
             self.shared.mail.changed();
         }
         accepted
+    }
+    pub fn take_output_unavailable(&self) -> bool {
+        self.shared
+            .mail
+            .output_unavailable
+            .swap(false, Ordering::AcqRel)
     }
     pub fn take_overflow(&self) -> bool {
         self.shared.mail.overflow.swap(false, Ordering::AcqRel)
@@ -511,6 +537,21 @@ impl Session {
             _ => SelectionText::Empty,
         }
     }
+    /// Просит принадлежащий нам дочерний процесс завершиться штатно,
+    /// не закрывает PTY и не подменяет текст, уже набранный в консоли.
+    pub fn terminate(&self) -> bool {
+        let mut status = self.shared.mail.status.lock().unwrap();
+        if !matches!(*status, Status::Running { .. }) {
+            return false;
+        }
+        *status = Status::Stopping;
+        drop(status);
+        self.shared.mail.queue.lock().unwrap().terminate = true;
+        (self.shared.mail.wake)();
+        self.notify();
+        true
+    }
+
     pub fn stop(&self) {
         let mut status = self.shared.mail.status.lock().unwrap();
         if status.live() && *status != Status::Closing {

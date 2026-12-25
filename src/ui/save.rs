@@ -27,6 +27,20 @@ impl Studio {
         {
             return true;
         }
+        if action == Action::Window(WindowAction::Close)
+            && let Some(server) = self.terminal.live_server_tab()
+        {
+            // До завершения Java нельзя использовать обычное закрытие PTY,
+            // которое может принудительно оборвать долгий shutdown.
+            let effect = self
+                .presentation
+                .dispatch(Action::ShowServerConsole(server));
+            self.apply_effect(context, effect);
+            self.presentation
+                .session_notice(Key::TerminalStopBeforeWindowClose);
+            context.request_repaint();
+            return true;
+        }
         if action == Action::Window(WindowAction::Close) && self.terminal.requires_window_close() {
             self.terminal
                 .confirm_close(super::terminal::Close::Window, context);

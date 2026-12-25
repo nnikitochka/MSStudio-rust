@@ -968,6 +968,37 @@ mod tests {
         assert_eq!(&*active.document.text, source);
     }
     #[test]
+    fn double_click_beyond_preview_selects_visible_tail_not_hidden_markers() {
+        let ctx = Context::default();
+        let _studio = crate::ui::Studio::demo(
+            &ctx,
+            crate::localization::Localization::russian(),
+            false,
+            false,
+            false,
+        );
+        let (mut workspace, mut document) =
+            super::super::test_fixture::editor("**word**\nnext", "readme.md", true);
+        super::super::test_fixture::select(&mut workspace, &mut document, Selection::caret(10));
+        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let line = View::new(&document, 400., true).layout(
+                ui.painter(),
+                &document.document,
+                0,
+                &ISLAND_DARK.editor,
+            );
+            assert_eq!(line.galley.text(), "word");
+            assert_eq!(
+                line.glyph_byte(
+                    pos2(line.galley.size().x + 20., line.galley.size().y * 0.5),
+                    eframe::egui::Pos2::ZERO
+                ),
+                Some(5)
+            );
+        });
+        out.drop_without_applying_deltas();
+    }
+    #[test]
     fn hidden_and_generated_boundaries_are_source_utf8() {
         let text = "# **Привет**";
         let mut map = SourceMap::new(text, 9);

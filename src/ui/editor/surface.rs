@@ -171,6 +171,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
         | Action::OpenMaterials(_)
+        | Action::RunServer(_)
+        | Action::ShowServerConsole(_)
         | Action::ManageProjects
         | Action::OpenSearch
         | Action::ToggleMenu
@@ -205,6 +207,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
+        | Action::StopServer(_)
         | Action::ResizePanel(..)
         | Action::FocusEditor
         | Action::SetTreeScroll(..)

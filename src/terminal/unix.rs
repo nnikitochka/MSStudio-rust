@@ -24,7 +24,7 @@ use std::{
 
 pub(super) fn start(
     shared: Arc<Shared>,
-    directory: Directory,
+    program: Program,
     repository: Result<ProjectRepository, ProjectError>,
 ) -> io::Result<(UnixStream, JoinHandle<()>)> {
     let (wake, reader) = UnixStream::pair()?;
@@ -34,7 +34,7 @@ pub(super) fn start(
         .name("msstudio-terminal-pty".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&shared, reader, directory, repository)
+                run(&shared, reader, program, repository)
             }));
             let status = match result {
                 Ok(Ok(code)) => Status::Exited(code),
@@ -84,7 +84,7 @@ fn account() -> Option<(PathBuf, PathBuf)> {
         Some((path(record.pw_shell)?, path(record.pw_dir)?))
     }
 }
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     path.is_absolute()
         && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
@@ -149,6 +149,11 @@ struct Pty {
 impl Pty {
     fn master(&mut self) -> &mut File {
         self.master.as_mut().expect("live master")
+    }
+    fn terminate(&self) -> bool {
+        // PID не переиспользуется до reap; шлём только своему Java child.
+        let pid = self.child.id() as libc::pid_t;
+        !self.reaped && pid > 1 && unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
     }
     fn wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
@@ -272,28 +277,78 @@ fn launch(mut command: Command, cwd: OwnedFd, size: Size) -> io::Result<Pty> {
 fn run(
     shared: &Shared,
     control: UnixStream,
-    directory: Directory,
+    program: Program,
     repository: Result<ProjectRepository, ProjectError>,
 ) -> Result<Option<i32>, Failure> {
-    let (cwd, path) = cwd(directory, repository)?;
-    let shell = shell()?;
-    let mut command = Command::new(&shell);
-    // stdin/stdout/stderr are attached to a real controlling terminal, so
-    // the shell runs its normal interactive startup/config; no injected command.
-    command.env("SHELL", &shell);
-    run_command(shared, control, command, cwd, path)
+    match program {
+        Program::Shell(directory) => {
+            let (cwd, path) = cwd(directory, repository)?;
+            let shell = shell()?;
+            let mut command = Command::new(&shell);
+            // Обычная интерактивная оболочка без внедрённых команд.
+            command.env("SHELL", &shell);
+            run_command(shared, control, command, cwd, path, false, spawn_pty)
+        }
+        Program::Server(target) => {
+            let repository = repository.map_err(|_| Failure::Directory)?;
+            let (cwd, path) = cwd(
+                Directory::Assembly {
+                    project: target.project(),
+                    binding: target.binding().clone(),
+                },
+                Ok(repository.clone()),
+            )?;
+            let (command, version) = super::java::command(&target, &cwd, &path)?;
+            run_command(
+                shared,
+                control,
+                command,
+                cwd,
+                path,
+                true,
+                |command, cwd, size| {
+                    // Проверка ZIP не удерживает каталог. При коротком spawn
+                    // снова проверяем сохранённую привязку и закреплённый inode.
+                    repository
+                        .with_project(&target.project(), |project| {
+                            use rustix::fs::fstat;
+                            project.check_binding(target.binding())?;
+                            let current = open_registered_root(target.binding().path())?;
+                            let a = fstat(&current).map_err(io::Error::from)?;
+                            let b = fstat(&cwd).map_err(io::Error::from)?;
+                            Ok(if a.st_dev != b.st_dev || a.st_ino != b.st_ino {
+                                Err(Failure::Directory)
+                            } else if !super::java::same_jar(&cwd, &target, &version) {
+                                Err(Failure::ServerJar)
+                            } else {
+                                spawn_pty(command, cwd, size)
+                            })
+                        })
+                        .map_err(|_| Failure::Directory)?
+                },
+            )
+        }
+    }
 }
+
+fn spawn_pty(command: Command, cwd: OwnedFd, size: Size) -> Result<Pty, Failure> {
+    launch(command, cwd, size).map_err(|_| Failure::Pty)
+}
+
 fn run_command(
     shared: &Shared,
     mut control: UnixStream,
     command: Command,
     cwd: OwnedFd,
     path: PathBuf,
+    server: bool,
+    spawn: impl FnOnce(Command, OwnedFd, Size) -> Result<Pty, Failure>,
 ) -> Result<Option<i32>, Failure> {
     if shared.mail.queue.lock().unwrap().stop {
         return Ok(None);
     }
     let label: Arc<str> = command.get_program().to_string_lossy().into_owned().into();
+    let path = Arc::new(path);
     let size = *shared.mail.size.lock().unwrap();
     let (sig_write, mut sig_read) = UnixStream::pair().map_err(|_| Failure::Pty)?;
     sig_read.set_nonblocking(true).map_err(|_| Failure::Pty)?;
@@ -302,13 +357,13 @@ fn run_command(
         signal_hook::low_level::pipe::register(libc::SIGCHLD, sig_write)
             .map_err(|_| Failure::Pty)?,
     );
-    let mut pty = launch(command, cwd, size).map_err(|_| Failure::Pty)?;
+    let mut pty = spawn(command, cwd, size)?;
     {
         let mut status = shared.mail.status.lock().unwrap();
         if *status == Status::Starting {
             *status = Status::Running {
-                shell: label,
-                directory: Arc::new(path),
+                shell: label.clone(),
+                directory: path.clone(),
             };
         }
     }
@@ -319,21 +374,53 @@ fn run_command(
     let mut history_reserve = HistoryReserve::default();
     let mut pending = Vec::new();
     let mut written = 0;
+    let mut tty_open = true;
+    let mut render_output = true;
     loop {
-        let (stop, resize, view) = {
+        let (stop, terminate, resize, view) = {
             let mut q = shared.mail.queue.lock().unwrap();
-            (q.stop, q.resize.take(), std::mem::take(&mut q.view))
+            (
+                q.stop,
+                std::mem::take(&mut q.terminate),
+                q.resize.take(),
+                std::mem::take(&mut q.view),
+            )
         };
         if stop {
             pty.shutdown();
             return Ok(None);
         }
-        if let Some(size) = resize {
-            pty.resize(size).map_err(|_| Failure::Pty)?;
-            *shared.mail.size.lock().unwrap() = size;
-            shared.term.lock().unwrap().resize(size);
-            history_reserve.resized();
-            shared.mail.changed();
+        if terminate && !pty.terminate() {
+            // Выход мог совпасть с запросом. Обычный SIGCHLD всё равно
+            // установит Exited; при отказе не закрываем процесс насильно.
+            let mut status = shared.mail.status.lock().unwrap();
+            if *status == Status::Stopping {
+                *status = Status::Running {
+                    shell: label.clone(),
+                    directory: path.clone(),
+                };
+            }
+            drop(status);
+            (shared.mail.wake)();
+        }
+        if let Some(size) = resize
+            && tty_open
+        {
+            if pty.resize(size).is_err() {
+                if !server {
+                    return Err(Failure::Pty);
+                }
+                shared
+                    .mail
+                    .output_unavailable
+                    .store(true, Ordering::Release);
+                (shared.mail.wake)();
+            } else {
+                *shared.mail.size.lock().unwrap() = size;
+                shared.term.lock().unwrap().resize(size);
+                history_reserve.resized();
+                shared.mail.changed();
+            }
         }
         if !view.is_empty() {
             let mut term = shared.term.lock().unwrap();
@@ -348,7 +435,11 @@ fn run_command(
             drop(queue);
             shared.mail.changed();
         }
-        if written == pending.len() {
+        if !tty_open {
+            let mut queue = shared.mail.queue.lock().unwrap();
+            queue.input.clear();
+            queue.bytes = 0;
+        } else if written == pending.len() {
             pending.clear();
             written = 0;
             while pending.is_empty() {
@@ -364,7 +455,11 @@ fn run_command(
         // SIGCHLD wakes reaping even if a descendant still holds the slave fd.
         let mut fds = [
             libc::pollfd {
-                fd: pty.master().as_raw_fd(),
+                fd: if tty_open {
+                    pty.master().as_raw_fd()
+                } else {
+                    -1
+                },
                 events: libc::POLLIN
                     | if written < pending.len() {
                         libc::POLLOUT
@@ -415,13 +510,27 @@ fn run_command(
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match pty.master().read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    parse(
-                        shared,
-                        &mut parser,
-                        &mut ingress,
-                        &mut history_reserve,
-                        &buffer[..n],
-                    )?;
+                    if render_output
+                        && let Err(failure) = parse(
+                            shared,
+                            &mut parser,
+                            &mut ingress,
+                            &mut history_reserve,
+                            &buffer[..n],
+                        )
+                    {
+                        if !server {
+                            return Err(failure);
+                        }
+                        // Не останавливаем JVM из-за неподходящего вывода.
+                        // Освобождаем kernel PTY drain без передачи в эмулятор.
+                        render_output = false;
+                        shared
+                            .mail
+                            .output_unavailable
+                            .store(true, Ordering::Release);
+                        (shared.mail.wake)();
+                    }
                 }
                 Ok(_) => hung_up = true,
                 Err(e)
@@ -430,13 +539,14 @@ fn run_command(
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => hung_up = true,
+                Err(_) if server => hung_up = true,
                 Err(_) => return Err(Failure::Pty),
             }
         }
         if let Some(status) = pty.wait().map_err(|_| Failure::Pty)? {
             // Preserve the tail already buffered by the kernel without waiting
             // on a descendant keeping the slave open after the shell exits.
-            for _ in 0..64 {
+            for _ in (0..64).take_while(|_| render_output && tty_open) {
                 match pty.master().read(&mut buffer) {
                     Ok(n) if n > 0 => parse(
                         shared,
@@ -453,6 +563,18 @@ fn run_command(
             return Ok(status.code());
         }
         if hung_up {
+            if server {
+                // Последний slave может исчезнуть до окончания Java
+                // shutdown hooks. Ждём SIGCHLD или управляющий запрос,
+                // не опрашивая POLLHUP и не убивая сервер по таймауту.
+                tty_open = false;
+                shared
+                    .mail
+                    .output_unavailable
+                    .store(true, Ordering::Release);
+                (shared.mail.wake)();
+                continue;
+            }
             // Master reports EIO before SIGCHLD when the last slave closes.
             // Briefly await the owned direct child to preserve its real exit code.
             let deadline = Instant::now() + Duration::from_millis(150);
@@ -474,6 +596,14 @@ fn run_command(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
+                Err(_) if server => {
+                    tty_open = false;
+                    shared
+                        .mail
+                        .output_unavailable
+                        .store(true, Ordering::Release);
+                    (shared.mail.wake)();
+                }
                 Err(_) => return Err(Failure::Pty),
             }
         }
@@ -586,7 +716,16 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.env_clear().env("PATH","/usr/bin:/bin").env("HOME",&path).args(["-c","test -t 0 && test -t 1 || exit 4; test \"$(pwd)\" = \"$HOME\" || exit 5; test \"$(stty size)\" = '10 80' || exit 6; i=0; while [ $i -lt 1600 ]; do printf '%064d\\n' $i; i=$((i+1)); done; printf 'FINAL_TAIL_987\\n'"]);
         assert_eq!(
-            run_command(&shared, reader, command, cwd, path.clone()).unwrap(),
+            run_command(
+                &shared,
+                reader,
+                command,
+                cwd,
+                path.clone(),
+                false,
+                spawn_pty
+            )
+            .unwrap(),
             Some(0)
         );
         let term = shared.term.lock().unwrap();
@@ -596,6 +735,91 @@ mod tests {
         assert!(term.grid().history_size() <= HISTORY);
         drop(term);
         fs::remove_dir(path).unwrap();
+    }
+    #[test]
+    fn server_stop_waits_for_child_after_pseudoterminal_eof() {
+        let path = synthetic_dir();
+        let cwd = open_registered_root(&fs::canonicalize(&path).unwrap()).unwrap();
+        let shared = Shared::new(
+            Size::default(),
+            TerminalPalette::from_rgb(0xffffff, 0, 0x2a4371, 0xffffff),
+            || {},
+        );
+        let (wake, reader) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "-c",
+            "trap 'exec </dev/null >/dev/null 2>&1; sleep 0.75; echo saved > shutdown; exit 0' TERM; \
+             echo ready > startup; while IFS= read -r line; do printf %s \"$line\" > console_input; done",
+        ]);
+        let worker_shared = shared.clone();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let code = run_command(
+                &worker_shared,
+                reader,
+                command,
+                cwd,
+                worker_path,
+                true,
+                spawn_pty,
+            )
+            .unwrap();
+            worker_shared.mail.status(Status::Exited(code));
+        });
+        let mut session = Session {
+            shared,
+            signal: Some(wake),
+            worker: Some(worker),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.join("startup").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.join("startup").is_file());
+        assert!(session.input(Input::Bytes(b"unfinished".to_vec())));
+        let echo_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = session.screen(true);
+            if frame.is_some_and(|frame| {
+                frame
+                    .cells
+                    .iter()
+                    .map(|cell| cell.character)
+                    .collect::<String>()
+                    .contains("unfinished")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < echo_deadline,
+                "PTY never echoed unfinished input"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.terminate());
+        assert!(!session.terminate());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !session.worker_done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            session.worker_done(),
+            "worker did not reap the server child"
+        );
+        assert!(session.finished());
+        assert_eq!(session.status(), Status::Exited(Some(0)));
+        assert_eq!(
+            fs::read_to_string(path.join("shutdown")).unwrap(),
+            "saved\n"
+        );
+        assert!(
+            !path.join("console_input").exists(),
+            "Stop must not submit console text"
+        );
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn osc_guard_counts_split_sequences_and_refuses_large_payload() {

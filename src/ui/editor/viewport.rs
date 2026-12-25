@@ -362,14 +362,40 @@ impl VisualLine {
         {
             return None;
         }
-        let cursor = self.galley.cursor_from_pos(pointer - origin);
-        let idx = cursor.index.0;
-        let edge = self.galley.pos_from_cursor(cursor);
-        map.glyph_at(if pointer.x < origin.x + edge.left() {
-            idx.saturating_sub(1)
-        } else {
-            idx
-        })
+        let local = pointer - origin;
+        let mut offset = 0;
+        for (row_index, row) in self.galley.rows.iter().enumerate() {
+            if row.min_y() <= local.y && local.y < row.max_y() {
+                let found = row.glyphs.iter().enumerate().find(|(_, glyph)| {
+                    let left = row.pos.x + glyph.pos.x;
+                    left <= local.x && local.x < left + glyph.advance_width
+                });
+                let index = if let Some((index, _)) = found {
+                    index
+                } else if self.table.is_none()
+                    && row_index + 1 == self.galley.rows.len()
+                    && local.x >= row.pos.x + row.size.x
+                {
+                    // Same end-of-line selection as the raw editor, but
+                    // only actual visible text, never a hidden closer.
+                    row.glyphs.iter().rposition(|g| !g.chr.is_whitespace())?
+                } else {
+                    return None;
+                };
+                let byte = map.glyph_at(offset + index)?;
+                if self
+                    .table
+                    .as_ref()
+                    .and_then(|t| t.cell_range(local.x))
+                    .is_some_and(|cell| !cell.contains(&byte))
+                {
+                    return None;
+                }
+                return Some(byte);
+            }
+            offset += row.char_count_excluding_newline().0;
+        }
+        None
     }
 
     /// Range rectangles in each shaped row. Used by find and selection so

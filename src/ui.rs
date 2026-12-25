@@ -25,6 +25,7 @@ mod projects;
 mod save;
 mod scroll;
 mod search;
+mod server_run;
 mod switcher;
 mod terminal;
 mod tool_windows;
@@ -363,6 +364,26 @@ impl Studio {
                 self.project_io.submit_external(context, request);
                 context.request_repaint();
             }
+            Effect::StartServer(target) => {
+                if !cfg!(test)
+                    && !self.smoke
+                    && !self.empty_window
+                    && self.terminal.start_server(
+                        context,
+                        *target,
+                        self.project_io.repository(),
+                        self.palette,
+                    )
+                {
+                    self.activate_server_console(context);
+                }
+            }
+            Effect::StopServer(id) => self.terminal.stop_server(id),
+            Effect::ShowServerConsole(id) => {
+                if self.terminal.select_tab(context, id) {
+                    self.activate_server_console(context);
+                }
+            }
         }
     }
 
@@ -395,6 +416,17 @@ impl Studio {
                 self.start_terminal(context);
             }
         }
+        self.terminal.visible(self.presentation.terminal_visible());
+    }
+
+    fn activate_server_console(&mut self, context: &Context) {
+        let action = if self.presentation.terminal_visible() {
+            Action::FocusPanel(PanelId::Terminal)
+        } else {
+            Action::ActivatePanel(PanelId::Terminal)
+        };
+        let effect = self.presentation.dispatch(action);
+        self.apply_effect(context, effect);
         self.terminal.visible(self.presentation.terminal_visible());
     }
 
@@ -1655,6 +1687,21 @@ mod tests {
         );
         assert!(studio.presentation.model().project.is_some());
         assert!(studio.presentation.model().terminal.is_some());
+    }
+
+    #[test]
+    fn opening_server_console_twice_does_not_hide_the_terminal() {
+        let context = Context::default();
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        for _ in 0..2 {
+            studio.activate_server_console(&context);
+            assert!(studio.presentation.terminal_visible());
+            assert!(studio.presentation.terminal_focus());
+            assert!(
+                !studio.terminal.has_session(),
+                "focus alone must not start a child"
+            );
+        }
     }
 
     #[test]

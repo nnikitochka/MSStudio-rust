@@ -10,10 +10,10 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
 };
 use msstudio::{
-    projects::{ProjectError, ProjectRepository},
+    projects::{ProjectError, ProjectRepository, RootBinding, ServerLaunch},
     terminal::{
-        CellPosition, Directory, Failure, Flags, Input, Mode, RGB, Screen, Session, Sessions,
-        Shape, Size, Status, Tab, TabId,
+        CellPosition, Directory, Failure, Flags, Input, Mode, Program, RGB, Screen, Session,
+        Sessions, Shape, Size, Status, Tab, TabId,
     },
 };
 use raw_window_handle::RawDisplayHandle;
@@ -22,7 +22,9 @@ use std::{
     time::Duration,
 };
 mod input;
+mod servers;
 mod tabs;
+pub(super) use servers::RunSlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Request {
@@ -47,6 +49,7 @@ pub(super) enum Poll {
 
 struct TerminalTab {
     session: Session,
+    server: Option<ServerLaunch>,
     notice: Cell<Option<Key>>,
 }
 
@@ -115,7 +118,7 @@ impl Pane {
 
     fn active_running(&self) -> bool {
         self.session()
-            .is_some_and(|session| matches!(session.status(), Status::Running { .. }))
+            .is_some_and(|session| session.status().accepts_input())
     }
 
     fn active_live(&self) -> bool {
@@ -174,10 +177,27 @@ impl Pane {
         repository: Result<ProjectRepository, ProjectError>,
         palette: &Palette,
     ) -> bool {
+        self.start_program(
+            context,
+            Program::Shell(directory),
+            repository,
+            palette,
+            None,
+        )
+    }
+
+    fn start_program(
+        &mut self,
+        context: &Context,
+        program: Program,
+        repository: Result<ProjectRepository, ProjectError>,
+        palette: &Palette,
+        replace: Option<TabId>,
+    ) -> bool {
         if self.closing_window || self.confirm.is_some() {
             return false;
         }
-        if !self.sessions.can_open() {
+        if replace.is_none() && !self.sessions.can_open() {
             self.set_notice(Key::TerminalSessionLimit);
             context.request_repaint();
             return false;
@@ -186,12 +206,20 @@ impl Pane {
         let wake = context.clone();
         let size = self.size.get();
         let colors = palette.terminal;
-        let created = self.sessions.open(|| TerminalTab {
-            session: Session::start(directory, repository, size, colors, move || {
+        let create = || TerminalTab {
+            server: match &program {
+                Program::Server(target) => Some(target.clone()),
+                Program::Shell(_) => None,
+            },
+            session: Session::start(program, repository, size, colors, move || {
                 wake.request_repaint()
             }),
             notice: Cell::new(None),
-        });
+        };
+        let created = match replace {
+            Some(id) => self.sessions.replace(id, create),
+            None => self.sessions.open(create),
+        };
         self.notice.set(None);
         self.visible(true);
         context.request_repaint();
@@ -241,7 +269,14 @@ impl Pane {
             if tab.session.take_overflow() {
                 tab.notice.set(Some(Key::TerminalInputLimit));
             }
-            tab.session.finished()
+            if tab.session.take_output_unavailable() {
+                tab.notice.set(Some(Key::TerminalServerConsoleLost));
+            }
+            let done = tab.session.finished();
+            if done && matches!(tab.notice.get(), Some(Key::TerminalServerConsoleLost)) {
+                tab.notice.set(None);
+            }
+            done
         });
         if self.closing_window && self.sessions.is_empty() {
             self.closing_window = false;
@@ -255,7 +290,13 @@ impl Pane {
         }
         // A worker can signal final status just before returning, so only
         // explicit retirement needs a short repaint until JoinHandle is ready.
-        if self.sessions.retiring() {
+        if self.sessions.retiring()
+            || self.sessions.tabs().iter().any(|tab| {
+                tab.value.server.is_some()
+                    && !tab.value.session.status().live()
+                    && !tab.value.session.worker_done()
+            })
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         Poll::None
@@ -268,7 +309,10 @@ impl Pane {
         let Some(tab) = self.sessions.get(id).filter(|tab| !tab.retiring) else {
             return;
         };
-        if tab.value.session.status().live() {
+        let status = tab.value.session.status();
+        if tab.value.server.is_some() && matches!(status, Status::Starting | Status::Stopping) {
+            self.select_tab(ctx, id);
+        } else if status.live() {
             self.confirm_close(Close::Session(id), ctx);
         } else {
             self.stop(Close::Session(id), ctx);
@@ -300,6 +344,15 @@ impl Pane {
         match close {
             Close::Session(id) => {
                 if self.sessions.get(id).is_none_or(|tab| tab.retiring) {
+                    return;
+                }
+                if self.sessions.get(id).is_some_and(|tab| {
+                    tab.value.server.is_some() && tab.value.session.status().live()
+                }) {
+                    // Закрытие живой вкладки сервера предлагает Stop, но
+                    // оставляет консоль и вывод до фактического завершения.
+                    self.select_tab(ctx, id);
+                    self.stop_server(id);
                     return;
                 }
                 if self.sessions.active_id() == Some(id) {
@@ -343,19 +396,39 @@ impl Pane {
         };
         let response = egui::Modal::new(egui::Id::unique("terminal-close")).show(ui.ctx(), |ui| {
             ui.set_max_width(360.);
-            let prompt = match close {
-                Close::Window => localization.text(Key::TerminalConfirmWindow).to_owned(),
-                Close::Session(id) => localization
-                    .text(Key::TerminalConfirm)
-                    .replace("{tab}", &Self::tab_name(localization, id)),
+            let server_tab = match close {
+                Close::Session(id) => self
+                    .sessions
+                    .get(id)
+                    .filter(|tab| tab.value.server.is_some()),
+                Close::Window => None,
             };
+            let prompt = match (close, server_tab) {
+                (Close::Window, _) => localization.text(Key::TerminalConfirmWindow).to_owned(),
+                (_, Some(tab)) => localization
+                    .text(Key::TerminalConfirmStopServer)
+                    .replace("{tab}", &Self::tab_name(localization, tab)),
+                (Close::Session(id), None) => {
+                    self.sessions.get(id).map_or_else(String::new, |tab| {
+                        localization
+                            .text(Key::TerminalConfirm)
+                            .replace("{tab}", &Self::tab_name(localization, tab))
+                    })
+                }
+            };
+            let is_server = server_tab.is_some();
             ui.label(prompt);
             ui.add_space(12.);
             ui.horizontal(|ui| {
                 if ui.button(localization.text(Key::TerminalCancel)).clicked() {
                     self.confirm = None;
                 }
-                if ui.button(localization.text(Key::TerminalClose)).clicked() {
+                let close_label = if is_server {
+                    Key::ToolbarStop
+                } else {
+                    Key::TerminalClose
+                };
+                if ui.button(localization.text(close_label)).clicked() {
                     self.confirm = None;
                     self.stop(close, ui.ctx());
                 }
@@ -366,9 +439,14 @@ impl Pane {
         }
     }
 
-    fn tab_name(l: Localization, id: TabId) -> String {
-        l.text(Key::TerminalTab)
-            .replace("{id}", &id.number().to_string())
+    fn tab_name(l: Localization, tab: &Tab<TerminalTab>) -> String {
+        tab.value.server.as_ref().map_or_else(
+            || {
+                l.text(Key::TerminalTab)
+                    .replace("{id}", &tab.id.number().to_string())
+            },
+            |server| server.name().to_string(),
+        )
     }
 
     fn tab_status(tab: &Tab<TerminalTab>, l: Localization) -> String {
@@ -382,6 +460,7 @@ impl Pane {
         match status {
             Status::Starting => l.text(Key::TerminalStarting).into(),
             Status::Closing => l.text(Key::TerminalClosing).into(),
+            Status::Stopping => l.text(Key::TerminalServerStopping).into(),
             Status::Running { shell, directory } => format!(
                 "{} · {}",
                 std::path::Path::new(shell.as_ref())
@@ -398,6 +477,8 @@ impl Pane {
                 .text(match failure {
                     Failure::Directory => Key::TerminalDirectoryError,
                     Failure::Shell => Key::TerminalShellError,
+                    Failure::Java => Key::TerminalJavaError,
+                    Failure::ServerJar => Key::TerminalServerJarError,
                     Failure::Pty => Key::TerminalPtyError,
                     Failure::Platform => Key::TerminalUnsupported,
                     Failure::Worker => Key::TerminalWorkerError,

@@ -689,6 +689,86 @@ mod tests {
         complete(state, repo, effect);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn run_server_requires_an_eligible_selected_root_and_clean_configs() {
+        use crate::localization::Key;
+        use std::{fs::File, io::Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        fs::create_dir(&game).unwrap();
+        fs::create_dir(&proxy).unwrap();
+        let mut jar = ZipWriter::new(File::create(game.join("main jar.jar")).unwrap());
+        for (name, data) in [
+            (
+                "META-INF/MANIFEST.MF",
+                &b"Manifest-Version: 1.0\nMain-Class: net.minecraft.server.Main\n\n"[..],
+            ),
+            (
+                "net/minecraft/server/Main.class",
+                &b"synthetic fixture, never executed"[..],
+            ),
+        ] {
+            jar.start_file(name, SimpleFileOptions::default()).unwrap();
+            jar.write_all(data).unwrap();
+        }
+        drop(jar.finish().unwrap());
+        fs::write(game.join("config.yml"), "value: before\n").unwrap();
+
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("test").unwrap();
+        repo.add_root(&project.id(), "Game", &game).unwrap();
+        let project = repo.add_root(&project.id(), "Proxy", &proxy).unwrap();
+        let game_id = project.roots()[0].id();
+        let proxy_id = project.roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        assert!(state.model().toolbar.server_run.is_none());
+        assert_eq!(state.dispatch(Action::RunServer(game_id)), Effect::None);
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project.id()));
+        action(&mut state, &repo, Action::SelectRoot(game_id));
+
+        let Effect::StartServer(server) = state.dispatch(Action::RunServer(game_id)) else {
+            panic!("a clean, verified assembly is runnable");
+        };
+        assert_eq!(server.binding().id(), game_id);
+        assert_eq!(server.jar(), std::path::Path::new("main jar.jar"));
+        assert!(server.no_gui());
+
+        let file = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.label.as_ref() == "config.yml")
+            .unwrap()
+            .id;
+        let TreeId::File(id) = file else {
+            panic!("text file")
+        };
+        action(&mut state, &repo, Action::OpenFile(id));
+        assert!(state.update_text(id, "value: unsaved\n".into(), std::time::Instant::now()));
+        let model = state.model().toolbar.server_run.unwrap();
+        assert!(matches!(model.core, Err(Key::ToolbarRunDirty)));
+        assert_eq!(state.dispatch(Action::RunServer(game_id)), Effect::Changed);
+        assert_eq!(
+            fs::read_to_string(game.join("config.yml")).unwrap(),
+            "value: before\n"
+        );
+
+        action(&mut state, &repo, Action::SelectRoot(proxy_id));
+        assert!(matches!(
+            state.model().toolbar.server_run.unwrap().core,
+            Err(Key::ToolbarRunUnknown)
+        ));
+        assert_eq!(state.dispatch(Action::RunServer(game_id)), Effect::None);
+        assert_eq!(state.dispatch(Action::RunServer(proxy_id)), Effect::Changed);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn name_dialog_create_rename_prefix_tabs_and_collision() {

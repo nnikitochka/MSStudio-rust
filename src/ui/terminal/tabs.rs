@@ -34,7 +34,7 @@ pub(super) fn draw(
     let mut x = area.left();
     let y = (header.center().y - metrics::TAB_HEIGHT * 0.5).floor();
     for tab in pane.sessions.tabs() {
-        let label = Pane::tab_name(localization, tab.id);
+        let label = Pane::tab_name(localization, tab);
         let width = (text_width(ui.painter(), &label, metrics::BODY_SIZE) + 52.)
             .min(width_limit)
             .max(0.);

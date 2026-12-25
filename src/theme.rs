@@ -18,6 +18,9 @@ pub(crate) struct Palette {
     pub toolbar_hover: u32,
     pub toolbar_pressed: u32,
     pub toolbar_border: u32,
+    pub run_icon: u32,
+    pub run_active: u32,
+    pub run_stop: u32,
     pub popup: u32,
     pub menu_disabled: u32,
     pub inactive_selection: u32,
@@ -147,6 +150,10 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     toolbar_hover: 0x3a3b3f,
     toolbar_pressed: 0x494b4e,
     toolbar_border: 0x424447,
+    // ManyIslandsDark RunWidget aliases.
+    run_icon: 0x4e9d6c,
+    run_active: 0x338555,
+    run_stop: 0xc54e58,
     popup: 0x26282c,
     menu_disabled: 0x4c4f56,
     inactive_selection: 0x33353b,
@@ -256,6 +263,10 @@ pub(crate) mod metrics {
     pub const TITLE_BUTTON_SIZE: f32 = 40.;
     pub const TOOLBAR_GROUP_GAP: f32 = 10.;
     pub const TOOLBAR_DRAG_MIN: f32 = 32.;
+    pub const RUN_WIDGET_TRAILING: f32 = 16.;
+    pub const RUN_WIDGET_SELECTOR_MIN: f32 = 48.;
+    pub const RUN_WIDGET_SELECTOR_MAX: f32 = 180.;
+    pub const RUN_WIDGET_BUTTON_INSET: f32 = 2.;
     // Плашки сборок в пределах 40px header, c фиксированными +/overflow.
     pub const ROOT_CHIP_HEIGHT: f32 = 26.;
     pub const ROOT_CHIP_BUTTON_SIZE: f32 = 26.;

@@ -27,6 +27,7 @@ mod repository;
 mod root_management;
 mod server_artifacts;
 mod server_core;
+mod server_launch;
 mod server_plugins;
 mod stored_path;
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub use root_management::RootMaintenance;
 pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
 pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
+pub use server_launch::ServerLaunch;
 pub use server_plugins::{
     PluginDependency, PluginFileState, PluginLoadOrder, PluginLoadPhase, PluginManifest,
     PluginPlatform,
@@ -141,6 +143,9 @@ impl RootBinding {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
