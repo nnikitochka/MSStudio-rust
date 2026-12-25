@@ -596,7 +596,10 @@ impl Studio {
                     (g.top(line - 1)
                         + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
                         - viewport.gutter.content().height() * 0.4)
-                        .clamp(0., (g.total() - viewport.gutter.content().height()).max(0.)),
+                        .clamp(
+                            0.,
+                            viewport::max_scroll_y(g.total(), viewport.gutter.content().height()),
+                        ),
                 )
             } else {
                 viewport.reveal_offset(line - 1, x, active.document.line_count())

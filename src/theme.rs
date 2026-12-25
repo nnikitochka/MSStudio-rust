@@ -297,6 +297,8 @@ pub(crate) mod metrics {
     pub const PROJECT_PATH_PICKER_WIDTH: f32 = 500.;
     // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
     pub const TREE_VERTICAL_INSET: f32 = 4.;
+    // True trailing space in generic scrollable data lists, clears overlay bars.
+    pub const PANEL_BOTTOM_INSET: i8 = 12;
     pub const TREE_HORIZONTAL_INSET: f32 = 12.;
     pub const TREE_SELECTION_RADIUS: f32 = 4.;
     pub const TREE_SELECTION_TEXT_OVERHANG: f32 = 4.;
@@ -337,6 +339,8 @@ pub(crate) mod metrics {
     pub const SMALL_SIZE: f32 = 12.;
     // IDEA IU-262: ceil((ascent 14 + descent 4) × spacing 1,2) для Mono NL 13.
     pub const EDITOR_LINE_HEIGHT: f32 = 22.;
+    // IDEA registry editor.virtual.lines=5; additional full page is disabled.
+    pub const EDITOR_BOTTOM_INSET: i8 = (5. * EDITOR_LINE_HEIGHT) as i8;
     // SearchReplaceWrapper/SearchTextArea, IU-262 normal density.
     pub const FIND_ROW_HEIGHT: f32 = 34.;
     pub const FIND_WRAPPER_INSET: f32 = 9.;

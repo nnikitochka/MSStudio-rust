@@ -294,7 +294,8 @@ impl Studio {
         child.set_clip_rect(ui.clip_rect().intersect(body));
         let mut scroll = ScrollArea::both()
             .id_salt("tree-viewport")
-            .auto_shrink([false, false]);
+            .auto_shrink([false, false])
+            .min_scrolled_height(body.height().clamp(0., 64.));
         // Копируем только точное смещение активного viewport: перенос состояния
         // целиком принёс бы в заблокированный фон кинетическую скорость и анимацию.
         // ScrollArea сначала создаёт IdSalt, затем использует его в make_persistent_id.
@@ -321,7 +322,8 @@ impl Studio {
         }
         let height = metrics::TREE_ROW_HEIGHT;
         let padding = metrics::TREE_VERTICAL_INSET;
-        let content_height = panel.rows.len() as f32 * height + padding * 2.;
+        let bottom_inset = super::scroll::tree_bottom_inset(body.height(), height);
+        let content_height = panel.rows.len() as f32 * height + padding + bottom_inset;
         if let Some(mut offset) = offset {
             offset.y = offset.y.min((content_height - body.height()).max(0.));
             scroll = scroll.scroll_offset(offset);
@@ -346,8 +348,18 @@ impl Studio {
             {
                 let top = origin + padding + index as f32 * height;
                 let clip = ui.clip_rect();
+                // При наличии плавающей горизонтальной полосы оставляем
+                // последнему выбранному ряду свободное место перед ней.
+                let clearance = if content_width > body.width() + 0.5 {
+                    f32::from(metrics::PANEL_BOTTOM_INSET).min(bottom_inset)
+                } else {
+                    0.
+                };
                 ui.scroll_to_rect(
-                    Rect::from_min_size(pos2(clip.left(), top), vec2(clip.width(), height)),
+                    Rect::from_min_size(
+                        pos2(clip.left(), top),
+                        vec2(clip.width(), height + clearance),
+                    ),
                     None,
                 );
             }

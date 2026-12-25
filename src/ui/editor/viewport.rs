@@ -21,7 +21,7 @@ pub(super) mod width;
 const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
 const END_PADDING: f32 = 8.;
 pub(super) const CONTENT_TOP: i8 = 6;
-// Та же минимальная высота, что у ScrollArea даже в очень узком окне.
+// Обычный минимум ScrollArea ограничиваем фактически видимой областью.
 const MIN_SCROLL_HEIGHT: f32 = 64.;
 
 pub(super) struct Viewport {
@@ -68,7 +68,7 @@ impl Viewport {
             Layout::top_down(Align::Min),
             ScrollArea::both()
                 .auto_shrink([false, false])
-                .min_scrolled_height(MIN_SCROLL_HEIGHT),
+                .min_scrolled_height(MIN_SCROLL_HEIGHT.min(self.gutter.content().height().max(0.))),
             saved_offset,
         )
     }
@@ -87,7 +87,7 @@ impl Viewport {
             left: 0,
             right: 0,
             top: CONTENT_TOP,
-            bottom: 0,
+            bottom: scroll::editor_bottom_inset(self.gutter.content().height()),
         })
         .show_island_rows(
             child,
@@ -118,7 +118,7 @@ impl Viewport {
             left: 0,
             right: 0,
             top: CONTENT_TOP,
-            bottom: 0,
+            bottom: scroll::editor_bottom_inset(self.gutter.content().height()),
         })
         .show_island_viewport(child, |ui, visible| {
             self.gutter.forward_wheel(parent, ui);
@@ -138,7 +138,9 @@ impl Viewport {
                 draw_rows(content, first..last);
             });
             let total = geometry.lock().unwrap().total();
-            ui.set_min_height(total);
+            // set_min_height здесь отсчитывал бы total от курсора после
+            // нарисованных строк и создавал второй, ложный пустой документ.
+            ui.expand_to_include_y(base.top() + total);
         })
     }
 
@@ -146,14 +148,30 @@ impl Viewport {
         let rect = self.gutter.content();
         // ScrollArea ограничивает offset только после раскладки. У конца файла
         // заранее ограничиваем reveal, чтобы даже первый кадр не вышел за EOF.
-        let content_height =
-            line_count as f32 * metrics::EDITOR_LINE_HEIGHT + f32::from(CONTENT_TOP);
-        let max_y = (content_height - rect.height().max(MIN_SCROLL_HEIGHT)).max(0.);
+        let max_y = max_scroll_y(
+            line_count as f32 * metrics::EDITOR_LINE_HEIGHT,
+            rect.height(),
+        );
         vec2(
             (visual_x - rect.width() * 0.4).max(0.),
             (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).clamp(0., max_y),
         )
     }
+}
+
+/// Same actual extent for rendering, direct reveal and captured drag.
+pub(super) fn content_height(rows_height: f32, viewport_height: f32) -> f32 {
+    f32::from(CONTENT_TOP) + rows_height + f32::from(scroll::editor_bottom_inset(viewport_height))
+}
+
+pub(super) fn max_scroll_y(rows_height: f32, viewport_height: f32) -> f32 {
+    (content_height(rows_height, viewport_height) - viewport_height.max(0.)).max(0.)
+}
+
+/// At keyboard reveal the caret row must clear a possible floating bar,
+/// not merely intersect the viewport at its last pixel.
+pub(super) fn caret_bottom_clearance(viewport_height: f32) -> f32 {
+    f32::from(scroll::editor_bottom_inset(viewport_height).min(metrics::PANEL_BOTTOM_INSET))
 }
 
 /// Зона пустого хвоста нужна для клика и выделения, но не должна
@@ -616,6 +634,69 @@ mod tests {
         assert!(!scrolling.contains(pos2(60., 250.)));
         assert!(!scrolling.contains(pos2(300., 299.)));
         assert!(!scrolling.contains(pos2(419., 200.)));
+    }
+
+    #[test]
+    fn scrolling_to_real_bottom_keeps_last_row_and_blank_hit_above_horizontal_bar() {
+        let doc = PreviewText::for_path("long line\n".repeat(90), Path::new("x.yml"));
+        for scale in [1., 1.25, 2.] {
+            for viewport_height in [260., 35.] {
+                frame(scale, |ui| {
+                    let rect = Rect::from_min_size(pos2(20., 25.), vec2(440., viewport_height));
+                    let viewport = Viewport::new(ui, rect, doc.line_count(), &ISLAND_DARK.editor);
+                    let height = viewport.gutter.content().height();
+                    let rows_height = doc.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT;
+                    let maximum = max_scroll_y(rows_height, height);
+                    let (mut child, area) =
+                        viewport.scroller(ui, "test-bottom-inset", Id::unique("bottom-test"), None);
+                    let mut last = None;
+                    let output = viewport.show(
+                        ui,
+                        &mut child,
+                        area.scroll_offset(vec2(0., maximum)),
+                        &doc,
+                        900.,
+                        |content, rows| {
+                            for index in rows {
+                                let (row, _) = document_row(
+                                    content,
+                                    900.,
+                                    metrics::EDITOR_LINE_HEIGHT,
+                                    Sense::click_and_drag(),
+                                );
+                                if index + 1 == doc.line_count() {
+                                    last = Some(row.bottom());
+                                }
+                            }
+                        },
+                    );
+                    let end = last.expect("last actual row is rendered at the new scroll end");
+                    assert!(
+                        (output.content_size.y - content_height(rows_height, height)).abs() <= 1.1
+                    );
+                    assert!((output.state.clamped_offset().y - maximum).abs() <= 1.1);
+                    assert!(
+                        (output.inner_rect.bottom()
+                            - end
+                            - f32::from(scroll::editor_bottom_inset(height)))
+                        .abs()
+                            <= 1.5,
+                        "scale {scale}, viewport {height}"
+                    );
+                    assert!((output.inner_rect.height() - height).abs() <= 1.1);
+                    assert!(output.content_size.x > output.inner_rect.width());
+                    let tail = eof_tail(
+                        Some(end),
+                        output.inner_rect,
+                        output.content_size,
+                        viewport.gutter.content(),
+                    )
+                    .unwrap();
+                    assert!((tail.top() - end).abs() <= 0.01);
+                    assert!(tail.bottom() < output.inner_rect.bottom());
+                });
+            }
+        }
     }
 
     fn frame(scale: f32, draw: impl FnMut(&mut Ui)) {
