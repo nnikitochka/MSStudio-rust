@@ -369,7 +369,7 @@ impl Workspace {
         }
         let bytes = document.state.editor_buffer.as_ref().map_or_else(
             || document.preview.bytes() + document.state.bytes_extra(&document.preview),
-            |candidate| candidate.retained_bytes() + document.state.disk_snapshot_bytes(),
+            |editor| editor.retained_bytes() + document.state.disk_snapshot_bytes(),
         );
         if !self.can_open_tab(id)
             || !self.can_refresh_from_disk(id)
@@ -520,11 +520,11 @@ impl Workspace {
             let Some(binding) = self.root_binding(source.root_id()).cloned() else {
                 continue;
             };
-            let payload = if let Some(candidate) = state.editor_buffer.as_ref()
-                && !candidate.buffer.is_read_only()
+            let payload = if let Some(editor) = state.editor_buffer.as_ref()
+                && !editor.buffer.is_read_only()
             {
                 SavePayload::Editable {
-                    snapshot: candidate.buffer.view().clone(),
+                    snapshot: editor.buffer.view().clone(),
                     encoding: state.encoding,
                     recorded: if phase == SavePhase::Commit {
                         state.written.clone()
@@ -601,25 +601,24 @@ impl Workspace {
         if latest && let Some(preview) = analysis {
             let bytes = state.editor_buffer.as_ref().map_or_else(
                 || preview.bytes() + state.bytes_extra(&preview),
-                |candidate| {
-                    candidate.retained_with_metadata(&preview.metadata)
-                        + state.disk_snapshot_bytes()
+                |editor| {
+                    editor.retained_with_metadata(&preview.metadata) + state.disk_snapshot_bytes()
                 },
             );
             if self.reserve_preview(job.file, bytes) {
-                if let Some(candidate) = self
+                if let Some(editor) = self
                     .edits
                     .states
                     .get_mut(&job.file)
                     .and_then(|state| state.editor_buffer.as_mut())
                 {
-                    if candidate.buffer.view().revision()
+                    if editor.buffer.view().revision()
                         == match &preview.text {
                             super::TextSource::Buffer(snapshot) => snapshot.revision(),
                             super::TextSource::Static(_) => return true,
                         }
                     {
-                        candidate.metadata = preview.metadata;
+                        editor.metadata = preview.metadata;
                     }
                 } else {
                     self.previews.insert(job.file, preview);

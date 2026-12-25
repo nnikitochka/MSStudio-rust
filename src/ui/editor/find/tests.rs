@@ -328,7 +328,7 @@ fn opening_find_and_typing_in_one_frame_edits_only_the_query() {
 }
 
 #[test]
-fn candidate_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges() {
+fn editor_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges() {
     use msstudio::editor_engine::{EditorBuffer, Replacement, Selection, TextLimit};
     let mut buffer = EditorBuffer::new("one one".to_owned(), TextLimit::default()).unwrap();
     let mut state = State {

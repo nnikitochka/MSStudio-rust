@@ -434,7 +434,7 @@ mod tests {
             assert!(line.local_x(document.line_range(0).end).unwrap() + origin.x > 110.);
 
             let (mut child, area) =
-                viewport.scroller(ui, "test-viewport", Id::unique("candidate-long"), None);
+                viewport.scroller(ui, "test-viewport", Id::unique("editor-long"), None);
             let output = viewport.show(
                 ui,
                 &mut child,

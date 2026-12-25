@@ -542,7 +542,7 @@ mod tests {
 
             let source = "# новая строка\nn: -1\n";
             let stale = PreviewText::for_path("n: -1\n".into(), Path::new("test.yml"))
-                .edited(source.into());
+                .projected_for_test(source.into());
             assert!(stale.highlight_analysis().is_some());
             assert!(stale.analysis().is_none());
             let plain = PreviewText::for_path(source.into(), Path::new("test.txt"));

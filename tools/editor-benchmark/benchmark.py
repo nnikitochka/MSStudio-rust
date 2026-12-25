@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-# Одна редактируемая вкладка. 24 000 строк с хвостом проходят предел TextEdit в 25 000.
+# Одна редактируемая вкладка. 24 000 строк с хвостом проходят предел редактора в 25 000.
 CASES = (("yaml-small", "yml", 100), ("yaml-rich", "yml", 4_000),
          ("yaml-large", "yml", 24_000),
          ("json-small", "json", 100), ("json-large", "json", 22_000))
@@ -343,8 +343,8 @@ def main():
     parser.add_argument("--edits", type=int, default=6)
     parser.add_argument("--idle", type=float, default=3.)
     parser.add_argument("--editor-arg", action="append", default=[], help="Аргумент сравниваемой сборки")
-    parser.add_argument("--expect-editor-backend", choices=("experimental", "textedit"),
-                        help="Проверить метку режима в диагностическом логе")
+    parser.add_argument("--expect-editor-backend", choices=("custom", "experimental", "textedit"),
+                        help="custom — текущая сборка; experimental/textedit — исторические сборки")
     parser.add_argument("--require-stable-highlight", action="store_true",
                         help="Проверить цвет ключа в первом изменившемся кадре")
     parser.add_argument("--post-idle", type=float, default=0,

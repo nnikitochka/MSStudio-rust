@@ -1,5 +1,5 @@
-//! Явно включаемый ввод использует тот же журнал и те же ограничения
-//! рабочей области, но единственный текст хранит модель редактора.
+//! Транзакционный ввод в единственный буфер документа с журналом
+//! восстановления и ограничениями рабочей области.
 use std::{borrow::Cow, ops::Range, sync::Arc, time::Instant};
 
 use msstudio::editor_engine::{
@@ -14,7 +14,7 @@ use structure::Expansion;
 use super::{Documents, EditState, MAX_EDIT_BYTES};
 use crate::workspace::{
     AnalysisSnapshot, FileId, MAX_EDITOR_LINE_COLUMNS, MAX_EDITOR_LINES, PreviewMetadata,
-    PreviewText, SyntaxAnalysis, SyntaxSnapshot, Workspace,
+    PreviewText, SyntaxAnalysis, Workspace,
     editor_commands::{
         self, Operation,
         diagnostic::{self, DiagnosticDirection},
@@ -1143,13 +1143,10 @@ impl Workspace {
             }
             if text_changed
                 && let Some(before) = before
-                && let Some(analysis) = before.highlight_analysis().and_then(|analysis| {
-                    analysis.project_highlights(&before.text, editor.buffer.text())
-                })
+                && let Some(analysis) = before.projected_analysis(editor.buffer.text())
             {
-                let snapshot = SyntaxSnapshot::new(analysis, editor.buffer.text(), false);
                 let mut metadata = editor.metadata.clone();
-                metadata.analysis = Some(AnalysisSnapshot::Projected(snapshot));
+                metadata.analysis = Some(analysis);
                 if self.reserve_preview(
                     input.id,
                     editor.retained_with_metadata(&metadata) + disk_bytes,

@@ -219,7 +219,11 @@ mod tests {
                     restore_scroll: doc.restore_scroll,
                     reveal_caret: doc.reveal_caret,
                 };
-                studio.preview_document(ui, rect, &raw, active, &mut actions);
+                assert!(
+                    studio
+                        .virtual_document(ui, rect, &raw, active, &mut actions)
+                        .is_none()
+                );
             } else {
                 assert!(
                     studio
@@ -261,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn bracket_pairs_paint_only_visible_cells_and_keep_font_advance_in_both_editors() {
+    fn bracket_pairs_paint_only_visible_cells_and_keep_font_advance_in_editor_and_preview() {
         for preview in [false, true] {
             for scale in [1_f32, 1.25, 2.] {
                 let ctx = Context::default();
@@ -329,7 +333,7 @@ mod tests {
         assert!(
             valid
                 .document
-                .edited("{".into())
+                .projected_for_test("{".into())
                 .adjacent_brace(1, 1)
                 .is_none()
         );

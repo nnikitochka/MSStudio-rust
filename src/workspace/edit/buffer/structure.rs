@@ -23,14 +23,7 @@ impl Expansion {
         let origin = previous
             .and_then(|trace| trace.origin(current))
             .unwrap_or(current.head);
-        // После обычной правки известен формат, хотя новые AST/спаны ещё не
-        // готовы. Не принимаем YAML за произвольный текст только на этот кадр.
-        let range = document.selection_step_with_mode(
-            origin,
-            current.range(),
-            shrink,
-            document.syntax_format().is_none(),
-        )?;
+        let range = document.selection_step(origin, current.range(), shrink)?;
         let selection = if current.head < current.anchor {
             Selection {
                 anchor: range.end,

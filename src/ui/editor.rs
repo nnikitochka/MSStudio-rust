@@ -149,13 +149,7 @@ impl Studio {
             return None;
         }
         match &model.document {
-            Some(active) if active.editor_buffer.is_some() => {
-                self.virtual_document(ui, body, active, model.active, actions)
-            }
-            Some(active) => {
-                self.preview_document(ui, body, active, model.active, actions);
-                None
-            }
+            Some(active) => self.virtual_document(ui, body, active, model.active, actions),
             None => {
                 self.empty_editor(ui, body, model);
                 None
@@ -332,17 +326,6 @@ impl Studio {
             }
         });
         rect
-    }
-
-    fn preview_document(
-        &self,
-        ui: &mut Ui,
-        rect: Rect,
-        active: &EditorDocument,
-        editor_active: bool,
-        actions: &mut Vec<Action>,
-    ) {
-        let _ = self.virtual_document(ui, rect, active, editor_active, actions);
     }
 
     fn virtual_document(

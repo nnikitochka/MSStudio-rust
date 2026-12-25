@@ -376,7 +376,7 @@ mod tests {
         assert!(document.indent_guides().is_some());
         assert!(
             document
-                .edited("root:\n  child:\n [".into())
+                .projected_for_test("root:\n  child:\n [".into())
                 .indent_guides()
                 .is_none()
         );

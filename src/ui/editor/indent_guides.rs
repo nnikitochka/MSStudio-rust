@@ -158,7 +158,11 @@ mod tests {
                     context.run_ui(raw, |ui| {
                         let mut actions = Vec::new();
                         if preview {
-                            studio.preview_document(ui, rect, &document, active, &mut actions);
+                            assert!(
+                                studio
+                                    .virtual_document(ui, rect, &document, active, &mut actions)
+                                    .is_none()
+                            );
                         } else {
                             assert!(
                                 studio
