@@ -32,6 +32,7 @@ pub(super) mod image;
 mod indent_guides;
 mod keyboard_commands;
 pub(super) mod links;
+mod markdown;
 mod selection;
 pub(super) mod surface;
 mod syntax;
@@ -77,11 +78,23 @@ impl Studio {
         } else {
             false
         };
+        let markdown_owner = model
+            .document
+            .as_ref()
+            .filter(|d| d.document.is_markdown() && d.editor_buffer.is_some())
+            .map(|d| surface::widget_id(d.epoch, d.id, d.generation));
+        let mut mode_changed = false;
+        let control_width = if markdown_owner.is_some() {
+            220_f32.min(tab_header.width() * 0.5)
+        } else {
+            0.
+        };
+        let tab_area = tab_header.with_max_x(tab_header.right() - control_width);
         let (mut tab_ui, tab_scroll) = scroll::section(
             ui,
             "editor-tabs",
             model.epoch,
-            tab_header,
+            tab_area,
             Layout::left_to_right(Align::Min),
             ScrollArea::horizontal()
                 .auto_shrink([false, false])
@@ -94,7 +107,7 @@ impl Studio {
         // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
         // области сохраняют собственную обработку направления прокрутки.
         tab_ui.style_mut().always_scroll_the_only_direction = true;
-        scroll::tabs::show(&mut tab_ui, tab_scroll, ui, tab_header, model.epoch, |ui| {
+        scroll::tabs::show(&mut tab_ui, tab_scroll, ui, tab_area, model.epoch, |ui| {
             ui.add_space(metrics::TAB_FIRST_OFFSET);
             ui.spacing_mut().item_spacing.x = metrics::TAB_SPACING;
             for tab in &model.tabs {
@@ -111,6 +124,43 @@ impl Studio {
             }
         });
 
+        if let Some(owner) = markdown_owner {
+            let controls = tab_header.with_min_x(tab_area.right() + 2.);
+            let mut child = section(
+                ui,
+                ("markdown-mode", owner),
+                controls,
+                Layout::left_to_right(Align::Center),
+            );
+            let mode = markdown::mode(ui.ctx(), owner);
+            let options = [
+                (
+                    markdown::Mode::Source,
+                    crate::localization::Key::MarkdownSource,
+                ),
+                (markdown::Mode::Live, crate::localization::Key::MarkdownLive),
+            ];
+            for (choice, key) in options {
+                if control_width < 210. && mode == choice {
+                    continue;
+                }
+                let label = self.localization.text(key);
+                let name = if control_width < 120. { "MD" } else { label };
+                if child
+                    .selectable_label(mode == choice, name)
+                    .on_hover_text(label)
+                    .clicked()
+                    && mode != choice
+                {
+                    markdown::set_mode(ui.ctx(), owner, choice);
+                    surface::invalidate_composition(ui.ctx(), owner);
+                    surface::release_inactive_in_context(ui.ctx());
+                    actions.push(Action::FocusEditor);
+                    mode_changed = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
@@ -152,7 +202,16 @@ impl Studio {
         }
         match &model.document {
             Some(active) => {
-                let update = self.virtual_document(ui, body, active, model.active, actions);
+                let update = if mode_changed {
+                    // A header click changes input ownership/geometry. Do not
+                    // apply a mixed pointer+keyboard packet to old positions.
+                    ui.add_enabled_ui(false, |ui| {
+                        self.virtual_document(ui, body, active, false, &mut Vec::new())
+                    });
+                    None
+                } else {
+                    self.virtual_document(ui, body, active, model.active, actions)
+                };
                 // Find меняет режим в ходе render. Рисуем границу только после
                 // обработки открытия/закрытия текущей полосы, не меняя layout.
                 if !find::is_open(ui.ctx(), active) {
@@ -387,6 +446,30 @@ impl Studio {
                 surface.update_projection_viewport(viewport.gutter.content());
             }
         }
+        let live = (active.document.is_markdown()
+            && active.editor_buffer.is_some()
+            && markdown::mode(ui.ctx(), owner) == markdown::Mode::Live
+            && projection.is_none()
+            && editor_surface.as_ref().is_none_or(|s| !s.composing()))
+        .then(|| markdown::View::new(active, viewport.gutter.content().width(), editor_active));
+        let geometry = live.map(|view| markdown::geometry(ui, owner, active, view));
+        if let Some(surface) = &mut editor_surface {
+            surface.set_markdown(live, geometry.clone());
+        }
+        let layout_line = |painter: &eframe::egui::Painter, index: usize, column: Option<usize>| {
+            if let Some(view) = live {
+                view.layout(painter, &active.document, index, &palette.editor)
+            } else {
+                VisualLine::layout(
+                    painter,
+                    &active.document,
+                    index,
+                    column,
+                    &palette.editor,
+                    active.epoch == 0,
+                )
+            }
+        };
         let gutter = &viewport.gutter;
         if let Some(surface) = &mut editor_surface {
             surface.discard_projection_wheel(ui);
@@ -398,6 +481,8 @@ impl Studio {
         // не сохраняют его виртуальные координаты как положение документа.
         let (role, scroll_owner) = if projection.is_some() {
             ("editor-ime-projection", Id::unique("active-editor-ime"))
+        } else if live.is_some() {
+            ("editor-markdown-preview", owner)
         } else {
             ("editor-preview", owner)
         };
@@ -480,24 +565,26 @@ impl Studio {
                     previous,
                 ));
             }
-        } else if enabled && active.reveal_caret {
+        } else if enabled && (active.reveal_caret || markdown::take_mode_reveal(ui.ctx(), owner)) {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
             let (line, column) = displayed_caret;
-            let visual = VisualLine::layout(
-                ui.painter(),
-                &active.document,
-                line - 1,
-                Some(column),
-                &palette.editor,
-                active.epoch == 0,
-            );
+            let visual = layout_line(ui.painter(), line - 1, Some(column));
             let x = visual.caret_x(column, cell_width).unwrap_or(0.);
-            scroll = scroll.scroll_offset(viewport.reveal_offset(
-                line - 1,
-                x,
-                active.document.line_count(),
-            ));
+            let offset = if let Some(g) = &geometry {
+                let mut g = g.lock().unwrap();
+                g.set(line - 1, visual.height());
+                vec2(
+                    (x - viewport.gutter.content().width() * 0.4).max(0.),
+                    (g.top(line - 1)
+                        + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
+                        - viewport.gutter.content().height() * 0.4)
+                        .clamp(0., (g.total() - viewport.gutter.content().height()).max(0.)),
+                )
+            } else {
+                viewport.reveal_offset(line - 1, x, active.document.line_count())
+            };
+            scroll = scroll.scroll_offset(offset);
             actions.push(Action::CaretRevealHandled(active.id));
         } else if (active.restore_scroll
             || editor_surface
@@ -518,18 +605,12 @@ impl Studio {
             && (surface.needs_reveal() || surface.reveal_projection_exit())
         {
             let (line, column) = displayed_caret;
-            let visual = VisualLine::layout(
-                ui.painter(),
-                &active.document,
-                line - 1,
-                Some(column),
-                &palette.editor,
-                false,
-            );
+            let visual = layout_line(ui.painter(), line - 1, Some(column));
             if let Some(x) = visual.caret_x(column, cell_width) {
-                scroll = scroll.scroll_offset(surface.reveal_offset(
+                scroll = scroll.scroll_offset(surface.reveal_line_offset(
                     x,
                     line - 1,
+                    &visual,
                     saved_offset.unwrap_or_default(),
                 ));
             }
@@ -552,7 +633,7 @@ impl Studio {
                 }
             });
         }
-        let output = viewport.show(ui, &mut child, scroll, &active.document, |content, rows| {
+        let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
             {
@@ -679,23 +760,26 @@ impl Studio {
                 Sense::click()
             };
             for index in rows {
-                let visual = VisualLine::layout(
+                let visual = layout_line(
                     content.painter(),
-                    &active.document,
                     index,
                     (index + 1 == line).then_some(column),
-                    &palette.editor,
-                    active.epoch == 0,
                 );
+                if let Some(g) = &geometry {
+                    g.lock().unwrap().set(index, visual.height());
+                }
                 let range = visual.range();
                 let galley = &visual.galley;
                 let width = content.available_width().max(visual.width(cell_width));
                 let (row, response) =
-                    content.allocate_exact_size(vec2(width, metrics::EDITOR_LINE_HEIGHT), sense);
+                    content.allocate_exact_size(vec2(width, visual.height()), sense);
                 let painter = content.painter();
+                visual.decorate(painter, row);
                 let active_row = editor_focused && index + 1 == line;
                 if active_row {
-                    painter.rect_filled(row, 0, color(palette.editor.current_line));
+                    if !visual.is_markdown() {
+                        painter.rect_filled(row, 0, color(palette.editor.current_line));
+                    }
                     gutter.highlight(row);
                 }
                 gutter.number(index + 1, row.center().y, active_row);
@@ -717,7 +801,32 @@ impl Studio {
                     );
                     painter.extend(shapes);
                 }
-                if let Some(matches) = matches
+                if let Some((ranges, current)) = matches
+                    && visual.is_markdown()
+                {
+                    let first = ranges.partition_point(|r| r.end <= range.start);
+                    for (n, m) in ranges[first..]
+                        .iter()
+                        .take_while(|r| r.start < range.end)
+                        .enumerate()
+                    {
+                        for mark in visual.range_rects(
+                            m.start.max(range.start)..m.end.min(range.end),
+                            origin,
+                            0.,
+                        ) {
+                            painter.rect_filled(mark, 0., color(palette.editor.find_result));
+                            if current == Some(first + n) {
+                                painter.rect_stroke(
+                                    mark,
+                                    2.,
+                                    Stroke::new(1., color(palette.editor.caret)),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(matches) = matches
                     && let Some(shaped_row) = galley.rows.first()
                 {
                     let mut shapes = Vec::new();
@@ -734,6 +843,9 @@ impl Studio {
                     painter.extend(shapes);
                 }
                 let find_link = |position| {
+                    if visual.is_markdown() {
+                        return None;
+                    }
                     links::hit(
                         galley,
                         range.start,
@@ -778,6 +890,7 @@ impl Studio {
                                 && links::open(ui.ctx(), &active.document.text, hit.range)
                         });
                 if let Some(surface) = &mut editor_surface {
+                    surface.task_widget(content, &visual, origin, &response);
                     surface.collect_row_hits(
                         content,
                         &visual,
@@ -812,13 +925,15 @@ impl Studio {
                         Stroke::new(1., color(palette.accent)),
                     );
                 }
-                if self.syntax_diagnostics(
-                    painter,
-                    &response.union(number_response),
-                    &active.document,
-                    index,
-                    (&visual, origin),
-                ) {
+                if !visual.is_markdown()
+                    && self.syntax_diagnostics(
+                        painter,
+                        &response.union(number_response),
+                        &active.document,
+                        index,
+                        (&visual, origin),
+                    )
+                {
                     gutter.diagnostic(row.center().y);
                 }
             }
@@ -826,7 +941,12 @@ impl Studio {
                 surface.finish_selection(content, cell_width, &palette.editor);
                 surface.auto_scroll(content);
             }
-        });
+        };
+        let output = if let Some(g) = &geometry {
+            viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
+        } else {
+            viewport.show(ui, &mut child, scroll, &active.document, draw_rows)
+        };
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }

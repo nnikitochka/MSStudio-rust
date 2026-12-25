@@ -64,6 +64,10 @@ pub(crate) enum EditorInput {
         range: Range<usize>,
         text: String,
     },
+    ToggleMarkdownTask {
+        at: usize,
+        expected: char,
+    },
     OpenCommentLink {
         range: Range<usize>,
     },
@@ -642,7 +646,7 @@ impl BufferState {
         if exact.is_some_and(|(source, _)| source != selection) {
             return Err(EditError::StaleRevision);
         }
-        if rows == 0 || rows.unsigned_abs() as usize > MAX_EDITOR_LINES {
+        if (rows == 0 && exact.is_none()) || rows.unsigned_abs() as usize > MAX_EDITOR_LINES {
             return Err(EditError::InvalidBoundary);
         }
         let text = self.buffer.text();
@@ -871,6 +875,8 @@ impl Workspace {
             // Прежний снимок нужен на пакет только для переноса реальных
             // цветовых диапазонов. Например, при ResourceLimit их может
             // вообще не быть; тогда не вынуждаем ядро копировать документ.
+            let markdown_before =
+                (editable && editor.metadata.markdown.is_some()).then(|| editor.preview());
             let before =
                 (editable
                     && (editor
@@ -984,6 +990,31 @@ impl Workspace {
                             feedback.link = Some(address.to_owned());
                         }
                         continue;
+                    }
+                    EditorInput::ToggleMarkdownTask { at, expected } => {
+                        if input.revision != revision {
+                            feedback.error = Some(EditError::StaleRevision);
+                            break;
+                        }
+                        let document = editor.preview();
+                        let index = document.line_index(at.min(document.text.len()));
+                        let range = document.line_range(index);
+                        if document
+                            .markdown()
+                            .and_then(|md| md.task(index, &document.text[range.clone()]))
+                            != Some((at.saturating_sub(range.start), expected))
+                            || at < range.start
+                        {
+                            Err(EditError::StaleRevision)
+                        } else {
+                            let selection = editor.buffer.selections().primary();
+                            editor.replace_tracked(
+                                at..at + 1,
+                                if expected == ' ' { "x" } else { " " },
+                                selection,
+                                guard,
+                            )
+                        }
                     }
                     EditorInput::DropSelection {
                         source,
@@ -1132,6 +1163,7 @@ impl Workspace {
                         editor.metadata.first_error = None;
                         editor.metadata.analysis = None;
                         editor.metadata.indent_guides = None;
+                        editor.metadata.markdown = None;
                         if let Some(value) = clipboard_on_change {
                             feedback.clipboard = Some(value);
                         }
@@ -1149,6 +1181,21 @@ impl Workspace {
                 let mut metadata = editor.metadata.clone();
                 metadata.analysis = before.projected_analysis(&current.text);
                 metadata.indent_guides = before.projected_guides(&current);
+                if self.reserve_preview(
+                    input.id,
+                    editor.retained_with_metadata(&metadata) + disk_bytes,
+                ) {
+                    editor.metadata = metadata;
+                }
+            }
+            if text_changed
+                && let Some(previous) = markdown_before
+                && let Some(md) = previous
+                    .markdown()
+                    .and_then(|md| md.edited_line(&previous.text, editor.buffer.text()))
+            {
+                let mut metadata = editor.metadata.clone();
+                metadata.markdown = Some(std::sync::Arc::new(md));
                 if self.reserve_preview(
                     input.id,
                     editor.retained_with_metadata(&metadata) + disk_bytes,

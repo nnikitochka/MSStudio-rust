@@ -28,6 +28,7 @@ pub(super) struct PointerHit {
     pub kind: PointerKind,
     pub target: Option<Hit>,
     pub selected_text: bool,
+    pub task: bool,
     pub drop_target: Option<super::text_drag::Target>,
     pub link: Option<Range<usize>>,
 }
@@ -45,12 +46,16 @@ impl PointerHit {
     ) {
         if matches!(self.kind, PointerKind::Release | PointerKind::Hover)
             && area.contains(self.pos)
-            && let Some(local) = visual.local_x(target.byte)
+            && let Some(local) = visual.local_rect(target.byte)
         {
-            let x = origin.x + local;
+            let x = origin.x + local.left();
             self.drop_target = Some(super::text_drag::Target {
                 byte: target.byte,
-                caret: row.with_min_x(x).with_max_x(x),
+                caret: if visual.is_markdown() {
+                    Rect::from_min_max(origin + local.min.to_vec2(), origin + local.max.to_vec2())
+                } else {
+                    row.with_min_x(x).with_max_x(x)
+                },
             });
         }
     }
@@ -90,6 +95,8 @@ impl Hit {
         let symbol =
             if !row.contains(position) || position.y >= row.bottom() || position.x < origin.x {
                 None
+            } else if visual.is_markdown() {
+                visual.glyph_byte(position, origin)
             } else if position.x < origin.x + visual.galley.size().x {
                 // Реальная ячейка под мышью, а не только ближайшая вставочная
                 // позиция: правая половина минуса/цифры остаётся частью числа.
@@ -242,9 +249,13 @@ pub(super) fn nearest_grapheme(
         return byte;
     }
     let distance = |at| {
-        visual
-            .local_x(at)
-            .map_or(f32::INFINITY, |x| (position.x - (origin.x + x)).abs())
+        visual.local_rect(at).map_or(f32::INFINITY, |rect| {
+            if visual.is_markdown() {
+                (position - (origin + rect.center().to_vec2())).length()
+            } else {
+                (position.x - (origin.x + rect.left())).abs()
+            }
+        })
     };
     if distance(edges.start) <= distance(edges.end) {
         edges.start
