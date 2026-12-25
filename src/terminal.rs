@@ -23,6 +23,7 @@ use alacritty_terminal::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod java;
 mod screen;
+mod screen_links;
 mod tabs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
@@ -31,6 +32,7 @@ pub use alacritty_terminal::{
     vte::ansi::{CursorShape as Shape, Rgb as RGB},
 };
 pub use screen::{CellView, CursorView, Screen, TerminalPalette};
+pub use screen_links::TerminalLink;
 pub use tabs::{MAX_SESSIONS, Sessions, Tab, TabId};
 
 pub const HISTORY: usize = 3_000;
@@ -527,7 +529,9 @@ impl Session {
         }
         let term = self.shared.term.try_lock().ok()?;
         self.shared.mail.dirty.store(false, Ordering::Release);
-        Some(screen::snapshot(&term, &self.shared.mail.palette))
+        let capture = screen::capture(&term, &self.shared.mail.palette);
+        drop(term);
+        Some(capture.finish())
     }
     pub fn dirty(&self) -> bool {
         self.shared.mail.dirty.load(Ordering::Acquire)

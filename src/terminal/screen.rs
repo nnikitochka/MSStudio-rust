@@ -2,6 +2,7 @@
 use alacritty_terminal::{
     Term,
     grid::Dimensions,
+    index::{Column, Line, Point},
     term::{TermMode, cell::Flags, color::Colors, point_to_viewport},
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
@@ -247,11 +248,12 @@ pub struct Screen {
     pub background: Rgb,
     pub cells: Vec<CellView>,
     pub cursor: Option<CursorView>,
+    pub links: Vec<super::TerminalLink>,
 }
-pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
+pub(super) fn capture<T: alacritty_terminal::event::EventListener>(
     term: &Term<T>,
     palette: &TerminalPalette,
-) -> Screen {
+) -> super::screen_links::Capture {
     let content = term.renderable_content();
     let mut cursor =
         point_to_viewport(content.display_offset, content.cursor.point).and_then(|point| {
@@ -264,6 +266,14 @@ pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
                 })
         });
     let mut cells = Vec::with_capacity(term.columns() * term.screen_lines());
+    let mut osc_links = Vec::new();
+    let starts_wrapped = content.display_offset < term.grid().history_size()
+        && term.grid()[Point::new(
+            Line(-(content.display_offset as i32) - 1),
+            Column(term.columns() - 1),
+        )]
+        .flags
+        .contains(Flags::WRAPLINE);
     let background = indexed(palette, content.colors, NamedColor::Background as usize);
     let mut contrast = [None; CONTRAST_CACHE];
     for indexed_cell in content.display_iter {
@@ -311,6 +321,9 @@ pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
         if cell.flags.contains(Flags::HIDDEN) {
             foreground = bg;
         }
+        if let Some(link) = cell.hyperlink() {
+            super::screen_links::add_osc(&mut osc_links, cells.len(), link);
+        }
         cells.push(CellView {
             row: point.line,
             column: point.column.0,
@@ -324,7 +337,7 @@ pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
             flags: cell.flags,
         });
     }
-    Screen {
+    let screen = Screen {
         columns: term.columns(),
         rows: term.screen_lines(),
         mode: content.mode,
@@ -333,7 +346,21 @@ pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
         background,
         cells,
         cursor,
+        links: Vec::new(),
+    };
+    super::screen_links::Capture {
+        screen,
+        osc_links,
+        starts_wrapped,
     }
+}
+
+#[cfg(test)]
+pub(super) fn snapshot<T: alacritty_terminal::event::EventListener>(
+    term: &Term<T>,
+    palette: &TerminalPalette,
+) -> Screen {
+    capture(term, palette).finish()
 }
 
 #[cfg(test)]

@@ -884,6 +884,9 @@ impl Studio {
                     self.terminal.copy(ui.ctx())
                 }
                 terminal::Request::Paste(id) if self.terminal.owns(id) => self.terminal.paste(),
+                terminal::Request::OpenLink(id) if terminal_owner => {
+                    self.terminal.open_link(ui.ctx(), id)
+                }
                 _ => {}
             }
         }

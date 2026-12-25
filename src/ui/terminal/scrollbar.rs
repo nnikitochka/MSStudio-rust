@@ -359,6 +359,7 @@ mod tests {
             background: RGB { r: 0, g: 0, b: 0 },
             cells: Vec::new(),
             cursor: None,
+            links: Vec::new(),
         }
     }
     fn bounds() -> Rect {

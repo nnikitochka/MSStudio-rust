@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 mod input;
+mod links;
 mod scrollbar;
 mod servers;
 mod tabs;
@@ -34,6 +35,7 @@ pub(super) enum Request {
     Close(TabId),
     Copy(TabId),
     Paste(TabId),
+    OpenLink(TabId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +56,7 @@ struct TerminalTab {
     notice: Cell<Option<Key>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Grid {
     rect: Rect,
     cell: egui::Vec2,
@@ -100,6 +102,7 @@ pub(super) struct Pane {
     notice: Cell<Option<Key>>,
     keys: RefCell<KeyState>,
     drag: Cell<Option<MouseDrag>>,
+    links: RefCell<links::Gesture>,
     scrollbar: RefCell<scrollbar::State>,
     pub confirm: Option<Close>,
     pub closing_window: bool,
@@ -141,6 +144,7 @@ impl Pane {
     pub fn visible(&self, visible: bool) {
         self.panel_visible.set(visible);
         if !visible {
+            self.links.borrow_mut().clear();
             self.scrollbar.borrow_mut().cancel();
         }
         let active = self.sessions.active_id();
@@ -157,6 +161,7 @@ impl Pane {
         let mods = ctx.input(|i| i.modifiers);
         self.keys.get_mut().reset(mods);
         self.drag.set(None);
+        self.links.get_mut().clear();
         self.scrollbar.get_mut().cancel();
         self.screen.get_mut().take();
         self.grid.set(None);
@@ -646,7 +651,35 @@ impl Pane {
         let painter = ui.painter().with_clip_rect(body);
         painter.rect_filled(body, 0., rgb(screen.background));
         // Fixed terminal cells: background runs and same-style ASCII glyph runs.
-        paint_screen(&painter, grid, screen, model.active);
+        let links_enabled = !screen.mode.contains(Mode::ALT_SCREEN)
+            && (!self.active_running() || !screen.mode.intersects(Mode::MOUSE_MODE));
+        let hovered_link = (links_enabled
+            && ui.is_enabled()
+            && ui.ctx().input(|i| i.focused)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && response.contains_pointer()
+            && screen.columns == grid.cols
+            && screen.rows == grid.rows)
+            .then(|| ui.input(|i| i.pointer.hover_pos()))
+            .flatten()
+            .and_then(|pos| links::hit(screen, grid, pos));
+        paint_screen(
+            &painter,
+            grid,
+            screen,
+            model.active,
+            links_enabled,
+            hovered_link,
+            color(palette.editor.link),
+        );
+        if let Some(link) = hovered_link {
+            if ui.input(|i| pure_ctrl(i.modifiers)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if link.osc {
+                response.clone().on_hover_text(&link.address);
+            }
+        }
         // Failure before any terminal output is visible even in a narrow
         // header filled with four tabs. Existing output stays intact.
         if matches!(session.status(), Status::Failed(_))
@@ -753,6 +786,17 @@ impl Pane {
         {
             self.send(data);
         }
+        if scrollbar_claimed
+            || !ui.is_enabled()
+            || !owner
+            || !links_enabled
+            || screen.columns != grid.cols
+            || screen.rows != grid.rows
+            || !ui.ctx().input(|i| i.focused)
+            || egui::Popup::is_any_open(ui.ctx())
+        {
+            self.links.borrow_mut().clear();
+        }
         if !scrollbar_claimed
             && ui.is_enabled()
             && owner
@@ -791,6 +835,15 @@ impl Pane {
     pub fn owns(&self, id: TabId) -> bool {
         self.sessions.active_id() == Some(id)
     }
+    pub fn open_link(&self, ctx: &Context, id: TabId) {
+        if let Some(address) = self.links.borrow_mut().take(id)
+            && self.owns(id)
+            && msstudio::links::is_http_link(&address)
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(address));
+        }
+    }
+
     pub fn copy(&self, ctx: &Context) {
         if let Some(session) = self.session() {
             match session.selection() {
@@ -838,6 +891,9 @@ impl Pane {
         let mut state = self.keys.borrow_mut();
         let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
         let owned = owner && focused;
+        if !owned {
+            self.links.borrow_mut().clear();
+        }
         if !focused {
             self.scrollbar.borrow_mut().cancel();
         } else if !owner {
@@ -922,7 +978,25 @@ impl Pane {
                 .collect::<Vec<_>>()
         });
         let hovered = response.contains_pointer();
+        let id = self.sessions.active_id().expect("active terminal");
+        let link_allowed = !mode.intersects(Mode::ALT_SCREEN | Mode::MOUSE_MODE)
+            && !screen.mode.contains(Mode::ALT_SCREEN);
+        let mut links = self.links.borrow_mut();
+        let ambiguous = ui.input(|i| links::ambiguous(&i.raw.events)) || session.dirty();
+        links.reconcile(screen, grid, id);
+        if !link_allowed {
+            links.clear();
+        }
         for event in events {
+            if link_allowed {
+                let can_press = hovered
+                    && self.drag.get().is_none()
+                    && (response.is_pointer_button_down_on()
+                        || response.clicked_by(PointerButton::Primary));
+                if links.route(&event, response, screen, grid, id, can_press, ambiguous) {
+                    continue;
+                }
+            }
             match event {
                 Event::PointerButton {
                     pos,
@@ -1072,6 +1146,10 @@ impl Pane {
                 }
                 _ => {}
             }
+        }
+        links.finish_frame(ui.ctx());
+        if links.request_ready() {
+            self.request.set(Some(Request::OpenLink(id)));
         }
     }
 }
@@ -1254,7 +1332,21 @@ fn reduce_input(
 fn rgb(c: RGB) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
 }
-fn paint_screen(painter: &egui::Painter, grid: Grid, screen: &Screen, active: bool) {
+fn paint_screen(
+    painter: &egui::Painter,
+    grid: Grid,
+    screen: &Screen,
+    active: bool,
+    links_enabled: bool,
+    hovered: Option<&msstudio::terminal::TerminalLink>,
+    blue: Color32,
+) {
+    let link_at = |i: usize| {
+        let c = &screen.cells[i];
+        (links_enabled && !screen.links.is_empty())
+            .then(|| screen.link_at(c.row, c.column))
+            .flatten()
+    };
     let rect_for = |row: usize, col: usize, width: usize| {
         Rect::from_min_size(
             grid.rect.min + vec2(col as f32 * grid.cell.x, row as f32 * grid.cell.y),
@@ -1315,8 +1407,11 @@ fn paint_screen(painter: &egui::Painter, grid: Grid, screen: &Screen, active: bo
             && cursor.is_some_and(|cur| {
                 cur.shape == Shape::Block && cur.row == c.row && cur.column == c.column
             });
+        let linked = link_at(i).is_some();
         let fg = if under_cursor {
             rgb(c.background)
+        } else if linked {
+            blue
         } else {
             rgb(c.foreground)
         };
@@ -1335,6 +1430,7 @@ fn paint_screen(painter: &egui::Painter, grid: Grid, screen: &Screen, active: bo
                 let next = &screen.cells[end];
                 if next.row != c.row
                     || next.column != screen.cells[end - 1].column + 1
+                    || link_at(end).is_some() != linked
                     || next.foreground != c.foreground
                     || next.flags != c.flags
                     || !next.character.is_ascii()
@@ -1382,6 +1478,33 @@ fn paint_screen(painter: &egui::Painter, grid: Grid, screen: &Screen, active: bo
             painter.hline(rect.x_range(), rect.center().y, Stroke::new(1., fg));
         }
         i = end;
+    }
+    if let Some(link) = hovered {
+        let mut start = link.cells.start;
+        while start < link.cells.end {
+            let row = start / screen.columns;
+            let col = start % screen.columns;
+            let end = link.cells.end.min((row + 1) * screen.columns);
+            let mut first = start;
+            while first < end {
+                while first < end && screen.link_at(row, first % screen.columns) != Some(link) {
+                    first += 1;
+                }
+                let mut last = first;
+                while last < end && screen.link_at(row, last % screen.columns) == Some(link) {
+                    last += 1;
+                }
+                if first < last {
+                    let rect = rect_for(row, col + first - start, last - first)
+                        .intersect(painter.clip_rect());
+                    if rect.is_positive() {
+                        painter.hline(rect.x_range(), rect.bottom() - 2., Stroke::new(1., blue));
+                    }
+                }
+                first = last;
+            }
+            start = end;
+        }
     }
 }
 

@@ -35,7 +35,7 @@ pub fn detect_comments(
             } else {
                 comment.len()
             };
-            detect_in_comment(&comment[prefix..end], range.start + prefix, &mut links);
+            detect_in_text(&comment[prefix..end], range.start + prefix, &mut links);
             if links.len() == MAX_LINKS {
                 break;
             }
@@ -44,7 +44,17 @@ pub fn detect_comments(
     links
 }
 
-fn detect_in_comment(source: &str, base: usize, links: &mut Vec<Range<usize>>) {
+/// Тот же лексический детектор для открытого текста (например, VT-вывода),
+/// без удаления маркеров комментария.
+pub(crate) fn detect_text(source: &str) -> Vec<Range<usize>> {
+    let mut links = Vec::new();
+    if source.len() <= MAX_SOURCE_BYTES {
+        detect_in_text(source, 0, &mut links);
+    }
+    links
+}
+
+fn detect_in_text(source: &str, base: usize, links: &mut Vec<Range<usize>>) {
     let bytes = source.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() && links.len() < MAX_LINKS {
