@@ -469,7 +469,13 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{LogWatcher, WatchEvent};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "watch_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::{LogWatcher, WatchEvent};
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod unsupported {
     use super::super::LogScope;
     use std::io;
@@ -489,5 +495,5 @@ mod unsupported {
         }
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub use unsupported::{LogWatcher, WatchEvent};

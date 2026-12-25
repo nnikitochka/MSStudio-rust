@@ -10,7 +10,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+        FILE_ID_EXTD_DIR_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
         GetFileInformationByHandleEx,
     },
 };
@@ -23,6 +23,8 @@ pub(crate) struct DirEntry {
     pub(crate) size: u64,
     /// NT timestamp: 100 ns units since 1601-01-01 UTC.
     pub(crate) last_write_time: i64,
+    pub(crate) change_time: i64,
+    pub(crate) file_id: [u8; 16],
 }
 
 pub(crate) struct DirEntries {
@@ -48,16 +50,16 @@ impl DirEntries {
     fn next_record(&mut self) -> io::Result<Option<DirEntry>> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let bytes = size_of::<u64>() * self.buffer.len();
-        let header = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        let header = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
         loop {
             let offset = match self.offset {
                 Some(offset) => offset,
                 None => {
                     self.buffer.fill(0);
                     let class = if self.started {
-                        FileIdBothDirectoryInfo
+                        FileIdExtdDirectoryInfo
                     } else {
-                        FileIdBothDirectoryRestartInfo
+                        FileIdExtdDirectoryRestartInfo
                     };
                     // SAFETY: the live directory HANDLE and aligned buffer remain valid for the call.
                     let ok = unsafe {
@@ -79,12 +81,12 @@ impl DirEntries {
                     0
                 }
             };
-            if bytes - offset < size_of::<FILE_ID_BOTH_DIR_INFO>() {
+            if bytes - offset < size_of::<FILE_ID_EXTD_DIR_INFO>() {
                 return Err(invalid());
             }
             // SAFETY: offset and full header are inside the initialized native buffer.
             let base = unsafe { self.buffer.as_ptr().cast::<u8>().add(offset) };
-            let info = unsafe { base.cast::<FILE_ID_BOTH_DIR_INFO>().read_unaligned() };
+            let info = unsafe { base.cast::<FILE_ID_EXTD_DIR_INFO>().read_unaligned() };
             let next = info.NextEntryOffset as usize;
             let available = if next == 0 { bytes - offset } else { next };
             let length = info.FileNameLength as usize;
@@ -110,6 +112,8 @@ impl DirEntries {
                 attributes: info.FileAttributes,
                 size: u64::try_from(info.EndOfFile).map_err(|_| invalid())?,
                 last_write_time: info.LastWriteTime,
+                change_time: info.ChangeTime,
+                file_id: info.FileId.Identifier,
             }));
         }
     }

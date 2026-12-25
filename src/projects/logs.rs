@@ -613,22 +613,14 @@ fn private_cache(storage: &Path) -> Result<File, LogError> {
 
 #[cfg(windows)]
 fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError> {
-    use crate::project_files::safe_open::windows::{PinnedDir, entries::DirEntries, valid_name};
-    use std::time::Duration;
+    use super::artifact_stamp::windows_file_time;
+    use crate::project_files::safe_open::windows::{
+        PinnedDir, entries::DirEntries, file_identity, valid_name,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
-    fn modified_time(ticks: i64) -> Option<SystemTime> {
-        let ticks = ticks.checked_sub(116_444_736_000_000_000)?;
-        let abs = ticks.unsigned_abs();
-        let duration = Duration::new(abs / 10_000_000, ((abs % 10_000_000) * 100) as u32);
-        if ticks < 0 {
-            SystemTime::UNIX_EPOCH.checked_sub(duration)
-        } else {
-            SystemTime::UNIX_EPOCH.checked_add(duration)
-        }
-    }
     let root = PinnedDir::open(root)?;
     let dir = match root.child("logs".as_ref()) {
         Ok(dir) => dir,
@@ -641,6 +633,7 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
         }
         Err(error) => return Err(error.into()),
     };
+    let volume = file_identity(dir.handle())?.volume;
     let mut rows = Vec::new();
     let mut limited = false;
     for (index, entry) in DirEntries::new(&dir).enumerate() {
@@ -658,9 +651,10 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
             continue;
         }
         let relative = Path::new("logs").join(&entry.name);
-        let (Some(archive), Some(modified)) =
-            (log_kind(&relative), modified_time(entry.last_write_time))
-        else {
+        let (Some(archive), Some(modified)) = (
+            log_kind(&relative),
+            windows_file_time(entry.last_write_time),
+        ) else {
             continue;
         };
         let name: Arc<str> = entry
@@ -677,6 +671,7 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
             archive,
             modified,
             size: entry.size,
+            identity: FileStamp::for_directory_entry(&entry, volume).map(LogIdentity),
             date,
             sequence,
         });
@@ -771,6 +766,14 @@ mod tests {
         );
         assert_eq!(rows[1].date.as_deref(), Some("2026.12.24"));
         assert_eq!(rows[2].sequence.as_deref(), Some("(2)"));
+        #[cfg(windows)]
+        for row in &rows {
+            let file = safe_open::open_regular_file(&root, &row.relative).unwrap();
+            assert_eq!(
+                row.identity,
+                Some(LogIdentity(FileStamp::for_file(&file).unwrap()))
+            );
+        }
         #[cfg(unix)]
         assert_eq!(
             logs.open(scope.clone(), PathBuf::from("logs/fake.log"), None, &cancel)

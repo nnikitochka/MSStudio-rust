@@ -71,6 +71,24 @@ impl FileStamp {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn for_directory_entry(
+        entry: &crate::project_files::safe_open::windows::entries::DirEntry,
+        volume: u64,
+    ) -> Option<Self> {
+        let modified = windows_file_time(entry.last_write_time)?
+            .duration_since(UNIX_EPOCH)
+            .ok()?;
+        Some(Self {
+            size: entry.size,
+            modified_seconds: modified.as_secs(),
+            modified_nanos: modified.subsec_nanos(),
+            volume,
+            file_id: entry.file_id,
+            changed: entry.change_time,
+        })
+    }
+
     pub fn len(&self) -> u64 {
         self.size
     }
@@ -95,4 +113,16 @@ fn windows_change_time(file: &File) -> io::Result<i64> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.ChangeTime)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_file_time(ticks: i64) -> Option<std::time::SystemTime> {
+    let ticks = ticks.checked_sub(116_444_736_000_000_000)?;
+    let abs = ticks.unsigned_abs();
+    let duration = std::time::Duration::new(abs / 10_000_000, ((abs % 10_000_000) * 100) as u32);
+    if ticks < 0 {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
 }

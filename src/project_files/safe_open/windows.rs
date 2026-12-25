@@ -16,9 +16,10 @@ use std::{
 
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_ID_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo, FileIdInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+    SetFileInformationByHandle,
 };
 
 use windows_sys::{
@@ -39,8 +40,8 @@ use windows_sys::{
         Security::SECURITY_DESCRIPTOR,
         Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_WRITE_THROUGH,
-            FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-            SYNCHRONIZE,
+            FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -163,7 +164,7 @@ impl PinnedDir {
             FILE_GENERIC_READ,
             self.share,
             disposition,
-            FILE_DIRECTORY_FILE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             security,
         )?;
         let meta = file.metadata()?;
@@ -220,7 +221,7 @@ impl PinnedDir {
                 FILE_ATTRIBUTE_NORMAL,
                 share,
                 disposition,
-                options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                options | FILE_OPEN_REPARSE_POINT,
                 std::ptr::null(),
                 0,
             )
@@ -232,6 +233,47 @@ impl PinnedDir {
         }
         // SAFETY: успешный NtCreateFile передаёт принадлежность HANDLE вызывающему.
         Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Asynchronous directory handle for native notifications, opened relative
+    /// to its verified parent. Unlike an editing pin, this handle permits
+    /// deletion/rename and never holds the ancestor chain after return.
+    pub(crate) fn reopen_directory_for_watch(&self) -> io::Result<File> {
+        let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let file = if self.ancestors.len() == 1 {
+            // A drive root has no path components that could be redirected.
+            OpenOptions::new()
+                .access_mode(access)
+                .share_mode(share)
+                .custom_flags(
+                    FILE_FLAG_BACKUP_SEMANTICS
+                        | FILE_FLAG_OPEN_REPARSE_POINT
+                        | FILE_FLAG_OVERLAPPED,
+                )
+                .open(&self.path)?
+        } else {
+            let parent = Self {
+                path: self.path.parent().ok_or_else(invalid)?.to_owned(),
+                ancestors: self.ancestors[..self.ancestors.len() - 1].to_vec(),
+            };
+            parent.open_relative(
+                self.path.file_name().ok_or_else(invalid)?,
+                access,
+                share,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                std::ptr::null(),
+            )?
+        };
+        let meta = file.metadata()?;
+        if !meta.is_dir()
+            || is_indirect(&meta)
+            || file_identity(&file)? != file_identity(self.handle())?
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(file)
     }
 
     pub(crate) fn contains_identity(&self, identity: &FileIdentity) -> io::Result<bool> {
@@ -321,7 +363,7 @@ impl PinnedDir {
             access | FILE_READ_ATTRIBUTES,
             options.share,
             disposition,
-            native,
+            native | FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null(),
         )?;
         let meta = file.metadata()?;
