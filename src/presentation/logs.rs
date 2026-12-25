@@ -2,8 +2,8 @@
 use super::{Effect, FocusTarget, PanelId, Presentation};
 use crate::localization::Key;
 use msstudio::projects::{
-    LogEntry, LogError, LogHit, LogListing, LogPage, LogScope, LogSearchResult, MAX_QUERY_CHARS,
-    OpenLog, WatchEvent,
+    LogEntry, LogError, LogHit, LogListing, LogScope, LogSearchResult, MAX_QUERY_CHARS, OpenLog,
+    WatchEvent,
 };
 use std::{
     sync::{
@@ -12,6 +12,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+mod display;
+pub(crate) use display::DisplayLogPage;
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -61,8 +64,8 @@ pub(crate) struct LogRequest {
 pub(crate) enum LogResult {
     List(LogListing),
     Search(LogSearchResult),
-    Open(Arc<OpenLog>, LogPage),
-    Page(LogPage),
+    Open(Arc<OpenLog>, DisplayLogPage),
+    Page(DisplayLogPage),
     Failed(LogError),
 }
 pub(crate) struct LogQueryEdit {
@@ -138,7 +141,7 @@ pub(crate) struct LogViewerModel {
     pub id: u64,
     pub name: Arc<str>,
     pub active: bool,
-    pub page: Option<LogPage>,
+    pub page: Option<DisplayLogPage>,
     pub can_previous: bool,
     pub busy: bool,
     pub notice: Option<Key>,
@@ -149,7 +152,7 @@ struct Viewer {
     name: Arc<str>,
     active: bool,
     handle: Option<Arc<OpenLog>>,
-    page: Option<LogPage>,
+    page: Option<DisplayLogPage>,
     previous: Vec<u64>,
     pending_offset: Option<u64>,
     notice: Option<Key>,

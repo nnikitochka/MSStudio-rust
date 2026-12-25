@@ -162,6 +162,7 @@ fn colon(part: &str, state: &mut State) {
 }
 
 pub(super) fn apply(params: &str, state: &mut State) {
+    state.explicit = true;
     let mut fields = params.split(';');
     while let Some(part) = fields.next() {
         if part.contains(':') {
@@ -170,7 +171,7 @@ pub(super) fn apply(params: &str, state: &mut State) {
         }
         let Some(code) = number(part) else { continue };
         match code {
-            0 => *state = State::default(),
+            0 => *state = State::reset(),
             1 => state.style.bold = true,
             2 => state.style.dim = true,
             3 => state.style.italic = true,

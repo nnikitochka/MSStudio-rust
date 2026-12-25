@@ -1,7 +1,7 @@
 //! Правая плоская панель Logs и ограниченный выделяемый read-only просмотр.
 use eframe::egui::{
-    self, Align, Align2, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, TextFormat,
-    Ui, pos2, text::LayoutJob, vec2,
+    self, Align, Align2, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
+    vec2,
 };
 
 use super::{
@@ -16,6 +16,8 @@ use crate::{
     presentation::{Action, LogQueryEdit, LogViewerModel, LogsModel, PanelId},
     theme::metrics,
 };
+
+mod text;
 
 impl Studio {
     pub(super) fn logs_panel(
@@ -510,16 +512,19 @@ impl Studio {
         if page.lossy {
             child.weak(self.localization.text(Key::LogsLossy));
         }
-        // A shared native Find bar owns page text only; initially hidden.
-        // Search/clipboard use the same visible snapshot (styling can strip control codes).
-        let visible = page.text.clone();
+        if page.limited {
+            child.weak(self.localization.text(Key::LogsColorsLimited));
+        }
+        // Finder and clipboard share the immutable visible projection from
+        // the worker. The original byte offsets above remain raw.
+        let visible = &page.visible;
         let body = child.available_rect_before_wrap();
         let (body, find) = find::render_log(
             &mut child,
             body,
             find::LogFindTarget {
                 id: model.id,
-                text: &visible,
+                text: visible,
                 editor_active,
                 seed: model.seed_query.as_deref(),
             },
@@ -541,41 +546,24 @@ impl Studio {
                 cache.id == model.id
                     && cache.offset == page.offset
                     && cache.ppp == ppp
+                    && std::sync::Arc::ptr_eq(&cache.visible, visible)
+                    && same_styles(cache.styles.as_ref(), page.styles.as_ref())
                     && same_marks(cache.marks.as_ref(), find.marks.as_ref())
             });
         let cached = cached.unwrap_or_else(|| {
-            let format = TextFormat {
-                font_id: FontId::monospace(14.),
-                line_height: Some(metrics::EDITOR_LINE_HEIGHT),
-                color: color(self.palette.primary),
-                ..Default::default()
-            };
-            let mut job = LayoutJob::default();
-            let mut last = 0;
-            if let Some(marks) = &find.marks {
-                for (index, range) in marks.ranges().iter().enumerate() {
-                    if index >= 1024 && Some(index) != marks.current() {
-                        continue;
-                    }
-                    if range.start > last {
-                        job.append(&visible[last..range.start], 0., format.clone());
-                    }
-                    let mut hit = format.clone();
-                    hit.background = color(if Some(index) == marks.current() {
-                        self.palette.selection
-                    } else {
-                        self.palette.editor.find_result
-                    });
-                    job.append(&visible[range.clone()], 0., hit);
-                    last = range.end;
-                }
-            }
-            job.append(&visible[last..], 0., format);
-            job.wrap.max_width = f32::INFINITY;
+            let job = text::job(
+                visible,
+                page.styles.as_deref().unwrap_or(&[]),
+                find.marks.as_ref().map_or(&[][..], find::LogMarks::ranges),
+                find.marks.as_ref().and_then(find::LogMarks::current),
+                self.palette,
+            );
             let galley = child.fonts_mut(|fonts| fonts.layout_job(job));
             let cached = PageGalley {
                 id: model.id,
                 offset: page.offset,
+                visible: visible.clone(),
+                styles: page.styles.clone(),
                 marks: find.marks.clone(),
                 ppp,
                 galley,
@@ -628,6 +616,8 @@ impl Studio {
 struct PageGalley {
     id: u64,
     offset: u64,
+    visible: std::sync::Arc<str>,
+    styles: Option<std::sync::Arc<[msstudio::text_colors::Span]>>,
     marks: Option<find::LogMarks>,
     ppp: u32,
     galley: std::sync::Arc<egui::Galley>,
@@ -641,6 +631,17 @@ fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    }
+}
+
+fn same_styles(
+    a: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
+    b: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
     }
 }

@@ -67,7 +67,8 @@ impl FormatPolicy {
 pub struct StyledText<'a> {
     /// Borrowed for ordinary, untouched text. Copy/find use this projection.
     pub text: Cow<'a, str>,
-    /// Sorted, nonoverlapping, nondefault runs in visible text.
+    /// Sorted, nonoverlapping explicit runs in visible text. A default style
+    /// here is intentional (e.g. after reset), unlike an unformatted gap.
     pub spans: Vec<Span>,
     /// Styling was limited by bounds, but visible content was not truncated.
     pub limited: bool,
@@ -81,11 +82,20 @@ const MAX_PAINTS: usize = 128;
 struct State {
     style: Style,
     paint: Option<usize>,
+    explicit: bool,
 }
 impl State {
     fn color(&mut self, color: Color) {
         self.style.foreground = Some(color);
         self.paint = None;
+        self.explicit = true;
+    }
+
+    fn reset() -> Self {
+        Self {
+            explicit: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -170,7 +180,7 @@ impl Builder {
         let start = output.len();
         output.push_str(text);
         let end = output.len();
-        if state.style != Style::default() || state.paint.is_some() {
+        if state.explicit {
             if let Some(last) = self.runs.last_mut()
                 && last.range.end == start
                 && last.state.style == state.style
@@ -211,7 +221,7 @@ impl Builder {
     }
 
     fn push_span(spans: &mut Vec<Span>, range: Range<usize>, style: Style) -> bool {
-        if style == Style::default() || range.is_empty() {
+        if range.is_empty() {
             return true;
         }
         if let Some(last) = spans.last_mut()
@@ -420,6 +430,22 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
         let tail = &source[at..];
         let ch = tail.chars().next().unwrap();
         let n = ch.len_utf8();
+        if ch == '\n'
+            && frames.is_empty()
+            && state.explicit
+            && state.style == Style::default()
+            && state.paint.is_none()
+        {
+            // A recorded reset is authoritative for the rest of this physical
+            // line. The next unmarked line may use its own inferred severity.
+            builder.begin(source, start);
+            builder.emit(&source[start..at + n], state);
+            state.explicit = false;
+            at += n;
+            start = at;
+            in_url = false;
+            continue;
+        }
         if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'') {
             in_url = false;
         } else if matches!(ch, 'h' | 'H')
@@ -508,17 +534,19 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
                         ..Style::default()
                     },
                     paint: None,
+                    explicit: true,
                 };
             }
             Token::Legacy(Legacy::Decoration(decoration)) => {
-                decoration.apply(&mut state.style, true)
+                state.explicit = true;
+                decoration.apply(&mut state.style, true);
             }
-            Token::Legacy(Legacy::Reset) => state = State::default(),
+            Token::Legacy(Legacy::Reset) => state = State::reset(),
             Token::Reset => {
                 if !frames.is_empty() {
                     close_frames(&mut frames, &mut builder, 0);
                 }
-                state = State::default();
+                state = State::reset();
             }
             Token::Close(key) => {
                 let first = frames.iter().rposition(|frame| frame.key == key).unwrap();
@@ -531,6 +559,7 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
             } => {
                 if !self_closing {
                     let prior = state;
+                    state.explicit = true;
                     let mut paint = None;
                     match effect {
                         Effect::Color(rgb) => state.color(Color::Rgb(rgb)),

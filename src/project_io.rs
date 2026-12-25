@@ -15,8 +15,8 @@ use msstudio::projects::{
 
 use crate::{
     presentation::{
-        ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation, LogRequest,
-        LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
+        DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, LogOperation,
+        LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -148,7 +148,9 @@ impl ProjectIo {
                             hit,
                         } => repository
                             .open_hit(scope, relative, previous, hit.as_deref(), &request.cancel)
-                            .map(|(handle, page)| LogResult::Open(handle, page)),
+                            .map(|(handle, page)| {
+                                LogResult::Open(handle, DisplayLogPage::from(page))
+                            }),
                         LogOperation::Search {
                             scope,
                             listing,
@@ -165,7 +167,7 @@ impl ProjectIo {
                         } else {
                             repository.page(&handle, offset, &request.cancel)
                         }
-                        .map(LogResult::Page),
+                        .map(|page| LogResult::Page(DisplayLogPage::from(page))),
                     }
                 }))
                 .unwrap_or(Err(LogError::Invalid))

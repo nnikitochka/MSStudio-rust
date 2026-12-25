@@ -18,7 +18,7 @@ pub(crate) use crate::workspace::{
 };
 pub(crate) use editing::EditExit;
 pub(crate) use logs::{
-    LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
+    DisplayLogPage, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
 };
 use msstudio::{
     config_search::SearchWorker,

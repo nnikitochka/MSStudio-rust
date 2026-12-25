@@ -42,6 +42,7 @@ keys! {
     LogsNext => "logs.next",
     LogsBytes => "logs.bytes",
     LogsLossy => "logs.lossy",
+    LogsColorsLimited => "logs.colors_limited",
     LogsFindPageScope => "logs.find_page_scope",
     LogsError => "logs.error",
     LogsChanged => "logs.changed",

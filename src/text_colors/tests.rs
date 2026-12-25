@@ -27,7 +27,6 @@ fn assert_runs(text: &StyledText<'_>) {
                 && text.text.is_char_boundary(span.range.end)
         );
         assert!(span.range.end <= text.text.len());
-        assert_ne!(span.style, Style::default());
         previous = span.range.end;
     }
 }
@@ -268,4 +267,31 @@ fn hostile_mixed_utf8_is_linear_and_has_no_raw_escape_controls() {
         );
         assert!(p.spans.len() <= MAX_SPANS);
     }
+}
+
+#[test]
+fn explicit_default_after_reset_is_distinct_from_unformatted_gap() {
+    let source = "plain &aA&rB<red>C</red>D[31mE[0mF<reset>G";
+    let p = logs(source);
+    assert_eq!(p.text, "plain ABCDEFG");
+    assert!(!p.spans.iter().any(|span| span.range.contains(&0)));
+    for letter in ['B', 'D', 'F', 'G'] {
+        let at = p.text.find(letter).unwrap();
+        assert!(
+            p.spans
+                .iter()
+                .any(|span| span.range.contains(&at) && span.style == Style::default())
+        );
+    }
+    let p = logs("<red>A</red>B");
+    assert!(!p.spans.iter().any(|span| span.range.contains(&1)));
+    let p = logs("&aA&rB\n[WARN] next");
+    assert!(
+        p.spans
+            .iter()
+            .any(|span| span.range.contains(&1) && span.style == Style::default())
+    );
+    assert!(!p.spans.iter().any(|span| span.range.contains(&3)));
+    let p = logs("<red>A\nB</red>");
+    assert_eq!(fg(&p, 2), rgb([255, 85, 85]));
 }
