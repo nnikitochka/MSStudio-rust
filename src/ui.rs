@@ -954,13 +954,7 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<editor::DocumentUpdate> {
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
-        self.rails(
-            ui,
-            layout.left_rail,
-            layout.right_rail,
-            &model.rails,
-            actions,
-        );
+        self.rails(ui, layout.left_rail, &model.rails, actions);
         for rect in layout.island_surfaces() {
             island(ui, rect, self.palette);
         }
@@ -978,9 +972,6 @@ impl Studio {
         } else {
             self.editor(ui, layout.editor, &model.editor, actions)
         };
-        if let (Some(rect), Some(panel)) = (layout.details, &model.details) {
-            self.details_panel(ui, rect, panel, actions);
-        }
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);
         }
@@ -1826,19 +1817,19 @@ mod tests {
         let other = workspace.file_ids()[1];
         assert!(workspace.accept_loaded_file(
             other,
-            LoadedFile::Text(LoadedDocument::new(
+            LoadedFile::Text(Box::new(LoadedDocument::new(
                 "other".into(),
                 Ok(None),
                 std::path::Path::new("b.txt")
-            ))
+            )))
         ));
         assert!(workspace.accept_loaded_file(
             file,
-            LoadedFile::Text(LoadedDocument::new(
+            LoadedFile::Text(Box::new(LoadedDocument::new(
                 "old".into(),
                 Ok(None),
                 std::path::Path::new("a.txt")
-            ))
+            )))
         ));
         let context = Context::default();
         let mut state = Presentation::new(Localization::russian());

@@ -20,7 +20,7 @@ fn model(rows: usize, selected: usize) -> SwitcherModel {
         title: Key::SwitcherTitle,
         recent_files_title: Key::SwitcherRecentFiles,
         tool_windows_title: Key::SwitcherToolWindows,
-        tools: [PanelId::Project, PanelId::Terminal, PanelId::Details]
+        tools: [PanelId::Project, PanelId::Terminal]
             .into_iter()
             .map(|panel| {
                 entry(

@@ -46,17 +46,15 @@ use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, Workspa
 pub(crate) enum PanelId {
     Project,
     Terminal,
-    Details,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Terminal, Self::Details];
+    pub(crate) const ALL: [Self; 2] = [Self::Project, Self::Terminal];
 
     const fn index(self) -> usize {
         match self {
             Self::Project => 0,
             Self::Terminal => 1,
-            Self::Details => 2,
         }
     }
 }
@@ -71,7 +69,6 @@ pub(crate) enum FocusTarget {
 pub(crate) struct PanelSizes {
     /// Предпочтительные ширины в логических единицах, без временного сжатия.
     pub project_width: u16,
-    pub details_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
 }
@@ -80,7 +77,6 @@ impl Default for PanelSizes {
     fn default() -> Self {
         Self {
             project_width: DEFAULT_SIDE_WIDTH,
-            details_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
         }
     }
@@ -91,7 +87,6 @@ impl PanelSizes {
         let (size, limit) = match panel {
             PanelId::Project => (&mut self.project_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
-            PanelId::Details => (&mut self.details_width, MAX_SIDE_WIDTH),
         };
         let target = value.min(limit);
         if *size == target {
@@ -230,8 +225,8 @@ pub(crate) struct Presentation {
     workspace: Workspace,
     projects: projects::Projects,
     session: session::Session,
-    visible: [bool; 3],
-    restore_panels: Option<([bool; 3], Option<PanelId>)>,
+    visible: [bool; 2],
+    restore_panels: Option<([bool; 2], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     sizes: PanelSizes,
@@ -270,7 +265,7 @@ impl Presentation {
             workspace: Workspace::default(),
             projects: projects::Projects::default(),
             session: session::Session::default(),
-            visible: [true, true, false],
+            visible: [true, true],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -516,7 +511,7 @@ impl Presentation {
     fn toggle_all_panels(&mut self) -> bool {
         if self.visible.iter().any(|&visible| visible) {
             self.restore_panels = Some((self.visible, self.maximized_panel));
-            self.visible = [false; 3];
+            self.visible = [false; 2];
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
@@ -996,17 +991,16 @@ mod tests {
     fn panel_hiding_restores_layout_and_keeps_sizes() {
         let mut state = Presentation::default();
         state.dispatch(Action::ResizePanel(PanelId::Project, 310));
-        state.dispatch(Action::TogglePanel(PanelId::Details));
-        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
-        assert_eq!(state.model().maximized_panel, Some(PanelId::Details));
-        state.dispatch(Action::TogglePanelMaximized(PanelId::Details));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Project));
+        assert_eq!(state.model().maximized_panel, Some(PanelId::Project));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Project));
         assert_eq!(state.model().maximized_panel, None);
         state.dispatch(Action::ToggleAllPanels);
         let model = state.model();
-        assert!(model.project.is_none() && model.details.is_none() && model.terminal.is_none());
+        assert!(model.project.is_none() && model.terminal.is_none());
         state.dispatch(Action::ToggleAllPanels);
         let model = state.model();
-        assert!(model.project.is_some() && model.details.is_some() && model.terminal.is_some());
+        assert!(model.project.is_some() && model.terminal.is_some());
         assert_eq!(model.sizes.project_width, 310);
         state.dispatch(Action::FocusPanel(PanelId::Terminal));
         state.dispatch(Action::HideActivePanel);

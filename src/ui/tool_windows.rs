@@ -1,12 +1,12 @@
 use super::{
     Studio,
-    widgets::{color, control_action, header_divider, section, text, toolbar_cell},
+    widgets::{control_action, header_divider, section, text, toolbar_cell},
 };
 use crate::{
-    presentation::{Action, Control, DetailsModel, TerminalModel},
+    presentation::{Action, Control, TerminalModel},
     theme::{Palette, metrics},
 };
-use eframe::egui::{Align, Align2, FontId, Layout, Rect, Sense, Ui, pos2};
+use eframe::egui::{Align, Align2, Layout, Rect, Sense, Ui, pos2};
 
 impl Studio {
     pub(super) fn console(
@@ -47,68 +47,6 @@ impl Studio {
             self.palette,
             actions,
         );
-    }
-
-    pub(super) fn details_panel(
-        &self,
-        ui: &mut Ui,
-        rect: Rect,
-        model: &DetailsModel,
-        actions: &mut Vec<Action>,
-    ) {
-        let mut ui = section(ui, "details-pane", rect, Layout::top_down(Align::Min));
-        let painter = ui.painter().clone();
-        let title = self.localization.text(model.title);
-        let heading = self.tool_window_heading(
-            &mut ui,
-            rect,
-            Heading {
-                title,
-                hide: model.hide,
-                focus: model.focus_action,
-                maximize: model.maximize_action,
-                active: model.active,
-                title_width: None,
-            },
-            actions,
-        );
-        let body = Rect::from_min_max(pos2(rect.left(), heading.bottom()), rect.max);
-        if !model.active
-            && body.is_positive()
-            && ui
-                .interact(body, ui.make_persistent_id("content-focus"), Sense::click())
-                .clicked()
-        {
-            actions.push(model.focus_action);
-        }
-        let x = rect.left() + 12.;
-        let y = rect.top() + metrics::PANE_HEADER_HEIGHT;
-        text(
-            &painter,
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            model
-                .file_name
-                .as_deref()
-                .unwrap_or(self.localization.text(model.empty)),
-            metrics::BODY_SIZE,
-            self.palette.primary,
-        );
-        text(
-            &painter,
-            pos2(x, y + 23.),
-            Align2::LEFT_TOP,
-            model.language.unwrap_or(""),
-            metrics::SMALL_SIZE,
-            self.palette.muted,
-        );
-        let notice = painter.layout(
-            self.localization.text(model.notice).to_owned(),
-            FontId::proportional(metrics::SMALL_SIZE),
-            color(self.palette.secondary),
-            (rect.width() - 24.).max(1.),
-        );
-        painter.galley(pos2(x, y + 44.), notice, color(self.palette.secondary));
     }
 
     /// Заголовок tool window активирует её; двойной клик разворачивает

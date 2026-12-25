@@ -469,6 +469,7 @@ mod tests {
             result: project
                 .read_text(&source)
                 .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path()))
+                .map(Box::new)
                 .map(crate::workspace::LoadedFile::Text)
                 .map_err(msstudio::image_preview::ImagePreviewError::Project),
         });
@@ -524,6 +525,7 @@ mod tests {
             result: project
                 .read_text(&source)
                 .map(|text| LoadedDocument::new(text, Ok(None), source.relative_path()))
+                .map(Box::new)
                 .map(crate::workspace::LoadedFile::Text)
                 .map_err(msstudio::image_preview::ImagePreviewError::Project),
         });

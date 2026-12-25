@@ -414,7 +414,6 @@ impl Studio {
         &self,
         ui: &mut Ui,
         left: Rect,
-        right: Rect,
         model: &RailsModel,
         actions: &mut Vec<Action>,
     ) {
@@ -423,30 +422,17 @@ impl Studio {
             Rect::from_center_size(pos2(left.center().x, left.top() + size.y * 0.5), size);
         let terminal =
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
-        let details =
-            Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
-        for (id, rect, control, right_stripe) in [
-            ("project-tool", project, model.project, false),
-            ("terminal-tool", terminal, model.terminal, false),
-            ("details-tool", details, model.details, true),
+        for (id, rect, control) in [
+            ("project-tool", project, model.project),
+            ("terminal-tool", terminal, model.terminal),
         ] {
-            actions.extend(self.rail_button(ui, id, rect, control, right_stripe));
+            actions.extend(self.rail_button(ui, id, rect, control));
         }
     }
 
-    fn rail_button(
-        &self,
-        ui: &mut Ui,
-        id: &str,
-        hit: Rect,
-        control: Control,
-        right_stripe: bool,
-    ) -> Option<Action> {
+    fn rail_button(&self, ui: &mut Ui, id: &str, hit: Rect, control: Control) -> Option<Action> {
         // SquareStripeButtonLook paints a 30×30 background inside a 37×40 hit target.
-        let painted = Rect::from_min_max(
-            hit.min + vec2(if right_stripe { 2. } else { 5. }, 5.),
-            hit.max - vec2(if right_stripe { 5. } else { 2. }, 5.),
-        );
+        let painted = Rect::from_min_max(hit.min + vec2(5., 5.), hit.max - vec2(2., 5.));
         let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
         let label = self.localization.text(control.label);
         let response = control_response(ui, id, hit.intersect(safe_window), label, control.enabled);

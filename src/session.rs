@@ -94,17 +94,19 @@ pub struct TabState {
 pub enum SessionPanel {
     Project,
     Terminal,
+    // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelState {
-    /// Порядок: проект, терминал, информация.
+    /// Формат v1: проект, терминал и зарезервированный старый слот Details.
     pub visible: [bool; 3],
     /// Ширина боковых панелей в логических единицах; в прежних сессиях — доля.
     pub project_size: u16,
     pub terminal_size: u16,
+    /// Зарезервированное поле v1; после нормализации не задаёт раскладку.
     pub details_size: u16,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
@@ -166,6 +168,17 @@ impl SessionState {
         let mut changed = self.panels.resolve_side_widths(reference_width);
         for project in &mut self.projects {
             changed |= project.panels.resolve_side_widths(reference_width);
+        }
+        changed
+    }
+
+    /// Удалённая панель принималась в v1. Сбрасываем её во всех
+    /// сохранённых профилях, не меняя размеры, вкладки и предпочтения
+    /// остальных панелей. Формат сохраняем совместимым с прежними читателями.
+    pub fn retire_file_details(&mut self) -> bool {
+        let mut changed = self.panels.retire_file_details();
+        for project in &mut self.projects {
+            changed |= project.panels.retire_file_details();
         }
         changed
     }
@@ -251,6 +264,26 @@ impl ProjectSessionState {
 }
 
 impl PanelState {
+    fn retire_file_details(&mut self) -> bool {
+        let before = self.clone();
+        self.visible[2] = false;
+        self.details_size = DEFAULT_SIDE_WIDTH;
+        if self.focus == Some(SessionPanel::Details) {
+            self.focus = None;
+        }
+        if self.maximized == Some(SessionPanel::Details) {
+            self.maximized = None;
+        }
+        self.restore = self.restore.and_then(|(mut visible, maximized)| {
+            visible[2] = false;
+            visible[..2].iter().any(|&v| v).then_some((
+                visible,
+                maximized.filter(|&panel| panel != SessionPanel::Details),
+            ))
+        });
+        *self != before
+    }
+
     fn resolve_side_widths(&mut self, reference_width: f32) -> bool {
         if self.side_sizes_are_widths {
             return false;

@@ -79,49 +79,52 @@ impl Presentation {
 
     fn panel_session(&self) -> PanelState {
         PanelState {
-            visible: self.visible,
+            visible: [self.visible[0], self.visible[1], false],
             project_size: self.sizes.project_width,
             terminal_size: self.sizes.terminal_ratio,
-            details_size: self.sizes.details_width,
+            details_size: msstudio::session::DEFAULT_SIDE_WIDTH,
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.map(to_saved_panel),
             focus: match self.focus {
                 FocusTarget::Editor => None,
                 FocusTarget::Panel(panel) => Some(to_saved_panel(panel)),
             },
-            restore: self
-                .restore_panels
-                .map(|(visible, maximized)| (visible, maximized.map(to_saved_panel))),
+            restore: self.restore_panels.map(|(visible, maximized)| {
+                (
+                    [visible[0], visible[1], false],
+                    maximized.map(to_saved_panel),
+                )
+            }),
         }
     }
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
-        self.visible = state.visible;
+        self.visible = [state.visible[0], state.visible[1]];
         self.sizes = PanelSizes::default();
         self.sizes.resize(PanelId::Project, state.project_size);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
-        self.sizes.resize(PanelId::Details, state.details_size);
         self.maximized_panel = state
             .maximized
-            .map(from_saved_panel)
+            .and_then(from_saved_panel)
             .filter(|&panel| self.panel_visible(panel));
         self.focus = state
             .focus
-            .map(from_saved_panel)
+            .and_then(from_saved_panel)
             .filter(|&panel| self.panel_visible(panel))
             .map_or(FocusTarget::Editor, FocusTarget::Panel);
         self.panel_history.clear();
         if let FocusTarget::Panel(panel) = self.focus {
             self.panel_history.push(panel);
         }
-        self.restore_panels = state.restore.map(|(visible, maximized)| {
-            (
+        self.restore_panels = state.restore.and_then(|(visible, maximized)| {
+            let visible = [visible[0], visible[1]];
+            visible.iter().any(|&v| v).then_some((
                 visible,
                 maximized
-                    .map(from_saved_panel)
+                    .and_then(from_saved_panel)
                     .filter(|panel| visible[panel.index()]),
-            )
+            ))
         });
     }
 
@@ -177,7 +180,8 @@ impl Presentation {
     /// проекта остаётся обычный диалог выбора.
     pub(crate) fn load_session(&mut self, mut state: SessionState) -> Effect {
         // Старые доли переводятся один раз до восстановления любого проекта.
-        if state.resolve_side_widths() {
+        let resolved = state.resolve_side_widths();
+        if state.retire_file_details() || resolved {
             self.session_changed();
         }
         self.session.projects = state.projects;
@@ -238,20 +242,62 @@ fn to_saved_panel(panel: PanelId) -> SessionPanel {
     match panel {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
-        PanelId::Details => SessionPanel::Details,
     }
 }
-fn from_saved_panel(panel: SessionPanel) -> PanelId {
+fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
     match panel {
-        SessionPanel::Project => PanelId::Project,
-        SessionPanel::Terminal => PanelId::Terminal,
-        SessionPanel::Details => PanelId::Details,
+        SessionPanel::Project => Some(PanelId::Project),
+        SessionPanel::Terminal => Some(PanelId::Terminal),
+        SessionPanel::Details => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_details_is_ignored_in_active_and_dormant_profiles() {
+        let id: ProjectId = serde_json::from_value(serde_json::json!(42)).unwrap();
+        let mut dormant = ProjectSessionState::new(id);
+        dormant.panels.visible = [false, true, true];
+        dormant.panels.focus = Some(SessionPanel::Details);
+        dormant.panels.maximized = Some(SessionPanel::Details);
+        dormant.panels.restore = Some(([false, false, true], Some(SessionPanel::Details)));
+        dormant.panels.project_size = 321;
+        let mut saved = SessionState {
+            projects: vec![dormant],
+            ..Default::default()
+        };
+        saved.panels.visible = [true, false, true];
+        saved.panels.focus = Some(SessionPanel::Details);
+        saved.panels.maximized = Some(SessionPanel::Details);
+        saved.panels.restore = Some(([true, true, true], Some(SessionPanel::Details)));
+        saved.panels.project_size = 355;
+        saved.panels.terminal_size = 5700;
+        saved.panels.details_size = 640;
+        // Actual old JSON values remain decodable by the unchanged v1 DTO.
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut state = Presentation::default();
+        let _ = state.load_session(saved);
+        let model = state.model();
+        assert_eq!(model.focus, FocusTarget::Editor);
+        assert!(model.project.is_some() && model.terminal.is_none());
+        assert_eq!(model.maximized_panel, None);
+        assert_eq!(model.sizes.project_width, 355);
+        assert_eq!(model.sizes.terminal_ratio, 5700);
+        let snapshot = state.session_snapshot(WindowState::default());
+        assert_eq!(snapshot.panels.visible, [true, false, false]);
+        assert_eq!(snapshot.panels.restore, Some(([true, true, false], None)));
+        assert_eq!(snapshot.panels.focus, None);
+        assert_eq!(snapshot.panels.maximized, None);
+        let other = &snapshot.projects[0].panels;
+        assert_eq!(other.visible, [false, true, false]);
+        assert_eq!(other.restore, None);
+        assert_eq!(other.focus, None);
+        assert_eq!(other.maximized, None);
+        assert_eq!(other.project_size, 321);
+    }
 
     #[test]
     fn load_legacy_weights_records_preferred_side_widths_without_recomputing_after_resize() {
@@ -266,14 +312,7 @@ mod tests {
         let _ = presentation.load_session(saved);
         assert!(presentation.session_revision() != revision);
         let sizes = presentation.model().sizes;
-        assert_eq!(
-            (
-                sizes.project_width,
-                sizes.details_width,
-                sizes.terminal_ratio
-            ),
-            (340, 543, 5700)
-        );
+        assert_eq!((sizes.project_width, sizes.terminal_ratio), (340, 5700));
         let narrowed = presentation.session_snapshot(WindowState {
             inner_size: [680., 420.],
             ..Default::default()
@@ -281,7 +320,7 @@ mod tests {
         assert!(narrowed.panels.side_sizes_are_widths);
         assert_eq!(
             (narrowed.panels.project_size, narrowed.panels.details_size),
-            (340, 543)
+            (340, msstudio::session::DEFAULT_SIDE_WIDTH)
         );
         let mut restarted = Presentation::default();
         let _ = restarted.load_session(narrowed);

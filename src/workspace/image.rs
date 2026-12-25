@@ -6,7 +6,9 @@ use msstudio::image_preview::{ImagePreview, ImagePreviewError, ImagePreviewForma
 use super::{FileId, FileKind, LoadedDocument, Workspace};
 
 pub(crate) enum LoadedFile {
-    Text(LoadedDocument),
+    // Полный снимок текста (включая независимые визуальные метаданные)
+    // передаётся по IO-очереди так же, как при восстановлении сессии.
+    Text(Box<LoadedDocument>),
     Image(ImagePreview),
 }
 
@@ -35,7 +37,7 @@ pub(crate) fn format_name(format: ImagePreviewFormat) -> &'static str {
 impl Workspace {
     pub(crate) fn accept_loaded_file(&mut self, file: FileId, loaded: LoadedFile) -> bool {
         match loaded {
-            LoadedFile::Text(document) => self.insert_loaded(file, document),
+            LoadedFile::Text(document) => self.insert_loaded(file, *document),
             LoadedFile::Image(image) => self.insert_image(file, image),
         }
     }

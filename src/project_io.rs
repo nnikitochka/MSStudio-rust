@@ -509,12 +509,13 @@ fn load_bound_file(
     source: &ProjectFileId,
 ) -> Result<LoadedFile, ImagePreviewError> {
     match classify_file(project, recovery, source).map_err(ImagePreviewError::Project)? {
-        RestoredFile::Text(document) => Ok(LoadedFile::Text(*document)),
+        RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
         RestoredFile::Image(_) => match project.read_image(source) {
             Ok(image) => Ok(LoadedFile::Image(image)),
             // Сигнатура BMP/GIF может встретиться и в текстовом файле;
             // кроме того, файл мог измениться между проверкой и чтением.
             Err(image_error) => read_document(project, recovery, source)
+                .map(Box::new)
                 .map(LoadedFile::Text)
                 .map_err(|_| image_error),
         },
@@ -4038,11 +4039,11 @@ mod tests {
         let file = workspace.file_ids()[0];
         assert!(workspace.accept_loaded_file(
             file,
-            LoadedFile::Text(LoadedDocument::new(
+            LoadedFile::Text(Box::new(LoadedDocument::new(
                 "same baseline".into(),
                 Ok(None),
                 source.relative_path()
-            ))
+            )))
         ));
         let old_session = workspace.session_state().unwrap();
         let model = workspace.editor_buffer_view(file).unwrap();
