@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align, Align2, Color32, FontFamily, FontId, Id, IdSalt, Layout, Painter, Pos2, Rect,
+    Align, Align2, Color32, Context, FontFamily, FontId, Id, IdSalt, Layout, Painter, Pos2, Rect,
     ScrollArea, Ui, UiBuilder, epaint::Galley, pos2, scroll_area::State, vec2,
 };
 
@@ -93,17 +93,23 @@ struct RowWidthKey {
 
 #[derive(Clone)]
 struct TreeWidth {
+    epoch: u64,
     scale: u32,
     rows: Arc<[RowWidthKey]>,
     width: f32,
 }
 
 impl TreeWidth {
-    fn measure(ui: &Ui, rows: &[ProjectRow], color: Color32) -> f32 {
-        let id = Id::unique("project-tree-intrinsic-width");
+    fn id() -> Id {
+        Id::unique("project-tree-intrinsic-width")
+    }
+
+    fn measure(ui: &Ui, epoch: u64, rows: &[ProjectRow], color: Color32) -> f32 {
+        let id = Self::id();
         let scale = ui.pixels_per_point().to_bits();
         let cached = ui.ctx().data(|data| data.get_temp::<Self>(id));
         if let Some(cached) = cached
+            && cached.epoch == epoch
             && cached.scale == scale
             && cached.rows.len() == rows.len()
             && cached.rows.iter().zip(rows).all(|(key, row)| {
@@ -131,10 +137,33 @@ impl TreeWidth {
                 }
             })
             .collect();
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(id, Self { scale, rows, width }));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                id,
+                Self {
+                    epoch,
+                    scale,
+                    rows,
+                    width,
+                },
+            );
+        });
         width
     }
+}
+
+/// Скрытая панель не пересчитывает ширину, поэтому освобождаем
+/// старые Arc с именами строк при смене workspace независимо от видимости.
+pub(super) fn release_tree_width(context: &Context, epoch: u64) {
+    context.data_mut(|data| {
+        let id = TreeWidth::id();
+        if data
+            .get_temp::<TreeWidth>(id)
+            .is_some_and(|cached| cached.epoch != epoch)
+        {
+            data.remove::<TreeWidth>(id);
+        }
+    });
 }
 
 fn bold_label(row: &ProjectRow) -> bool {
@@ -297,7 +326,8 @@ impl Studio {
             offset.y = offset.y.min((content_height - body.height()).max(0.));
             scroll = scroll.scroll_offset(offset);
         }
-        let content_width = TreeWidth::measure(ui, &panel.rows, color(self.palette.primary));
+        let content_width =
+            TreeWidth::measure(ui, panel.epoch, &panel.rows, color(self.palette.primary));
         let mut drop_view = panel.root.filter(|_| enabled).map(|root| {
             super::file_drop::DropView::new(panel.epoch, root, panel.root_revision, body)
         });
@@ -626,6 +656,39 @@ pub(super) fn file_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_width_retains_current_workspace_but_releases_previous_labels() {
+        let context = Context::default();
+        let label: Arc<str> = "old-folder/config.yml".into();
+        let weak = Arc::downgrade(&label);
+        context.data_mut(|data| {
+            data.insert_temp(
+                TreeWidth::id(),
+                TreeWidth {
+                    epoch: 7,
+                    scale: 1_f32.to_bits(),
+                    rows: Arc::from([RowWidthKey {
+                        label,
+                        depth: 2,
+                        bold: false,
+                    }]),
+                    width: 240.,
+                },
+            );
+        });
+
+        release_tree_width(&context, 7);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(
+            context.data(|data| data.get_temp::<TreeWidth>(TreeWidth::id()).unwrap().width),
+            240.
+        );
+
+        release_tree_width(&context, 8);
+        assert!(context.data(|data| data.get_temp::<TreeWidth>(TreeWidth::id()).is_none()));
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn modal_tree_copies_both_axes_without_consuming_selection_or_restore() {

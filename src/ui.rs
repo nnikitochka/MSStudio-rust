@@ -539,6 +539,7 @@ impl Studio {
         let model = self.presentation.model();
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         self.release_editor_widgets(ui.ctx(), &model);
+        project::release_tree_width(ui.ctx(), model.editor.epoch);
         self.image_texture.sync(
             ui.ctx(),
             model.editor.epoch,
