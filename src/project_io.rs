@@ -9,8 +9,8 @@ use std::{
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
 use msstudio::projects::{
-    Project, ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
-    RootMaintenance, TrashRepository,
+    MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId, ProjectRepository,
+    RecoveryRepository, RootBinding, RootMaintenance, TrashRepository,
 };
 
 use crate::{
@@ -219,6 +219,12 @@ fn execute(
     operation: ProjectOperation,
 ) -> ProjectCompletion {
     match operation {
+        ProjectOperation::LoadMaterials(task) => {
+            let result = repository
+                .map_err(MaterialError::Project)
+                .and_then(|repo| MaterialCatalog::load(&repo, task.project, &task.binding));
+            ProjectCompletion::MaterialsLoaded { task, result }
+        }
         ProjectOperation::UndoFile(task) => undo::execute(repository, recovery, trash, task),
         ProjectOperation::PrepareCopy(task) => file_copy::prepare(repository, recovery, task),
         ProjectOperation::PasteFile { clipboard, task } => {
@@ -685,7 +691,7 @@ mod tests {
     fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
         use crate::{
             localization::Key,
-            presentation::{ExternalOpenTarget, ProjectMenuEntry, project_row_menu},
+            presentation::{ExternalOpenTarget, FilePathKind, ProjectMenuEntry, project_row_menu},
         };
 
         let sandbox = Sandbox::new();
@@ -710,41 +716,49 @@ mod tests {
             };
             let menu = project_row_menu(&state, row);
             let [
-                ProjectMenuEntry::Command(_),
+                ProjectMenuEntry::Command(copy_file),
+                ProjectMenuEntry::Command(path),
+                ProjectMenuEntry::Command(paste_file),
+                ProjectMenuEntry::Command(open),
+                ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(delete),
                 ProjectMenuEntry::Separator,
                 ProjectMenuEntry::Submenu {
                     enabled: true,
                     children,
                     ..
                 },
-                ProjectMenuEntry::Separator,
-                ProjectMenuEntry::Command(name),
-                ProjectMenuEntry::Command(relative),
-                ProjectMenuEntry::Command(absolute),
-                ProjectMenuEntry::Separator,
-                ProjectMenuEntry::Command(delete),
-                ProjectMenuEntry::Separator,
-                ProjectMenuEntry::Command(copy_file),
-                ProjectMenuEntry::Command(paste_file),
             ] = menu.as_slice()
             else {
-                panic!("expected available file menu");
+                panic!("IDEA order");
             };
-            assert!(delete.enabled);
-            assert!(matches!(delete.action, Action::PrepareDelete(_)));
+            assert!(delete.enabled && matches!(delete.action, Action::PrepareDelete(_)));
+            assert_eq!(delete.shortcut, Some("Delete"));
             assert!(copy_file.enabled && matches!(copy_file.action, Action::CopyTreeFile(_)));
+            assert_eq!(copy_file.shortcut, Some("Ctrl+C"));
             assert!(!paste_file.enabled);
-            for command in [name, relative] {
-                assert_eq!(
-                    state.dispatch(command.action),
-                    Effect::Clipboard("config.yml".into())
-                );
-            }
+            assert_eq!(paste_file.shortcut, Some("Ctrl+V"));
+            assert_eq!(open.action, row.activate_action);
+            assert_eq!(path.action, Action::OpenTreePathPicker(row.id));
             let expected = root.path().join("config.yml");
-            assert_eq!(
-                state.dispatch(absolute.action),
-                Effect::Clipboard(expected.to_str().unwrap().into())
-            );
+            for (index, kind, expected_path) in [
+                (0, FilePathKind::Absolute, expected.to_str().unwrap()),
+                (1, FilePathKind::Name, "config.yml"),
+                (2, FilePathKind::Relative, "config.yml"),
+            ] {
+                assert_eq!(state.dispatch(path.action), Effect::Changed);
+                let choices = &state.tree_path_picker_model().unwrap().choices;
+                assert_eq!(choices[index].action, Action::ChooseTreePath(kind));
+                assert_eq!(choices[index].preview, expected_path);
+                assert!(choices[index].enabled);
+                let choose = choices[index].action;
+                assert_eq!(state.dispatch(Action::SelectRoot(root.id())), Effect::None);
+                assert_eq!(
+                    state.dispatch(choose),
+                    Effect::Clipboard(expected_path.into())
+                );
+                assert!(state.tree_path_picker_model().is_none());
+            }
             for (command, target) in children.iter().zip([
                 ExternalOpenTarget::FileManager,
                 ExternalOpenTarget::AssociatedApplication,
@@ -764,7 +778,7 @@ mod tests {
                     Some((Key::ProjectOpeningExternal, false))
                 ));
                 assert!(matches!(
-                    project_row_menu(&state, row).get(2),
+                    project_row_menu(&state, row).get(7),
                     Some(ProjectMenuEntry::Submenu { enabled: false, .. })
                 ));
                 let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
@@ -3996,7 +4010,9 @@ mod tests {
     fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         use crate::{
             localization::Key,
-            presentation::{ProjectMenuEntry, project_root_paste_menu, project_row_menu},
+            presentation::{
+                FilePathKind, ProjectMenuEntry, project_root_paste_menu, project_row_menu,
+            },
         };
         let sandbox = Sandbox::new();
         let game = sandbox.0.join("game");
@@ -4040,6 +4056,21 @@ mod tests {
             Some((Key::ProjectCopyReady, true))
         ));
         let commands = project_row_menu(&state, empty);
+        let [
+            ProjectMenuEntry::Command(path),
+            ProjectMenuEntry::Command(folder_paste),
+        ] = commands.as_slice()
+        else {
+            panic!("empty folder menu")
+        };
+        assert_eq!(path.action, Action::OpenTreePathPicker(empty.id));
+        assert_eq!(folder_paste.action, Action::PasteTreeFile(Some(empty.id)));
+        assert_eq!(state.dispatch(path.action), Effect::Changed);
+        assert_eq!(
+            state.dispatch(Action::ChooseTreePath(FilePathKind::Relative)),
+            Effect::Clipboard("empty".into())
+        );
+        assert!(state.tree_path_picker_model().is_none());
         let paste = commands
             .iter()
             .find_map(|entry| match entry {

@@ -7,8 +7,8 @@ use msstudio::{
     image_preview::ImagePreviewError,
     project_files::ProjectTree,
     projects::{
-        PreparedCopy, PreparedDelete, PreparedMove, Project, ProjectError, ProjectFileId,
-        ProjectId, RootBinding, ServerRoot, ServerRootId,
+        MaterialCatalog, MaterialError, PreparedCopy, PreparedDelete, PreparedMove, Project,
+        ProjectError, ProjectFileId, ProjectId, RootBinding, ServerRoot, ServerRootId,
     },
     session::ProjectSessionState,
 };
@@ -23,8 +23,14 @@ use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, Panel
 mod deletion;
 mod file_copy;
 pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
+mod materials;
 mod movement;
+pub(crate) use materials::{
+    MaterialAction, MaterialDialogModel, MaterialDialogState, MaterialTask,
+};
 mod path_display;
+mod path_picker;
+pub(crate) use path_picker::TreePathPicker;
 mod undo;
 pub(crate) use deletion::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
@@ -84,6 +90,7 @@ pub(crate) struct ImportTarget {
 #[derive(Debug, PartialEq)]
 pub(crate) enum ProjectOperation {
     List,
+    LoadMaterials(MaterialTask),
     Create(String),
     Open {
         id: ProjectId,
@@ -170,6 +177,10 @@ pub(crate) enum RootUpdate {
 
 pub(crate) enum ProjectCompletion {
     Listed(Result<Vec<Project>, ProjectError>),
+    MaterialsLoaded {
+        task: MaterialTask,
+        result: Result<MaterialCatalog, MaterialError>,
+    },
     Opened(Result<(Project, Workspace), ProjectError>),
     Created(Result<(Project, Workspace), ProjectError>),
     Added(Result<(Project, ServerRoot, Result<ProjectTree, ProjectError>), ProjectError>),
@@ -232,6 +243,7 @@ pub(crate) enum ProjectAction {
     ConfirmRootChange,
     ManageRoot(ServerRootId, bool),
     CheckRoot(ServerRootId),
+    Materials(ServerRootId),
     Browse,
     Close,
 }
@@ -243,6 +255,7 @@ pub(super) struct Projects {
     pub(super) visible: bool,
     add_root_only: bool,
     root_dialog: Option<RootDialog>,
+    pub(super) materials: Option<materials::MaterialDialog>,
     project_name: String,
     root_name: String,
     root_path: String,
@@ -293,6 +306,7 @@ impl Projects {
         self.notice = None;
         self.busy = Some(match &operation {
             ProjectOperation::List => Key::ProjectsLoading,
+            ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
             ProjectOperation::Open { .. } => Key::ProjectOpening,
             ProjectOperation::Create(_) => Key::ProjectCreating,
             ProjectOperation::AddRoot { .. } => Key::ProjectAddingRoot,
@@ -469,6 +483,8 @@ impl Presentation {
             || self.delete_active()
             || self.move_active()
             || self.undo_active()
+            || self.projects.materials.is_some()
+            || self.tree_path_picker.is_some()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -778,7 +794,11 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
-        if self.delete_active() || self.move_active() || self.undo_active() {
+        if self.delete_active()
+            || self.move_active()
+            || self.undo_active()
+            || self.projects.materials.is_some()
+        {
             return Effect::None;
         }
         if self.projects.visible
@@ -848,6 +868,17 @@ impl Presentation {
                 }
                 return effect;
             }
+            ProjectAction::Materials(root) => {
+                if session.root_dialog.is_some() || session.opening_external.is_some() {
+                    return Effect::None;
+                }
+                session.visible = false;
+                let effect = self.open_materials(root);
+                if effect == Effect::None {
+                    self.projects.visible = true;
+                }
+                return effect;
+            }
             ProjectAction::CheckRoot(root) => {
                 if session.root_dialog.is_some() || session.opening_external.is_some() {
                     return Effect::None;
@@ -906,6 +937,15 @@ impl Presentation {
     pub(crate) fn complete_project(&mut self, completion: ProjectCompletion) -> Effect {
         let Some(busy) = self.projects.busy.take() else {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
+        };
+        let completion = match completion {
+            ProjectCompletion::MaterialsLoaded { task, result } => {
+                return self.complete_materials(task, result);
+            }
+            ProjectCompletion::Failed if matches!(busy, Key::MaterialsLoading) => {
+                return self.materials_worker_failed();
+            }
+            other => other,
         };
         let barrier = match &completion {
             ProjectCompletion::Opened(Ok(_))
@@ -976,6 +1016,9 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
+            ProjectCompletion::MaterialsLoaded { .. } => {
+                unreachable!("material completion handled above")
+            }
             ProjectCompletion::Undone(_)
             | ProjectCompletion::CopyPrepared { .. }
             | ProjectCompletion::Pasted(_)

@@ -74,6 +74,31 @@ pub(crate) fn registered_directory_files(
     Ok(paths)
 }
 
+/// Только непосредственные подкаталоги явно заданного каталога. Нужен для
+/// хеш-каталогов одной точной координаты Gradle, не для общего поиска.
+pub(crate) fn registered_child_directories(root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+    let mut directory = match Directory::open_registered_root(root) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut children = Vec::new();
+    for visited in 0.. {
+        let Some(entry) = directory.next_entry() else {
+            break;
+        };
+        let entry = entry?;
+        if visited == limit {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        if matches!(entry.kind, EntryKind::Directory) {
+            children.push(PathBuf::from(entry.name));
+        }
+    }
+    children.sort();
+    Ok(children)
+}
+
 #[derive(Debug)]
 pub struct ProjectTree {
     root: PathBuf,

@@ -5,8 +5,8 @@ use msstudio::projects::ServerRootId;
 use std::sync::Arc;
 
 use super::{
-    Action, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, PanelSizes, Presentation,
-    SwitchTarget, WindowAction,
+    Action, ExternalOpenTarget, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget,
+    WindowAction,
 };
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
@@ -44,6 +44,8 @@ pub(crate) enum Icon {
     Restore,
     Lock,
     Bell,
+    Copy,
+    Paste,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,7 @@ impl Control {
 pub(crate) struct RootControls {
     pub health: Option<Key>,
     pub commands: [(Key, Action); 3],
+    pub materials: Action,
     pub enabled: bool,
 }
 
@@ -104,6 +107,7 @@ fn root_controls(state: &Presentation, id: ServerRootId) -> RootControls {
             (Key::ProjectRootRetry, Action::RetryRoot(id)),
             (Key::ProjectRootRemove, Action::RemoveServerRoot(id)),
         ],
+        materials: Action::OpenMaterials(id),
         enabled: state.root_actions_available(),
     }
 }
@@ -155,6 +159,8 @@ pub(crate) struct ContextCommand {
     pub label: Key,
     pub action: Action,
     pub enabled: bool,
+    pub icon: Option<Icon>,
+    pub shortcut: Option<&'static str>,
 }
 
 impl ContextCommand {
@@ -163,11 +169,27 @@ impl ContextCommand {
             label,
             action,
             enabled: true,
+            icon: None,
+            shortcut: None,
         }
     }
 
     fn enabled(self, enabled: bool) -> Self {
         Self { enabled, ..self }
+    }
+
+    fn icon(self, icon: Icon) -> Self {
+        Self {
+            icon: Some(icon),
+            ..self
+        }
+    }
+
+    fn shortcut(self, shortcut: &'static str) -> Self {
+        Self {
+            shortcut: Some(shortcut),
+            ..self
+        }
     }
 }
 
@@ -181,78 +203,96 @@ pub(crate) enum ProjectMenuEntry {
     },
 }
 
-/// Меню собирается только при отображении popup, а не для каждой строки дерева.
+/// Проекция IDEA ProjectViewPopupMenu на реальные операции MS Studio.
+/// Соседние пустые группы не создают пустых разделителей. По запросу popup.
 pub(crate) fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMenuEntry> {
     use ProjectMenuEntry::{Command, Separator, Submenu};
+    let mut entries = Vec::new();
+    let has_path = state.tree_path_available(row.id);
     let TreeId::File(id) = row.id else {
-        let mut entries = row.disclosure_label().map_or_else(Vec::new, |label| {
-            vec![Command(ContextCommand::new(label, row.activate_action))]
-        });
-        if state.file_tree_enabled() {
-            if !entries.is_empty() {
-                entries.push(Separator);
-            }
+        if has_path {
             entries.push(Command(
-                ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(Some(row.id)))
-                    .enabled(state.file_paste_available(Some(row.id))),
+                ContextCommand::new(
+                    Key::TreeCopyPathReference,
+                    Action::OpenTreePathPicker(row.id),
+                )
+                .enabled(!state.project_busy()),
             ));
+        }
+        if state.file_tree_enabled() {
+            entries.push(Command(paste_command(state, Some(row.id))));
+        }
+        if !has_path
+            && !state.file_tree_enabled()
+            && let Some(label) = row.disclosure_label()
+        {
+            entries.push(Command(ContextCommand::new(label, row.activate_action)));
         }
         return entries;
     };
-    let has_source = state.registered_file(id).is_some();
-    let can_open_externally = has_source && state.external_open_available();
-    let copy = |key, kind| {
-        Command(ContextCommand::new(key, Action::CopyFilePath(id, kind)).enabled(has_source))
-    };
-    let mut entries = vec![
-        Command(
-            ContextCommand::new(Key::TreeOpen, row.activate_action).enabled(!state.project_busy()),
-        ),
-        Separator,
-        Submenu {
-            label: Key::TreeOpenIn,
-            enabled: can_open_externally,
-            children: [
-                ContextCommand::new(
-                    Key::TreeRevealInFileManager,
-                    Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
-                ),
-                ContextCommand::new(
-                    Key::TreeOpenAssociatedApplication,
-                    Action::OpenFileExternally(id, ExternalOpenTarget::AssociatedApplication),
-                ),
-            ],
-        },
-        Separator,
-        copy(Key::TreeCopyName, FilePathKind::Name),
-        copy(Key::TreeCopyRelativePath, FilePathKind::Relative),
-        copy(Key::TreeCopyAbsolutePath, FilePathKind::Absolute),
-        Separator,
-        Command(
-            ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
-                .enabled(state.delete_available(id)),
-        ),
-    ];
-    if has_source && state.file_tree_enabled() {
-        entries.push(Separator);
+
+    // CutCopyPasteGroup (без неподдерживаемых Cut/New), затем ProjectViewEditSource.
+    if has_path && state.file_tree_enabled() {
         entries.push(Command(
             ContextCommand::new(Key::TreeCopyFile, Action::CopyTreeFile(id))
-                .enabled(state.file_copy_available(id)),
-        ));
-        entries.push(Command(
-            ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(Some(row.id)))
-                .enabled(state.file_paste_available(Some(row.id))),
+                .enabled(state.file_copy_available(id))
+                .icon(Icon::Copy)
+                .shortcut("Ctrl+C"),
         ));
     }
+    entries.push(Command(
+        ContextCommand::new(
+            Key::TreeCopyPathReference,
+            Action::OpenTreePathPicker(row.id),
+        )
+        .enabled(has_path && !state.project_busy()),
+    ));
+    if has_path && state.file_tree_enabled() {
+        entries.push(Command(paste_command(state, Some(row.id))));
+    }
+    entries.push(Command(
+        ContextCommand::new(Key::TreeOpen, row.activate_action)
+            .enabled(!state.project_busy())
+            .shortcut("Enter"),
+    ));
+    // ProjectViewPopupMenuModifyGroup, затем SplitRevealGroup.
+    entries.push(Separator);
+    entries.push(Command(
+        ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
+            .enabled(state.delete_available(id))
+            .shortcut("Delete"),
+    ));
+    entries.push(Separator);
+    entries.push(Submenu {
+        label: Key::TreeOpenIn,
+        enabled: has_path && state.external_open_available(),
+        children: [
+            ContextCommand::new(
+                Key::TreeRevealInFileManager,
+                Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
+            )
+            .icon(Icon::Folder),
+            ContextCommand::new(
+                Key::TreeOpenAssociatedApplication,
+                Action::OpenFileExternally(id, ExternalOpenTarget::AssociatedApplication),
+            ),
+        ],
+    });
     entries
+}
+
+fn paste_command(state: &Presentation, target: Option<TreeId>) -> ContextCommand {
+    ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(target))
+        .enabled(state.file_paste_available(target))
+        .icon(Icon::Paste)
+        .shortcut("Ctrl+V")
 }
 
 /// Контекст свободного места дерева адресован корню, не прежней строке.
 pub(crate) fn project_root_paste_menu(state: &Presentation) -> Option<ContextCommand> {
-    state.file_tree_enabled().then(|| {
-        ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(None))
-            .enabled(state.file_paste_available(None))
-    })
+    state
+        .file_tree_enabled()
+        .then(|| paste_command(state, None))
 }
 
 #[derive(Clone, Copy)]

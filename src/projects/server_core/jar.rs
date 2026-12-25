@@ -35,7 +35,7 @@ impl JarMetadata {
     }
 }
 
-pub(super) fn inspect(
+pub(in crate::projects) fn inspect(
     file: &File,
     remaining: &mut u64,
     relative: PathBuf,

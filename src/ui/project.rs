@@ -6,10 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{
-        Action, ContextCommand, FileKind, ProjectMenuEntry, ProjectModel, ProjectRow, TreeItem,
-        project_root_paste_menu, project_row_menu,
-    },
+    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_paste_menu},
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
 };
@@ -24,6 +21,7 @@ use super::{
 pub(super) mod clipboard;
 pub(super) mod drag;
 mod glyphs;
+pub(super) mod menu;
 
 /// Геометрия одной строки IDEA при обычной плотности. Модель передаёт только
 /// глубину: видимый верхний узел соответствует глубине 1 в скрытом корне JTree.
@@ -452,9 +450,7 @@ impl Studio {
                 if response.clicked() || response.secondary_clicked() {
                     actions.push(Action::SelectTreeRoot);
                 }
-                response.context_menu(|ui| {
-                    self.project_menu_command(ui, command, actions);
-                });
+                self.project_blank_menu(&response, command, actions);
             }
         }
         if let Some(view) = drop_view.filter(|_| !drag::captured(ui.ctx())) {
@@ -593,69 +589,15 @@ impl Studio {
         } else if response.clicked() || response.secondary_clicked() {
             actions.push(model.select_action);
         }
-        if (!model.has_context_menu() && !self.presentation.file_tree_enabled())
+        if !ui.is_enabled()
+            || !ui.ctx().input(|input| input.focused)
+            || (!model.has_context_menu() && !self.presentation.file_tree_enabled())
             || drag::captured(ui.ctx())
         {
             return (hovered, row, response.is_pointer_button_down_on());
         }
-        response.context_menu(|ui| {
-            for entry in project_row_menu(&self.presentation, model) {
-                match entry {
-                    ProjectMenuEntry::Separator => {
-                        ui.separator();
-                    }
-                    ProjectMenuEntry::Submenu {
-                        label,
-                        enabled,
-                        children,
-                    } => {
-                        let label = self.localization.text(label);
-                        if enabled {
-                            ui.menu_button(label, |ui| {
-                                for command in children {
-                                    if self.project_menu_command(ui, command, actions) {
-                                        break;
-                                    }
-                                }
-                            });
-                        } else {
-                            use eframe::egui::{Button, containers::menu::SubMenuButton};
-                            ui.add_enabled(
-                                false,
-                                Button::new(label).right_text(SubMenuButton::arrow_atom(None)),
-                            );
-                        }
-                    }
-                    ProjectMenuEntry::Command(command) => {
-                        if self.project_menu_command(ui, command, actions) {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        self.project_context_menu(&response, model, actions);
         (hovered, row, response.is_pointer_button_down_on())
-    }
-
-    fn project_menu_command(
-        &self,
-        ui: &mut Ui,
-        command: ContextCommand,
-        actions: &mut Vec<Action>,
-    ) -> bool {
-        if ui
-            .add_enabled(
-                command.enabled,
-                eframe::egui::Button::new(self.localization.text(command.label)),
-            )
-            .clicked()
-        {
-            actions.push(command.action);
-            ui.close();
-            true
-        } else {
-            false
-        }
     }
 }
 
