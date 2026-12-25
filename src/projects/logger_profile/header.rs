@@ -139,3 +139,106 @@ pub(super) fn classify(line: &str, jul: bool) -> Option<Header> {
     found.message = found.message.min(line.len());
     Some(found)
 }
+
+/// Строгий вид строк Java stack trace. Не классифицирует самостоятельные
+/// сообщения по словам "Error" или "at", а только структуру продолжения.
+pub(super) fn throwable_line(line: &str) -> bool {
+    let text = line.trim_start_matches([' ', '\t']);
+    let indented = text.len() != line.len();
+    let prefix = &text[..text.floor_char_boundary(text.len().min(512))];
+    if indented && let Some(frame) = prefix.strip_prefix("at ") {
+        // Java 9+ может добавить module/version, в Minecraft после скобок
+        // часто идут сведения о JAR. Достаточно доказанной сигнатуры кадра.
+        let Some((method, location)) = frame.split_once('(') else {
+            return false;
+        };
+        return frame_method(method)
+            && location
+                .split_once(')')
+                .is_some_and(|(file, _)| frame_location(file));
+    }
+    if indented && let Some(rest) = text.strip_prefix("... ") {
+        let Some((count, suffix)) = rest.split_once(' ') else {
+            return false;
+        };
+        return !count.is_empty()
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && matches!(suffix, "more" | "common frames omitted");
+    }
+    let class_line = prefix
+        .strip_prefix("Caused by: ")
+        .or_else(|| prefix.strip_prefix("Suppressed: "))
+        .unwrap_or(prefix);
+    let name = class_line
+        .split_once(':')
+        .map_or(class_line, |(name, _)| name);
+    exception_class(name)
+}
+
+fn java_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+fn frame_method(frame: &str) -> bool {
+    let Some((owner, method)) = frame.rsplit_once('.') else {
+        return false;
+    };
+    if !(java_identifier(method) || matches!(method, "<init>" | "<clinit>"))
+        || !owner
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_' | '/' | '-' | '@'))
+    {
+        return false;
+    }
+    // Java 9+ loader/module@version prefixes precede '/'. A hidden class
+    // may also have an internal '/0x...' suffix before its method name.
+    let owner = owner
+        .rsplit_once("/0x")
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map_or(owner, |(owner, _)| owner);
+    let class = owner.rsplit('/').next().unwrap_or(owner);
+    class.split('.').all(java_identifier)
+}
+
+fn frame_location(location: &str) -> bool {
+    if matches!(location, "Native Method" | "Unknown Source") {
+        return true;
+    }
+    let (file, has_line) = if let Some((file, line)) = location.rsplit_once(':') {
+        if line.is_empty()
+            || !line.bytes().all(|c| c.is_ascii_digit())
+            || !line.bytes().any(|c| c != b'0')
+        {
+            return false;
+        }
+        (file, true)
+    } else {
+        (location, false)
+    };
+    // Compilers/plugins use SourceFile, or an arbitrary single-token
+    // source name with a positive line number. No arbitrary text/spaces.
+    (has_line || file == "SourceFile" || file.contains('.'))
+        && file.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '+'))
+        })
+}
+
+fn exception_class(name: &str) -> bool {
+    let class = name.rsplit('.').next().unwrap_or(name);
+    // Bare "ERROR: ..." / user mentions don't look like an exception
+    // declaration. Qualified java.lang.Error is valid, as are simple
+    // IllegalStateException names commonly emitted by plugins.
+    let throwable_suffix = ["Exception", "Error", "Throwable"]
+        .into_iter()
+        .any(|suffix| {
+            class.ends_with(suffix) && (name.contains('.') || class.len() > suffix.len())
+        });
+    throwable_suffix && name.split('.').all(java_identifier)
+}
