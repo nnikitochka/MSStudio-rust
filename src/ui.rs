@@ -499,6 +499,7 @@ impl Studio {
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.file_keyboard_focus();
+        let (absolute, delete) = project::clipboard::take_context_keys(ui.ctx(), file_shortcuts);
         let (copy, paste, undo) = project::clipboard::take(ui.ctx(), file_shortcuts);
         if copy || paste || undo {
             let mut actions = self.presentation.tree_clipboard_actions(copy, paste);
@@ -506,6 +507,12 @@ impl Studio {
                 actions.push(Action::UndoTreeFile);
             }
             self.apply_actions(ui.ctx(), actions);
+        }
+        if absolute || delete {
+            self.apply_actions(
+                ui.ctx(),
+                self.presentation.tree_context_shortcuts(absolute, delete),
+            );
         }
         let target = (!project::drag::captured(ui.ctx()))
             .then(|| self.presentation.experimental_input_target())
@@ -544,6 +551,14 @@ impl Studio {
             self.edit_exit_modal(ui);
             return;
         }
+        if let Some(picker) = self.presentation.tree_path_picker_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            let actions = self.tree_path_popup(ui, picker);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            self.apply_actions(ui.ctx(), actions);
+            return;
+        }
+        project::menu::clear_picker_anchor(ui.ctx());
         if let Some(materials) = self.presentation.material_dialog_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.material_modal(ui, materials) {

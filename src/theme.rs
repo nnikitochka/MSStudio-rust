@@ -17,6 +17,7 @@ pub(crate) struct Palette {
     pub toolbar_pressed: u32,
     pub toolbar_border: u32,
     pub popup: u32,
+    pub menu_disabled: u32,
     pub inactive_selection: u32,
     pub inactive_tab: u32,
     pub inactive_tab_border: u32,
@@ -110,6 +111,7 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     toolbar_pressed: 0x494b4e,
     toolbar_border: 0x424447,
     popup: 0x26282c,
+    menu_disabled: 0x4c4f56,
     inactive_selection: 0x33353b,
     inactive_tab: 0x26282c,
     inactive_tab_border: 0x40434a,
@@ -217,6 +219,18 @@ pub(crate) mod metrics {
     pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
     pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
+    pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
+    pub const PROJECT_MENU_OUTER_X: i8 = 7;
+    pub const PROJECT_MENU_OUTER_Y: i8 = 1;
+    pub const PROJECT_PATH_PICKER_OUTER_Y: i8 = 4;
+    pub const PROJECT_MENU_INNER_X: f32 = 6.;
+    pub const PROJECT_MENU_ICON_GUTTER: f32 = 18.;
+    pub const PROJECT_MENU_COLUMN_GAP: f32 = 10.;
+    pub const PROJECT_MENU_SELECTION_RADIUS: f32 = 4.;
+    pub const PROJECT_MENU_CORNER_RADIUS: u8 = 8;
+    pub const PROJECT_MENU_SEPARATOR_HEIGHT: f32 = 3.;
+    pub const PROJECT_PATH_PICKER_WIDTH: f32 = 500.;
     // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
     pub const TREE_VERTICAL_INSET: f32 = 4.;
     pub const TREE_HORIZONTAL_INSET: f32 = 12.;

@@ -29,6 +29,8 @@ pub(crate) use materials::{
     MaterialAction, MaterialDialogModel, MaterialDialogState, MaterialTask,
 };
 mod path_display;
+mod path_picker;
+pub(crate) use path_picker::TreePathPicker;
 mod undo;
 pub(crate) use deletion::{
     DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
@@ -482,6 +484,7 @@ impl Presentation {
             || self.move_active()
             || self.undo_active()
             || self.projects.materials.is_some()
+            || self.tree_path_picker.is_some()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()

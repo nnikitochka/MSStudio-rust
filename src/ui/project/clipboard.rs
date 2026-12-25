@@ -1,7 +1,7 @@
 //! Egui-winit transforms Ctrl+C/V press into Copy/Paste; an empty OS
 //! clipboard produces no Paste at all. The V release fallback is internal
 //! only and never modifies the OS clipboard or editor events.
-use eframe::egui::{Context, Event, Id, Key, Modifiers};
+use eframe::egui::{Context, Event, Id, InputState, Key, Modifiers};
 
 #[derive(Clone, Copy, Default)]
 struct ShortcutState {
@@ -127,6 +127,105 @@ fn consume(
     (copy, paste, undo)
 }
 
+fn ambiguous_owner(input: &InputState) -> bool {
+    !input.focused
+        || input.raw.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerButton { .. }
+                    | Event::WindowFocused(false)
+                    | Event::Key {
+                        key: Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::Home
+                            | Key::End
+                            | Key::Enter
+                            | Key::Escape
+                            | Key::Tab
+                            | Key::F4
+                            | Key::F12
+                            | Key::Num1,
+                        pressed: true,
+                        ..
+                    }
+            )
+        })
+}
+
+/// Реальные IDE-комбинации файловой панели. Тот же консервативный
+/// ownership guard; вне дерева и при смене выбора события не потребляются.
+pub(in crate::ui) fn take_context_keys(ctx: &Context, tree_focused: bool) -> (bool, bool) {
+    if !tree_focused {
+        return (false, false);
+    }
+    ctx.input_mut(|input| {
+        if ambiguous_owner(input) {
+            return (false, false);
+        }
+        let mut absolute = false;
+        let mut delete = false;
+        input.events.retain(|event| match event {
+            Event::Key {
+                key: Key::C,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                absolute |= !repeat;
+                false
+            }
+            Event::Key {
+                key: Key::Delete,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *modifiers == Modifiers::NONE => {
+                delete |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        (absolute, delete)
+    })
+}
+
+/// Абсолютный путь внутри открытого chooser. Не отнимает сочетание
+/// у закрывающегося popup или другого владельца ввода.
+pub(super) fn take_picker_absolute(ctx: &Context, popup_focused: bool) -> bool {
+    if !popup_focused {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        if ambiguous_owner(input) {
+            return false;
+        }
+        let mut absolute = false;
+        input.events.retain(|event| {
+            if let Event::Key {
+                key: Key::C,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+                && modifiers.ctrl
+                && modifiers.shift
+                && !modifiers.alt
+            {
+                absolute |= !repeat;
+                false
+            } else {
+                true
+            }
+        });
+        absolute
+    })
+}
+
 pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, bool) {
     let id = Id::unique("project-file-clipboard-shortcut");
     let mut state = ctx
@@ -175,31 +274,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, boo
         // Semantic focus describes the previous painted frame. If current
         // input can change focus or selected row, never mutate an old target
         // before editor/tree process that input. Leave text events intact.
-        let ambiguous = !input.focused
-            || input.raw.events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::PointerButton { .. }
-                        | Event::WindowFocused(false)
-                        | Event::Key {
-                            key: Key::ArrowUp
-                                | Key::ArrowDown
-                                | Key::ArrowLeft
-                                | Key::ArrowRight
-                                | Key::Home
-                                | Key::End
-                                | Key::Enter
-                                | Key::Escape
-                                | Key::Tab
-                                | Key::F4
-                                | Key::F12
-                                | Key::Num1,
-                            pressed: true,
-                            ..
-                        }
-                )
-            });
-        if ambiguous {
+        if ambiguous_owner(input) {
             // A swallowed native V press can still deliver a later release.
             // Suppress that fallback, not a future explicit Paste event.
             let blocked = input.focused
@@ -236,6 +311,66 @@ mod tests {
             modifiers,
         }
     }
+    #[test]
+    fn path_and_delete_shortcuts_are_tree_only_and_never_target_old_row() {
+        use eframe::egui::{PointerButton, RawInput, pos2};
+        let ctx = Context::default();
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let events = vec![
+            key(Key::C, Modifiers::CTRL | Modifiers::SHIFT),
+            key(Key::Delete, Modifiers::NONE),
+        ];
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events: events.clone(),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!take_picker_absolute(ui.ctx(), false));
+                assert_eq!(take_context_keys(ui.ctx(), false), (false, false));
+                assert_eq!(ui.ctx().input(|i| i.events.len()), 2);
+                assert_eq!(take_context_keys(ui.ctx(), true), (true, true));
+            },
+        );
+        out.drop_without_applying_deltas();
+        let mut events = events;
+        events.insert(
+            0,
+            Event::PointerButton {
+                pos: pos2(100., 100.),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        let out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!take_picker_absolute(ui.ctx(), true));
+                assert_eq!(take_context_keys(ui.ctx(), true), (false, false));
+                assert!(ui.ctx().input(|i| i.events.iter().any(|e| matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Delete,
+                        ..
+                    }
+                ))));
+            },
+        );
+        out.drop_without_applying_deltas();
+    }
+
     #[test]
     fn empty_clipboard_release_and_nonempty_press_release_are_single_paste() {
         let mut state = ShortcutState::default();

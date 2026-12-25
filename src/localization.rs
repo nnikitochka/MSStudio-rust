@@ -257,6 +257,8 @@ keys! {
     TreeOpen => "workspace.project_tree.context.open",
     TreeExpand => "workspace.project_tree.context.expand",
     TreeCollapse => "workspace.project_tree.context.collapse",
+    TreeCopyPathReference => "workspace.project_tree.context.copy_path_reference",
+    TreePathPickerTitle => "workspace.project_tree.context.path_picker_title",
     TreeCopyName => "workspace.project_tree.context.copy_name",
     TreeCopyRelativePath => "workspace.project_tree.context.copy_relative_path",
     TreeCopyAbsolutePath => "workspace.project_tree.context.copy_absolute_path",
