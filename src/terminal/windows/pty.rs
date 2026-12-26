@@ -1,5 +1,6 @@
 //! Native ConPTY: explicit application, no shell expansion or inherited handles.
 use super::super::{Failure, Size};
+use libloading::Library;
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs::File,
@@ -23,7 +24,6 @@ use windows_sys::{
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject, TerminateJobObject,
             },
-            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Pipes::CreatePipe,
             Threading::{
                 CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
@@ -36,7 +36,6 @@ use windows_sys::{
         },
     },
     core::HRESULT,
-    s, w,
 };
 
 pub(super) fn raw(handle: &OwnedHandle) -> HANDLE {
@@ -76,26 +75,23 @@ struct Api {
     create: Create,
     resize: Resize,
     close: Close,
+    _kernel: Library,
 }
 impl Api {
     fn load() -> Option<Self> {
         // kernel32 is already loaded by the process. Do not search PATH or cwd
         // for conpty.dll, and don't prevent the GUI from starting on old Windows.
+        let kernel = Library::from(
+            libloading::os::windows::Library::open_already_loaded("kernel32.dll").ok()?,
+        );
+        // SAFETY: the types match the generated Win32 ConPTY signatures.
+        // Keep the module reference until after Console::drop calls close.
         unsafe {
-            let kernel = GetModuleHandleW(w!("kernel32.dll"));
-            if kernel.is_null() {
-                return None;
-            }
             Some(Self {
-                create: std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(
-                    GetProcAddress(kernel, s!("CreatePseudoConsole"))?,
-                ),
-                resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(
-                    GetProcAddress(kernel, s!("ResizePseudoConsole"))?,
-                ),
-                close: std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(
-                    GetProcAddress(kernel, s!("ClosePseudoConsole"))?,
-                ),
+                create: *kernel.get::<Create>(b"CreatePseudoConsole\0").ok()?,
+                resize: *kernel.get::<Resize>(b"ResizePseudoConsole\0").ok()?,
+                close: *kernel.get::<Close>(b"ClosePseudoConsole\0").ok()?,
+                _kernel: kernel,
             })
         }
     }
