@@ -321,12 +321,6 @@ impl Studio {
                 response.surrender_focus();
             }
         }
-        if model.busy {
-            child.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.localization.text(Key::LogsLoading));
-            });
-        }
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
@@ -758,12 +752,6 @@ impl Studio {
         let mut child = section(ui, "log-viewer", rect, Layout::top_down(Align::Min));
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
-        }
-        if model.busy && model.page.is_none() {
-            child.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.localization.text(Key::LogsLoading));
-            });
         }
         let Some(page) = &model.page else {
             return false;

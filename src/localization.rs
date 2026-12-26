@@ -39,7 +39,6 @@ keys! {
     LogsDurationHours => "logs.duration_hours",
     LogsDurationMinutes => "logs.duration_minutes",
     LogsDurationSeconds => "logs.duration_seconds",
-    LogsLoading => "logs.loading",
     LogsNoRoot => "logs.no_root",
     LogsMissing => "logs.missing",
     LogsEmpty => "logs.empty",
