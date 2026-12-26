@@ -11,7 +11,8 @@ use std::{
 
 const CACHE_FILE: &str = "log-durations.json";
 const LOCK_FILE: &str = "log-durations.lock";
-const VERSION: u32 = 2; // v1 не содержит подтверждённых счётчиков
+const VERSION: u32 = 3; // v3 учитывает перестановку отметок времени в пределах 10 секунд
+const PREVIOUS_VERSION: u32 = 2; // v1 не содержит подтверждённых счётчиков
 const MAX_RECORDS: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MILLIS: u64 = 10_000 * 366 * 86_400_000;
@@ -112,10 +113,11 @@ impl DurationCache {
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let Ok(cache) = serde_json::from_slice::<Self>(&bytes) else {
+        let Ok(mut cache) = serde_json::from_slice::<Self>(&bytes) else {
             return Ok(Self::default());
         };
-        if cache.version != VERSION || cache.records.len() > MAX_RECORDS {
+        if !matches!(cache.version, VERSION | PREVIOUS_VERSION) || cache.records.len() > MAX_RECORDS
+        {
             return Ok(Self::default());
         }
         let mut keys = std::collections::HashSet::with_capacity(cache.records.len());
@@ -125,6 +127,19 @@ impl DurationCache {
             .any(|r| !r.key.valid() || !r.value.valid() || !keys.insert(&r.key))
         {
             return Ok(Self::default());
+        }
+        if cache.version == PREVIOUS_VERSION {
+            // Короткий известный интервал v2 доказуемо неизменен: ошибочно
+            // повторённая полночь добавляла шаг почти в сутки. Неизвестные
+            // интервалы и потенциально неоднозначные длинные результаты
+            // пересчитываются только при обычном запросе видимой строки.
+            cache.records.retain(|record| {
+                record
+                    .value
+                    .millis
+                    .is_some_and(|millis| millis < super::duration::V2_STABLE_DURATION_LIMIT_MS)
+            });
+            cache.version = VERSION;
         }
         Ok(cache)
     }
@@ -327,6 +342,114 @@ mod tests {
             fs::read_to_string(&positive).unwrap(),
             "[12:00:00 INFO]: start\n[12:06:00 ERROR]: changed\n"
         );
+    }
+
+    #[test]
+    fn v2_migration_reuses_proven_hits_and_remeasures_ambiguous_intervals() {
+        let area = TestArea::new();
+        let repo = area.repo();
+        let root = area.dir("reordered-root");
+        let project = repo.create("Reordered durations").unwrap();
+        let project = repo.add_root(&project.id(), "A", &root).unwrap();
+        let scope = LogScope {
+            project: project.id(),
+            binding: project.roots()[0].binding(),
+        };
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let stable = b"[00:00:00.000 INFO]: a\n[23:59:49.999 WARN]: b";
+        let reordered =
+            b"[03:21:40 INFO]: a\n[03:21:53 WARN]: b\n[03:21:49 ERROR]: c\n[03:22:05 INFO]: d";
+        let midnight =
+            b"[23:59:55 INFO]: a\n[00:00:03 INFO]: b\n[23:59:58 INFO]: c\n[00:00:05 INFO]: d";
+        let ambiguous = b"[00:00:00 INFO]: a\n[23:59:50 INFO]: b";
+        fs::write(dir.join("stable.log"), stable).unwrap();
+        fs::write(dir.join("midnight.log"), midnight).unwrap();
+        fs::write(dir.join("ambiguous.log"), ambiguous).unwrap();
+        use std::io::Write;
+        let mut archive = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        archive.write_all(reordered).unwrap();
+        let archive = archive.finish().unwrap();
+        fs::write(dir.join("reordered.log.gz"), &archive).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        let listing = logs.list(&scope, &cancel).unwrap();
+        let entry = |name| {
+            listing
+                .rows
+                .iter()
+                .find(|r| r.name.as_ref() == name)
+                .unwrap()
+        };
+        let a = entry("stable.log");
+        let b = entry("reordered.log.gz");
+        let c = entry("midnight.log");
+        let d = entry("ambiguous.log");
+        let value = |millis: Option<u64>, warnings, errors| LogAnalysis {
+            duration: millis.map(Duration::from_millis),
+            counts: Some(LogSeverityCounts { warnings, errors }),
+        };
+        let limit = super::super::duration::V2_STABLE_DURATION_LIMIT_MS;
+        let old = [
+            (a, value(Some(limit - 1), 1, 0)),
+            (b, value(None, 1, 1)),
+            (c, value(Some(86_410_000), 0, 0)),
+            (d, value(Some(limit), 0, 0)),
+        ];
+        let storage = repo.storage_path();
+        let mut old_cache = DurationCache {
+            version: PREVIOUS_VERSION,
+            ..DurationCache::default()
+        };
+        for (row, result) in old {
+            old_cache.insert(&scope, row, result);
+        }
+        let file = storage.join(CACHE_FILE);
+        drop(
+            local_metadata::try_cache_lock(storage, LOCK_FILE, true)
+                .unwrap()
+                .unwrap(),
+        );
+        let bytes = serde_json::to_vec(&old_cache).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let stamp = FileStamp::for_file(&fs::File::open(&file).unwrap()).unwrap();
+        let migrated = DurationCache::load(storage);
+        assert_eq!(migrated.version, VERSION);
+        assert_eq!(migrated.lookup(&scope, a), Some(old[0].1));
+        for row in [b, c, d] {
+            assert_eq!(migrated.lookup(&scope, row), None);
+        }
+        assert_eq!(
+            logs.analyses(&scope, std::slice::from_ref(a), &cancel)
+                .unwrap()[0]
+                .1,
+            Ok(old[0].1)
+        );
+        // Одно достоверное попадание v2 не переписывает и не расширяет кэш.
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(
+            FileStamp::for_file(&fs::File::open(&file).unwrap()).unwrap(),
+            stamp
+        );
+        for (row, expected) in [
+            (b, value(Some(25_000), 1, 1)),
+            (c, value(Some(10_000), 0, 0)),
+            (d, value(None, 0, 0)),
+        ] {
+            assert_eq!(
+                logs.analyses(&scope, std::slice::from_ref(row), &cancel)
+                    .unwrap()[0]
+                    .1,
+                Ok(expected)
+            );
+        }
+        let fresh: DurationCache = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(fresh.version, VERSION);
+        assert_eq!(fresh.lookup(&scope, a), Some(old[0].1));
+        assert_eq!(fresh.lookup(&scope, b), Some(value(Some(25_000), 1, 1)));
+        assert_eq!(fresh.lookup(&scope, c), Some(value(Some(10_000), 0, 0)));
+        assert_eq!(fresh.lookup(&scope, d), Some(value(None, 0, 0)));
+        assert_eq!(fs::read(dir.join("reordered.log.gz")).unwrap(), archive);
     }
 
     #[test]

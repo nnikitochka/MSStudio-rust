@@ -12,6 +12,11 @@ pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const HEADER_BYTES: usize = 512;
 const DAY_MS: i64 = 86_400_000;
+const MAX_REORDER_MS: i64 = 10_000;
+// Старый монотонный алгоритм мог принять позднюю запись перед полуночью
+// за почти полные сутки вперёд. Любой положительный результат v2,
+// который из-за этого изменится, содержит шаг не меньше этого порога.
+pub(super) const V2_STABLE_DURATION_LIMIT_MS: u64 = (DAY_MS - MAX_REORDER_MS) as u64;
 
 /// Число физических записей с распознанным уровнем, не строк stack trace.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -300,33 +305,54 @@ fn legacy_level(bytes: &[u8]) -> Option<Severity> {
 
 #[derive(Default)]
 struct Interval {
-    first: Option<Stamp>,
-    previous: Option<Stamp>,
-    elapsed_days: i64,
+    earliest: Option<i64>,
+    high: Option<Stamp>,
     records: usize,
 }
 
 impl Interval {
     fn add(&mut self, stamp: Stamp) -> Option<()> {
-        if let Some(previous) = self.previous {
-            if previous.kind != stamp.kind {
+        let millis = if let Some(high) = self.high {
+            if high.kind != stamp.kind {
                 return None;
             }
-            if stamp.millis < previous.millis {
-                // A plausible midnight crossing in otherwise ordered
-                // time-only logs. Small backwards moves are ambiguous.
-                if previous.kind != ClockKind::TimeOnly
-                    || previous.millis < 18 * 3_600_000
-                    || stamp.millis >= 6 * 3_600_000
+            let millis = if stamp.kind == ClockKind::TimeOnly {
+                let clock_high = high.millis.rem_euclid(DAY_MS);
+                let delta = stamp.millis - clock_high;
+                let delta = if delta >= DAY_MS - MAX_REORDER_MS {
+                    // Поздняя запись предыдущих суток в узком окне после
+                    // уже наблюдавшейся полуночи. До первого перехода её
+                    // дату определить нельзя — не угадываем почти целые сутки.
+                    if high.millis < DAY_MS {
+                        return None;
+                    }
+                    delta - DAY_MS
+                } else if delta < -MAX_REORDER_MS
+                    && clock_high >= 18 * 3_600_000
+                    && stamp.millis < 6 * 3_600_000
                 {
-                    return None;
-                }
-                self.elapsed_days += 1;
+                    // Сохраняем прежний допустимый переход полуночи.
+                    delta + DAY_MS
+                } else {
+                    delta
+                };
+                high.millis.checked_add(delta)?
+            } else {
+                stamp.millis
+            };
+            // Сравниваем с максимумом, а не с предыдущей строкой: цепочка
+            // маленьких откатов не должна скрывать большой откат часов.
+            if high.millis - millis > MAX_REORDER_MS {
+                return None;
             }
+            millis
         } else {
-            self.first = Some(stamp);
+            stamp.millis
+        };
+        self.earliest = Some(self.earliest.map_or(millis, |old| old.min(millis)));
+        if self.high.is_none_or(|old| millis > old.millis) {
+            self.high = Some(Stamp { millis, ..stamp });
         }
-        self.previous = Some(stamp);
         self.records += 1;
         Some(())
     }
@@ -334,7 +360,7 @@ impl Interval {
         if self.records < 2 {
             return None;
         }
-        let elapsed = self.previous?.millis + self.elapsed_days * DAY_MS - self.first?.millis;
+        let elapsed = self.high?.millis - self.earliest?;
         Some(Duration::from_millis(u64::try_from(elapsed).ok()?))
     }
 }
@@ -569,7 +595,7 @@ mod tests {
             None
         );
         assert_eq!(
-            sample(b"[08:00:00 INFO]: start\n[07:59:59 INFO]: backwards\n[08:10:00 INFO]: end"),
+            sample(b"[08:00:00 INFO]: start\n[07:59:49 INFO]: backwards\n[08:10:00 INFO]: end"),
             None
         );
         assert_eq!(
@@ -588,6 +614,60 @@ mod tests {
             ),
             Some(Duration::from_secs(26 * 3600))
         );
+    }
+
+    #[test]
+    fn async_records_use_earliest_and_high_watermark() {
+        let log = b"[03:21:40] [Server thread/INFO]: begin\n\
+[03:21:53] [Async worker/WARN]: late delivery\n\
+[03:21:49] [Server thread/ERROR]: earlier record\n\
+[03:22:05] [Server thread/INFO]: end";
+        assert_eq!(
+            measure(&mut &log[..], MAX_BYTES, &AtomicBool::new(false)).unwrap(),
+            LogAnalysis {
+                duration: Some(Duration::from_secs(25)),
+                counts: Some(LogSeverityCounts {
+                    warnings: 1,
+                    errors: 1
+                }),
+            }
+        );
+        // Первая и последняя физические строки тоже могут быть переставлены.
+        assert_eq!(
+            sample(
+                b"[08:00:09 INFO]: a\n[08:00:00 INFO]: b\n[08:00:25 INFO]: c\n[08:00:20 INFO]: d"
+            ),
+            Some(Duration::from_secs(25))
+        );
+        assert_eq!(
+            sample(b"[08:00:10.000 INFO]: a\n[08:00:00.000 INFO]: b"),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            sample(b"[08:00:10.001 INFO]: a\n[08:00:00.000 INFO]: b"),
+            None
+        );
+        assert_eq!(
+            sample(
+                b"[08:00:12 INFO]: a\n[08:00:08 INFO]: b\n[08:00:04 INFO]: c\n[08:00:00 INFO]: d"
+            ),
+            None
+        );
+        assert_eq!(sample(b"2026-12-25T23:59:59Z INFO a\n2026-12-26T07:00:03+07:00 INFO b\n2026-12-25T23:59:58Z INFO c"), Some(Duration::from_secs(5)));
+        assert_eq!(sample(b"2026-12-25 16:00:12 INFO a\n2026-12-25 16:00:07 INFO b\n2026-12-25 16:00:02 INFO c\n2026-12-25 16:00:01 INFO d"), None);
+    }
+
+    #[test]
+    fn midnight_uses_high_watermark_without_double_rollover() {
+        assert_eq!(sample(b"[23:59:55 INFO]: a\n[00:00:03 INFO]: b\n[23:59:58 INFO]: c\n[00:00:01 INFO]: d\n[00:00:05 INFO]: e"), Some(Duration::from_secs(10)));
+        assert_eq!(
+            sample(b"[23:59:58 INFO]: a\n[00:00:08 INFO]: b\n[23:59:58 INFO]: c"),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(sample(b"[00:00:03 INFO]: a\n[23:59:58 INFO]: b"), None);
+        assert_eq!(sample(b"[23:59:55 INFO]: a\n[00:00:03 INFO]: b\n[23:59:58 INFO]: c\n[00:00:14 INFO]: d\n[00:00:03 INFO]: e"), None);
+        assert_eq!(sample(b"[17:59:59 INFO]: a\n[00:00:01 INFO]: b"), None);
+        assert_eq!(sample(b"[23:59:59 INFO]: a\n[06:00:00 INFO]: b"), None);
     }
 
     #[test]
