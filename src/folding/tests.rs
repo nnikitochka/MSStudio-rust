@@ -119,7 +119,7 @@ fn revision_and_installed_index_guard_remap_only_exact_untouched_regions() {
     let mut document = buffer(text);
     let original = range_of(text, "{\nvalue\n}");
     let old_index = index(text, [original.clone()]);
-    let other_index = index(text, [1..3]);
+    let other_index = index(text, std::iter::once(1..3));
     let mut state = FoldState::default();
     let old = document.revision();
     state.install(old, &old_index);
