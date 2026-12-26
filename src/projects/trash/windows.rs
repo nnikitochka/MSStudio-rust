@@ -203,11 +203,11 @@ impl TrashReceipt {
     pub(in crate::projects) fn path(&self) -> &Path {
         &self.trash_path
     }
-    pub(in crate::projects) fn validate_restore(
+    fn restore_target<'a>(
         &self,
         root: &Path,
-        relative: &Path,
-    ) -> Result<(), ProjectError> {
+        relative: &'a Path,
+    ) -> Result<(PinnedDir, &'a OsStr), ProjectError> {
         let parent =
             PinnedDir::open(&root.join(relative.parent().ok_or(ProjectError::UndoChanged)?))
                 .map_err(|_| ProjectError::UndoChanged)?;
@@ -215,53 +215,49 @@ impl TrashReceipt {
         if parent.path().join(name) != self.original_path
             || identity(parent.handle()).ok() != Some(self.before.parent)
             || identity(&self.parent_guard).ok() != Some(self.before.parent)
+            || !matches!(named(&parent, name), Ok(None))
         {
             return Err(ProjectError::UndoChanged);
         }
-        if !matches!(named(&parent, name), Ok(None)) {
-            return Err(ProjectError::UndoChanged);
-        }
-        let trash = PinnedDir::open(self.trash_path.parent().ok_or(ProjectError::UndoChanged)?)
-            .map_err(|_| ProjectError::UndoChanged)?;
-        if identity(trash.handle()).ok() != identity(&self.trash_parent).ok()
-            || revision(&self.trash_guard).ok() != Some(self.moved)
-            || named(
-                &trash,
-                self.trash_path
-                    .file_name()
-                    .ok_or(ProjectError::UndoChanged)?,
-            )
-            .ok()
-            .flatten()
-            .and_then(|f| revision(&f).ok())
-                != Some(self.moved)
-        {
-            return Err(ProjectError::UndoChanged);
-        }
-        Ok(())
+        Ok((parent, name))
     }
+
+    fn restore_source(&self) -> Result<Source<'_>, ProjectError> {
+        let directory = self.trash_path.parent().ok_or(ProjectError::UndoChanged)?;
+        let name = self
+            .trash_path
+            .file_name()
+            .ok_or(ProjectError::UndoChanged)?;
+        let source =
+            Source::open(directory, Path::new(name)).map_err(|_| ProjectError::UndoChanged)?;
+        if source.stamp.file != self.moved
+            || identity(&self.trash_parent).ok() != Some(source.stamp.parent)
+            || revision(&self.trash_guard).ok() != Some(self.moved)
+        {
+            return Err(ProjectError::UndoChanged);
+        }
+        Ok(source)
+    }
+
+    pub(in crate::projects) fn validate_restore(
+        &self,
+        root: &Path,
+        relative: &Path,
+    ) -> Result<(), ProjectError> {
+        let _target = self.restore_target(root, relative)?;
+        self.restore_source().map(drop)
+    }
+
     pub(in crate::projects) fn restore(
         &self,
         root: &Path,
         relative: &Path,
     ) -> Result<SourceStamp, DeleteFailure> {
-        self.validate_restore(root, relative)?;
-        let parent =
-            PinnedDir::open(&root.join(relative.parent().ok_or(ProjectError::UndoChanged)?))?;
-        let name = relative.file_name().ok_or(ProjectError::UndoChanged)?;
-        let source = Source::open(
-            self.trash_path.parent().ok_or(ProjectError::UndoChanged)?,
-            Path::new(
-                self.trash_path
-                    .file_name()
-                    .ok_or(ProjectError::UndoChanged)?,
-            ),
-        )?;
-        if source.stamp.file != self.moved
-            || identity(source.parent.handle()).ok() != identity(&self.trash_parent).ok()
-        {
-            return Err(ProjectError::UndoChanged.into());
-        }
+        // Предварительная проверка Undo уже могла отпустить свой дескриптор.
+        // Закрепляем вновь проверенный родитель до самого rename, не открывая
+        // его повторно по имени между проверкой identity и мутацией.
+        let (parent, name) = self.restore_target(root, relative)?;
+        let source = self.restore_source()?;
         let handle = source
             .mutation_handle()
             .map_err(|_| ProjectError::UndoChanged)?;
@@ -301,6 +297,42 @@ mod tests {
     use super::*;
     use crate::projects::tests::TestArea;
     use std::fs;
+    #[test]
+    fn windows_restore_uses_the_checked_parent_and_refuses_a_replacement() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let home = area.dir("home");
+        let repo = area.repo();
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "game", &root).unwrap();
+        let dir = root.join("sub");
+        let moved_dir = root.join("moved");
+        let relative = Path::new("sub/x");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.join(relative), b"original").unwrap();
+        let trash = TrashRepository::home_only(home);
+        let prepared = prepare(&trash, &root, relative, &project).unwrap();
+        let receipt = move_file(&trash, &root, relative, &prepared, &project)
+            .unwrap()
+            .unwrap();
+        receipt.validate_restore(&root, relative).unwrap();
+
+        // Releasing the proof from Undo may allow a legitimate directory move.
+        // The returned mutation target itself must keep the original pinned.
+        let (checked, _) = receipt.restore_target(&root, relative).unwrap();
+        assert!(fs::rename(&dir, &moved_dir).is_err());
+        drop(checked);
+        fs::rename(&dir, &moved_dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(matches!(
+            receipt.restore(&root, relative),
+            Err(DeleteFailure::Refused(ProjectError::UndoChanged))
+        ));
+        assert!(!root.join(relative).exists());
+        assert!(!moved_dir.join("x").exists());
+        assert_eq!(fs::read(receipt.path()).unwrap(), b"original");
+    }
+
     #[test]
     fn windows_recoverable_trash_rejects_overwrite_and_restores_exact_bytes() {
         let area = TestArea::new();
