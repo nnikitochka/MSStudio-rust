@@ -179,15 +179,15 @@ pub(crate) enum Action {
         u64,
         msstudio::editor_engine::Revision,
         u64,
-        usize,
+        u32,
     ),
     ExpandFold(
         FileId,
         u64,
         u64,
         msstudio::editor_engine::Revision,
-        usize,
-        usize,
+        u32,
+        u32,
     ),
     NavigateDiagnostic(FileId, DiagnosticDirection),
     SetTreeScroll(ServerRootId, u32, u32),
@@ -908,9 +908,14 @@ impl Presentation {
                     false
                 } else {
                     let before = self.workspace.caret(file);
-                    let changed = self
-                        .workspace
-                        .toggle_editor_fold(file, epoch, generation, revision, token, region);
+                    let changed = self.workspace.toggle_editor_fold(
+                        file,
+                        epoch,
+                        generation,
+                        revision,
+                        token,
+                        region as usize,
+                    );
                     if changed {
                         self.set_focus(FocusTarget::Editor);
                         if self.workspace.caret(file) != before {
@@ -935,7 +940,7 @@ impl Presentation {
                         epoch,
                         generation,
                         revision,
-                        start..end,
+                        start as usize..end as usize,
                     );
                     if changed {
                         self.set_focus(FocusTarget::Editor);
