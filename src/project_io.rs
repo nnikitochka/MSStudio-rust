@@ -867,7 +867,8 @@ fn is_large_draft(
 fn validate_large_recovery(draft: &msstudio::projects::RecoveryDraft) -> Result<(), ProjectError> {
     for text in [&draft.baseline, &draft.text] {
         if text.len() as u64 > msstudio::projects::MAX_FILE_BYTES {
-            msstudio::projects::validate_large_editor_shape(text)?;
+            msstudio::projects::validate_large_editor_shape(text)
+                .map_err(|_| ProjectError::RecoveryConflict)?;
         }
     }
     Ok(())
@@ -884,8 +885,16 @@ fn read_document(
             if let Ok(Some(draft)) = &draft {
                 validate_large_recovery(draft)?;
             }
+            let large_recovery = draft.as_ref().is_ok_and(|draft| {
+                draft.as_ref().is_some_and(|draft| {
+                    draft.baseline.len().max(draft.text.len()) as u64
+                        > msstudio::projects::MAX_FILE_BYTES
+                })
+            });
             let mut document = LoadedDocument::new(disk, draft, source.relative_path());
-            document.prepare_buffer();
+            if large_recovery {
+                document.prepare_buffer();
+            }
             Ok(document)
         }
         Err(error) => {
@@ -2396,7 +2405,7 @@ mod tests {
     fn large_file_safe_view_full_consent_autosave_and_deferred_recovery() {
         use crate::presentation::{EditorInput as E, LargePageAction as P};
         // Ordinary LF text larger than the search/automatic editor limit.
-        let original = format!("{}\n", "x".repeat(1023)).repeat(2048);
+        let original = format!("{}\n", "x".repeat(1023)).repeat(16_384);
         let mut f = EditingFixture::for_file("large.txt", &original);
         let path = f.root.join("large.txt");
         let page = f.state.model().editor.large_text.unwrap().page.unwrap();
