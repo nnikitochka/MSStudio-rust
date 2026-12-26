@@ -413,7 +413,7 @@ impl Gesture {
             count: if count_click && !hit.gutter { count } else { 0 },
             granularity,
             moved: false,
-            lead: hit.byte,
+            lead: command_lead(&command),
             viewport: None,
             timer: Default::default(),
             timed: [0; 2],
@@ -425,15 +425,53 @@ impl Gesture {
     pub fn move_to(&mut self, hit: &Hit, at: Pos2, distance: f32) -> Option<EditorInput> {
         let drag = self.drag.as_mut()?;
         drag.moved |= drag.at.distance(at) > distance;
-        drag.lead = hit.byte;
-        Some(match &drag.granularity {
+        let command = match &drag.granularity {
             Granularity::Caret => EditorInput::SetCaret {
                 byte: hit.byte,
                 extend: true,
             },
             Granularity::Word(anchor) => extend(anchor, &hit.word),
             Granularity::Line(anchor) => extend(anchor, &hit.line),
-        })
+        };
+        drag.lead = command_lead(&command);
+        Some(command)
+    }
+
+    pub fn move_timed(
+        &mut self,
+        hit: &Hit,
+        at: Pos2,
+        distance: f32,
+        direction: i32,
+    ) -> Option<EditorInput> {
+        let drag = self.drag.as_mut()?;
+        // IDEA special selection snaps the actual caret to the directed
+        // word/line boundary. Crossing the original range reverses its
+        // direction so a later tick advances outside it, not inside it.
+        let range = match &drag.granularity {
+            Granularity::Word(anchor)
+                if hit.word.start >= anchor.start && hit.word.end <= anchor.end =>
+            {
+                Some(anchor)
+            }
+            Granularity::Line(anchor)
+                if hit.line.start >= anchor.start && hit.line.end <= anchor.end =>
+            {
+                Some(anchor)
+            }
+            _ => None,
+        };
+        if let Some(anchor) = range {
+            let command = if direction < 0 {
+                selection(anchor.end, anchor.start)
+            } else {
+                selection(anchor.start, anchor.end)
+            };
+            drag.lead = command_lead(&command);
+            drag.moved = true;
+            return Some(command);
+        }
+        self.move_to(hit, at, distance)
     }
 
     pub fn lead(&self) -> Option<usize> {
@@ -548,6 +586,14 @@ impl Gesture {
     }
 }
 
+fn command_lead(command: &EditorInput) -> usize {
+    match *command {
+        EditorInput::SetCaret { byte, .. } => byte,
+        EditorInput::SetSelection { head, .. } => head,
+        _ => unreachable!("gesture emits selection commands only"),
+    }
+}
+
 fn selection(anchor: usize, head: usize) -> EditorInput {
     EditorInput::SetSelection { anchor, head }
 }
@@ -596,6 +642,45 @@ mod tests {
         assert!(gesture.tick(5., true).repaint.is_none());
         gesture.set_viewport(rect.translate(vec2(1., 0.)));
         assert!(!gesture.dragging());
+    }
+
+    #[test]
+    fn word_and_line_timer_lead_is_the_snapped_caret() {
+        let mut gesture = Gesture::default();
+        let pos = pos2(100., 110.);
+        let hit = Hit {
+            byte: 3,
+            word: 0..10,
+            line: 0..20,
+            gutter: false,
+        };
+        gesture.press(&hit, pos, 1., (0.5, 6.), false, true);
+        gesture.release(pos, 1.01, 6.);
+        gesture.press(&hit, pos, 1.1, (0.5, 6.), false, true);
+        assert_eq!(gesture.lead(), Some(10));
+        assert!(matches!(
+            gesture.move_timed(&hit, pos, 6., -1),
+            Some(EditorInput::SetSelection {
+                anchor: 10,
+                head: 0
+            })
+        ));
+        assert_eq!(gesture.lead(), Some(0));
+        gesture.cancel();
+        let gutter = Hit {
+            gutter: true,
+            ..hit
+        };
+        gesture.press(&gutter, pos, 2., (0.5, 6.), false, true);
+        assert_eq!(gesture.lead(), Some(20));
+        assert!(matches!(
+            gesture.move_timed(&gutter, pos, 6., -1),
+            Some(EditorInput::SetSelection {
+                anchor: 20,
+                head: 0
+            })
+        ));
+        assert_eq!(gesture.lead(), Some(0));
     }
 
     #[test]

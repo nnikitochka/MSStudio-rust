@@ -461,7 +461,14 @@ struct SelectionBounds {
     cell_width: f32,
 }
 
-fn selection_event_is_ambiguous(event: &Event) -> bool {
+fn selection_event_is_ambiguous(event: &Event, composing: bool) -> bool {
+    if !composing
+        && matches!(
+            event, Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text)) if text.is_empty()
+        )
+    {
+        return false;
+    }
     !matches!(
         event,
         Event::PointerMoved(_)
@@ -562,7 +569,11 @@ impl<'a> Surface<'a> {
         if state.gesture.dragging()
             && ui.input(|input| {
                 (state.gesture.timer_active()
-                    && input.raw.events.iter().any(selection_event_is_ambiguous))
+                    && input
+                        .raw
+                        .events
+                        .iter()
+                        .any(|e| selection_event_is_ambiguous(e, state.owns_composition)))
                     || input.raw.events.iter().any(|e| {
                         matches!(
                             e,
@@ -688,8 +699,7 @@ impl<'a> Surface<'a> {
         }
         let timer_reveal = expected_reveal == Some((model.revision, model.primary, viewport_rect))
             && focused
-            && state.gesture.dragging()
-            && ui.input(|input| input.pointer.primary_down());
+            && state.gesture.dragging();
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
         if focused && active.editable && !overflow {
@@ -1550,8 +1560,13 @@ impl<'a> Surface<'a> {
                         && input.events.iter().any(|event| matches!(event, Event::Ime(ImeEvent::Commit(text)) if !text.is_empty())),
                 )
             });
-            let timer_input =
-                ui.input(|input| !input.raw.events.iter().any(selection_event_is_ambiguous));
+            let timer_input = ui.input(|input| {
+                !input
+                    .raw
+                    .events
+                    .iter()
+                    .any(|e| selection_event_is_ambiguous(e, self.state.owns_composition))
+            });
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -1855,7 +1870,12 @@ impl<'a> Surface<'a> {
                         bounds.cell_width,
                     ) {
                         Some(hit) if hit.byte != lead => {
-                            if let Some(command) = self.state.gesture.move_to(&hit, pos, distance) {
+                            if let Some(command) = self.state.gesture.move_timed(
+                                &hit,
+                                pos,
+                                distance,
+                                if step.y != 0 { step.y } else { step.x },
+                            ) {
                                 let expected = match &command {
                                     EditorInput::SetCaret { byte, extend: true } => {
                                         msstudio::editor_engine::Selection {
@@ -1871,6 +1891,14 @@ impl<'a> Surface<'a> {
                                     }
                                     _ => model.primary,
                                 };
+                                if self.state.gesture.lead() == Some(lead) {
+                                    if step.x != 0 {
+                                        self.state.gesture.stop_scroll_axis(0);
+                                    }
+                                    if step.y != 0 {
+                                        self.state.gesture.stop_scroll_axis(1);
+                                    }
+                                }
                                 if expected != model.primary {
                                     self.state.timer_reveal =
                                         Some((model.revision, expected, self.viewport_rect));
@@ -2317,12 +2345,22 @@ mod tests {
         let selected = frame(1.111, vec![], true, false);
         assert_eq!(selected.anchor, 2);
         assert_eq!(selected.head / 11, 3);
-        assert_eq!(frame(1.12, vec![], true, true), selected);
         assert_eq!(
-            frame(1.15, vec![event(outside, false)], true, false),
+            frame(
+                1.12,
+                vec![Event::Ime(ImeEvent::Preedit {
+                    text: String::new(),
+                    active_range_chars: None
+                })],
+                true,
+                true
+            ),
             selected
         );
-        assert_eq!(frame(2., vec![], true, false), selected);
+        let later = frame(1.211, vec![], true, false);
+        assert!(later.head > selected.head);
+        assert_eq!(frame(1.22, vec![event(outside, false)], true, true), later);
+        assert_eq!(frame(2., vec![], true, false), later);
         // A later independent capture cannot keep ticking after losing its owner.
         frame(
             3.,
