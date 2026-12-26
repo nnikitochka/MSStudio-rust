@@ -31,6 +31,7 @@ mod folding;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
+mod inspection;
 pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
@@ -601,6 +602,9 @@ impl Studio {
             editor_active,
             search.field_focus,
         );
+        if let Some(surface) = &mut editor_surface {
+            inspection::exclude_presses(ui.ctx(), owner, surface);
+        }
         let projection = editor_surface
             .as_mut()
             .and_then(surface::Surface::take_projection);
@@ -706,6 +710,11 @@ impl Studio {
             ("editor-preview", owner)
         };
         let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
+        if let Some(track) =
+            inspection::scrollbar_track(gutter.content(), active.document.syntax_format().is_some())
+        {
+            scroll = scroll.scroll_bar_rect(track);
+        }
         let mut requested_offset = None;
         let page_delta = enabled
             .then(|| {
@@ -885,6 +894,8 @@ impl Studio {
         }
         let mut eof_bottom = None;
         let mut nbt_popup = None;
+        let inspection_status = crate::presentation::SyntaxStatus::from_document(&active.document);
+        let mut inspection_caret = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -1003,6 +1014,7 @@ impl Studio {
                             surface.projection_changed(),
                             &palette.editor,
                         ) {
+                            inspection_caret = Some(caret.min);
                             surface.set_projection_cursor(caret);
                         }
                     }
@@ -1056,6 +1068,12 @@ impl Studio {
                     sense,
                 );
                 let origin = visual.origin(row, cell_width);
+                if index == caret_row && inspection_status.is_some() {
+                    inspection_caret = visual
+                        .source_caret_x(caret_byte, column, cell_width)
+                        .map(|x| pos2(row.left() + x, row.top()));
+                }
+
                 if active.nbt_edit.is_some()
                     && let Some(popup) = nbt_edit::paint(
                         content,
@@ -1333,7 +1351,17 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        editor_surface.and_then(|mut surface| {
+        let composing = editor_surface
+            .as_ref()
+            .is_some_and(surface::Surface::composing);
+        let candidate_inspection_bounds = inspection::candidate_bounds(
+            ui,
+            rect,
+            inspection_status.as_ref(),
+            inspection_caret,
+            composing,
+        );
+        let update = editor_surface.and_then(|mut surface| {
             surface.collect_eof_press(
                 ui,
                 viewport::eof_tail(
@@ -1344,9 +1372,26 @@ impl Studio {
                 ),
             );
             surface.configure_scroll(ui, &output, cell_width);
+            // Пресекаем попадание в реальный widget текущего кадра после
+            // определения его геометрии, но до обработки text/PRIMARY.
+            if let Some(bounds) = candidate_inspection_bounds {
+                surface.exclude_control_presses(bounds);
+            }
             let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
-        })
+        });
+        self.inspection_widget(
+            ui,
+            rect,
+            active,
+            inspection_status.as_ref(),
+            owner,
+            inspection_caret,
+            composing,
+            update.as_ref(),
+            actions,
+        );
+        update
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {

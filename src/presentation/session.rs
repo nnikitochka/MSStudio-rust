@@ -45,6 +45,7 @@ impl Action {
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
                 | Self::NavigateDiagnostic(_, _)
+                | Self::NavigateDiagnosticAt(_, _, _, _)
                 | Self::SetTreeScroll(_, _, _)
                 | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)

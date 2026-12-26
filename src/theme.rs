@@ -38,6 +38,7 @@ pub(crate) struct Palette {
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
+    #[cfg(test)]
     pub success: u32,
     pub dialog_primary: u32,
     pub warning: u32,
@@ -97,6 +98,13 @@ pub(crate) struct EditorPalette {
     pub find_disabled_icon: u32,
     pub find_toggle: u32,
     pub find_toggle_hover: u32,
+    pub inspection_ok: u32,
+    pub inspection_error: u32,
+    pub inspection_warning: u32,
+    pub inspection_foreground: u32,
+    pub inspection_arrow: u32,
+    pub inspection_hover: u32,
+    pub inspection_pressed: u32,
     pub find_hover_alpha: u8,
     pub find_pressed_alpha: u8,
     pub keyword: u32,
@@ -180,6 +188,7 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     accent: 0x3871e1,
     on_accent: 0xffffff,
     danger: 0xa63640,
+    #[cfg(test)]
     success: 0x73bd79,
     // Явное решение владельца: положительное действие модального окна.
     // Белый текст на тёмно-зелёной заливке, не цвет статуса.
@@ -237,6 +246,13 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         find_disabled_icon: 0x5f6269,
         find_toggle: 0x2e4d89,
         find_toggle_hover: 0x2f5eb9,
+        inspection_ok: 0x57965c,
+        inspection_error: 0xd64d5b,
+        inspection_warning: 0xc29e4a,
+        inspection_foreground: 0x9da1a7,
+        inspection_arrow: 0x818594,
+        inspection_hover: 0x4c5052,
+        inspection_pressed: 0x5c6164,
         find_hover_alpha: 0x17,
         find_pressed_alpha: 0x29,
         keyword: 0xcf8e6d,
@@ -362,6 +378,14 @@ pub(crate) mod metrics {
     pub const TAB_ICON_TEXT_GAP: f32 = 4.;
     pub const BODY_SIZE: f32 = 13.;
     pub const SMALL_SIZE: f32 = 12.;
+    pub const INSPECTION_HEIGHT: f32 = 26.;
+    pub const INSPECTION_ICON: f32 = 16.;
+    pub const INSPECTION_NAV: f32 = 20.;
+    pub const INSPECTION_PADDING: f32 = 2.;
+    pub const INSPECTION_COUNT_PADDING: f32 = 5.;
+    pub const INSPECTION_COUNT_GAP: f32 = 1.;
+    pub const INSPECTION_RADIUS: f32 = 4.;
+    pub const INSPECTION_RIGHT: f32 = 2.;
     // IDEA IU-262: ceil((ascent 14 + descent 4) × spacing 1,2) для Mono NL 13.
     pub const EDITOR_LINE_HEIGHT: f32 = 22.;
     // IDEA registry editor.virtual.lines=5; additional full page is disabled.

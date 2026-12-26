@@ -472,6 +472,15 @@ pub(crate) struct EditorModel {
     pub focus_action: Action,
 }
 
+impl EditorModel {
+    #[cfg(test)]
+    pub(crate) fn syntax(&self) -> Option<SyntaxStatus> {
+        self.document
+            .as_ref()
+            .and_then(|active| SyntaxStatus::from_document(&active.document))
+    }
+}
+
 pub(crate) struct TerminalModel {
     pub title: Key,
     pub active: bool,
@@ -517,7 +526,7 @@ impl SyntaxStatus {
         status
     }
 
-    fn from_document(document: &PreviewText) -> Option<Self> {
+    pub(crate) fn from_document(document: &PreviewText) -> Option<Self> {
         if let Some(analysis) = document.analysis() {
             return Some(Self::from_analysis(analysis, document.first_error()));
         }
@@ -551,7 +560,6 @@ pub(crate) struct StatusModel {
     pub nbt_view: bool,
     pub deferred_view: bool,
     pub image_dimensions: Option<(u32, u32)>,
-    pub syntax: Option<SyntaxStatus>,
     pub line_ending: Key,
     pub notice: Key,
     pub save_error: bool,
@@ -967,9 +975,6 @@ impl WorkbenchModel {
                 nbt_view,
                 deferred_view,
                 image_dimensions,
-                syntax: current_file
-                    .and_then(|id| state.workspace.document(id))
-                    .and_then(|document| SyntaxStatus::from_document(&document)),
                 line_ending: match current_file.and_then(|id| state.workspace.edit_encoding(id)) {
                     Some(crate::workspace::TextEncoding::Crlf { .. }) => Key::EditorCrlf,
                     Some(crate::workspace::TextEncoding::Mixed) => Key::EditorMixedEndingsShort,

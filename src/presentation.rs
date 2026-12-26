@@ -208,6 +208,12 @@ pub(crate) enum Action {
         u32,
     ),
     NavigateDiagnostic(FileId, DiagnosticDirection),
+    NavigateDiagnosticAt(
+        FileId,
+        u64,
+        Option<msstudio::editor_engine::Revision>,
+        usize,
+    ),
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
     AddServerRoot,
@@ -1004,6 +1010,9 @@ impl Presentation {
                 }
             }
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
+            Action::NavigateDiagnosticAt(file, generation, revision, byte) => {
+                self.jump_diagnostic_at(file, generation, revision, byte)
+            }
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
             Action::SelectRoot(root) => return self.select_server_root(root),
             Action::AddServerRoot => return self.open_add_root(),

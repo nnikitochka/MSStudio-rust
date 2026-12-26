@@ -1,0 +1,661 @@
+//! Плавающий индикатор проверок. Использует только опубликованный снимок
+//! текущего документа, не запускает парсер и не меняет область прокрутки.
+use eframe::egui::{Align2, Context, Id, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
+
+use crate::{
+    localization::Key,
+    presentation::{Action, DiagnosticDirection, EditorDocument, EditorInput, SyntaxStatus},
+    theme::{EditorPalette, metrics},
+    workspace::SyntaxFormat,
+};
+
+use super::{DocumentUpdate, Studio, color, surface::Surface, text, text_width};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Indicator {
+    Clean,
+    Checking,
+    Incomplete,
+    Errors {
+        count: usize,
+        pending: bool,
+        partial: bool,
+    },
+}
+
+impl Indicator {
+    fn new(status: &SyntaxStatus, current: bool) -> Self {
+        let pending = status.pending || !current;
+        let errors = if current { status.errors } else { 0 };
+        if errors > 0 {
+            Self::Errors {
+                count: errors,
+                pending,
+                partial: status.limited || status.unavailable || status.uncertain,
+            }
+        } else if pending {
+            Self::Checking
+        } else if status.limited || status.unavailable || status.uncertain {
+            Self::Incomplete
+        } else {
+            Self::Clean
+        }
+    }
+
+    fn navigable(self) -> bool {
+        matches!(self, Self::Errors { pending: false, .. })
+    }
+
+    fn count(self) -> Option<String> {
+        match self {
+            Self::Errors {
+                count,
+                pending,
+                partial,
+            } => Some(if pending || partial {
+                format!("≥{count}")
+            } else {
+                count.to_string()
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HitArea {
+    owner: Id,
+    frame: u64,
+    bounds: Rect,
+}
+
+const HIT: &str = "active-editor-inspection-hit";
+
+/// Одна фактическая область для перекрывающихся поверхностей редактора.
+/// Смена вкладки/сессии не наследует hit-цель предыдущего файла.
+pub(super) fn control_bounds(ctx: &Context, owner: Id) -> Option<Rect> {
+    let hit = ctx.data(|data| data.get_temp::<HitArea>(Id::unique(HIT)))?;
+    (hit.owner == owner && ctx.cumulative_frame_nr().saturating_sub(hit.frame) <= 1)
+        .then_some(hit.bounds)
+}
+
+pub(super) fn exclude_presses(ctx: &Context, owner: Id, surface: &mut Surface<'_>) {
+    if let Some(bounds) = control_bounds(ctx, owner) {
+        surface.exclude_control_presses(bounds);
+    }
+}
+
+/// Сокращаем только трек вертикальной полосы, не её viewport и не
+/// горизонтальную ось. Это штатный ScrollArea API для плавающих заголовков.
+pub(super) fn scrollbar_track(content: Rect, supported: bool) -> Option<Rect> {
+    (supported
+        && Geometry::new(content, None, false, None).is_some()
+        && content.height() > metrics::INSPECTION_HEIGHT)
+        .then(|| content.with_min_y(content.top() + metrics::INSPECTION_HEIGHT))
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    bounds: Rect,
+    status: Rect,
+    previous: Option<Rect>,
+    next: Option<Rect>,
+    compact: bool,
+}
+
+impl Geometry {
+    fn new(
+        rect: Rect,
+        count_width: Option<f32>,
+        navigation: bool,
+        caret: Option<Pos2>,
+    ) -> Option<Self> {
+        let padding = metrics::INSPECTION_PADDING;
+        let height = metrics::INSPECTION_HEIGHT;
+        let icon = metrics::INSPECTION_ICON;
+        let nav = metrics::INSPECTION_NAV;
+        let single = icon + padding * 2.;
+        let status_width = count_width.map_or(single, |width| {
+            icon + 2. * metrics::INSPECTION_COUNT_PADDING + metrics::INSPECTION_COUNT_GAP + width
+        });
+        let width = status_width + if navigation { nav * 2. } else { 0. } + padding * 2.;
+        let right = rect.right() - metrics::INSPECTION_RIGHT;
+        if rect.height() < height
+            || rect.width() < single + padding * 2. + metrics::INSPECTION_RIGHT
+        {
+            return None;
+        }
+        let expanded = Rect::from_min_size(pos2(right - width, rect.top()), vec2(width, height));
+        let compact =
+            expanded.left() < rect.left() || caret.is_some_and(|point| expanded.contains(point));
+        let bounds = if compact {
+            Rect::from_min_size(
+                pos2(right - single - padding * 2., rect.top()),
+                vec2(single + padding * 2., height),
+            )
+        } else {
+            expanded
+        };
+        let status = Rect::from_min_size(
+            bounds.min + vec2(padding, padding),
+            vec2(
+                if compact { single } else { status_width },
+                height - 2. * padding,
+            ),
+        );
+        let previous = (navigation && !compact)
+            .then(|| Rect::from_min_size(status.right_top(), vec2(nav, status.height())));
+        let next =
+            previous.map(|previous| Rect::from_min_size(previous.right_top(), previous.size()));
+        Some(Self {
+            bounds,
+            status,
+            previous,
+            next,
+            compact,
+        })
+    }
+}
+
+fn geometry_for(
+    ui: &Ui,
+    rect: Rect,
+    indicator: Indicator,
+    caret: Option<Pos2>,
+) -> Option<Geometry> {
+    let count = indicator.count();
+    Geometry::new(
+        rect,
+        count
+            .as_deref()
+            .map(|count| text_width(ui.painter(), count, metrics::SMALL_SIZE)),
+        indicator.navigable(),
+        caret,
+    )
+}
+
+/// Перед применением текстового ввода проверяем и видимую геометрию
+/// текущего кадра, а не только ранее опубликованный hit-rect.
+pub(super) fn candidate_bounds(
+    ui: &Ui,
+    rect: Rect,
+    status: Option<&SyntaxStatus>,
+    caret: Option<Pos2>,
+    composing: bool,
+) -> Option<Rect> {
+    geometry_for(ui, rect, Indicator::new(status?, !composing), caret).map(|g| g.bounds)
+}
+
+impl Studio {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inspection_widget(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        active: &EditorDocument,
+        status: Option<&SyntaxStatus>,
+        owner: Id,
+        caret: Option<Pos2>,
+        composing: bool,
+        update: Option<&DocumentUpdate>,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(status) = status else {
+            ui.ctx()
+                .data_mut(|data| data.remove::<HitArea>(Id::unique(HIT)));
+            return;
+        };
+        let current = !composing
+            && update.is_none_or(|update| {
+                update.as_ref().map_or(true, |batch| {
+                    batch.commands.iter().all(EditorInput::permitted_read_only)
+                })
+            });
+        let indicator = Indicator::new(status, current);
+        let count = indicator.count();
+        let geometry = geometry_for(ui, rect, indicator, caret);
+        let Some(g) = geometry else {
+            ui.ctx()
+                .data_mut(|data| data.remove::<HitArea>(Id::unique(HIT)));
+            return;
+        };
+        if ui.is_enabled() {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    Id::unique(HIT),
+                    HitArea {
+                        owner,
+                        frame,
+                        bounds: g.bounds,
+                    },
+                )
+            });
+        }
+        if ui.rect_contains_pointer(g.bounds) {
+            ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Default);
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        let palette = &self.palette.editor;
+        painter.rect_filled(g.bounds, 0., color(self.palette.island));
+
+        let label = match indicator {
+            Indicator::Clean => Key::InspectionNoProblems,
+            Indicator::Checking => Key::InspectionPending,
+            Indicator::Incomplete => Key::InspectionPartial,
+            Indicator::Errors { .. } => Key::InspectionProblems,
+        };
+        let response = ui.interact(g.status, owner.with("inspection-status"), Sense::click());
+        response.widget_info(|| {
+            eframe::egui::WidgetInfo::labeled(
+                eframe::egui::Role::Button,
+                ui.is_enabled(),
+                self.localization.text(label),
+            )
+        });
+        background(&painter, g.status, &response, palette);
+        let count = count.as_deref().filter(|_| !g.compact);
+        let icon_center = if count.is_some() {
+            pos2(
+                g.status.left()
+                    + metrics::INSPECTION_COUNT_PADDING
+                    + metrics::INSPECTION_ICON * 0.5,
+                g.status.center().y,
+            )
+        } else {
+            g.status.center()
+        };
+        let pending = matches!(indicator, Indicator::Errors { pending: true, .. });
+        let mut icon_painter = painter.clone();
+        if pending {
+            icon_painter.multiply_opacity(0.5);
+        }
+        paint_indicator(
+            &icon_painter,
+            icon_center,
+            indicator,
+            palette,
+            self.palette.island,
+        );
+        if let Some(count) = count {
+            text(
+                &icon_painter,
+                icon_center
+                    + vec2(
+                        metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
+                        0.,
+                    ),
+                Align2::LEFT_CENTER,
+                count,
+                metrics::SMALL_SIZE,
+                palette.inspection_foreground,
+            );
+        }
+        let response =
+            response.on_hover_ui(|ui| self.inspection_detail(ui, status, indicator, current, true));
+        // Клик по счётчику открывает проблемы именно текущего файла.
+        // Не создаём второй анализатор и не сканируем сборку.
+        eframe::egui::Popup::menu(&response).show(|ui| {
+            self.inspection_detail(ui, status, indicator, current, false);
+            if indicator.navigable() && current {
+                ui.separator();
+                if let Some(analysis) = active.document.analysis() {
+                    eframe::egui::ScrollArea::vertical()
+                        .max_height(240.)
+                        .show(ui, |ui| {
+                            for error in
+                                analysis.diagnostics().filter(|error| error.kind.is_error())
+                            {
+                                let (line, column) = active.document.line_column(error.range.start);
+                                if ui
+                                    .button(self.syntax_error_location(
+                                        status.format,
+                                        error.kind,
+                                        line,
+                                        column,
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(Action::NavigateDiagnosticAt(
+                                        active.id,
+                                        active.generation,
+                                        active.editor_buffer.as_ref().map(|buffer| buffer.revision),
+                                        error.range.start,
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+            }
+        });
+        for (area, direction, key) in [
+            (
+                g.previous,
+                DiagnosticDirection::Previous,
+                Key::InspectionPrevious,
+            ),
+            (g.next, DiagnosticDirection::Next, Key::InspectionNext),
+        ] {
+            if let Some(area) = area {
+                let response = ui.interact(area, owner.with(key as u32), Sense::click());
+                response.widget_info(|| {
+                    eframe::egui::WidgetInfo::labeled(
+                        eframe::egui::Role::Button,
+                        ui.is_enabled(),
+                        self.localization.text(key),
+                    )
+                });
+                background(&painter, area, &response, palette);
+                let center = area.center();
+                let dy = if direction == DiagnosticDirection::Next {
+                    1.
+                } else {
+                    -1.
+                };
+                painter.line_segment(
+                    [
+                        center + vec2(-3.5, -1.75 * dy),
+                        center + vec2(0., 1.75 * dy),
+                    ],
+                    Stroke::new(1., color(palette.inspection_arrow)),
+                );
+                painter.line_segment(
+                    [center + vec2(0., 1.75 * dy), center + vec2(3.5, -1.75 * dy)],
+                    Stroke::new(1., color(palette.inspection_arrow)),
+                );
+                if response
+                    .on_hover_text(self.localization.text(key))
+                    .clicked()
+                    && current
+                {
+                    actions.push(Action::NavigateDiagnostic(active.id, direction));
+                }
+            }
+        }
+    }
+
+    fn inspection_detail(
+        &self,
+        ui: &mut Ui,
+        status: &SyntaxStatus,
+        indicator: Indicator,
+        current: bool,
+        show_first: bool,
+    ) {
+        ui.set_max_width(320.);
+        let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
+            match status.format {
+                SyntaxFormat::Yaml => (
+                    Key::YamlStatusOk,
+                    Key::YamlStatusErrors,
+                    Key::YamlStatusPartial,
+                    Key::YamlStatusPartialErrors,
+                    Key::YamlStatusExplanation,
+                    Key::YamlResourceLimit,
+                    Key::YamlUnavailable,
+                ),
+                SyntaxFormat::Toml => (
+                    Key::TomlStatusOk,
+                    Key::TomlStatusErrors,
+                    Key::TomlStatusPartial,
+                    Key::TomlStatusPartialErrors,
+                    Key::TomlStatusExplanation,
+                    Key::TomlResourceLimit,
+                    Key::TomlUnavailable,
+                ),
+                SyntaxFormat::Properties => (
+                    Key::PropertiesStatusOk,
+                    Key::PropertiesStatusErrors,
+                    Key::PropertiesStatusPartial,
+                    Key::PropertiesStatusPartialErrors,
+                    Key::PropertiesStatusExplanation,
+                    Key::PropertiesResourceLimit,
+                    Key::PropertiesUnavailable,
+                ),
+                SyntaxFormat::Json => (
+                    Key::JsonStatusOk,
+                    Key::JsonStatusErrors,
+                    Key::JsonStatusPartial,
+                    Key::JsonStatusPartialErrors,
+                    Key::JsonStatusExplanation,
+                    Key::JsonResourceLimit,
+                    Key::JsonUnavailable,
+                ),
+                SyntaxFormat::Hocon => (
+                    Key::HoconStatusOk,
+                    Key::HoconStatusErrors,
+                    Key::HoconStatusPartial,
+                    Key::HoconStatusPartialErrors,
+                    Key::HoconStatusExplanation,
+                    Key::HoconResourceLimit,
+                    Key::HoconUnavailable,
+                ),
+                SyntaxFormat::Script(kind) => (
+                    Key::ScriptStatusOk,
+                    Key::ScriptStatusErrors,
+                    Key::ScriptStatusPartial,
+                    Key::ScriptStatusPartialErrors,
+                    if kind == msstudio::script::ScriptKind::Batch {
+                        Key::BatchStatusExplanation
+                    } else {
+                        Key::ShellStatusExplanation
+                    },
+                    Key::ScriptResourceLimit,
+                    Key::ScriptUnavailable,
+                ),
+            };
+        let pending = status.pending || !current;
+        let count = if current { status.errors } else { 0 };
+        let partial = status.limited || status.unavailable || status.uncertain;
+        let key = if pending {
+            if count > 0 {
+                Key::SyntaxCheckingErrors
+            } else {
+                Key::SyntaxChecking
+            }
+        } else {
+            match indicator {
+                Indicator::Clean => ok,
+                Indicator::Incomplete => incomplete,
+                Indicator::Errors { .. } if partial => incomplete_errors,
+                Indicator::Errors { .. } => errors,
+                Indicator::Checking => Key::SyntaxChecking,
+            }
+        };
+        ui.strong(
+            self.localization
+                .text(key)
+                .replace("{count}", &count.to_string())
+                .replace("{format}", status.format.name()),
+        );
+        if pending {
+            ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
+            return;
+        }
+        ui.label(self.localization.text(explanation));
+        if show_first && let Some(first) = status.first_error {
+            ui.label(self.syntax_error_location(
+                status.format,
+                first.kind,
+                first.line,
+                first.column,
+            ));
+        }
+        for (show, key) in [
+            (status.limited, limit),
+            (status.unavailable, unavailable),
+            (status.uncertain, Key::ScriptUncertain),
+        ] {
+            if show {
+                ui.label(self.localization.text(key));
+            }
+        }
+    }
+}
+
+fn background(
+    painter: &eframe::egui::Painter,
+    rect: Rect,
+    response: &Response,
+    palette: &EditorPalette,
+) {
+    let fill = if response.is_pointer_button_down_on() {
+        Some(palette.inspection_pressed)
+    } else if response.hovered() {
+        Some(palette.inspection_hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(rect.shrink(1.), metrics::INSPECTION_RADIUS, color(fill));
+    }
+}
+
+// Геометрия 16x16 взята из соответствующих ресурсов expui IntelliJ.
+// Вектор рисуется без загрузки отдельной текстуры и без новых зависимостей.
+fn paint_indicator(
+    painter: &eframe::egui::Painter,
+    center: Pos2,
+    indicator: Indicator,
+    palette: &EditorPalette,
+    background: u32,
+) {
+    match indicator {
+        Indicator::Clean => {
+            painter.add(eframe::egui::Shape::line(
+                vec![
+                    center + vec2(-5., 0.5),
+                    center + vec2(-2., 3.5),
+                    center + vec2(4.5, -3.),
+                ],
+                Stroke::new(2., color(palette.inspection_ok)),
+            ));
+        }
+        Indicator::Errors { .. } => {
+            painter.circle_filled(center, 6., color(palette.inspection_error));
+            painter.line_segment(
+                [center + vec2(0., -3.), center],
+                Stroke::new(1.8, color(background)),
+            );
+            painter.circle_filled(center + vec2(0., 3.), 0.9, color(background));
+        }
+        Indicator::Incomplete => {
+            painter.add(eframe::egui::Shape::convex_polygon(
+                vec![
+                    center + vec2(0., -6.),
+                    center + vec2(6., 5.),
+                    center + vec2(-6., 5.),
+                ],
+                color(palette.inspection_warning),
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [center + vec2(0., -2.5), center + vec2(0., 0.5)],
+                Stroke::new(1.4, color(background)),
+            );
+            painter.circle_filled(center + vec2(0., 3.), 0.8, color(background));
+        }
+        Indicator::Checking => {
+            let ink = color(palette.inspection_foreground);
+            let ellipse = (0..=24)
+                .map(|i| {
+                    let t = (i as f32 / 24.) * std::f32::consts::TAU;
+                    center + vec2(5.5 * t.cos(), 3.5 * t.sin())
+                })
+                .collect();
+            painter.add(eframe::egui::Shape::line(ellipse, Stroke::new(1., ink)));
+            painter.circle_stroke(center, 1.5, Stroke::new(1., ink));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::PreviewText;
+    use std::path::Path;
+
+    #[test]
+    fn current_document_drives_state_and_never_promotes_old_errors() {
+        for (path, good, broken) in [
+            ("probe.yml", "name: ok\n", "name: [1,\n"),
+            ("probe.toml", "name = 1\n", "name = [1,\n"),
+            ("probe.properties", "name=ok\n", "name=\\u1X00\n"),
+            ("probe.json", "{\"name\":1}", "{\"name\":}"),
+            ("probe.conf", "name = ok\n", "name = {\n"),
+            ("probe.sh", "echo ok\n", "if then\n"),
+            ("probe.bat", "@echo off\r\n", "echo test |\r\n"),
+        ] {
+            let clean = PreviewText::for_path(good.into(), Path::new(path));
+            let invalid = PreviewText::for_path(broken.into(), Path::new(path));
+            let clean = SyntaxStatus::from_document(&clean).expect(path);
+            let invalid = SyntaxStatus::from_document(&invalid).expect(path);
+            assert_eq!(Indicator::new(&clean, false), Indicator::Checking, "{path}");
+            assert!(
+                matches!(
+                    Indicator::new(&clean, true),
+                    Indicator::Clean | Indicator::Incomplete
+                ),
+                "{path}"
+            );
+            assert_eq!(
+                Indicator::new(&invalid, false),
+                Indicator::Checking,
+                "{path}"
+            );
+            let state = Indicator::new(&invalid, true);
+            assert!(
+                matches!(state, Indicator::Errors { .. } | Indicator::Incomplete),
+                "{path}: {state:?}"
+            );
+            assert_eq!(state.navigable(), invalid.errors > 0);
+        }
+    }
+
+    #[test]
+    fn incomplete_pending_and_authoritative_counts_remain_distinct() {
+        let mut status = SyntaxStatus {
+            format: SyntaxFormat::Yaml,
+            errors: 3,
+            pending: false,
+            limited: false,
+            unavailable: false,
+            uncertain: false,
+            first_error: None,
+        };
+        assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("3"));
+        status.pending = true;
+        assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
+        assert!(!Indicator::new(&status, true).navigable());
+        assert_eq!(Indicator::new(&status, false), Indicator::Checking);
+        status.pending = false;
+        status.limited = true;
+        assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
+        assert!(Indicator::new(&status, true).navigable());
+        status.errors = 0;
+        assert_eq!(Indicator::new(&status, true), Indicator::Incomplete);
+    }
+
+    #[test]
+    fn top_right_geometry_is_compact_at_caret_and_does_not_change_viewport() {
+        let view = Rect::from_min_size(pos2(200., 80.), vec2(700., 500.));
+        let full = Geometry::new(view, Some(12.), true, None).unwrap();
+        assert_eq!(
+            full.bounds.right(),
+            view.right() - metrics::INSPECTION_RIGHT
+        );
+        assert!(view.contains_rect(full.bounds));
+        assert!(full.previous.is_some() && full.next.is_some());
+        assert_eq!(full.status.right(), full.previous.unwrap().left());
+        assert_eq!(full.previous.unwrap().right(), full.next.unwrap().left());
+        let compact = Geometry::new(view, Some(12.), true, Some(full.bounds.center())).unwrap();
+        assert!(compact.compact && compact.previous.is_none() && compact.next.is_none());
+        assert_eq!(compact.bounds.right(), full.bounds.right());
+        assert!(compact.bounds.width() < full.bounds.width());
+        let clear = Geometry::new(view, None, false, None).unwrap();
+        assert!(!clear.compact && clear.previous.is_none());
+        assert_eq!(clear.bounds, compact.bounds);
+        assert!(Geometry::new(view.with_max_x(view.left() + 10.), Some(12.), true, None).is_none());
+    }
+}
