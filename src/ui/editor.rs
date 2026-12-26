@@ -73,17 +73,9 @@ impl Studio {
             .large_text
             .as_ref()
             .is_none_or(|large| large.page.is_none());
-        if log_inactive {
-            if large_inactive {
-                super::logs::clear_viewer_cache(ui.ctx());
-            } else {
-                // Economic mode owns a separate galley, but shares the
-                // selector. Release only the inactive log's shaped text.
-                super::logs::clear_log_galley(ui.ctx());
-            }
-        }
-        if large_inactive {
-            super::large_text::clear_cache(ui.ctx());
+        if log_inactive && large_inactive {
+            super::logs::selection::clear(ui.ctx());
+            super::continuous_text::clear(ui.ctx());
         }
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());

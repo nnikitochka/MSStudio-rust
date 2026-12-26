@@ -87,7 +87,7 @@ impl Canonical {
                 .char_indices()
                 .nth(cursor.index.0)
                 .map_or(page.visible.len(), |(i, _)| i);
-            (page.offset + byte as u64, cursor.prefer_next_row)
+            (page.raw_at(byte), cursor.prefer_next_row)
         };
         Self {
             primary: at(range.primary),
@@ -96,7 +96,7 @@ impl Canonical {
     }
     fn into_range(self, page: &ReadOnlyPage<'_>) -> Option<CCursorRange> {
         let at = |(byte, prefer_next_row): (u64, bool)| {
-            let local = usize::try_from(byte.checked_sub(page.offset)?).ok()?;
+            let local = page.visible_at(byte)?;
             Some(CCursor {
                 index: CharIndex(page.visible.get(..local)?.chars().count()),
                 prefer_next_row,
@@ -142,6 +142,7 @@ struct Selection {
     settled: Option<CCursorRange>,
     geometry: Option<Geometry>,
     canonical: Option<(CCursorRange, Canonical)>,
+    canonical_text: Option<Arc<str>>,
 }
 
 impl Selection {
@@ -154,6 +155,7 @@ impl Selection {
             settled: None,
             geometry: None,
             canonical: None,
+            canonical_text: None,
         }
     }
 
@@ -170,6 +172,7 @@ impl Selection {
         self.settled = None;
         self.geometry = None;
         self.canonical = None;
+        self.canonical_text = None;
     }
     fn remember(&mut self, page: &ReadOnlyPage<'_>) {
         if page.generation.is_none() {
@@ -177,11 +180,29 @@ impl Selection {
         }
         let Some(range) = self.cursor.char_range() else {
             self.canonical = None;
+            self.canonical_text = None;
             return;
         };
         if self.canonical.is_none_or(|(old, _)| old != range) {
             self.canonical = Some((range, Canonical::from_range(page, range)));
+            self.canonical_text = page.projected.then(|| page.visible.clone());
         }
+    }
+    fn verified_range(
+        &self,
+        page: &ReadOnlyPage<'_>,
+        old: CCursorRange,
+        absolute: Canonical,
+    ) -> Option<CCursorRange> {
+        let range = absolute.into_range(page)?;
+        if let Some(text) = &self.canonical_text
+            && old.slice_str(text) != range.slice_str(page.visible)
+        {
+            // Same raw coordinates are insufficient if a bounded context
+            // changes a transformed fragment. Never copy different text.
+            return None;
+        }
+        Some(range)
     }
     fn rebase(&mut self, page: &ReadOnlyPage<'_>, galley: &Arc<Galley>) -> bool {
         if !self.owner.same_stream(page) {
@@ -191,12 +212,13 @@ impl Selection {
             self.owner = Owner::new(page);
             return true;
         };
-        let Some(range) = absolute.into_range(page) else {
+        let Some(range) = self.verified_range(page, old, absolute) else {
             return false;
         };
         self.owner = Owner::new(page);
         self.cursor = TextCursorState::from(range);
         self.canonical = Some((range, absolute));
+        self.canonical_text = page.projected.then(|| page.visible.clone());
         self.geometry = None;
         if self.settled == Some(old) {
             self.settled = Some(range)
@@ -499,6 +521,10 @@ fn queued_owner_loss(actions: &[Action]) -> bool {
         if matches!(
             action,
             Action::PageLargeFile(
+                _,
+                crate::presentation::LargePageAction::Shift { .. }
+                    | crate::presentation::LargePageAction::Remember { .. }
+            ) | Action::PageLog(
                 _,
                 crate::presentation::LargePageAction::Shift { .. }
                     | crate::presentation::LargePageAction::Remember { .. }
@@ -890,10 +916,11 @@ mod tests {
                 widget: Id::unique("page"),
                 offset: 0,
                 visible,
-                styles: None,
+                end: visible.len() as u64,
+                map: None,
+                projected: false,
                 editor_active: true,
                 busy: false,
-                seed: None,
                 generation: None,
             }
         }
@@ -910,10 +937,11 @@ mod tests {
             widget: Id::unique("economic-scrollbar-owner"),
             offset: 100,
             visible: &visible,
-            styles: None,
+            end: 100 + visible.len() as u64,
+            map: None,
+            projected: false,
             editor_active: true,
             busy: false,
-            seed: None,
             generation: Some(5),
         };
         let mut state = Selection::new(&page, 1);
@@ -980,10 +1008,11 @@ mod tests {
                         widget,
                         offset: 0,
                         visible: &visible,
-                        styles: None,
+                        end: visible.len() as u64,
+                        map: None,
+                        projected: false,
                         editor_active: true,
                         busy: false,
-                        seed: None,
                         generation: None,
                     };
                     ScrollArea::both()
@@ -1059,9 +1088,50 @@ pub(in crate::ui) fn continuous_selection(
     (range, direction)
 }
 
+pub(in crate::ui) fn continuous_selection_survives(
+    ctx: &egui::Context,
+    page: &ReadOnlyPage<'_>,
+) -> bool {
+    ctx.data(|d| d.get_temp::<Selection>(state_id()))
+        .filter(|s| s.owner.same_stream(page))
+        .is_none_or(|s| {
+            s.canonical.is_none_or(|(old, absolute)| {
+                old.is_empty() || s.verified_range(page, old, absolute).is_some()
+            })
+        })
+}
+
 #[cfg(test)]
 mod continuity_tests {
     use super::*;
+    #[test]
+    fn projected_range_rejects_changed_visible_overlap_even_when_coordinates_match() {
+        let old: Arc<str> = Arc::from("first");
+        let changed: Arc<str> = Arc::from("other");
+        let page = ReadOnlyPage {
+            widget: Id::unique("log-proof"),
+            offset: 100,
+            end: 105,
+            visible: &old,
+            map: None,
+            projected: true,
+            editor_active: true,
+            busy: false,
+            generation: Some(1),
+        };
+        let mut state = Selection::new(&page, 1);
+        let range = CCursorRange::two(CCursor::new(0), CCursor::new(5));
+        state.cursor.set_char_range(Some(range));
+        state.remember(&page);
+        let (_, canonical) = state.canonical.unwrap();
+        assert_eq!(state.verified_range(&page, range, canonical), Some(range));
+        let changed = ReadOnlyPage {
+            visible: &changed,
+            ..page
+        };
+        assert!(state.verified_range(&changed, range, canonical).is_none());
+    }
+
     #[test]
     fn canonical_selection_maps_over_prepend_and_refuses_evicted_endpoint() {
         let old: Arc<str> = Arc::from("β🚀\r\nlast");
@@ -1070,10 +1140,11 @@ mod continuity_tests {
             widget: Id::unique("stream"),
             offset: 106,
             visible: &old,
-            styles: None,
+            end: 106 + old.len() as u64,
+            map: None,
+            projected: false,
             editor_active: true,
             busy: false,
-            seed: None,
             generation: Some(1),
         };
         let range = CCursorRange::two(CCursor::new(0), CCursor::new(2));
@@ -1081,12 +1152,14 @@ mod continuity_tests {
         let prepended = ReadOnlyPage {
             offset: 100,
             visible: &new,
+            end: 100 + new.len() as u64,
             ..page
         };
         let mapped = exact.into_range(&prepended).unwrap();
         assert_eq!(mapped.slice_str(&new), "β🚀");
         let evicted = ReadOnlyPage {
             offset: 107,
+            end: 107 + new.len() as u64,
             visible: &new,
             ..prepended
         };

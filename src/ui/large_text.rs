@@ -11,11 +11,6 @@ use crate::{
     presentation::{Action, EditorLargeText, LargeDialogModel, LargePageAction},
 };
 
-mod continuous;
-pub(super) fn clear_cache(ctx: &eframe::egui::Context) {
-    continuous::clear(ctx);
-}
-
 fn size_label(t: Localization, size: u64) -> String {
     t.text(Key::LargeTextSize)
         .replace("{mib}", &format!("{:.2}", size as f64 / (1024. * 1024.)))
@@ -122,15 +117,19 @@ impl Studio {
             return;
         };
         let body = child.available_rect_before_wrap();
-        continuous::show(
+        super::continuous_text::show(
             self,
             &mut child,
             body,
-            continuous::View {
+            super::continuous_text::View {
                 owner: find::large_widget(epoch, model.id),
-                model,
-                page,
+                target: super::continuous_text::Target::Large(model.id),
+                generation: model.stream_generation,
+                page: page.into(),
                 active,
+                loading: model.loading,
+                failed: model.error.is_some(),
+                seed: None,
             },
             actions,
         );

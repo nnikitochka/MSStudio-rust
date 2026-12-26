@@ -715,6 +715,7 @@ pub(in crate::ui) struct LogFindTarget<'a> {
     pub text: &'a Arc<str>,
     pub editor_active: bool,
     pub seed: Option<&'a str>,
+    pub initial_byte: usize,
     pub loaded_scope: bool,
 }
 pub(in crate::ui) fn render_log(
@@ -729,6 +730,7 @@ pub(in crate::ui) fn render_log(
         text,
         editor_active,
         seed,
+        initial_byte,
         loaded_scope,
     } = input;
     let source = TextSource::Static(text.clone());
@@ -756,10 +758,10 @@ pub(in crate::ui) fn render_log(
         loaded_scope,
     };
     let (body, frame) = if editor_active {
-        render_target(ui, body, target, || (0, None), language, theme)
+        render_target(ui, body, target, || (initial_byte, None), language, theme)
     } else {
         ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
-            render_target(ui, body, target, || (0, None), language, theme)
+            render_target(ui, body, target, || (initial_byte, None), language, theme)
         })
         .inner
     };

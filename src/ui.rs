@@ -13,6 +13,7 @@ use msstudio::session::{SessionRepository, SessionState, WindowState};
 use std::time::{Duration, Instant};
 
 mod chrome;
+mod continuous_text;
 mod double_shift;
 mod editor;
 mod file_drop;

@@ -25,7 +25,8 @@ pub(crate) use crate::workspace::{
 pub(crate) use build_live::BuildRequest;
 pub(crate) use editing::EditExit;
 pub(crate) use logs::{
-    DisplayLogPage, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
+    DisplayLogPage, LogByteMap, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel,
+    LogsModel,
 };
 use msstudio::{
     config_search::SearchWorker,
@@ -205,7 +206,7 @@ pub(crate) enum Action {
     OpenLog(u64, usize),
     ActivateLog(u64),
     CloseLog(u64),
-    PageLog(u64, bool),
+    PageLog(u64, projects::LargePageAction),
     PageLargeFile(FileId, projects::LargePageAction),
     ResolveLargeFile(FileId, u64, bool),
     OpenEconomicFile(FileId),
@@ -966,7 +967,7 @@ impl Presentation {
             Action::OpenLog(generation, row) => return self.select_log(generation, row, true),
             Action::ActivateLog(id) => self.activate_log(id),
             Action::CloseLog(id) => self.close_log(id),
-            Action::PageLog(id, forward) => self.page_log(id, forward),
+            Action::PageLog(id, action) => self.page_log(id, action),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;

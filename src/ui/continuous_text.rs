@@ -1,8 +1,8 @@
-//! Continuous economic view over one bounded, stamp-verified byte window.
+//! Continuous read-only view over one bounded, stamp-verified byte window.
 //! No file access, speculative parsing, all-file index or scrolling timer.
 use crate::{
     localization::Key,
-    presentation::{Action, EditorLargeText, LargePageAction},
+    presentation::{Action, DisplayLogPage, LargePageAction, LogByteMap},
     theme::{Palette, metrics},
     ui::{
         editor::find,
@@ -10,6 +10,7 @@ use crate::{
         scroll::{self, IslandScrollArea},
         widgets::color,
     },
+    workspace::FileId,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Galley, Id, Layout, Margin, Rect, ScrollArea, Sense, Ui,
@@ -24,13 +25,79 @@ use std::{
     sync::{Arc, Weak},
 };
 
-const CACHE: &str = "economic-window-galley";
-const NAV: &str = "economic-window-nav";
+const CACHE: &str = "continuous-window-galley";
+const NAV: &str = "continuous-window-nav";
 const TRACK: f32 = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
 const MIN_THUMB: f32 = 24.;
 // Only exceptionally long physical lines receive soft wraps, without changing
 // the galley's text or clipboard bytes. A cut in a giant line is not a newline.
 const SOFT_WRAP_BYTES: usize = 2048;
+
+#[derive(Clone, Copy)]
+pub(super) struct Window<'a> {
+    offset: u64,
+    end: u64,
+    total: u64,
+    anchor: u64,
+    seek: bool,
+    text: &'a Arc<str>,
+    styles: Option<&'a Arc<[msstudio::text_colors::Span]>>,
+    map: Option<&'a Arc<LogByteMap>>,
+    projected: bool,
+}
+impl<'a> From<&'a LargeTextPage> for Window<'a> {
+    fn from(page: &'a LargeTextPage) -> Self {
+        Self {
+            offset: page.offset,
+            end: page.end,
+            total: page.total,
+            anchor: page.anchor,
+            seek: page.seek,
+            text: &page.text,
+            styles: None,
+            map: None,
+            projected: false,
+        }
+    }
+}
+impl<'a> From<&'a DisplayLogPage> for Window<'a> {
+    fn from(page: &'a DisplayLogPage) -> Self {
+        Self {
+            offset: page.offset,
+            end: page.end,
+            total: page.total,
+            anchor: page.anchor,
+            seek: page.seek,
+            text: &page.visible,
+            styles: page.styles.as_ref(),
+            map: page.map.as_ref(),
+            projected: true,
+        }
+    }
+}
+impl Window<'_> {
+    fn visible_at(&self, raw: u64) -> usize {
+        let local = raw.saturating_sub(self.offset).min(self.end - self.offset) as usize;
+        self.text.floor_char_boundary(
+            self.map
+                .map_or(local, |map| map.visible_at(local))
+                .min(self.text.len()),
+        )
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Large(FileId),
+    Log(u64),
+}
+impl Target {
+    fn action(self, action: LargePageAction) -> Action {
+        match self {
+            Self::Large(id) => Action::PageLargeFile(id, action),
+            Self::Log(id) => Action::PageLog(id, action),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Cache {
@@ -38,12 +105,22 @@ struct Cache {
     generation: u64,
     text: Arc<str>,
     start: u64,
+    end: u64,
+    styles: Option<Arc<[msstudio::text_colors::Span]>>,
+    map: Option<Arc<LogByteMap>>,
     ppp: u32,
     wrap: u32,
     viewport_rows: usize,
     marks: Option<find::LogMarks>,
     galley: Arc<Galley>,
-    rows: Arc<[u16]>,
+    rows: Arc<[u32]>,
+}
+fn same_arc<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
 }
 fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
     match (a, b) {
@@ -54,18 +131,18 @@ fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
 }
 /// One prefix byte per *visual* row of the bounded galley, built only when its
 /// text/style/width changes. Character counts include the original LF/CRLF.
-fn row_bytes(text: &str, galley: &Galley) -> Arc<[u16]> {
+fn row_bytes(text: &str, galley: &Galley) -> Arc<[u32]> {
     let mut chars = text.char_indices().peekable();
     let mut rows = Vec::with_capacity(galley.rows.len() + 1);
     for row in &galley.rows {
         rows.push(
-            u16::try_from(chars.peek().map_or(text.len(), |(i, _)| *i)).expect("bounded window"),
+            u32::try_from(chars.peek().map_or(text.len(), |(i, _)| *i)).expect("bounded window"),
         );
         for _ in 0..row.char_count_including_newline().0 {
             chars.next();
         }
     }
-    rows.push(u16::try_from(text.len()).expect("bounded window"));
+    rows.push(u32::try_from(text.len()).expect("bounded window"));
     rows.into()
 }
 impl Cache {
@@ -73,7 +150,7 @@ impl Cache {
         ui: &Ui,
         owner: Id,
         generation: u64,
-        page: &LargeTextPage,
+        page: &Window<'_>,
         size: Vec2,
         marks: Option<find::LogMarks>,
         palette: &Palette,
@@ -90,17 +167,20 @@ impl Cache {
             c.owner == owner
                 && c.generation == generation
                 && c.start == page.offset
+                && c.end == page.end
+                && same_arc(c.styles.as_ref(), page.styles)
+                && same_arc(c.map.as_ref(), page.map)
                 && c.ppp == ppp
                 && c.viewport_rows == viewport_rows
                 && (c.wrap == f32::INFINITY.to_bits() || c.wrap == wrap_width.to_bits())
-                && Arc::ptr_eq(&c.text, &page.text)
+                && Arc::ptr_eq(&c.text, page.text)
                 && same_marks(c.marks.as_ref(), marks.as_ref())
         }) {
             return cache;
         }
         // A fragment containing too many bytes in few physical rows must
         // still have continuous vertical extent; soft wrap only visually.
-        let dense = page.text.len() > LARGE_WINDOW_KEEP_BYTES
+        let dense = page.end - page.offset > LARGE_WINDOW_KEEP_BYTES as u64
             && page
                 .text
                 .bytes()
@@ -120,20 +200,23 @@ impl Cache {
             f32::INFINITY
         };
         let mut job = logs::text::job(
-            &page.text,
-            &[],
+            page.text,
+            page.styles.map_or(&[][..], |v| v.as_ref()),
             marks.as_ref().map_or(&[][..], find::LogMarks::ranges),
             marks.as_ref().and_then(find::LogMarks::current),
             palette,
         );
         job.wrap.max_width = wrap;
         let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let rows = row_bytes(&page.text, &galley);
+        let rows = row_bytes(page.text, &galley);
         let cache = Self {
             owner,
             generation,
             text: page.text.clone(),
             start: page.offset,
+            end: page.end,
+            styles: page.styles.cloned(),
+            map: page.map.cloned(),
             ppp,
             wrap: wrap.to_bits(),
             viewport_rows,
@@ -145,10 +228,15 @@ impl Cache {
         cache
     }
     fn local_byte(&self, absolute: u64) -> usize {
-        let byte = usize::try_from(absolute.saturating_sub(self.start))
-            .unwrap_or(usize::MAX)
-            .min(self.text.len());
-        self.text.floor_char_boundary(byte)
+        let raw = absolute
+            .saturating_sub(self.start)
+            .min(self.end - self.start) as usize;
+        let byte = self.map.as_ref().map_or(raw, |map| map.visible_at(raw));
+        self.text.floor_char_boundary(byte.min(self.text.len()))
+    }
+    fn raw_at(&self, visible: u32) -> u64 {
+        let at = visible as usize;
+        self.start + self.map.as_ref().map_or(at, |map| map.raw_at(at)) as u64
     }
     fn cursor(&self, absolute: u64) -> CCursor {
         CCursor::new(self.text[..self.local_byte(absolute)].chars().count())
@@ -160,19 +248,23 @@ impl Cache {
             .min(self.galley.rows.len().saturating_sub(1))
     }
     fn at(&self, y: f32) -> (u64, f32) {
-        if self.galley.rows.is_empty() {
+        if self.galley.rows.is_empty() || self.text.is_empty() {
             return (self.start, 0.);
         }
         let row = self.row(y);
         (
-            self.start + u64::from(self.rows[row]),
+            if row == 0 {
+                self.start
+            } else {
+                self.raw_at(self.rows[row])
+            },
             y - self.galley.rows[row].min_y(),
         )
     }
     fn y_for(&self, absolute: u64, intra: f32) -> f32 {
         let local = self.local_byte(absolute);
         let row = self.rows[..self.rows.len().saturating_sub(1)]
-            .partition_point(|&b| usize::from(b) <= local)
+            .partition_point(|&b| b as usize <= local)
             .saturating_sub(1);
         self.galley
             .rows
@@ -180,9 +272,22 @@ impl Cache {
             .map_or(0., |r| r.min_y() + intra.min((r.height() - 1.).max(0.)))
     }
     fn interval(&self, y: f32, height: f32) -> Range<u64> {
+        if self.text.is_empty() || self.galley.rows.is_empty() {
+            return self.start..self.end;
+        }
         let first = self.row(y);
         let end = (self.row(y + height) + 1).min(self.rows.len() - 1);
-        self.start + u64::from(self.rows[first])..self.start + u64::from(self.rows[end])
+        let start = if first == 0 {
+            self.start
+        } else {
+            self.raw_at(self.rows[first])
+        };
+        let end = if end + 1 == self.rows.len() {
+            self.end
+        } else {
+            self.raw_at(self.rows[end])
+        };
+        start..end
     }
 }
 
@@ -217,7 +322,7 @@ struct Nav {
     horizontal_grab: Option<f32>,
 }
 impl Nav {
-    fn new(owner: Id, generation: u64, page: &LargeTextPage) -> Self {
+    fn new(owner: Id, generation: u64, page: &Window<'_>) -> Self {
         Self {
             owner,
             generation,
@@ -239,15 +344,15 @@ impl Nav {
             horizontal_grab: None,
         }
     }
-    fn same_page(&self, page: &LargeTextPage) -> bool {
+    fn same_page(&self, page: &Window<'_>) -> bool {
         self.start == page.offset
             && self.end == page.end
             && self
                 .seen
                 .as_ref()
-                .is_some_and(|seen| seen.ptr_eq(&Arc::downgrade(&page.text)))
+                .is_some_and(|seen| seen.ptr_eq(&Arc::downgrade(page.text)))
     }
-    fn replace(&mut self, page: &LargeTextPage, cache: &Cache, margin: Margin, maximum: Vec2) {
+    fn replace(&mut self, page: &Window<'_>, cache: &Cache, margin: Margin, maximum: Vec2) {
         if self.same_page(page) {
             return;
         }
@@ -270,14 +375,14 @@ impl Nav {
         }
         self.start = page.offset;
         self.end = page.end;
-        self.seen = Some(Arc::downgrade(&page.text));
+        self.seen = Some(Arc::downgrade(page.text));
         self.offset = self.offset.clamp(Vec2::ZERO, maximum);
     }
     /// Global seek is a vertical scroll, not a cursor reveal. An absolute
     /// byte can point inside a wide physical line; its column must not move X.
     fn seek_y(
         &mut self,
-        page: &LargeTextPage,
+        page: &Window<'_>,
         cache: &Cache,
         margin: Margin,
         maximum: Vec2,
@@ -293,7 +398,7 @@ impl Nav {
         self.offset.x = self.offset.x.clamp(0., maximum.x);
     }
 
-    fn scroll_y(&mut self, delta: f32, limits: (f32, f32), max: f32, page: &LargeTextPage) {
+    fn scroll_y(&mut self, delta: f32, limits: (f32, f32), max: f32, page: &Window<'_>) {
         if !delta.is_finite() {
             return;
         }
@@ -390,12 +495,17 @@ fn thumb(
     }
     None
 }
-fn relative(page: &LargeTextPage, absolute: u64) -> Option<u16> {
+fn relative(page: &Window<'_>, absolute: u64) -> Option<u16> {
     u16::try_from(absolute.checked_sub(page.offset)?)
         .ok()
         .filter(|&b| u64::from(b) <= page.end - page.offset)
 }
-fn aligned(page: &LargeTextPage, range: Range<u64>) -> Option<Range<u64>> {
+fn aligned(page: &Window<'_>, range: Range<u64>) -> Option<Range<u64>> {
+    if page.map.is_some() {
+        relative(page, range.start)?;
+        relative(page, range.end)?;
+        return Some(range);
+    }
     let a = usize::from(relative(page, range.start)?);
     let b = usize::from(relative(page, range.end)?);
     let mut a = page.text.floor_char_boundary(a);
@@ -413,7 +523,7 @@ fn aligned(page: &LargeTextPage, range: Range<u64>) -> Option<Range<u64>> {
 /// If an active selection cannot fit the retained overlap, never silently clip
 /// it or copy unrelated bytes: pause the crossing until the user clears it.
 fn keep(
-    page: &LargeTextPage,
+    page: &Window<'_>,
     visible: Range<u64>,
     selected: Option<Range<u64>>,
     anchor: u64,
@@ -430,9 +540,10 @@ fn keep(
         range.end = range.end.max(sel.end);
     }
     let range = aligned(page, range)?;
-    let text = &page.text
-        [usize::from(relative(page, range.start)?)..usize::from(relative(page, range.end)?)];
-    (text.len() <= LARGE_WINDOW_KEEP_BYTES
+    let text = page
+        .text
+        .get(page.visible_at(range.start)..page.visible_at(range.end))?;
+    (range.end - range.start <= LARGE_WINDOW_KEEP_BYTES as u64
         && text
             .bytes()
             .filter(|b| *b == b'\n')
@@ -445,7 +556,7 @@ fn keep(
 /// retained in an overlap, an actual overscroll still advances through
 /// the file. The next absolute window includes overlap; charge a viewport
 /// of wheel debt (at least one row), so this never becomes an idle loop.
-fn overflow_seek(page: &LargeTextPage, debt: f32, height: f32) -> Option<(u64, f32)> {
+fn overflow_seek(page: &Window<'_>, debt: f32, height: f32) -> Option<(u64, f32)> {
     let step = height.max(metrics::EDITOR_LINE_HEIGHT);
     if debt > 0. && page.end < page.total {
         Some((page.end, (debt - step).max(0.)))
@@ -459,9 +570,13 @@ fn overflow_seek(page: &LargeTextPage, debt: f32, height: f32) -> Option<(u64, f
 #[derive(Clone, Copy)]
 pub(super) struct View<'a> {
     pub owner: Id,
-    pub model: &'a EditorLargeText,
-    pub page: &'a LargeTextPage,
+    pub target: Target,
+    pub generation: u64,
+    pub page: Window<'a>,
     pub active: bool,
+    pub loading: bool,
+    pub failed: bool,
+    pub seed: Option<&'a str>,
 }
 fn queue_seek(
     nav: &mut Nav,
@@ -472,7 +587,7 @@ fn queue_seek(
     ctx: &egui::Context,
     actions: &mut Vec<Action>,
 ) {
-    let View { model, page, .. } = view;
+    let page = &view.page;
     let byte = target.min(page.total);
     if nav.seek == Some(byte) {
         return;
@@ -484,24 +599,24 @@ fn queue_seek(
     }
     nav.pending = 0.;
     nav.sent = None;
-    if !model.loading
+    if !view.loading
         && ((page.offset..page.end).contains(&byte) || byte == page.total && page.end == page.total)
     {
         nav.seek_y(page, cache, margin, max, byte);
         nav.seek = None;
     } else {
         nav.seek = Some(byte);
-        actions.push(Action::PageLargeFile(
-            model.id,
-            LargePageAction::Seek {
-                generation: model.stream_generation,
-                byte,
-                passive: false,
-            },
-        ));
+        actions.push(view.target.action(LargePageAction::Seek {
+            generation: view.generation,
+            byte,
+            passive: false,
+        }));
     }
 }
 
+pub(super) fn clear_galley(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Cache>(Id::unique(CACHE)));
+}
 pub(super) fn clear(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove::<Cache>(Id::unique(CACHE));
@@ -516,12 +631,8 @@ pub(super) fn show(
     view: View<'_>,
     actions: &mut Vec<Action>,
 ) {
-    let View {
-        owner,
-        model,
-        page,
-        active,
-    } = view;
+    let View { owner, active, .. } = view;
+    let page = &view.page;
     if !body.is_positive() {
         return;
     }
@@ -532,9 +643,10 @@ pub(super) fn show(
         body,
         find::LogFindTarget {
             widget,
-            text: &page.text,
+            text: page.text,
             editor_active: active,
-            seed: None,
+            seed: view.seed,
+            initial_byte: page.visible_at(page.anchor),
             loaded_scope: true,
         },
         studio.localization,
@@ -546,7 +658,7 @@ pub(super) fn show(
     let cache = Cache::build(
         ui,
         owner,
-        model.stream_generation,
+        view.generation,
         page,
         vec2((body.width() - TRACK).max(1.), body.height()),
         find.marks,
@@ -555,8 +667,8 @@ pub(super) fn show(
     let mut nav = ui
         .ctx()
         .data(|d| d.get_temp::<Nav>(Id::unique(NAV)))
-        .filter(|n| n.owner == owner && n.generation == model.stream_generation)
-        .unwrap_or_else(|| Nav::new(owner, model.stream_generation, page));
+        .filter(|n| n.owner == owner && n.generation == view.generation)
+        .unwrap_or_else(|| Nav::new(owner, view.generation, page));
     let mut viewport = body.with_max_x((body.right() - TRACK).max(body.left()));
     let has_horizontal = cache.galley.size().x + 20. > viewport.width();
     if has_horizontal {
@@ -584,32 +696,29 @@ pub(super) fn show(
     .max(Vec2::ZERO);
     let replacing = !nav.same_page(page);
     if nav.was_loading
-        && !model.loading
+        && !view.loading
         && !replacing
         && nav.sent.is_some_and(|s| s.anchor != nav.anchor)
     {
         nav.sent = None;
     }
-    nav.was_loading = model.loading;
+    nav.was_loading = view.loading;
     let readonly_owner = ReadOnlyPage {
         widget,
         offset: page.offset,
-        visible: &page.text,
-        styles: None,
+        visible: page.text,
+        end: page.end,
+        map: page.map.map(Arc::as_ref),
+        projected: page.projected,
         editor_active: active,
         busy: false,
-        seed: None,
-        generation: Some(model.stream_generation),
+        generation: Some(view.generation),
     };
-    if replacing
-        && selection::continuous_selection(ui.ctx(), &readonly_owner)
-            .0
-            .is_some_and(|r| r.start < page.offset || r.end > page.end)
-    {
+    if replacing && !selection::continuous_selection_survives(ui.ctx(), &readonly_owner) {
         nav.selection_lost = true;
     }
     nav.replace(page, &cache, margin, max);
-    let enabled = ui.is_enabled() && model.error.is_none() && !egui::Popup::is_any_open(ui.ctx());
+    let enabled = ui.is_enabled() && !view.failed && !egui::Popup::is_any_open(ui.ctx());
     let global_body = body.intersect(ui.clip_rect());
     let wheel = if enabled && ui.rect_contains_pointer(global_body) {
         ui.input_mut(|input| {
@@ -622,7 +731,7 @@ pub(super) fn show(
     };
     // A pending directional shift guarantees only the retained edge.
     let mut limits = (0., max.y);
-    if model.loading
+    if view.loading
         && let Some(s) = nav
             .sent
             .filter(|s| s.start == page.offset && s.end == page.end)
@@ -791,7 +900,7 @@ pub(super) fn show(
     let (mut child, area) = scroll::section(
         ui,
         "economic-continuous",
-        (owner, model.stream_generation),
+        (owner, view.generation),
         viewport,
         Layout::top_down(Align::Min),
         ScrollArea::both()
@@ -805,12 +914,13 @@ pub(super) fn show(
     let readonly = ReadOnlyPage {
         widget,
         offset: page.offset,
-        visible: &page.text,
-        styles: None,
+        visible: page.text,
+        end: page.end,
+        map: page.map.map(Arc::as_ref),
+        projected: page.projected,
         editor_active: active,
         busy: !enabled || nav.seek.is_some(),
-        seed: None,
-        generation: Some(model.stream_generation),
+        generation: Some(view.generation),
     };
     let output = area
         .scroll_offset(nav.offset)
@@ -864,15 +974,12 @@ pub(super) fn show(
             && let (Some(window_len), Some(local)) =
                 (relative(page, page.end), relative(page, anchor))
         {
-            actions.push(Action::PageLargeFile(
-                model.id,
-                LargePageAction::Remember {
-                    generation: model.stream_generation,
-                    window_start: page.offset,
-                    window_len,
-                    anchor: local,
-                },
-            ));
+            actions.push(view.target.action(LargePageAction::Remember {
+                generation: view.generation,
+                window_start: page.offset,
+                window_len,
+                anchor: local,
+            }));
             nav.remembered = Some(stamp);
         }
         if let Some(forward) = shift {
@@ -885,7 +992,7 @@ pub(super) fn show(
                     keep_end: keep.end,
                     forward,
                 };
-                if !model.loading
+                if !view.loading
                     && nav.sent != Some(request)
                     && let (Some(window_len), Some(local), Some(keep_start), Some(keep_end)) = (
                         relative(page, page.end),
@@ -894,24 +1001,21 @@ pub(super) fn show(
                         relative(page, keep.end),
                     )
                 {
-                    actions.push(Action::PageLargeFile(
-                        model.id,
-                        LargePageAction::Shift {
-                            generation: model.stream_generation,
-                            window_start: page.offset,
-                            window_len,
-                            anchor: local,
-                            keep_start,
-                            keep_end,
-                            forward,
-                        },
-                    ));
+                    actions.push(view.target.action(LargePageAction::Shift {
+                        generation: view.generation,
+                        window_start: page.offset,
+                        window_len,
+                        anchor: local,
+                        keep_start,
+                        keep_end,
+                        forward,
+                    }));
                     nav.sent = Some(request);
                 }
             } else if selected.is_some() {
                 limited = true;
                 nav.pending = 0.;
-            } else if !model.loading
+            } else if !view.loading
                 && drag_direction == 0
                 && let Some((byte, remaining)) = overflow_seek(page, nav.pending, viewport.height())
             {
@@ -921,21 +1025,18 @@ pub(super) fn show(
                 nav.seek = Some(byte);
                 nav.sent = None;
                 nav.pending = remaining;
-                actions.push(Action::PageLargeFile(
-                    model.id,
-                    LargePageAction::Seek {
-                        generation: model.stream_generation,
-                        byte,
-                        passive: true,
-                    },
-                ));
+                actions.push(view.target.action(LargePageAction::Seek {
+                    generation: view.generation,
+                    byte,
+                    passive: true,
+                }));
             }
         }
     }
     // Contextual only: no permanent header, bytes counter or page controls.
-    let whole = selected
-        .as_ref()
-        .is_some_and(|r| r.start == page.offset && r.end == page.end);
+    let whole = selected.as_ref().is_some_and(|r| {
+        r.start == page.offset + page.map.map_or(0, |m| m.raw_at(0)) as u64 && r.end == page.end
+    });
     if selected.is_some() {
         nav.selection_lost = false;
     }
@@ -993,30 +1094,26 @@ mod tests {
             let owner = Id::unique("axis-independent");
             let first = page(0, &text, 50_000);
             let palette = &crate::theme::ISLAND_DARK;
-            let make_cache =
-                |p: &LargeTextPage| Cache::build(ui, owner, 1, p, vec2(600., 100.), None, palette);
+            let make_cache = |p: &LargeTextPage| {
+                Cache::build(ui, owner, 1, &p.into(), vec2(600., 100.), None, palette)
+            };
             let margin = Margin::ZERO;
             let max = vec2(500., 120.);
-            let mut nav = Nav::new(owner, 1, &first);
+            let mut nav = Nav::new(owner, 1, &(&first).into());
             let cache = make_cache(&first);
-            nav.replace(&first, &cache, margin, max);
+            nav.replace(&(&first).into(), &cache, margin, max);
             // Real same-window vertical thumb seek into the middle of a
             // wide row, not a cursor reveal or horizontal scroll.
-            let model = EditorLargeText {
-                id: crate::workspace::FileId::Commands,
-                stream_generation: 1,
-                size: first.total,
-                page: None,
-                loading: false,
-                error: None,
-                full_error: None,
-            };
             let mut actions = Vec::new();
             let view = View {
                 owner,
-                model: &model,
-                page: &first,
+                target: Target::Large(FileId::Commands),
+                generation: 1,
+                page: (&first).into(),
                 active: true,
+                loading: false,
+                failed: false,
+                seed: None,
             };
             let byte = text.find('\n').unwrap() as u64 + 81;
             assert!(cache.galley.pos_from_cursor(cache.cursor(byte)).left() > 0.);
@@ -1068,22 +1165,28 @@ mod tests {
             let mut second = page(10_000, &text, first.total);
             second.anchor = 10_083;
             second.seek = true;
-            nav.replace(&second, &make_cache(&second), margin, max);
+            nav.replace(&(&second).into(), &make_cache(&second), margin, max);
             assert_eq!(nav.offset.x, 137.);
             assert_eq!(nav.seek, None);
             // A passive contiguous replacement also preserves the column.
             nav.anchor = second.offset + 188;
             nav.intra = 5.;
             let third = page(10_000 + 188, &text, first.total);
-            nav.replace(&third, &make_cache(&third), margin, max);
+            nav.replace(&(&third).into(), &make_cache(&third), margin, max);
             assert_eq!(nav.offset.x, 137.);
             // End seeks keep X except when actual horizontal extent shrinks.
             let mut last = page(first.total - text.len() as u64, &text, first.total);
             last.seek = true;
             last.anchor = first.total;
-            nav.replace(&last, &make_cache(&last), margin, max);
+            nav.replace(&(&last).into(), &make_cache(&last), margin, max);
             assert_eq!(nav.offset, vec2(137., 120.));
-            nav.seek_y(&last, &make_cache(&last), margin, vec2(50., 120.), 0);
+            nav.seek_y(
+                &(&last).into(),
+                &make_cache(&last),
+                margin,
+                vec2(50., 120.),
+                0,
+            );
             assert_eq!(nav.offset, vec2(50., 0.));
         })
         .drop_without_applying_deltas();
@@ -1092,31 +1195,31 @@ mod tests {
     #[test]
     fn wheel_residual_and_protected_reversal_are_preserved() {
         let p = page(100, "a\nb\nc\n", 1000);
-        let mut nav = Nav::new(Id::unique("continuous-wheel"), 1, &p);
+        let mut nav = Nav::new(Id::unique("continuous-wheel"), 1, &(&p).into());
         nav.offset.y = 90.;
-        nav.scroll_y(30., (0., 100.), 100., &p);
+        nav.scroll_y(30., (0., 100.), 100., &(&p).into());
         assert_eq!((nav.offset.y, nav.pending), (100., 20.));
         nav.offset.y = 20.;
-        nav.scroll_y(0., (0., 100.), 100., &p);
+        nav.scroll_y(0., (0., 100.), 100., &(&p).into());
         assert_eq!((nav.offset.y, nav.pending), (40., 0.));
-        nav.scroll_y(-50., (15., 100.), 100., &p);
+        nav.scroll_y(-50., (15., 100.), 100., &(&p).into());
         assert_eq!((nav.offset.y, nav.pending), (15., -25.));
         let eof = page(994, "a\nb\nc\n", 1000);
         nav.pending = 0.;
         nav.offset.y = 100.;
-        nav.scroll_y(20., (0., 100.), 100., &eof);
+        nav.scroll_y(20., (0., 100.), 100., &(&eof).into());
         assert_eq!(nav.pending, 0.);
     }
     #[test]
     fn keep_retains_requested_edge_boundary_and_whole_selection() {
         let p = page(100, "aβ\r\nс\nxyz\n", 1000);
-        let forward = keep(&p, 103..107, Some(101..105), 103, true).unwrap();
+        let forward = keep(&(&p).into(), 103..107, Some(101..105), 103, true).unwrap();
         assert_eq!(forward, 101..p.end);
-        let backward = keep(&p, 103..107, None, 105, false).unwrap();
+        let backward = keep(&(&p).into(), 103..107, None, 105, false).unwrap();
         assert_eq!(backward, 100..107);
-        assert_eq!(aligned(&p, 104..104).unwrap(), 103..105); // not between CR and LF
+        assert_eq!(aligned(&(&p).into(), 104..104).unwrap(), 103..105); // not between CR and LF
         let huge = page(100, &"x".repeat(LARGE_WINDOW_KEEP_BYTES + 1), 100000);
-        assert!(keep(&huge, 100..101, Some(100..huge.end), 100, true).is_none());
+        assert!(keep(&(&huge).into(), 100..101, Some(100..huge.end), 100, true).is_none());
     }
     #[test]
     fn oversized_visible_interval_can_advance_on_wheel_only() {
@@ -1125,15 +1228,70 @@ mod tests {
             &"x".repeat(msstudio::projects::LARGE_WINDOW_BYTES),
             500_000,
         );
-        assert!(keep(&huge, huge.offset..huge.end, None, huge.offset, true).is_none());
-        assert_eq!(overflow_seek(&huge, 0., 1900.), None);
-        assert_eq!(overflow_seek(&huge, 30., 1900.), Some((huge.end, 0.)));
+        assert!(
+            keep(
+                &(&huge).into(),
+                huge.offset..huge.end,
+                None,
+                huge.offset,
+                true
+            )
+            .is_none()
+        );
+        assert_eq!(overflow_seek(&(&huge).into(), 0., 1900.), None);
         assert_eq!(
-            overflow_seek(&huge, -4000., 1900.),
+            overflow_seek(&(&huge).into(), 30., 1900.),
+            Some((huge.end, 0.))
+        );
+        assert_eq!(
+            overflow_seek(&(&huge).into(), -4000., 1900.),
             Some((huge.offset - 1, -2100.))
         );
         let last = page(499_996, "tail", 500_000);
-        assert_eq!(overflow_seek(&last, 1., 1900.), None);
+        assert_eq!(overflow_seek(&(&last).into(), 1., 1900.), None);
+    }
+
+    #[test]
+    fn projected_log_rows_keep_raw_coordinates_even_when_color_codes_disappear() {
+        use msstudio::projects::{LogWindow, LoggerProfile};
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let raw = b"&aFIRST\r\n\x1b[31mSECOND\nthird";
+            let page = DisplayLogPage::from_window(
+                LogWindow {
+                    offset: 100,
+                    end: 100 + raw.len() as u64,
+                    total: 500,
+                    anchor: 100,
+                    seek: true,
+                    context_start: 100,
+                    context_starts_line: true,
+                    bytes: raw.to_vec(),
+                },
+                Arc::new(LoggerProfile::fallback()),
+            );
+            assert_eq!(page.visible.as_ref(), "FIRST\r\nSECOND\nthird");
+            let window = (&page).into();
+            let cache = Cache::build(
+                ui,
+                Id::unique("mapped-rows"),
+                1,
+                &window,
+                vec2(600., 100.),
+                None,
+                &crate::theme::ISLAND_DARK,
+            );
+            // Row 2 is addressed by raw 'SECOND', not by offset+visible byte 7.
+            let row = cache.at(cache.galley.rows[1].min_y() + 1.).0;
+            assert_eq!(
+                row,
+                100 + raw.windows(6).position(|w| w == b"SECOND").unwrap() as u64
+            );
+            assert_eq!(cache.cursor(row).index.0, "FIRST\r\n".chars().count());
+            let retained = keep(&window, row..page.end, None, row, true).unwrap();
+            assert_eq!(retained, row..page.end);
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1147,14 +1305,10 @@ mod tests {
             let starts = row_bytes(text, &galley);
             assert_eq!(galley.text(), text);
             assert_eq!(starts[0], 0);
-            assert_eq!(usize::from(*starts.last().unwrap()), text.len());
+            assert_eq!(*starts.last().unwrap() as usize, text.len());
             assert!(starts.windows(2).all(|p| p[0] <= p[1]));
-            assert!(
-                starts
-                    .iter()
-                    .all(|n| text.is_char_boundary(usize::from(*n)))
-            );
-            assert!(starts.contains(&("éβ\r\n".len() as u16)));
+            assert!(starts.iter().all(|n| text.is_char_boundary(*n as usize)));
+            assert!(starts.contains(&("éβ\r\n".len() as u32)));
         })
         .drop_without_applying_deltas();
     }

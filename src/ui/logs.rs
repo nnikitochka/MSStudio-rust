@@ -599,7 +599,7 @@ impl Studio {
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
-        if model.busy {
+        if model.busy && model.page.is_none() {
             child.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(self.localization.text(Key::LogsLoading));
@@ -608,203 +608,83 @@ impl Studio {
         let Some(page) = &model.page else {
             return;
         };
-        child.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !model.busy && model.can_previous,
-                    egui::Button::new(self.localization.text(Key::LogsPrevious)),
-                )
-                .clicked()
-            {
-                actions.push(Action::PageLog(model.id, false));
-            }
-            if ui
-                .add_enabled(
-                    !model.busy && page.next.is_some(),
-                    egui::Button::new(self.localization.text(Key::LogsNext)),
-                )
-                .clicked()
-            {
-                actions.push(Action::PageLog(model.id, true));
-            }
-            ui.weak(format!(
-                "{}–{} / {} {}",
-                page.offset,
-                page.next.unwrap_or(page.total),
-                page.total,
-                self.localization.text(Key::LogsBytes)
-            ));
-        });
-        if page.lossy {
-            child.weak(self.localization.text(Key::LogsLossy));
-        }
-        if page.limited {
-            child.weak(self.localization.text(Key::LogsColorsLimited));
-        }
-        self.read_only_page(
+        // Exceptional notices only; normal scrolling never adds/removes a
+        // header or spinner, so passive publication cannot change geometry.
+        let body = child.available_rect_before_wrap();
+        super::continuous_text::show(
+            self,
             &mut child,
-            ReadOnlyPage {
-                widget: find::log_widget(model.id),
-                offset: page.offset,
-                visible: &page.visible,
-                styles: page.styles.as_ref(),
-                editor_active,
-                busy: model.busy,
+            body,
+            super::continuous_text::View {
+                owner: find::log_widget(model.id),
+                target: super::continuous_text::Target::Log(model.id),
+                generation: model.id,
+                page: page.into(),
+                active: editor_active,
+                loading: model.busy,
+                failed: model.notice.is_some(),
                 seed: model.seed_query.as_deref(),
-                generation: None,
             },
             actions,
         );
-    }
-
-    pub(super) fn read_only_page(
-        &self,
-        child: &mut Ui,
-        page: ReadOnlyPage<'_>,
-        actions: &mut Vec<Action>,
-    ) {
-        let visible = page.visible;
-        let body = child.available_rect_before_wrap();
-        let (body, find) = find::render_log(
-            child,
-            body,
-            find::LogFindTarget {
-                widget: page.widget,
-                text: visible,
-                editor_active: page.editor_active,
-                seed: page.seed,
-                loaded_scope: false,
-            },
-            self.localization,
-            self.palette,
-        );
-        let mut child = section(
-            child,
-            ("read-only-page", page.widget),
-            body,
-            Layout::top_down(Align::Min),
-        );
-        let cache_id = Id::unique("log-page-galley");
-        let ppp = child.pixels_per_point().to_bits();
-        let cached = child
-            .ctx()
-            .data(|data| data.get_temp::<PageGalley>(cache_id))
-            .filter(|cache| {
-                cache.id == page.widget
-                    && cache.offset == page.offset
-                    && cache.ppp == ppp
-                    && std::sync::Arc::ptr_eq(&cache.visible, visible)
-                    && same_styles(cache.styles.as_ref(), page.styles)
-                    && same_marks(cache.marks.as_ref(), find.marks.as_ref())
-            });
-        let cached = cached.unwrap_or_else(|| {
-            let job = text::job(
-                visible,
-                page.styles.map_or(&[][..], |v| v.as_ref()),
-                find.marks.as_ref().map_or(&[][..], find::LogMarks::ranges),
-                find.marks.as_ref().and_then(find::LogMarks::current),
-                self.palette,
-            );
-            let galley = child.fonts_mut(|fonts| fonts.layout_job(job));
-            let cached = PageGalley {
-                id: page.widget,
-                offset: page.offset,
-                visible: visible.clone(),
-                styles: page.styles.cloned(),
-                marks: find.marks.clone(),
-                ppp,
-                galley,
-            };
-            child
-                .ctx()
-                .data_mut(|data| data.insert_temp(cache_id, cached.clone()));
-            cached
-        });
-        // Пять визуальных строк воздуха как в IDEA, не добавляем фиктивных
-        // строк в выделяемый текст. Страница/selection ограничены 64 KiB.
-        let scroll_id = Id::unique("log-visible-page");
-        let page_id = (page.widget, page.offset);
-        let reset_scroll =
-            child.ctx().data(|d| d.get_temp::<(Id, u64)>(scroll_id)) != Some(page_id);
-        child.ctx().data_mut(|d| d.insert_temp(scroll_id, page_id));
-        let margin = Margin {
-            top: 4,
-            bottom: scroll::editor_bottom_inset(child.available_height()),
-            left: 8,
-            right: 12,
-        };
-        let mut area = ScrollArea::both()
-            .id_salt("log-text")
-            .min_scrolled_height(child.available_height().clamp(0., 64.))
-            .auto_shrink([false, false])
-            .content_margin(margin);
-        if reset_scroll {
-            area = area.vertical_scroll_offset(0.).horizontal_scroll_offset(0.);
-        }
-        let jumped = find.jump.is_some();
-        if let Some(range) = find.jump
-            && visible.is_char_boundary(range.start)
+        // Exceptional decoding/color warnings are overlay text, not a row
+        // whose appearance would shift the scroll anchor during prefetch.
+        let mut y = body.bottom() - 10.;
+        for key in [
+            page.lossy.then_some(Key::LogsLossy),
+            page.limited.then_some(Key::LogsColorsLimited),
+        ]
+        .into_iter()
+        .flatten()
         {
-            let cursor = egui::text::CCursor::new(visible[..range.start].chars().count());
-            let point = cached.galley.pos_from_cursor(cursor).center();
-            area = area
-                .vertical_scroll_offset((point.y - child.available_height() / 3.).max(0.))
-                .horizontal_scroll_offset((point.x - child.available_width() / 3.).max(0.));
+            let g = child.painter().layout_no_wrap(
+                self.localization.text(key).to_owned(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(self.palette.secondary),
+            );
+            let rect = Rect::from_min_size(
+                pos2(
+                    (body.right() - 16. - g.size().x - 10.).max(body.left()),
+                    y - g.size().y - 6.,
+                ),
+                g.size() + vec2(10., 6.),
+            )
+            .intersect(body);
+            child
+                .painter_at(rect)
+                .rect_filled(rect, 4., color(self.palette.island));
+            child.painter_at(rect).galley(
+                rect.min + vec2(5., 3.),
+                g,
+                color(self.palette.secondary),
+            );
+            y = rect.top() - 3.;
         }
-        area.show_island_viewport(&mut child, |ui, viewport| {
-            selection::show(ui, viewport, margin, &page, cached.galley, jumped, actions);
-        });
     }
 }
 
 pub(super) struct ReadOnlyPage<'a> {
     pub widget: Id,
     pub offset: u64,
+    pub end: u64,
     pub visible: &'a std::sync::Arc<str>,
-    pub styles: Option<&'a std::sync::Arc<[msstudio::text_colors::Span]>>,
+    pub map: Option<&'a crate::presentation::LogByteMap>,
+    pub projected: bool,
     pub editor_active: bool,
     pub busy: bool,
-    pub seed: Option<&'a str>,
-    /// A verified continuous large-file stream. Logs remain page-scoped.
     pub generation: Option<u64>,
 }
-
-#[derive(Clone)]
-struct PageGalley {
-    id: Id,
-    offset: u64,
-    visible: std::sync::Arc<str>,
-    styles: Option<std::sync::Arc<[msstudio::text_colors::Span]>>,
-    marks: Option<find::LogMarks>,
-    ppp: u32,
-    galley: std::sync::Arc<egui::Galley>,
-}
-
-pub(super) fn clear_log_galley(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
-}
-
-pub(super) fn clear_viewer_cache(ctx: &egui::Context) {
-    selection::clear(ctx);
-    clear_log_galley(ctx);
-}
-
-fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.same(b),
-        _ => false,
+impl ReadOnlyPage<'_> {
+    fn raw_at(&self, visible: usize) -> u64 {
+        self.offset + self.map.map_or(visible, |map| map.raw_at(visible)) as u64
     }
-}
-
-fn same_styles(
-    a: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
-    b: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
-) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-        _ => false,
+    fn visible_at(&self, raw: u64) -> Option<usize> {
+        if !(self.offset..=self.end).contains(&raw) {
+            return None;
+        }
+        let local = (raw - self.offset) as usize;
+        let visible = self.map.map_or(local, |map| map.visible_at(local));
+        (self.visible.is_char_boundary(visible) && self.raw_at(visible) == raw).then_some(visible)
     }
 }
 

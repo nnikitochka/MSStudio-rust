@@ -1,9 +1,10 @@
 //! Scoped, event-driven Logs list and bounded read-only viewer.
-use super::{Effect, FocusTarget, PanelId, Presentation};
+use super::{Effect, FocusTarget, LargePageAction, PanelId, Presentation};
 use crate::localization::Key;
 use msstudio::projects::{
-    DURATION_BATCH, LogDurationResult, LogEntry, LogError, LogHit, LogIdentity, LogListing,
-    LogScope, LogSearchResult, LoggerProfile, MAX_QUERY_CHARS, OpenLog, WatchEvent,
+    DURATION_BATCH, LARGE_WINDOW_KEEP_BYTES, LargeWindowPosition, LogDurationResult, LogEntry,
+    LogError, LogHit, LogIdentity, LogListing, LogScope, LogSearchResult, LoggerProfile,
+    MAX_QUERY_CHARS, OpenLog, WatchEvent,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +16,7 @@ use std::{
 };
 
 mod display;
-pub(crate) use display::DisplayLogPage;
+pub(crate) use display::{DisplayLogPage, LogByteMap};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const DURATION_QUIET: Duration = Duration::from_millis(600);
@@ -51,8 +52,7 @@ pub(crate) enum LogOperation {
     Page {
         handle: Arc<OpenLog>,
         profile: Arc<LoggerProfile>,
-        offset: u64,
-        preceding: bool,
+        position: LargeWindowPosition,
     },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,7 +184,6 @@ pub(crate) struct LogViewerModel {
     pub name: Arc<str>,
     pub active: bool,
     pub page: Option<DisplayLogPage>,
-    pub can_previous: bool,
     pub busy: bool,
     pub notice: Option<Key>,
     pub seed_query: Option<Arc<str>>,
@@ -195,8 +194,8 @@ struct Viewer {
     active: bool,
     handle: Option<Arc<OpenLog>>,
     page: Option<DisplayLogPage>,
-    previous: Vec<u64>,
-    pending_offset: Option<u64>,
+    anchor: u64,
+    loading: bool,
     notice: Option<Key>,
     seed_query: Option<Arc<str>>,
 }
@@ -484,12 +483,11 @@ impl LogsState {
         let Some(scope) = self.scope.clone() else {
             return false;
         };
-        if self
-            .inflight
-            .as_ref()
-            .is_some_and(|p| matches!(p.kind, Kind::Open | Kind::Page))
-        {
+        if self.inflight.as_ref().is_some_and(|p| p.kind == Kind::Open) {
             return false;
+        }
+        if self.inflight.as_ref().is_some_and(|p| p.kind == Kind::Page) {
+            self.cancel();
         }
         self.cancel_background();
         self.selected = Some(row);
@@ -509,52 +507,84 @@ impl LogsState {
             active: true,
             handle: None,
             page: None,
-            previous: Vec::new(),
-            pending_offset: Some(0),
+            anchor: 0,
+            loading: true,
             notice: None,
             seed_query,
         });
         true
     }
-    fn page(&mut self, id: u64, forward: bool) -> bool {
-        if self
-            .inflight
-            .as_ref()
-            .is_some_and(|p| matches!(p.kind, Kind::Open | Kind::Page))
-        {
-            return false;
-        }
-        self.cancel_background();
+    fn page(&mut self, id: u64, action: LargePageAction) -> bool {
         let Some(viewer) = &mut self.viewer else {
             return false;
         };
-        if !viewer.active || viewer.id != id {
+        if !viewer.active || viewer.id != id || viewer.notice.is_some() {
             return false;
         }
-        let Some(handle) = viewer.handle.clone() else {
+        let (Some(handle), Some(page)) = (viewer.handle.clone(), viewer.page.as_ref()) else {
             return false;
         };
-        let Some(page) = &viewer.page else {
-            return false;
+        let current = |generation, start, len| {
+            generation == id && page.offset == start && page.end - page.offset == u64::from(len)
         };
-        let preceding = !forward && viewer.previous.is_empty() && page.offset > 0;
-        let Some(offset) = (if forward {
-            page.next
-        } else if preceding {
-            Some(page.offset)
-        } else {
-            viewer.previous.last().copied()
-        }) else {
-            return false;
+        let position = match action {
+            LargePageAction::Remember {
+                generation,
+                window_start,
+                window_len,
+                anchor,
+            } if current(generation, window_start, window_len) && anchor <= window_len => {
+                viewer.anchor = window_start + u64::from(anchor);
+                return false; // no I/O, no layout change or timer
+            }
+            LargePageAction::Seek {
+                generation,
+                byte,
+                passive,
+            } if generation == id && byte <= page.total && (!passive || !viewer.loading) => {
+                LargeWindowPosition::Seek(byte)
+            }
+            LargePageAction::Shift {
+                generation,
+                window_start,
+                window_len,
+                anchor,
+                keep_start,
+                keep_end,
+                forward,
+            } if !viewer.loading
+                && current(generation, window_start, window_len)
+                && keep_start <= anchor
+                && anchor <= keep_end
+                && keep_end <= window_len
+                && usize::from(keep_end - keep_start) <= LARGE_WINDOW_KEEP_BYTES
+                && (if forward {
+                    keep_end == window_len && page.end < page.total
+                } else {
+                    keep_start == 0 && page.offset > 0
+                }) =>
+            {
+                LargeWindowPosition::Shift {
+                    anchor: window_start + u64::from(anchor),
+                    keep_start: window_start + u64::from(keep_start),
+                    keep_end: window_start + u64::from(keep_end),
+                    forward,
+                }
+            }
+            _ => return false,
         };
         let profile = page.profile.clone();
-        viewer.pending_offset = Some(offset);
-        viewer.notice = None;
+        viewer.loading = true;
+        // A newer explicit seek replaces the previous queued/in-flight
+        // request; ProjectIo still permits only one actual worker.
+        if self.inflight.as_ref().is_some_and(|p| p.kind == Kind::Page) {
+            self.cancel();
+        }
+        self.cancel_background();
         self.request(LogOperation::Page {
             handle,
             profile,
-            offset,
-            preceding,
+            position,
         });
         true
     }
@@ -648,25 +678,23 @@ impl LogsState {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.handle = Some(handle);
                     self.profile_cache = Some(page.profile.clone());
+                    viewer.anchor = page.anchor;
                     viewer.page = Some(page);
-                    viewer.pending_offset = None;
+                    viewer.loading = false;
                 }
             }
             LogResult::Page(page) => {
                 if let Some(viewer) = &mut self.viewer {
-                    if let Some(previous) = &viewer.page {
-                        if page.offset > previous.offset {
-                            if viewer.previous.len() == 4096 {
-                                viewer.previous.remove(0);
-                            }
-                            viewer.previous.push(previous.offset);
-                        } else {
-                            viewer.previous.pop();
+                    viewer.loading = false;
+                    // Passive prefetch must not yank a user who reversed
+                    // direction while I/O was in flight outside the overlap.
+                    if page.seek || (page.offset..=page.end).contains(&viewer.anchor) {
+                        if page.seek {
+                            viewer.anchor = page.anchor;
                         }
+                        self.profile_cache = Some(page.profile.clone());
+                        viewer.page = Some(page);
                     }
-                    self.profile_cache = Some(page.profile.clone());
-                    viewer.page = Some(page);
-                    viewer.pending_offset = None;
                 }
             }
             LogResult::Failed(error) => match kind {
@@ -681,7 +709,7 @@ impl LogsState {
                 Kind::Search => self.search_error = true,
                 Kind::Open | Kind::Page => {
                     if let Some(viewer) = &mut self.viewer {
-                        viewer.pending_offset = None;
+                        viewer.loading = false;
                         viewer.notice = Some(error_key(error));
                     }
                 }
@@ -703,16 +731,20 @@ impl LogsState {
         self.viewer.as_ref().is_some_and(|v| v.active)
     }
     pub(super) fn blur(&mut self) -> bool {
-        self.viewer
+        let changed = self
+            .viewer
             .as_mut()
-            .is_some_and(|v| std::mem::replace(&mut v.active, false))
+            .is_some_and(|v| std::mem::replace(&mut v.active, false));
+        if changed && self.inflight.as_ref().is_some_and(|p| p.kind == Kind::Page) {
+            self.cancel();
+            if let Some(viewer) = &mut self.viewer {
+                viewer.loading = false;
+            }
+        }
+        changed
     }
     pub(super) fn close(&mut self) -> bool {
-        if self
-            .viewer
-            .as_ref()
-            .is_some_and(|v| v.pending_offset.is_some())
-        {
+        if self.viewer.as_ref().is_some_and(|v| v.loading) {
             self.cancel();
         }
         self.viewer.take().is_some()
@@ -732,7 +764,7 @@ impl LogsState {
             search_pending: self.search_due.is_some() || pending == Some(Kind::Search),
             search_stale: self.search_stale,
             search_error: self.search_error,
-            busy: matches!(pending, Some(Kind::Open | Kind::Page))
+            busy: matches!(pending, Some(Kind::Open))
                 || (self.listing.is_none() && pending == Some(Kind::List)),
             notice: self.notice,
             watch_available: self.watch_available,
@@ -746,13 +778,14 @@ impl LogsState {
             name: viewer.name.clone(),
             active: viewer.active,
             page: if viewer.active {
-                viewer.page.clone()
+                viewer.page.clone().map(|mut page| {
+                    page.anchor = viewer.anchor;
+                    page
+                })
             } else {
                 None
             },
-            can_previous: !viewer.previous.is_empty()
-                || viewer.page.as_ref().is_some_and(|p| p.offset > 0),
-            busy: viewer.pending_offset.is_some(),
+            busy: viewer.loading,
             notice: viewer.notice,
             seed_query: viewer.seed_query.clone(),
         })
@@ -868,8 +901,8 @@ impl Presentation {
             false
         }
     }
-    pub(super) fn page_log(&mut self, id: u64, forward: bool) -> bool {
-        self.logs.page(id, forward)
+    pub(super) fn page_log(&mut self, id: u64, action: LargePageAction) -> bool {
+        self.logs.page(id, action)
     }
 }
 
@@ -879,6 +912,124 @@ mod tests {
     use crate::{localization::Localization, presentation::Action, workspace::Workspace};
     use msstudio::projects::ProjectRepository;
     use std::{fs, time::SystemTime};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rolling_log_rejects_reversed_prefetch_and_only_latest_seek_can_publish() {
+        use msstudio::projects::{LoggerProfile, LogsRepository};
+        let dir = std::env::temp_dir().join(format!("msstudio-rolling-log-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let repo = ProjectRepository::new(dir.join("metadata"));
+        let root = dir.join("server");
+        fs::create_dir_all(root.join("logs")).unwrap();
+        let project = repo.create("Rolling").unwrap();
+        let project = repo.add_root(&project.id(), "A", &root).unwrap();
+        let scope = LogScope {
+            project: project.id(),
+            binding: project.roots()[0].binding(),
+        };
+        let logs = LogsRepository::new(&repo);
+        let source = "&a[INFO] ".to_owned() + &"x".repeat(90) + "\n";
+        fs::write(root.join("logs/a.log"), source.repeat(1000)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let profile = Arc::new(LoggerProfile::fallback());
+        let mut state = LogsState::default();
+        state.sync(Some(scope.clone()), true);
+        let list = state.queued.take().unwrap();
+        assert!(state.complete(
+            list.serial,
+            LogResult::List(logs.list(&scope, &cancel).unwrap())
+        ));
+        assert!(state.open(state.generation, 0));
+        let req = state.queued.take().unwrap();
+        let (handle, window) = logs
+            .open_window_hit(scope, "logs/a.log".into(), None, None, &cancel)
+            .unwrap();
+        assert!(state.complete(
+            req.serial,
+            LogResult::Open(
+                handle.clone(),
+                DisplayLogPage::from_window(window, profile.clone())
+            )
+        ));
+        let first = state.viewer.as_ref().unwrap();
+        let id = first.id;
+        let page = first.page.as_ref().unwrap();
+        let (start, end) = (page.offset, page.end);
+        let len = (end - start) as u16;
+        let keep = len - 8000;
+        let remember = |anchor| LargePageAction::Remember {
+            generation: id,
+            window_start: start,
+            window_len: len,
+            anchor,
+        };
+        state.page(id, remember(keep));
+        assert!(state.page(
+            id,
+            LargePageAction::Shift {
+                generation: id,
+                window_start: start,
+                window_len: len,
+                anchor: keep,
+                keep_start: keep,
+                keep_end: len,
+                forward: true
+            }
+        ));
+        let shift = state.queued.take().unwrap();
+        let LogOperation::Page { position, .. } = shift.operation else {
+            panic!("window")
+        };
+        // Reverse while the worker is in flight.
+        state.page(id, remember(0));
+        let shifted = logs.window(&handle, position, &cancel).unwrap();
+        assert!(shifted.offset > start);
+        assert!(state.complete(
+            shift.serial,
+            LogResult::Page(DisplayLogPage::from_window(shifted, profile.clone()))
+        ));
+        assert_eq!(
+            state.viewer.as_ref().unwrap().page.as_ref().unwrap().offset,
+            start
+        );
+        assert!(!state.viewer.as_ref().unwrap().loading);
+        let seek = |byte| LargePageAction::Seek {
+            generation: id,
+            byte,
+            passive: false,
+        };
+        assert!(state.page(id, seek(35_000)));
+        let old = state.queued.take().unwrap();
+        assert!(state.page(id, seek(65_000)));
+        assert!(old.cancel.load(Ordering::Relaxed));
+        let latest = state.queued.take().unwrap();
+        assert!(!state.complete(old.serial, LogResult::Failed(LogError::Changed)));
+        let LogOperation::Page { position, .. } = latest.operation else {
+            panic!("window")
+        };
+        let window = logs.window(&handle, position, &cancel).unwrap();
+        let expected = window.anchor;
+        assert!(state.complete(
+            latest.serial,
+            LogResult::Page(DisplayLogPage::from_window(window, profile))
+        ));
+        assert_eq!(state.viewer.as_ref().unwrap().anchor, expected);
+        assert!(state.viewer.as_ref().unwrap().notice.is_none());
+        assert!(state.page(id, seek(0)));
+        let pending = state.queued.take().unwrap();
+        assert!(state.blur());
+        assert!(pending.cancel.load(Ordering::Relaxed));
+        assert!(!state.complete(pending.serial, LogResult::Failed(LogError::Changed)));
+        assert!(state.viewer_model().unwrap().page.is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

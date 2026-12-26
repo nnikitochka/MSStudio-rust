@@ -279,7 +279,7 @@ impl ProjectIo {
                             profile,
                             hit,
                         } => {
-                            let (handle, page) = repository.open_hit(
+                            let (handle, page) = repository.open_window_hit(
                                 scope,
                                 relative,
                                 previous,
@@ -297,7 +297,10 @@ impl ProjectIo {
                                     &request.cancel,
                                 )?)
                             };
-                            Ok(LogResult::Open(handle, DisplayLogPage::new(page, profile)))
+                            Ok(LogResult::Open(
+                                handle,
+                                DisplayLogPage::from_window(page, profile),
+                            ))
                         }
                         LogOperation::Search {
                             scope,
@@ -309,14 +312,9 @@ impl ProjectIo {
                         LogOperation::Page {
                             handle,
                             profile,
-                            offset,
-                            preceding,
+                            position,
                         } => {
-                            let page = if preceding {
-                                repository.previous_page(&handle, offset, &request.cancel)
-                            } else {
-                                repository.page(&handle, offset, &request.cancel)
-                            }?;
+                            let page = repository.window(&handle, position, &request.cancel)?;
                             // A positive or negatively resolved profile shares
                             // the same typed scope and cheap candidate stamps.
                             let profile = if profile.is_current(handle.scope()) {
@@ -328,7 +326,7 @@ impl ProjectIo {
                                     &request.cancel,
                                 )?)
                             };
-                            Ok(LogResult::Page(DisplayLogPage::new(page, profile)))
+                            Ok(LogResult::Page(DisplayLogPage::from_window(page, profile)))
                         }
                     }
                 }))

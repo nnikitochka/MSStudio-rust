@@ -94,7 +94,8 @@ pub(super) fn apply_appearance(
         context.set_fonts(font_definitions_for(appearance));
         super::project::clear_font_widths(context);
         super::editor::clear_font_layout(context);
-        super::logs::clear_viewer_cache(context);
+        super::logs::selection::clear(context);
+        super::continuous_text::clear_galley(context);
     }
     let scale = f32::from(appearance.scale.percent()) / 100.;
     if context.zoom_factor() != scale {

@@ -72,8 +72,6 @@ keys! {
     LargeTextEconomic => "editor.large.economic",
     LargeTextEconomicPending => "editor.large.economic_pending",
     LargeRecoveryPending => "editor.large.recovery_pending",
-    LogsPrevious => "logs.previous",
-    LogsNext => "logs.next",
     LogsBytes => "logs.bytes",
     LogsLossy => "logs.lossy",
     LogsColorsLimited => "logs.colors_limited",
