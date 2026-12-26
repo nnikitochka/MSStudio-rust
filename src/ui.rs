@@ -789,7 +789,15 @@ impl Studio {
             && !self.terminal.closing_window
             && !project::drag::captured(ui.ctx())
             && self.presentation.can_open_search()
-            && !eframe::egui::Popup::is_any_open(ui.ctx());
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            // Незавершённой композицией управляет сам текущий редактор.
+            // Не ждём отдельного native Commit после отмены Esc/щелчком.
+            && !self.presentation.editor_input_target().is_some_and(|(target, editable)| {
+                editable && editor::surface::composition_active(
+                    ui.ctx(),
+                    editor::surface::widget_id(target.epoch, target.id, target.generation),
+                )
+            });
         if self.double_shift.detect(ui.ctx(), can_open_search) {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
@@ -1768,6 +1776,98 @@ mod tests {
             }
             if enabled {
                 let _ = studio.presentation.dispatch(Action::Escape);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn egui_double_shift_recovers_after_editor_cancels_ime_without_native_commit() {
+        fn timed_frame(context: &Context, studio: &mut Studio, ms: u64, events: Vec<Event>) {
+            context
+                .run_headless_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), SCREEN)),
+                        time: Some(ms as f64 / 1000.),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| studio.workbench(ui),
+                )
+                .drop_without_applying_deltas();
+        }
+
+        for via_click in [false, true] {
+            let context = Context::default();
+            let mut studio = Studio::with_state(
+                &context,
+                Localization::russian(),
+                false,
+                false,
+                false,
+                Presentation::editable_demo(Localization::russian()),
+                ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
+            );
+            flush(&context, &mut studio);
+            let area = layout(&studio).editor;
+            let position = pos2(
+                area.left() + 120.,
+                area.top() + metrics::PANE_HEADER_HEIGHT + 45.,
+            );
+            click(&context, &mut studio, position);
+            let doc = studio.presentation.model().editor.document.unwrap();
+            assert!(doc.editable && doc.editor_buffer.is_some());
+            let owner = editor::surface::widget_id(doc.epoch, doc.id, doc.generation);
+            timed_frame(
+                &context,
+                &mut studio,
+                1_000,
+                vec![Event::Ime(eframe::egui::ImeEvent::Preedit {
+                    text: "かな".into(),
+                    active_range_chars: None,
+                })],
+            );
+            assert!(editor::surface::composition_active(&context, owner));
+            // Активная реальная композиция блокирует поиск и после 100 мс.
+            for (ms, down) in [(1_200, true), (1_230, false), (1_260, true), (1_290, false)] {
+                timed_frame(
+                    &context,
+                    &mut studio,
+                    ms,
+                    shift_key(KeyboardKey::ShiftLeft, down).into(),
+                );
+                assert!(studio.presentation.search_model().is_none());
+            }
+            // Backend не присылает Preedit("") / Commit(""), когда сам UI
+            // уже отменил композицию (например, Ime::Disabled в egui-winit).
+            for (ms, pressed) in [(1_350, true), (1_370, false)] {
+                let event = if via_click {
+                    Event::PointerButton {
+                        pos: position,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }
+                } else {
+                    Event::Key {
+                        key: KeyboardKey::Escape,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }
+                };
+                timed_frame(&context, &mut studio, ms, vec![event]);
+            }
+            assert!(!editor::surface::composition_active(&context, owner));
+            for (ms, down) in [(1_600, true), (1_630, false), (1_660, true), (1_690, false)] {
+                timed_frame(
+                    &context,
+                    &mut studio,
+                    ms,
+                    shift_key(KeyboardKey::ShiftRight, down).into(),
+                );
+                assert_eq!(studio.presentation.search_model().is_some(), ms == 1_690);
             }
         }
     }

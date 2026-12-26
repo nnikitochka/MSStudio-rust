@@ -21,7 +21,6 @@ pub(super) struct DoubleShift {
     // Ждём физическое ребро, но не сохраняем захват на новое нажатие.
     all_shift_released: bool,
     phase: Phase,
-    composing: bool,
     last_key: Option<u64>,
     held_keys: Vec<Key>,
 }
@@ -54,7 +53,6 @@ impl DoubleShift {
             }
             if !enabled {
                 self.phase = Phase::Idle;
-                self.composing = false;
                 false
             } else {
                 fired
@@ -109,15 +107,11 @@ impl DoubleShift {
                 self.last_key = Some(time);
                 false
             }
-            Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text)) => {
-                if self.composing || !text.is_empty() {
-                    self.phase = Phase::Idle;
-                }
-                if !text.is_empty() {
-                    self.last_key = Some(time);
-                }
-                self.composing =
-                    matches!(event, Event::Ime(ImeEvent::Preedit { .. })) && !text.is_empty();
+            Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text))
+                if !text.is_empty() =>
+            {
+                self.phase = Phase::Idle;
+                self.last_key = Some(time);
                 false
             }
             Event::Ime(ImeEvent::DeleteSurrounding {
@@ -159,7 +153,7 @@ impl DoubleShift {
         if !down {
             self.all_shift_released = false;
         }
-        if !enabled || self.composing || !self.held_keys.is_empty() {
+        if !enabled || !self.held_keys.is_empty() {
             self.phase = Phase::Idle;
             return false;
         }
@@ -387,34 +381,6 @@ mod tests {
             assert!(!shift(&mut state, true, 70));
             assert_eq!(shift(&mut state, false, 90), text.is_empty());
         }
-    }
-
-    #[test]
-    fn active_ime_blocks_even_after_typing_guard_expires_until_dismissed() {
-        let mut state = DoubleShift::default();
-        assert!(!state.event(
-            &Event::Ime(ImeEvent::Preedit {
-                text: "かな".into(),
-                active_range_chars: None
-            }),
-            0,
-            true,
-        ));
-        for (down, at) in [(true, 200), (false, 230), (true, 260), (false, 290)] {
-            assert!(!shift(&mut state, down, at));
-        }
-        assert!(!state.event(
-            &Event::Ime(ImeEvent::Preedit {
-                text: String::new(),
-                active_range_chars: None,
-            }),
-            310,
-            true
-        ));
-        for (down, at) in [(true, 350), (false, 380), (true, 410)] {
-            assert!(!shift(&mut state, down, at));
-        }
-        assert!(shift(&mut state, false, 440));
     }
 
     #[test]
