@@ -1,30 +1,49 @@
-//! Общий календарь событий; ожидание выполняет нативный watcher.
+//! Общий календарь событий; ожидание выполняет событийный worker.
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(180);
 const MAX_DELAY: Duration = Duration::from_millis(800);
 
+#[derive(Clone, Copy)]
 pub(super) struct Batch {
     first: Instant,
     last: Instant,
     pub(super) rearm: bool,
     pub(super) artifacts: bool,
+    pub(super) failure: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Debounce(Option<Batch>);
 
 impl Debounce {
-    pub(super) fn push(&mut self, now: Instant, rearm: bool, artifacts: bool) {
+    pub(super) fn push(&mut self, now: Instant, rearm: bool, artifacts: bool, failure: bool) {
         let batch = self.0.get_or_insert(Batch {
             first: now,
             last: now,
             rearm: false,
             artifacts: false,
+            failure: false,
         });
         batch.last = now;
         batch.rearm |= rearm;
         batch.artifacts |= artifacts;
+        batch.failure |= failure;
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        let Some(incoming) = other.0 else {
+            return;
+        };
+        let Some(batch) = &mut self.0 else {
+            self.0 = Some(incoming);
+            return;
+        };
+        batch.first = batch.first.min(incoming.first);
+        batch.last = batch.last.max(incoming.last);
+        batch.rearm |= incoming.rearm;
+        batch.artifacts |= incoming.artifacts;
+        batch.failure |= incoming.failure;
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -42,40 +61,44 @@ impl Debounce {
     }
 }
 
-/// Остаток времени в миллисекундах для системного ожидания; ноль
-/// означает, что наступил срок. Округление вверх не будит поток раньше срока.
-pub(super) fn wait_millis(deadline: Instant, now: Instant) -> u128 {
-    deadline
-        .saturating_duration_since(now)
-        .as_nanos()
-        .div_ceil(1_000_000)
-}
-
-// Только Windows восстанавливает целую потерянную подписку по этим срокам.
-// Доступность не проверяется таймером в здоровом состоянии.
-#[cfg(any(windows, test))]
+// Только после отказа установки, в здоровом состоянии нет таймера.
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(600),
     Duration::from_millis(1800),
 ];
 
-#[cfg(any(windows, test))]
 #[derive(Default)]
 pub(super) struct Recovery {
     deadline: Option<Instant>,
     failures: usize,
+    installed_at: Option<Instant>,
 }
 
-#[cfg(any(windows, test))]
 impl Recovery {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
+    // A successful installation clears the timer, but asynchronous backend
+    // errors can follow it. Keep the budget until a healthy event or a new scope.
+    pub(super) fn installed(&mut self, now: Instant) {
+        self.deadline = None;
+        self.installed_at = Some(now);
+    }
+
     /// Вызывать только после реальной ошибки установки. True означает первую
     /// ошибку: повторные не публикуют тот же снимок недоступности.
     pub(super) fn failed(&mut self, now: Instant, retryable: bool) -> bool {
+        // A separate failure after a genuinely quiet healthy interval starts
+        // a new budget; no timer is installed for that healthy interval.
+        if self
+            .installed_at
+            .take()
+            .is_some_and(|then| now.saturating_duration_since(then) >= Duration::from_secs(10))
+        {
+            self.failures = 0;
+        }
         let first = self.failures == 0;
         self.deadline = RETRY_DELAYS
             .get(self.failures)
@@ -95,17 +118,16 @@ mod tests {
         let start = Instant::now();
         let mut pending = Debounce::default();
         assert_eq!(pending.deadline(), None);
-        pending.push(start, false, true);
+        pending.push(start, false, true, false);
         assert_eq!(pending.deadline(), Some(start + QUIET));
         for ms in (100..800).step_by(100) {
             let now = start + Duration::from_millis(ms);
             assert!(pending.take_due(now).is_none());
-            pending.push(now, true, false);
+            pending.push(now, true, false, false);
         }
         let batch = pending.take_due(start + MAX_DELAY).unwrap();
         assert!(batch.rearm && batch.artifacts);
         assert_eq!(pending.deadline(), None);
-        assert_eq!(wait_millis(start + Duration::from_micros(1), start), 1);
     }
 
     #[test]
