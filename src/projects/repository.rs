@@ -307,7 +307,12 @@ impl ProjectRepository {
         scope: &super::WatchScope,
         check_artifacts: bool,
     ) -> Result<super::BuildSnapshot, ProjectError> {
-        self.inspect_build_cancellable(scope, true, check_artifacts, &AtomicBool::new(false))
+        self.inspect_build_cancellable(
+            scope,
+            super::BuildTreeInspection::Scan,
+            check_artifacts,
+            &AtomicBool::new(false),
+        )
     }
 
     /// Одна сборка за операцию: начальная проверка JAR может идти отдельно
@@ -316,7 +321,7 @@ impl ProjectRepository {
     pub fn inspect_build_cancellable(
         &self,
         scope: &super::WatchScope,
-        scan_tree: bool,
+        tree_mode: super::BuildTreeInspection,
         check_artifacts: bool,
         cancel: &AtomicBool,
     ) -> Result<super::BuildSnapshot, ProjectError> {
@@ -326,10 +331,15 @@ impl ProjectRepository {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
-            let tree = scan_tree.then(|| {
-                crate::project_files::ProjectTree::scan_registered_root(scope.binding.path())
-                    .map_err(ProjectError::from)
-            });
+            let tree = match tree_mode {
+                super::BuildTreeInspection::Skip => None,
+                super::BuildTreeInspection::Scan => {
+                    Some(project.scan_root(&scope.binding.id()).map(Some))
+                }
+                super::BuildTreeInspection::Probe => {
+                    Some(project.check_root(&scope.binding.id()).map(|()| None))
+                }
+            };
             let artifacts = if check_artifacts && tree.as_ref().is_none_or(Result::is_ok) {
                 Some(
                     server_artifacts::refresh_cancellable(scope.binding.path(), cancel)

@@ -482,7 +482,7 @@ impl Workspace {
         let index = self.server_trees.iter().position(|tree| tree.id == root)?;
         let old = self.server_trees.remove(index);
         self.indexed_nodes = self.indexed_nodes.saturating_sub(count_nodes(&old.nodes));
-        if old.health != RootHealth::Ready {
+        if old.health.incomplete() {
             self.partial_roots -= 1;
         }
         let files: HashSet<_> = self
@@ -519,6 +519,8 @@ impl Workspace {
                 true
             }
         });
+        self.pending_expanded
+            .retain(|source| source.root_id() != root);
         self.tree_scroll_by_root.remove(&root);
         if self.active_root == Some(root) {
             self.active_root = None;
@@ -551,6 +553,49 @@ impl Workspace {
             collect_files(&root.nodes, &mut self.file_order);
         }
         true
+    }
+
+    pub(crate) fn append_pending_root(
+        &mut self,
+        root: &ServerRoot,
+        check: Result<(), ProjectError>,
+    ) {
+        if let Err(error) = check {
+            self.append_root(root, Err(error), false);
+            return;
+        }
+        if self.server_trees.iter().any(|tree| tree.id == root.id()) {
+            return;
+        }
+        self.server_trees.push(ServerTree {
+            id: root.id(),
+            name: root.name().into(),
+            nodes: Vec::new(),
+            health: RootHealth::Pending,
+            binding: root.binding(),
+        });
+        if self.active_root.is_none() {
+            self.select_root(root.id());
+        }
+    }
+
+    /// Сканируем нужные корни в порядке приоритета, но плашки и поиск
+    /// сохраняют порядок зарегистрированных сборок.
+    pub(crate) fn order_roots(&mut self, project: &Project) {
+        self.server_trees
+            .sort_by_key(|tree| project.roots().iter().position(|root| root.id() == tree.id));
+        self.reindex_files();
+    }
+
+    pub(crate) fn complete_pending_root(
+        &mut self,
+        root: ServerRootId,
+        tree: Result<Option<&ProjectTree>, ProjectError>,
+    ) -> bool {
+        if self.root_health(root) != Some(RootHealth::Pending) {
+            return false;
+        }
+        self.replace_root_snapshot(root, tree)
     }
 
     pub(crate) fn append_root(
@@ -615,7 +660,8 @@ impl Workspace {
         self.indexed_nodes = self.indexed_nodes.saturating_sub(old_node_count);
         let (tree, health) = scan_health(tree);
         let mut partial = health != RootHealth::Ready;
-        let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        let was_partial = self.server_trees[index].health.incomplete();
+        let was_pending = self.server_trees[index].health == RootHealth::Pending;
         self.server_trees[index].nodes = self.reconcile_tree(
             root_id,
             self.server_trees[index].name.clone(),
@@ -633,6 +679,15 @@ impl Workspace {
             self.partial_roots += 1;
         } else if !partial && was_partial {
             self.partial_roots = self.partial_roots.saturating_sub(1);
+        }
+        if was_pending {
+            for (&folder, path) in &self.folders {
+                if path.root_id() == root_id && self.pending_expanded.contains(path) {
+                    self.expanded.insert(folder);
+                }
+            }
+            self.pending_expanded
+                .retain(|path| path.root_id() != root_id);
         }
         true
     }
@@ -658,7 +713,7 @@ impl Workspace {
         }
         let mut partial = tree.is_partial();
         let same = self.same_tree(&self.server_trees[index].nodes, tree.entries());
-        let was_partial = self.server_trees[index].health != RootHealth::Ready;
+        let was_partial = self.server_trees[index].health.incomplete();
         if !same {
             self.indexed_nodes = self
                 .indexed_nodes
@@ -1086,6 +1141,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn pending_budget_and_missing_root_finish_without_false_partial_or_scroll_loss() {
+        let area = Area::new();
+        let path = area.0.join("server");
+        fs::create_dir(&path).unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "Server", &path).unwrap();
+        let root = &project.roots()[0];
+        let mut workspace = Workspace::for_project(&project);
+        workspace.append_pending_root(root, Ok(()));
+        assert!(workspace.has_pending_roots());
+        assert_eq!(workspace.partial_roots(), 0);
+        workspace.tree_scroll_by_root.insert(root.id(), [3, 64]);
+        assert!(!workspace.set_tree_scroll(root.id(), 0, 0));
+        assert_eq!(workspace.tree_scroll(), Some([3, 64]));
+        workspace.indexed_nodes = MAX_INDEXED_NODES;
+        assert!(!workspace.can_index_root());
+        assert!(workspace.complete_pending_root(root.id(), Ok(None)));
+        assert_eq!(workspace.root_health(root.id()), Some(RootHealth::Partial));
+        assert!(!workspace.has_pending_roots());
+        assert_eq!(workspace.partial_roots(), 1);
+        assert!(workspace.remove_root(root.id()).is_some());
+        assert_eq!(workspace.partial_roots(), 0);
+        workspace.append_pending_root(root, Ok(()));
+        assert!(workspace.complete_pending_root(
+            root.id(),
+            Err(ProjectError::Io(std::io::ErrorKind::NotFound))
+        ));
+        assert_eq!(workspace.root_health(root.id()), Some(RootHealth::Missing));
+        assert!(!workspace.has_pending_roots());
+        assert!(workspace.remove_root(root.id()).is_some());
+        assert_eq!(workspace.partial_roots(), 0);
     }
 
     #[test]

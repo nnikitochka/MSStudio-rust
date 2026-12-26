@@ -238,7 +238,7 @@ impl ProjectIo {
         let projects = self.repository.clone();
         let scope = request.scope.clone();
         let artifacts = request.artifacts;
-        let scan_tree = request.scan_tree;
+        let tree_mode = request.tree_mode;
         let cancel = request.cancel.clone();
         self.build_pending = Some((request, receiver));
         let wake = context.clone();
@@ -247,7 +247,7 @@ impl ProjectIo {
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
                     projects.and_then(|projects| {
-                        projects.inspect_build_cancellable(&scope, scan_tree, artifacts, &cancel)
+                        projects.inspect_build_cancellable(&scope, tree_mode, artifacts, &cancel)
                     })
                 })
                 .unwrap_or(Err(ProjectError::InvalidMetadata));
@@ -588,7 +588,15 @@ fn execute(
                 repo.with_project(&id, |current| {
                     let mut project = current.clone();
                     project.clear_legacy_core();
-                    let mut workspace = scan_project(&project);
+                    let recovered = recovery
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(|store| store.list(&project));
+                    let mut workspace = scan_open_project(
+                        &project,
+                        restore.as_deref(),
+                        recovered.as_deref().unwrap_or(&[]),
+                    );
                     if let Some(state) = restore {
                         workspace.restore_incomplete =
                             workspace.restore_session(&project, &state, |file| {
@@ -600,11 +608,7 @@ fn execute(
                                 )
                             });
                     }
-                    match recovery
-                        .as_ref()
-                        .map_err(|error| *error)
-                        .and_then(|store| store.list(&project))
-                    {
+                    match recovered {
                         Ok(paths) => {
                             workspace.recovery_incomplete =
                                 workspace.restore_recovery(&paths, |file| {
@@ -1064,6 +1068,84 @@ fn execute_save(
     }
 }
 
+fn scan_open_project(
+    project: &Project,
+    restore: Option<&msstudio::session::ProjectSessionState>,
+    recovered: &[ProjectFileId],
+) -> Workspace {
+    let mut workspace = Workspace::for_project(project);
+    let valid_session = restore.filter(|state| state.project_id == project.id());
+    let active = valid_session
+        .and_then(|state| state.active_root)
+        .filter(|id| project.roots().iter().any(|root| root.id() == *id))
+        .or_else(|| project.roots().first().map(|root| root.id()));
+    let mut required = Vec::new();
+    if let Some(root) = active {
+        required.push(root);
+    }
+    if let Some(state) = valid_session {
+        let valid = |source: &ProjectFileId| {
+            project.roots().iter().any(|root| {
+                root.id() == source.root_id()
+                    && root.binding().revision()
+                        == state.root_revisions.get(&root.id()).copied().unwrap_or(0)
+            })
+        };
+        if let Some(source) = state.active.as_ref().filter(|source| valid(source)) {
+            required.push(source.root_id());
+        }
+        if let Some(
+            msstudio::session::TreeSelection::File(source)
+            | msstudio::session::TreeSelection::Directory(source),
+        ) = &state.selected
+            && valid(source)
+        {
+            required.push(source.root_id());
+        }
+
+        required.extend(
+            state
+                .tabs
+                .iter()
+                .take(msstudio::session::MAX_TABS)
+                .filter(|tab| valid(&tab.file))
+                .map(|tab| tab.file.root_id()),
+        );
+    }
+    required.extend(recovered.iter().map(ProjectFileId::root_id));
+    let mut scanned = std::collections::HashSet::new();
+    for id in required {
+        if !scanned.insert(id) {
+            continue;
+        }
+        let Some(root) = project.roots().iter().find(|root| root.id() == id) else {
+            continue;
+        };
+        let tree = if workspace.can_index_root() {
+            project.scan_root(&id).map(Some)
+        } else {
+            project.check_root(&id).map(|()| None)
+        };
+        workspace.append_root(
+            root,
+            tree.as_ref()
+                .map(|tree| tree.as_ref())
+                .map_err(|error| *error),
+            false,
+        );
+    }
+    for root in project
+        .roots()
+        .iter()
+        .filter(|root| !scanned.contains(&root.id()))
+    {
+        workspace.append_pending_root(root, project.check_root(&root.id()));
+    }
+    workspace.order_roots(project);
+    workspace
+}
+
+#[cfg(test)]
 fn scan_project(project: &Project) -> Workspace {
     let mut workspace = Workspace::for_project(project);
     for root in project.roots() {
@@ -1154,8 +1236,7 @@ mod tests {
 
     fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
         if let Effect::Project(operation) = effect {
-            let opening = matches!(operation, ProjectOperation::Open { .. });
-            let effect = state.complete_project(execute(
+            let completion = execute(
                 Ok(repo.clone()),
                 Ok(RecoveryRepository::new(
                     repo.storage_path().join("recovery-tests"),
@@ -1164,22 +1245,43 @@ mod tests {
                     repo.storage_path().to_path_buf(),
                 )),
                 operation,
-            ));
-            complete(state, repo, effect);
-            if opening {
-                // Большинство прежних сценариев проверяют уже готовую
-                // сцену. Начальную очередь выполняем детерминированно,
-                // без зависимости теста от событий нативного watcher.
-                while let Some(request) = state.take_build_request() {
-                    let result = repo.inspect_build_cancellable(
-                        &request.scope,
-                        request.scan_tree,
-                        request.artifacts,
-                        &request.cancel,
-                    );
-                    state.complete_build(request, result);
+            );
+            // Законченный снимок для существующих тестов операций над
+            // всеми сборками. Саму ленивую очередь проверяем ниже через
+            // настоящие действия и запросы, без этой оснастки.
+            let completion = match completion {
+                ProjectCompletion::Opened(Ok((project, mut workspace))) => {
+                    for root in project
+                        .roots()
+                        .iter()
+                        .filter(|root| {
+                            workspace.root_health(root.id())
+                                == Some(crate::workspace::RootHealth::Pending)
+                        })
+                        .map(|root| root.id())
+                        .collect::<Vec<_>>()
+                    {
+                        let tree = if workspace.can_index_root() {
+                            project.scan_root(&root).map(Some)
+                        } else {
+                            project.check_root(&root).map(|()| None)
+                        };
+                        workspace.complete_pending_root(
+                            root,
+                            tree.as_ref()
+                                .map(|tree| tree.as_ref())
+                                .map_err(|error| *error),
+                        );
+                    }
+                    ProjectCompletion::Opened(Ok((
+                        repo.refresh_server_artifacts(project, None),
+                        workspace,
+                    )))
                 }
-            }
+                other => other,
+            };
+            let effect = state.complete_project(completion);
+            complete(state, repo, effect);
         }
         while let Some(request) = state.take_large_read_request() {
             let result = read_large_window(Ok(repo.clone()), &request);
@@ -1197,61 +1299,107 @@ mod tests {
         complete(state, repo, effect);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn open_publishes_tree_before_artifacts_and_prioritizes_selected_binding() {
-        use crate::localization::Key;
+    fn lazy_open_preserves_session_and_recovery_then_indexes_on_explicit_search() {
+        use crate::{localization::Key, presentation::SearchTab, workspace::RootHealth};
+        use msstudio::{
+            projects::BuildTreeInspection as TreeMode,
+            session::{ProjectSessionState, TabState},
+        };
 
         let area = Sandbox::new();
         let a = area.0.join("a");
         let b = area.0.join("b");
-        fs::create_dir_all(a.join("plugins/Config")).unwrap();
+        let c = area.0.join("c");
+        fs::create_dir_all(a.join("unopened/folder")).unwrap();
         fs::create_dir(&b).unwrap();
-        fs::write(a.join("config.yml"), "test: yes\n").unwrap();
+        fs::create_dir(&c).unwrap();
+        fs::write(a.join("unopened/folder/needle.yml"), "needle: yes\n").unwrap();
+        fs::write(b.join("active.yml"), "value: active\n").unwrap();
+        fs::write(c.join("draft.yml"), "value: original\n").unwrap();
         let repo = ProjectRepository::new(area.0.join("metadata"));
+        let recovery = RecoveryRepository::new(area.0.join("recovery-tests"));
         let id = repo.create("test").unwrap().id();
         let first = repo.add_root(&id, "a", &a).unwrap().roots()[0].id();
         let second = repo.add_root(&id, "b", &b).unwrap().roots()[1].id();
-        let open = |state: &mut Presentation| {
+        let project = repo.add_root(&id, "c", &c).unwrap();
+        let third = project.roots()[2].id();
+        let active = ProjectFileId::new(second, "active.yml".into());
+        let draft = ProjectFileId::new(third, "draft.yml".into());
+        let expanded = ProjectFileId::new(first, "unopened".into());
+        let nested = ProjectFileId::new(first, "unopened/folder".into());
+        recovery
+            .record_draft(
+                &project,
+                &draft,
+                "value: original\n",
+                "value: recovered\n",
+                None,
+            )
+            .unwrap();
+        let mut saved = ProjectSessionState::new(id);
+        saved.active_root = Some(second);
+        saved.active = Some(active.clone());
+        saved.tabs.push(TabState {
+            file: active.clone(),
+            caret: (1, 4),
+            scroll: None,
+        });
+        saved.expanded = vec![expanded.clone(), nested.clone()];
+        saved.tree_scroll_by_root.insert(first, [0.0, 64.0]);
+
+        let mut state = Presentation::new(Localization::russian());
+        let open = |state: &mut Presentation, restore: Option<Box<ProjectSessionState>>| {
             action(state, &repo, Action::ManageProjects);
-            let Effect::Project(operation @ ProjectOperation::Open { .. }) =
-                state.dispatch_project(ProjectAction::Open(id))
-            else {
-                panic!("expected opening request");
-            };
+            assert!(matches!(
+                state.dispatch_project(ProjectAction::Open(id)),
+                Effect::Project(ProjectOperation::Open { .. })
+            ));
             execute(
                 Ok(repo.clone()),
-                Ok(RecoveryRepository::new(area.0.join("recovery"))),
+                Ok(recovery.clone()),
                 Ok(TrashRepository::home_only(
                     repo.storage_path().to_path_buf(),
                 )),
-                operation,
+                ProjectOperation::Open { id, restore },
             )
         };
-        let mut state = Presentation::new(Localization::russian());
-        let completion = open(&mut state);
+        let completion = open(&mut state, Some(Box::new(saved)));
         let ProjectCompletion::Opened(Ok((project, workspace))) = &completion else {
             panic!("open failed");
         };
+        assert_eq!(workspace.root_health(first), Some(RootHealth::Pending));
+        assert_eq!(workspace.root_health(second), Some(RootHealth::Ready));
+        assert_eq!(workspace.root_health(third), Some(RootHealth::Ready));
+        assert_eq!(workspace.partial_roots(), 0);
         assert!(
             project
                 .roots()
                 .iter()
                 .all(|root| root.artifacts().is_none())
         );
-        assert_eq!(workspace.file_ids().len(), 1);
-        assert!(!a.join(".msstudio").exists());
+        assert!(workspace.pending_sources().contains(&draft));
+        assert_eq!(workspace.file_ids().len(), 2);
+        assert!(workspace.loaded_root_ids().contains(&second));
+        assert!(workspace.loaded_root_ids().contains(&third));
+        assert!(!workspace.loaded_root_ids().contains(&first));
+        let before = workspace.session_state().unwrap();
+        assert!(before.expanded.contains(&expanded) && before.expanded.contains(&nested));
+        assert_eq!(before.tree_scroll_by_root.get(&first), Some(&[0.0, 64.0]));
         state.complete_project(completion);
         let run = state.model().toolbar.server_run.unwrap();
         assert!(matches!(run.core, Err(Key::ToolbarRunInspecting)));
         assert!(!run.settings_available);
-        state.dispatch(Action::ActivatePanel(crate::presentation::PanelId::Plugins));
-        let waiting = state.model().plugins.unwrap();
-        assert!(matches!(waiting.notice, Some(Key::PluginsInspecting)));
-        assert!(waiting.rows.is_empty());
+        let active_id = state.model().editor.tabs[0].id;
+        assert_eq!(
+            &*state.model().editor.document.unwrap().document.text,
+            "value: active\n"
+        );
 
-        // Watcher initial arm is the first computation for active root.
+        // Единственная первичная проверка — выбранная сборка.
         let (_, watched) = state.sync_build_watch().unwrap();
-        assert_eq!(watched.binding.id(), first);
+        assert_eq!(watched.binding.id(), second);
         assert!(state.take_build_request().is_none());
         state.build_watch_event(WatchEvent {
             scope: watched,
@@ -1259,70 +1407,95 @@ mod tests {
             artifacts: true,
         });
         let request = state.take_build_request().unwrap();
-        assert_eq!(request.scope.binding.id(), first);
-        assert!(request.scan_tree && request.artifacts);
+        assert_eq!(request.scope.binding.id(), second);
+        assert!(request.artifacts);
         let result = repo.inspect_build_cancellable(
             &request.scope,
-            request.scan_tree,
+            request.tree_mode,
             request.artifacts,
             &request.cancel,
         );
         assert!(state.complete_build(request, result));
-        let next = state.take_build_request().unwrap();
-        assert_eq!(next.scope.binding.id(), second);
-        assert!(!next.scan_tree);
-        let result = repo.inspect_build_cancellable(
-            &next.scope,
-            next.scan_tree,
-            next.artifacts,
-            &next.cancel,
+        assert!(
+            state.take_build_request().is_none(),
+            "unused root stays pending"
         );
-        assert!(state.complete_build(next, result));
+
+        // Непустой глобальный поиск требует ещё не прочитанное дерево,
+        // без JAR и без объявления частичного индекса полным.
+        state.dispatch(Action::OpenSearch);
+        state.dispatch_search(SearchAction::SetTab(SearchTab::Files));
+        state.dispatch_search(SearchAction::EditQuery("needle".into()));
+        let search = state.search_model().unwrap();
+        assert!(matches!(search.empty, Key::SearchIndexing));
+        assert!(search.rows.is_empty());
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), first);
+        assert_eq!(request.tree_mode, TreeMode::Scan);
+        assert!(!request.artifacts);
+        let loaded = repo.inspect_build_cancellable(
+            &request.scope,
+            request.tree_mode,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(state.complete_build(request, loaded));
+        assert_eq!(state.search_model().unwrap().rows.len(), 1);
         assert!(state.take_build_request().is_none());
 
-        // Reopening, no panels visible: finite initial queue still works,
-        // and a different selected binding preempts an old in-flight job.
-        let completion = open(&mut state);
-        state.complete_project(completion);
-        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Plugins));
-        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
-        assert!(state.sync_build_watch().is_none());
-        let old = state.take_build_request().unwrap();
-        assert_eq!(old.scope.binding.id(), first);
-        action(&mut state, &repo, Action::SelectRoot(second));
-        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
-        assert!(state.sync_build_watch().is_none());
-        assert!(!state.build_request_current(&old));
-        let old_result = repo.inspect_build_cancellable(&old.scope, false, true, &old.cancel);
-        assert!(!state.complete_build(old, old_result));
-        let request = state.take_build_request().unwrap();
-        assert_eq!(request.scope.binding.id(), second);
-        assert!(!request.scan_tree);
-        request.cancel.store(true, Ordering::Relaxed);
-        let cancelled =
-            repo.inspect_build_cancellable(&request.scope, false, true, &request.cancel);
-        assert!(!state.complete_build(request, cancelled));
-        let retry = state.take_build_request().unwrap();
-        assert_eq!(retry.scope.binding.id(), second);
-        // Показ/скрытие панели не должно стирать известие об изменении
-        // JAR так, чтобы запоздавший снимок снова считался актуальным.
-        state.dispatch(Action::ActivatePanel(crate::presentation::PanelId::Project));
+        // Если во время индексации подписка накопила изменение активного
+        // дерева, новый текстовый поиск не должен принять прежний scope.
+        state.configure_search_wake(Ok(repo.clone()), || {});
+        state.dispatch_search(SearchAction::SetTab(SearchTab::Text));
+        fs::write(b.join("late-needle.yml"), "needle: new\n").unwrap();
         let (_, watched) = state.sync_build_watch().unwrap();
         state.build_watch_event(WatchEvent {
             scope: watched,
             available: true,
-            artifacts: true,
+            artifacts: false,
         });
-        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
-        assert!(state.sync_build_watch().is_none());
-        let stale = repo.inspect_build_cancellable(&retry.scope, false, true, &retry.cancel);
-        assert!(!state.complete_build(retry, stale));
-        let retry = state.take_build_request().unwrap();
-        let old_epoch_result =
-            repo.inspect_build_cancellable(&retry.scope, false, true, &retry.cancel);
-        let completion = open(&mut state);
+        let live = state.take_build_request().unwrap();
+        let result = repo.inspect_build_cancellable(
+            &live.scope,
+            live.tree_mode,
+            live.artifacts,
+            &live.cancel,
+        );
+        assert!(state.complete_build(live, result));
+        let start = std::time::Instant::now();
+        while !state.poll_search() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.search_model().unwrap().rows.len(), 2);
+        state.dispatch_search(SearchAction::Dismiss);
+        assert_eq!(state.model().editor.tabs[0].id, active_id);
+
+        // Пересоздание рабочего пространства сбрасывает поколение и
+        // оставляет невыбранный корень отложенным.
+        let completion = open(&mut state, None);
         state.complete_project(completion);
-        assert!(!state.complete_build(retry, old_epoch_result));
+        state.dispatch(Action::SelectRoot(second));
+        assert!(state.sync_build_watch().is_none());
+        assert!(state.model().project.unwrap().loading);
+        assert!(
+            state
+                .import_target(state.model().editor.epoch, second, None)
+                .is_none()
+        );
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), second);
+        assert!(!request.artifacts);
+        state.dispatch(Action::SelectRoot(first));
+        state.sync_build_watch();
+        assert!(!state.build_request_current(&request));
+        let result = repo.inspect_build_cancellable(
+            &request.scope,
+            request.tree_mode,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(!state.complete_build(request, result));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1941,7 +2114,7 @@ mod tests {
         let result = repo
             .inspect_build_cancellable(
                 &scope,
-                false,
+                msstudio::projects::BuildTreeInspection::Skip,
                 true,
                 &std::sync::atomic::AtomicBool::new(false),
             )

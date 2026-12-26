@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NameTask {
+    pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
     pub request: NameRequest,
 }
@@ -155,6 +156,7 @@ impl Presentation {
 
     fn start_name(&mut self, request: NameRequest) -> Effect {
         let task = NameTask {
+            loaded_roots: self.workspace.loaded_root_ids(),
             epoch: self.workspace.epoch(),
             request,
         };

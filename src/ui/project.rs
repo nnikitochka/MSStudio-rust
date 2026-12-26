@@ -316,6 +316,19 @@ impl Studio {
         header_divider(ui, header.intersect(rect), self.palette);
         // Insets относятся к самому дереву, а не к острову или viewport.
         let body = rect.with_min_y(header.bottom());
+        if panel.loading {
+            drag::cancel(ui.ctx());
+            text(
+                &ui.painter().with_clip_rect(body),
+                body.center(),
+                Align2::CENTER_CENTER,
+                self.localization.text(Key::ProjectTreeLoading),
+                metrics::BODY_SIZE,
+                self.palette.muted,
+            );
+            return;
+        }
+
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
         if let Some((path, controls)) = &panel.repair {

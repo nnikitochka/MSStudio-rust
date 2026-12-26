@@ -470,7 +470,7 @@ impl Presentation {
             || self
                 .workspace
                 .root_health(root)
-                .is_none_or(|health| health.unavailable())
+                .is_none_or(|health| !health.indexed())
             || self.search.is_some()
             || self.switcher.is_some()
             || self.show_menu
@@ -499,7 +499,7 @@ impl Presentation {
             && self
                 .workspace
                 .root_health(target.root)
-                .is_some_and(|health| !health.unavailable())
+                .is_some_and(|health| health.indexed())
             && self
                 .projects
                 .active_project()
@@ -785,6 +785,10 @@ impl Presentation {
         };
         if changed || shown {
             self.session_changed();
+        }
+        if self.workspace.root_health(root) == Some(crate::workspace::RootHealth::Pending) {
+            // Следующий конечный запрос ленивого дерева уже имеет приоритет.
+            return Effect::Changed;
         }
         if self
             .workspace

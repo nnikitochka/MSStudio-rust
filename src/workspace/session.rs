@@ -39,7 +39,9 @@ impl Workspace {
     }
 
     pub(crate) fn set_tree_scroll(&mut self, root: ServerRootId, x: u32, y: u32) -> bool {
-        if self.active_root != Some(root) {
+        if self.active_root != Some(root)
+            || self.root_health(root) == Some(super::RootHealth::Pending)
+        {
             return false;
         }
         self.restore_tree_scroll = None;
@@ -107,8 +109,9 @@ impl Workspace {
         let expanded = self
             .expanded
             .iter()
-            .filter_map(|id| {
-                let path = self.folders.get(id)?;
+            .filter_map(|id| self.folders.get(id))
+            .chain(self.pending_expanded.iter())
+            .filter_map(|path| {
                 let cost = session_path_cost(path);
                 if cost > budget {
                     return None;
@@ -238,6 +241,11 @@ impl Workspace {
             .filter(|path| current.contains(&path.root_id()))
             .collect();
         self.expanded.clear();
+        self.pending_expanded = wanted
+            .iter()
+            .filter(|path| self.root_health(path.root_id()) == Some(super::RootHealth::Pending))
+            .map(|path| (**path).clone())
+            .collect();
         for (&folder, path) in &self.folders {
             if wanted.contains(path) {
                 self.expanded.insert(folder);

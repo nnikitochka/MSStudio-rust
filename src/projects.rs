@@ -213,8 +213,16 @@ impl ServerRoot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildTreeInspection {
+    Skip,
+    Scan,
+    /// Общий бюджет узлов исчерпан: проверяем доступность, не строим дерево.
+    Probe,
+}
+
 pub struct BuildSnapshot {
-    pub tree: Option<Result<ProjectTree, ProjectError>>,
+    pub tree: Option<Result<Option<ProjectTree>, ProjectError>>,
     pub artifacts: Option<BuildArtifacts>,
 }
 

@@ -560,6 +560,8 @@ pub(crate) enum TabGroup {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RootHealth {
+    /// Привязка доступна, полное дерево ещё не запрошено.
+    Pending,
     Ready,
     Partial,
     Missing,
@@ -567,6 +569,14 @@ pub(crate) enum RootHealth {
 }
 
 impl RootHealth {
+    pub(crate) fn indexed(self) -> bool {
+        matches!(self, Self::Ready | Self::Partial)
+    }
+
+    pub(crate) fn incomplete(self) -> bool {
+        matches!(self, Self::Partial | Self::Missing | Self::Inaccessible)
+    }
+
     pub(crate) fn unavailable(self) -> bool {
         matches!(self, Self::Missing | Self::Inaccessible)
     }
@@ -608,6 +618,7 @@ pub(crate) struct Workspace {
     // Порядок обращения к файлам, а не физический порядок вкладок.
     recent_files: Vec<FileId>,
     expanded: BTreeSet<FolderId>,
+    pending_expanded: BTreeSet<ProjectFileId>,
     selected_node: Option<TreeId>,
     carets: HashMap<FileId, (usize, usize)>,
     tree_scroll_by_root: BTreeMap<ServerRootId, [u32; 2]>,
@@ -630,6 +641,22 @@ impl Workspace {
 
     pub(crate) fn partial_roots(&self) -> usize {
         self.partial_roots
+    }
+
+    pub(crate) fn has_pending_roots(&self) -> bool {
+        self.server_trees
+            .iter()
+            .any(|tree| tree.health == RootHealth::Pending)
+    }
+
+    /// После файловой мутации обновляем только уже существующие деревья.
+    /// Правила проверки физических алиасов от наличия снимка не зависят.
+    pub(crate) fn loaded_root_ids(&self) -> Vec<ServerRootId> {
+        self.server_trees
+            .iter()
+            .filter(|tree| tree.health != RootHealth::Pending)
+            .map(|tree| tree.id)
+            .collect()
     }
 
     pub(crate) fn project_id(&self) -> Option<ProjectId> {

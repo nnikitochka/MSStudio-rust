@@ -345,6 +345,7 @@ keys! {
     ProjectImportDropBusy => "projects.import.error.drop_busy",
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ProjectImportWaylandUnavailable => "projects.import.error.wayland",
+    ProjectTreeLoading => "projects.scan.loading",
     ProjectPartialScan => "projects.scan.partial",
     BuildWatchUnavailable => "project.panel.watch_unavailable",
     ProjectAbsolutePath => "projects.error.absolute_path",
@@ -519,6 +520,9 @@ keys! {
     SearchTextIncompleteRoots => "workspace.search.text.summary.incomplete_roots",
     SearchTextLimit => "workspace.search.text.summary.limit",
     SearchInput => "workspace.search.input.placeholder",
+    SearchIndexing => "workspace.search.indexing",
+    SearchIndexPartial => "workspace.search.index_partial",
+    SearchIndexPartialEmpty => "workspace.search.index_partial_empty",
     SearchNoResults => "workspace.search.results.empty",
     SearchRecentFiles => "workspace.search.results.recent_files",
     SearchFooter => "workspace.search.footer.shortcuts",

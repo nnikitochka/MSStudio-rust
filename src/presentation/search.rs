@@ -126,6 +126,8 @@ pub(super) struct SearchSession {
     rows: Vec<SearchEntry>,
     selected: usize,
     selection_revision: usize,
+    waiting_index: bool,
+    partial_index: bool,
 }
 
 impl SearchSession {
@@ -153,6 +155,8 @@ impl SearchSession {
             rows: Vec::new(),
             selected: 0,
             selection_revision: 0,
+            waiting_index: false,
+            partial_index: false,
         };
         session.filter(&state.workspace);
         session
@@ -174,12 +178,22 @@ impl SearchSession {
             } else {
                 Key::SearchInput
             },
-            empty: if self.tab == SearchTab::Text {
+            empty: if self.waiting_index {
+                Key::SearchIndexing
+            } else if self.tab == SearchTab::Text {
                 self.text.empty()
+            } else if self.partial_index {
+                Key::SearchIndexPartialEmpty
             } else {
                 Key::SearchNoResults
             },
-            footer: Key::SearchFooter,
+            footer: if self.waiting_index {
+                Key::SearchIndexing
+            } else if self.partial_index && self.tab != SearchTab::Text {
+                Key::SearchIndexPartial
+            } else {
+                Key::SearchFooter
+            },
             content_summary: if self.tab == SearchTab::Text {
                 self.text.summary()
             } else {
@@ -270,7 +284,38 @@ impl SearchSession {
         self.selection_revision = self.selection_revision.wrapping_add(1);
     }
 
+    pub(super) fn needs_index(&self) -> bool {
+        self.waiting_index
+    }
+
+    pub(super) fn index_ready(&mut self, workspace: &Workspace) -> bool {
+        if !self.waiting_index || workspace.has_pending_roots() {
+            return false;
+        }
+        self.text.reset_scope();
+        self.filter(workspace);
+        true
+    }
+
+    pub(super) fn tree_changed(&mut self, workspace: &Workspace) -> bool {
+        if self.query.trim().is_empty() || self.tab == SearchTab::Actions {
+            return false;
+        }
+        let selected = self.selected();
+        self.text.reset_scope();
+        self.filter(workspace);
+        if let Some(action) = selected
+            && let Some(index) = self.rows.iter().position(|row| row.action == action)
+        {
+            self.selected = index;
+        }
+        true
+    }
+
     fn filter(&mut self, workspace: &Workspace) {
+        let file_query = self.tab != SearchTab::Actions && !self.query.trim().is_empty();
+        self.waiting_index = file_query && workspace.has_pending_roots();
+        self.partial_index = file_query && workspace.partial_roots() != 0;
         if self.tab == SearchTab::Text {
             self.replace_rows(Vec::new());
             return;
@@ -287,7 +332,7 @@ impl SearchSession {
                 ranked[rank].push(entry);
             }
         };
-        if self.tab != SearchTab::Actions {
+        if self.tab != SearchTab::Actions && !self.waiting_index {
             // Недавние файлы первыми, затем всё дерево, включая свёрнутые папки.
             let recent = workspace.recent_files();
             for entry in recent

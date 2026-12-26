@@ -16,6 +16,7 @@ pub(crate) struct CopyTask {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PasteTask {
+    pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
     pub request: PasteRequest,
 }
@@ -48,7 +49,7 @@ impl Presentation {
             && self.workspace.active_root().is_some_and(|root| {
                 self.workspace
                     .root_health(root)
-                    .is_some_and(|h| !h.unavailable())
+                    .is_some_and(|h| h.indexed())
             })
     }
     pub(crate) fn file_keyboard_focus(&self) -> bool {
@@ -85,7 +86,7 @@ impl Presentation {
                     && self
                         .workspace
                         .root_health(root.id())
-                        .is_some_and(|health| !health.unavailable())
+                        .is_some_and(|health| health.indexed())
             })
     }
 
@@ -97,7 +98,7 @@ impl Presentation {
         if self
             .workspace
             .root_health(root)
-            .is_none_or(|health| health.unavailable())
+            .is_none_or(|health| !health.indexed())
         {
             return None;
         }
@@ -191,6 +192,7 @@ impl Presentation {
             alias_candidates,
         };
         let task = Box::new(PasteTask {
+            loaded_roots: self.workspace.loaded_root_ids(),
             epoch: self.workspace.epoch(),
             request,
         });

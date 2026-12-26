@@ -442,6 +442,30 @@ impl Presentation {
         closed
     }
 
+    pub(super) fn complete_search_index(&mut self) {
+        if let Some(search) = &mut self.search
+            && search.index_ready(&self.workspace)
+        {
+            search.restart_content(
+                &mut self.search_worker,
+                self.projects.active_project(),
+                &self.workspace,
+            );
+        }
+    }
+
+    pub(super) fn search_tree_changed(&mut self) {
+        if let Some(search) = &mut self.search
+            && search.tree_changed(&self.workspace)
+        {
+            search.restart_content(
+                &mut self.search_worker,
+                self.projects.active_project(),
+                &self.workspace,
+            );
+        }
+    }
+
     pub(crate) fn dispatch_search(&mut self, action: SearchAction) -> Effect {
         let Some(search) = &mut self.search else {
             return Effect::None;

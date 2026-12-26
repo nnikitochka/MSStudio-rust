@@ -132,6 +132,11 @@ impl Presentation {
         let Some(root) = root else {
             return model;
         };
+        if self.workspace.root_health(root) == Some(crate::workspace::RootHealth::Pending) {
+            model.notice = Some(Key::ProjectTreeLoading);
+            return model;
+        }
+
         let artifacts = self
             .projects
             .active_project()

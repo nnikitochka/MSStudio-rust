@@ -369,6 +369,7 @@ impl ProjectRow {
 }
 
 pub(crate) struct ProjectModel {
+    pub loading: bool,
     pub root: Option<ServerRootId>,
     pub root_revision: u64,
     pub repair: Option<(String, RootControls)>,
@@ -739,6 +740,10 @@ impl WorkbenchModel {
                     &mut rows,
                 );
                 ProjectModel {
+                    loading: state.workspace.active_root().is_some_and(|root| {
+                        state.workspace.root_health(root)
+                            == Some(crate::workspace::RootHealth::Pending)
+                    }),
                     root: state.workspace.active_root(),
                     root_revision: state
                         .workspace

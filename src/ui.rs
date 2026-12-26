@@ -568,7 +568,7 @@ impl Studio {
             context.request_repaint();
         }
         self.project_io
-            .cancel_stale_build(|request| self.presentation.build_request_current(request));
+            .cancel_stale_build(|request| self.presentation.build_request_should_continue(request));
         if self.presentation.build_refresh_allowed() {
             if let Some((request, result)) = self.project_io.take_build_completed()
                 && self.presentation.complete_build(request, result)
