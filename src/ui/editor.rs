@@ -1081,7 +1081,7 @@ impl Studio {
                 ),
             );
             surface.exclude_primary_scrollbar(&output);
-            let input = surface.finish(ui, &palette.editor);
+            let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
         })
     }

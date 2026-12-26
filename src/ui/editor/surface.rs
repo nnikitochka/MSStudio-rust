@@ -1319,17 +1319,27 @@ impl<'a> Surface<'a> {
         });
     }
 
+    fn claim_focus(&self, ui: &Ui, actions: &mut Vec<Action>) {
+        ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+        if !self.state.logical_focus {
+            // Подтверждённое попадание в редактор меняет владельца ввода,
+            // даже если клик оставил прежнюю каретку и буфер не изменился.
+            actions.push(Action::FocusEditor);
+        }
+    }
+
     pub(super) fn finish(
         mut self,
         ui: &Ui,
         palette: &EditorPalette,
+        actions: &mut Vec<Action>,
     ) -> Option<Result<EditorBatch, Label>> {
         if let Some((at, expected)) = self.task_toggle {
             self.state.task_press = None;
             self.state.gesture.cancel();
             self.state.editing_focus = true;
             self.state.owned_last_frame = true;
-            ui.memory_mut(|m| m.request_focus(self.state.owner));
+            self.claim_focus(ui, actions);
             self.state.text_drag = None;
             self.state.vertical_goal = None;
             self.state.skip_reveal = true;
@@ -1723,7 +1733,7 @@ impl<'a> Surface<'a> {
             ui.ctx().request_repaint();
         }
         if focused {
-            ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+            self.claim_focus(ui, actions);
             if self.projecting {
                 if self.active.editable
                     && let Some(rect) = self.projection_cursor
@@ -2053,7 +2063,7 @@ mod tests {
                             caret: Rect::from_min_size(hit.pos, vec2(0., 20.)),
                         });
                     }
-                    batch = surface.finish(child, &ISLAND_DARK.editor);
+                    batch = surface.finish(child, &ISLAND_DARK.editor, &mut Vec::new());
                 });
             },
         )
@@ -2108,7 +2118,11 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
                 let surface = Surface::new(ui, &document, owner, rect, rect, true, false).unwrap();
                 assert!(surface.state.vertical_goal.is_some());
-                assert!(surface.finish(ui, &ISLAND_DARK.editor).is_none());
+                assert!(
+                    surface
+                        .finish(ui, &ISLAND_DARK.editor, &mut Vec::new())
+                        .is_none()
+                );
             },
         )
         .drop_without_applying_deltas();
@@ -3428,7 +3442,7 @@ mod tests {
                         let mut surface =
                             Surface::new(ui, &doc, owner, document, viewport, true, false).unwrap();
                         surface.collect_eof_press(ui, tail);
-                        result = surface.finish(ui, &ISLAND_DARK.editor);
+                        result = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
                     },
                 )
                 .drop_without_applying_deltas();

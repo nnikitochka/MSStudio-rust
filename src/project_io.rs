@@ -2686,6 +2686,67 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn clicking_unchanged_caret_reclaims_focus_from_visible_terminal() {
+        use crate::presentation::PanelId;
+        use eframe::egui::{Event, Modifiers, PointerButton, pos2};
+
+        let mut f = EditingFixture::for_file("config.yml", "value: old\n");
+        let active = f.state.model().editor.document.unwrap();
+        assert_eq!(active.editor_buffer.unwrap().primary.head, 0);
+        assert!(active.editable);
+        f.state.dispatch(Action::ActivatePanel(PanelId::Terminal));
+        assert!(f.state.terminal_focus());
+
+        enum Frame {
+            Idle,
+            Type(&'static str),
+            AtCaret(Option<bool>),
+        }
+        use Frame::{AtCaret, Idle, Type};
+        let (state, output) = crate::ui::workbench_resolved_frames_for_test(
+            f.state,
+            [
+                Idle,
+                Type("not for the editor"),
+                AtCaret(None),
+                AtCaret(Some(true)),
+                AtCaret(Some(false)),
+                Idle,
+                Type("# "),
+            ],
+            |context, owner, frame| match frame {
+                Idle => vec![],
+                Type(text) => vec![Event::Text(text.into())],
+                AtCaret(pressed) => {
+                    let number = context
+                        .read_response(owner.unwrap().with(("preview-line-number", 0_usize)))
+                        .unwrap()
+                        .rect;
+                    // Начало первой текстовой строки, не поле номера и не
+                    // фон панели. Клик не должен менять координату каретки.
+                    let pos = pos2(number.right() + 3., number.center().y);
+                    vec![match pressed {
+                        Some(pressed) => Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                        None => Event::PointerMoved(pos),
+                    }]
+                }
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(state.terminal_visible());
+        assert!(state.model().editor.active);
+        let active = state.model().editor.document.unwrap();
+        assert_eq!(active.document.text.as_ref(), "# value: old\n");
+        assert_eq!(active.editor_buffer.unwrap().primary.head, 2);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn editor_keyboard_edits_are_shaped_in_the_input_frame_once() {
         use eframe::egui::{Event, Key, Modifiers, Shape};
 
