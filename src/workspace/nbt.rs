@@ -35,8 +35,9 @@ pub(crate) enum NbtState {
 }
 
 impl NbtState {
-    pub(crate) fn from_snapshot(source: NbtSnapshot) -> Self {
-        if cfg!(target_os = "linux")
+    pub(crate) fn from_snapshot(source: NbtSnapshot, recovery_verified: bool) -> Self {
+        if recovery_verified
+            && cfg!(target_os = "linux")
             && let Ok(projected) = source.document().project_json()
         {
             let view = PreviewText::for_path(projected.text, nbt_json_path());
@@ -171,6 +172,7 @@ pub(crate) fn nbt_json_notice(error: NbtJsonError) -> Key {
     match error {
         NbtJsonError::MissingType(_) => Key::NbtMissingType,
         NbtJsonError::Limit => Key::EditorDocumentLimit,
+        NbtJsonError::Unsupported(_) | NbtJsonError::Codec(_) => Key::NbtSaveUnsupported,
         _ => Key::NbtInvalidJson,
     }
 }
@@ -389,8 +391,8 @@ impl Workspace {
             NbtOutcome::Failed(notice) if job.save => {
                 // Если быстрое Ctrl+S опередило анализ, всё равно нужны
                 // варианты типов. Саму запись никогда не повторяем.
-                edit.due =
-                    (notice == Key::NbtMissingType && edit.analysis.is_none()).then(Instant::now);
+                edit.due = (matches!(notice, Key::NbtMissingType) && edit.analysis.is_none())
+                    .then(Instant::now);
                 edit.notice = Some(notice);
             }
             NbtOutcome::Failed(notice) if !edit.saving => edit.notice = Some(notice),

@@ -72,6 +72,7 @@ keys! {
     NbtInvalidJson => "nbt.invalid_json",
     NbtMissingType => "nbt.missing_type",
     NbtSaveConflict => "nbt.save_conflict",
+    NbtRecoveryBlocked => "nbt.recovery_blocked",
     NbtSaveFailed => "nbt.save_failed",
     NbtSaveUnsupported => "nbt.save_unsupported",
     NbtDirtyTitle => "nbt.dirty_title",

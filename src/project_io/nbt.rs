@@ -1,5 +1,5 @@
 //! Файловая часть сеанса NBT: проверка проекции и запись подтверждённого снимка.
-use msstudio::projects::{ProjectError, ProjectRepository};
+use msstudio::projects::{ProjectError, ProjectRepository, RecoveryRepository};
 
 use crate::{
     localization::Key,
@@ -8,6 +8,7 @@ use crate::{
 
 pub(super) fn execute(
     repository: Result<ProjectRepository, ProjectError>,
+    recovery: Result<RecoveryRepository, ProjectError>,
     job: NbtJob,
 ) -> NbtOutcome {
     let text = job.text.text();
@@ -23,6 +24,17 @@ pub(super) fn execute(
         // Читаем актуальную привязку корня внутри той же операции репозитория.
         match repository.and_then(|repo| {
             repo.with_project(&job.source.project(), |project| {
+                // Проверяем журнал непосредственно перед записью. Прежний
+                // текстовый черновик нельзя скрыть, перезаписать или удалять.
+                project.check_binding(job.source.binding())?;
+                if recovery
+                    .map_err(|_| ProjectError::RecoveryConflict)?
+                    .draft_lengths(project, job.source.source())
+                    .map_err(|_| ProjectError::RecoveryConflict)?
+                    .is_some()
+                {
+                    return Err(ProjectError::RecoveryConflict);
+                }
                 project.save_nbt(&job.source, prepared)
             })
         }) {
@@ -33,6 +45,7 @@ pub(super) fn execute(
                 | ProjectError::RootNotFound
                 | ProjectError::ProjectNotFound,
             ) => NbtOutcome::Failed(Key::NbtSaveConflict),
+            Err(ProjectError::RecoveryConflict) => NbtOutcome::Failed(Key::NbtRecoveryBlocked),
             Err(ProjectError::SaveUnsupported) => NbtOutcome::Failed(Key::NbtSaveUnsupported),
             Err(_) => NbtOutcome::Failed(Key::NbtSaveFailed),
         }
