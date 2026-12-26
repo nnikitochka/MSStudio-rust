@@ -59,14 +59,14 @@ pub(crate) struct ExternalOpenRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExternalOpenOutcome {
-    Opened,
-    #[cfg(target_os = "linux")]
-    OpenedParent,
+    RequestDispatched,
+    RevealRequested,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExternalOpenError {
     FileUnavailable,
+    PathUnsupported,
     HandlerUnavailable,
     HandlerFailed,
 }
@@ -674,10 +674,10 @@ impl Presentation {
             return;
         }
         let notice = match result {
-            Ok(ExternalOpenOutcome::Opened) => return,
-            #[cfg(target_os = "linux")]
-            Ok(ExternalOpenOutcome::OpenedParent) => Key::ProjectExternalOpenedParent,
+            Ok(ExternalOpenOutcome::RequestDispatched) => return,
+            Ok(ExternalOpenOutcome::RevealRequested) => Key::ProjectExternalRevealRequested,
             Err(ExternalOpenError::FileUnavailable) => Key::ProjectExternalFileUnavailable,
+            Err(ExternalOpenError::PathUnsupported) => Key::ProjectExternalPathUnsupported,
             Err(ExternalOpenError::HandlerUnavailable) => Key::ProjectExternalHandlerUnavailable,
             Err(ExternalOpenError::HandlerFailed) => Key::ProjectExternalHandlerFailed,
         };

@@ -1265,7 +1265,7 @@ mod tests {
                     assert_eq!(resolve()?, expected.canonicalize().unwrap());
                     assert_eq!(actual, target);
                     match target {
-                        ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::OpenedParent),
+                        ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::RevealRequested),
                         ExternalOpenTarget::AssociatedApplication => {
                             Err(ExternalOpenError::HandlerFailed)
                         }
@@ -1275,7 +1275,7 @@ mod tests {
                 match target {
                     ExternalOpenTarget::FileManager => assert!(matches!(
                         state.project_status(),
-                        Some((Key::ProjectExternalOpenedParent, true))
+                        Some((Key::ProjectExternalRevealRequested, true))
                     )),
                     ExternalOpenTarget::AssociatedApplication => assert!(matches!(
                         state.project_status(),
@@ -1360,7 +1360,7 @@ mod tests {
         };
         let result = execute_external_open(Ok(repo.clone()), request, |resolve, _| {
             assert_eq!(resolve()?, expected.canonicalize().unwrap());
-            Ok(ExternalOpenOutcome::Opened)
+            Ok(ExternalOpenOutcome::RequestDispatched)
         });
         state.complete_external_open(result);
 
