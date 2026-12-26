@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use super::{
     Studio,
-    icons::{Icon, glyph},
+    icons::Icon,
     scroll::{IslandScrollArea, panel_bottom_margin},
     widgets::{IconButton, color, control_action, header_divider, section, text, toolbar_cell},
 };
