@@ -28,9 +28,9 @@ impl Studio {
             Fields::Preserve,
             |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
-                ui.spacing_mut().item_spacing.y = 8.;
+                modal_action::dialog_style(ui);
                 let t = self.localization;
-                ui.heading(t.text(Key::LargeTextTitle));
+                modal_action::title(ui, t.text(Key::LargeTextTitle));
                 ui.label(&model.path);
                 ui.weak(size_label(t, model.size));
                 if let Some(limit) = model.full_limit {
@@ -42,11 +42,11 @@ impl Studio {
                 } else {
                     ui.label(t.text(Key::LargeTextConfirm));
                 }
-                ui.horizontal(|ui| {
-                    if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                modal_action::footer(ui, |ui| {
+                    if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true) {
                         action = Some(model.cancel);
                     }
-                    if primary.button(
+                    if primary.footer_button(
                         ui,
                         t.text(if model.full_limit.is_some() {
                             Key::LargeTextFull

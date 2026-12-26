@@ -89,10 +89,12 @@ fn main() -> eframe::Result {
         Box::new(|context| {
             #[cfg(windows)]
             if let Some(window) = context.winit_window() {
-                use egui_winit::winit::platform::windows::WindowExtWindows;
+                use egui_winit::winit::platform::windows::{CornerPreference, WindowExtWindows};
                 // Тень окна без рамки сдвигает клиентскую область winit на 1 px.
                 // DXGI растягивает кадр по вертикали, размывая текст и линии.
                 window.set_undecorated_shadow(false);
+                // Native DWM rounding, with the system deciding when it is appropriate.
+                window.set_corner_preference(CornerPreference::Round);
             }
             #[cfg(target_os = "linux")]
             graphics.mark_app_started();

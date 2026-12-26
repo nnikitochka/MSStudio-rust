@@ -747,6 +747,23 @@ impl Studio {
             self.project_status(ui, (Key::SessionLoading, false), &mut Vec::new());
             return;
         }
+        // Zoom is a global appearance action, including while Settings is
+        // open. Don't steal shell shortcuts or a captured drag/popup.
+        if !self.presentation.terminal_focus()
+            && !project::drag::captured(ui.ctx())
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            && let Some(scale) =
+                settings::take_interface_scale(ui.ctx(), self.presentation.appearance().scale)
+        {
+            let effect = self.presentation.change_interface_scale(scale);
+            self.apply_effect(ui.ctx(), effect);
+        }
+        // egui commits zoom at the next pass. Reconcile only an actual
+        // mismatch while painting, never poll or persist a second zoom value.
+        let appearance = self.presentation.appearance();
+        if ui.ctx().zoom_factor() != f32::from(appearance.scale.percent()) / 100. {
+            widgets::apply_appearance(ui.ctx(), appearance);
+        }
         if self.presentation.poll_search() {
             ui.ctx().request_repaint();
         }
@@ -1655,6 +1672,102 @@ mod tests {
     fn press(context: &Context, studio: &mut Studio, key_value: KeyboardKey, modifiers: Modifiers) {
         key(context, studio, key_value, modifiers);
         flush(context, studio);
+    }
+
+    #[test]
+    fn interface_zoom_keys_update_settings_session_and_egui_together() {
+        use crate::presentation::SettingsAction;
+        use eframe::egui::os::OperatingSystem;
+        use msstudio::appearance::{AppearanceScale, MonoFont};
+        for os in [
+            OperatingSystem::Windows,
+            OperatingSystem::Nix,
+            OperatingSystem::Mac,
+        ] {
+            let context = Context::default();
+            context.set_os(os);
+            let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            let primary = if os == OperatingSystem::Mac {
+                Modifiers::MAC_CMD | Modifiers::COMMAND
+            } else {
+                Modifiers::CTRL | Modifiers::COMMAND
+            };
+            let check = |studio: &Studio, scale: AppearanceScale| {
+                assert_eq!(studio.presentation.appearance().scale, scale);
+                assert!((context.zoom_factor() - f32::from(scale.percent()) / 100.).abs() < 0.001);
+                if let Some(model) = studio.presentation.settings_model() {
+                    assert_eq!(model.draft.scale, scale);
+                }
+            };
+            flush(&context, &mut studio);
+            assert!(!context.options(|options| options.zoom_with_keyboard));
+            press(&context, &mut studio, KeyboardKey::Equals, primary);
+            check(&studio, AppearanceScale::Percent110);
+            let effect = studio.presentation.dispatch(Action::OpenSettings);
+            studio.apply_effect(&context, effect);
+            flush(&context, &mut studio);
+            check(&studio, AppearanceScale::Percent110);
+            let effect = studio
+                .presentation
+                .dispatch_settings(SettingsAction::MonoFont(MonoFont::Hack));
+            studio.apply_effect(&context, effect);
+            press(
+                &context,
+                &mut studio,
+                KeyboardKey::Plus,
+                primary | Modifiers::SHIFT,
+            );
+            check(&studio, AppearanceScale::Percent125);
+            assert!(studio.presentation.settings_model().unwrap().dirty);
+            assert_eq!(
+                studio
+                    .presentation
+                    .settings_model()
+                    .unwrap()
+                    .draft
+                    .mono_font,
+                MonoFont::Hack
+            );
+            assert_ne!(studio.presentation.appearance().mono_font, MonoFont::Hack);
+            // AltGr/Option or a non-primary key must not change GUI zoom.
+            press(
+                &context,
+                &mut studio,
+                KeyboardKey::Equals,
+                primary | Modifiers::ALT,
+            );
+            check(&studio, AppearanceScale::Percent125);
+            press(&context, &mut studio, KeyboardKey::Minus, primary);
+            check(&studio, AppearanceScale::Percent110);
+            let effect = studio
+                .presentation
+                .dispatch_settings(SettingsAction::Cancel);
+            studio.apply_effect(&context, effect);
+            flush(&context, &mut studio);
+            assert!(studio.presentation.settings_model().is_none());
+            check(&studio, AppearanceScale::Percent110);
+            studio.presentation.dispatch(Action::OpenSettings);
+            flush(&context, &mut studio);
+            check(&studio, AppearanceScale::Percent110);
+            assert!(!studio.presentation.settings_model().unwrap().dirty);
+            let snapshot = studio.presentation.session_snapshot(Default::default());
+            let json = serde_json::to_string(&snapshot).unwrap();
+            let mut restored = Presentation::new(Localization::russian());
+            restored.load_session(serde_json::from_str::<SessionState>(&json).unwrap());
+            assert_eq!(restored.appearance().scale, AppearanceScale::Percent110);
+            press(&context, &mut studio, KeyboardKey::Num0, primary);
+            check(&studio, AppearanceScale::Percent100);
+            press(&context, &mut studio, KeyboardKey::Minus, primary);
+            check(&studio, AppearanceScale::Percent90);
+            let revision = studio.presentation.session_revision();
+            press(&context, &mut studio, KeyboardKey::Minus, primary);
+            check(&studio, AppearanceScale::Percent90);
+            assert_eq!(studio.presentation.session_revision(), revision);
+            for _ in 0..5 {
+                press(&context, &mut studio, KeyboardKey::Equals, primary);
+            }
+            check(&studio, AppearanceScale::Percent150);
+        }
     }
 
     fn shift_key(key: KeyboardKey, pressed: bool) -> [Event; 2] {

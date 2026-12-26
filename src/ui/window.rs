@@ -12,6 +12,11 @@ use eframe::egui::{
     viewport::ResizeDirection,
 };
 
+fn title_button(right: f32, middle: f32) -> Rect {
+    let side = metrics::TITLE_BUTTON_SIZE;
+    Rect::from_min_size(pos2(right - side, middle - side * 0.5), vec2(side, side))
+}
+
 impl Studio {
     pub(super) fn window_controls(
         &self,
@@ -22,11 +27,10 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> f32 {
         let maximized = ui.input(|input| input.viewport().maximized == Some(true));
-        let side = metrics::TITLE_BUTTON_SIZE;
         let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
         for control in controls {
-            right -= side;
-            let rect = Rect::from_min_size(pos2(right, middle - side * 0.5), vec2(side, side));
+            let rect = title_button(right, middle);
+            right = rect.left();
             let icon =
                 if maximized && control.action == Action::Window(WindowAction::ToggleMaximize) {
                     Icon::Restore
@@ -49,7 +53,13 @@ impl Studio {
                 };
                 ui.painter().rect_filled(rect, 0, color(fill));
             }
-            glyph(ui.painter(), icon, rect.center(), 16., self.palette.icon);
+            glyph(
+                ui.painter(),
+                icon,
+                rect.center(),
+                metrics::TITLE_ICON_SIZE,
+                self.palette.icon,
+            );
             if response.on_hover_text(label).clicked() && control.enabled {
                 actions.push(control.action);
             }
@@ -70,10 +80,7 @@ impl Studio {
                     return None;
                 };
                 let right = rect.right() - index as f32 * metrics::TITLE_BUTTON_SIZE;
-                let bounds = Rect::from_min_size(
-                    pos2(right - metrics::TITLE_BUTTON_SIZE, rect.top()),
-                    vec2(metrics::TITLE_BUTTON_SIZE, metrics::TITLE_BUTTON_SIZE),
-                );
+                let bounds = title_button(right, rect.top() + metrics::HEADER_HEIGHT * 0.5);
                 (bounds.intersect(rect.shrink(inset)).contains(position)
                     && !(inset > 0. && resize_hit(rect, position).is_some()))
                 .then_some((bounds, action, control.icon))
@@ -95,7 +102,13 @@ impl Studio {
             } else {
                 icon
             };
-            glyph(ui.painter(), icon, bounds.center(), 16., self.palette.icon);
+            glyph(
+                ui.painter(),
+                icon,
+                bounds.center(),
+                metrics::TITLE_ICON_SIZE,
+                self.palette.icon,
+            );
         }
         if ctx.current_pass_index() != 0 {
             return;
@@ -412,6 +425,23 @@ mod tests {
 
     fn window() -> Rect {
         Rect::from_min_size(pos2(0., 0.), vec2(1180., 760.))
+    }
+
+    #[test]
+    fn caption_buttons_tile_the_header_from_the_right_edge() {
+        let rect = window();
+        let mut right = rect.right();
+        for offset in [20., 60., 100.] {
+            let button = title_button(right, rect.top() + metrics::HEADER_HEIGHT * 0.5);
+            assert_eq!(button.right(), right);
+            assert_eq!(
+                button.center(),
+                pos2(rect.right() - offset, rect.top() + 20.)
+            );
+            assert_eq!(button.top(), rect.top());
+            assert_eq!(button.height(), metrics::HEADER_HEIGHT);
+            right = button.left();
+        }
     }
 
     fn pointer(pos: Pos2, button: PointerButton, pressed: bool) -> Event {

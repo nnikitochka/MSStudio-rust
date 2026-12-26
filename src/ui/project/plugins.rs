@@ -151,14 +151,19 @@ impl Studio {
         header_divider(ui, header.intersect(rect), self.palette);
         let body = rect.with_min_y(header.bottom());
         if panel.rows.is_empty() {
-            text(
-                &ui.painter().with_clip_rect(body),
-                body.center(),
-                Align2::CENTER_CENTER,
+            let painter = ui.painter().with_clip_rect(body);
+            let galley = crate::ui::widgets::centered_galley(
+                &painter,
                 self.localization
                     .text(panel.notice.unwrap_or(Key::PluginsEmpty)),
                 metrics::BODY_SIZE,
                 self.palette.muted,
+                (body.width() - 16.).max(1.),
+            );
+            painter.galley(
+                body.center() - galley.rect.center().to_vec2(),
+                galley,
+                color(self.palette.muted),
             );
             return;
         }
