@@ -393,8 +393,13 @@ fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bo
     match event {
         Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
         Event::ModifiersChanged(mods) => !mods.alt,
-        Event::Key { key, modifiers, .. } => {
-            let command = key_command(*key, *modifiers, os);
+        Event::Key {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        } => {
+            let command = key_command(*key, *physical_key, *modifiers, os);
             !modifiers.alt
                 && !matches!(command, Some(EditorInput::ScrollRows(_)))
                 && (command.is_some()
@@ -2277,10 +2282,11 @@ fn keyboard_event(event: &mut Event, os: eframe::egui::os::OperatingSystem) -> O
         Event::Cut => Some(EditorInput::Cut),
         Event::Key {
             key,
+            physical_key,
             pressed: true,
             modifiers,
             ..
-        } => key_command(*key, *modifiers, os),
+        } => key_command(*key, *physical_key, *modifiers, os),
         _ => None,
     }
 }
@@ -2356,6 +2362,74 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
+        use crate::presentation::EditorOperation;
+        use eframe::egui::os::OperatingSystem;
+
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        let event = |logical, physical, modifiers, pressed, os| {
+            keyboard_event(
+                &mut Event::Key {
+                    key: logical,
+                    physical_key: physical,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                },
+                os,
+            )
+        };
+        for (os, primary) in [
+            (OperatingSystem::Nix, ctrl),
+            (OperatingSystem::Windows, ctrl),
+            (OperatingSystem::Mac, cmd),
+        ] {
+            for (logical, physical) in [
+                (Key::Slash, Some(Key::Slash)),
+                (Key::Slash, None),
+                (Key::Slash, Some(Key::Num7)),
+                (Key::Period, Some(Key::Slash)),
+                (Key::A, Some(Key::Slash)),
+            ] {
+                assert!(matches!(
+                    event(logical, physical, primary, true, os),
+                    Some(EditorInput::Operation(EditorOperation::ToggleComment))
+                ));
+                assert!(is_prepaint_event(
+                    &Event::Key {
+                        key: logical,
+                        physical_key: physical,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: primary,
+                    },
+                    os
+                ));
+            }
+            for (physical, mods, pressed) in [
+                (Some(Key::Period), primary, true),
+                (None, primary, true),
+                (Some(Key::Slash), Modifiers::NONE, true),
+                (Some(Key::Slash), primary | Modifiers::SHIFT, true),
+                (Some(Key::Slash), primary | Modifiers::ALT, true),
+                (Some(Key::Slash), primary, false),
+            ] {
+                assert!(event(Key::Period, physical, mods, pressed, os).is_none());
+            }
+        }
+        assert!(matches!(
+            event(Key::A, Some(Key::A), ctrl, true, OperatingSystem::Nix),
+            Some(EditorInput::SelectAll)
+        ));
+        let mut text = Event::Text(".".into());
+        assert!(matches!(
+            keyboard_event(&mut text, OperatingSystem::Nix),
+            Some(EditorInput::Type(value)) if value == "."
+        ));
     }
 
     fn route(
@@ -4096,6 +4170,7 @@ mod tests {
         assert!(
             key_command(
                 Key::W,
+                None,
                 Modifiers::CTRL | Modifiers::ALT,
                 eframe::egui::os::OperatingSystem::Nix
             )

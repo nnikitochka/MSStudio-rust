@@ -409,6 +409,31 @@ impl Presentation {
             ..Self::new(localization)
         }
     }
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn editable_demo(localization: Localization) -> Self {
+        let mut workspace = Workspace::editor_fixture();
+        let id = FileId::PluginDescriptor;
+        assert!(
+            workspace.insert_loaded(
+                id,
+                crate::workspace::LoadedDocument::new(
+                    "first: value
+second: value
+third: value
+"
+                    .into(),
+                    Ok(None),
+                    std::path::Path::new("fixture.yml"),
+                ),
+            )
+        );
+        assert!(workspace.can_edit(id));
+        Self {
+            workspace,
+            ..Self::new(localization)
+        }
+    }
+
     pub(crate) fn terminal_directory(&self) -> msstudio::terminal::Directory {
         use msstudio::terminal::Directory;
         let Some(root) = self.workspace.active_root() else {
