@@ -29,6 +29,7 @@ mod run_settings;
 mod save;
 mod scroll;
 mod search;
+mod selection_scroll;
 mod server_run;
 mod settings;
 mod switcher;

@@ -6,24 +6,7 @@ use eframe::egui::{Pos2, Rect};
 use msstudio::terminal::{Mode, Screen, TabId};
 use std::time::Duration;
 
-const CYCLE_DISTANCE: u32 = 20;
-const CYCLE_SECONDS: f64 = 0.1;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Pace {
-    cycles: u32,
-    lines: i32,
-}
-impl Pace {
-    fn outside(distance: i32) -> Self {
-        debug_assert_ne!(distance, 0);
-        let magnitude = distance.unsigned_abs();
-        Self {
-            cycles: CYCLE_DISTANCE / magnitude + 1,
-            lines: (1 + magnitude / CYCLE_DISTANCE) as i32 * distance.signum(),
-        }
-    }
-}
+use crate::ui::selection_scroll::{CYCLE_SECONDS, Pace};
 
 #[derive(Clone, Copy)]
 struct Timer {

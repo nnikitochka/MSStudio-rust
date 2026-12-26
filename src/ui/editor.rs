@@ -714,6 +714,7 @@ impl Studio {
                     line - 1,
                     &visual,
                     saved_offset.unwrap_or_default(),
+                    cell_width,
                 ));
             }
         }
@@ -1132,7 +1133,7 @@ impl Studio {
                     gutter.content().intersect(ui.clip_rect()),
                 ),
             );
-            surface.exclude_primary_scrollbar(&output);
+            surface.configure_scroll(ui, &output, cell_width);
             let input = surface.finish(ui, &palette.editor);
             surface::find_input::merge(active, search, input)
         })

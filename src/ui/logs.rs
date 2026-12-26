@@ -17,6 +17,7 @@ use crate::{
     theme::metrics,
 };
 
+mod selection;
 mod text;
 
 fn duration_label(
@@ -648,12 +649,19 @@ impl Studio {
                 visible: &page.visible,
                 styles: page.styles.as_ref(),
                 editor_active,
+                busy: model.busy,
                 seed: model.seed_query.as_deref(),
             },
+            actions,
         );
     }
 
-    pub(super) fn read_only_page(&self, child: &mut Ui, page: ReadOnlyPage<'_>) {
+    pub(super) fn read_only_page(
+        &self,
+        child: &mut Ui,
+        page: ReadOnlyPage<'_>,
+        actions: &mut Vec<Action>,
+    ) {
         let visible = page.visible;
         let body = child.available_rect_before_wrap();
         let (body, find) = find::render_log(
@@ -717,19 +725,21 @@ impl Studio {
         let reset_scroll =
             child.ctx().data(|d| d.get_temp::<(Id, u64)>(scroll_id)) != Some(page_id);
         child.ctx().data_mut(|d| d.insert_temp(scroll_id, page_id));
+        let margin = Margin {
+            top: 4,
+            bottom: scroll::editor_bottom_inset(child.available_height()),
+            left: 8,
+            right: 12,
+        };
         let mut area = ScrollArea::both()
             .id_salt("log-text")
             .min_scrolled_height(child.available_height().clamp(0., 64.))
             .auto_shrink([false, false])
-            .content_margin(Margin {
-                top: 4,
-                bottom: scroll::editor_bottom_inset(child.available_height()),
-                left: 8,
-                right: 12,
-            });
+            .content_margin(margin);
         if reset_scroll {
             area = area.vertical_scroll_offset(0.).horizontal_scroll_offset(0.);
         }
+        let jumped = find.jump.is_some();
         if let Some(range) = find.jump
             && visible.is_char_boundary(range.start)
         {
@@ -739,12 +749,8 @@ impl Studio {
                 .vertical_scroll_offset((point.y - child.available_height() / 3.).max(0.))
                 .horizontal_scroll_offset((point.x - child.available_width() / 3.).max(0.));
         }
-        area.show_island(&mut child, |ui| {
-            ui.add(
-                egui::Label::new(cached.galley)
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(true),
-            );
+        area.show_island_viewport(&mut child, |ui, viewport| {
+            selection::show(ui, viewport, margin, &page, cached.galley, jumped, actions);
         });
     }
 }
@@ -755,6 +761,7 @@ pub(super) struct ReadOnlyPage<'a> {
     pub visible: &'a std::sync::Arc<str>,
     pub styles: Option<&'a std::sync::Arc<[msstudio::text_colors::Span]>>,
     pub editor_active: bool,
+    pub busy: bool,
     pub seed: Option<&'a str>,
 }
 
@@ -770,6 +777,7 @@ struct PageGalley {
 }
 
 pub(super) fn clear_viewer_cache(ctx: &egui::Context) {
+    selection::clear(ctx);
     ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
 }
 
