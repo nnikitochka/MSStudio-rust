@@ -271,8 +271,9 @@ impl Studio {
             return None;
         }
         if let Some(nbt) = nbt_model {
-            header_divider(ui, header, self.palette);
-            self.nbt_view(ui, body, nbt, model.active, actions);
+            if !self.nbt_view(ui, body, nbt, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
             return None;
         }
         if let Some(deferred) = &model.deferred {
