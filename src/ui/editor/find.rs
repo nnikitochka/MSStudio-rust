@@ -189,6 +189,9 @@ pub(in crate::ui) fn takes_escape(
                     .is_some_and(|state| state.mode.is_some())
             });
     }
+    if let Some(nbt) = &editor.nbt {
+        return editor.active && super::nbt::takes_escape(context, nbt);
+    }
     let Some(document) = &editor.document else {
         return false;
     };

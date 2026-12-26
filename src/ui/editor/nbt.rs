@@ -1,170 +1,37 @@
-//! Дерево тегов NBT только для чтения; видимые строки не материализуют массивы.
+//! Виртуальный JSON-просмотр NBT с каноническими номерами и типами-инлеями.
+mod projection;
+mod text;
+
+use super::super::{
+    Studio,
+    scroll::{self, IslandScrollArea},
+    widgets::{color, section},
+};
+use super::{folding::Marker, gutter, viewport::Viewport};
+use crate::{
+    localization::Key,
+    presentation::{Action, EditorNbt},
+    theme::metrics,
+    workspace::FileId,
+};
+use eframe::egui::{
+    self, Align, Align2, Event, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui,
+    pos2, text::CCursor, vec2,
+};
+use msstudio::nbt::{NbtDocument, NodeId, TagKind};
+use projection::{ARRAY_PAGE, ArrayPage, Projection, Row, container, full_spans};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
 };
 
-use eframe::egui::{
-    self, Align, Align2, Event, FontId, Id, Layout, Rect, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, pos2, vec2,
-};
-use msstudio::nbt::{NbtDocument, NodeId, TagKind};
-
-use crate::{
-    localization::Key,
-    presentation::{Action, EditorNbt},
-    theme::{Palette, metrics},
-    workspace::FileId,
-};
-
-use super::super::{
-    Studio,
-    icons::{Icon, glyph},
-    scroll::{self, IslandScrollArea},
-    widgets::{color, section},
-};
-
-const ARRAY_PAGE: u32 = 128;
-const ROW_HEIGHT: f32 = metrics::TREE_ROW_HEIGHT;
-const PREVIEW_CHARS: usize = 180;
+const ROW_HEIGHT: f32 = metrics::EDITOR_LINE_HEIGHT;
 type Owner = (u64, FileId);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Row {
-    Tag(NodeId),
-    Element(NodeId, u32),
-    Pager(NodeId),
-}
-
-impl Row {
-    fn node(self) -> NodeId {
-        match self {
-            Self::Tag(id) | Self::Element(id, _) | Self::Pager(id) => id,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Column {
     Name,
     Value,
-}
-
-#[derive(Clone, Copy)]
-struct ArrayPage {
-    start: u32,
-    count: u32,
-    total: u32,
-}
-
-impl ArrayPage {
-    fn new(total: u32, requested: u32) -> Self {
-        let last = total.saturating_sub(1) / ARRAY_PAGE;
-        let start = requested.min(last) * ARRAY_PAGE;
-        Self {
-            start,
-            count: (total - start).min(ARRAY_PAGE),
-            total,
-        }
-    }
-    fn pager(self) -> bool {
-        self.total > ARRAY_PAGE
-    }
-    fn rows(self) -> usize {
-        self.count as usize + usize::from(self.pager())
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Block {
-    first: usize,
-    node: NodeId,
-    depth: u8,
-    array: Option<ArrayPage>,
-}
-
-/// Один блок на видимый тег. Строки элементов массива вычисляются по индексу,
-/// включая виртуальный переход между порциями; значения не копируются.
-#[derive(Default)]
-struct Projection {
-    blocks: Vec<Block>,
-    count: usize,
-}
-
-impl Projection {
-    fn build(doc: &NbtDocument, expanded: &HashSet<NodeId>, pages: &HashMap<NodeId, u32>) -> Self {
-        fn visit(
-            projection: &mut Projection,
-            doc: &NbtDocument,
-            expanded: &HashSet<NodeId>,
-            pages: &HashMap<NodeId, u32>,
-            id: NodeId,
-            depth: u8,
-        ) {
-            let Some(node) = doc.node(id) else { return };
-            let open = expanded.contains(&id);
-            let array = (open && node.kind.is_array())
-                .then(|| ArrayPage::new(node.child_count, pages.get(&id).copied().unwrap_or(0)));
-            projection.blocks.push(Block {
-                first: projection.count,
-                node: id,
-                depth,
-                array,
-            });
-            projection.count += 1 + array.map_or(0, ArrayPage::rows);
-            if open && matches!(node.kind, TagKind::Compound | TagKind::List) {
-                for child in doc.children(id) {
-                    visit(projection, doc, expanded, pages, child, depth + 1);
-                }
-            }
-        }
-        let mut projection = Self::default();
-        visit(&mut projection, doc, expanded, pages, doc.root(), 0);
-        projection
-    }
-
-    fn row(&self, index: usize) -> Option<(Row, u8)> {
-        if index >= self.count {
-            return None;
-        }
-        let block = self.blocks[self.blocks.partition_point(|b| b.first <= index) - 1];
-        let local = index - block.first;
-        if local == 0 {
-            return Some((Row::Tag(block.node), block.depth));
-        }
-        let page = block.array?;
-        let depth = block.depth + 1;
-        if page.pager() && local == 1 {
-            return Some((Row::Pager(block.node), depth));
-        }
-        Some((
-            Row::Element(
-                block.node,
-                page.start + (local - 1 - usize::from(page.pager())) as u32,
-            ),
-            depth,
-        ))
-    }
-
-    fn index(&self, row: Row) -> Option<usize> {
-        let block = &self.blocks[self
-            .blocks
-            .binary_search_by_key(&row.node(), |block| block.node)
-            .ok()?];
-        match row {
-            Row::Tag(_) => Some(block.first),
-            Row::Pager(_) => block
-                .array
-                .filter(|page| page.pager())
-                .map(|_| block.first + 1),
-            Row::Element(_, index) => {
-                let page = block.array?;
-                (index >= page.start && index < page.start + page.count).then(|| {
-                    block.first + 1 + usize::from(page.pager()) + (index - page.start) as usize
-                })
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -180,7 +47,11 @@ struct State {
     source: Weak<NbtDocument>,
     expanded: Arc<HashSet<NodeId>>,
     pages: Arc<HashMap<NodeId, u32>>,
+    spans: Arc<[u32]>,
     rows: Arc<Projection>,
+    max_width: f32,
+    width_scale: u32,
+    search_open: bool,
     selected: (Row, Column),
     query: String,
     search: Option<Search>,
@@ -195,13 +66,18 @@ impl State {
     fn new(model: &EditorNbt, doc: &Arc<NbtDocument>) -> Self {
         let expanded = HashSet::from([doc.root()]);
         let pages = HashMap::new();
-        let rows = Arc::new(Projection::build(doc, &expanded, &pages));
+        let spans: Arc<[u32]> = full_spans(doc).into();
+        let rows = Arc::new(Projection::build(doc, &spans, &expanded, &pages));
         Self {
             owner: (model.epoch, model.id),
             source: Arc::downgrade(doc),
             expanded: Arc::new(expanded),
             pages: Arc::new(pages),
+            spans,
             rows,
+            max_width: 0.,
+            width_scale: 0,
+            search_open: false,
             selected: (Row::Tag(doc.root()), Column::Name),
             query: String::new(),
             search: None,
@@ -218,7 +94,13 @@ impl State {
     }
 
     fn rebuild(&mut self, doc: &NbtDocument) {
-        self.rows = Arc::new(Projection::build(doc, &self.expanded, &self.pages));
+        self.rows = Arc::new(Projection::build(
+            doc,
+            &self.spans,
+            &self.expanded,
+            &self.pages,
+        ));
+        self.max_width = 0.;
         if self.rows.index(self.selected.0).is_none() {
             self.selected = (Row::Tag(doc.root()), Column::Name);
         }
@@ -250,7 +132,7 @@ impl State {
         Arc::make_mut(&mut self.pages).insert(id, page);
         self.selected = (Row::Tag(id), Column::Name);
         self.rebuild(doc);
-        self.reveal = Some(Row::Pager(id));
+        self.reveal = Some(Row::Element(id, page * ARRAY_PAGE));
     }
 
     fn choose(&mut self, doc: &NbtDocument, row: Row) {
@@ -275,22 +157,27 @@ impl State {
         let Some(index) = self.rows.index(row) else {
             return;
         };
+        let next_selectable = |rows: &Projection, index: usize, delta: isize| {
+            let mut next = index.saturating_add_signed(delta);
+            while next < rows.count && next != index {
+                if let Some(info) = rows.row(next)
+                    && info.row.selectable()
+                {
+                    return Some(info.row);
+                }
+                let moved = next.saturating_add_signed(delta);
+                if moved == next {
+                    break;
+                }
+                next = moved;
+            }
+            None
+        };
         match key {
             egui::Key::ArrowUp | egui::Key::ArrowDown => {
-                let direction = if key == egui::Key::ArrowUp { -1 } else { 1 };
-                let mut next = index.saturating_add_signed(direction);
-                while next < self.rows.count && next != index {
-                    if let Some((candidate, _)) = self.rows.row(next)
-                        && !matches!(candidate, Row::Pager(_))
-                    {
-                        self.choose(doc, candidate);
-                        break;
-                    }
-                    let moved = next.saturating_add_signed(direction);
-                    if moved == next {
-                        break;
-                    }
-                    next = moved;
+                let delta = if key == egui::Key::ArrowUp { -1 } else { 1 };
+                if let Some(next) = next_selectable(&self.rows, index, delta) {
+                    self.choose(doc, next);
                 }
             }
             egui::Key::ArrowLeft => {
@@ -303,21 +190,12 @@ impl State {
                     self.choose(doc, Row::Tag(parent));
                 }
             }
-            egui::Key::ArrowRight
-                if matches!(row, Row::Tag(_))
-                    && doc.node(id).is_some_and(|node| node.child_count > 0) =>
-            {
-                if !self.expanded.contains(&id) {
-                    self.toggle(doc, id);
-                } else {
-                    let next = index + 1;
-                    let candidate = self
-                        .rows
-                        .row(next)
-                        .filter(|(row, _)| !matches!(row, Row::Pager(_)))
-                        .or_else(|| self.rows.row(next + 1));
-                    if let Some((child, _)) = candidate {
-                        self.choose(doc, child);
+            egui::Key::ArrowRight if matches!(row, Row::Tag(_)) => {
+                if doc.node(id).is_some_and(|node| node.child_count > 0) {
+                    if !self.expanded.contains(&id) {
+                        self.toggle(doc, id);
+                    } else if let Some(next) = next_selectable(&self.rows, index, 1) {
+                        self.choose(doc, next);
                     }
                 }
             }
@@ -373,135 +251,43 @@ impl State {
 }
 
 /// При уходе с вкладки освобождаем геометрию, поисковые результаты и прокрутку.
-/// Weak не удерживает декодированный снимок за владельцем workspace.
 pub(super) fn retain(ctx: &egui::Context, model: Option<&EditorNbt>) {
-    ctx.data_mut(|data| {
-        let Some(state) = data.get_temp::<State>(State::key()) else {
-            return;
-        };
-        if model.is_none_or(|model| !state.matches(model)) {
-            data.remove::<State>(State::key());
-            data.remove::<egui::scroll_area::State>(scroll::state_id("nbt-tree", state.owner));
-            data.remove::<egui::text_edit::TextEditState>(Id::unique(("nbt-search", state.owner)));
+    let removed = ctx.data_mut(|data| {
+        let state = data.get_temp::<State>(State::key())?;
+        if model.is_some_and(|model| state.matches(model)) {
+            return None;
         }
+        data.remove::<State>(State::key());
+        data.remove::<egui::scroll_area::State>(scroll::state_id("nbt-tree", state.owner));
+        data.remove::<egui::text_edit::TextEditState>(Id::unique(("nbt-search", state.owner)));
+        Some(state.owner)
     });
+    if let Some(owner) = removed {
+        ctx.memory_mut(|m| {
+            m.surrender_focus(Id::unique(("nbt-tree-owner", owner.0, owner.1)));
+            m.surrender_focus(Id::unique(("nbt-search", owner)));
+        });
+    }
 }
 
-/// Управляющие символы не меняют геометрию строки и не интерпретируются.
-/// Полное значение остаётся доступно через копирование выбранной ячейки.
-fn preview(value: &str, truncated: bool) -> String {
-    let mut label = String::new();
-    let mut chars = value.chars();
-    for c in chars.by_ref().take(PREVIEW_CHARS) {
-        if c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
-            label.extend(c.escape_default());
-        } else {
-            label.push(c);
-        }
-    }
-    if truncated || chars.next().is_some() {
-        label.push('…');
-    }
-    label
+pub(super) fn takes_escape(ctx: &egui::Context, model: &EditorNbt) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<State>(State::key())
+            .is_some_and(|state| state.matches(model) && state.search_open)
+    })
 }
 
 fn copy_text(doc: &NbtDocument, row: Row, column: Column) -> Option<String> {
     match (row, column) {
-        (Row::Tag(id), Column::Name) => doc.name(id).map(|name| name.into_owned()),
+        (Row::Tag(id), Column::Name) => doc
+            .name(id)
+            .filter(|name| !name.is_empty())
+            .map(|name| name.into_owned()),
         (Row::Tag(id), Column::Value) => doc.value(id).map(|value| value.into_owned()),
         (Row::Element(id, index), Column::Value) => {
             doc.array_value(id, index).map(|value| value.to_string())
         }
         _ => None,
-    }
-}
-
-fn type_label(kind: TagKind, list_type: Option<TagKind>) -> String {
-    match list_type {
-        Some(kind) => format!("List<{}>", kind.label()),
-        None => kind.label().to_owned(),
-    }
-}
-
-fn array_kind(kind: TagKind) -> TagKind {
-    match kind {
-        TagKind::ByteArray => TagKind::Byte,
-        TagKind::IntArray => TagKind::Int,
-        TagKind::LongArray => TagKind::Long,
-        _ => kind,
-    }
-}
-
-fn tag_icon(painter: &egui::Painter, center: egui::Pos2, kind: TagKind, palette: &Palette) {
-    use TagKind::*;
-    if kind == Compound {
-        glyph(painter, Icon::Cube, center, 16., palette.tree.folder_fill);
-        return;
-    }
-    let (label, tint) = match kind {
-        Byte => ("B", palette.editor.number),
-        Short => ("S", palette.editor.number),
-        Int => ("I", palette.editor.number),
-        Long => ("L", palette.editor.number),
-        Float => ("F", palette.editor.number),
-        Double => ("D", palette.editor.number),
-        String => ("T", palette.editor.string),
-        List => ("≡", palette.accent),
-        ByteArray | IntArray | LongArray => ("[]", palette.accent),
-        _ => ("·", palette.muted),
-    };
-    painter.rect_stroke(
-        Rect::from_center_size(center, vec2(14., 14.)),
-        3.,
-        Stroke::new(1., color(tint)),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        label,
-        FontId::monospace(9.),
-        color(tint),
-    );
-}
-
-struct Columns {
-    name: Rect,
-    kind: Rect,
-    value: Rect,
-}
-impl Columns {
-    fn new(row: Rect) -> Self {
-        let left = row.left() + 8.;
-        let right = (row.right() - 10.).max(left);
-        let width = right - left;
-        let name_end = left + width * 0.46;
-        let type_end = (name_end + (width * 0.24).min(124.)).min(right);
-        Self {
-            name: row.with_min_x(left).with_max_x(name_end),
-            kind: row.with_min_x(name_end).with_max_x(type_end),
-            value: row.with_min_x(type_end).with_max_x(right),
-        }
-    }
-}
-
-fn clipped(painter: &egui::Painter, rect: Rect, label: &str, tint: u32, mono: bool) {
-    if rect.is_positive() {
-        painter
-            .with_clip_rect(rect.intersect(painter.clip_rect()))
-            .text(
-                rect.left_center() + vec2(2., 0.),
-                Align2::LEFT_CENTER,
-                label,
-                if mono {
-                    FontId::monospace(metrics::BODY_SIZE)
-                } else {
-                    FontId::proportional(metrics::BODY_SIZE)
-                },
-                color(tint),
-            );
     }
 }
 
@@ -520,7 +306,7 @@ impl Studio {
         model: &EditorNbt,
         editor_active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let t = self.localization;
         let mut child = section(ui, "nbt-view", body, Layout::top_down(Align::Min));
         let Some(doc) = model.data.as_ref() else {
@@ -528,7 +314,7 @@ impl Studio {
             child.vertical_centered(|ui| {
                 ui.weak(t.text(model.notice));
             });
-            return;
+            return false;
         };
         let owner = Id::unique(("nbt-tree-owner", model.epoch, model.id));
         let search_id = Id::unique(("nbt-search", (model.epoch, model.id)));
@@ -545,111 +331,90 @@ impl Studio {
                     && input.viewport().visible() != Some(false)
                     && !input.viewport().minimized.unwrap_or(false)
             });
-        if enabled
-            && editor_active
-            && !egui::Popup::is_any_open(child.ctx())
+        let keyboard_here = enabled && editor_active && !egui::Popup::is_any_open(child.ctx());
+        if keyboard_here
             && child
                 .ctx()
                 .memory(|m| m.focused().is_none_or(|id| id == owner || id == search_id))
             && child.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
+            state.search_open = true;
             child.ctx().memory_mut(|m| m.request_focus(search_id));
         }
-        child.add_space(4.);
         let mut search_activated = false;
-        child.horizontal(|ui| {
-            ui.add_space(8.);
-            let response = ui.add(TextEdit::singleline(&mut state.query)
-                .id(search_id)
-                .hint_text(t.text(Key::NbtSearch))
-                .char_limit(256)
-                .desired_width((ui.available_width() - 126.).max(60.)))
-                .on_hover_text(t.text(Key::NbtSearchScope));
-            if enabled && response.clicked() {
-                actions.push(Action::FocusEditor);
-            }
-            if enabled && response.changed() {
-                state.search = None;
-            }
-            let enter = enabled && editor_active && ui.ctx().current_pass_index() == 0
-                && (response.has_focus() || response.lost_focus())
-                && ui.input(|input| input.raw.events.iter().any(|event| matches!(event,
-                    Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())));
-            if enter {
-                search_activated = state.submit_search(doc);
-                ui.memory_mut(|m| m.request_focus(if search_activated { owner } else { search_id }));
-            }
-            if let Some(search) = &state.search {
-                let (selected, count, limited) = (search.selected, search.ids.len(), search.limited);
-                if count == 0 {
-                    ui.weak(t.text(Key::NbtSearchEmpty));
-                } else {
-                    if ui.add_enabled(enabled, egui::Button::new("‹")).clicked() {
-                        search_activated = state.search_step(doc, false);
-                        if search_activated {
-                            ui.memory_mut(|m| m.request_focus(owner));
-                            actions.push(Action::FocusEditor);
+        if state.search_open {
+            if keyboard_here
+                && child
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                state.search_open = false;
+                child.ctx().memory_mut(|m| m.request_focus(owner));
+                search_activated = true;
+            } else {
+                child.add_space(6.);
+                child.horizontal(|ui| {
+                    ui.add_space(6.);
+                    let response = ui.add(TextEdit::singleline(&mut state.query).id(search_id)
+                        .hint_text(t.text(Key::NbtSearch)).char_limit(256)
+                        .desired_width((ui.available_width() - 150.).max(60.)))
+                        .on_hover_text(t.text(Key::NbtSearchScope));
+                    if enabled && response.clicked() { actions.push(Action::FocusEditor); }
+                    if enabled && response.changed() { state.search = None; }
+                    let enter = keyboard_here && ui.ctx().current_pass_index() == 0
+                        && (response.has_focus() || response.lost_focus())
+                        && ui.input(|input| input.raw.events.iter().any(|event| matches!(event, Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())));
+                    if enter {
+                        search_activated = state.submit_search(doc);
+                        ui.memory_mut(|m| m.request_focus(if search_activated { owner } else { search_id }));
+                    }
+                    if let Some(search) = &state.search {
+                        let (selected, count, limited) = (search.selected, search.ids.len(), search.limited);
+                        if count == 0 { ui.weak(t.text(Key::NbtSearchEmpty)); }
+                        else {
+                            if ui.add_enabled(enabled, egui::Button::new("‹")).clicked() {
+                                search_activated = state.search_step(doc, false);
+                                if search_activated { ui.memory_mut(|m| m.request_focus(owner)); actions.push(Action::FocusEditor); }
+                            }
+                            ui.weak(format!("{} / {}{}", selected + 1, count, if limited { "+" } else { "" }))
+                                .on_hover_text(t.text(if limited { Key::NbtSearchLimited } else { Key::NbtSearchScope }));
+                            if ui.add_enabled(enabled, egui::Button::new("›")).clicked() {
+                                search_activated = state.search_step(doc, true);
+                                if search_activated { ui.memory_mut(|m| m.request_focus(owner)); actions.push(Action::FocusEditor); }
+                            }
                         }
                     }
-                    ui.weak(format!("{} / {}{}", selected + 1, count, if limited { "+" } else { "" }))
-                        .on_hover_text(t.text(if limited { Key::NbtSearchLimited } else { Key::NbtSearchScope }));
-                    if ui.add_enabled(enabled, egui::Button::new("›")).clicked() {
-                        search_activated = state.search_step(doc, true);
-                        if search_activated {
-                            ui.memory_mut(|m| m.request_focus(owner));
-                            actions.push(Action::FocusEditor);
-                        }
+                    if ui.add_enabled(enabled, egui::Button::new("×")).on_hover_text(t.text(Key::EditorFindClose)).clicked() {
+                        state.search_open = false;
+                        search_activated = true;
+                        ui.memory_mut(|m| m.request_focus(owner));
                     }
-                }
+                });
             }
-        });
-        child.horizontal(|ui| {
-            ui.add_space(8.);
-            ui.weak(format!(
-                "{} · {} · {}",
-                doc.compression().label(),
-                t.text(Key::NbtNodes)
-                    .replace("{n}", &doc.node_count().to_string()),
-                t.text(Key::NbtDecodedSize)
-                    .replace("{n}", &doc.decoded_len().to_string())
-            ))
-            .on_hover_text(t.text(Key::NbtReadOnly));
-        });
-        let (header, _) = child.allocate_exact_size(
-            vec2(child.available_width().max(0.), ROW_HEIGHT),
-            Sense::hover(),
-        );
-        let columns = Columns::new(header);
-        for (rect, key) in [
-            (columns.name, Key::NbtName),
-            (columns.kind, Key::NbtType),
-            (columns.value, Key::NbtValue),
-        ] {
-            clipped(
-                child.painter(),
-                rect,
-                t.text(key),
-                self.palette.muted,
-                false,
-            );
         }
-        child.painter().line_segment(
-            [header.left_bottom(), header.right_bottom()],
-            Stroke::new(1., color(self.palette.header_divider)),
-        );
         let view = child.available_rect_before_wrap();
         if !view.is_positive() {
-            return;
+            return state.search_open;
         }
+        let viewport = Viewport::new(
+            &child,
+            view,
+            state.spans.first().copied().unwrap_or(1) as usize,
+            &self.palette.editor,
+        );
+        let gutter = &viewport.gutter;
+        let cell = viewport.cell_width;
+        if state.width_scale != cell.to_bits() {
+            state.max_width = 0.;
+            state.width_scale = cell.to_bits();
+        }
+        let content_rect = gutter.content();
         let (mut tree, mut area) = scroll::section(
             &mut child,
             "nbt-tree",
             state.owner,
-            view,
+            content_rect,
             Layout::top_down(Align::Min),
-            ScrollArea::vertical()
-                .content_margin(scroll::panel_bottom_margin())
-                .auto_shrink([false, false]),
+            ScrollArea::both().auto_shrink([false, false]),
             None,
         );
         tree.spacing_mut().item_spacing.y = 0.;
@@ -660,269 +425,271 @@ impl Studio {
             )
             .map_or(0., |state| state.clamped_offset().y);
             let top = target as f32 * ROW_HEIGHT;
-            if top < offset || top + ROW_HEIGHT > offset + view.height() {
-                area = area.vertical_scroll_offset((top - view.height() * 0.4).max(0.));
+            if top < offset || top + ROW_HEIGHT > content_rect.height() + offset {
+                area = area.vertical_scroll_offset((top - content_rect.height() * 0.4).max(0.));
             }
         }
         let rows = state.rows.clone();
         let mut command = None;
         let selected = state.selected;
         let mut copy = false;
-        area.show_island_rows(&mut tree, ROW_HEIGHT, rows.count, |ui, visible| {
-            ui.spacing_mut().item_spacing.y = 0.;
+        let mut measured_width = state.max_width;
+        area.content_margin(Margin {
+            left: gutter::TEXT_INSET,
+            right: 4,
+            top: super::viewport::CONTENT_TOP,
+            bottom: scroll::editor_bottom_inset(content_rect.height()),
+        })
+        .show_island_rows(&mut tree, ROW_HEIGHT, rows.count, |content, visible| {
+            content.spacing_mut().item_spacing.y = 0.;
+            gutter.forward_wheel(&child, content);
+            content.set_min_width(state.max_width);
             for index in visible {
-                let Some((row, depth)) = rows.row(index) else {
+                let Some(info) = rows.row(index) else {
                     continue;
                 };
+                let row = info.row;
                 let Some(node) = doc.node(row.node()) else {
                     continue;
                 };
-                ui.push_id(row, |ui| {
-                    let (rect, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width().max(0.), ROW_HEIGHT),
-                        Sense::click(),
-                    );
-                    let columns = Columns::new(rect);
-                    let indent = (depth as f32 * metrics::TREE_INDENT)
-                        .min((columns.name.width() - 42.).max(0.));
-                    let x = columns.name.left() + indent;
-                    if matches!(row, Row::Pager(_)) {
-                        let page = ArrayPage::new(
-                            node.child_count,
-                            state.pages.get(&row.node()).copied().unwrap_or(0),
-                        );
-                        let prev = Rect::from_min_size(
-                            pos2(x + 16., rect.top() + 1.),
-                            vec2(24., ROW_HEIGHT - 2.),
-                        );
-                        let next = prev.translate(vec2(27., 0.));
-                        for (button, next_page, available, hint) in [
-                            (prev, false, page.start > 0, Key::NbtPreviousChunk),
-                            (
-                                next,
-                                true,
-                                page.start + page.count < page.total,
-                                Key::NbtNextChunk,
-                            ),
-                        ] {
-                            let response = ui.interact(
-                                button,
-                                ui.make_persistent_id(("array-page", next_page)),
-                                if enabled && available {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            if response.hovered() && available {
-                                ui.painter()
-                                    .rect_filled(button, 4., color(self.palette.row_hover));
-                            }
-                            ui.painter().text(
-                                button.center(),
-                                Align2::CENTER_CENTER,
-                                if next_page { "›" } else { "‹" },
-                                FontId::proportional(17.),
-                                color(if available {
-                                    self.palette.primary
-                                } else {
-                                    self.palette.muted
-                                }),
-                            );
-                            if response.clicked() && enabled && available {
-                                command = Some(Command::ArrayPage(row.node(), next_page));
-                                ui.memory_mut(|m| m.request_focus(owner));
-                                actions.push(Action::FocusEditor);
-                            }
-                            response.on_hover_text(t.text(hint));
-                        }
-                        let label = t
-                            .text(Key::NbtChunk)
-                            .replace("{first}", &(page.start + 1).to_string())
-                            .replace("{last}", &(page.start + page.count).to_string())
-                            .replace("{total}", &page.total.to_string());
-                        clipped(
-                            ui.painter(),
-                            rect.with_min_x(next.right() + 4.),
-                            &label,
-                            self.palette.muted,
-                            false,
-                        );
-                        return;
+                let expanded = state.expanded.contains(&row.node());
+                let line = text::layout(doc, info, expanded, &self.palette.editor);
+                let galley = content.fonts_mut(|f| f.layout_job(line.job));
+                let type_galley = line.hint.as_ref().map(|hint| {
+                    content.painter().layout_no_wrap(
+                        hint.clone(),
+                        FontId::proportional(metrics::BODY_SIZE - 2.),
+                        color(self.palette.muted),
+                    )
+                });
+                let indent = info.depth as f32 * cell * 2.;
+                let width = indent
+                    + galley.size().x
+                    + type_galley.as_ref().map_or(0., |g| g.size().x + 18.);
+                measured_width = measured_width.max(width);
+                let (rect, response) = content.allocate_exact_size(
+                    vec2(content.available_width().max(width), ROW_HEIGHT),
+                    Sense::click(),
+                );
+                let painter = content.painter();
+                let active = selected.0 == row;
+                if active {
+                    painter.rect_filled(rect, 0., color(self.palette.editor.current_line));
+                    gutter.highlight(rect);
+                }
+                if let Some(line) = info.line {
+                    gutter.number(line as usize, rect.center().y, active);
+                }
+                let origin = pos2(
+                    rect.left() + indent,
+                    rect.center().y - galley.size().y * 0.5,
+                );
+                let token_rect = |span: &std::ops::Range<usize>| {
+                    let a = galley.pos_from_cursor(CCursor::new(span.start)).min.x + origin.x;
+                    let b = galley.pos_from_cursor(CCursor::new(span.end)).min.x + origin.x;
+                    Rect::from_min_max(
+                        pos2(a, rect.top() + 2.),
+                        pos2(b.max(a + 1.), rect.bottom() - 2.),
+                    )
+                };
+                if active
+                    && let Some(span) = if selected.1 == Column::Name {
+                        line.name.as_ref()
+                    } else {
+                        line.value.as_ref()
                     }
-                    if selected.0 == row || response.hovered() {
-                        let tint = if selected.0 == row {
-                            if editor_active {
-                                self.palette.selection
-                            } else {
-                                self.palette.inactive_selection
-                            }
+                {
+                    painter.rect_filled(
+                        token_rect(span),
+                        2.,
+                        color(if editor_active {
+                            self.palette.editor.selection
                         } else {
-                            self.palette.row_hover
-                        };
-                        ui.painter().rect_filled(
-                            rect.shrink2(vec2(4., 1.)),
-                            metrics::TREE_SELECTION_RADIUS,
-                            color(tint),
-                        );
-                    }
-                    let (name, kind, value, expandable) = match row {
-                        Row::Tag(id) => {
-                            let name = match doc.name_preview(id, PREVIEW_CHARS) {
-                                Some((name, truncated)) if !name.is_empty() => {
-                                    preview(name.as_ref(), truncated)
-                                }
-                                _ if id == doc.root() => t.text(Key::NbtRoot).to_owned(),
-                                _ if node.list_index.is_some() => {
-                                    format!("[{}]", node.list_index.unwrap_or(0))
-                                }
-                                _ => t.text(Key::NbtUnnamed).to_owned(),
-                            };
-                            let value = doc
-                                .value_preview(id, PREVIEW_CHARS)
-                                .map(|(value, truncated)| preview(value.as_ref(), truncated))
-                                .unwrap_or_else(|| {
-                                    t.text(Key::NbtCount)
-                                        .replace("{n}", &node.child_count.to_string())
-                                });
-                            (
-                                name,
-                                type_label(node.kind, node.list_type),
-                                value,
-                                node.child_count > 0,
-                            )
-                        }
-                        Row::Element(id, index) => (
-                            format!("[{index}]"),
-                            array_kind(node.kind).label().to_owned(),
-                            doc.array_value(id, index)
-                                .map_or_else(String::new, |value| value.to_string()),
-                            false,
+                            self.palette.editor.inactive_selection
+                        }),
+                    );
+                } else if line.folded
+                    && let Some(span) = &line.value
+                {
+                    painter.rect_filled(
+                        token_rect(span),
+                        2.,
+                        color(self.palette.editor.folded_background),
+                    );
+                }
+                painter.galley(origin, galley.clone(), color(self.palette.editor.text));
+                if let Some(hint) = type_galley {
+                    let hint_rect = Rect::from_min_size(
+                        pos2(
+                            origin.x + galley.size().x + 9.,
+                            rect.center().y - hint.size().y * 0.5 - 1.,
                         ),
-                        Row::Pager(_) => unreachable!(),
+                        hint.size() + vec2(8., 2.),
+                    );
+                    painter.rect_filled(hint_rect, 3., color(self.palette.alternate));
+                    painter.galley(
+                        hint_rect.min + vec2(4., 1.),
+                        hint,
+                        color(self.palette.muted),
+                    );
+                }
+                if matches!(row, Row::Tag(_)) && container(node.kind) && node.child_count > 0 {
+                    let marker = if expanded {
+                        Marker::Top
+                    } else {
+                        Marker::Collapsed
                     };
-                    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    if expandable {
-                        glyph(
-                            &painter,
-                            if state.expanded.contains(&row.node()) {
-                                Icon::ChevronDown
+                    if gutter
+                        .folding_marker(
+                            &child,
+                            rect,
+                            owner.with(("fold", row.node())),
+                            marker,
+                            t.text(if expanded {
+                                Key::FoldCollapse
                             } else {
-                                Icon::ChevronRight
-                            },
-                            pos2(x + 7., rect.center().y),
-                            14.,
-                            self.palette.tree.disclosure,
-                        );
+                                Key::FoldExpand
+                            }),
+                        )
+                        .clicked()
+                        && enabled
+                    {
+                        command = Some(Command::Toggle(row.node()));
+                        child.ctx().memory_mut(|m| m.request_focus(owner));
+                        actions.push(Action::FocusEditor);
                     }
-                    let kind_icon = if matches!(row, Row::Element(..)) {
-                        array_kind(node.kind)
+                }
+                if let Row::Gap(id, next) = row {
+                    let page = ArrayPage::new(
+                        node.child_count,
+                        state.pages.get(&id).copied().unwrap_or(0),
+                    );
+                    let (first, last) = if next {
+                        (page.start + page.count + 1, page.total)
+                    } else {
+                        (1, page.start)
+                    };
+                    let label = t
+                        .text(Key::NbtChunk)
+                        .replace("{first}", &first.to_string())
+                        .replace("{last}", &last.to_string())
+                        .replace("{total}", &page.total.to_string());
+                    painter.text(
+                        pos2(origin.x + galley.size().x + 8., rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(metrics::BODY_SIZE - 1.),
+                        color(self.palette.muted),
+                    );
+                    if response.clicked() && enabled {
+                        command = Some(Command::ArrayPage(id, next));
+                        child.ctx().memory_mut(|m| m.request_focus(owner));
+                        actions.push(Action::FocusEditor);
+                    }
+                    response.on_hover_text(t.text(if next {
+                        Key::NbtNextChunk
+                    } else {
+                        Key::NbtPreviousChunk
+                    }));
+                    continue;
+                }
+                if enabled && response.clicked() {
+                    content.memory_mut(|m| m.request_focus(owner));
+                    actions.push(Action::FocusEditor);
+                    let point = response.interact_pointer_pos().unwrap_or(rect.center());
+                    let selected_row = if matches!(row, Row::Close(_)) {
+                        Row::Tag(row.node())
+                    } else {
+                        row
+                    };
+                    if matches!(row, Row::Tag(_))
+                        && container(node.kind)
+                        && node.child_count > 0
+                        && (response.double_clicked()
+                            || line.folded
+                                && line
+                                    .value
+                                    .as_ref()
+                                    .is_some_and(|span| token_rect(span).contains(point)))
+                    {
+                        command = Some(Command::Toggle(row.node()));
+                    } else {
+                        let column = if matches!(row, Row::Element(..))
+                            || line
+                                .name
+                                .as_ref()
+                                .is_none_or(|span| !token_rect(span).contains(point))
+                                && !container(node.kind)
+                        {
+                            Column::Value
+                        } else {
+                            Column::Name
+                        };
+                        command = Some(Command::Select(selected_row, column));
+                    }
+                }
+                if response.hovered() {
+                    let kind = if matches!(row, Row::Element(..)) {
+                        text::array_kind(node.kind)
                     } else {
                         node.kind
                     };
-                    tag_icon(
-                        &painter,
-                        pos2(x + 23., rect.center().y),
-                        kind_icon,
-                        self.palette,
-                    );
-                    clipped(
-                        &painter,
-                        columns.name.with_min_x(x + 33.),
-                        &name,
-                        self.palette.primary,
-                        false,
-                    );
-                    clipped(&painter, columns.kind, &kind, self.palette.muted, false);
-                    let value_tint = if kind_icon == TagKind::String {
-                        self.palette.editor.string
-                    } else if expandable
-                        || kind_icon.is_array()
-                        || matches!(kind_icon, TagKind::List | TagKind::Compound)
-                    {
-                        self.palette.muted
-                    } else {
-                        self.palette.editor.number
-                    };
-                    clipped(&painter, columns.value, &value, value_tint, true);
-                    if selected.0 == row {
-                        let cell = if selected.1 == Column::Value {
-                            columns.value
+                    let mut hint = text::type_label(
+                        kind,
+                        if matches!(row, Row::Element(..)) {
+                            None
                         } else {
-                            columns.name.with_min_x(x + 33.)
+                            node.list_type
+                        },
+                    );
+                    if container(kind) {
+                        hint.push_str(&format!(
+                            " · {}",
+                            t.text(Key::NbtCount)
+                                .replace("{n}", &node.child_count.to_string())
+                        ));
+                    }
+                    if row.node() == doc.root() {
+                        hint.push_str(&format!(
+                            " · {} · {}",
+                            doc.compression().label(),
+                            t.text(Key::NbtReadOnly)
+                        ));
+                    }
+                    response.clone().on_hover_text(hint);
+                }
+                response.context_menu(|ui| {
+                    for (column, key) in [
+                        (Column::Name, Key::NbtCopyName),
+                        (Column::Value, Key::NbtCopyValue),
+                    ] {
+                        let available = match (row, column) {
+                            (Row::Tag(id), Column::Name) => doc
+                                .name_preview(id, 1)
+                                .is_some_and(|(name, _)| !name.is_empty()),
+                            (Row::Tag(_), Column::Value) => !container(node.kind),
+                            (Row::Element(..), Column::Value) => true,
+                            _ => false,
                         };
-                        if cell.is_positive() {
-                            painter.rect_stroke(
-                                cell.shrink2(vec2(1., 3.)),
-                                3.,
-                                Stroke::new(1., color(self.palette.tab_border)),
-                                StrokeKind::Inside,
-                            );
-                        }
-                    }
-                    if enabled && response.clicked() {
-                        ui.memory_mut(|m| m.request_focus(owner));
-                        actions.push(Action::FocusEditor);
-                        let point = response.interact_pointer_pos().unwrap_or(rect.center());
-                        command = Some(
-                            if expandable && (point.x <= x + 15. || response.double_clicked()) {
-                                Command::Toggle(row.node())
-                            } else {
-                                let column = if point.x >= columns.value.left()
-                                    || matches!(row, Row::Element(..))
-                                    || node.list_index.is_some()
-                                        && !expandable
-                                        && !node.kind.is_array()
-                                        && !matches!(node.kind, TagKind::List | TagKind::Compound)
-                                {
-                                    Column::Value
-                                } else {
-                                    Column::Name
-                                };
-                                Command::Select(row, column)
-                            },
-                        );
-                    }
-                    if response.hovered() {
-                        response
-                            .clone()
-                            .on_hover_text(format!("{name} · {kind}\n{value}"));
-                    }
-                    response.context_menu(|ui| {
-                        for (column, key) in [
-                            (Column::Name, Key::NbtCopyName),
-                            (Column::Value, Key::NbtCopyValue),
-                        ] {
-                            let available = match (row, column) {
-                                (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
-                                (Row::Tag(_), Column::Value) => {
-                                    !matches!(node.kind, TagKind::Compound | TagKind::List)
-                                        && !node.kind.is_array()
-                                }
-                                (Row::Element(..), Column::Value) => true,
-                                _ => false,
-                            };
-                            if ui
-                                .add_enabled(enabled && available, egui::Button::new(t.text(key)))
-                                .clicked()
-                            {
-                                if let Some(text) = copy_text(doc, row, column) {
-                                    ui.ctx().copy_text(text);
-                                }
-                                ui.close();
+                        if ui
+                            .add_enabled(enabled && available, egui::Button::new(t.text(key)))
+                            .clicked()
+                        {
+                            if let Some(text) = copy_text(doc, row, column) {
+                                ui.ctx().copy_text(text);
                             }
+                            ui.close();
                         }
-                    });
+                    }
                 });
             }
         });
+        if measured_width > state.max_width {
+            state.max_width = measured_width;
+            child.ctx().request_repaint();
+        }
         let mut navigation = None;
-        if enabled
-            && editor_active
-            && !search_activated
-            && !egui::Popup::is_any_open(child.ctx())
-            && child.ctx().memory(|m| m.has_focus(owner))
-        {
+        if keyboard_here && !search_activated && child.ctx().memory(|m| m.has_focus(owner)) {
             child.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     owner,
@@ -934,16 +701,9 @@ impl Studio {
                 )
             });
             child.input_mut(|input| input.events.retain(|event| {
-                if matches!(event, Event::Copy) || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command_only()) {
-                    copy = true;
-                    false
-                } else if let Event::Key { key, pressed: true, modifiers, .. } = event
-                    && modifiers.is_none() && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown) {
-                    navigation = Some(*key);
-                    false
-                } else {
-                    true
-                }
+                if matches!(event, Event::Copy) || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command_only()) { copy = true; false }
+                else if let Event::Key { key, pressed: true, modifiers, .. } = event && modifiers.is_none() && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown) { navigation = Some(*key); false }
+                else { true }
             }));
             if navigation.is_some() {
                 child.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
@@ -954,6 +714,9 @@ impl Studio {
             Some(Command::ArrayPage(id, next)) => state.array_step(doc, id, next),
             Some(Command::Select(row, column)) => state.selected = (row, column),
             None => {}
+        }
+        if command.is_some() {
+            child.ctx().request_repaint();
         }
         if command.is_none()
             && let Some(key) = navigation
@@ -968,11 +731,13 @@ impl Studio {
         {
             child.ctx().copy_text(text);
         }
+        let search_open = state.search_open;
         if child.is_enabled() {
             child
                 .ctx()
                 .data_mut(|data| data.insert_temp(State::key(), state));
         }
+        search_open
     }
 }
 
@@ -994,26 +759,38 @@ mod tests {
     }
 
     #[test]
-    fn sparse_arrays_only_project_current_page_and_nested_tags() {
+    fn json_projection_preserves_anchors_commas_and_sparse_arrays() {
         let doc = fixture();
         let ids = doc.children(doc.root()).collect::<Vec<_>>();
         let (array, list) = (ids[0], ids[1]);
-        let collapsed = Projection::build(&doc, &HashSet::from([0]), &HashMap::new());
-        assert_eq!(collapsed.count, 3);
+        let spans = full_spans(&doc);
+        assert_eq!(spans[0], 309);
+        let collapsed = Projection::build(&doc, &spans, &HashSet::from([0]), &HashMap::new());
+        assert_eq!(collapsed.count, 4);
+        assert_eq!(collapsed.row(1).unwrap().line, Some(2));
+        assert!(collapsed.row(1).unwrap().comma);
+        assert_eq!(collapsed.row(2).unwrap().line, Some(304));
+        assert!(!collapsed.row(2).unwrap().comma);
         let expanded = HashSet::from([0, array, list]);
-        let page = Projection::build(&doc, &expanded, &HashMap::from([(array, 2)]));
-        assert_eq!(page.blocks.len(), 4);
-        assert_eq!(page.count, 4 + 1 + 44);
-        assert_eq!(page.row(2), Some((Row::Pager(array), 2)));
-        assert_eq!(page.row(3), Some((Row::Element(array, 256), 2)));
+        let page = Projection::build(&doc, &spans, &expanded, &HashMap::from([(array, 2)]));
+        assert_eq!(page.count, 52);
+        assert!(page.run_count() < 12);
+        assert_eq!(page.row(2).unwrap().row, Row::Gap(array, false));
+        assert_eq!(page.row(2).unwrap().line, None);
+        assert_eq!(page.row(3).unwrap().row, Row::Element(array, 256));
+        assert_eq!(page.row(3).unwrap().line, Some(259));
+        assert!(page.row(3).unwrap().comma);
         assert_eq!(page.index(Row::Element(array, 299)), Some(46));
+        assert!(!page.row(46).unwrap().comma);
+        assert_eq!(page.row(47).unwrap().row, Row::Close(array));
+        assert!(page.row(47).unwrap().comma);
         assert_eq!(page.index(Row::Element(array, 255)), None);
+        assert_eq!(page.row(51).unwrap().line, Some(309));
         assert_eq!(
             copy_text(&doc, Row::Element(array, 299), Column::Value).as_deref(),
             Some("299")
         );
         assert!(copy_text(&doc, Row::Tag(array), Column::Value).is_none());
-        assert_eq!(type_label(TagKind::List, Some(TagKind::End)), "List<End>");
     }
 
     #[test]
@@ -1043,7 +820,9 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| studio.nbt_view(ui, rect, &model, true, &mut Vec::new()),
+                |ui| {
+                    let _ = studio.nbt_view(ui, rect, &model, true, &mut Vec::new());
+                },
             )
         };
         let key = |key, modifiers| Event::Key {
@@ -1085,16 +864,5 @@ mod tests {
         )
         .drop_without_applying_deltas();
         assert_eq!(state().selected.0, Row::Tag(parent));
-    }
-
-    #[test]
-    fn display_escapes_control_chars_and_bounds_long_previews() {
-        assert_eq!(
-            preview("Привет\n\0\u{202e}", false),
-            "Привет\\n\\u{0}\\u{202e}"
-        );
-        let long = "β".repeat(500);
-        assert_eq!(preview(&long, false).chars().count(), PREVIEW_CHARS + 1);
-        assert_eq!(preview("β😀\0", true), "β😀\\u{0}…");
     }
 }
