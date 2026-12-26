@@ -9,6 +9,7 @@ pub mod json;
 pub mod links;
 mod local_metadata;
 pub mod markdown;
+pub mod nbt;
 pub mod project_files;
 pub mod projects;
 pub mod properties;

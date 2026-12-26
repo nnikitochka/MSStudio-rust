@@ -12,6 +12,8 @@ raw-window-handle = "=0.6.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links", "wayland", "x11"] }
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
+# Java NBT использует MUTF-8; эта версия уже присутствует в lock.
+simd_cesu8 = "=1.2.1"
 regex = "=1.13.2"
 # Только буквальные JAR-конфиги логгеров; DTD запрещён.
 roxmltree = "=0.21.3"

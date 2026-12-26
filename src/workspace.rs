@@ -20,7 +20,9 @@ pub(crate) use edit::buffer::{
 pub(crate) mod guides;
 mod image;
 mod large_text;
+mod nbt;
 pub(crate) use large_text::LargeTab;
+pub(crate) use nbt::NbtState;
 pub(crate) mod navigation;
 mod project;
 mod selection;
@@ -118,6 +120,7 @@ pub(crate) enum FileKind {
     Configuration,
     Text,
     Image,
+    Nbt,
     Other,
 }
 
@@ -609,6 +612,7 @@ pub(crate) struct Workspace {
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
     images: HashMap<FileId, image::ImageState>,
+    nbts: HashMap<FileId, nbt::NbtState>,
     large_texts: HashMap<FileId, LargeTab>,
     large_generation: u64,
     edits: edit::Documents,
@@ -755,6 +759,7 @@ impl Workspace {
         });
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
+        self.nbts.retain(|file, _| self.open_files.contains(file));
         self.large_texts
             .retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
@@ -808,6 +813,7 @@ impl Workspace {
         if self.active_file != file {
             self.end_editor_typing();
             self.release_active_image();
+            self.release_active_nbt();
             self.release_active_large_text();
         }
         self.active_file = file;
@@ -835,6 +841,7 @@ impl Workspace {
             if !self.can_open_tab(file)
                 || (!self.has_preview(file)
                     && !self.images.contains_key(&file)
+                    && !self.nbts.contains_key(&file)
                     && !self.large_texts.contains_key(&file))
             {
                 return false;

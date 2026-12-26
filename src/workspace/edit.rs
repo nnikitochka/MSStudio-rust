@@ -506,6 +506,7 @@ impl Workspace {
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
         self.images.remove(&id);
+        self.nbts.remove(&id);
         self.large_texts.remove(&id);
         self.track_resident(id);
         self.restore_text_metadata(id);

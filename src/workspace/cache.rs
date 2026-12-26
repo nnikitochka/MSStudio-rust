@@ -94,6 +94,7 @@ impl Workspace {
         if !self.can_open_tab(id)
             || self.has_preview(id)
             || self.image_tab(id).is_some()
+            || self.nbt_tab(id).is_some()
             || self.large_text(id).is_some()
         {
             return false;

@@ -26,6 +26,7 @@ mod logs;
 mod materials;
 mod movement;
 mod naming;
+mod nbt;
 mod recovery;
 mod repository;
 mod root_management;

@@ -420,6 +420,13 @@ pub(crate) struct EditorImage {
     pub notice: Key,
 }
 
+pub(crate) struct EditorNbt {
+    pub epoch: u64,
+    pub id: FileId,
+    pub data: Option<Arc<msstudio::nbt::NbtDocument>>,
+    pub notice: Key,
+}
+
 pub(crate) struct EditorDeferred {
     pub id: FileId,
     pub notice: Key,
@@ -442,6 +449,7 @@ pub(crate) struct EditorModel {
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
     pub image: Option<EditorImage>,
+    pub nbt: Option<EditorNbt>,
     pub deferred: Option<EditorDeferred>,
     pub large_text: Option<EditorLargeText>,
     pub full_mode: Option<(FileId, bool)>,
@@ -523,6 +531,7 @@ pub(crate) struct StatusModel {
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
     pub image_view: bool,
+    pub nbt_view: bool,
     pub deferred_view: bool,
     pub image_dimensions: Option<(u32, u32)>,
     pub syntax: Option<SyntaxStatus>,
@@ -601,6 +610,20 @@ impl WorkbenchModel {
                 notice,
             })
         });
+        let nbt = current_file.and_then(|id| {
+            let (data, notice) = match state.workspace.nbt_tab(id)? {
+                crate::workspace::NbtState::Ready(document) => {
+                    (Some(document.clone()), Key::NbtReadOnly)
+                }
+                crate::workspace::NbtState::Failed(error) => (None, nbt_error_key(*error)),
+            };
+            Some(EditorNbt {
+                epoch: state.workspace.epoch(),
+                id,
+                data,
+                notice,
+            })
+        });
         let large_text = current_file.and_then(|id| {
             let tab = state.workspace.large_text(id)?;
             Some(EditorLargeText {
@@ -645,10 +668,15 @@ impl WorkbenchModel {
         let deferred_view = deferred.is_some();
         let deferred_notice = deferred.as_ref().map(|view| view.notice);
         let image_view = image.is_some();
+        let nbt_view = nbt.is_some();
         let image_dimensions = image
             .as_ref()
             .and_then(|view| view.data.as_ref().map(|data| (data.width, data.height)));
-        let image_notice = image.as_ref().map(|view| view.notice).or(deferred_notice);
+        let image_notice = image
+            .as_ref()
+            .map(|view| view.notice)
+            .or(deferred_notice)
+            .or_else(|| nbt.as_ref().map(|view| view.notice));
         let project_name = state
             .workspace
             .project_name()
@@ -851,6 +879,7 @@ impl WorkbenchModel {
                     })
                 }),
                 image,
+                nbt,
                 deferred,
                 large_text,
                 full_mode: current_file
@@ -900,6 +929,7 @@ impl WorkbenchModel {
                     .filter(|&id| state.workspace.has_preview(id))
                     .map(|id| state.workspace.caret(id)),
                 image_view,
+                nbt_view,
                 deferred_view,
                 image_dimensions,
                 syntax: current_file
@@ -1123,6 +1153,20 @@ fn collect_rows(
                 });
             }
         }
+    }
+}
+
+fn nbt_error_key(error: msstudio::nbt::NbtError) -> Key {
+    use msstudio::nbt::NbtError;
+    match error {
+        NbtError::Unsupported => Key::NbtUnsupported,
+        NbtError::Invalid => Key::NbtInvalid,
+        NbtError::InputLimit => Key::NbtInputLimit,
+        NbtError::DecodedLimit => Key::NbtDecodedLimit,
+        NbtError::StructureLimit => Key::NbtStructureLimit,
+        NbtError::Encoding => Key::NbtEncoding,
+        NbtError::Compression => Key::NbtCompressionError,
+        NbtError::Changed => Key::NbtChanged,
     }
 }
 

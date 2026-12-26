@@ -27,6 +27,7 @@ impl Workspace {
             }
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.nbts.remove(&id);
             self.large_texts.remove(&id);
             self.forget_edit(id);
             self.cache.forget(id);
@@ -158,6 +159,7 @@ impl Workspace {
             self.files.remove(&id);
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.nbts.remove(&id);
             self.large_texts.remove(&id);
             self.forget_edit(id);
             self.carets.remove(&id);
@@ -504,6 +506,7 @@ impl Workspace {
             self.files.remove(&id);
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.nbts.remove(&id);
             self.large_texts.remove(&id);
             self.forget_edit(id);
             self.carets.remove(&id);
@@ -841,6 +844,7 @@ impl Workspace {
                 self.files.remove(&id);
                 self.previews.remove(&id);
                 self.images.remove(&id);
+                self.nbts.remove(&id);
                 self.large_texts.remove(&id);
                 self.forget_edit(id);
                 self.carets.remove(&id);
@@ -973,7 +977,11 @@ impl Workspace {
                             .remove(&source)
                             .unwrap_or_else(|| FileId::Live(self.allocate_id()));
                         self.retained_files.remove(&id);
-                        let (kind, language) = file_presentation(*disk_kind, node.relative_path());
+                        let (kind, language) = if self.nbts.contains_key(&id) {
+                            (FileKind::Nbt, "NBT")
+                        } else {
+                            file_presentation(*disk_kind, node.relative_path())
+                        };
                         self.files.insert(
                             id,
                             FileMetadata {
@@ -1080,6 +1088,9 @@ fn count_nodes(nodes: &[Node]) -> usize {
 }
 
 fn file_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str) {
+    if msstudio::nbt::explicit_path(relative) {
+        return (FileKind::Nbt, "NBT");
+    }
     if msstudio::image_preview::is_image_path(relative) {
         return (FileKind::Image, "");
     }
