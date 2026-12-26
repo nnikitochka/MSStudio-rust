@@ -924,6 +924,11 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
+        if matches!(action, ProjectAction::Open(_) | ProjectAction::Create)
+            && self.nbt_pending_exit(self.workspace.open_files())
+        {
+            return Effect::None;
+        }
         if self.delete_active()
             || self.move_active()
             || self.undo_active()

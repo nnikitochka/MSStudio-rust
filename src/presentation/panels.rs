@@ -407,10 +407,18 @@ pub(crate) struct EditorDocument {
     pub generation: u64,
     pub editable: bool,
     pub editor_buffer: Option<super::BufferView>,
+    pub nbt_edit: Option<EditorNbtEdit>,
     pub folding: Option<crate::workspace::FoldView>,
     pub document: PreviewText,
     pub caret: (usize, usize),
     pub reveal_caret: bool,
+}
+
+pub(crate) struct EditorNbtEdit {
+    pub generation: u64,
+    pub analysis: Option<Arc<msstudio::nbt::NbtJsonAnalysis>>,
+    pub saving: bool,
+    pub notice: Option<Key>,
 }
 
 pub(crate) struct EditorImage {
@@ -616,6 +624,7 @@ impl WorkbenchModel {
                     (Some(document.clone()), Key::NbtReadOnly)
                 }
                 crate::workspace::NbtState::Failed(error) => (None, nbt_error_key(*error)),
+                crate::workspace::NbtState::Editable(_) => return None,
             };
             Some(EditorNbt {
                 epoch: state.workspace.epoch(),
@@ -872,6 +881,12 @@ impl WorkbenchModel {
                         generation: state.workspace.edit_generation(id),
                         editable: state.workspace.can_edit(id) && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
+                        nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
+                            generation: edit.generation,
+                            analysis: edit.analysis.clone(),
+                            saving: edit.saving,
+                            notice: edit.notice,
+                        }),
                         folding: state.workspace.editor_folding(id),
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),
@@ -944,9 +959,17 @@ impl WorkbenchModel {
                     Key::LogsReadOnly
                 } else {
                     current_file.map_or(Key::StatusPreview, |id| {
-                        image_notice.unwrap_or_else(|| {
-                            super::editing::status_label(state.workspace.edit_status(id))
-                        })
+                        if let Some(edit) = state.workspace.nbt_edit(id) {
+                            if edit.saving {
+                                Key::NbtSaving
+                            } else {
+                                edit.notice.unwrap_or(Key::NbtEditExplicit)
+                            }
+                        } else {
+                            image_notice.unwrap_or_else(|| {
+                                super::editing::status_label(state.workspace.edit_status(id))
+                            })
+                        }
                     })
                 },
                 save_error: current_file.is_some_and(|id| {

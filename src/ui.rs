@@ -274,6 +274,19 @@ impl Studio {
                 return;
             }
 
+            if model.focus == FocusTarget::Editor
+                && model.menu.is_none()
+                && let Some(document) = &model.editor.document
+                && document.nbt_edit.is_some()
+                && mods.ctrl
+                && !mods.shift
+                && !mods.alt
+                && !mods.mac_cmd
+                && input.consume_key(Modifiers::CTRL, KeyboardKey::S)
+            {
+                actions.push(Action::SaveNbt(document.id));
+            }
+
             // Сначала специфичные комбинации: matches_logically игнорирует лишние Shift/Alt.
             for (modifier, key, action) in [
                 (
@@ -397,6 +410,11 @@ impl Studio {
                 context.request_repaint();
             }
             Effect::StartServer(target) => {
+                if self.presentation.nbt_saving_for(target.binding()) {
+                    self.presentation.session_notice(Key::NbtSaving);
+                    context.request_repaint();
+                    return;
+                }
                 if !cfg!(test)
                     && !self.smoke
                     && !self.empty_window
@@ -411,6 +429,11 @@ impl Studio {
                 }
             }
             Effect::RerunServer(target, id) => {
+                if self.presentation.nbt_saving_for(target.binding()) {
+                    self.presentation.session_notice(Key::NbtSaving);
+                    context.request_repaint();
+                    return;
+                }
                 if !cfg!(test) && !self.smoke && !self.empty_window {
                     if self.terminal.begin_restart(*target, id) {
                         if self.terminal.select_tab(context, id) {
@@ -462,6 +485,7 @@ impl Studio {
             && !self.close_permitted
             && !context.input(|input| input.viewport().close_requested())
             && let Some(current) = self.presentation.revalidate_restart(&target)
+            && !self.presentation.nbt_saving_for(current.binding())
             && self.terminal.start_server(
                 context,
                 *current,
@@ -479,6 +503,15 @@ impl Studio {
     fn apply_actions(&mut self, context: &Context, actions: Vec<Action>) {
         for action in actions {
             if self.pending_edit_exit.is_some() || self.guard_action(context, action) {
+                continue;
+            }
+            if let Action::SaveNbt(file) = action
+                && let Some(binding) = self.presentation.nbt_source_binding(file)
+                && self.terminal.nbt_server_busy(binding)
+            {
+                self.presentation
+                    .session_notice(Key::NbtStopServerBeforeSave);
+                context.request_repaint();
                 continue;
             }
             let was_visible = self.presentation.terminal_visible();
@@ -1341,6 +1374,7 @@ impl eframe::App for Studio {
         }
         if !self.empty_window && self.session_loaded {
             self.poll_project(context);
+            self.pump_nbt(context);
             self.pump_autosave(context);
             self.file_drops.retain_current(&self.presentation);
             #[cfg(target_os = "linux")]

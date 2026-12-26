@@ -148,6 +148,22 @@ impl Pane {
         }
     }
 
+    pub(in crate::ui) fn nbt_server_busy(&self, binding: &RootBinding) -> bool {
+        let covers = |owner: &RootBinding| {
+            let root = binding.path();
+            let running = owner.path();
+            root.starts_with(running) || running.starts_with(root)
+        };
+        self.sessions.tabs().iter().any(|tab| {
+            tab.value.server.as_ref().is_some_and(|target| {
+                covers(target.binding())
+                    && (tab.value.session.status().live() || !tab.value.session.worker_done())
+            })
+        }) || self
+            .restart_target()
+            .is_some_and(|target| covers(target.binding()))
+    }
+
     pub(in crate::ui) fn live_server_tab(&self) -> Option<TabId> {
         self.sessions
             .tabs()
