@@ -67,26 +67,66 @@ fn duration_badge_rect(
     ))
 }
 
-/// Счётчики рядом, справа от номера и слева от длительности (если она есть).
-/// При тесной ширине сохраняем прежний номер и длительность.
-fn severity_rect(
+/// Только ненулевые уровни получают подпись, место и подсказку.
+fn severity_labels(counts: Option<LogSeverityCounts>) -> [Option<String>; 2] {
+    let counts = counts.unwrap_or_default();
+    [counts.warnings, counts.errors].map(|n| (n != 0).then(|| n.to_string()))
+}
+
+fn append_severity_hint(
+    tooltip: &mut String,
+    localization: &crate::localization::Localization,
+    warning: Option<&str>,
+    error: Option<&str>,
+) {
+    for (key, label) in [(Key::LogsWarningHint, warning), (Key::LogsErrorHint, error)] {
+        if let Some(label) = label {
+            tooltip.push('\n');
+            tooltip.push_str(&localization.text(key).replace("{n}", label));
+        }
+    }
+}
+
+struct SeverityLayout {
+    rect: Rect,
+    warning_x: Option<f32>,
+    error_x: Option<f32>,
+}
+
+/// Место только для ненулевых счётчиков; при тесной ширине сохраняем
+/// номер и длительность, а ненулевые счётчики доступны в подсказке.
+fn severity_layout(
     row: Rect,
     left: f32,
     right: f32,
-    warning_width: f32,
-    error_width: f32,
-) -> Option<Rect> {
-    let width = 2. * (metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP)
-        + warning_width
-        + error_width
-        + metrics::LOG_SEVERITY_GROUP_GAP;
+    warning_width: Option<f32>,
+    error_width: Option<f32>,
+) -> Option<SeverityLayout> {
+    if warning_width.is_none() && error_width.is_none() {
+        return None;
+    }
+    let group_width =
+        |text_width| metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP + text_width;
+    let warning = warning_width.map(group_width);
+    let error = error_width.map(group_width);
+    let gap = if warning.is_some() && error.is_some() {
+        metrics::LOG_SEVERITY_GROUP_GAP
+    } else {
+        0.
+    };
+    let width = warning.unwrap_or(0.) + error.unwrap_or(0.) + gap;
     if left + metrics::LOG_DURATION_GAP + width > right {
         return None;
     }
-    Some(Rect::from_center_size(
+    let rect = Rect::from_center_size(
         pos2(right - width * 0.5, row.center().y),
         vec2(width, metrics::LOG_SEVERITY_ICON),
-    ))
+    );
+    Some(SeverityLayout {
+        rect,
+        warning_x: warning.map(|_| rect.left()),
+        error_x: error.map(|_| rect.left() + warning.unwrap_or(0.) + gap),
+    })
 }
 
 /// Минималистичный контур без отдельной фоновой плашки.
@@ -447,7 +487,8 @@ impl Studio {
                 let duration = analysis
                     .and_then(|analysis| analysis.duration)
                     .map(|d| duration_label(&self.localization, d));
-                let counts = analysis.and_then(|analysis| analysis.counts);
+                let [warning, error] =
+                    severity_labels(analysis.and_then(|analysis| analysis.counts));
                 // Name + sequence stay together on the left. The outlined
                 // duration is aligned to the free right edge, only when it
                 // fits without clipping either label or the content-hit badge.
@@ -472,24 +513,20 @@ impl Studio {
                 });
                 let labels_right =
                     badge.map_or(right, |badge| badge.left() - metrics::LOG_DURATION_GAP);
-                let severity = counts.map(|LogSeverityCounts { warnings, errors }| {
-                    let warning = warnings.to_string();
-                    let error = errors.to_string();
-                    let warning_width = text_width(&painter, &warning, 12.);
-                    let error_width = text_width(&painter, &error, 12.);
-                    let rect = severity_rect(
-                        row,
-                        left + galley.size().x + seq_width,
-                        labels_right,
-                        warning_width,
-                        error_width,
-                    );
-                    (rect, warning, error, warning_width)
+                let severity = severity_layout(
+                    row,
+                    left + galley.size().x + seq_width,
+                    labels_right,
+                    warning
+                        .as_deref()
+                        .map(|label| text_width(&painter, label, 12.)),
+                    error
+                        .as_deref()
+                        .map(|label| text_width(&painter, label, 12.)),
+                );
+                let labels_right = severity.as_ref().map_or(labels_right, |layout| {
+                    layout.rect.left() - metrics::LOG_DURATION_GAP
                 });
-                let labels_right = severity
-                    .as_ref()
-                    .and_then(|v| v.0)
-                    .map_or(labels_right, |rect| rect.left() - metrics::LOG_DURATION_GAP);
                 let name_right = (labels_right - seq_width).max(left);
                 let name_painter =
                     painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
@@ -511,39 +548,27 @@ impl Studio {
                         self.palette.muted,
                     );
                 }
-                if let Some((Some(rect), warning, error, warning_width)) = &severity {
-                    let warning_color = text::severity_indicator_color(
-                        self.palette,
-                        color(row_background),
-                        model.profile.as_deref(),
-                        Severity::Warn,
-                    );
-                    let error_color = text::severity_indicator_color(
-                        self.palette,
-                        color(row_background),
-                        model.profile.as_deref(),
-                        Severity::Error,
-                    );
-                    paint_severity_count(
-                        &painter,
-                        rect.left(),
-                        rect.center().y,
-                        warning,
-                        true,
-                        warning_color,
-                    );
-                    paint_severity_count(
-                        &painter,
-                        rect.left()
-                            + metrics::LOG_SEVERITY_ICON
-                            + metrics::LOG_SEVERITY_ICON_GAP
-                            + warning_width
-                            + metrics::LOG_SEVERITY_GROUP_GAP,
-                        rect.center().y,
-                        error,
-                        false,
-                        error_color,
-                    );
+                if let Some(layout) = severity {
+                    for (x, label, level, is_warning) in [
+                        (layout.warning_x, warning.as_deref(), Severity::Warn, true),
+                        (layout.error_x, error.as_deref(), Severity::Error, false),
+                    ] {
+                        if let (Some(x), Some(label)) = (x, label) {
+                            paint_severity_count(
+                                &painter,
+                                x,
+                                layout.rect.center().y,
+                                label,
+                                is_warning,
+                                text::severity_indicator_color(
+                                    self.palette,
+                                    color(row_background),
+                                    model.profile.as_deref(),
+                                    level,
+                                ),
+                            );
+                        }
+                    }
                 }
                 if let (Some(badge), Some(duration)) = (badge, &duration) {
                     painter.rect_stroke(
@@ -585,16 +610,12 @@ impl Studio {
                             self.localization.text(Key::LogsBytes)
                         ));
                     }
-                    if let Some(counts) = counts {
-                        tooltip.push('\n');
-                        tooltip.push_str(
-                            &self
-                                .localization
-                                .text(Key::LogsSeverityHint)
-                                .replace("{warn}", &counts.warnings.to_string())
-                                .replace("{error}", &counts.errors.to_string()),
-                        );
-                    }
+                    append_severity_hint(
+                        &mut tooltip,
+                        &self.localization,
+                        warning.as_deref(),
+                        error.as_deref(),
+                    );
                     if let Some(duration) = &duration {
                         tooltip.push_str(&format!(
                             "\n{} · {}",
@@ -832,21 +853,107 @@ mod duration_badge_tests {
     use super::*;
 
     #[test]
-    fn severity_pair_yields_before_duration_and_preserves_right_boundary() {
+    fn positive_severity_groups_use_only_their_own_space() {
         let row = Rect::from_min_size(pos2(0., 0.), vec2(300., metrics::TREE_ROW_HEIGHT));
         let badge = duration_badge_rect(row, 22., 250., 74., 21., 45.).unwrap();
         let right = badge.left() - metrics::LOG_DURATION_GAP;
         let name_end = 22. + 74. + 21.;
-        let counters = severity_rect(row, name_end, right, 14., 7.).unwrap();
-        assert_eq!(counters.right(), right);
-        assert!(counters.left() >= name_end + metrics::LOG_DURATION_GAP);
-        assert!(counters.height() < row.height());
-        assert!(severity_rect(row, name_end, 150., 14., 7.).is_none());
-        // No duration is not a reason to discard known counts.
+        let group = metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP;
+        for (warnings, errors, expected_warning, expected_error) in [
+            (0, 0, None, None),
+            (0, 3, None, Some("3")),
+            (12, 0, Some("12"), None),
+            (12, 3, Some("12"), Some("3")),
+        ] {
+            let [warning, error] = severity_labels(Some(LogSeverityCounts { warnings, errors }));
+            assert_eq!(warning.as_deref(), expected_warning);
+            assert_eq!(error.as_deref(), expected_error);
+            let layout = severity_layout(
+                row,
+                name_end,
+                right,
+                warning.as_ref().map(|_| 14.),
+                error.as_ref().map(|_| 7.),
+            );
+            if warnings == 0 && errors == 0 {
+                assert!(layout.is_none());
+                continue;
+            }
+            let layout = layout.unwrap();
+            assert_eq!(layout.rect.right(), right);
+            assert!(layout.rect.left() >= name_end + metrics::LOG_DURATION_GAP);
+            assert!(layout.rect.height() < row.height());
+            let warning_group = if warnings > 0 { group + 14. } else { 0. };
+            let error_group = if errors > 0 { group + 7. } else { 0. };
+            let gap = if warnings > 0 && errors > 0 {
+                metrics::LOG_SEVERITY_GROUP_GAP
+            } else {
+                0.
+            };
+            assert_eq!(layout.rect.width(), warning_group + error_group + gap);
+            assert_eq!(
+                layout.warning_x,
+                (warnings > 0).then_some(layout.rect.left())
+            );
+            assert_eq!(
+                layout.error_x,
+                (errors > 0).then_some(layout.rect.left() + warning_group + gap)
+            );
+        }
+        assert_eq!(severity_labels(None), [None, None]);
+    }
+
+    #[test]
+    fn positive_severity_hints_survive_narrow_rows_without_zero_labels() {
+        let localization = crate::localization::Localization::russian();
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(300., metrics::TREE_ROW_HEIGHT));
+        let name_end = 117.;
+        // Ненулевой одиночный значок помещается там, где пара уже нет.
+        assert!(severity_layout(row, name_end, 150., Some(14.), None).is_some());
+        assert!(severity_layout(row, name_end, 150., None, Some(7.)).is_some());
+        assert!(severity_layout(row, name_end, 150., Some(14.), Some(7.)).is_none());
+        // Без длительности правая граница остаётся доступна для счётчиков.
         assert_eq!(
-            severity_rect(row, name_end, 250., 14., 7.).unwrap().right(),
+            severity_layout(row, name_end, 250., None, Some(7.))
+                .unwrap()
+                .rect
+                .right(),
             250.
         );
+        for (warnings, errors, expected) in [
+            (0, 0, "latest.log"),
+            (
+                0,
+                3,
+                "latest.log\nРаспознанные ошибки (включая критические): 3.",
+            ),
+            (12, 0, "latest.log\nРаспознанные предупреждения: 12."),
+            (
+                12,
+                3,
+                "latest.log\nРаспознанные предупреждения: 12.\nРаспознанные ошибки (включая критические): 3.",
+            ),
+        ] {
+            let [warning, error] = severity_labels(Some(LogSeverityCounts { warnings, errors }));
+            assert!(
+                severity_layout(
+                    row,
+                    name_end,
+                    130.,
+                    warning.as_ref().map(|_| 14.),
+                    error.as_ref().map(|_| 7.),
+                )
+                .is_none()
+            );
+            let mut tooltip = "latest.log".to_owned();
+            append_severity_hint(
+                &mut tooltip,
+                &localization,
+                warning.as_deref(),
+                error.as_deref(),
+            );
+            assert_eq!(tooltip, expected);
+        }
     }
 
     #[test]
