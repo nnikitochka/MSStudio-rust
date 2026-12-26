@@ -784,6 +784,9 @@ impl Studio {
                 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)),
         );
         let can_open_search = !terminal_owner
+            && self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
             && !project::drag::captured(ui.ctx())
             && self.presentation.can_open_search()
             && !eframe::egui::Popup::is_any_open(ui.ctx());
@@ -1722,6 +1725,51 @@ mod tests {
         .drop_without_applying_deltas();
         // Не открываем во время набора Shift+буква.
         assert!(studio.presentation.search_model().is_none());
+    }
+
+    #[test]
+    fn egui_double_shift_restarts_after_expired_tap_in_editor_and_tree_not_terminal() {
+        let context = Context::default();
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        flush(&context, &mut studio);
+        let mut time_ms = 1_000u64;
+        for (focus, enabled) in [
+            (Action::FocusEditor, true),
+            (Action::ActivatePanel(PanelId::Project), true),
+            (Action::ActivatePanel(PanelId::Terminal), false),
+            (Action::FocusEditor, true),
+        ] {
+            // Меняем владельца ввода без запуска PTY внутри модельного теста.
+            let _ = studio.presentation.dispatch(focus);
+            time_ms += 1_000;
+            for (at, key, down) in [
+                (0, KeyboardKey::ShiftLeft, true),
+                (30, KeyboardKey::ShiftLeft, false),
+                (430, KeyboardKey::ShiftRight, true),
+                (460, KeyboardKey::ShiftRight, false),
+                (530, KeyboardKey::ShiftLeft, true),
+                (560, KeyboardKey::ShiftLeft, false),
+            ] {
+                context
+                    .run_headless_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), SCREEN)),
+                            time: Some((time_ms + at) as f64 / 1000.),
+                            events: shift_key(key, down).into(),
+                            ..Default::default()
+                        },
+                        |ui| studio.workbench(ui),
+                    )
+                    .drop_without_applying_deltas();
+                assert_eq!(
+                    studio.presentation.search_model().is_some(),
+                    enabled && at == 560,
+                );
+            }
+            if enabled {
+                let _ = studio.presentation.dispatch(Action::Escape);
+            }
+        }
     }
 
     #[test]
