@@ -34,6 +34,7 @@ mod deletion;
 mod file_copy;
 mod movement;
 mod naming;
+mod nbt;
 mod undo;
 
 pub(crate) struct ProjectIo {
@@ -462,7 +463,7 @@ impl ProjectIo {
             .name("msstudio-editor-nbt".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job.execute(repository)
+                    nbt::execute(repository, job)
                 }))
                 .unwrap_or(NbtOutcome::Failed(crate::localization::Key::NbtSaveFailed));
                 if sender.send(result).is_ok() {
@@ -5689,7 +5690,7 @@ mod tests {
         let settle = |state: &mut Presentation| {
             let job = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
             let id = job.id;
-            assert!(state.finish_nbt_job(id, job.execute(Ok(repo.clone()))));
+            assert!(state.finish_nbt_job(id, nbt::execute(Ok(repo.clone()), job)));
         };
         action(&mut state, &repo, Action::OpenFile(level));
         assert!(state.update_text(level, r#"{"x":43,"new":1}"#.into(), now));

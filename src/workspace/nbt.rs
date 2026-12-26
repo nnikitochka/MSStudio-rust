@@ -11,7 +11,7 @@ use msstudio::{
         MAX_JSON_BYTES, NbtChoices, NbtDocument, NbtError, NbtJsonAnalysis, NbtJsonError,
         NbtTypeChoice,
     },
-    projects::{NbtSnapshot, ProjectError, ProjectRepository},
+    projects::NbtSnapshot,
 };
 
 use crate::localization::Key;
@@ -31,7 +31,7 @@ impl NbtState {
         if cfg!(target_os = "linux")
             && let Ok(projected) = source.document().project_json()
         {
-            let view = PreviewText::for_path(projected.text, json_path());
+            let view = PreviewText::for_path(projected.text, nbt_json_path());
             if !view.pathological_editor_size()
                 && let Some(editor) =
                     BufferState::new(&view, Some(TextLimit::new(MAX_JSON_BYTES, false, false)))
@@ -134,9 +134,9 @@ impl NbtJobId {
 
 pub(crate) struct NbtJob {
     pub(crate) id: NbtJobId,
-    source: NbtSnapshot,
-    text: DocumentSnapshot,
-    choices: Option<NbtChoices>,
+    pub(crate) source: NbtSnapshot,
+    pub(crate) text: DocumentSnapshot,
+    pub(crate) choices: Option<NbtChoices>,
 }
 
 pub(crate) enum NbtOutcome {
@@ -145,7 +145,7 @@ pub(crate) enum NbtOutcome {
     Failed(Key),
 }
 
-fn json_path() -> &'static Path {
+pub(crate) fn nbt_json_path() -> &'static Path {
     Path::new("nbt.json")
 }
 
@@ -159,54 +159,11 @@ fn analysis_bytes(analysis: &NbtJsonAnalysis) -> usize {
             .sum::<usize>()
 }
 
-fn json_error(error: NbtJsonError) -> Key {
+pub(crate) fn nbt_json_notice(error: NbtJsonError) -> Key {
     match error {
         NbtJsonError::MissingType(_) => Key::NbtMissingType,
         NbtJsonError::Limit => Key::EditorDocumentLimit,
         _ => Key::NbtInvalidJson,
-    }
-}
-
-impl NbtJob {
-    pub(crate) fn execute(self, repository: Result<ProjectRepository, ProjectError>) -> NbtOutcome {
-        let text = self.text.text();
-        if self.id.save {
-            let result = self
-                .source
-                .document()
-                .prepare_json(text, self.choices.as_ref());
-            let prepared = match result {
-                Ok(prepared) => prepared,
-                Err(error) => return NbtOutcome::Failed(json_error(error)),
-            };
-            // Читаем актуальную привязку корня внутри той же операции репозитория.
-            match repository.and_then(|repo| {
-                repo.with_project(&self.source.project(), |project| {
-                    project.save_nbt(&self.source, prepared)
-                })
-            }) {
-                Ok(source) => NbtOutcome::Saved(source),
-                Err(
-                    ProjectError::SaveConflict
-                    | ProjectError::RootBindingChanged
-                    | ProjectError::RootNotFound
-                    | ProjectError::ProjectNotFound,
-                ) => NbtOutcome::Failed(Key::NbtSaveConflict),
-                Err(ProjectError::SaveUnsupported) => NbtOutcome::Failed(Key::NbtSaveUnsupported),
-                Err(_) => NbtOutcome::Failed(Key::NbtSaveFailed),
-            }
-        } else {
-            let analysis = self
-                .source
-                .document()
-                .analyze_json(text, self.choices.as_ref());
-            NbtOutcome::Analyzed(analysis.map(|analysis| {
-                (
-                    analysis,
-                    PreviewText::for_engine_snapshot(self.text, json_path()),
-                )
-            }))
-        }
     }
 }
 
@@ -395,6 +352,8 @@ impl Workspace {
             }
             outcome => outcome,
         };
+        let release_clean =
+            matches!(outcome, NbtOutcome::Saved(_)) && self.active_file != Some(job.file);
         let edit = self
             .nbt_edit_mut(job.file)
             .expect("активное состояние защищено от вытеснения");
@@ -410,7 +369,7 @@ impl Workspace {
                 edit.notice = None;
             }
             NbtOutcome::Analyzed(Err(error)) if !edit.saving => {
-                edit.notice = Some(json_error(error));
+                edit.notice = Some(nbt_json_notice(error));
             }
             NbtOutcome::Saved(source) => {
                 edit.source = source;
@@ -428,6 +387,10 @@ impl Workspace {
             }
             NbtOutcome::Failed(notice) if !edit.saving => edit.notice = Some(notice),
             _ => return false,
+        }
+        if release_clean {
+            self.nbts.remove(&job.file);
+            self.defer_tab(job.file, false);
         }
         true
     }

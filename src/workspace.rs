@@ -22,7 +22,7 @@ mod image;
 mod large_text;
 mod nbt;
 pub(crate) use large_text::LargeTab;
-pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState};
+pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_json_notice, nbt_json_path};
 pub(crate) mod navigation;
 mod project;
 mod selection;
