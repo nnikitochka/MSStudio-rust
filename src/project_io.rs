@@ -5731,8 +5731,19 @@ mod tests {
         settle(&mut state);
         assert_eq!(state.dispatch(choose), Effect::None);
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        settle(&mut state);
+        let saving = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
+        action(&mut state, &repo, Action::OpenFile(other));
+        assert!(state.nbt_pending_exit(&[level]));
+        assert!(state.finish_nbt_job(saving.id, nbt::execute(Ok(repo.clone()), saving)));
         assert!(!state.nbt_pending_exit(&[level]));
+        let reopen = state.dispatch(Action::OpenFile(level));
+        assert!(matches!(
+            reopen,
+            Effect::Project(ProjectOperation::ReadFile { .. })
+        ));
+        complete(&mut state, &repo, reopen);
+        let reopened = state.model().editor.document.unwrap();
+        assert_ne!(reopened.nbt_edit.unwrap().generation, edit.generation);
         let saved = project.read_nbt(&source).unwrap().unwrap();
         let children: Vec<_> = saved.children(saved.root()).collect();
         assert_eq!(saved.node(children[0]).unwrap().kind, TagKind::Int);

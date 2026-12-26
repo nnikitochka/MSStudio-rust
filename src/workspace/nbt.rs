@@ -1,7 +1,10 @@
 //! Проекция NBT живёт в редакторе, но никогда не становится текстовым черновиком.
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,6 +22,11 @@ use crate::localization::Key;
 use super::{FileId, FileKind, PreviewText, Workspace, edit::buffer::BufferState};
 
 const ANALYSIS_DELAY: Duration = Duration::from_millis(150);
+static NBT_CHOICE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_choice_generation() -> u64 {
+    NBT_CHOICE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) enum NbtState {
     Ready(Arc<NbtDocument>),
@@ -50,7 +58,7 @@ impl NbtState {
                     editor,
                     saved,
                     generation: 0,
-                    serial: 0,
+                    serial: next_choice_generation(),
                     dirty: false,
                     due: None,
                     choices: None,
@@ -94,7 +102,7 @@ impl NbtEditSession {
     }
 
     fn invalidate(&mut self, due: Instant) {
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = next_choice_generation();
         self.due = Some(due);
         self.analysis = None;
         self.notice = None;

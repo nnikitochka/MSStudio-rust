@@ -12,7 +12,7 @@ pub(super) fn execute(
 ) -> NbtOutcome {
     let text = job.text.text();
     if job.id.is_save() {
-        let result = self
+        let result = job
             .source
             .document()
             .prepare_json(text, job.choices.as_ref());
@@ -37,7 +37,7 @@ pub(super) fn execute(
             Err(_) => NbtOutcome::Failed(Key::NbtSaveFailed),
         }
     } else {
-        let analysis = self
+        let analysis = job
             .source
             .document()
             .analyze_json(text, job.choices.as_ref());
