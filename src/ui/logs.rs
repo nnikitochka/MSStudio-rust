@@ -291,6 +291,7 @@ impl Studio {
             vec2(child.available_width().max(0.), 24.),
             TextEdit::singleline(&mut query)
                 .id(query_id.with("input"))
+                .align(Align2::LEFT_CENTER)
                 .hint_text(self.localization.text(Key::LogsFilter))
                 .char_limit(256),
         );

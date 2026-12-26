@@ -435,9 +435,15 @@ impl Pane {
 
     pub fn modal(&mut self, ui: &mut Ui, localization: Localization) {
         if self.closing_window {
-            egui::Modal::new(egui::Id::unique("terminal-closing")).show(ui.ctx(), |ui| {
-                ui.label(localization.text(Key::TerminalClosing));
-            });
+            egui::Modal::new(egui::Id::unique("terminal-closing"))
+                .frame(egui::Frame::popup(ui.style()).inner_margin(16))
+                .show(ui.ctx(), |ui| {
+                    modal_action::dialog_style(ui);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(localization.text(Key::TerminalClosing));
+                    });
+                });
             return;
         }
         let Some(close) = self.confirm else {
@@ -451,12 +457,13 @@ impl Pane {
         let mut cancel = false;
         let mut accepted = false;
         let response = modal_action::show(
-            egui::Modal::new(id),
+            egui::Modal::new(id).frame(egui::Frame::popup(ui.style()).inner_margin(16)),
             ui.ctx(),
             Some(stage),
             Fields::Preserve,
             |ui, primary| {
-                ui.set_max_width(360.);
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(240., 400.));
+                modal_action::dialog_style(ui);
                 let server_tab = match close {
                     Close::Session(id) => self
                         .sessions
@@ -477,17 +484,24 @@ impl Pane {
                         })
                     }
                 };
-                let is_server = server_tab.is_some();
+                let (title, close_label) = match (close, server_tab.is_some()) {
+                    (Close::Window, _) => {
+                        (Key::TerminalConfirmWindowTitle, Key::TerminalCloseWindow)
+                    }
+                    (_, true) => (Key::TerminalConfirmServerTitle, Key::ToolbarStop),
+                    _ => (Key::TerminalConfirmTitle, Key::TerminalClose),
+                };
+                modal_action::title(ui, localization.text(title));
+                // Warning, not an ordinary successful operation: show the
+                // consequence separately from the heading and use a danger action.
                 ui.label(prompt);
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    cancel = ui.button(localization.text(Key::TerminalCancel)).clicked();
-                    let close_label = if is_server {
-                        Key::ToolbarStop
-                    } else {
-                        Key::TerminalClose
-                    };
-                    accepted = primary.button(
+                modal_action::footer(ui, |ui| {
+                    cancel = ui
+                        .add(modal_action::dialog_button(
+                            localization.text(Key::TerminalCancel),
+                        ))
+                        .clicked();
+                    accepted = primary.destructive_button(
                         ui,
                         localization.text(close_label),
                         match close {

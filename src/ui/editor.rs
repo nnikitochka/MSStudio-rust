@@ -1469,30 +1469,52 @@ impl Studio {
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {
         let painter = ui.painter().with_clip_rect(rect);
-        let center = rect.center();
-        glyph(
+        let width = (rect.width() - 16.).max(1.);
+        let prompt = super::widgets::centered_galley(
             &painter,
-            Icon::Cube,
-            center - vec2(0., 24.),
-            34.,
-            self.palette.secondary,
-        );
-        text(
-            &painter,
-            center + vec2(0., 10.),
-            Align2::CENTER_CENTER,
             self.localization.text(model.empty_prompt),
             metrics::BODY_SIZE,
             self.palette.muted,
+            width,
         );
-        text(
+        let hint = super::widgets::centered_galley(
             &painter,
-            center + vec2(0., 36.),
-            Align2::CENTER_CENTER,
             self.localization.text(model.empty_shortcut),
             metrics::SMALL_SIZE,
             self.palette.muted,
+            width,
         );
+        let show_hint = prompt.size().y + hint.size().y + 8. <= (rect.height() - 8.).max(0.);
+        let text_height = prompt.size().y + if show_hint { hint.size().y + 8. } else { 0. };
+        let show_icon = text_height + 44. <= (rect.height() - 8.).max(0.);
+        let height = text_height + if show_icon { 44. } else { 0. };
+        let mut y = rect.center().y - height / 2.;
+        if show_icon {
+            glyph(
+                &painter,
+                Icon::Cube,
+                pos2(rect.center().x, y + 17.),
+                34.,
+                self.palette.secondary,
+            );
+            y += 44.;
+        }
+        painter.galley(
+            pos2(
+                rect.center().x - prompt.rect.center().x,
+                y - prompt.rect.top(),
+            ),
+            prompt.clone(),
+            color(self.palette.muted),
+        );
+        if show_hint {
+            y += prompt.size().y + 8.;
+            painter.galley(
+                pos2(rect.center().x - hint.rect.center().x, y - hint.rect.top()),
+                hint,
+                color(self.palette.muted),
+            );
+        }
     }
 }
 

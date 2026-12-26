@@ -38,7 +38,7 @@ impl Studio {
             Fields::SubmitSingleLine,
             |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 450.));
-                ui.spacing_mut().item_spacing.y = 8.;
+                modal_action::dialog_style(ui);
                 let t = self.localization;
                 match model {
                     NameModel::Progress(key) => {
@@ -55,7 +55,7 @@ impl Studio {
                         folder_barrier,
                         original,
                     } => {
-                        ui.heading(t.text(title));
+                        modal_action::title(ui, t.text(title));
                         ui.weak(context);
                         if folder_barrier {
                             ui.weak(t.text(Key::ProjectNameFolderBarrierExplain));
@@ -95,17 +95,23 @@ impl Studio {
                         if let Some(error) = error {
                             ui.label(t.text(error));
                         }
-                        ui.horizontal(|ui| {
-                            if ui.button(t.text(Key::ProjectImportCancel)).clicked() {
+                        modal_action::footer(ui, |ui| {
+                            if ui
+                                .add(modal_action::dialog_button(
+                                    t.text(Key::ProjectImportCancel),
+                                ))
+                                .clicked()
+                            {
                                 actions.push(NameAction::Cancel);
                             }
-                            if primary.button(ui, t.text(Key::ProjectNameApply), can_submit) {
+                            if primary.footer_button(ui, t.text(Key::ProjectNameApply), can_submit)
+                            {
                                 actions.push(NameAction::Submit);
                             }
                         });
                     }
                     NameModel::Uncertain(paths) => {
-                        ui.heading(t.text(Key::ProjectNameUncertainTitle));
+                        modal_action::title(ui, t.text(Key::ProjectNameUncertainTitle));
                         ui.label(t.text(Key::ProjectNameUncertainBody));
                         ScrollArea::vertical()
                             .max_height(240.)
@@ -114,9 +120,11 @@ impl Studio {
                                     ui.label(path);
                                 }
                             });
-                        if primary.button(ui, t.text(Key::ProjectsClose), true) {
-                            actions.push(NameAction::Cancel);
-                        }
+                        modal_action::footer(ui, |ui| {
+                            if primary.footer_button(ui, t.text(Key::ProjectsClose), true) {
+                                actions.push(NameAction::Cancel);
+                            }
+                        });
                     }
                 }
             },

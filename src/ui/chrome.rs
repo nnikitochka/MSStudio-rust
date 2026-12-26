@@ -34,10 +34,17 @@ impl Studio {
 
         actions.extend(self.chrome_icon(ui, "main-menu", toolbar_cell(left, middle), model.menu));
         left += button + 7.;
-        left = self.project_widget(ui, left, middle, model, actions);
+        let window_left =
+            self.window_controls(ui, rect.right(), middle, &model.window_controls, actions);
+        let mut right = window_left - gap;
+        let root_min = if model.add_root.is_some() {
+            2. * metrics::ROOT_CHIP_BUTTON_SIZE + metrics::ROOT_CHIP_GAP
+        } else {
+            0.
+        };
+        let project_max = (right - left - 2. * gap - root_min - metrics::TOOLBAR_DRAG_MIN).max(60.);
+        left = self.project_widget(ui, left, middle, project_max, model, actions);
         left += gap;
-        let mut right =
-            self.window_controls(ui, rect.right(), middle, &model.window_controls, actions) - gap;
         let run_slot = model
             .server_run
             .as_ref()
@@ -50,9 +57,12 @@ impl Studio {
             } else {
                 0.
             };
-            let available =
-                (right - left - 2. * button - metrics::TOOLBAR_DRAG_MIN - gap - run_width).max(0.);
-            left = self.roots_widget(ui, left, middle, available, model, actions) + gap;
+            let hard_limit = (right - left - metrics::TOOLBAR_DRAG_MIN - gap).max(0.);
+            let available = (hard_limit - 2. * button - run_width)
+                .max(root_min.min(hard_limit))
+                .min(hard_limit);
+            left = self.roots_widget(ui, left, middle, available, model, actions);
+            left += gap;
         }
         if !model.branch.is_empty() {
             ui.painter().line_segment(
@@ -112,6 +122,7 @@ impl Studio {
         model: &ToolbarModel,
         actions: &mut Vec<Action>,
     ) -> f32 {
+        let limit = left + available;
         let widths = model
             .roots
             .iter()
@@ -177,7 +188,7 @@ impl Studio {
             }
             left = rect.right() + metrics::ROOT_CHIP_GAP;
         }
-        if slots.len() < model.roots.len() {
+        if slots.len() < model.roots.len() && left + metrics::ROOT_CHIP_BUTTON_SIZE <= limit {
             let rect = root_button(left, middle);
             let label = self.localization.text(Key::ToolbarRootOverflow);
             let response =
@@ -218,7 +229,9 @@ impl Studio {
             }
             left = rect.right() + metrics::ROOT_CHIP_GAP;
         }
-        if let Some(control) = model.add_root {
+        if let Some(control) = model.add_root
+            && left + metrics::ROOT_CHIP_BUTTON_SIZE <= limit
+        {
             let rect = root_button(left, middle);
             actions.extend(self.chrome_icon(ui, "add-server-root", rect, control));
             left = rect.right();
@@ -251,12 +264,18 @@ impl Studio {
         ui: &mut Ui,
         left: f32,
         middle: f32,
+        max_width: f32,
         model: &ToolbarModel,
         actions: &mut Vec<Action>,
     ) -> f32 {
-        let width =
-            (30. + text_width(ui.painter(), &model.project, metrics::BODY_SIZE) + 28.).min(240.);
-        let rect = Rect::from_min_size(pos2(left, middle - 15.), vec2(width, 30.));
+        const CONTROL: f32 = 30.;
+        const LOGO: f32 = 23.;
+        const INSET: f32 = (CONTROL - LOGO) * 0.5;
+        const LABEL: f32 = INSET + LOGO + 7.;
+        let width = (LABEL + text_width(ui.painter(), &model.project, metrics::BODY_SIZE) + 28.)
+            .min(240.)
+            .min(max_width);
+        let rect = Rect::from_min_size(pos2(left, middle - CONTROL * 0.5), vec2(width, CONTROL));
         let control = model.project_button;
         let label = self.localization.text(control.label);
         let response = control_response(ui, "project-selector", rect, label, control.enabled);
@@ -267,7 +286,10 @@ impl Studio {
                 color(self.palette.toolbar_hover),
             );
         }
-        let logo = Rect::from_center_size(rect.left_center() + vec2(11.5, 0.), vec2(23., 23.));
+        let logo = Rect::from_center_size(
+            rect.left_center() + vec2(INSET + LOGO * 0.5, 0.),
+            vec2(LOGO, LOGO),
+        );
         ui.painter()
             .rect_filled(logo, 5., color(self.palette.accent));
         glyph(
@@ -277,15 +299,26 @@ impl Studio {
             16.,
             self.palette.on_accent,
         );
-        text(
-            &ui.painter()
-                .with_clip_rect(rect.with_max_x(rect.right() - 26.)),
-            rect.left_center() + vec2(30., 0.),
-            Align2::LEFT_CENTER,
-            &model.project,
-            metrics::BODY_SIZE,
-            self.palette.primary,
-        );
+        let label_rect = rect
+            .with_min_x(rect.left() + LABEL)
+            .with_max_x(rect.right() - 26.);
+        if label_rect.width() > 0. {
+            let painter = ui.painter().with_clip_rect(label_rect);
+            let mut job = eframe::egui::text::LayoutJob::simple(
+                model.project.to_string(),
+                eframe::egui::FontId::proportional(metrics::BODY_SIZE),
+                color(self.palette.primary),
+                label_rect.width(),
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                label_rect.left_center() - vec2(0., galley.size().y / 2.),
+                galley,
+                color(self.palette.primary),
+            );
+        }
         glyph(
             ui.painter(),
             control.icon,
@@ -442,7 +475,14 @@ impl Studio {
                 model.notification_unread,
             ),
         ] {
-            actions.extend(self.rail_button(ui, id, rect, control, unread));
+            actions.extend(self.rail_button(
+                ui,
+                id,
+                rect,
+                control,
+                matches!(id, "logs-tool" | "notifications-tool"),
+                unread,
+            ));
         }
     }
 
@@ -452,10 +492,11 @@ impl Studio {
         id: &str,
         hit: Rect,
         control: Control,
+        right: bool,
         unread: Option<crate::presentation::NotificationSeverity>,
     ) -> Option<Action> {
         // SquareStripeButtonLook paints a 30×30 background inside a 37×40 hit target.
-        let painted = Rect::from_min_max(hit.min + vec2(5., 5.), hit.max - vec2(2., 5.));
+        let painted = stripe_button_rect(hit, right);
         let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
         let label = self.localization.text(control.label);
         let response = control_response(ui, id, hit.intersect(safe_window), label, control.enabled);
@@ -493,7 +534,13 @@ impl Studio {
                 color(super::notifications::severity_color(self.palette, severity)),
             );
         }
-        let response = response.on_hover_text(label);
+        let mut tooltip = eframe::egui::Tooltip::for_enabled(&response);
+        tooltip.popup = tooltip.popup.align(if right {
+            eframe::egui::RectAlign::LEFT
+        } else {
+            eframe::egui::RectAlign::RIGHT
+        });
+        tooltip.show(|ui| ui.label(label));
         (control.enabled && response.clicked()).then_some(control.action)
     }
 
@@ -799,9 +846,26 @@ fn menu_item(
     response
 }
 
+// The right stripe mirrors the left with the same outer margin.
+fn stripe_button_rect(hit: Rect, right: bool) -> Rect {
+    let (left, right) = if right { (2., 5.) } else { (5., 2.) };
+    Rect::from_min_max(hit.min + vec2(left, 5.), hit.max - vec2(right, 5.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_stripe_buttons_have_mirrored_outer_margins() {
+        let hit = Rect::from_min_size(pos2(0., 0.), vec2(37., 40.));
+        let left = stripe_button_rect(hit, false);
+        let right = stripe_button_rect(hit, true);
+        assert_eq!(left.size(), vec2(30., 30.));
+        assert_eq!(right.size(), left.size());
+        assert_eq!(left.left(), hit.right() - right.right());
+        assert_eq!(right.left(), hit.right() - left.right());
+    }
 
     #[test]
     fn chips_fit_and_keep_selected_and_plus_with_overflow_at_minimum_width() {

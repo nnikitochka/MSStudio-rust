@@ -102,9 +102,9 @@ fn top_thumb_stays_hidden_until_hover_and_disappears_when_tabs_fit() {
     strip.point(0.01, pos2(110., 50.));
     assert!(thumb(&strip.idle(0.14).0, dark).is_none());
     let rect = thumb(&strip.idle(0.14).0, dark).expect("появился после задержки и анимации");
-    assert_eq!(rect, Rect::from_min_size(pos2(20., 21.), vec2(43., 3.)));
+    assert_eq!(rect, Rect::from_min_size(pos2(28., 22.), vec2(39., 3.)));
 
-    let (out, _) = strip.point(0.01, pos2(22., 23.));
+    let (out, _) = strip.point(0.01, pos2(30., 24.));
     assert_eq!(thumb(&out, bright).unwrap().height(), 5.);
     strip.point(0.01, pos2(220., 80.));
     assert!(thumb(&strip.idle(0.29).0, dark).is_some());
@@ -121,7 +121,7 @@ fn top_track_pages_jumps_and_drags_in_both_directions() {
     let mut strip = Strip::new(640., 0.);
     let left = PointerButton::Primary;
     let middle = PointerButton::Middle;
-    let end = pos2(187., 23.);
+    let end = pos2(180., 24.);
     strip.point(0., end);
     strip.idle(0.29);
 
@@ -139,7 +139,7 @@ fn top_track_pages_jumps_and_drags_in_both_directions() {
     assert_eq!(strip.idle(0.02).1, 480.);
     strip.frame(0.001, vec![press(end, left, false)]);
 
-    let start = pos2(23., 23.);
+    let start = pos2(30., 24.);
     let (out, offset) = strip.frame(
         0.01,
         vec![
@@ -151,7 +151,7 @@ fn top_track_pages_jumps_and_drags_in_both_directions() {
     assert_eq!(offset, 0.);
     assert_eq!(
         thumb(&out, 0x434344).unwrap().left(),
-        Strip::header().left()
+        Strip::header().left() + metrics::TAB_SCROLLBAR_EDGE_INSET
     );
 
     // Сохраняем захват при выходе мыши из полосы; обе крайние позиции достижимы.
@@ -177,7 +177,7 @@ fn top_track_pages_jumps_and_drags_in_both_directions() {
 fn thumb_is_grabbable_before_fade_and_press_does_not_round_offset() {
     let mut strip = Strip::new(40_000., 50.);
     let left = PointerButton::Primary;
-    let handle = pos2(23., 23.);
+    let handle = pos2(30., 24.);
     strip.idle(0.);
     let (out, offset) = strip.frame(
         0.01,
@@ -185,5 +185,5 @@ fn thumb_is_grabbable_before_fade_and_press_does_not_round_offset() {
     );
     assert_eq!(offset, 50.);
     assert!(thumb(&out, 0x535455).is_none());
-    assert!(strip.point(0.01, pos2(43., 23.)).1 > 4_000.);
+    assert!(strip.point(0.01, pos2(50., 24.)).1 > 4_000.);
 }
