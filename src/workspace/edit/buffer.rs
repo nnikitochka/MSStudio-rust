@@ -3,8 +3,8 @@
 use std::{borrow::Cow, ops::Range, sync::Arc, time::Instant};
 
 use msstudio::editor_engine::{
-    Command, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement, Revision, Selection,
-    TextLimit,
+    Command, DocumentSnapshot, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement,
+    Revision, Selection, TextLimit,
 };
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -864,10 +864,19 @@ impl EditorSlot {
         }
     }
 
-    fn begin_revision(&mut self, now: Instant) {
+    fn nbt_before(&self) -> Option<DocumentSnapshot> {
+        match self {
+            Self::Nbt(edit) if edit.analysis.is_some() || edit.paint.is_some() => {
+                Some(edit.editor.buffer.view().clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn begin_revision(&mut self, now: Instant, nbt_before: Option<&DocumentSnapshot>) {
         match self {
             Self::Text(state) => state.begin_revision(now),
-            Self::Nbt(edit) => edit.changed(now),
+            Self::Nbt(edit) => edit.changed(now, nbt_before.map(DocumentSnapshot::text)),
         }
     }
 }
@@ -1089,6 +1098,7 @@ impl Workspace {
         }
         let disk_bytes = state.disk_snapshot_bytes();
         let full_weight = state.full_weight();
+        let nbt_before = editable.then(|| state.nbt_before()).flatten();
         let mut text_changed = false;
         if state
             .editor()
@@ -1469,7 +1479,7 @@ impl Workspace {
             }
         }
         if text_changed {
-            state.begin_revision(now);
+            state.begin_revision(now, nbt_before.as_ref());
             feedback.text_changed = true;
         }
         self.put_editor_slot(input.id, state);

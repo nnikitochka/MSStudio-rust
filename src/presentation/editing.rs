@@ -132,8 +132,19 @@ impl Presentation {
             _ => None,
         };
         let changed = self.workspace.finish_nbt_job(job, outcome);
-        if changed && let Some(key) = notice {
-            self.session_notice(key);
+        if changed {
+            if let Some(key) = notice {
+                self.session_notice(key);
+            } else if !job.is_save()
+                && matches!(
+                    self.projects.notice,
+                    Some(Key::NbtAnalysisPending | Key::NbtInvalidJson | Key::NbtSaveUnsupported)
+                )
+            {
+                // Убираем разовый ответ на Ctrl+S после принятия ответа
+                // анализатора. Точная ошибка остаётся в самом редакторе.
+                self.projects.notice = None;
+            }
         }
         changed
     }

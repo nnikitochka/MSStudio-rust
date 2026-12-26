@@ -5827,6 +5827,23 @@ mod tests {
         assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::None);
         action(&mut state, &repo, Action::OpenFile(level));
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        assert!(
+            !state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .saving
+        );
+        let first = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
+        let stale_id = first.id;
+        assert!(state.finish_nbt_job(
+            stale_id,
+            nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), first)
+        ));
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         settle(&mut state);
         assert_eq!(fs::read(&path).unwrap(), raw);
         assert!(matches!(
@@ -5840,7 +5857,6 @@ mod tests {
                 .notice,
             Some(Key::NbtMissingType)
         ));
-        settle(&mut state);
         let document = state.model().editor.document.unwrap();
         let revision = document.editor_buffer.unwrap().revision;
         let edit = document.nbt_edit.unwrap();
@@ -5854,7 +5870,43 @@ mod tests {
             .unwrap() as u16;
         let choose = Action::ChooseNbtType(level, edit.generation, revision, byte, choice);
         assert_eq!(state.dispatch(choose), Effect::Changed);
+        // Старую семантику отвергаем сразу, прежняя полная раскладка
+        // остаётся доступной исключительно для отрисовки.
+        assert_eq!(state.dispatch(choose), Effect::None);
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        assert!(
+            !state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .saving
+        );
+        assert!(!state.finish_nbt_job(stale_id, NbtOutcome::Failed(Key::NbtSaveFailed)));
+        action(&mut state, &repo, Action::OpenFile(other));
+        assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::None);
+        action(&mut state, &repo, Action::OpenFile(level));
+        for _ in 0..6 {
+            let frame = state.model().editor.document.unwrap().nbt_edit.unwrap();
+            assert!(frame.analysis.is_none());
+            assert!(Arc::ptr_eq(frame.paint.as_ref().unwrap(), &analysis));
+        }
         settle(&mut state);
+        let new_frame = state.model().editor.document.unwrap().nbt_edit.unwrap();
+        assert!(new_frame.paint.is_none());
+        let published = new_frame.analysis.unwrap();
+        assert!(published.unresolved.is_empty());
+        assert_eq!(published.hints.len(), analysis.hints.len());
+        for (old, new) in analysis.hints.iter().zip(&published.hints) {
+            assert_eq!(old.range, new.range);
+            if old.range.start == byte as usize {
+                assert_eq!(new.ty.unwrap().kind, TagKind::Byte);
+            } else {
+                assert_eq!(old.ty, new.ty);
+            }
+        }
         assert_eq!(state.dispatch(choose), Effect::None);
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         let saving = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
@@ -5925,7 +5977,58 @@ mod tests {
         assert_eq!(saved.value(children[0]).as_deref(), Some("43"));
         assert_eq!(saved.node(children[1]).unwrap().kind, TagKind::Byte);
 
+        let prior = state.model().editor.document.unwrap();
+        let canonical = prior.document.text.as_ref().to_owned();
+        let malformed = canonical.replace(r#""new": 1"#, r#""new": }"#);
+        assert_ne!(canonical, malformed);
+        assert!(state.update_text(level, malformed, now));
+        let waiting = state.model().editor.document.unwrap();
+        assert!(waiting.document.analysis().is_none());
+        let proof = waiting.nbt_edit.unwrap().paint.unwrap();
+        assert!(
+            proof
+                .hints
+                .iter()
+                .any(|hint| { waiting.document.text.get(hint.range.clone()) == Some("43") })
+        );
+        settle(&mut state);
+        let invalid = state.model().editor.document.unwrap();
+        assert!(invalid.document.first_error().is_some());
+        assert!(invalid.document.analysis().is_some());
+        assert!(invalid.nbt_edit.as_ref().unwrap().analysis.is_none());
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        assert!(
+            !state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .saving
+        );
+        assert!(state.update_text(level, canonical.replace(r#""new": 1"#, r#""new": 1,"#), now));
+        let outdated = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
         assert!(state.update_text(level, r#"{"x":44,"new":1}"#.into(), now));
+        assert!(!state.finish_nbt_job(
+            outdated.id,
+            nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), outdated)
+        ));
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        assert!(
+            !state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .saving
+        );
+        settle(&mut state);
+        let repaired = state.model().editor.document.unwrap();
+        assert!(repaired.document.first_error().is_none());
+        assert!(repaired.nbt_edit.unwrap().analysis.is_some());
         fs::write(&path, raw).unwrap();
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         settle(&mut state);

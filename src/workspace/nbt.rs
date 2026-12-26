@@ -21,6 +21,9 @@ use crate::localization::Key;
 
 use super::{FileId, FileKind, PreviewText, Workspace, edit::buffer::BufferState};
 
+mod paint;
+use paint::project_paint;
+
 const ANALYSIS_DELAY: Duration = Duration::from_millis(150);
 static NBT_CHOICE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -64,6 +67,8 @@ impl NbtState {
                     due: None,
                     choices: None,
                     analysis: Some(analysis),
+                    paint: None,
+                    paint_anchor: None,
                     saving: false,
                     notice: None,
                 }));
@@ -83,6 +88,11 @@ pub(crate) struct NbtEditSession {
     due: Option<Instant>,
     choices: Option<NbtChoices>,
     pub(crate) analysis: Option<Arc<NbtJsonAnalysis>>,
+    // Только визуальные диапазоны. Любое действие использует свежий analysis.
+    pub(crate) paint: Option<Arc<NbtJsonAnalysis>>,
+    // Невидимый диапазон изменяемого литерала: следующая правка того же
+    // значения сохраняет доказательство стабильности соседних подсказок.
+    paint_anchor: Option<std::ops::Range<usize>>,
     pub(crate) saving: bool,
     pub(crate) notice: Option<Key>,
 }
@@ -96,16 +106,31 @@ impl NbtEditSession {
         self.dirty || self.saving
     }
 
-    pub(super) fn changed(&mut self, now: Instant) {
+    pub(super) fn changed(&mut self, now: Instant, previous: Option<&str>) {
         self.dirty = self.editor.buffer.text() != self.saved.text();
         self.choices = None;
         self.invalidate(now + ANALYSIS_DELAY);
+        self.paint = self.paint.take().and_then(|paint| {
+            project_paint(
+                paint,
+                previous?,
+                self.editor.buffer.text(),
+                &mut self.paint_anchor,
+            )
+        });
+        if self.paint.is_none() {
+            self.paint_anchor = None;
+        }
     }
 
     fn invalidate(&mut self, due: Instant) {
         self.serial = next_choice_generation();
         self.due = Some(due);
-        self.analysis = None;
+        // При выборе типа текст не изменяется. До готовности новой
+        // ревизии показывается прежняя целостная раскладка подсказок.
+        if let Some(analysis) = self.analysis.take() {
+            self.paint = Some(analysis);
+        }
         self.notice = None;
     }
 
@@ -117,6 +142,7 @@ impl NbtEditSession {
             + self
                 .analysis
                 .as_ref()
+                .or(self.paint.as_ref())
                 .map_or(0, |analysis| analysis_bytes(analysis))
             + self
                 .choices
@@ -149,7 +175,7 @@ pub(crate) struct NbtJob {
 }
 
 pub(crate) enum NbtOutcome {
-    Analyzed(Result<(NbtJsonAnalysis, PreviewText), NbtJsonError>),
+    Analyzed(Result<NbtJsonAnalysis, NbtJsonError>, PreviewText),
     Saved(NbtSnapshot),
     Failed(Key),
 }
@@ -279,13 +305,20 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn nbt_blocked_save_notice(&self, file: FileId) -> Option<Key> {
+        (self.active_file == Some(file)).then_some(())?;
+        let edit = self.nbt_edit(file)?;
+        (edit.dirty && !edit.saving && edit.analysis.is_none())
+            .then_some(edit.notice.unwrap_or(Key::NbtAnalysisPending))
+    }
+
     pub(crate) fn request_nbt_save(&mut self, file: FileId) -> bool {
         if self.active_file != Some(file) {
             return false;
         }
         let Some(edit) = self
             .nbt_edit_mut(file)
-            .filter(|edit| !edit.saving && edit.dirty)
+            .filter(|edit| !edit.saving && edit.dirty && edit.analysis.is_some())
         else {
             return false;
         };
@@ -349,13 +382,13 @@ impl Workspace {
             return false;
         };
         let outcome = match outcome {
-            NbtOutcome::Analyzed(Ok((analysis, mut preview))) if !edit.saving => {
+            NbtOutcome::Analyzed(analysis, mut preview) if !edit.saving => {
                 preview.metadata.full_edit_limit = Some(MAX_JSON_BYTES);
                 let bytes = edit.editor.retained_with_metadata(&preview.metadata)
                     + edit.extra_bytes()
-                    + analysis_bytes(&analysis);
+                    + analysis.as_ref().map_or(0, analysis_bytes);
                 if self.reserve_preview(job.file, bytes) {
-                    NbtOutcome::Analyzed(Ok((analysis, preview)))
+                    NbtOutcome::Analyzed(analysis, preview)
                 } else {
                     NbtOutcome::Failed(Key::EditorDocumentLimit)
                 }
@@ -371,15 +404,23 @@ impl Workspace {
             edit.saving = false;
         }
         match outcome {
-            NbtOutcome::Analyzed(Ok((mut analysis, preview))) if !edit.saving => {
-                analysis.hints.sort_by_key(|hint| hint.range.start);
-                edit.analysis = Some(Arc::new(analysis));
+            NbtOutcome::Analyzed(analysis, preview) if !edit.saving => {
+                // Проверка синтаксиса обычного JSON публикуется независимо
+                // от успешности типизации NBT, для одной точной ревизии.
                 edit.editor.metadata = preview.metadata;
                 edit.editor.refresh_folds();
-                edit.notice = None;
-            }
-            NbtOutcome::Analyzed(Err(error)) if !edit.saving => {
-                edit.notice = Some(nbt_json_notice(error));
+                match analysis {
+                    Ok(mut analysis) => {
+                        analysis.hints.sort_by_key(|hint| hint.range.start);
+                        edit.analysis = Some(Arc::new(analysis));
+                        edit.paint = None;
+                        edit.paint_anchor = None;
+                        edit.notice = None;
+                    }
+                    Err(error) => {
+                        edit.notice = Some(nbt_json_notice(error));
+                    }
+                }
             }
             NbtOutcome::Saved(source) => {
                 edit.source = source;
@@ -389,10 +430,9 @@ impl Workspace {
                 edit.invalidate(Instant::now());
             }
             NbtOutcome::Failed(notice) if job.save => {
-                // Если быстрое Ctrl+S опередило анализ, всё равно нужны
-                // варианты типов. Саму запись никогда не повторяем.
-                edit.due = (matches!(notice, Key::NbtMissingType) && edit.analysis.is_none())
-                    .then(Instant::now);
+                // Запись никогда не повторяем. Синтаксис и варианты
+                // выбора уже принадлежат текущему подтверждённому анализу.
+                edit.due = None;
                 edit.notice = Some(notice);
             }
             NbtOutcome::Failed(notice) if !edit.saving => edit.notice = Some(notice),

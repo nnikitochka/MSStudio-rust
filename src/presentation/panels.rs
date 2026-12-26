@@ -421,6 +421,7 @@ pub(crate) struct EditorDocument {
 pub(crate) struct EditorNbtEdit {
     pub generation: u64,
     pub analysis: Option<Arc<msstudio::nbt::NbtJsonAnalysis>>,
+    pub paint: Option<Arc<msstudio::nbt::NbtJsonAnalysis>>,
     pub saving: bool,
     pub notice: Option<Key>,
 }
@@ -898,6 +899,7 @@ impl WorkbenchModel {
                         nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
                             generation: edit.choice_generation(),
                             analysis: edit.analysis.clone(),
+                            paint: edit.paint.clone(),
                             saving: edit.saving,
                             notice: edit.notice,
                         }),

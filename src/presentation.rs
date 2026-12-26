@@ -1090,7 +1090,14 @@ impl Presentation {
                 }
             }
             Action::SaveNbt(file) if self.nbt_editor_actions_allowed() => {
-                self.workspace.request_nbt_save(file)
+                if let Some(notice) = self.workspace.nbt_blocked_save_notice(file) {
+                    // Ctrl+S не теряется молча и не запускает запись из
+                    // предварительной визуальной проекции.
+                    self.session_notice(notice);
+                    true
+                } else {
+                    self.workspace.request_nbt_save(file)
+                }
             }
             Action::ChooseNbtType(file, generation, revision, at, option)
                 if self.nbt_editor_actions_allowed() =>

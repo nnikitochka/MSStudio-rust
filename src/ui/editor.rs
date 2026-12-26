@@ -291,7 +291,7 @@ impl Studio {
             };
             if child
                 .add_enabled(
-                    document.editable && !edit.saving,
+                    document.editable && !edit.saving && edit.analysis.is_some(),
                     Button::new(self.localization.text(Key::NbtSave)),
                 )
                 .on_hover_text(&tooltip)

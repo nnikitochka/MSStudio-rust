@@ -30,14 +30,19 @@ struct Owner {
     generation: u64,
 }
 
-fn owner(active: &EditorDocument) -> Option<Owner> {
+fn display_owner(active: &EditorDocument) -> Option<Owner> {
     let edit = active.nbt_edit.as_ref()?;
-    edit.analysis.as_ref()?;
     Some(Owner {
         widget: super::surface::widget_id(active.epoch, active.id, active.generation),
         revision: active.editor_buffer.as_ref()?.revision,
         generation: edit.generation,
     })
+}
+
+fn owner(active: &EditorDocument) -> Option<Owner> {
+    // Только подтверждённая семантика текущей ревизии владеет меню и выбором.
+    active.nbt_edit.as_ref()?.analysis.as_ref()?;
+    display_owner(active)
 }
 
 /// Не оставляем меню невидимой строки или старого снимка владельцем ввода.
@@ -234,13 +239,16 @@ pub(super) fn paint(
     actions: &mut Vec<Action>,
 ) -> Option<Id> {
     let edit = active.nbt_edit.as_ref()?;
-    let analysis = edit.analysis.as_ref()?;
-    let owner = owner(active)?;
+    let current = edit.analysis.as_ref();
+    // Независимый снимок отрисовки уже содержит только доказанно применимые
+    // к видимому тексту адреса. Старую семантику здесь не используем для действий.
+    let analysis = current.or(edit.paint.as_ref())?;
+    let owner = display_owner(active)?;
     let hints = Hints::row(analysis, visual);
     let first = hints.get(0)?;
     let unknown = first.ty.is_none();
-    let problem = unknown.then(|| issue(analysis, first)).flatten();
-    let enabled = ui.is_enabled() && active.editable && !edit.saving;
+    let problem = current.and_then(|verified| unknown.then(|| issue(verified, first)).flatten());
+    let enabled = current.is_some() && ui.is_enabled() && active.editable && !edit.saving;
     let label = kind_label(first, language);
     let id = owner.widget.with((
         "nbt-hint",
@@ -258,7 +266,9 @@ pub(super) fn paint(
     let (first_chip, right) = chip(ui, id, label, at, tint, clickable, palette);
     let first_chip = first_chip.on_hover_text(if unknown {
         language
-            .text(if clickable {
+            .text(if current.is_none() {
+                edit.notice.unwrap_or(Key::NbtAnalysisPending)
+            } else if clickable {
                 Key::NbtChooseType
             } else {
                 Key::NbtTypeIssue
@@ -294,7 +304,11 @@ pub(super) fn paint(
             enabled,
             palette,
         );
-        let more = more.on_hover_text(language.text(Key::NbtMoreTypes));
+        let more = more.on_hover_text(language.text(if current.is_some() {
+            Key::NbtMoreTypes
+        } else {
+            edit.notice.unwrap_or(Key::NbtAnalysisPending)
+        }));
         if enabled {
             if more.clicked() {
                 actions.push(Action::FocusEditor);
@@ -385,6 +399,7 @@ mod tests {
                 }],
                 limited: false,
             })),
+            paint: None,
             saving: false,
             notice: None,
         });
@@ -456,6 +471,153 @@ mod tests {
         retain(&ctx, None);
         assert!(!Popup::is_id_open(&ctx, popup));
         assert_eq!(&*active.document.text, source);
+    }
+
+    #[test]
+    fn unchanged_type_chips_are_painted_in_every_pending_frame() {
+        use crate::{
+            presentation::EditorNbtEdit,
+            ui::{Studio, editor::test_fixture},
+        };
+        use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput};
+        use msstudio::nbt::{NbtType, TagKind};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let ctx = Context::default();
+        let source = "{\n  \"byte\": 1,\n  \"int\": 2,\n  \"float\": 3.0,\n  \"string\": \"s\",\n  \"new\": 4\n}";
+        let (_, mut active) = test_fixture::editor(source, "sample.json", true);
+        let type_for = |kind| NbtType {
+            kind,
+            list_element: None,
+        };
+        let known = [
+            ("1,", TagKind::Byte),
+            ("2,", TagKind::Int),
+            ("3.0,", TagKind::Float),
+            ("\"s\",", TagKind::String),
+        ];
+        let mut hints = vec![NbtJsonHint {
+            range: 0..source.len(),
+            ty: Some(type_for(TagKind::Compound)),
+            origin: None,
+        }];
+        for (literal, kind) in known {
+            let start = source.find(literal).unwrap();
+            hints.push(NbtJsonHint {
+                range: start..start + literal.len() - 1,
+                ty: Some(type_for(kind)),
+                origin: None,
+            });
+        }
+        let new_start = source.rfind('4').unwrap();
+        hints.push(NbtJsonHint {
+            range: new_start..new_start + 1,
+            ty: None,
+            origin: None,
+        });
+        let old = Arc::new(NbtJsonAnalysis {
+            revision: [0; 32],
+            hints: hints.clone(),
+            unresolved: vec![NbtTypeIssue {
+                range: new_start..new_start + 1,
+                options: vec![type_for(TagKind::Long)],
+            }],
+            limited: false,
+        });
+        active.nbt_edit = Some(EditorNbtEdit {
+            generation: 7,
+            analysis: Some(old.clone()),
+            paint: Some(old.clone()),
+            saving: false,
+            notice: None,
+        });
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 400.));
+        let frame = |active: &EditorDocument, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    retain(ui.ctx(), Some(active));
+                    let _ = studio.virtual_document(ui, screen, active, true, &mut actions);
+                },
+            );
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    eframe::egui::Shape::Text(text)
+                        if matches!(
+                            text.galley.text(),
+                            "Compound" | "Byte" | "Int" | "Float" | "String" | "Long" | "Тип?"
+                        ) =>
+                    {
+                        Some((
+                            text.galley.text().to_owned(),
+                            Rect::from_min_size(text.pos, text.galley.size()),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect::<BTreeMap<_, _>>();
+            output.drop_without_applying_deltas();
+            (labels, actions)
+        };
+        let (before, _) = frame(&active, vec![]);
+        assert_eq!(before.len(), 6);
+        // Тот же JSON, выбор типа в работе. Все метки остаются в тех же
+        // координатах на каждом кадре, а прежнее меню недоступно.
+        let edit = active.nbt_edit.as_mut().unwrap();
+        edit.generation += 1;
+        edit.analysis = None;
+        let click = before["Тип?"].center();
+        for event in [
+            None,
+            Some(Event::PointerMoved(click)),
+            Some(Event::PointerButton {
+                pos: click,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }),
+            Some(Event::PointerButton {
+                pos: click,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }),
+            None,
+        ] {
+            let (during, actions) = frame(&active, event.into_iter().collect());
+            assert_eq!(during, before);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::ChooseNbtType(..)))
+            );
+            assert!(!Popup::is_any_open(&ctx));
+        }
+        hints.last_mut().unwrap().ty = Some(type_for(TagKind::Long));
+        let fresh = Arc::new(NbtJsonAnalysis {
+            revision: [0; 32],
+            hints,
+            unresolved: Vec::new(),
+            limited: false,
+        });
+        let edit = active.nbt_edit.as_mut().unwrap();
+        edit.analysis = Some(fresh.clone());
+        edit.paint = Some(fresh);
+        let (after, _) = frame(&active, vec![]);
+        assert!(!after.contains_key("Тип?"));
+        assert!(after.contains_key("Long"));
+        for label in ["Compound", "Byte", "Int", "Float", "String"] {
+            assert_eq!(before[label], after[label]);
+        }
     }
 
     #[test]
