@@ -30,7 +30,7 @@ pub(super) mod find;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
-mod keyboard_commands;
+pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
 mod selection;
@@ -1232,6 +1232,8 @@ mod tests {
         use eframe::egui::{Context, Event, Key as KeyboardKey, Modifiers, RawInput, Shape};
 
         let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
         let (_, document) = test_fixture::editor("first: needle\n", "first.yml", true);
@@ -1276,26 +1278,10 @@ mod tests {
             repeat: false,
         };
         frame(&model, vec![], true);
-        frame(
-            &model,
-            vec![key(KeyboardKey::F, Modifiers::COMMAND, true)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::F, Modifiers::COMMAND, false)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::R, Modifiers::COMMAND, true)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::R, Modifiers::COMMAND, false)],
-            false,
-        );
+        frame(&model, vec![key(KeyboardKey::F, ctrl, true)], false);
+        frame(&model, vec![key(KeyboardKey::F, ctrl, false)], false);
+        frame(&model, vec![key(KeyboardKey::R, ctrl, true)], false);
+        frame(&model, vec![key(KeyboardKey::R, ctrl, false)], false);
         // Смена вкладки не наследует состояние поиска другого документа.
         let first = model.document.take().unwrap();
         let (_, mut second) = test_fixture::editor("second: value\n", "second.yml", true);

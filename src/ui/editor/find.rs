@@ -21,7 +21,7 @@ use crate::{
     workspace::{MAX_EDIT_BYTES, TextSource},
 };
 
-use super::surface::widget_id;
+use super::{keyboard_commands::primary_modifier, surface::widget_id};
 
 use query::{Matches, Options, QUERY_LIMIT};
 
@@ -221,6 +221,7 @@ fn initial_caret(doc: &EditorDocument) -> (usize, Option<&str>) {
 }
 
 fn open_shortcut(ui: &Ui, replace_shortcut: bool) -> Option<Mode> {
+    let os = ui.ctx().os();
     let mut mode = None;
     ui.input_mut(|input| {
         input.events.retain(|event| {
@@ -231,9 +232,8 @@ fn open_shortcut(ui: &Ui, replace_shortcut: bool) -> Option<Mode> {
                 modifiers: m,
                 ..
             } = event
-                && (m.command || m.ctrl)
+                && primary_modifier(os, *m)
                 && !m.shift
-                && !m.alt
             {
                 mode = match key {
                     KeyboardKey::F => Some(Mode::Find),

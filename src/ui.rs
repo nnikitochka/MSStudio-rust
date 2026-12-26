@@ -214,6 +214,7 @@ impl Studio {
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
             || editor::surface::takes_escape(context, &model.editor);
+        let os = context.os();
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {
@@ -301,21 +302,24 @@ impl Studio {
                     KeyboardKey::F12,
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
-                (
-                    Modifiers::CTRL,
-                    KeyboardKey::F4,
-                    Action::CloseFocusedContent,
-                ),
-                (Modifiers::ALT, KeyboardKey::ArrowLeft, Action::PreviousFile),
-                (Modifiers::ALT, KeyboardKey::ArrowRight, Action::NextFile),
-                (Modifiers::NONE, KeyboardKey::Escape, Action::Escape),
             ] {
-                if editor_escape && key == KeyboardKey::Escape && modifier == Modifiers::NONE {
-                    continue;
-                }
                 if input.consume_key(modifier, key) {
                     actions.push(action);
                 }
+            }
+            if editor::keyboard_commands::consume_close_content(input, os) {
+                actions.push(Action::CloseFocusedContent);
+            }
+            for (key, action) in [
+                (KeyboardKey::ArrowLeft, Action::PreviousFile),
+                (KeyboardKey::ArrowRight, Action::NextFile),
+            ] {
+                if editor::keyboard_commands::consume_tab_arrow(input, key, os) {
+                    actions.push(action);
+                }
+            }
+            if !editor_escape && input.consume_key(Modifiers::NONE, KeyboardKey::Escape) {
+                actions.push(Action::Escape);
             }
 
             if matches!(
@@ -1791,8 +1795,73 @@ mod tests {
     }
 
     #[test]
+    fn tab_arrows_do_not_steal_mac_word_navigation() {
+        use eframe::egui::os::OperatingSystem;
+
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        for os in [
+            OperatingSystem::Nix,
+            OperatingSystem::Windows,
+            OperatingSystem::Mac,
+        ] {
+            let context = Context::default();
+            context.set_os(os);
+            let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            flush(&context, &mut studio);
+            let model = studio.presentation.model();
+            let mac = os == OperatingSystem::Mac;
+            for (key, modifiers, switch) in [
+                (KeyboardKey::ArrowLeft, Modifiers::ALT, !mac),
+                (
+                    KeyboardKey::ArrowRight,
+                    Modifiers::ALT | Modifiers::SHIFT,
+                    !mac,
+                ),
+                (KeyboardKey::ArrowRight, ctrl_shift, mac),
+                (KeyboardKey::ArrowLeft, ctrl_shift | Modifiers::ALT, false),
+                (
+                    KeyboardKey::ArrowRight,
+                    ctrl_shift | Modifiers::MAC_CMD,
+                    false,
+                ),
+            ] {
+                let event = Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                context
+                    .run_headless_ui(
+                        RawInput {
+                            events: vec![event],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let mut actions = Vec::new();
+                            studio.shortcuts(ui.ctx(), &model, &mut actions);
+                            if switch {
+                                assert!(matches!(
+                                    actions.as_slice(),
+                                    [Action::PreviousFile | Action::NextFile]
+                                ));
+                                assert!(ui.input(|i| i.events.is_empty()));
+                            } else {
+                                assert!(actions.is_empty());
+                                assert_eq!(ui.input(|i| i.events.len()), 1);
+                            }
+                        },
+                    )
+                    .drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
     fn egui_shortcuts_focus_hide_restore_and_confirm_switcher() {
         let context = Context::default();
+        context.set_os(eframe::egui::os::OperatingSystem::Nix);
         let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         flush(&context, &mut studio);
         // Видимая панель без фокуса сначала активируется клавиатурой.
@@ -1870,15 +1939,48 @@ mod tests {
     }
 
     #[test]
-    fn egui_close_focused_panel_preserves_open_editor_tabs() {
-        let context = Context::default();
-        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
-        flush(&context, &mut studio);
-        press(&context, &mut studio, KeyboardKey::Num1, Modifiers::ALT);
-        let count = studio.presentation.model().editor.tabs.len();
-        press(&context, &mut studio, KeyboardKey::F4, Modifiers::CTRL);
-        assert!(studio.presentation.model().project.is_none());
-        assert_eq!(studio.presentation.model().editor.tabs.len(), count);
+    fn close_content_respects_focus_and_does_not_consume_structural_selection() {
+        use eframe::egui::os::OperatingSystem;
+
+        for os in [
+            OperatingSystem::Nix,
+            OperatingSystem::Windows,
+            OperatingSystem::Mac,
+        ] {
+            let context = Context::default();
+            context.set_os(os);
+            let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+            flush(&context, &mut studio);
+            let count = studio.presentation.model().editor.tabs.len();
+            press(&context, &mut studio, KeyboardKey::W, Modifiers::CTRL);
+            assert_eq!(studio.presentation.model().editor.tabs.len(), count);
+            let (key, mods) = if os == OperatingSystem::Mac {
+                let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+                press(
+                    &context,
+                    &mut studio,
+                    KeyboardKey::W,
+                    cmd | Modifiers::SHIFT,
+                );
+                press(&context, &mut studio, KeyboardKey::W, cmd | Modifiers::ALT);
+                press(&context, &mut studio, KeyboardKey::F4, Modifiers::CTRL);
+                assert_eq!(studio.presentation.model().editor.tabs.len(), count);
+                (KeyboardKey::W, cmd)
+            } else {
+                (KeyboardKey::F4, Modifiers::CTRL)
+            };
+            press(&context, &mut studio, key, mods);
+            assert_eq!(studio.presentation.model().editor.tabs.len(), count - 1);
+
+            press(&context, &mut studio, KeyboardKey::Num1, Modifiers::ALT);
+            assert_eq!(
+                studio.presentation.model().focus,
+                FocusTarget::Panel(PanelId::Project)
+            );
+            press(&context, &mut studio, key, mods);
+            assert!(studio.presentation.model().project.is_none());
+            assert_eq!(studio.presentation.model().editor.tabs.len(), count - 1);
+        }
     }
 
     #[test]

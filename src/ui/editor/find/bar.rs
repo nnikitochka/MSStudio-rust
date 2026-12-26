@@ -2,8 +2,9 @@
 mod layout;
 
 use eframe::egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Painter, PointerButton,
-    Rect, Response, Role, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Key as KeyboardKey, KeyboardShortcut,
+    Layout, Margin, Modifiers, Painter, PointerButton, Rect, Response, Role, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 
 use crate::{
@@ -479,6 +480,21 @@ pub(super) fn render(
     let query_id = widget.with("find-query");
     let replacement_id = widget.with("find-replacement");
     if let Some(rect) = g.mode {
+        let shortcut = KeyboardShortcut::new(
+            Modifiers::COMMAND,
+            if replacing {
+                KeyboardKey::F
+            } else {
+                KeyboardKey::R
+            },
+        );
+        let label = language
+            .text(if replacing {
+                Key::EditorFindCollapse
+            } else {
+                Key::EditorFindExpand
+            })
+            .replace("{shortcut}", &bar.ctx().format_shortcut(&shortcut));
         intent.toggle_mode = icon_button(
             &bar,
             widget.with("find-mode-button"),
@@ -488,11 +504,7 @@ pub(super) fn render(
             } else {
                 Glyph::Expand
             },
-            language.text(if replacing {
-                Key::EditorFindCollapse
-            } else {
-                Key::EditorFindExpand
-            }),
+            &label,
             !composing,
             false,
             theme,

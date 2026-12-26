@@ -1,7 +1,7 @@
 //! Вертикальная навигация использует X реально отрисованных глифов.
 //! В пакетах с правкой или несколькими клавишами цель вычисляет Workspace.
 
-use eframe::egui::{Context, Event, Id, Key, Ui, os::OperatingSystem, pos2};
+use eframe::egui::{Context, Event, Id, Key, Ui, pos2};
 use msstudio::editor_engine::{Revision, Selection};
 
 use crate::{
@@ -54,32 +54,6 @@ impl Motion {
             extend: self.extend,
             exact,
         }
-    }
-}
-
-/// В IDEA Ctrl+↑/↓ сдвигают viewport на строку, не перенося каретку.
-pub(super) fn scroll_rows(event: &Event, os: OperatingSystem) -> Option<i32> {
-    let Event::Key {
-        key,
-        pressed: true,
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if os != OperatingSystem::Nix
-        || !modifiers.ctrl
-        || modifiers.shift
-        || modifiers.alt
-        || modifiers.mac_cmd
-    {
-        return None;
-    }
-    match key {
-        Key::ArrowUp => Some(-1),
-        Key::ArrowDown => Some(1),
-        _ => None,
     }
 }
 
