@@ -57,8 +57,8 @@ mod tests {
     #[test]
     fn overlays_keep_separate_current_frame_bounds_without_cross_file_leaks() {
         let ctx = Context::default();
-        let owner = Id::new("source");
-        let other = Id::new("other");
+        let owner = Id::unique("source");
+        let other = Id::unique("other");
         let a = Rect::from_min_size(pos2(500., 80.), vec2(70., 26.));
         let b = Rect::from_min_size(pos2(200., 80.), vec2(370., 44.));
         ctx.run_headless_ui(RawInput::default(), |_| {

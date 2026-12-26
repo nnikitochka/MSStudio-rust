@@ -2226,15 +2226,15 @@ fn text_cursor(ui: &Ui, mut rect: Rect, maximum: Vec2, vertical_start: f32, enab
         return;
     }
     let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
-    if maximum.y > 0. {
-        if ui.input(|input| {
+    if maximum.y > 0.
+        && ui.input(|input| {
             input
                 .pointer
                 .hover_pos()
                 .is_some_and(|pos| pos.y >= vertical_start)
-        }) {
-            rect.max.x -= strip;
-        }
+        })
+    {
+        rect.max.x -= strip;
     }
     if maximum.x > 0. {
         rect.max.y -= strip;
