@@ -204,7 +204,7 @@ impl WorkbenchLayout {
         };
         // Keep the editor usable during compression without changing saved panel widths.
         // Explicitly maximizing a side panel still uses the original splitter minimum.
-        let editor_min = if maxed == Some(left_panel) || maxed == Some(PanelId::Logs) {
+        let editor_min = if maxed == Some(left_panel) || maxed == Some(right_panel) {
             minimum
         } else {
             (total_width * 0.55).clamp(minimum, 160.)
@@ -414,6 +414,26 @@ mod tests {
         state.dispatch(Action::TogglePanel(PanelId::Logs));
         let layout = WorkbenchLayout::new(rect, &state.model());
         assert!(layout.editor.width() >= 160. - 0.01);
+    }
+
+    #[test]
+    fn maximized_notifications_use_same_editor_minimum_as_logs() {
+        let mut state = Presentation::default();
+        for panel in [PanelId::Logs, PanelId::Notifications] {
+            state.dispatch(Action::ActivatePanel(panel));
+            state.dispatch(Action::TogglePanelMaximized(panel));
+            let model = state.model();
+            assert!(model.maximized_panel == Some(panel));
+            let layout = WorkbenchLayout::new(window(), &model);
+            assert!(
+                (layout.editor.width() - metrics::SPLITTER_MIN).abs() < 0.01,
+                "maximized {:?}: editor width {}",
+                panel,
+                layout.editor.width()
+            );
+            state.dispatch(Action::TogglePanelMaximized(panel));
+            state.dispatch(Action::HidePanel(panel));
+        }
     }
 
     #[test]
