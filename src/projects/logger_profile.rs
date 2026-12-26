@@ -239,19 +239,35 @@ impl LoggerProfile {
         Ok(profile.unwrap_or_else(Self::fallback))
     }
 
-    /// Якорные форматы заголовка, плюс распознаваемые Java stack trace
-    /// только внутри доказанного цветного throwable. Новая страница всегда
-    /// начинается без контекста предыдущего события.
+    /// Independent snapshot of ordinary physical text (including old callers).
     pub fn paint_ranges<'a>(
         &'a self,
         text: &'a str,
     ) -> impl Iterator<Item = (Range<usize>, SeverityStyle)> + 'a {
         let mut offset = 0;
+        self.paint_physical_ranges(
+            text,
+            text.split_inclusive('\n').map(move |line| {
+                let start = offset;
+                offset += line.len();
+                start..offset
+            }),
+        )
+    }
+
+    /// The display projection may emit a MiniMessage newline which is NOT a
+    /// new stored log record. The caller supplies real physical line ranges
+    /// projected to visible bytes, optionally with bounded preceding context.
+    /// A recognized stack trace inherits only a proven preceding severity.
+    pub fn paint_physical_ranges<'a>(
+        &'a self,
+        text: &'a str,
+        lines: impl Iterator<Item = Range<usize>> + 'a,
+    ) -> impl Iterator<Item = (Range<usize>, SeverityStyle)> + 'a {
         let mut continuation = None;
-        text.split_inclusive('\n').filter_map(move |raw| {
-            let start = offset;
-            offset += raw.len();
-            let line = raw.trim_end_matches(['\r', '\n']);
+        lines.filter_map(move |range| {
+            let start = range.start;
+            let line = text.get(range)?.trim_end_matches(['\r', '\n']);
             let (range, style) = if let Some(level) =
                 header::classify(line, self.source() == LoggerProfileSource::JulFallback)
             {

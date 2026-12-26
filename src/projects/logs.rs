@@ -10,7 +10,11 @@ use std::{
     time::SystemTime,
 };
 
-use super::{ProjectError, ProjectRepository, artifact_stamp::FileStamp};
+use super::{
+    ProjectError, ProjectRepository,
+    artifact_stamp::FileStamp,
+    large_text::{LargeWindowPosition, align_raw, read_raw_window},
+};
 use crate::project_files::safe_open;
 
 mod duration;
@@ -24,6 +28,11 @@ pub const MAX_LOGS: usize = 4096;
 const MAX_ENTRIES: usize = 32768;
 pub const LOG_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+// One bounded preceding physical record/throwable context, plus enough
+// following bytes to complete a bounded markup token before clipping.
+const LOG_PRECEDING_CONTEXT: u64 = 8 * 1024;
+const LOG_PRECEDING_LINES: usize = 128;
+const LOG_FOLLOWING_CONTEXT: u64 = 4096 + 4;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct LogIdentity(FileStamp);
@@ -93,6 +102,21 @@ pub struct LogPage {
     pub total: u64,
     pub text: Arc<str>,
     pub lossy: bool,
+}
+
+/// Verified decompressed raw coordinates; `bytes` additionally contains a
+/// small surrounding context used only by the worker's display projection.
+/// The visible window is exactly offset..end, context is never copied/shown.
+#[derive(Clone, Debug)]
+pub struct LogWindow {
+    pub offset: u64,
+    pub end: u64,
+    pub total: u64,
+    pub anchor: u64,
+    pub seek: bool,
+    pub context_start: u64,
+    pub context_starts_line: bool,
+    pub bytes: Vec<u8>,
 }
 
 pub struct LogsRepository<'a> {
@@ -196,6 +220,32 @@ impl<'a> LogsRepository<'a> {
         hit: Option<&LogHit>,
         cancel: &AtomicBool,
     ) -> Result<(Arc<OpenLog>, LogPage), LogError> {
+        let (handle, offset) = self.open_handle(scope, relative, previous, hit, cancel)?;
+        let page = self.page(&handle, offset, cancel)?;
+        Ok((handle, page))
+    }
+
+    pub fn open_window_hit(
+        &self,
+        scope: LogScope,
+        relative: PathBuf,
+        previous: Option<Arc<OpenLog>>,
+        hit: Option<&LogHit>,
+        cancel: &AtomicBool,
+    ) -> Result<(Arc<OpenLog>, LogWindow), LogError> {
+        let (handle, offset) = self.open_handle(scope, relative, previous, hit, cancel)?;
+        let window = self.window(&handle, LargeWindowPosition::Seek(offset), cancel)?;
+        Ok((handle, window))
+    }
+
+    fn open_handle(
+        &self,
+        scope: LogScope,
+        relative: PathBuf,
+        previous: Option<Arc<OpenLog>>,
+        hit: Option<&LogHit>,
+        cancel: &AtomicBool,
+    ) -> Result<(Arc<OpenLog>, u64), LogError> {
         self.check(&scope)?;
         cancelled(cancel)?;
         let compressed = log_kind(&relative).ok_or(LogError::Invalid)?;
@@ -211,8 +261,10 @@ impl<'a> LogsRepository<'a> {
             && previous.relative == relative
             && previous.stamp == stamp
         {
-            let page = self.page(&previous, offset, cancel)?;
-            return Ok((previous, page));
+            if hit.is_some_and(|hit| offset.saturating_add(hit.length as u64) > previous.length) {
+                return Err(LogError::Changed);
+            }
+            return Ok((previous, offset));
         }
         let (archive, length) = if compressed {
             #[cfg(unix)]
@@ -244,8 +296,108 @@ impl<'a> LogsRepository<'a> {
             archive,
             length,
         });
-        let page = self.page(&handle, offset, cancel)?;
-        Ok((handle, page))
+        Ok((handle, offset))
+    }
+
+    /// Positional access to the same pinned archive FD or freshly verified
+    /// plain source; a rolling window never re-decompresses the archive.
+    pub fn window(
+        &self,
+        handle: &OpenLog,
+        position: LargeWindowPosition,
+        cancel: &AtomicBool,
+    ) -> Result<LogWindow, LogError> {
+        self.check(&handle.scope)?;
+        cancelled(cancel)?;
+        let source = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        if FileStamp::for_file(&source)? != handle.stamp {
+            return Err(LogError::Changed);
+        }
+        let file = handle.archive.as_ref().unwrap_or(&source);
+        let mut read = |bytes: &mut [u8], offset| {
+            read_exact_at(file, bytes, offset).map_err(ProjectError::from)
+        };
+        let raw =
+            read_raw_window(handle.length, position, &mut read, false).map_err(window_error)?;
+        cancelled(cancel)?;
+        // Preceding context begins at a proven physical boundary when one
+        // exists in the bounded probe. Never claim a severity header from
+        // the middle of a giant line whose earlier bytes are unavailable.
+        let prefix_start = align_raw(
+            &mut read,
+            handle.length,
+            raw.offset.saturating_sub(LOG_PRECEDING_CONTEXT),
+            true,
+            false,
+        )
+        .map_err(window_error)?;
+        let mut prefix =
+            vec![0; usize::try_from(raw.offset - prefix_start).map_err(|_| LogError::Limit)?];
+        read(&mut prefix, prefix_start).map_err(window_error)?;
+        let known = if prefix_start == 0 {
+            true
+        } else {
+            let mut b = [0];
+            read(&mut b, prefix_start - 1).map_err(window_error)?;
+            b[0] == b'\n'
+        };
+        let cut = if known {
+            0
+        } else {
+            prefix.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
+        };
+        let cut = cut.max(
+            prefix
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, b)| **b == b'\n')
+                .nth(LOG_PRECEDING_LINES)
+                .map_or(0, |(i, _)| i + 1),
+        );
+        let context_start = prefix_start + cut as u64;
+        let context_starts_line = known || cut > 0;
+        if cut > 0 {
+            prefix.drain(..cut);
+        }
+        let suffix_end = align_raw(
+            &mut read,
+            handle.length,
+            raw.end
+                .saturating_add(LOG_FOLLOWING_CONTEXT)
+                .min(handle.length),
+            false,
+            false,
+        )
+        .map_err(window_error)?;
+        let mut suffix =
+            vec![0; usize::try_from(suffix_end - raw.end).map_err(|_| LogError::Limit)?];
+        read(&mut suffix, raw.end).map_err(window_error)?;
+        if let Some(lf) = suffix.iter().position(|&b| b == b'\n') {
+            suffix.truncate(lf + 1);
+        }
+        cancelled(cancel)?;
+        let current = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        if FileStamp::for_file(&source)? != handle.stamp
+            || FileStamp::for_file(&current)? != handle.stamp
+        {
+            return Err(LogError::Changed);
+        }
+        self.check(&handle.scope)?;
+        cancelled(cancel)?;
+        prefix.reserve_exact(raw.bytes.len() + suffix.len());
+        prefix.extend(raw.bytes);
+        prefix.extend(suffix);
+        Ok(LogWindow {
+            offset: raw.offset,
+            end: raw.end,
+            total: handle.length,
+            anchor: raw.anchor,
+            seek: raw.seek,
+            context_start,
+            context_starts_line,
+            bytes: prefix,
+        })
     }
 
     pub fn page(
@@ -354,6 +506,15 @@ impl<'a> LogsRepository<'a> {
             text: text.into(),
             lossy,
         })
+    }
+}
+
+fn window_error(error: ProjectError) -> LogError {
+    match error {
+        ProjectError::Io(kind) => LogError::Io(kind),
+        ProjectError::FileTooLarge => LogError::Limit,
+        ProjectError::InvalidFilePath | ProjectError::InvalidText => LogError::Invalid,
+        other => LogError::Project(other),
     }
 }
 
@@ -715,6 +876,125 @@ mod tests {
         assert!(second.lossy);
         assert_eq!(second.total, bytes.len() as u64);
         assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn rolling_plain_and_gzip_windows_have_exact_overlap_context_and_changed_guards() {
+        use super::super::large_text::{
+            LARGE_WINDOW_BYTES, LARGE_WINDOW_KEEP_BYTES, LARGE_WINDOW_LINES,
+        };
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let mut original = "[12:00:00 ERROR]: β🚀\r\n\tat demo.World.run(World.java:12)\n"
+            .repeat(800)
+            .into_bytes();
+        original.extend(vec![b'x'; LARGE_WINDOW_BYTES * 2]);
+        original.extend([0xf0, 0x9f, 0x80, b'x']);
+        original.extend("🚀\r\ntail".as_bytes());
+        fs::write(dir.join("latest.log"), &original).unwrap();
+        fs::write(dir.join("old.log.gz"), gzip(&original)).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        let slice = |w: &LogWindow| {
+            (w.offset - w.context_start) as usize..(w.end - w.context_start) as usize
+        };
+        for name in ["logs/latest.log", "logs/old.log.gz"] {
+            let (handle, mut window) = logs
+                .open_window_hit(scope.clone(), name.into(), None, None, &cancel)
+                .unwrap();
+            assert_eq!(window.offset, 0);
+            assert!(window.seek);
+            let original_handle = handle.clone();
+            let mut covered = 0;
+            loop {
+                let content = &window.bytes[slice(&window)];
+                assert_eq!(
+                    content,
+                    &original[window.offset as usize..window.end as usize]
+                );
+                assert!(
+                    content.len() <= LARGE_WINDOW_BYTES
+                        && content.iter().filter(|&&b| b == b'\n').count() <= LARGE_WINDOW_LINES
+                );
+                assert!(window.offset <= covered);
+                covered = window.end;
+                assert!(window.offset - window.context_start <= LOG_PRECEDING_CONTEXT);
+                assert!(
+                    window.context_start + window.bytes.len() as u64 - window.end
+                        <= LOG_FOLLOWING_CONTEXT
+                );
+                if window.end == window.total {
+                    break;
+                }
+                let end = window.end;
+                // A small anchor-preserving old-edge interval; raw planner
+                // aligns boundaries without dropping any malformed byte.
+                let keep = end
+                    .saturating_sub((LARGE_WINDOW_KEEP_BYTES / 8) as u64)
+                    .max(window.offset);
+                let next = logs
+                    .window(
+                        &handle,
+                        LargeWindowPosition::Shift {
+                            anchor: keep,
+                            keep_start: keep,
+                            keep_end: end,
+                            forward: true,
+                        },
+                        &cancel,
+                    )
+                    .unwrap();
+                assert!(
+                    !next.seek
+                        && next.end > end
+                        && next.offset <= keep
+                        && next.anchor >= next.offset
+                );
+                window = next;
+            }
+            assert_eq!(covered, original.len() as u64);
+            let eof = logs
+                .window(&handle, LargeWindowPosition::Seek(window.total), &cancel)
+                .unwrap();
+            assert_eq!(eof.anchor, eof.total);
+            assert_eq!(eof.end, eof.total);
+            let start = eof.offset;
+            let end = (start + 32).min(eof.end);
+            let back = logs
+                .window(
+                    &handle,
+                    LargeWindowPosition::Shift {
+                        anchor: start,
+                        keep_start: start,
+                        keep_end: end,
+                        forward: false,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            assert!(back.offset < start && back.end >= end);
+            let (reused, _) = logs
+                .open_window_hit(scope.clone(), name.into(), Some(handle), None, &cancel)
+                .unwrap();
+            assert!(Arc::ptr_eq(&original_handle, &reused));
+        }
+        let (handle, _) = logs
+            .open_window_hit(scope.clone(), "logs/latest.log".into(), None, None, &cancel)
+            .unwrap();
+        fs::write(dir.join("latest.log"), b"changed").unwrap();
+        assert_eq!(
+            logs.window(&handle, LargeWindowPosition::Seek(0), &cancel)
+                .unwrap_err(),
+            LogError::Changed
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            logs.open_window_hit(scope, "logs/old.log.gz".into(), None, None, &cancel)
+                .unwrap_err(),
+            LogError::Cancelled
+        );
     }
 
     #[test]

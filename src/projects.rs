@@ -51,7 +51,8 @@ pub use logger_profile::{
 };
 pub use logs::{
     DURATION_BATCH, LOG_PAGE_BYTES, LogDurationResult, LogEntry, LogError, LogHit, LogIdentity,
-    LogListing, LogPage, LogScope, LogSearchResult, LogsRepository, MAX_QUERY_CHARS, OpenLog,
+    LogListing, LogPage, LogScope, LogSearchResult, LogWindow, LogsRepository, MAX_QUERY_CHARS,
+    OpenLog,
 };
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};

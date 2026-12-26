@@ -5,6 +5,8 @@ use std::{borrow::Cow, ops::Range};
 
 mod ansi;
 mod mini_message;
+mod projection;
+pub use projection::{ByteProjection, decode_log_bytes};
 
 /// ANSI palette indices are resolved by the consumer's theme. Minecraft and
 /// explicit RGB colors retain their literal RGB values.
@@ -426,6 +428,22 @@ fn close_frames(frames: &mut Vec<Frame>, builder: &mut Builder, first: usize) ->
 /// MiniMessage tags coexist left-to-right in this display mode; that is not
 /// Adventure's full component or interactive-tag semantics.
 pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
+    parse_impl(source, policy, None)
+}
+
+/// The same parser, optionally recording only the actual removed/replaced
+/// spans. Normal parser consumers have no allocation for offset mapping.
+pub fn parse_with_map(source: &str, policy: FormatPolicy) -> (StyledText<'_>, ByteProjection) {
+    let mut edits = Vec::new();
+    let parsed = parse_impl(source, policy, Some(&mut edits));
+    let map = ByteProjection::new(source.len(), parsed.text.len(), edits);
+    (parsed, map)
+}
+fn parse_impl<'a>(
+    source: &'a str,
+    policy: FormatPolicy,
+    mut map: Option<&mut Vec<projection::Edit>>,
+) -> StyledText<'a> {
     let mut at = 0;
     let mut start = 0;
     let mut state = State::default();
@@ -528,10 +546,21 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
         } else {
             None
         };
-        let Some((len, token)) = token else {
+        let Some((mut len, mut token)) = token else {
             at += n;
             continue;
         };
+        // Stored physical record separators are never swallowed by an OSC
+        // or other terminal string spanning several logged records.
+        if policy.line_scoped && tail[..len].contains('\n') {
+            if let Some((single, control)) = ansi::token(tail, false) {
+                len = single;
+                token = control;
+            } else {
+                at += n;
+                continue;
+            }
+        }
         // Unsupported/malformed complete tags remain literal, including their
         // arguments. An unmatched close must not reset unrelated state.
         if matches!(token, Token::Literal | Token::Legacy(Legacy::Literal))
@@ -549,6 +578,9 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
 
         builder.begin(source, start);
         builder.emit(&source[start..at], state);
+        let visible_start = map
+            .as_ref()
+            .map(|_| builder.output.as_ref().expect("projection started").len());
         match token {
             Token::Literal | Token::Legacy(Legacy::Literal) => unreachable!(),
             Token::Replace(value) => builder.emit(value, state),
@@ -606,6 +638,10 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
                     frames.push(Frame { key, prior, paint });
                 }
             }
+        }
+        if let (Some(edits), Some(before)) = (map.as_deref_mut(), visible_start) {
+            let after = builder.output.as_ref().expect("projection started").len();
+            projection::record(edits, at..at + len, before..after, false);
         }
         at += len;
         start = at;

@@ -1,17 +1,58 @@
 //! Immutable, already projected read-only log page. Only the worker builds it.
+#[cfg(test)]
+use msstudio::{projects::LogPage, text_colors::parse};
 use msstudio::{
-    projects::{LogPage, LoggerColor, LoggerProfile, SeverityStyle},
-    text_colors::{Color, FormatPolicy, MAX_SPANS, Span, Style, parse},
+    projects::{LogWindow, LoggerColor, LoggerProfile, SeverityStyle},
+    text_colors::{
+        ByteProjection, Color, FormatPolicy, MAX_SPANS, Span, Style, decode_log_bytes,
+        parse_with_map,
+    },
 };
-use std::{borrow::Cow, ops::Range, sync::Arc};
+#[cfg(test)]
+use std::borrow::Cow;
+use std::{ops::Range, sync::Arc};
+
+/// Sparse composition of malformed-byte decoding and the actual markup
+/// parser, clipped to one verified raw window. Context is not selectable.
+#[derive(Clone, Debug)]
+pub(crate) struct LogByteMap {
+    decoded: ByteProjection,
+    markup: ByteProjection,
+    raw_start: usize,
+    raw_end: usize,
+    visible_start: usize,
+    visible: Arc<str>,
+}
+impl LogByteMap {
+    pub(crate) fn raw_at(&self, visible: usize) -> usize {
+        let local = self
+            .visible
+            .floor_char_boundary(visible.min(self.visible.len()));
+        let raw = self
+            .decoded
+            .source_at(self.markup.source_at(self.visible_start + local));
+        raw.clamp(self.raw_start, self.raw_end) - self.raw_start
+    }
+    pub(crate) fn visible_at(&self, raw: usize) -> usize {
+        let raw = self.raw_start + raw.min(self.raw_end - self.raw_start);
+        let visible = self.markup.visible_at(self.decoded.visible_at(raw));
+        let local = visible
+            .saturating_sub(self.visible_start)
+            .min(self.visible.len());
+        self.visible.floor_char_boundary(local)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct DisplayLogPage {
     /// Offsets and totals are always from the original stored document, not
     /// the potentially shorter display projection.
     pub offset: u64,
-    pub next: Option<u64>,
+    pub end: u64,
     pub total: u64,
+    pub anchor: u64,
+    pub seek: bool,
+    pub map: Option<Arc<LogByteMap>>,
     pub visible: Arc<str>,
     pub styles: Option<Arc<[Span]>>,
     pub lossy: bool,
@@ -20,7 +61,88 @@ pub(crate) struct DisplayLogPage {
 }
 
 impl DisplayLogPage {
-    pub fn new(page: LogPage, profile: Arc<LoggerProfile>) -> Self {
+    pub fn from_window(window: LogWindow, profile: Arc<LoggerProfile>) -> Self {
+        let raw_start =
+            usize::try_from(window.offset - window.context_start).expect("bounded context");
+        let raw_end = usize::try_from(window.end - window.context_start).expect("bounded context");
+        let lossy = std::str::from_utf8(&window.bytes[raw_start..raw_end]).is_err();
+        let (decoded, decoded_map, _) = decode_log_bytes(&window.bytes);
+        let (parsed, markup_map) = parse_with_map(&decoded, FormatPolicy::LOGS);
+        let decoded_start = decoded_map.visible_at(raw_start);
+        let decoded_end = decoded_map.visible_at(raw_end);
+        let visible_start = markup_map.visible_at(decoded_start);
+        let visible_end = markup_map.visible_at(decoded_end);
+        let clip = visible_start..visible_end;
+        let all = parsed.text.as_ref();
+        // Do not classify a partial physical line as a new log header.
+        // A proven preceding WARN/ERROR may carry its throwable style
+        // into this window, only while the real stack-trace grammar matches.
+        let explicit = parsed
+            .spans
+            .into_iter()
+            .filter_map(|s| {
+                clip_range(s.range, &clip).map(|range| Span {
+                    range,
+                    style: s.style,
+                })
+            })
+            .collect();
+        let (styles, severity_limited) = if parsed.limited {
+            (explicit, false)
+        } else {
+            let mut raw_line_start = 0;
+            let physical_lines = window
+                .bytes
+                .split_inclusive(|&b| b == b'\n')
+                .map(|line| {
+                    let start = raw_line_start;
+                    raw_line_start += line.len();
+                    markup_map.visible_at(decoded_map.visible_at(start))
+                        ..markup_map.visible_at(decoded_map.visible_at(raw_line_start))
+                })
+                .skip(usize::from(!window.context_starts_line));
+            compose(
+                explicit,
+                profile
+                    .paint_physical_ranges(all, physical_lines)
+                    .filter_map(|(range, style)| {
+                        clip_range(range, &clip).map(|range| (range, style))
+                    }),
+            )
+        };
+        let visible: Arc<str> = Arc::from(&all[clip.clone()]);
+        let map = if decoded_map.is_identity_in(raw_start..raw_end)
+            && markup_map.is_identity_in(decoded_start..decoded_end)
+            && raw_end - raw_start == visible.len()
+        {
+            None
+        } else {
+            Some(Arc::new(LogByteMap {
+                decoded: decoded_map,
+                markup: markup_map,
+                raw_start,
+                raw_end,
+                visible_start,
+                visible: visible.clone(),
+            }))
+        };
+        Self {
+            offset: window.offset,
+            end: window.end,
+            total: window.total,
+            anchor: window.anchor,
+            seek: window.seek,
+            visible,
+            styles: (!styles.is_empty()).then(|| Arc::from(styles)),
+            lossy,
+            limited: parsed.limited || severity_limited,
+            profile,
+            map,
+        }
+    }
+
+    #[cfg(test)]
+    fn new(page: LogPage, profile: Arc<LoggerProfile>) -> Self {
         let parsed = parse(&page.text, FormatPolicy::LOGS);
         let visible = match parsed.text {
             Cow::Borrowed(_) => page.text.clone(),
@@ -36,8 +158,11 @@ impl DisplayLogPage {
         };
         Self {
             offset: page.offset,
-            next: page.next,
+            end: page.next.unwrap_or(page.total),
             total: page.total,
+            anchor: page.offset,
+            seek: true,
+            map: None,
             visible,
             styles: (!styles.is_empty()).then(|| Arc::from(styles)),
             lossy: page.lossy,
@@ -45,6 +170,12 @@ impl DisplayLogPage {
             profile,
         }
     }
+}
+
+fn clip_range(range: Range<usize>, clip: &Range<usize>) -> Option<Range<usize>> {
+    let a = range.start.max(clip.start);
+    let b = range.end.min(clip.end);
+    (a < b).then(|| a - clip.start..b - clip.start)
 }
 
 fn severity_style(style: SeverityStyle) -> Style {
@@ -141,6 +272,110 @@ mod tests {
         }
     }
 
+    fn window(raw: &[u8], start: usize, end: usize, complete: bool) -> LogWindow {
+        LogWindow {
+            offset: start as u64,
+            end: end as u64,
+            total: raw.len() as u64,
+            anchor: start as u64,
+            seek: true,
+            context_start: 0,
+            context_starts_line: complete,
+            bytes: raw.to_vec(),
+        }
+    }
+    #[test]
+    fn rolling_raw_visible_coordinates_roundtrip_markup_invalid_bytes_and_context() {
+        let raw = b"prefix \x1b[31mA\xff\xfeB\x1b[0m\\< &aC&rD\r\nnext";
+        let start = raw.iter().position(|&b| b == b'A').unwrap();
+        let end = raw.windows(4).position(|w| w == b"next").unwrap();
+        let page = DisplayLogPage::from_window(
+            window(raw, start, end, true),
+            Arc::new(LoggerProfile::fallback()),
+        );
+        assert_eq!(&*page.visible, "A��B< CD\r\n");
+        assert!(page.lossy);
+        let map = page.map.as_ref().unwrap();
+        for (byte, _) in page
+            .visible
+            .char_indices()
+            .chain(std::iter::once((page.visible.len(), '\0')))
+        {
+            let raw = map.raw_at(byte);
+            assert!(raw <= end - start);
+            assert_eq!(map.visible_at(raw), byte, "byte {byte}");
+        }
+        assert_eq!(map.raw_at(0), 0);
+        assert_eq!(map.raw_at(page.visible.len()), end - start);
+        let status = |at| {
+            page.styles
+                .as_deref()
+                .unwrap()
+                .iter()
+                .find(|r| r.range.contains(&at))
+                .map(|r| r.style)
+        };
+        assert_eq!(status(0).unwrap().foreground, Some(Color::Ansi(1)));
+        // A plain region following transformed context can use identity.
+        let plain = DisplayLogPage::from_window(
+            window(raw, end, raw.len(), true),
+            Arc::new(LoggerProfile::fallback()),
+        );
+        assert_eq!(&*plain.visible, "next");
+        assert!(plain.map.is_none() && !plain.lossy);
+    }
+
+    #[test]
+    fn severity_is_inferred_from_real_preceding_header_not_partial_line() {
+        let raw = b"[12:00:00] [Server thread/WARN]: text\r\n[12:00:01 INFO]: normal\n";
+        let start = raw.windows(4).position(|b| b == b"WARN").unwrap();
+        let known = DisplayLogPage::from_window(
+            window(raw, start, raw.len(), true),
+            Arc::new(LoggerProfile::fallback()),
+        );
+        assert!(known.map.is_none());
+        assert_eq!(known.styles.as_ref().unwrap()[0].range, 0..4);
+        assert_eq!(
+            known.styles.as_ref().unwrap()[0].style.foreground,
+            Some(Color::Ansi(11))
+        );
+        let partial = b"[12:00:00 WARN]: false tail of giant line\n[12:00:01 ERROR]: real\n";
+        let unknown = DisplayLogPage::from_window(
+            window(partial, 0, partial.len(), false),
+            Arc::new(LoggerProfile::fallback()),
+        );
+        let painted: Vec<_> = unknown
+            .styles
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| &unknown.visible[s.range.clone()])
+            .collect();
+        assert_eq!(painted, ["ERROR"]);
+    }
+
+    #[test]
+    fn synthetic_display_newline_never_opens_a_false_severity_record() {
+        let raw = b"partial<newline>[12:00:00 WARN]: fake\n[12:00:01 ERROR]: real\n";
+        let page = DisplayLogPage::from_window(
+            window(raw, 0, raw.len(), false),
+            Arc::new(LoggerProfile::fallback()),
+        );
+        assert!(page.visible.contains("partial\n[12:00:00 WARN]"));
+        let painted: Vec<_> = page
+            .styles
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| &page.visible[s.range.clone()])
+            .collect();
+        assert_eq!(painted, ["ERROR"]);
+        let map = page.map.as_ref().unwrap();
+        let at = page.visible.find('\n').unwrap();
+        assert_eq!(map.visible_at(map.raw_at(at)), at);
+        assert_eq!(map.visible_at(map.raw_at(at + 1)), at + 1);
+    }
+
     #[test]
     fn one_worker_projection_preserves_raw_offsets_and_plain_arc_identity() {
         let raw: Arc<str> = "raw \tтекст\n".into();
@@ -151,7 +386,7 @@ mod tests {
         let data = DisplayLogPage::new(page(500, raw.clone()), Arc::new(LoggerProfile::fallback()));
         assert_eq!(&*data.visible, "AБC\n");
         assert_eq!(&*raw, "&aA§rБ\x1b[31mC\x1b[0m\n");
-        assert_eq!((data.offset, data.next, data.total), (500, Some(600), 700));
+        assert_eq!((data.offset, data.end, data.total), (500, 600, 700));
         let spans = data.styles.as_deref().unwrap();
         assert_eq!(spans[0].range, 0..1);
         assert_eq!(spans[0].style.foreground, Some(Color::Rgb([85, 255, 85])));
@@ -214,7 +449,7 @@ mod tests {
         )
         .into();
         let data = DisplayLogPage::new(page(77, raw.clone()), Arc::new(LoggerProfile::fallback()));
-        assert_eq!((data.offset, data.next, data.total), (77, Some(177), 277));
+        assert_eq!((data.offset, data.end, data.total), (77, 177, 277));
         assert!(
             data.visible
                 .contains("Using translated by MenaR\r\n[12:00:01]")

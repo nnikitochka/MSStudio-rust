@@ -371,3 +371,54 @@ fn no_reset_on_visual_wrap_or_inserted_newline_and_generic_mode_stays_continuous
     let p = logs("plain\r\nтекст\nsecond\n");
     assert!(matches!(p.text, Cow::Borrowed(_)) && p.spans.is_empty());
 }
+
+#[test]
+fn sparse_projection_tracks_real_markup_atoms_and_lossy_runs() {
+    let input = b"&aA\xff\xfeB\x1b[31mC\x1b[0m\\<\r\n<red>D</red>";
+    let (decoded, raw_map, lossy) = decode_log_bytes(input);
+    assert!(lossy);
+    let (styled, markup) = parse_with_map(&decoded, FormatPolicy::LOGS);
+    assert_eq!(styled.text, "A��BC<\r\nD");
+    let visible = styled.text.as_ref();
+    for (at, _) in visible
+        .char_indices()
+        .chain(std::iter::once((visible.len(), '\0')))
+    {
+        let raw = raw_map.source_at(markup.source_at(at));
+        assert_eq!(
+            markup.visible_at(raw_map.visible_at(raw)),
+            at,
+            "visible byte {at}"
+        );
+    }
+    let invalid = input.iter().position(|&b| b == 0xff).unwrap();
+    assert_eq!(
+        raw_map.visible_at(invalid + 1) - raw_map.visible_at(invalid),
+        3
+    );
+    assert_eq!(
+        raw_map.visible_at(invalid + 2) - raw_map.visible_at(invalid),
+        6
+    );
+    assert!(!markup.is_identity_in(0..decoded.len()));
+    let plain = "plain β 🚀\r\n";
+    let (decoded, raw, lossy) = decode_log_bytes(plain.as_bytes());
+    let (styled, map) = parse_with_map(&decoded, FormatPolicy::LOGS);
+    assert!(!lossy && raw.is_identity_in(0..plain.len()) && map.is_identity_in(0..plain.len()));
+    assert_eq!(styled.text, plain);
+}
+
+#[test]
+fn even_a_complete_terminal_string_cannot_remove_a_log_record_separator() {
+    let input = "before\x1b]title\n[12:00:00 WARN]: message\x07\nlast";
+    let (styled, map) = parse_with_map(input, FormatPolicy::LOGS);
+    assert!(styled.text.contains("\n[12:00:00 WARN]: message"));
+    assert_eq!(styled.text.bytes().filter(|&b| b == b'\n').count(), 2);
+    for (offset, _) in styled
+        .text
+        .char_indices()
+        .chain(std::iter::once((styled.text.len(), '\0')))
+    {
+        assert_eq!(map.visible_at(map.source_at(offset)), offset);
+    }
+}

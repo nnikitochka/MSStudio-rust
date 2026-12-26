@@ -172,90 +172,29 @@ impl Project {
             return Err(ProjectError::SaveConflict);
         }
         let total = handle.size();
-        let (anchor, seek, mut keep, forward) = match position {
-            LargeWindowPosition::Seek(byte) if byte <= total => {
-                let anchor = align_at(&mut file, total, byte, false)?;
-                let keep = if anchor == 0 || anchor == total {
-                    Span::empty(anchor)
-                } else {
-                    span_before(
-                        &mut file,
-                        total,
-                        anchor,
-                        LARGE_WINDOW_BYTES / 3,
-                        LARGE_WINDOW_LINES / 3,
-                    )?
-                };
-                (anchor, true, keep, anchor != total)
-            }
-            LargeWindowPosition::Shift {
-                anchor,
-                keep_start,
-                keep_end,
-                forward,
-            } if keep_start <= anchor
-                && anchor <= keep_end
-                && keep_end <= total
-                && keep_end - keep_start <= LARGE_WINDOW_KEEP_BYTES as u64 =>
-            {
-                let a = align_at(&mut file, total, keep_start, false)?;
-                let b = align_at(&mut file, total, keep_end, true)?;
-                let anchor = align_at(&mut file, total, anchor, false)?;
-                let keep = read_exact_span(&mut file, a, b)?;
-                if keep.lines > LARGE_WINDOW_KEEP_LINES + 1
-                    || keep.text.len() > LARGE_WINDOW_KEEP_BYTES + 8
-                {
-                    return Err(ProjectError::FileTooLarge);
-                }
-                (anchor, false, keep, forward)
-            }
-            _ => return Err(ProjectError::InvalidFilePath),
-        };
-        // The preferred side always consumes available budget first, while
-        // a real BOF/EOF may leave room on the other side. Exact adjacency
-        // means a split long logical line rejoins without a synthetic LF.
-        let (mut front, mut back) = (Span::empty(keep.start), Span::empty(keep.end));
-        let remaining = |bytes: usize, lines: usize| {
-            (
-                LARGE_WINDOW_BYTES.saturating_sub(bytes),
-                LARGE_WINDOW_LINES.saturating_sub(lines),
-            )
-        };
-        for side in [forward, !forward] {
-            let (bytes, lines) = remaining(
-                front.text.len() + keep.text.len() + back.text.len(),
-                front.lines + keep.lines + back.lines,
-            );
-            if side {
-                back = span_after(&mut file, total, keep.end, bytes, lines)?;
-            } else {
-                front = span_before(&mut file, total, keep.start, bytes, lines)?;
-            }
-        }
-        if front.text.is_empty() && keep.text.is_empty() && back.text.is_empty() {
-            return Err(ProjectError::InvalidText);
-        }
+        let raw = read_raw_window(
+            total,
+            position,
+            |bytes, offset| {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)?;
+                Ok(())
+            },
+            true,
+        )?;
         if FileStamp::for_file(&file)? != handle.stamp
             || FileStamp::for_file(&open()?)? != handle.stamp
         {
             return Err(ProjectError::SaveConflict);
         }
-        let offset = front.start;
-        let end = back.end;
-        // Move prefix if possible; at most 24 KiB is retained.
-        let mut text = std::mem::take(&mut front.text);
-        text.reserve_exact(keep.text.len() + back.text.len());
-        text.push_str(&std::mem::take(&mut keep.text));
-        text.push_str(&back.text);
-        debug_assert_eq!(end - offset, text.len() as u64);
-        debug_assert!(text.len() <= LARGE_WINDOW_BYTES);
+        let text = String::from_utf8(raw.bytes).map_err(|_| ProjectError::InvalidText)?;
         Ok(LargeTextPage {
-            offset,
-            end,
+            offset: raw.offset,
+            end: raw.end,
             total,
             text: Arc::from(text),
-            anchor,
-            seek,
+            anchor: raw.anchor,
+            seek: raw.seek,
         })
     }
 
@@ -355,12 +294,109 @@ impl Project {
     }
 }
 
+/// Shared byte/line-bounded planner. Each strict span is validated before
+/// trimming, exactly as the previous ordinary economic reader. Logs opt into
+/// tolerant invalid-byte boundaries while valid UTF-8/CRLF remain atomic.
+pub(super) struct RawWindow {
+    pub offset: u64,
+    pub end: u64,
+    pub anchor: u64,
+    pub seek: bool,
+    pub bytes: Vec<u8>,
+}
+pub(super) fn read_raw_window(
+    total: u64,
+    position: LargeWindowPosition,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<(), ProjectError>,
+    strict: bool,
+) -> Result<RawWindow, ProjectError> {
+    let (anchor, seek, mut keep, forward) = match position {
+        LargeWindowPosition::Seek(byte) if byte <= total => {
+            let anchor = align_raw(&mut read, total, byte, false, strict)?;
+            let keep = if anchor == 0 || anchor == total {
+                Span::empty(anchor)
+            } else {
+                span_before(
+                    &mut read,
+                    total,
+                    anchor,
+                    LARGE_WINDOW_BYTES / 3,
+                    LARGE_WINDOW_LINES / 3,
+                    strict,
+                )?
+            };
+            (anchor, true, keep, anchor != total)
+        }
+        LargeWindowPosition::Shift {
+            anchor,
+            keep_start,
+            keep_end,
+            forward,
+        } if keep_start <= anchor
+            && anchor <= keep_end
+            && keep_end <= total
+            && keep_end - keep_start <= LARGE_WINDOW_KEEP_BYTES as u64 =>
+        {
+            let a = align_raw(&mut read, total, keep_start, false, strict)?;
+            let b = align_raw(&mut read, total, keep_end, true, strict)?;
+            let anchor = align_raw(&mut read, total, anchor, false, strict)?;
+            let keep = read_exact_span(&mut read, a, b, strict)?;
+            if keep.lines > LARGE_WINDOW_KEEP_LINES + 1
+                || keep.bytes.len() > LARGE_WINDOW_KEEP_BYTES + 8
+            {
+                return Err(ProjectError::FileTooLarge);
+            }
+            (anchor, false, keep, forward)
+        }
+        _ => return Err(ProjectError::InvalidFilePath),
+    };
+    // The preferred side always consumes available budget first, while
+    // a real BOF/EOF may leave room on the other side. Exact adjacency
+    // means a split long logical line rejoins without a synthetic LF.
+    let (mut front, mut back) = (Span::empty(keep.start), Span::empty(keep.end));
+    let remaining = |bytes: usize, lines: usize| {
+        (
+            LARGE_WINDOW_BYTES.saturating_sub(bytes),
+            LARGE_WINDOW_LINES.saturating_sub(lines),
+        )
+    };
+    for side in [forward, !forward] {
+        let (bytes, lines) = remaining(
+            front.bytes.len() + keep.bytes.len() + back.bytes.len(),
+            front.lines + keep.lines + back.lines,
+        );
+        if side {
+            back = span_after(&mut read, total, keep.end, bytes, lines, strict)?;
+        } else {
+            front = span_before(&mut read, total, keep.start, bytes, lines, strict)?;
+        }
+    }
+    if strict && front.bytes.is_empty() && keep.bytes.is_empty() && back.bytes.is_empty() {
+        return Err(ProjectError::InvalidText);
+    }
+    let offset = front.start;
+    let end = back.end;
+    let mut bytes = std::mem::take(&mut front.bytes);
+    bytes.reserve_exact(keep.bytes.len() + back.bytes.len());
+    bytes.extend(std::mem::take(&mut keep.bytes));
+    bytes.extend(back.bytes);
+    debug_assert_eq!(end - offset, bytes.len() as u64);
+    debug_assert!(bytes.len() <= LARGE_WINDOW_BYTES);
+    Ok(RawWindow {
+        offset,
+        end,
+        anchor,
+        seek,
+        bytes,
+    })
+}
+
 /// Small worker-only span. Byte offsets are never inferred from lines or
 /// a rounded scroll position.
 struct Span {
     start: u64,
     end: u64,
-    text: String,
+    bytes: Vec<u8>,
     lines: usize,
 }
 
@@ -369,38 +405,44 @@ impl Span {
         Self {
             start: at,
             end: at,
-            text: String::new(),
+            bytes: Vec::new(),
             lines: 0,
         }
     }
 }
 
-fn read_exact_span(file: &mut std::fs::File, start: u64, end: u64) -> Result<Span, ProjectError> {
+fn read_exact_span(
+    read: &mut impl FnMut(&mut [u8], u64) -> Result<(), ProjectError>,
+    start: u64,
+    end: u64,
+    strict: bool,
+) -> Result<Span, ProjectError> {
     let len = usize::try_from(end - start).map_err(|_| ProjectError::FileTooLarge)?;
     if len > LARGE_WINDOW_BYTES {
         return Err(ProjectError::FileTooLarge);
     }
     let mut bytes = vec![0; len];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut bytes)?;
-    let text = String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)?;
-    validate_text(&text)?;
-    let lines = text.bytes().filter(|&b| b == b'\n').count();
+    read(&mut bytes, start)?;
+    if strict {
+        validate_text(std::str::from_utf8(&bytes).map_err(|_| ProjectError::InvalidText)?)?;
+    }
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count();
     Ok(Span {
         start,
         end,
-        text,
+        bytes,
         lines,
     })
 }
 
 /// Read only neighbouring bytes to align an arbitrary seek, not the
 /// preceding logical line. Inclusive EOF remains exact.
-fn align_at(
-    file: &mut std::fs::File,
+pub(super) fn align_raw(
+    read: &mut impl FnMut(&mut [u8], u64) -> Result<(), ProjectError>,
     total: u64,
     at: u64,
     after: bool,
+    strict: bool,
 ) -> Result<u64, ProjectError> {
     if at == 0 || at == total {
         return Ok(at);
@@ -408,11 +450,14 @@ fn align_at(
     let start = at.saturating_sub(3);
     let end = at.saturating_add(4).min(total);
     let mut bytes = [0; 7];
-    file.seek(SeekFrom::Start(start))?;
     let bytes = &mut bytes[..(end - start) as usize];
-    file.read_exact(bytes)?;
+    read(bytes, start)?;
     let index = (at - start) as usize;
-    let aligned = boundary_before(bytes, index)?;
+    let aligned = match boundary_before(bytes, index) {
+        Ok(v) => v,
+        Err(e) if strict => return Err(e),
+        Err(_) => index,
+    };
     if !after || aligned == index {
         return Ok(start + aligned as u64);
     }
@@ -429,74 +474,91 @@ fn align_at(
 }
 
 fn span_after(
-    file: &mut std::fs::File,
+    read: &mut impl FnMut(&mut [u8], u64) -> Result<(), ProjectError>,
     total: u64,
     from: u64,
     budget: usize,
     line_budget: usize,
+    strict: bool,
 ) -> Result<Span, ProjectError> {
     if from == total || budget == 0 || line_budget == 0 {
         return Ok(Span::empty(from));
     }
-    let end = align_at(
-        file,
+    let end = align_raw(
+        read,
         total,
         from.saturating_add(budget as u64).min(total),
         false,
+        strict,
     )?
     .max(from);
-    let mut span = read_exact_span(file, from, end)?;
+    let mut span = read_exact_span(read, from, end, strict)?;
     let cutoff = span
-        .text
-        .match_indices('\n')
+        .bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
         .nth(line_budget - 1)
         .map(|(i, _)| i + 1);
     // Prefer a real line boundary within IDEA's 1000 byte border shift.
     let border = if end < total {
-        span.text
-            .rfind('\n')
+        span.bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
             .map(|i| i + 1)
-            .filter(|i| span.text.len() - i <= 1000)
+            .filter(|i| span.bytes.len() - i <= 1000)
     } else {
         None
     };
     if let Some(cut) = cutoff.or(border) {
-        span.text.truncate(cut);
+        span.bytes.truncate(cut);
         span.end = from + cut as u64;
-        span.lines = span.text.bytes().filter(|&b| b == b'\n').count();
+        span.lines = span.bytes.iter().filter(|&&b| b == b'\n').count();
     }
     Ok(span)
 }
 
 fn span_before(
-    file: &mut std::fs::File,
+    read: &mut impl FnMut(&mut [u8], u64) -> Result<(), ProjectError>,
     total: u64,
     until: u64,
     budget: usize,
     line_budget: usize,
+    strict: bool,
 ) -> Result<Span, ProjectError> {
     if until == 0 || budget == 0 || line_budget == 0 {
         return Ok(Span::empty(until));
     }
-    let start = align_at(file, total, until.saturating_sub(budget as u64), true)?.min(until);
-    let mut span = read_exact_span(file, start, until)?;
+    let start = align_raw(
+        read,
+        total,
+        until.saturating_sub(budget as u64),
+        true,
+        strict,
+    )?
+    .min(until);
+    let mut span = read_exact_span(read, start, until, strict)?;
     let cutoff = span
-        .text
-        .rmatch_indices('\n')
+        .bytes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, b)| **b == b'\n')
         .nth(line_budget)
         .map(|(i, _)| i + 1);
     let border = if start > 0 {
-        span.text
-            .find('\n')
+        span.bytes
+            .iter()
+            .position(|&b| b == b'\n')
             .map(|i| i + 1)
-            .filter(|i| *i <= 1000 && *i < span.text.len())
+            .filter(|i| *i <= 1000 && *i < span.bytes.len())
     } else {
         None
     };
     if let Some(cut) = cutoff.or(border) {
-        span.text.drain(..cut);
+        span.bytes.drain(..cut);
         span.start += cut as u64;
-        span.lines = span.text.bytes().filter(|&b| b == b'\n').count();
+        span.lines = span.bytes.iter().filter(|&&b| b == b'\n').count();
     }
     Ok(span)
 }
