@@ -468,6 +468,7 @@ pub enum ProjectError {
     MoveDraftUnverifiable,
     MoveUnavailable,
     CopyInvalid,
+    CopySourceUnsupported,
     CopyChanged,
     CopyExists,
     CopyHasDraft,

@@ -1620,6 +1620,7 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::NameUnverifiable => Key::ProjectNameUnverifiable,
         ProjectError::NameUnavailable => Key::ProjectNameUnavailable,
         ProjectError::CopyInvalid => Key::ProjectCopyInvalid,
+        ProjectError::CopySourceUnsupported => Key::ProjectCopySourceUnsupported,
         ProjectError::CopyChanged => Key::ProjectCopyChanged,
         ProjectError::CopyExists => Key::ProjectCopyExists,
         ProjectError::CopyHasDraft => Key::ProjectCopyHasDraft,

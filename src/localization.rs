@@ -248,6 +248,7 @@ keys! {
     ProjectCopyReady => "projects.copy.ready",
     ProjectCopyPasted => "projects.copy.pasted",
     ProjectCopyInvalid => "projects.copy.invalid",
+    ProjectCopySourceUnsupported => "projects.copy.source_unsupported",
     ProjectCopyChanged => "projects.copy.changed",
     ProjectCopyExists => "projects.copy.exists",
     ProjectCopyHasDraft => "projects.copy.has_draft",

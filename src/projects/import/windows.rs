@@ -64,6 +64,12 @@ pub(super) fn open_source(path: &Path) -> Result<(File, Stamp), ProjectError> {
     let stamp = revision(&file)?;
     Ok((file, stamp))
 }
+fn validate_copy_source(file: &File) -> Result<(), ProjectError> {
+    // Копируем только основной поток. Не теряем ADS (в том числе
+    // Zone.Identifier), EA и непроверяемые данные при создании нового файла.
+    check_shape(file).map_err(|_| ProjectError::CopySourceUnsupported)
+}
+
 pub(super) fn conflicts(
     root: &Path,
     target: Option<&Path>,
@@ -74,7 +80,8 @@ pub(super) fn conflicts(
     let dir = open_target(root, target)?;
     let mut entries = HashMap::new();
     for (source, &name) in sources.iter().zip(names) {
-        let (_file, stamp) = open_source(source)?;
+        let (file, stamp) = open_source(source)?;
+        validate_copy_source(&file)?;
         if let Some(old) = existing(&dir, name)? {
             if old.identity == stamp.identity {
                 return Err(ProjectError::ImportSourceInvalid);
@@ -144,6 +151,9 @@ impl<'a> StagedFile<'a> {
         input: &mut File,
         expected: &Stamp,
     ) -> Result<Self, ProjectError> {
+        // Повторная проверка нужна даже после preflight: внешние источники
+        // могли измениться, а Ctrl+V использует staging напрямую.
+        validate_copy_source(input)?;
         let (file, stage_name) = loop {
             let name = temporary("import");
             match dir.open_file(
@@ -177,6 +187,7 @@ impl<'a> StagedFile<'a> {
             backup: None,
         };
         io::copy(input, &mut staged.file)?;
+        validate_copy_source(input)?;
         if revision(input)? != *expected {
             return Err(ProjectError::ImportSourceInvalid);
         }
@@ -579,6 +590,62 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"changed publication");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
     }
+    #[test]
+    fn windows_import_refuses_named_source_streams_without_partial_publication() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let input = area.dir("input");
+        let plain = input.join("plain.txt");
+        let source = input.join("marked.jar");
+        fs::write(&plain, b"plain").unwrap();
+        fs::write(&source, b"fixture").unwrap();
+        let files = [plain, source.clone()];
+        let names = [OsStr::new("plain.txt"), OsStr::new("marked.jar")];
+        for stream in ["marked.jar:Zone.Identifier", "marked.jar:extra"] {
+            let stream = input.join(stream);
+            let data = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+            fs::write(&stream, data).unwrap();
+            assert_eq!(
+                conflicts(&root, None, &files, &names),
+                Err(ProjectError::CopySourceUnsupported)
+            );
+            assert_eq!(
+                copy_files(&root, None, &files, &names, ImportMode::NoReplace),
+                Err(ProjectError::CopySourceUnsupported)
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+            assert_eq!(fs::read(&source).unwrap(), b"fixture");
+            assert_eq!(fs::read(&stream).unwrap(), data);
+            fs::remove_file(&stream).unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_replace_rechecks_source_streams_after_preflight() {
+        let area = TestArea::new();
+        let root = area.dir("root");
+        let input = area.dir("input");
+        let source = input.join("x.txt");
+        let target = root.join("x.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"keep").unwrap();
+        let names = [OsStr::new("x.txt")];
+        let files = [source];
+        let before = conflicts(&root, None, &files, &names).unwrap();
+        let stream = input.join("x.txt:Zone.Identifier");
+        fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert_eq!(
+            copy_files(&root, None, &files, &names, ImportMode::Replace(before)),
+            Err(ProjectError::CopySourceUnsupported)
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(&stream).unwrap(),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+    }
+
     #[test]
     fn windows_replace_refuses_target_with_alternate_stream() {
         let area = TestArea::new();
