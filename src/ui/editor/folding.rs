@@ -497,8 +497,8 @@ pub(super) fn expand_action(active: &EditorDocument, range: Range<usize>) -> Opt
         active.epoch,
         active.generation,
         view.revision,
-        range.start,
-        range.end,
+        u32::try_from(range.start).ok()?,
+        u32::try_from(range.end).ok()?,
     ))
 }
 
@@ -592,7 +592,7 @@ pub(super) fn marker_action(active: &EditorDocument, anchor: &Anchor) -> Option<
             active.generation,
             view.revision,
             view.index.token(),
-            anchor.region,
+            u32::try_from(anchor.region).ok()?,
         ))
     } else if matches!(anchor.marker, Marker::Collapsed) {
         expand_action(active, view.index.regions().get(anchor.region)?.range())
@@ -706,6 +706,8 @@ pub(super) fn remember_scroll(
     };
     // Capture only when the file can actually fold (including expanded state).
     if active.folding.is_none() {
+        ui.ctx()
+            .data_mut(|d| d.remove::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")));
         return;
     }
     let y = offset - f32::from(super::viewport::CONTENT_TOP);
@@ -833,5 +835,15 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert_eq!(active.document.text.as_ref(), source);
+        // Pending analysis may clear the whole FoldView at the same revision.
+        ctx.run_ui(RawInput::default(), |ui| {
+            let owner = egui::Id::new("fold-scroll-regression");
+            remember_scroll(ui, &active, owner, None, 12.);
+            active.folding = None;
+            assert!(restored_y(ui, &active, owner, None).is_some());
+            remember_scroll(ui, &active, owner, None, 30.);
+            assert!(restored_y(ui, &active, owner, None).is_none());
+        })
+        .drop_without_applying_deltas();
     }
 }
