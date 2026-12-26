@@ -333,13 +333,15 @@ fn sha256_uses_the_whole_archive_and_does_not_consume_a_rejected_budget() {
     let mut budget = 2;
     let mut file = File::open(raw).unwrap();
     assert_eq!(
-        fingerprint(&mut file, 3, &mut budget).unwrap_err().kind(),
+        fingerprint(&mut file, 3, &mut budget, &AtomicBool::new(false))
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::FileTooLarge
     );
     assert_eq!(budget, 2);
     budget = 3;
     assert_eq!(
-        fingerprint(&mut file, 3, &mut budget).unwrap(),
+        fingerprint(&mut file, 3, &mut budget, &AtomicBool::new(false)).unwrap(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(budget, 0);
@@ -448,7 +450,7 @@ fn same_fd_hash_is_not_published_if_the_jar_changes_or_is_replaced() {
     let mut budget = 1024 * 1024;
     for replace in [false, true] {
         let candidate = listing(&root, true).unwrap().remove(0);
-        let result = candidate.inspect(&root, &mut budget, |_, _| {
+        let result = candidate.inspect(&root, &mut budget, &AtomicBool::new(false), |_, _| {
             if replace {
                 // На исходном fd остаются прежние байты, но путь уже другой.
                 fs::rename(&plugin, root.join("old.jar")).unwrap();
@@ -500,14 +502,53 @@ fn oversized_plugin_reports_exact_descriptor_without_hiding_other_plugins() {
     jar(&oversized, &[("plugin.yml", &vec![b'x'; 1024 * 1024 + 1])]);
     let candidates = listing(&root, true).unwrap();
     let mut warnings = Vec::new();
-    let (jars, complete) = inspect_plugins(&root, &candidates, None, false, |path, limit| {
-        warnings.push((path.to_owned(), limit.name, limit.size, limit.limit));
-    });
+    let (jars, complete) = inspect_plugins(
+        &root,
+        &candidates,
+        None,
+        false,
+        &AtomicBool::new(false),
+        |path, limit| {
+            warnings.push((path.to_owned(), limit.name, limit.size, limit.limit));
+        },
+    );
     assert!(!complete);
     assert_eq!(jars.len(), 1);
     assert_eq!(jars[0].manifests[0].name, "Initial");
     assert_eq!(
         warnings,
         [(oversized, b"plugin.yml".as_slice(), 1048577, 1048576)]
+    );
+}
+
+#[test]
+fn cancelled_inspection_neither_replaces_the_cache_nor_publishes_artifacts() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    refresh(&root);
+    let path = root.join(CACHE_DIR).join(CACHE_FILE);
+    let original = fs::read(&path).unwrap();
+    jar(
+        &plugin,
+        &[(
+            "plugin.yml",
+            b"name: Changed\nversion: 2\nmain: demo.Plugin\n",
+        )],
+    );
+    let cancel = AtomicBool::new(true);
+    assert!(refresh_cancellable(&root, &cancel).is_none());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let mut budget = 1024;
+    let mut file = File::open(&plugin).unwrap();
+    assert_eq!(
+        fingerprint(&mut file, 16, &mut budget, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(
+        refresh_cancellable(&root, &cancel).unwrap().plugins()[0].manifests[0].name,
+        "Changed"
     );
 }

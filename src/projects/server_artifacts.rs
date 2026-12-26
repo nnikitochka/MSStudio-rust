@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,14 @@ pub struct BuildArtifacts {
 }
 
 impl BuildArtifacts {
+    pub fn incomplete() -> Self {
+        Self {
+            core: CoreDetection::Incomplete,
+            plugins: Vec::new(),
+            plugins_complete: false,
+        }
+    }
+
     pub fn core(&self) -> &CoreDetection {
         &self.core
     }
@@ -234,10 +243,21 @@ fn supported_for_write(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn refresh(root: &Path) -> BuildArtifacts {
+    refresh_cancellable(root, &AtomicBool::new(false)).expect("inspection without cancellation")
+}
+
+/// Прерванная проверка не заменяет прежний переносимый кэш неполным снимком.
+pub(super) fn refresh_cancellable(root: &Path, cancel: &AtomicBool) -> Option<BuildArtifacts> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let read = read_cache(root);
     let bytes = read.as_ref().ok().and_then(Option::as_deref);
     let old = bytes.and_then(decode);
-    let cache = inspect(root, old.as_ref());
+    let cache = inspect(root, old.as_ref(), cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     // Метаданные можно использовать в памяти даже у readonly-сборки.
     // Ошибка доступа к предшественнику не разрешает затереть его.
     if Some(&cache) != old.as_ref()
@@ -247,7 +267,7 @@ pub(super) fn refresh(root: &Path) -> BuildArtifacts {
     {
         let _ = write_cache(root, bytes, &encoded);
     }
-    cache.artifacts()
+    Some(cache.artifacts())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -275,6 +295,7 @@ impl Candidate {
         &self,
         root: &Path,
         remaining: &mut u64,
+        cancel: &AtomicBool,
         read_metadata: impl FnOnce(&File, FingerprintedJar) -> io::Result<T>,
     ) -> io::Result<T> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
@@ -283,9 +304,12 @@ impl Candidate {
         if FileStamp::for_file(&file)? != *stamp {
             return Err(invalid());
         }
-        let sha256 = fingerprint(&mut file, stamp.len(), remaining)?;
+        let sha256 = fingerprint(&mut file, stamp.len(), remaining, cancel)?;
         if FileStamp::for_file(&file)? != *stamp {
             return Err(invalid());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         file.rewind()?;
         let verified = read_metadata(
@@ -303,7 +327,12 @@ impl Candidate {
     }
 }
 
-fn fingerprint(file: &mut File, size: u64, remaining: &mut u64) -> io::Result<String> {
+fn fingerprint(
+    file: &mut File,
+    size: u64,
+    remaining: &mut u64,
+    cancel: &AtomicBool,
+) -> io::Result<String> {
     if size > (*remaining).min(artifact_zip::MAX_JAR_SIZE) {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }
@@ -314,6 +343,9 @@ fn fingerprint(file: &mut File, size: u64, remaining: &mut u64) -> io::Result<St
     let mut length = size;
     let mut hasher = Sha256::new();
     while length > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let count = length.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..count])?;
         hasher.update(&buffer[..count]);
@@ -374,7 +406,12 @@ fn bungee_fallback(core: &CoreDetection) -> bool {
         if matches!(core.kind, ServerCoreKind::BungeeCord | ServerCoreKind::Waterfall))
 }
 
-fn inspect_core(root: &Path, files: &[Candidate], old: Option<&CoreCache>) -> CoreCache {
+fn inspect_core(
+    root: &Path,
+    files: &[Candidate],
+    old: Option<&CoreCache>,
+    cancel: &AtomicBool,
+) -> CoreCache {
     let mut cache = CoreCache {
         complete: true,
         jars: Vec::new(),
@@ -382,7 +419,11 @@ fn inspect_core(root: &Path, files: &[Candidate], old: Option<&CoreCache>) -> Co
     let mut hash_read = MAX_CORE_HASH_READ;
     let mut zip_read = server_core::MAX_ROOT_READ;
     for candidate in files {
-        let examined = candidate.inspect(root, &mut hash_read, |opened, file| {
+        if cancel.load(Ordering::Relaxed) {
+            cache.complete = false;
+            break;
+        }
+        let examined = candidate.inspect(root, &mut hash_read, cancel, |opened, file| {
             let previous =
                 old.and_then(|cache| cache.jars.iter().find(|jar| jar.file.sha256 == file.sha256));
             let core = if let Some(previous) = previous {
@@ -409,6 +450,7 @@ fn inspect_plugins(
     files: &[Candidate],
     old: Option<&Cache>,
     bungee: bool,
+    cancel: &AtomicBool,
     mut report_limit: impl FnMut(&Path, &artifact_zip::EntryLimitExceeded),
 ) -> (Vec<CachedPluginJar>, bool) {
     let mut jars = Vec::new();
@@ -417,7 +459,11 @@ fn inspect_plugins(
     let mut weight = 0;
     let mut complete = true;
     for candidate in files {
-        let examined = candidate.inspect(root, &mut hash_read, |opened, file| {
+        if cancel.load(Ordering::Relaxed) {
+            complete = false;
+            break;
+        }
+        let examined = candidate.inspect(root, &mut hash_read, cancel, |opened, file| {
             let reusable = old.and_then(|cache| {
                 cache
                     .plugin_jars
@@ -460,11 +506,19 @@ fn inspect_plugins(
     (jars, complete)
 }
 
-fn inspect(root: &Path, old: Option<&Cache>) -> Cache {
+fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
     let root_jars = listing(root, false).ok();
     let mut core = root_jars.as_ref().map_or_else(CoreCache::default, |files| {
-        inspect_core(root, files, old.map(|cache| &cache.core))
+        inspect_core(root, files, old.map(|cache| &cache.core), cancel)
     });
+    if cancel.load(Ordering::Relaxed) {
+        return Cache {
+            version: FORMAT_VERSION,
+            core,
+            plugins_complete: false,
+            plugin_jars: Vec::new(),
+        };
+    }
     let bungee = bungee_fallback(&core.detection());
     // Тот же архив перечитывается, когда меняется схема fallback plugin.yml.
     let old_plugins = old.filter(|cache| bungee_fallback(&cache.core.detection()) == bungee);
@@ -472,7 +526,7 @@ fn inspect(root: &Path, old: Option<&Cache>) -> Cache {
     let (mut plugin_jars, mut plugins_complete) = plugin_files.as_ref().map_or_else(
         || (Vec::new(), false),
         |files| {
-            inspect_plugins(root, files, old_plugins, bungee, |path, limit| {
+            inspect_plugins(root, files, old_plugins, bungee, cancel, |path, limit| {
                 application_log::warn(&format!("plugin descriptor skipped: JAR {path:?}, {limit}"));
             })
         },

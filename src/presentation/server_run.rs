@@ -61,7 +61,8 @@ impl Presentation {
             Some(CoreDetection::Detected { core }) => Ok(core),
             Some(CoreDetection::Ambiguous) => Err(Key::ToolbarRunAmbiguous),
             Some(CoreDetection::Incomplete) => Err(Key::ToolbarRunIncomplete),
-            _ => Err(Key::ToolbarRunUnknown),
+            Some(CoreDetection::Unknown) => Err(Key::ToolbarRunUnknown),
+            None => Err(Key::ToolbarRunInspecting),
         }
     }
 
@@ -73,6 +74,7 @@ impl Presentation {
             name: root.name().into(),
             core: self.launch_core(root).cloned(),
             settings_available: self.root_actions_available()
+                && root.artifacts().is_some()
                 && self.workspace.root_binding(root.id()) == Some(&root.binding()),
         })
     }
