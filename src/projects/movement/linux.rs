@@ -1,7 +1,7 @@
 //! Linux: fd-relative NOREPLACE, pin обоих каталогов и исходника.
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::open_registered_root;
-use crate::projects::file_entry::linux::{
+use crate::projects::file_entry::platform::{
     FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
 };
 use rustix::{

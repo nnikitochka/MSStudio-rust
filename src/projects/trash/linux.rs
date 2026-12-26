@@ -18,7 +18,7 @@ use rustix::{
 
 use super::{DeleteFailure, Project, ProjectError, TrashRepository};
 use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root, valid_relative_path};
-use crate::projects::file_entry::linux::{
+use crate::projects::file_entry::platform::{
     FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
 };
 

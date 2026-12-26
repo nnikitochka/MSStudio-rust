@@ -1,9 +1,12 @@
 //! Настройки конкретной сборки; аргументы — отдельные строки argv, не shell.
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
+
+#[cfg(any(not(windows), test))]
+use std::fs;
 
 pub const MIN_MEMORY_MB: u32 = 128;
 pub const MAX_MEMORY_MB: u32 = 65536;
@@ -240,6 +243,7 @@ pub struct JavaCandidate {
     pub label: String,
 }
 
+#[cfg(not(windows))]
 fn executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -252,7 +256,18 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn local_disk(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 pub fn validate_local_java(path: &Path, root: &Path) -> Result<JavaCandidate, RunSettingsError> {
+    #[cfg(windows)]
+    if !local_disk(path) {
+        return Err(RunSettingsError::Java);
+    }
     if !path.is_absolute() || path.starts_with(root) {
         return Err(RunSettingsError::Java);
     }
@@ -266,10 +281,37 @@ pub fn validate_local_java(path: &Path, root: &Path) -> Result<JavaCandidate, Ru
     } else {
         path.to_owned()
     };
-    if input.file_name() != Some(std::ffi::OsStr::new(java_name())) {
+    #[cfg(windows)]
+    let named_java = input
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(java_name()));
+    #[cfg(not(windows))]
+    let named_java = input.file_name() == Some(std::ffi::OsStr::new(java_name()));
+    if !named_java {
         return Err(RunSettingsError::Java);
     }
     let java = input.canonicalize().map_err(|_| RunSettingsError::Java)?;
+    #[cfg(windows)]
+    {
+        use crate::project_files::safe_open::windows::{FileOptions, PinnedDir, file_identity};
+        let error = |_| RunSettingsError::Java;
+        let root_dir = PinnedDir::open(root).map_err(error)?;
+        let root_identity = file_identity(root_dir.handle()).map_err(error)?;
+        let parent =
+            PinnedDir::open(java.parent().ok_or(RunSettingsError::Java)?).map_err(error)?;
+        if parent.contains_identity(&root_identity).map_err(error)? {
+            return Err(RunSettingsError::Java);
+        }
+        // Metadata discovery is not execution. Reject reparse/nonregular files
+        // at the final name too; launch re-pins with stricter share flags.
+        parent
+            .open_file(
+                java.file_name().ok_or(RunSettingsError::Java)?,
+                FileOptions::new().read(true),
+            )
+            .map_err(error)?;
+    }
+    #[cfg(not(windows))]
     if java.starts_with(root) || !executable(&java) {
         return Err(RunSettingsError::Java);
     }
@@ -294,22 +336,37 @@ fn printable(value: &str) -> String {
 fn release_label(home: &Path) -> Option<String> {
     use std::io::Read;
     const MAX_RELEASE: usize = 16 * 1024;
-    let path = home.join("release");
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A malicious/nonstandard release FIFO must not block directory discovery.
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    if !fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    #[cfg(windows)]
+    let file = {
+        use crate::project_files::safe_open::windows::{FileOptions, PinnedDir};
+        PinnedDir::open(home)
+            .ok()?
+            .open_file(
+                std::ffi::OsStr::new("release"),
+                FileOptions::new().read(true),
+            )
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let path = home.join("release");
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A malicious/nonstandard release FIFO must not block directory discovery.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        file
+    };
     let mut content = Vec::new();
     file.take((MAX_RELEASE + 1) as u64)
         .read_to_end(&mut content)
@@ -362,27 +419,85 @@ pub fn discover_java(root: &Path) -> Vec<JavaCandidate> {
     if let Some(home) = env::var_os("JAVA_HOME") {
         add(PathBuf::from(home));
     }
-    let mut dirs = vec![
-        PathBuf::from("/usr/lib/jvm"),
-        PathBuf::from("/Library/Java/JavaVirtualMachines"),
-    ];
-    if let Some(home) = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    #[cfg(windows)]
     {
-        dirs.push(home.join(".jdks"));
-        dirs.push(home.join(".sdkman/candidates/java"));
-    }
-    for dir in dirs {
-        if dir.starts_with(root) {
-            continue;
+        // At most one directory level below known installation roots;
+        // no disk search, registry walk, background polling or java -version.
+        let mut dirs = Vec::new();
+        for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(base) = env::var_os(variable)
+                .map(PathBuf::from)
+                .filter(|p| local_disk(p))
+            {
+                for vendor in [
+                    "Java",
+                    "Eclipse Adoptium",
+                    "Microsoft",
+                    "BellSoft",
+                    "Azul Systems",
+                    "Amazon Corretto",
+                    "Semeru",
+                    "RedHat",
+                ] {
+                    dirs.push(base.join(vendor));
+                }
+            }
         }
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.take(MAX_DISCOVERY_DIRS).flatten() {
-                let path = entry.path();
-                add(path.clone());
-                if cfg!(target_os = "macos") {
-                    add(path.join("Contents/Home"));
+        if let Some(home) = crate::user_paths::absolute_home_override().filter(|p| local_disk(p)) {
+            dirs.push(home.join(".jdks"));
+        }
+        dirs.sort();
+        dirs.dedup();
+        let mut remaining = MAX_DISCOVERY_DIRS;
+        for dir in dirs {
+            if remaining == 0 {
+                break;
+            }
+            if dir.starts_with(root) {
+                continue;
+            }
+            // Reject reparse roots before enumerating, then validate each
+            // candidate independently (only a trusted local JDK is shown).
+            let Ok(pinned) = crate::project_files::safe_open::windows::PinnedDir::open(&dir) else {
+                continue;
+            };
+            use crate::project_files::safe_open::windows::{entries::DirEntries, valid_name};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            for entry in DirEntries::new(&pinned).take(remaining) {
+                remaining -= 1;
+                if let Ok(entry) = entry
+                    && valid_name(&entry.name)
+                    && entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                    && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
+                    add(pinned.path().join(entry.name));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/usr/lib/jvm"),
+            PathBuf::from("/Library/Java/JavaVirtualMachines"),
+        ];
+        if let Some(home) = crate::user_paths::absolute_home_override() {
+            dirs.push(home.join(".jdks"));
+            dirs.push(home.join(".sdkman/candidates/java"));
+        }
+        for dir in dirs {
+            if dir.starts_with(root) {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.take(MAX_DISCOVERY_DIRS).flatten() {
+                    let path = entry.path();
+                    add(path.clone());
+                    if cfg!(target_os = "macos") {
+                        add(path.join("Contents/Home"));
+                    }
                 }
             }
         }
@@ -440,5 +555,35 @@ mod tests {
         settings.initial.enabled = true;
         settings.initial.mb = 4096;
         assert_eq!(settings.validate(), Err(RunSettingsError::Memory));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_java_discovery_is_case_insensitive_and_excludes_registered_root() {
+        use super::super::tests::TestArea;
+        let area = TestArea::new();
+        let home = area.dir("jdk");
+        fs::create_dir(home.join("bin")).unwrap();
+        let java = home.join("bin/JAVA.EXE");
+        fs::write(&java, b"synthetic metadata-only fixture").unwrap();
+        fs::write(
+            home.join("release"),
+            b"JAVA_VERSION=\"25\"\nIMPLEMENTOR=\"Fixture\"\n",
+        )
+        .unwrap();
+        let root = area.dir("server");
+        assert_eq!(
+            validate_local_java(&java, &root).unwrap().label,
+            "Fixture 25"
+        );
+        fs::create_dir(root.join("bin")).unwrap();
+        let untrusted = root.join("bin/java.exe");
+        fs::write(&untrusted, b"not executed").unwrap();
+        assert_eq!(
+            validate_local_java(&area.dir("SERVER").join("bin/JAVA.EXE"), &root),
+            Err(RunSettingsError::Java)
+        );
+        fs::remove_file(home.join("release")).unwrap();
+        fs::create_dir(home.join("release")).unwrap();
+        assert!(release_label(&home).is_none());
     }
 }

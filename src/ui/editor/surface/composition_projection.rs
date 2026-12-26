@@ -223,7 +223,9 @@ impl Projection {
             })
         });
         Some(ProjectedLine {
-            galley: painter.layout_job(job),
+            galley: painter.layout_job(
+                super::super::typography::Typography::from_context(painter.ctx()).scale_job(job),
+            ),
             prefix,
             suffix,
             prefix_columns,
@@ -345,7 +347,10 @@ impl ProjectedLine {
         let column = self.caret?;
         let rect = Rect::from_min_size(
             pos2(origin.x + self.x(column), row.top()),
-            vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+            vec2(
+                metrics::EDITOR_CARET_WIDTH,
+                super::super::typography::Typography::from_context(ui.ctx()).line_height(),
+            ),
         );
         if self.caret_visible {
             caret::paint_virtual(
@@ -366,6 +371,7 @@ impl ProjectedLine {
 mod tests {
     use super::*;
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, RawInput};
     use std::path::Path;
 
@@ -393,7 +399,7 @@ mod tests {
         assert_eq!(p.source_row(4), Some(4));
         assert_eq!(p.caret_row(), 2);
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let palette = &ISLAND_DARK.editor;
             let a = p.layout(ui.painter(), &document, 1, palette).unwrap();
             let b = p.layout(ui.painter(), &document, 2, palette).unwrap();
@@ -446,7 +452,7 @@ mod tests {
         )
         .unwrap();
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let row = p
                 .layout(ui.painter(), &document, 0, &ISLAND_DARK.editor)
                 .unwrap();

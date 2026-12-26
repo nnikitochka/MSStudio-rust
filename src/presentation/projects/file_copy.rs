@@ -44,7 +44,7 @@ impl Presentation {
         .then_some(prepared)
     }
     pub(crate) fn file_tree_enabled(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
             && self.workspace.project_id().is_some()
             && self.workspace.active_root().is_some_and(|root| {
                 self.workspace
@@ -79,7 +79,7 @@ impl Presentation {
     }
 
     pub(in crate::presentation) fn file_copy_available(&self, file: FileId) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
             && self.root_actions_available()
             && self.registered_file(file).is_some_and(|(_, root, _)| {
                 self.workspace.active_root() == Some(root.id())
@@ -123,7 +123,7 @@ impl Presentation {
     }
 
     pub(in crate::presentation) fn file_paste_available(&self, target: Option<TreeId>) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
             && self.root_actions_available()
             && self.clipboard_current().is_some()
             && self.destination(target).is_some()

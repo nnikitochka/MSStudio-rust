@@ -1,0 +1,17 @@
+# Общий выбор каталога rfd — 26.12.2026
+
+Локальный nn-ws Arch Linux, исходный pin `b72e692` в `feature/portable-windows`. После объяснения различий владелец явно выбрал общий [rfd 0.18.0](https://docs.rs/rfd/0.18.0/rfd/struct.FileDialog.html). Старые собственные Linux Zenity/Windows COM реализации выбора удалены; открытие файла и раскрытие в проводнике не изменялись. `FileDialog::pick_folder()` вызывается на прежнем одноразовом worker проекта; AppKit-реализация rfd сама dispatch-ит показ на работающий главный цикл macOS, UI не делает join и получает результат через прежний неблокирующий канал. На Windows rfd инициализирует STA.
+
+Графы `cargo tree --offline -e normal,build` до/после:
+- Linux x86_64 GNU: +1, только rfd 0.18.0 с xdg-portal (pollster, log, raw-window-handle и percent-encoding уже имеются); без GTK bindings, ashpd, zbus или дополнительного Wayland backend. Собственный libdbus loader rfd обращается к установленному порталу, встроенный Zenity fallback действует лишь при недоступности портала.
+- Windows x86_64 MSVC: +1 (rfd), прежний windows-sys 0.61.2 получает Win32_UI_Shell_Common.
+- macOS aarch64: +3 (rfd, dispatch2 0.3.1, objc2-uniform-type-identifiers 0.3.2), только необходимые AppKit/Foundation/CoreFoundation features: NSAlert, NSOpenPanel, NSPanel, NSPopUpButton, NSSavePanel, NSTextField, objc2-uniform-type-identifiers, CFUserNotification, NSTextCheckingResult.
+- Удалённых пакетов нет; остальные целевые графы прежние. Linux/Windows/macOS features разделены в Cargo.toml, публичные crates не скачивались.
+
+Границы upstream API из локальных исходников rfd 0.18.0:
+- None не позволяет отличить отказ backend от отмены; не выдаём его за успешный выбор и не запускаем второй диалог. Ручной ввод доступен как раньше.
+- Linux portal сохраняет байты percent-decoded пути (OsStr), но Zenity fallback требует UTF-8 и возвращает None для некорректной последовательности; удаляет только один завершающий перевод строки, заголовок fallback не передаёт. Fallback может интерпретировать ненулевой exit code с непустым stdout как выбор. Принимаем его PathBuf только если путь абсолютный и указывает на существующий каталог; это ещё не регистрация сборки или подтверждение Java.
+- Windows rfd задаёт FOS_PICKFOLDERS и не предоставляет прежние NOCHANGEDIR, PATHMUSTEXIST, FORCEFILESYSTEM явно; запрос SIGDN_FILESYSPATH всё равно возвращает файловый путь, финальный абсолютный каталог проверяется, изменение cwd native Windows не проверялось. Некорректный UTF-16 в upstream может вызвать panic, который штатный worker перехватывает, не подставляя другое имя.
+- macOS NSUrl path().to_string() не обещает raw-byte fidelity для необычных не-UTF-8 файловых систем. Не заявляется полное соответствие особенностей старого backend, и Win/macOS нативно не выполнялись.
+
+Проверено на nn-ws: узкий офлайн Rust harness из фактического picker-модуля, 2/2 unit PASS (отсутствие результата, проверка типа/абсолютности, точное сохранение non-UTF-8 PathBuf). Реальный Linux entrypoint rfd вызван восемь раз в изолированном окружении с недоступной D-Bus и подменным временным Zenity, не открывая настоящий диалог пользовательского рабочего стола: 8/8 PASS — папка с пробелом на конце, отмена, некорректный UTF-8, относительный/несуществующий путь, обычный файл, ошибка backend без stdout; восьмой тест подтверждает известный upstream nonzero+valid stdout. Форматирование, diff-check и независимое source review прошли. Это проверка фактического fallback entrypoint с синтетическим выводом backend, не визуальный нативный тест портала/AppKit/Windows.

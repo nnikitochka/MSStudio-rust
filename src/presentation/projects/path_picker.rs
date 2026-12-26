@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::path_display::display_path;
+use super::path_display::{display_path, path_text};
 use crate::{
     localization::Key,
     presentation::{Action, Effect, FilePathKind, Presentation},
@@ -143,7 +143,7 @@ impl Presentation {
     }
 
     fn copy_tree_location(&mut self, location: &TreeLocation, kind: FilePathKind) -> Effect {
-        let Some(path) = location.path(kind).to_str() else {
+        let Some(path) = path_text(location.path(kind)) else {
             self.projects.notice = Some(Key::ProjectPathNotUnicode);
             return Effect::Changed;
         };

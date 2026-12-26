@@ -4,7 +4,7 @@ use eframe::egui::{
     Align2, Color32, FontId, Painter, Rect, Ui, Vec2, pos2, style::ScrollAnimation,
 };
 
-use crate::theme::{EditorPalette, metrics};
+use crate::theme::EditorPalette;
 
 use super::color;
 
@@ -31,7 +31,9 @@ pub(super) struct Gutter {
 
 impl Gutter {
     pub(super) fn new(ui: &Ui, editor: Rect, line_count: usize, palette: &EditorPalette) -> Self {
-        let font = FontId::monospace(metrics::BODY_SIZE - 1.);
+        let font = FontId::monospace(
+            super::typography::Typography::from_context(ui.ctx()).font_size() - 1.,
+        );
         // Шрифт и его реальный advance совпадают с отрисовкой меток.
         // Размер не зависит от строк, которые сейчас попали во viewport.
         let width = ui
@@ -166,6 +168,7 @@ impl Gutter {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     use eframe::egui::{
@@ -243,7 +246,7 @@ mod tests {
                 .get_mut(&ViewportId::ROOT)
                 .unwrap()
                 .native_pixels_per_point = Some(self.scale);
-            self.context.run_ui(input, |ui| {
+            self.context.run_headless_ui(input, |ui| {
                 let mut actions = Vec::new();
                 let result =
                     self.studio

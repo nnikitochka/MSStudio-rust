@@ -210,13 +210,15 @@ impl DurationCache {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
     use crate::projects::{
         LogError, LogsRepository, ProjectRepository, RootBinding, tests::TestArea,
     };
-    use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, sync::atomic::AtomicBool};
+    #[cfg(unix)]
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    use std::{fs, sync::atomic::AtomicBool};
 
     #[test]
     fn persistent_restart_stamp_scope_native_path_and_verified_negative() {
@@ -231,7 +233,10 @@ mod tests {
         };
         let dir = root.join("logs");
         fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
         let positive = dir.join(OsString::from_vec(b"native-\xff.log".to_vec()));
+        #[cfg(windows)]
+        let positive = dir.join("native-\u{416}.log");
         fs::write(&positive, "[12:00:00 INFO]: start\n[12:05:00 WARN]: end\n").unwrap();
         let negative = dir.join("unknown.log");
         fs::write(&negative, "no timestamp").unwrap();

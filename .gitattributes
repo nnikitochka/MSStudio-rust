@@ -1,0 +1,6 @@
+# Фикстуры синтаксиса имеют эталонные смещения в байтах LF.
+src/json/fixtures/*.json text eol=lf
+src/properties/fixtures/*.properties text eol=lf
+src/toml/fixtures/*.toml text eol=lf
+src/yaml/fixtures/*.yml text eol=lf
+src/*/fixtures/*.colors text eol=lf

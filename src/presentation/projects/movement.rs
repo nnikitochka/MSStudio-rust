@@ -93,7 +93,7 @@ impl Presentation {
     }
 
     pub(crate) fn tree_move_seed(&self, file: FileId) -> Option<TreeMoveSeed> {
-        if !cfg!(target_os = "linux")
+        if !cfg!(any(target_os = "linux", windows))
             || !self.root_actions_available()
             || self.search.is_some()
             || self.switcher.is_some()

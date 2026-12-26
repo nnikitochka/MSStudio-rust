@@ -159,6 +159,13 @@ impl Presentation {
         {
             return Effect::None;
         }
+        if action == LargePageAction::Full && !msstudio::projects::FULL_EDIT_SUPPORTED {
+            if let Some(tab) = self.workspace.large_text_mut(id) {
+                tab.full_error = Some(ProjectError::SaveUnsupported);
+                return Effect::Changed;
+            }
+            return Effect::None;
+        }
         let full_limit = if action == LargePageAction::Full {
             self.workspace
                 .large_text(id)

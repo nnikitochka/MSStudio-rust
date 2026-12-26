@@ -669,18 +669,19 @@ impl Studio {
         let select_rect = disclosure
             .as_ref()
             .map_or(row, |(_, rect, _)| row.with_min_x(rect.right()));
-        let response = if matches!(model.id, TreeId::File(_)) && cfg!(target_os = "linux") {
-            use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
-            let response = ui.interact(
-                select_rect,
-                ui.make_persistent_id(("tree-row", model.id)),
-                Sense::click_and_drag(),
-            );
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-            response.on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            interactive(ui, ("tree-row", model.id), select_rect, label)
-        };
+        let response =
+            if matches!(model.id, TreeId::File(_)) && cfg!(any(target_os = "linux", windows)) {
+                use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
+                let response = ui.interact(
+                    select_rect,
+                    ui.make_persistent_id(("tree-row", model.id)),
+                    Sense::click_and_drag(),
+                );
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+                response.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                interactive(ui, ("tree-row", model.id), select_rect, label)
+            };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
         let drop_hovered = file_drop
@@ -764,6 +765,7 @@ pub(super) fn file_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn tree_width_retains_current_workspace_but_releases_previous_labels() {
@@ -824,7 +826,7 @@ mod tests {
         let frame = |panel: &ProjectModel, disabled: bool| {
             let mut actions = Vec::new();
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         ..Default::default()
@@ -910,7 +912,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(300., 400.));
         let frame = |panel: &ProjectModel, mut actions: Vec<Action>| {
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         ..Default::default()
@@ -1055,7 +1057,7 @@ mod tests {
                 time += 0.25;
                 let layout = WorkbenchLayout::new(window, &state.model());
                 let rect = layout.project.unwrap();
-                let out = context.run_ui(input, |ui| {
+                let out = context.run_headless_ui(input, |ui| {
                     studio.project_panel(ui, rect, panel, &mut actions);
                     studio.panel_dividers(ui, &layout, &mut actions);
                 });

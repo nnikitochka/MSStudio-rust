@@ -2,21 +2,21 @@
 //! владельцу документа, а не хранит текст, undo или рабочую копию.
 
 use eframe::egui::{
-    Context, CursorIcon, Event, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2,
-    Rect, Response, Ui, Vec2, output::IMEOutput, pos2, vec2,
+    Context, CursorIcon, Event, IMEPurpose, Id, ImeEvent, Key, PointerButton, Pos2, Rect, Response,
+    Ui, Vec2, output::IMEOutput, pos2, vec2,
 };
 
 use crate::{
     localization::Key as Label,
-    presentation::{
-        Action, EditorBatch, EditorDocument, EditorInput, EditorModel, EditorMove, WindowAction,
-    },
+    presentation::{Action, EditorBatch, EditorDocument, EditorInput, EditorModel, WindowAction},
     theme::{EditorPalette, metrics},
-    workspace::FileId,
+    workspace::{EditorMove, FileId},
 };
 
 use super::{
-    caret, color, markdown,
+    caret, color,
+    keyboard_commands::key_command,
+    markdown,
     viewport::{CONTENT_TOP, VisualLine, caret_bottom_clearance, max_scroll_y},
 };
 
@@ -385,17 +385,17 @@ pub(in crate::ui) fn take_prepaint_input(
 }
 
 fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bool {
-    if vertical::Motion::from_event(event, 0.).is_some()
-        || vertical::scroll_rows(event, os).is_some()
-    {
+    if vertical::Motion::from_event(event, 0., metrics::EDITOR_LINE_HEIGHT).is_some() {
         return false;
     }
     match event {
         Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
         Event::ModifiersChanged(mods) => !mods.alt,
         Event::Key { key, modifiers, .. } => {
+            let command = key_command(*key, *modifiers, os);
             !modifiers.alt
-                && (key_command(*key, *modifiers, os).is_some()
+                && !matches!(command, Some(EditorInput::ScrollRows(_)))
+                && (command.is_some()
                     || matches!(
                         key,
                         Key::ControlLeft | Key::ControlRight | Key::ShiftLeft | Key::ShiftRight
@@ -429,6 +429,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
 /// раскладку или текст. События остаются в своём исходном порядке.
 pub(super) struct Surface<'a> {
     active: &'a EditorDocument,
+    typography: super::typography::Typography,
     state: Interaction,
     old_caret: usize,
     skip_reveal: bool,
@@ -795,6 +796,7 @@ impl<'a> Surface<'a> {
         state.frame = ui.ctx().cumulative_frame_nr();
         Some(Self {
             active,
+            typography: super::typography::Typography::from_context(ui.ctx()),
             state,
             old_caret,
             skip_reveal,
@@ -910,14 +912,15 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn reveal_offset(&self, x: f32, visual_row: usize, old: Vec2) -> Vec2 {
-        let y = f32::from(CONTENT_TOP) + visual_row as f32 * metrics::EDITOR_LINE_HEIGHT;
+        let y = f32::from(CONTENT_TOP) + visual_row as f32 * self.typography.line_height();
         vec2(
             ensure_visible(x, old.x, self.viewport_rect.width(), 8.),
             ensure_visible(
                 y,
                 old.y,
                 self.viewport_rect.height(),
-                metrics::EDITOR_LINE_HEIGHT + caret_bottom_clearance(self.viewport_rect.height()),
+                self.typography.line_height()
+                    + caret_bottom_clearance(self.viewport_rect.height(), self.typography),
             ),
         )
     }
@@ -938,11 +941,11 @@ impl<'a> Surface<'a> {
                 } else {
                     super::folding::row_count(self.active)
                 }) as f32
-                    * metrics::EDITOR_LINE_HEIGHT
+                    * self.typography.line_height()
             },
             |g| g.lock().unwrap().total(),
         );
-        max_scroll_y(rows_height, self.viewport_rect.height())
+        max_scroll_y(rows_height, self.viewport_rect.height(), self.typography)
     }
     pub(super) fn reveal_line_offset(
         &self,
@@ -957,7 +960,7 @@ impl<'a> Surface<'a> {
                 let mut g = geometry.lock().unwrap();
                 g.set(index, visual.height());
                 let local = visual.local_rect(self.state.caret);
-                let height = local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height());
+                let height = local.map_or(self.typography.line_height(), |r| r.height());
                 (
                     g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
                         - height * 0.5,
@@ -965,8 +968,8 @@ impl<'a> Surface<'a> {
                 )
             } else {
                 (
-                    f32::from(CONTENT_TOP) + index as f32 * metrics::EDITOR_LINE_HEIGHT,
-                    metrics::EDITOR_LINE_HEIGHT,
+                    f32::from(CONTENT_TOP) + index as f32 * self.typography.line_height(),
+                    self.typography.line_height(),
                 )
             };
             return vec2(
@@ -993,8 +996,8 @@ impl<'a> Surface<'a> {
                     y,
                     old.y,
                     self.viewport_rect.height(),
-                    local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height())
-                        + caret_bottom_clearance(self.viewport_rect.height()),
+                    local.map_or(self.typography.line_height(), |r| r.height())
+                        + caret_bottom_clearance(self.viewport_rect.height(), self.typography),
                 ),
             )
         } else {
@@ -1490,7 +1493,7 @@ impl<'a> Surface<'a> {
             let (y, height) = if visual.is_markdown() {
                 (origin.y + local.top(), local.height().max(13.))
             } else {
-                (row.top(), metrics::EDITOR_LINE_HEIGHT)
+                (row.top(), self.typography.line_height())
             };
             (
                 Rect::from_min_size(
@@ -1502,17 +1505,27 @@ impl<'a> Surface<'a> {
         });
     }
 
+    fn claim_focus(&self, ui: &Ui, actions: &mut Vec<Action>) {
+        ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+        if !self.state.logical_focus {
+            // Подтверждённое попадание в редактор меняет владельца ввода,
+            // даже если клик оставил прежнюю каретку и буфер не изменился.
+            actions.push(Action::FocusEditor);
+        }
+    }
+
     pub(super) fn finish(
         mut self,
         ui: &Ui,
         palette: &EditorPalette,
+        actions: &mut Vec<Action>,
     ) -> Option<Result<EditorBatch, Label>> {
         if let Some((at, expected)) = self.task_toggle {
             self.state.task_press = None;
             self.state.gesture.cancel();
             self.state.editing_focus = true;
             self.state.owned_last_frame = true;
-            ui.memory_mut(|m| m.request_focus(self.state.owner));
+            self.claim_focus(ui, actions);
             self.state.text_drag = None;
             self.state.vertical_goal = None;
             self.state.skip_reveal = true;
@@ -1871,15 +1884,17 @@ impl<'a> Surface<'a> {
                         Event::Cut if self.state.preedit_active => None,
                         _ => {
                             let command =
-                                if let Some(motion) = vertical::Motion::from_event(event, height) {
+                                if let Some(motion) = vertical::Motion::from_event(
+                                    event,
+                                    height,
+                                    self.typography.line_height(),
+                                ) {
                                     let exact = plan.as_ref().filter(|plan| plan.motion == motion);
                                     self.state.vertical_goal = exact.map(|plan| plan.goal);
                                     Some(exact.map_or_else(
                                         || motion.command(None),
                                         |plan| plan.command(),
                                     ))
-                                } else if let Some(rows) = vertical::scroll_rows(event, os) {
-                                    Some(EditorInput::ScrollRows(rows))
                                 } else {
                                     keyboard_event(event, os)
                                 };
@@ -2040,7 +2055,7 @@ impl<'a> Surface<'a> {
             ui.ctx().request_repaint();
         }
         if focused {
-            ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+            self.claim_focus(ui, actions);
             if self.projecting {
                 if self.active.editable
                     && let Some(rect) = self.projection_cursor
@@ -2234,78 +2249,12 @@ fn publishes_keyboard_selection(command: &EditorInput) -> bool {
     )
 }
 
-fn key_command(
-    key: Key,
-    mods: Modifiers,
-    os: eframe::egui::os::OperatingSystem,
-) -> Option<EditorInput> {
-    if let Some(shrink) = super::keyboard_commands::expansion_key(key, mods) {
-        return Some(EditorInput::ExpandSelection { shrink });
-    }
-    if let Some(direction) = super::keyboard_commands::diagnostic_key(key, mods) {
-        return Some(EditorInput::Diagnostic(direction));
-    }
-    if let Some(operation) = super::keyboard_commands::operation(key, mods, os) {
-        return Some(EditorInput::Operation(operation));
-    }
-    if mods.alt {
-        return None;
-    }
-    if mods.command || mods.ctrl || mods.mac_cmd {
-        return match (key, mods.shift) {
-            (Key::Z, false) => Some(EditorInput::Undo),
-            (Key::Z, true) => Some(EditorInput::Redo),
-            (Key::A, false) => Some(EditorInput::SelectAll),
-            (Key::Backspace | Key::Delete, false)
-                if mods.ctrl && !mods.mac_cmd && os == eframe::egui::os::OperatingSystem::Nix =>
-            {
-                Some(EditorInput::DeleteWord {
-                    backward: key == Key::Backspace,
-                })
-            }
-            (Key::ArrowLeft, extend) if os == eframe::egui::os::OperatingSystem::Nix => {
-                Some(EditorInput::Move {
-                    direction: EditorMove::WordLeft,
-                    extend,
-                })
-            }
-            (Key::ArrowRight, extend) if os == eframe::egui::os::OperatingSystem::Nix => {
-                Some(EditorInput::Move {
-                    direction: EditorMove::WordRight,
-                    extend,
-                })
-            }
-            (Key::Home, extend) => Some(EditorInput::Move {
-                direction: EditorMove::DocumentStart,
-                extend,
-            }),
-            (Key::End, extend) => Some(EditorInput::Move {
-                direction: EditorMove::DocumentEnd,
-                extend,
-            }),
-            _ => None,
-        };
-    }
-    let direction = match key {
-        Key::ArrowLeft => EditorMove::Left,
-        Key::ArrowRight => EditorMove::Right,
-        Key::Home => EditorMove::Home,
-        Key::End => EditorMove::End,
-        Key::Backspace => return Some(EditorInput::Backspace),
-        Key::Delete => return Some(EditorInput::Delete),
-        _ => return None,
-    };
-    Some(EditorInput::Move {
-        direction,
-        extend: mods.shift,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::{presentation::EditorMove, ui::test_support::HeadlessContextExt};
     use std::path::Path;
 
-    use eframe::egui::{RawInput, UiBuilder};
+    use eframe::egui::{Modifiers, RawInput, UiBuilder};
     use msstudio::editor_engine::{EditorBuffer, Selection, TextLimit};
 
     use crate::{
@@ -2357,7 +2306,7 @@ mod tests {
     ) -> Option<Result<EditorBatch, Label>> {
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
         let mut batch = None;
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
                 events,
@@ -2389,7 +2338,7 @@ mod tests {
                             caret: Rect::from_min_size(hit.pos, vec2(0., 20.)),
                         });
                     }
-                    batch = surface.finish(child, &ISLAND_DARK.editor);
+                    batch = surface.finish(child, &ISLAND_DARK.editor, &mut Vec::new());
                 });
             },
         )
@@ -2402,7 +2351,7 @@ mod tests {
         let ctx = Context::default();
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
         let frame = |pos, enabled, previous| {
-            ctx.run_ui(
+            ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
                     events: vec![Event::PointerMoved(pos)],
@@ -2465,7 +2414,7 @@ mod tests {
         };
         let mut frame = |time, events, active, expected_reveal| {
             let mut batch = None;
-            ctx.run_ui(
+            ctx.run_headless_ui(
                 RawInput {
                     time: Some(time),
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
@@ -2491,7 +2440,7 @@ mod tests {
                             source.len()
                         }));
                     }
-                    batch = surface.finish(ui, &ISLAND_DARK.editor);
+                    batch = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
                 },
             )
             .drop_without_applying_deltas();
@@ -2577,7 +2526,7 @@ mod tests {
             revision: model.revision,
             commands: Vec::new(),
         });
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 events: vec![Event::Copy],
                 ..Default::default()
@@ -2590,7 +2539,11 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
                 let surface = Surface::new(ui, &document, owner, rect, rect, true, false).unwrap();
                 assert!(surface.state.vertical_goal.is_some());
-                assert!(surface.finish(ui, &ISLAND_DARK.editor).is_none());
+                assert!(
+                    surface
+                        .finish(ui, &ISLAND_DARK.editor, &mut Vec::new())
+                        .is_none()
+                );
             },
         )
         .drop_without_applying_deltas();
@@ -2708,15 +2661,13 @@ mod tests {
         document.editor_buffer.as_mut().unwrap().primary = Selection::caret(0);
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let event = key(Key::ArrowDown, ctrl);
-        let nix = eframe::egui::os::OperatingSystem::Nix;
-        assert!(!is_prepaint_event(&event, nix));
-        assert_eq!(vertical::scroll_rows(&event, nix), Some(1));
-        assert_eq!(
-            vertical::scroll_rows(&key(Key::ArrowDown, ctrl | Modifiers::SHIFT), nix),
-            None
-        );
-        if ctx.os() == nix {
-            let scroll = route(&ctx, &document, true, false, vec![event])
+        for os in [
+            eframe::egui::os::OperatingSystem::Nix,
+            eframe::egui::os::OperatingSystem::Windows,
+        ] {
+            ctx.set_os(os);
+            assert!(!is_prepaint_event(&event, os));
+            let scroll = route(&ctx, &document, true, false, vec![event.clone()])
                 .and_then(Result::ok)
                 .expect("scroll");
             assert!(matches!(
@@ -2750,7 +2701,7 @@ mod tests {
         let revision = document.editor_buffer.as_ref().unwrap().revision;
         let owner = Id::unique("page-owner");
         let run = |callback: &mut dyn FnMut()| {
-            ctx.run_ui(RawInput::default(), |_| callback())
+            ctx.run_headless_ui(RawInput::default(), |_| callback())
                 .drop_without_applying_deltas()
         };
 
@@ -2774,30 +2725,6 @@ mod tests {
         });
         run(&mut || {});
         run(&mut || assert_eq!(vertical::take_page(&ctx, owner, Some(revision)), None));
-    }
-
-    #[test]
-    fn linux_ctrl_delete_keys_route_distinct_word_operations_not_altgr() {
-        let nix = eframe::egui::os::OperatingSystem::Nix;
-        let ctrl = Modifiers {
-            ctrl: true,
-            command: true,
-            ..Modifiers::NONE
-        };
-        assert!(matches!(
-            key_command(Key::Backspace, ctrl, nix),
-            Some(EditorInput::DeleteWord { backward: true })
-        ));
-        assert!(matches!(
-            key_command(Key::Delete, ctrl, nix),
-            Some(EditorInput::DeleteWord { backward: false })
-        ));
-        let altgr = Modifiers { alt: true, ..ctrl };
-        assert!(key_command(Key::Backspace, altgr, nix).is_none());
-        assert!(matches!(
-            key_command(Key::Backspace, Modifiers::NONE, nix),
-            Some(EditorInput::Backspace)
-        ));
     }
 
     fn selected_fixture(anchor: usize, head: usize) -> EditorDocument {
@@ -3242,7 +3169,7 @@ mod tests {
             (false, false, false, false),
         ] {
             context
-                .run_ui(RawInput::default(), |ui| {
+                .run_headless_ui(RawInput::default(), |ui| {
                     ui.scope_builder(
                         if frozen {
                             UiBuilder::new().disabled()
@@ -3264,6 +3191,8 @@ mod tests {
     #[test]
     fn keeps_click_keys_unicode_paste_and_clipboard_in_order() {
         let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let doc = fixture();
         let click = Event::PointerButton {
             pos: pos2(100., 110.),
@@ -3283,10 +3212,10 @@ mod tests {
                 key(Key::ArrowLeft, Modifiers::SHIFT),
                 Event::Copy,
                 Event::Paste("🚀".into()),
-                key(Key::Z, Modifiers::COMMAND),
-                key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT),
-                key(Key::Home, Modifiers::COMMAND),
-                key(Key::End, Modifiers::COMMAND | Modifiers::SHIFT),
+                key(Key::Z, ctrl),
+                key(Key::Z, ctrl | Modifiers::SHIFT),
+                key(Key::Home, ctrl),
+                key(Key::End, ctrl | Modifiers::SHIFT),
             ],
         )
         .unwrap()
@@ -3900,7 +3829,7 @@ mod tests {
                     },
                 ],
             ] {
-                ctx.run_ui(
+                ctx.run_headless_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(800., 480.))),
                         events,
@@ -3910,7 +3839,7 @@ mod tests {
                         let mut surface =
                             Surface::new(ui, &doc, owner, document, viewport, true, false).unwrap();
                         surface.collect_eof_press(ui, tail);
-                        result = surface.finish(ui, &ISLAND_DARK.editor);
+                        result = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
                     },
                 )
                 .drop_without_applying_deltas();
@@ -3928,7 +3857,7 @@ mod tests {
         let doc = fixture();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let at = pos2(100., 180.);
             surface.pointer.push(PointerHit {
@@ -4001,7 +3930,7 @@ mod tests {
         model.displayed_caret = 5;
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 260.));
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             let visual = VisualLine::layout(
                 ui.painter(),
@@ -4025,6 +3954,7 @@ mod tests {
     #[test]
     fn ctrl_w_and_shift_ctrl_w_route_structural_selection_and_primary_only() {
         let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
         let doc = fixture();
         let batch = route(
             &ctx,
@@ -4072,7 +4002,7 @@ mod tests {
         });
         let owner = widget_id(doc.epoch, doc.id, doc.generation);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 260.));
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let mut surface = Surface::new(ui, &doc, owner, rect, rect, true, false).unwrap();
             surface.state.skip_reveal = true;
             surface.state.owned_last_frame = true;
@@ -4082,7 +4012,7 @@ mod tests {
         let view = doc.editor_buffer.as_mut().unwrap();
         view.primary = Selection::caret(buffer.text().len());
         view.displayed_caret = buffer.text().len();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.ctx().data_mut(|data| {
                 data.insert_temp(Id::unique("editor-prepaint-activity"), (owner, frame, true))

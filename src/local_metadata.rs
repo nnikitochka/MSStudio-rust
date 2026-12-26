@@ -22,6 +22,12 @@ fn private_file_options() -> OpenOptions {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     options
 }
 
@@ -40,7 +46,8 @@ fn open_lock(directory: &Path, lock_name: &str, create: bool) -> io::Result<File
         .write(create)
         .create(create)
         .open(path)?;
-    if !lock.metadata()?.is_file() {
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() || safe_open::is_indirect(&metadata) {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
     Ok(lock)
@@ -52,6 +59,17 @@ pub(crate) fn read_lock(
     lock_name: &str,
     file_name: &str,
 ) -> io::Result<Option<File>> {
+    // Windows возвращает PATH_NOT_FOUND и для попытки открыть дочернее
+    // имя обычного файла. Не считать повреждённое хранилище пустым.
+    #[cfg(windows)]
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if !meta.is_dir() || safe_open::is_indirect(&meta) => {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let lock = match open_lock(directory, lock_name, false) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

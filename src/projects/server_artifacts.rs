@@ -1,5 +1,6 @@
 //! Локальная инспекция сборки и переносимый кэш, независимо от UI.
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
@@ -23,11 +24,23 @@ use super::{
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_io;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+#[path = "server_artifacts/cache_windows.rs"]
+mod cache_io;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests;
 
 pub(crate) const CACHE_DIR: &str = ".msstudio";
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+
+pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(CACHE_DIR)
+    } else {
+        name == CACHE_DIR
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CACHE_FILE: &str = "artifacts.json";
 const FORMAT_VERSION: u32 = 2;
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -270,16 +283,16 @@ pub(super) fn refresh_cancellable(root: &Path, cancel: &AtomicBool) -> Option<Bu
     Some(cache.artifacts())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use cache_io::{read as read_cache, write as write_cache};
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_cache(_root: &Path) -> io::Result<Option<Vec<u8>>> {
     // Здесь уже действует только переносимый read-only обход сборки.
     Ok(None)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn write_cache(_root: &Path, _expected: Option<&[u8]>, _bytes: &[u8]) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }

@@ -1,3 +1,4 @@
+use crate::ui::test_support::HeadlessContextExt;
 use eframe::egui::{
     self, Align, Context, Event, FullOutput, Layout, Modifiers, RawInput, Shape, UiBuilder, pos2,
 };
@@ -28,7 +29,7 @@ impl Strip {
     fn frame(&mut self, wait: f64, events: Vec<Event>) -> (FullOutput, f32) {
         self.time += wait;
         let mut offset = 0.;
-        let output = self.ctx.run_ui(
+        let output = self.ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 120.))),
                 time: Some(self.time),

@@ -1,3 +1,4 @@
+use crate::ui::test_support::HeadlessContextExt;
 use eframe::egui;
 use egui::{
     Context, Event, FullOutput, Modifiers, PointerButton, RawInput, Sense, Shape, pos2, vec2,
@@ -8,7 +9,7 @@ use super::*;
 fn frame(ctx: &Context, time: f64, events: Vec<Event>) -> (FullOutput, Rect, Vec2) {
     let mut viewport = Rect::NOTHING;
     let mut offset = Vec2::ZERO;
-    let output = ctx.run_ui(
+    let output = ctx.run_headless_ui(
         RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 240.))),
             time: Some(time),

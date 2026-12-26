@@ -355,6 +355,7 @@ impl Studio {
 mod tests {
     use super::*;
     use crate::presentation::Presentation;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{theme::ISLAND_DARK, ui::widgets::island};
     use eframe::egui::{Context, Event, Modifiers, RawInput, Shape, Stroke};
 
@@ -395,7 +396,7 @@ mod tests {
         assert!((islands[1].left() - islands[0].right() - 5.).abs() < 0.01);
         assert!((islands[2].top() - islands[1].bottom() - 5.).abs() < 0.01);
         assert_eq!(islands[2], layout.terminal.unwrap());
-        let output = ctx.run_ui(RawInput::default(), |ui| {
+        let output = ctx.run_headless_ui(RawInput::default(), |ui| {
             for &rect in &islands {
                 island(ui, rect, &ISLAND_DARK);
             }
@@ -445,7 +446,7 @@ mod tests {
             };
             let mut frame = |events: Vec<Event>| {
                 let mut actions = Vec::new();
-                let output = ctx.run_ui(
+                let output = ctx.run_headless_ui(
                     RawInput {
                         screen_rect: Some(window()),
                         events,
@@ -586,7 +587,7 @@ mod tests {
                     .unwrap()
                     .native_pixels_per_point = Some(1.25);
                 time += 0.05;
-                let output = ctx.run_ui(raw, |ui| {
+                let output = ctx.run_headless_ui(raw, |ui| {
                     let layout = WorkbenchLayout::new(rect, &state.model());
                     for action in layout
                         .dividers

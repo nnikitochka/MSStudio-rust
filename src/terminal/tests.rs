@@ -68,7 +68,7 @@ fn stop_never_overwrites_already_exited_status() {
     shared.mail.status(Status::Exited(Some(0)));
     let session = Session {
         shared,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         signal: None,
         worker: None,
     };
@@ -323,7 +323,7 @@ fn scrollback_queue_keeps_order_across_clamped_endpoints() {
     let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
     let session = Session {
         shared,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         signal: None,
         worker: None,
     };
@@ -437,7 +437,7 @@ fn selection_advance_is_an_ordered_view_operation_not_pty_input() {
     let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
     let session = Session {
         shared,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         signal: None,
         worker: None,
     };
@@ -465,7 +465,7 @@ fn canceled_timed_steps_are_rejected_even_after_worker_takes_batch() {
     let shared = Shared::new(Size::new(30, 5, 8, 19), palette(), || {});
     let session = Session {
         shared,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         signal: None,
         worker: None,
     };

@@ -1,7 +1,7 @@
 //! Настройки приложения: черновик, поиск и подтверждение отделены от UI.
 use super::{Effect, Presentation};
 use crate::localization::{Key, Localization};
-use msstudio::appearance::{AppearanceSettings, InterfaceFont, InterfaceScale, MonoFont};
+use msstudio::appearance::{AppearanceScale, AppearanceSettings, InterfaceFont, MonoFont};
 
 #[derive(Default)]
 pub(super) struct SettingsState {
@@ -29,7 +29,8 @@ pub(crate) enum SettingsAction {
     ResetSearch,
     InterfaceFont(InterfaceFont),
     MonoFont(MonoFont),
-    Scale(InterfaceScale),
+    Scale(AppearanceScale),
+    EditorScale(AppearanceScale),
     Apply,
     Ok,
     Cancel,
@@ -44,6 +45,7 @@ fn matches(query: &str, localization: Localization) -> bool {
         Key::SettingsInterfaceFont,
         Key::SettingsMonoFont,
         Key::SettingsScale,
+        Key::SettingsEditorScale,
         Key::SettingsThemeValue,
         Key::SettingsLanguageValue,
         Key::SettingsInter,
@@ -152,6 +154,13 @@ impl Presentation {
                 dialog.draft.mono_font = font;
                 Effect::Changed
             }
+            SettingsAction::EditorScale(scale) => {
+                if dialog.draft.editor_scale == scale {
+                    return Effect::None;
+                }
+                dialog.draft.editor_scale = scale;
+                Effect::Changed
+            }
             SettingsAction::Scale(scale) => {
                 if dialog.draft.scale == scale {
                     return Effect::None;
@@ -191,22 +200,24 @@ mod tests {
         assert_eq!(state.appearance(), initial);
         assert_eq!(state.session_revision(), revision);
         state.dispatch(Action::OpenSettings);
-        state.dispatch_settings(SettingsAction::Scale(InterfaceScale::Percent125));
+        state.dispatch_settings(SettingsAction::Scale(AppearanceScale::Percent125));
         state.dispatch_settings(SettingsAction::MonoFont(MonoFont::Hack));
+        state.dispatch_settings(SettingsAction::EditorScale(AppearanceScale::Percent150));
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
         );
         assert!(!state.settings_model().unwrap().dirty);
         assert_eq!(state.appearance().mono_font, MonoFont::Hack);
+        assert_eq!(state.appearance().editor_scale, AppearanceScale::Percent150);
         let snapshot = state.session_snapshot(Default::default());
         let encoded = serde_json::to_string(&snapshot).unwrap();
         let decoded: msstudio::session::SessionState = serde_json::from_str(&encoded).unwrap();
         let mut restored = Presentation::new(Localization::russian());
         restored.load_session(decoded);
         assert_eq!(restored.appearance(), state.appearance());
-        state.dispatch_settings(SettingsAction::Scale(InterfaceScale::Percent90));
+        state.dispatch_settings(SettingsAction::Scale(AppearanceScale::Percent90));
         state.dispatch_settings(SettingsAction::Cancel);
-        assert_eq!(state.appearance().scale, InterfaceScale::Percent125);
+        assert_eq!(state.appearance().scale, AppearanceScale::Percent125);
     }
 }

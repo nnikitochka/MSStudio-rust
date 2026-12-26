@@ -31,7 +31,7 @@ mod folding;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
-mod keyboard_commands;
+pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
 mod nbt;
@@ -41,6 +41,7 @@ pub(super) mod surface;
 mod syntax;
 #[cfg(test)]
 mod test_fixture;
+pub(super) mod typography;
 mod viewport;
 use viewport::{Viewport, VisualLine};
 
@@ -590,6 +591,7 @@ impl Studio {
             (rect, find::EditorFind::default())
         };
         let mut viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
+        let typography = viewport.typography;
         let mut editor_surface = surface::Surface::new(
             ui,
             active,
@@ -797,7 +799,11 @@ impl Studio {
                         - viewport.gutter.content().height() * 0.4)
                         .clamp(
                             0.,
-                            viewport::max_scroll_y(g.total(), viewport.gutter.content().height()),
+                            viewport::max_scroll_y(
+                                g.total(),
+                                viewport.gutter.content().height(),
+                                typography,
+                            ),
                         ),
                 )
             } else {
@@ -898,7 +904,7 @@ impl Studio {
                         let (row, response) = viewport::document_row(
                             content,
                             visual.width(cell_width),
-                            metrics::EDITOR_LINE_HEIGHT,
+                            typography.line_height(),
                             sense,
                         );
                         if index + 1 == projection.row_count() {
@@ -949,7 +955,7 @@ impl Studio {
                         let (row, response) = viewport::document_row(
                             content,
                             visual.width(),
-                            metrics::EDITOR_LINE_HEIGHT,
+                            typography.line_height(),
                             sense,
                         );
                         if index + 1 == projection.row_count() {
@@ -1302,12 +1308,12 @@ impl Studio {
                 + vec2(
                     x - offset.x,
                     f32::from(viewport::CONTENT_TOP)
-                        + projection.caret_row() as f32 * metrics::EDITOR_LINE_HEIGHT
+                        + projection.caret_row() as f32 * typography.line_height()
                         - offset.y,
                 );
             surface.set_projection_cursor_if_missing(Rect::from_min_size(
                 at,
-                vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+                vec2(metrics::EDITOR_CARET_WIDTH, typography.line_height()),
             ));
         }
         if projection.is_none() && enabled {
@@ -1338,7 +1344,7 @@ impl Studio {
                 ),
             );
             surface.configure_scroll(ui, &output, cell_width);
-            let input = surface.finish(ui, &palette.editor);
+            let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
         })
     }
@@ -1479,6 +1485,7 @@ fn highlights(line: &str, palette: &EditorPalette) -> Vec<(Range<usize>, u32)> {
 #[cfg(test)]
 mod tests {
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
 
     use super::*;
 
@@ -1488,6 +1495,8 @@ mod tests {
         use eframe::egui::{Context, Event, Key as KeyboardKey, Modifiers, RawInput, Shape};
 
         let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
         let (_, document) = test_fixture::editor("first: needle\n", "first.yml", true);
@@ -1507,7 +1516,7 @@ mod tests {
             focus_action: Action::FocusEditor,
         };
         let frame = |model: &EditorModel, events, should_show| {
-            let output = ctx.run_ui(
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
                     events,
@@ -1535,26 +1544,10 @@ mod tests {
             repeat: false,
         };
         frame(&model, vec![], true);
-        frame(
-            &model,
-            vec![key(KeyboardKey::F, Modifiers::COMMAND, true)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::F, Modifiers::COMMAND, false)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::R, Modifiers::COMMAND, true)],
-            false,
-        );
-        frame(
-            &model,
-            vec![key(KeyboardKey::R, Modifiers::COMMAND, false)],
-            false,
-        );
+        frame(&model, vec![key(KeyboardKey::F, ctrl, true)], false);
+        frame(&model, vec![key(KeyboardKey::F, ctrl, false)], false);
+        frame(&model, vec![key(KeyboardKey::R, ctrl, true)], false);
+        frame(&model, vec![key(KeyboardKey::R, ctrl, false)], false);
         // Смена вкладки не наследует состояние поиска другого документа.
         let first = model.document.take().unwrap();
         let (_, mut second) = test_fixture::editor("second: value\n", "second.yml", true);
@@ -1589,6 +1582,8 @@ mod tests {
         use std::sync::Arc;
 
         let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
         let raw = b"first needle\nsecond\n";
@@ -1629,7 +1624,7 @@ mod tests {
             focus_action: Action::FocusEditor,
         };
         let frame = |model: &EditorModel, events, should_show| {
-            let output = ctx.run_ui(
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
                     events,
@@ -1656,7 +1651,7 @@ mod tests {
             pressed,
             repeat: false,
         };
-        let find = |pressed| vec![key(KeyboardKey::F, Modifiers::COMMAND, pressed)];
+        let find = |pressed| vec![key(KeyboardKey::F, ctrl, pressed)];
         let escape = |pressed| vec![key(KeyboardKey::Escape, Modifiers::NONE, pressed)];
         frame(&model, vec![], true);
         frame(&model, find(true), false);
@@ -1760,7 +1755,7 @@ mod tests {
         let frame = |active: &EditorDocument, enabled: bool, events: Vec<Event>| {
             let mut actions = Vec::new();
             let mut update = None;
-            let output = context.run_ui(
+            let output = context.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
                     events,
@@ -1898,7 +1893,7 @@ mod tests {
                     .get_mut(&ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                context.run_ui(raw, |ui| {
+                context.run_headless_ui(raw, |ui| {
                     let _ = studio.virtual_document(ui, area, &doc, active, &mut Vec::new());
                 })
             };
@@ -1976,7 +1971,7 @@ mod tests {
         let frame = |workspace: &mut _, document: &mut EditorDocument, time, active, events| {
             let mut actions = Vec::new();
             let mut update = None;
-            let output = ctx.run_ui(
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(area),
                     focused: true,
@@ -2151,7 +2146,7 @@ mod tests {
         let frame = |active: &EditorDocument, events: Vec<Event>| {
             let mut actions = Vec::new();
             let mut response = None;
-            let output = context.run_ui(
+            let output = context.run_headless_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 500.))),
                     events,
@@ -2326,7 +2321,7 @@ mod tests {
         let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
             let mut actions = Vec::new();
             context
-                .run_ui(
+                .run_headless_ui(
                     RawInput {
                         screen_rect: Some(rect),
                         events,
@@ -2492,7 +2487,7 @@ mod tests {
                     .get_mut(&ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                let output = context.run_ui(input, |ui| {
+                let output = context.run_headless_ui(input, |ui| {
                     let _ = studio.editor(ui, rect, &model, &mut actions);
                 });
                 (output, actions)

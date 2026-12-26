@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use super::{Project, ProjectError, ProjectFileId, validate_edit_text};
+use super::{
+    FULL_EDIT_SUPPORTED, Project, ProjectError, ProjectFileId, validate_edit_text, validate_text,
+};
 use crate::project_files::safe_open;
 
 impl Project {
@@ -15,13 +17,24 @@ impl Project {
         updated: &str,
     ) -> Result<(), ProjectError> {
         let root = self.edit_root(id)?;
-        validate_edit_text(expected)?;
-        validate_edit_text(updated)?;
+        // Полная запись и соответствующий журнал должны поддерживаться вместе.
+        // Windows сохраняет прежний предел v1; Linux допускает снимки v2.
+        let validate: fn(&str) -> Result<(), ProjectError> = if FULL_EDIT_SUPPORTED {
+            validate_edit_text
+        } else {
+            validate_text
+        };
+        validate(expected)?;
+        validate(updated)?;
         #[cfg(target_os = "linux")]
         {
             linux::replace_text(root, id.relative_path(), expected, updated)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            windows::replace_text(root, id.relative_path(), expected, updated)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = root;
             Err(ProjectError::SaveUnsupported)
@@ -455,3 +468,6 @@ pub(super) mod linux {
         }
     }
 }
+
+#[cfg(windows)]
+pub(super) mod windows;

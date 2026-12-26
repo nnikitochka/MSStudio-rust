@@ -7,12 +7,16 @@ use std::{
 
 use crate::project_files::safe_open;
 
-use super::{BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ServerRootId};
+use super::{Project, ProjectError, ProjectFileId, ServerRootId, is_build_cache_name};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "import/unix.rs"]
+pub(super) mod platform;
+#[cfg(windows)]
+#[path = "import/windows.rs"]
+pub(super) mod platform;
 #[cfg(test)]
 mod tests;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) mod unix;
 #[cfg(test)]
 #[path = "import/unix_tests.rs"]
 mod unix_tests;
@@ -29,17 +33,17 @@ pub enum ImportMode {
 /// новые или изменившиеся после проверки файлы.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportConflicts {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    directory: unix::Identity,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    entries: std::collections::HashMap<OsString, unix::Stamp>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    directory: platform::Identity,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    entries: std::collections::HashMap<OsString, platform::Stamp>,
 }
 
 impl ImportConflicts {
     pub fn count(&self) -> usize {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return self.entries.len();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         return 0;
     }
 }
@@ -54,9 +58,9 @@ impl Project {
     ) -> Result<ImportConflicts, ProjectError> {
         let root = self.root(&root)?.path();
         let names = import_names(target, sources)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::conflicts(root, target, sources, &names);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        return platform::conflicts(root, target, sources, &names);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (root, names);
             Err(ProjectError::ImportUnsupported)
@@ -73,16 +77,16 @@ impl Project {
     ) -> Result<Vec<ProjectFileId>, ProjectError> {
         let root_path = self.root(&root)?.path();
         let names = import_names(target, sources)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            let names = unix::copy_files(root_path, target, sources, &names, mode)?;
+            let names = platform::copy_files(root_path, target, sources, &names, mode)?;
             let parent = target.unwrap_or_else(|| Path::new(""));
             Ok(names
                 .into_iter()
                 .map(|name| ProjectFileId::new(root, parent.join(name)))
                 .collect())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (root_path, names, mode);
             Err(ProjectError::ImportUnsupported)
@@ -95,7 +99,14 @@ fn import_names<'a>(
     sources: &'a [PathBuf],
 ) -> Result<Vec<&'a OsStr>, ProjectError> {
     if target.is_some_and(|path| {
-        !safe_open::valid_relative_path(path) || path.starts_with(BUILD_CACHE_DIR)
+        if !safe_open::valid_relative_path(path) {
+            return true;
+        }
+        let mut names = path.iter();
+        #[cfg(windows)]
+        return names.any(is_build_cache_name);
+        #[cfg(not(windows))]
+        names.next().is_some_and(is_build_cache_name)
     }) {
         return Err(ProjectError::ImportTargetInvalid);
     }
@@ -107,7 +118,7 @@ fn import_names<'a>(
     for path in sources {
         let name = path
             .file_name()
-            .filter(|name| path.is_absolute() && *name != BUILD_CACHE_DIR)
+            .filter(|name| path.is_absolute() && !is_build_cache_name(name))
             .ok_or(ProjectError::ImportSourceInvalid)?;
         let stat = fs::symlink_metadata(path).map_err(|_| ProjectError::ImportSourceInvalid)?;
         if safe_open::is_indirect(&stat) || !stat.is_file() || !paths.insert(path) {
@@ -118,7 +129,7 @@ fn import_names<'a>(
     Ok(names)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn numbered_name(original: &OsStr, number: u64) -> OsString {
     let path = Path::new(original);
     let mut name = path.file_stem().unwrap_or(original).to_owned();

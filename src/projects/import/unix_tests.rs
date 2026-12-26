@@ -4,7 +4,7 @@ use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt};
 
 use rustix::fs::Mode;
 
-use super::unix::{self, StagedFile};
+use super::platform::{self, StagedFile};
 use crate::{project_files::safe_open::open_registered_root, projects::tests::TestArea};
 
 #[test]
@@ -23,7 +23,7 @@ fn failed_late_noreplace_rolls_back_earlier_publication() {
     let directory = open_registered_root(&root).unwrap();
     let mut plan = Vec::new();
     for path in [&one, &two] {
-        let (mut source, stamp) = unix::open_source(path).unwrap();
+        let (mut source, stamp) = platform::open_source(path).unwrap();
         let original = path.file_name().unwrap().to_owned();
         let staged = StagedFile::copy(&directory, &mut source, &stamp).unwrap();
         plan.push((original, None, Mode::RUSR | Mode::WUSR, staged));
@@ -36,7 +36,7 @@ fn failed_late_noreplace_rolls_back_earlier_publication() {
         .open(root.join("two.txt"))
         .unwrap();
     drop(racer);
-    let result = unix::install_batch(&mut plan);
+    let result = platform::install_batch(&mut plan);
     assert_eq!(
         result,
         Err(crate::projects::ProjectError::ImportDestinationChanged)
@@ -61,7 +61,7 @@ fn import_permissions_are_applied_only_when_published() {
     fs::set_permissions(&source, fs::Permissions::from_mode(0o4750)).unwrap();
 
     let directory = open_registered_root(&root).unwrap();
-    let (mut input, stamp) = unix::open_source(&source).unwrap();
+    let (mut input, stamp) = platform::open_source(&source).unwrap();
     let mut staged = StagedFile::copy(&directory, &mut input, &stamp).unwrap();
     let staging = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
     assert_eq!(
@@ -125,14 +125,14 @@ fn rollback_preserves_external_write_and_original_backup() {
     fs::write(&source, b"next").unwrap();
     fs::write(&destination, b"old").unwrap();
     let directory = open_registered_root(&root).unwrap();
-    let (_, original) = unix::open_source(&destination).unwrap();
-    let (mut source, stat) = unix::open_source(&source).unwrap();
+    let (_, original) = platform::open_source(&destination).unwrap();
+    let (mut source, stat) = platform::open_source(&source).unwrap();
     let mut staged = StagedFile::copy(&directory, &mut source, &stat).unwrap();
     let name = OsStr::new("settings.yml");
     staged
         .install(
             name,
-            Some(unix::Stamp::of(&original)),
+            Some(platform::Stamp::of(&original)),
             Mode::RUSR | Mode::WUSR,
         )
         .unwrap();
@@ -157,7 +157,7 @@ fn rollback_preserves_external_write_to_newly_published_file() {
     let destination = root.join("new.yml");
     fs::write(&source, b"new").unwrap();
     let directory = open_registered_root(&root).unwrap();
-    let (mut source, stat) = unix::open_source(&source).unwrap();
+    let (mut source, stat) = platform::open_source(&source).unwrap();
     let mut staged = StagedFile::copy(&directory, &mut source, &stat).unwrap();
     let name = OsStr::new("new.yml");
     staged.install(name, None, Mode::RUSR | Mode::WUSR).unwrap();

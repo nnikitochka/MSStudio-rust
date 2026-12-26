@@ -7,10 +7,7 @@ use eframe::egui::{
     Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, epaint::text::CharIndex, pos2,
 };
 
-use crate::{
-    theme::{EditorPalette, metrics},
-    workspace::PreviewText,
-};
+use crate::{theme::EditorPalette, workspace::PreviewText};
 
 use super::color;
 
@@ -159,9 +156,14 @@ impl<'a> BracePaint<'a> {
             color(self.palette.brace_unmatched)
         };
         let font = if matched {
-            FontId::new(metrics::BODY_SIZE, FontFamily::Name(BOLD_BRACE_FONT.into()))
+            FontId::new(
+                super::typography::Typography::from_context(painter.ctx()).font_size(),
+                FontFamily::Name(BOLD_BRACE_FONT.into()),
+            )
         } else {
-            FontId::monospace(metrics::BODY_SIZE)
+            FontId::monospace(
+                super::typography::Typography::from_context(painter.ctx()).font_size(),
+            )
         };
         let overlay = painter.layout_no_wrap(glyph.chr.to_string(), font, fg);
         let Some(replacement) = overlay.rows.first().and_then(|row| row.glyphs.first()) else {
@@ -183,6 +185,7 @@ impl<'a> BracePaint<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         localization::Localization, presentation::EditorDocument, theme::ISLAND_DARK, ui::Studio,
         workspace::FileId,
@@ -244,7 +247,7 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(scale);
-        ctx.run_ui(raw, |ui| {
+        ctx.run_headless_ui(raw, |ui| {
             let mut actions = Vec::new();
             if preview {
                 let raw = EditorDocument {

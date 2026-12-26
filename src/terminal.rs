@@ -20,6 +20,8 @@ use alacritty_terminal::{
     term::{Config, Osc52, TermMode, viewport_to_point},
 };
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod ingress;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod java;
 mod screen;
@@ -27,6 +29,8 @@ mod screen_links;
 mod tabs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+#[cfg(windows)]
+mod windows;
 pub use alacritty_terminal::{
     term::{TermMode as Mode, cell::Flags},
     vte::ansi::{CursorShape as Shape, Rgb as RGB},
@@ -492,6 +496,8 @@ pub struct Session {
     shared: Arc<Shared>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signal: Option<std::os::unix::net::UnixStream>,
+    #[cfg(windows)]
+    signal: Option<Arc<windows::Signal>>,
     worker: Option<JoinHandle<()>>,
 }
 impl Session {
@@ -518,7 +524,22 @@ impl Session {
                 worker,
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            let (signal, worker) = match windows::start(shared.clone(), program, repository) {
+                Ok((signal, worker)) => (Some(signal), Some(worker)),
+                Err(_) => {
+                    shared.mail.status(Status::Failed(Failure::Worker));
+                    (None, None)
+                }
+            };
+            Self {
+                shared,
+                signal,
+                worker,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = (program, repository);
             shared.mail.status(Status::Failed(Failure::Platform));
@@ -543,6 +564,10 @@ impl Session {
         if let Some(mut signal) = self.signal.as_ref() {
             use std::io::Write;
             let _ = signal.write(&[1]);
+        }
+        #[cfg(windows)]
+        if let Some(signal) = &self.signal {
+            signal.notify();
         }
     }
     pub fn input(&self, input: Input) -> bool {

@@ -7,10 +7,12 @@ use eframe::egui::{Context, Id, Popup, Pos2, Rect};
 use msstudio::projects::ServerRootId;
 
 use crate::{
-    localization::Key,
     presentation::{ImportTarget, Presentation},
     workspace::FolderId,
 };
+
+#[cfg(target_os = "linux")]
+use crate::localization::Key;
 
 const MAX_PENDING: usize = 8;
 const VIEW: &str = "project-file-drop-view";

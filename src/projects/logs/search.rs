@@ -174,7 +174,7 @@ impl LogsRepository<'_> {
                 result.failed += 1;
                 continue;
             };
-            let source = match safe_open::open_regular_file(scope.binding.path(), relative) {
+            let source = match safe_open::open_rotatable_file(scope.binding.path(), relative) {
                 Ok(file) => file,
                 Err(_) => {
                     result.failed += 1;
@@ -244,7 +244,7 @@ impl LogsRepository<'_> {
                     continue;
                 }
             };
-            let current = safe_open::open_regular_file(scope.binding.path(), relative);
+            let current = safe_open::open_rotatable_file(scope.binding.path(), relative);
             if FileStamp::for_file(&source).ok().as_ref() != Some(&stamp)
                 || current
                     .ok()
@@ -324,7 +324,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod repository_tests {
     use super::*;
     use crate::projects::tests::TestArea;
@@ -381,9 +381,17 @@ mod repository_tests {
         let time = fs::metadata(dir.join("a.log")).unwrap().modified().unwrap();
         let replacement = dir.join("replace.tmp");
         fs::write(&replacement, &bytes).unwrap();
+        #[cfg(unix)]
         let file = fs::File::open(&replacement).unwrap();
+        #[cfg(windows)]
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap();
         file.set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
+        #[cfg(windows)]
+        drop(file);
         fs::rename(&replacement, dir.join("a.log")).unwrap();
         let newer = logs.list(&scope, &cancel).unwrap();
         assert!(

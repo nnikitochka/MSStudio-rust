@@ -5,10 +5,7 @@ use std::ops::Range;
 
 use eframe::egui::{Color32, Pos2, Rect, Shape, Ui, layers::ShapeIdx, vec2};
 
-use crate::{
-    theme::{EditorPalette, metrics},
-    workspace::PreviewText,
-};
+use crate::{theme::EditorPalette, workspace::PreviewText};
 
 use super::super::{selection, viewport::VisualLine};
 
@@ -100,6 +97,8 @@ impl Fill {
         color: Color32,
     ) {
         let painter = ui.painter();
+        let line_height =
+            super::super::typography::Typography::from_context(ui.ctx()).line_height();
         if rows.is_empty() {
             return;
         }
@@ -141,12 +140,7 @@ impl Fill {
                         .then(|| current.index.checked_sub(1))
                         .flatten()
                         .and_then(|index| {
-                            outside(
-                                index,
-                                current
-                                    .row
-                                    .translate(vec2(0., -metrics::EDITOR_LINE_HEIGHT)),
-                            )
+                            outside(index, current.row.translate(vec2(0., -line_height)))
                         })
                         .map(|r| r.with_max_y(rect.top()))
                 });
@@ -155,7 +149,7 @@ impl Fill {
                     .then(|| {
                         outside(
                             current.index + 1,
-                            current.row.translate(vec2(0., metrics::EDITOR_LINE_HEIGHT)),
+                            current.row.translate(vec2(0., line_height)),
                         )
                     })
                     .flatten()
@@ -170,6 +164,7 @@ impl Fill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
@@ -186,7 +181,7 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(1.25);
-        let output = ctx.run_ui(input, |ui| {
+        let output = ctx.run_headless_ui(input, |ui| {
             let cell = 8.;
             let mut rows = Vec::new();
             for index in 0..doc.line_count() {

@@ -16,6 +16,7 @@ use crate::{
 use super::{color, document_layout, folding, gutter, markdown, scroll, scroll::IslandScrollArea};
 
 pub(super) mod width;
+use super::typography::Typography;
 
 /// Для очень длинной строки оставляем ограниченный фрагмент вокруг позиции.
 const MAX_PREVIEW_LINE_COLUMNS: usize = 8192;
@@ -27,17 +28,19 @@ const MIN_SCROLL_HEIGHT: f32 = 64.;
 pub(super) struct Viewport {
     pub(super) gutter: gutter::Gutter,
     pub(super) cell_width: f32,
+    pub(super) typography: Typography,
     projection_metrics: Option<(usize, usize)>,
 }
 
 impl Viewport {
     pub(super) fn new(ui: &Ui, rect: Rect, line_count: usize, palette: &EditorPalette) -> Self {
+        let typography = Typography::from_context(ui.ctx());
         let gutter = gutter::Gutter::new(ui, rect, line_count, palette);
         let cell_width = ui
             .painter()
             .layout_no_wrap(
                 "M".into(),
-                FontId::monospace(metrics::BODY_SIZE),
+                FontId::monospace(typography.font_size()),
                 color(palette.text),
             )
             .size()
@@ -45,6 +48,7 @@ impl Viewport {
         Self {
             gutter,
             cell_width,
+            typography,
             projection_metrics: None,
         }
     }
@@ -87,11 +91,11 @@ impl Viewport {
             left: 0,
             right: 0,
             top: CONTENT_TOP,
-            bottom: scroll::editor_bottom_inset(self.gutter.content().height()),
+            bottom: self.typography.bottom_inset(self.gutter.content().height()),
         })
         .show_island_rows(
             child,
-            metrics::EDITOR_LINE_HEIGHT,
+            self.typography.line_height(),
             self.projection_metrics
                 .map_or_else(|| document.line_count(), |(rows, _)| rows),
             |ui, rows| {
@@ -118,14 +122,17 @@ impl Viewport {
             left: 0,
             right: 0,
             top: CONTENT_TOP,
-            bottom: scroll::editor_bottom_inset(self.gutter.content().height()),
+            bottom: self.typography.bottom_inset(self.gutter.content().height()),
         })
         .show_island_viewport(child, |ui, visible| {
             self.gutter.forward_wheel(parent, ui);
             let (first, last, top, total) = {
                 let g = geometry.lock().unwrap();
                 let first = g.row_at(visible.top());
-                let last = (first + (visible.height() / 16.).ceil() as usize + 3).min(g.count());
+                let last = (first
+                    + (visible.height() / (16. * self.typography.factor())).ceil() as usize
+                    + 3)
+                .min(g.count());
                 (first, last, g.top(first), g.total())
             };
             let base = ui.max_rect();
@@ -149,29 +156,38 @@ impl Viewport {
         // ScrollArea ограничивает offset только после раскладки. У конца файла
         // заранее ограничиваем reveal, чтобы даже первый кадр не вышел за EOF.
         let max_y = max_scroll_y(
-            line_count as f32 * metrics::EDITOR_LINE_HEIGHT,
+            line_count as f32 * self.typography.line_height(),
             rect.height(),
+            self.typography,
         );
         vec2(
             (visual_x - rect.width() * 0.4).max(0.),
-            (line as f32 * metrics::EDITOR_LINE_HEIGHT - rect.height() * 0.4).clamp(0., max_y),
+            (line as f32 * self.typography.line_height() - rect.height() * 0.4).clamp(0., max_y),
         )
     }
 }
 
 /// Same actual extent for rendering, direct reveal and captured drag.
-pub(super) fn content_height(rows_height: f32, viewport_height: f32) -> f32 {
-    f32::from(CONTENT_TOP) + rows_height + f32::from(scroll::editor_bottom_inset(viewport_height))
+pub(super) fn content_height(
+    rows_height: f32,
+    viewport_height: f32,
+    typography: Typography,
+) -> f32 {
+    f32::from(CONTENT_TOP) + rows_height + f32::from(typography.bottom_inset(viewport_height))
 }
 
-pub(super) fn max_scroll_y(rows_height: f32, viewport_height: f32) -> f32 {
-    (content_height(rows_height, viewport_height) - viewport_height.max(0.)).max(0.)
+pub(super) fn max_scroll_y(rows_height: f32, viewport_height: f32, typography: Typography) -> f32 {
+    (content_height(rows_height, viewport_height, typography) - viewport_height.max(0.)).max(0.)
 }
 
 /// At keyboard reveal the caret row must clear a possible floating bar,
 /// not merely intersect the viewport at its last pixel.
-pub(super) fn caret_bottom_clearance(viewport_height: f32) -> f32 {
-    f32::from(scroll::editor_bottom_inset(viewport_height).min(metrics::PANEL_BOTTOM_INSET))
+pub(super) fn caret_bottom_clearance(viewport_height: f32, typography: Typography) -> f32 {
+    f32::from(
+        typography
+            .bottom_inset(viewport_height)
+            .min(metrics::PANEL_BOTTOM_INSET),
+    )
 }
 
 /// Зона пустого хвоста нужна для клика и выделения, но не должна
@@ -224,6 +240,7 @@ fn text_inset() -> f32 {
 pub(super) struct VisualLine {
     pub(super) galley: Arc<Galley>,
     offset: usize,
+    plain_height: f32,
     first_column: usize,
     clipped_right: bool,
     folded: Option<Arc<folding::RowMap>>,
@@ -277,10 +294,12 @@ impl VisualLine {
         } else {
             document_layout(document, source, offset, palette, demo)
         };
-        let galley = painter.layout_job(job);
+        let typography = Typography::from_context(painter.ctx());
+        let galley = painter.layout_job(typography.scale_job(job));
         Self {
             galley,
             offset,
+            plain_height: typography.line_height(),
             first_column,
             clipped_right,
             folded: None,
@@ -300,6 +319,7 @@ impl VisualLine {
     ) -> Self {
         Self {
             offset: map.range().start,
+            plain_height: height,
             galley,
             first_column: 0,
             clipped_right: false,
@@ -313,6 +333,7 @@ impl VisualLine {
     pub(super) fn folded(galley: Arc<Galley>, map: folding::RowMap) -> Self {
         Self {
             offset: map.range().start,
+            plain_height: map.height,
             galley,
             first_column: 0,
             clipped_right: false,
@@ -360,7 +381,7 @@ impl VisualLine {
             || {
                 self.markdown
                     .as_ref()
-                    .map_or(metrics::EDITOR_LINE_HEIGHT, |(_, _, h, _)| *h)
+                    .map_or(self.plain_height, |(_, _, h, _)| *h)
             },
             |map| map.height,
         )
@@ -649,7 +670,7 @@ impl VisualLine {
                 pos2(x, row.center().y),
                 align,
                 "…",
-                FontId::monospace(metrics::BODY_SIZE),
+                FontId::monospace(Typography::from_context(painter.ctx()).font_size()),
                 color(palette.comment),
             );
         };
@@ -692,6 +713,7 @@ fn window(line: &str, start_column: usize) -> (&str, bool, usize) {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     use eframe::egui::{Context, RawInput, Sense, ViewportId};
@@ -731,7 +753,8 @@ mod tests {
                     let viewport = Viewport::new(ui, rect, doc.line_count(), &ISLAND_DARK.editor);
                     let height = viewport.gutter.content().height();
                     let rows_height = doc.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT;
-                    let maximum = max_scroll_y(rows_height, height);
+                    let maximum =
+                        max_scroll_y(rows_height, height, Typography::from_context(ui.ctx()));
                     let (mut child, area) =
                         viewport.scroller(ui, "test-bottom-inset", Id::unique("bottom-test"), None);
                     let mut last = None;
@@ -757,7 +780,14 @@ mod tests {
                     );
                     let end = last.expect("last actual row is rendered at the new scroll end");
                     assert!(
-                        (output.content_size.y - content_height(rows_height, height)).abs() <= 1.1
+                        (output.content_size.y
+                            - content_height(
+                                rows_height,
+                                height,
+                                Typography::from_context(ui.ctx())
+                            ))
+                        .abs()
+                            <= 1.1
                     );
                     assert!((output.state.clamped_offset().y - maximum).abs() <= 1.1);
                     assert!(
@@ -796,7 +826,35 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(scale);
-        context.run_ui(input, draw).drop_without_applying_deltas();
+        context
+            .run_headless_ui(input, draw)
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn editor_text_scale_changes_glyphs_rows_and_hit_geometry_without_ui_zoom() {
+        use msstudio::appearance::AppearanceScale;
+        let doc = PreviewText::for_path("key: -1\nsecond: true".into(), Path::new("x.yml"));
+        frame(1., |ui| {
+            let rect = Rect::from_min_size(pos2(20., 25.), vec2(440., 260.));
+            let original = Viewport::new(ui, rect, doc.line_count(), &ISLAND_DARK.editor);
+            let line = VisualLine::layout(ui.painter(), &doc, 0, None, &ISLAND_DARK.editor, false);
+            let zoom = ui.ctx().zoom_factor();
+            Typography::apply(ui.ctx(), AppearanceScale::Percent150);
+            let scaled = Viewport::new(ui, rect, doc.line_count(), &ISLAND_DARK.editor);
+            let big = VisualLine::layout(ui.painter(), &doc, 0, None, &ISLAND_DARK.editor, false);
+            assert_eq!(ui.ctx().zoom_factor(), zoom);
+            assert_eq!(line.height(), 22.);
+            assert_eq!(big.height(), 33.);
+            assert!(scaled.cell_width > original.cell_width * 1.4);
+            assert!(big.galley.size().x > line.galley.size().x * 1.4);
+            assert_eq!(big.galley.job.sections[0].format.font_id.size, 19.5);
+            let row = Rect::from_min_size(scaled.gutter.content().min, vec2(400., big.height()));
+            let origin = big.origin(row, scaled.cell_width);
+            let at = big.local_rect(5).unwrap();
+            assert_eq!(big.hit(origin + at.left_center().to_vec2(), origin).0, 5);
+            assert!(scaled.reveal_offset(50, 0., 100).y > original.reveal_offset(50, 0., 100).y);
+        });
     }
 
     #[test]

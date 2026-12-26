@@ -75,7 +75,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use std::ffi::OsStr;
     use std::fs::{self, Metadata, ReadDir};
@@ -145,4 +145,58 @@ mod platform {
     }
 
     use crate::project_files::safe_open::is_indirect;
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{Entry, EntryKind};
+    use crate::project_files::safe_open::windows::{PinnedDir, entries::DirEntries, valid_name};
+    use std::{ffi::OsStr, io, path::Path};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    pub(in crate::project_files) struct Directory {
+        path: PinnedDir,
+        entries: DirEntries,
+    }
+
+    impl Directory {
+        pub(in crate::project_files) fn open_root(path: &Path) -> io::Result<Self> {
+            Self::read(PinnedDir::open(path)?)
+        }
+
+        pub(in crate::project_files) fn open_registered_root(path: &Path) -> io::Result<Self> {
+            Self::open_root(path)
+        }
+
+        pub(in crate::project_files) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+            Self::read(self.path.child(name)?)
+        }
+
+        pub(in crate::project_files) fn next_entry(&mut self) -> Option<io::Result<Entry>> {
+            self.entries.next().map(|entry| {
+                let entry = entry?;
+                let kind = if !valid_name(&entry.name)
+                    || entry.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+                        != 0
+                {
+                    EntryKind::Ignored
+                } else if entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                Ok(Entry {
+                    name: entry.name,
+                    kind,
+                })
+            })
+        }
+
+        fn read(path: PinnedDir) -> io::Result<Self> {
+            let entries = DirEntries::new(&path);
+            Ok(Self { path, entries })
+        }
+    }
 }

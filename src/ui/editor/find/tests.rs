@@ -1,5 +1,8 @@
 use crate::ui::editor::test_fixture;
-use eframe::egui::{FullOutput, Modifiers, PointerButton, RawInput, Shape, pos2};
+use crate::ui::test_support::HeadlessContextExt;
+use eframe::egui::{
+    FullOutput, Modifiers, PointerButton, RawInput, Shape, os::OperatingSystem, pos2,
+};
 use msstudio::editor_engine::Selection;
 
 use super::*;
@@ -25,6 +28,7 @@ struct Harness {
 impl Harness {
     fn new(text: &str, editable: bool) -> Self {
         let context = Context::default();
+        context.set_os(OperatingSystem::Nix);
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
         let (workspace, doc) = test_fixture::editor(text, "find.txt", editable);
         let mut harness = Self {
@@ -55,7 +59,7 @@ impl Harness {
         events.insert(0, Event::ModifiersChanged(modifiers));
         let mut result = None;
         let mut actions = Vec::new();
-        self.context.run_ui(
+        self.context.run_headless_ui(
             RawInput {
                 screen_rect: Some(area),
                 events,
@@ -151,6 +155,33 @@ impl Harness {
     }
 }
 
+#[test]
+fn find_and_replace_use_the_platform_primary_modifier() {
+    for os in [
+        OperatingSystem::Nix,
+        OperatingSystem::Windows,
+        OperatingSystem::Mac,
+    ] {
+        let mut h = Harness::new("alpha: needle\n", true);
+        h.context.set_os(os);
+        let mac = os == OperatingSystem::Mac;
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        let (primary, other) = if mac {
+            (cmd, Modifiers::CTRL)
+        } else {
+            (CTRL, cmd)
+        };
+        h.key(KeyboardKey::F, other);
+        h.key(KeyboardKey::R, other);
+        h.key(KeyboardKey::F, CTRL | Modifiers::ALT);
+        assert!(h.state().mode.is_none());
+        h.key(KeyboardKey::F, primary);
+        assert_eq!(h.state().mode, Some(Mode::Find));
+        h.key(KeyboardKey::R, primary);
+        assert_eq!(h.state().mode, Some(Mode::Replace));
+    }
+}
+
 fn key_press(key: KeyboardKey, modifiers: Modifiers) -> Event {
     Event::Key {
         key,
@@ -207,6 +238,9 @@ fn search_reveal_paints_eof_inside_bounds_on_its_first_frame() {
             let max_offset = crate::ui::editor::viewport::max_scroll_y(
                 (middle + 2) as f32 * line_height,
                 viewport_height,
+                crate::ui::editor::typography::Typography::from_context(
+                    &eframe::egui::Context::default(),
+                ),
             );
             let expected =
                 ((middle + 1) as f32 * line_height - viewport_height * 0.4).clamp(0., max_offset);
@@ -567,12 +601,13 @@ fn editor_find_identity_does_not_hold_the_text_buffer_or_reuse_stale_ranges() {
 #[test]
 fn log_uses_shared_find_only_open_and_close_without_replace() {
     let ctx = Context::default();
+    ctx.set_os(OperatingSystem::Windows);
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
     let source: Arc<str> = "Alpha alpha beta".into();
     let widget = log_widget(77);
     let frame = |events: Vec<Event>, mods: Modifiers| {
         let mut mark_count = 0;
-        ctx.run_ui(
+        ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(AREA),
                 events: std::iter::once(Event::ModifiersChanged(mods))

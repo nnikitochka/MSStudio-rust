@@ -1,12 +1,12 @@
 //! Вертикальная навигация использует X реально отрисованных глифов.
 //! В пакетах с правкой или несколькими клавишами цель вычисляет Workspace.
 
-use eframe::egui::{Context, Event, Id, Key, Ui, os::OperatingSystem, pos2};
+use eframe::egui::{Context, Event, Id, Key, Ui, pos2};
 use msstudio::editor_engine::{Revision, Selection};
 
 use crate::{
     presentation::{EditorDocument, EditorInput},
-    theme::{EditorPalette, metrics::EDITOR_LINE_HEIGHT},
+    theme::EditorPalette,
 };
 
 use super::{super::folding, pointer::nearest_grapheme};
@@ -19,7 +19,7 @@ pub(super) struct Motion {
 }
 
 impl Motion {
-    pub(super) fn from_event(event: &Event, height: f32) -> Option<Self> {
+    pub(super) fn from_event(event: &Event, height: f32, line_height: f32) -> Option<Self> {
         let Event::Key {
             key,
             pressed: true,
@@ -32,7 +32,7 @@ impl Motion {
         if modifiers.alt || modifiers.ctrl || modifiers.mac_cmd || modifiers.command {
             return None;
         }
-        let page = (height / EDITOR_LINE_HEIGHT).floor().max(1.) as i32;
+        let page = (height / line_height).floor().max(1.) as i32;
         let (rows, page_scroll) = match key {
             Key::ArrowUp => (-1, false),
             Key::ArrowDown => (1, false),
@@ -54,32 +54,6 @@ impl Motion {
             extend: self.extend,
             exact,
         }
-    }
-}
-
-/// В IDEA Ctrl+↑/↓ сдвигают viewport на строку, не перенося каретку.
-pub(super) fn scroll_rows(event: &Event, os: OperatingSystem) -> Option<i32> {
-    let Event::Key {
-        key,
-        pressed: true,
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if os != OperatingSystem::Nix
-        || !modifiers.ctrl
-        || modifiers.shift
-        || modifiers.alt
-        || modifiers.mac_cmd
-    {
-        return None;
-    }
-    match key {
-        Key::ArrowUp => Some(-1),
-        Key::ArrowDown => Some(1),
-        _ => None,
     }
 }
 
@@ -116,13 +90,15 @@ impl Plan {
         markdown: Option<super::super::markdown::View>,
         geometry: Option<&std::sync::Mutex<super::super::markdown::Geometry>>,
     ) -> Option<Self> {
+        let line_height =
+            super::super::typography::Typography::from_context(ui.ctx()).line_height();
         let motion = ui.input(|input| {
             let mut found = None;
             if input.pointer.any_down() {
                 return None;
             }
             for event in &input.events {
-                if let Some(motion) = Motion::from_event(event, height) {
+                if let Some(motion) = Motion::from_event(event, height, line_height) {
                     if found.replace(motion).is_some() {
                         return None;
                     }
@@ -307,5 +283,8 @@ pub(in crate::ui::editor) fn take_page(
     (scroll.owner == owner
         && Some(scroll.revision) == revision
         && ctx.cumulative_frame_nr().saturating_sub(scroll.frame) == 1)
-        .then_some(scroll.rows as f32 * EDITOR_LINE_HEIGHT)
+        .then_some(
+            scroll.rows as f32
+                * super::super::typography::Typography::from_context(ctx).line_height(),
+        )
 }

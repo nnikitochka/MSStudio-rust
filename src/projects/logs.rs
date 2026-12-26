@@ -1,6 +1,6 @@
 //! Только чтение прямых обычных файлов logs/. Точный снимок и ограниченные страницы.
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -16,6 +16,9 @@ use super::{
     large_text::{LargeWindowPosition, align_raw, read_raw_window},
 };
 use crate::project_files::safe_open;
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+use std::fs;
 
 mod duration;
 mod duration_cache;
@@ -194,9 +197,9 @@ impl<'a> LogsRepository<'a> {
     pub fn list(&self, scope: &LogScope, cancel: &AtomicBool) -> Result<LogListing, LogError> {
         self.check(scope)?;
         cancelled(cancel)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let listing = list_regular(scope.binding.path(), cancel)?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let listing = return Err(LogError::Unsupported);
         self.check(scope)?;
         Ok(listing)
@@ -249,7 +252,7 @@ impl<'a> LogsRepository<'a> {
         self.check(&scope)?;
         cancelled(cancel)?;
         let compressed = log_kind(&relative).ok_or(LogError::Invalid)?;
-        let source = safe_open::open_regular_file(scope.binding.path(), &relative)?;
+        let source = safe_open::open_rotatable_file(scope.binding.path(), &relative)?;
         let stamp = FileStamp::for_file(&source)?;
         let offset = match hit {
             Some(hit) if hit.verified(&scope, &relative, &stamp) => hit.offset(),
@@ -267,7 +270,7 @@ impl<'a> LogsRepository<'a> {
             return Ok((previous, offset));
         }
         let (archive, length) = if compressed {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 if stamp.len() > MAX_ARCHIVE_BYTES {
                     return Err(LogError::Limit);
@@ -281,7 +284,7 @@ impl<'a> LogsRepository<'a> {
                 )?;
                 (Some(destination), length)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             return Err(LogError::Unsupported);
         } else {
             (None, stamp.len())
@@ -436,7 +439,7 @@ impl<'a> LogsRepository<'a> {
         if offset > handle.length {
             return Err(LogError::Invalid);
         }
-        let source = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        let source = safe_open::open_rotatable_file(handle.scope.binding.path(), &handle.relative)?;
         if FileStamp::for_file(&source)? != handle.stamp {
             return Err(LogError::Changed);
         }
@@ -468,7 +471,8 @@ impl<'a> LogsRepository<'a> {
         let mut bytes = vec![0u8; count];
         read_exact_at(file, &mut bytes, offset)?;
         cancelled(cancel)?;
-        let current = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        let current =
+            safe_open::open_rotatable_file(handle.scope.binding.path(), &handle.relative)?;
         if FileStamp::for_file(&source)? != handle.stamp
             || FileStamp::for_file(&current)? != handle.stamp
         {
@@ -523,17 +527,33 @@ fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> 
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buffer, offset)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buffer = &mut buffer[n..];
+                offset += n as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at(_file: &File, _buffer: &mut [u8], _offset: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct CancellableRead<'a, R> {
     source: R,
     cancel: &'a AtomicBool,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<R: Read> Read for CancellableRead<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
@@ -542,7 +562,7 @@ impl<R: Read> Read for CancellableRead<'_, R> {
         self.source.read(out)
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unpack_archive(
     input: impl Read,
     mut destination: impl Write,
@@ -717,7 +737,124 @@ fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+fn private_cache(storage: &Path) -> Result<File, LogError> {
+    use crate::project_files::safe_open::windows::{FileOptions, PinnedDir};
+    use std::sync::atomic::AtomicU64;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Exclusive create and no sharing. The OS removes the temporary file when
+    // the last handle closes (including error/cancellation/process exit).
+    let root = PinnedDir::open(storage)?;
+    for _ in 0..64 {
+        let name = format!(
+            ".log-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut options = FileOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+        match root.open_file_flags(name.as_ref(), &mut options, FILE_FLAG_DELETE_ON_CLOSE) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(LogError::Io(io::ErrorKind::AlreadyExists))
+}
+
+#[cfg(windows)]
+fn list_regular(root: &Path, cancel: &AtomicBool) -> Result<LogListing, LogError> {
+    use super::artifact_stamp::windows_file_time;
+    use crate::project_files::safe_open::windows::{
+        PinnedDir, entries::DirEntries, file_identity, valid_name,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let root = PinnedDir::open(root)?;
+    let dir = match root.child("logs".as_ref()) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(LogListing {
+                rows: Vec::new(),
+                missing: true,
+                limited: false,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let volume = file_identity(dir.handle())?.volume;
+    let mut rows = Vec::new();
+    let mut limited = false;
+    for (index, entry) in DirEntries::new(&dir).enumerate() {
+        cancelled(cancel)?;
+        if index >= MAX_ENTRIES {
+            limited = true;
+            break;
+        }
+        let entry = entry?;
+        if !valid_name(&entry.name)
+            || entry.attributes
+                & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+        {
+            continue;
+        }
+        let relative = Path::new("logs").join(&entry.name);
+        let (Some(archive), Some(modified)) = (
+            log_kind(&relative),
+            windows_file_time(entry.last_write_time),
+        ) else {
+            continue;
+        };
+        let name: Arc<str> = entry
+            .name
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+            .collect::<String>()
+            .into();
+        let (date, sequence) = archive_label(&name);
+        rows.push(LogEntry {
+            relative,
+            name,
+            archive,
+            modified,
+            size: entry.size,
+            identity: FileStamp::for_directory_entry(&entry, volume).map(LogIdentity),
+            date,
+            sequence,
+        });
+        if rows.len() == MAX_LOGS * 2 {
+            sort_rows(&mut rows);
+            rows.truncate(MAX_LOGS);
+            limited = true;
+        }
+    }
+    sort_rows(&mut rows);
+    if rows.len() > MAX_LOGS {
+        rows.truncate(MAX_LOGS);
+        limited = true;
+    }
+    Ok(LogListing {
+        rows,
+        missing: false,
+        limited,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn sort_rows(rows: &mut [LogEntry]) {
     rows.sort_unstable_by(|a, b| {
         b.modified
@@ -726,7 +863,7 @@ fn sort_rows(rows: &mut [LogEntry]) {
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::projects::tests::TestArea;
@@ -776,7 +913,12 @@ mod tests {
         }
         fs::create_dir(dir.join("nested.log")).unwrap();
         fs::write(dir.join("nested.log/inside.log"), "nested").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("latest.log"), dir.join("fake.log")).unwrap();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(dir.join("latest.log"), dir.join("fake.log"))
+                .is_ok();
         let rows = logs.list(&scope, &cancel).unwrap().rows;
         let names: Vec<_> = rows.iter().map(|r| r.name.as_ref()).collect();
         assert_eq!(
@@ -785,11 +927,27 @@ mod tests {
         );
         assert_eq!(rows[1].date.as_deref(), Some("2026.12.24"));
         assert_eq!(rows[2].sequence.as_deref(), Some("(2)"));
+        #[cfg(windows)]
+        for row in &rows {
+            let file = safe_open::open_rotatable_file(&root, &row.relative).unwrap();
+            assert_eq!(
+                row.identity,
+                Some(LogIdentity(FileStamp::for_file(&file).unwrap()))
+            );
+        }
+        #[cfg(unix)]
         assert_eq!(
             logs.open(scope.clone(), PathBuf::from("logs/fake.log"), None, &cancel)
                 .unwrap_err(),
             LogError::Io(io::ErrorKind::InvalidInput)
         );
+        #[cfg(windows)]
+        if linked {
+            assert!(
+                logs.open(scope.clone(), "logs/fake.log".into(), None, &cancel)
+                    .is_err()
+            );
+        }
         assert_eq!(
             logs.open(scope, PathBuf::from("logs/../latest.log"), None, &cancel)
                 .unwrap_err(),
@@ -853,6 +1011,84 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".log-cache-")
         }));
+    }
+
+    #[test]
+    fn log_reader_allows_rotation_but_rejects_replaced_snapshot() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let relative = Path::new("logs/latest.log");
+        let current = root.join(relative);
+        let old = "[08:00:00 INFO]: previous\n";
+        let new = "[08:00:00 INFO]: replaced\n";
+        assert_eq!(old.len(), new.len());
+        fs::write(&current, old).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        let listing = logs.list(&scope, &cancel).unwrap();
+        let (viewer, _) = logs
+            .open(scope.clone(), relative.into(), None, &cancel)
+            .unwrap();
+        let held = safe_open::open_rotatable_file(scope.binding.path(), relative).unwrap();
+        let mtime = held.metadata().unwrap().modified().unwrap();
+
+        // The logger can rotate while our read handle continues to stream the
+        // old file. The same length and mtime of the new file don't bless it.
+        fs::rename(&current, dir.join("rotated.log")).unwrap();
+        let mut replacement = File::create(&current).unwrap();
+        replacement.write_all(new.as_bytes()).unwrap();
+        replacement
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(replacement);
+        let mut read = String::new();
+        (&held).read_to_string(&mut read).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(
+            logs.page(&viewer, 0, &cancel).unwrap_err(),
+            LogError::Changed
+        );
+        assert_eq!(
+            logs.analyze(&scope, &listing.rows[0], &cancel),
+            Err(LogError::Changed)
+        );
+        let search = logs
+            .search(&scope, &listing, "replaced".into(), &cancel)
+            .unwrap();
+        assert_eq!(search.failed, 1);
+        assert!(search.hits.is_empty());
+        let (_, updated) = logs
+            .open(scope, relative.into(), Some(viewer), &cancel)
+            .unwrap();
+        assert_eq!(updated.text.as_ref(), new);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listing_reads_multiple_native_directory_buffers_without_duplicates() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let suffix = "x".repeat(128);
+        let expected = 400;
+        for index in 0..expected {
+            fs::write(dir.join(format!("{index:04}-{suffix}.log")), b"test log").unwrap();
+        }
+        let listing = LogsRepository::new(&repo)
+            .list(&scope, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(listing.rows.len(), expected);
+        assert!(!listing.limited);
+        let names = listing
+            .rows
+            .iter()
+            .map(|row| row.name.as_ref())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), expected);
+        assert!(listing.rows.iter().all(|row| row.size == 8));
     }
 
     #[test]

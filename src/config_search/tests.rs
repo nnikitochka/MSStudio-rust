@@ -208,7 +208,7 @@ fn unreadable_or_oversized_content_and_partial_roots_have_honest_report() {
     let mut fixture = Fixture::new();
     let root = fixture.add_root("game");
     fs::write(root.join("valid.ini"), "needle").unwrap();
-    fs::write(root.join("nul.ini"), b"needle\0more").unwrap();
+    fs::write(root.join("embedded-nul.ini"), b"needle\0more").unwrap();
     fs::write(root.join("invalid.ini"), b"needle\xff").unwrap();
     let oversized = fs::File::create(root.join("large.yml")).unwrap();
     oversized.set_len(1024 * 1024 + 1).unwrap();
@@ -385,4 +385,23 @@ fn search_worker_rejects_scope_after_another_instance_relinks_or_removes() {
         worker.take_completion().unwrap().report,
         Err(ProjectError::RootBindingChanged)
     ));
+}
+
+#[test]
+fn content_scope_excludes_the_reserved_root_cache_even_in_explicit_sources() {
+    let mut fixture = Fixture::new();
+    fixture.add_root("game");
+    let root = fixture.project.roots()[0].id();
+    let sources = [
+        ".msstudio/artifacts.json",
+        ".MSSTUDIO/artifacts.json",
+        ".msstudio-neighbor/config.yml",
+        "plugins/.msstudio/config.yml",
+    ]
+    .map(|path| ProjectFileId::new(root, path.into()));
+    let scope = SearchScope::from_sources(fixture.project.clone(), &sources, 0);
+    assert!(!scope.files.contains(&sources[0]));
+    assert_eq!(scope.files.contains(&sources[1]), !cfg!(windows));
+    assert!(scope.files.contains(&sources[2]));
+    assert!(scope.files.contains(&sources[3]));
 }

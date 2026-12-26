@@ -7,7 +7,7 @@ use eframe::egui::{FontId, Id, Ui};
 use msstudio::editor_engine::Revision;
 
 use crate::{
-    theme::{EditorPalette, metrics},
+    theme::EditorPalette,
     workspace::{PreviewText, TextSource},
 };
 
@@ -43,6 +43,7 @@ impl Source {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
     scale: u32,
+    text_scale: u32,
     syntax: usize,
     markdown: usize,
     demo: bool,
@@ -52,6 +53,7 @@ impl Layout {
     fn new(ui: &Ui, document: &PreviewText, demo: bool) -> Self {
         Self {
             scale: ui.pixels_per_point().to_bits(),
+            text_scale: super::Typography::from_context(ui.ctx()).factor().to_bits(),
             syntax: document
                 .highlight_analysis()
                 .map_or(0, |value| std::ptr::from_ref(value) as usize),
@@ -233,7 +235,7 @@ fn fixed_char(ch: char) -> bool {
 /// если источник шрифта изменится. Сложные графемы измеряем реальной
 /// раскладкой, а не числом Unicode-скаляров.
 fn fixed_font(ui: &Ui) -> bool {
-    let font = FontId::monospace(metrics::BODY_SIZE);
+    let font = FontId::monospace(super::Typography::from_context(ui.ctx()).font_size());
     ui.fonts_mut(|fonts| {
         let cell = fonts.glyph_width(&font, 'M');
         cell > 0.
@@ -294,6 +296,7 @@ fn measure_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId};
     use std::path::Path;
@@ -343,13 +346,13 @@ mod tests {
                 .unwrap()
                 .native_pixels_per_point = Some(scale);
             context
-                .run_ui(raw, |ui| {
+                .run_headless_ui(raw, |ui| {
                     let p = &ISLAND_DARK.editor;
                     let cell = ui
                         .painter()
                         .layout_no_wrap(
                             "M".into(),
-                            FontId::monospace(metrics::BODY_SIZE),
+                            FontId::monospace(crate::theme::metrics::BODY_SIZE),
                             eframe::egui::Color32::WHITE,
                         )
                         .size()

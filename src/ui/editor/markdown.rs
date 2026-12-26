@@ -260,7 +260,13 @@ impl View {
             }
         });
         let mut cache = cache.lock().unwrap();
-        let width = (self.width.to_bits(), painter.pixels_per_point().to_bits());
+        let width = (
+            self.width.to_bits(),
+            painter.pixels_per_point().to_bits(),
+            super::typography::Typography::from_context(ctx)
+                .factor()
+                .to_bits(),
+        );
         if cache.owner != Some(self.owner)
             || cache.revision != Some(self.revision)
             || cache.width != width
@@ -331,6 +337,7 @@ impl View {
         let mp = &ISLAND_DARK.markdown;
         let mut map = SourceMap::new(source, range.start);
         let mut task = None;
+        let scale = super::typography::Typography::from_context(painter.ctx()).factor();
         let mut append = |r: Range<usize>, style: Style, display: Display, group: Range<usize>| {
             let reveal = table.is_some()
                 || fence_reveal
@@ -355,6 +362,7 @@ impl View {
             }
             let exact = projected == raw;
             let mut format = font(block, style, mp, reveal);
+            format.font_id.size *= scale;
             if !reveal && matches!(display, Display::Unchecked | Display::Checked) {
                 format.color = Color32::TRANSPARENT;
             }
@@ -372,7 +380,7 @@ impl View {
         job.break_on_newline = false;
         let galley = painter.layout_job(job);
         let margin = vertical_margin(block);
-        let height = (galley.size().y + margin).max(base_height(block));
+        let height = (galley.size().y + margin * scale).max(base_height(block) * scale);
         VisualLine::markdown(galley, map, block, height, SIDE + block_indent(block), task)
     }
 }
@@ -382,7 +390,7 @@ type RowKey = (usize, Option<(usize, usize)>, bool, bool);
 struct RowCache {
     owner: Option<Id>,
     revision: Option<msstudio::editor_engine::Revision>,
-    width: (u32, u32),
+    width: (u32, u32, u32),
     metadata: Option<std::sync::Weak<msstudio::markdown::Document>>,
     rows: VecDeque<(RowKey, VisualLine, usize)>,
     bytes: usize,
@@ -459,6 +467,7 @@ fn table_layout(
     block: Block,
 ) -> Option<VisualLine> {
     use msstudio::markdown::Alignment;
+    let scale = super::typography::Typography::from_context(painter.ctx()).factor();
     let header = block == Block::TableHeader;
     let rule = block == Block::TableRule;
     let mut map = SourceMap::new(source, offset);
@@ -468,7 +477,7 @@ fn table_layout(
     let mut current_x = 0.;
     let mut cells = Vec::new();
     for (column, r) in table.columns.iter().zip(&table.cells) {
-        let width = (column.units as f32 * 10.5 + 26.).max(80.);
+        let width = (column.units as f32 * 10.5 + 26.).max(80.) * scale;
         map.emit(at..r.start, 0, false);
         let mut cell_job = LayoutJob::default();
         let mut cursor = r.start;
@@ -479,7 +488,8 @@ fn table_layout(
                 let raw = &source[range.clone()];
                 let text = if display == Display::Hidden { "" } else { raw };
                 if !text.is_empty() {
-                    let style = font(Block::Text, style, &ISLAND_DARK.markdown, false);
+                    let mut style = font(Block::Text, style, &ISLAND_DARK.markdown, false);
+                    style.font_id.size *= scale;
                     cell_job.append(text, 0., style);
                 }
                 map.emit(range, text.chars().count(), raw == text);
@@ -506,14 +516,14 @@ fn table_layout(
         };
         // An unexpectedly wide glyph is not clipped or allowed to bleed
         // into another cell. Fall back to the full editable source row.
-        if measured + 26. > width + 0.5 {
+        if measured + 26. * scale > width + 0.5 {
             return None;
         }
         let text_x = edge
             + match column.alignment {
-                Alignment::Left => 13.,
+                Alignment::Left => 13. * scale,
                 Alignment::Center => (width - measured) * 0.5,
-                Alignment::Right => width - measured - 13.,
+                Alignment::Right => width - measured - 13. * scale,
             };
         let mut first = true;
         for section in &cell_job.sections {
@@ -552,7 +562,7 @@ fn table_layout(
     let height = if rule {
         2.
     } else {
-        (galley.size().y + 12.).max(30.)
+        (galley.size().y + 12. * scale).max(30. * scale)
     };
     Some(
         VisualLine::markdown(galley, map, block, height, SIDE, None).with_table(TableVisual {
@@ -764,7 +774,7 @@ pub(super) struct Geometry {
     tree: Vec<f32>,
 }
 impl Geometry {
-    fn new(active: &EditorDocument, view: View) -> Self {
+    fn new(active: &EditorDocument, view: View, scale: f32) -> Self {
         let doc = &active.document;
         let count = super::folding::row_count(active);
         let mut g = Self {
@@ -777,10 +787,14 @@ impl Geometry {
                 .markdown()
                 .and_then(|m| m.line(physical))
                 .map_or((Block::Literal, 0), |(line, _)| (line.block, line.columns));
-            let per_row =
-                ((view.width - SIDE * 2. - block_indent(block)) / (size(block) * 0.55)).max(1.);
+            let per_row = ((view.width - SIDE * 2. - block_indent(block))
+                / (size(block) * 0.55 * scale))
+                .max(1.);
             let rows = (cols as f32 / per_row).ceil().max(1.);
-            g.set(index, base_height(block) + (rows - 1.) * size(block) * 1.35);
+            g.set(
+                index,
+                (base_height(block) + (rows - 1.) * size(block) * 1.35) * scale,
+            );
         }
         g
     }
@@ -830,6 +844,7 @@ struct CachedGeometry {
     owner: Id,
     width: u32,
     scale: u32,
+    text_scale: u32,
     projection: Option<std::sync::Weak<msstudio::folding::FoldProjection>>,
     data: Arc<Mutex<Geometry>>,
 }
@@ -841,6 +856,7 @@ pub(super) fn geometry(
 ) -> Arc<Mutex<Geometry>> {
     let width = view.width.to_bits();
     let scale = ui.pixels_per_point().to_bits();
+    let text_scale = super::typography::Typography::from_context(ui.ctx()).factor();
     let key = Id::unique("markdown-geometry");
     let projection = super::folding::projection(active).map(Arc::downgrade);
     ui.ctx().data_mut(|d| {
@@ -848,6 +864,7 @@ pub(super) fn geometry(
             && cache.owner == owner
             && cache.width == width
             && cache.scale == scale
+            && cache.text_scale == text_scale.to_bits()
             && cache.data.lock().unwrap().count() == super::folding::row_count(active)
             && match (&cache.projection, &projection) {
                 (None, None) => true,
@@ -857,13 +874,14 @@ pub(super) fn geometry(
         {
             return cache.data;
         }
-        let data = Arc::new(Mutex::new(Geometry::new(active, view)));
+        let data = Arc::new(Mutex::new(Geometry::new(active, view, text_scale)));
         d.insert_temp(
             key,
             CachedGeometry {
                 owner,
                 width,
                 scale,
+                text_scale: text_scale.to_bits(),
                 projection,
                 data: data.clone(),
             },
@@ -875,6 +893,7 @@ pub(super) fn geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     #[test]
     fn markdown_extent_ends_after_last_real_wrapped_row() {
         use super::super::viewport::{Viewport, content_height, max_scroll_y};
@@ -904,11 +923,11 @@ mod tests {
             )),
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| {
+        ctx.run_headless_ui(input, |ui| {
             let rect = Rect::from_min_size(pos2(20., 25.), vec2(440., 260.));
             let viewport = Viewport::new(ui, rect, 60, &ISLAND_DARK.editor);
             let height = viewport.gutter.content().height();
-            let maximum = max_scroll_y(total, height);
+            let maximum = max_scroll_y(total, height, viewport.typography);
             let (mut child, area) =
                 viewport.scroller(ui, "test-markdown-bottom", Id::unique("md-bottom"), None);
             let mut last = None;
@@ -931,7 +950,10 @@ mod tests {
                 },
             );
             let end = last.expect("the last wrapped row is visible");
-            assert!((output.content_size.y - content_height(total, height)).abs() <= 1.1);
+            assert!(
+                (output.content_size.y - content_height(total, height, viewport.typography)).abs()
+                    <= 1.1
+            );
             assert!((output.state.clamped_offset().y - maximum).abs() <= 1.1);
             assert!((output.inner_rect.bottom() - end - 110.).abs() <= 1.5);
         })
@@ -951,7 +973,7 @@ mod tests {
         let source = "plain **жирный** and *italic* then words words words words words words words\n- [ ] task\n\n| Header | Count |\n| --- | ---: |\n| Apple | 42 |\n";
         let (mut workspace, mut active) = editor(source, "fixture.md", true);
         select(&mut workspace, &mut active, Selection::caret(2));
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let v = View::new(&active, 180., true).layout(
                 ui.painter(),
                 &active.document,
@@ -1006,7 +1028,7 @@ mod tests {
             &mut active,
             Selection::caret(source.find("жирный").unwrap() + 2),
         );
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let v = View::new(&active, 500., true).layout(
                 ui.painter(),
                 &active.document,
@@ -1061,7 +1083,7 @@ mod tests {
         let (mut workspace, mut document) =
             super::super::test_fixture::editor("**word**\nnext", "readme.md", true);
         super::super::test_fixture::select(&mut workspace, &mut document, Selection::caret(10));
-        let out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        let out = ctx.run_headless_ui(eframe::egui::RawInput::default(), |ui| {
             let line = View::new(&document, 400., true).layout(
                 ui.painter(),
                 &document.document,

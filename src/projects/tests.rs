@@ -264,7 +264,7 @@ fn bounds_reading_and_rejects_binary_and_traversal() {
     .unwrap();
     fs::write(root.join("limit.yml"), vec![b'a'; MAX_FILE_BYTES as usize]).unwrap();
     fs::write(root.join("binary.yml"), [0xff]).unwrap();
-    fs::write(root.join("nul.yml"), b"text\0").unwrap();
+    fs::write(root.join("embedded-nul.yml"), b"text\0").unwrap();
     fs::write(root.join("server.jar"), b"PK\x03\x04\0").unwrap();
     fs::write(root.join("utf16.txt"), [0xff, 0xfe, b'a', 0]).unwrap();
     fs::write(root.join("control.data"), b"pretend text\x1b").unwrap();
@@ -274,7 +274,7 @@ fn bounds_reading_and_rejects_binary_and_traversal() {
     assert_eq!(open("limit.yml").unwrap().len(), MAX_FILE_BYTES as usize);
     assert_eq!(open("large.yml"), Err(ProjectError::FileTooLarge));
     assert_eq!(open("binary.yml"), Err(ProjectError::InvalidText));
-    assert_eq!(open("nul.yml"), Err(ProjectError::InvalidText));
+    assert_eq!(open("embedded-nul.yml"), Err(ProjectError::InvalidText));
     for path in ["server.jar", "utf16.txt", "control.data", "control.yaml"] {
         let source = ProjectFileId::new(id, path.into());
         let (result, bytes) = project.read_text_metered(&source);

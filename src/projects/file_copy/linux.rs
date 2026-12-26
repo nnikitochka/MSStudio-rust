@@ -3,15 +3,16 @@
 use super::*;
 use crate::project_files::safe_open::{open_registered_root, valid_relative_path};
 use crate::projects::{
-    BUILD_CACHE_DIR, MAX_DELETE_ALIAS_CANDIDATES,
+    MAX_DELETE_ALIAS_CANDIDATES,
     file_entry::{
         PhysicalFile,
-        linux::{
+        platform::{
             FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat,
             physical_slot,
         },
     },
-    import::unix::{StagedFile, Stamp},
+    import::platform::{StagedFile, Stamp},
+    is_build_cache_name,
 };
 use rustix::{
     fd::OwnedFd,
@@ -79,7 +80,7 @@ fn source_root<'a>(project: &'a Project, request: &CopyRequest) -> Result<&'a Pa
     if root
         .join(request.source.relative_path())
         .components()
-        .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+        .any(|c| is_build_cache_name(c.as_os_str()))
     {
         return Err(ProjectError::CopyInvalid);
     }
@@ -182,7 +183,7 @@ pub(super) fn paste(
         || target_root
             .join(folder)
             .components()
-            .any(|c| c.as_os_str() == BUILD_CACHE_DIR)
+            .any(|c| is_build_cache_name(c.as_os_str()))
     {
         return Err(ProjectError::CopyInvalid);
     }

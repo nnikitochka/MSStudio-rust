@@ -62,7 +62,7 @@ pub use naming::{
     NamedEntry, PrefixChange, PreparedName, valid_entry_name,
 };
 pub use nbt::NbtSnapshot;
-pub use recovery::{RecoveryDraft, RecoveryRepository};
+pub use recovery::{FULL_EDIT_SUPPORTED, RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
 pub use run_settings::{
@@ -70,8 +70,8 @@ pub use run_settings::{
     MEMORY_STEP_MB, MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings, discover_java,
     validate_local_java,
 };
-pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
 pub use server_artifacts::{BuildArtifacts, PluginJar};
+pub(crate) use server_artifacts::{CACHE_DIR as BUILD_CACHE_DIR, is_build_cache_name};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
 pub use server_launch::ServerLaunch;
 pub use server_plugins::{
@@ -504,6 +504,7 @@ pub enum ProjectError {
     MoveDraftUnverifiable,
     MoveUnavailable,
     CopyInvalid,
+    CopySourceUnsupported,
     CopyChanged,
     CopyExists,
     CopyHasDraft,

@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use super::{DeleteFailure, Project, ProjectError};
 
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(super) use linux::TrashReceipt;
-#[cfg(not(target_os = "linux"))]
+#[path = "trash/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "trash/windows.rs"]
+mod platform;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use platform::TrashReceipt;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug)]
 pub(super) struct TrashReceipt;
 use super::file_entry::FileStamp;
@@ -31,22 +35,16 @@ impl TrashRepository {
     }
 
     pub fn default_local() -> Result<Self, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            let absolute = |key| {
-                std::env::var_os(key)
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-            };
-            let data_home = absolute("XDG_DATA_HOME")
-                .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
-                .ok_or(ProjectError::DeleteTrashUnavailable)?;
+            let data_home =
+                crate::user_paths::data_local_dir().ok_or(ProjectError::DeleteTrashUnavailable)?;
             Ok(Self {
                 data_home,
                 volume_trash: true,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         Err(ProjectError::DeleteUnsupported)
     }
 
@@ -56,11 +54,11 @@ impl TrashRepository {
         relative: &Path,
         project: &Project,
     ) -> Result<FileStamp, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            linux::prepare(self, root, relative, project)
+            platform::prepare(self, root, relative, project)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (root, relative, project);
             Err(ProjectError::DeleteUnsupported)
@@ -74,11 +72,11 @@ impl TrashRepository {
         stamp: &FileStamp,
         project: &Project,
     ) -> Result<Option<TrashReceipt>, DeleteFailure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            linux::move_file(self, root, relative, stamp, project)
+            platform::move_file(self, root, relative, stamp, project)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (root, relative, stamp, project);
             Err(ProjectError::DeleteUnsupported.into())
