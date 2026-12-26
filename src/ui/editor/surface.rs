@@ -28,6 +28,7 @@ mod pointer;
 mod primary_paste;
 mod selection_rows;
 mod text_drag;
+mod timed_selection;
 pub(in crate::ui) mod vertical;
 
 use pointer::{Gesture, Hit, PointerHit, PointerKind};
@@ -54,6 +55,11 @@ struct Interaction {
     vertical_goal: Option<vertical::Goal>,
     editable: bool,
     skip_reveal: bool,
+    timer_reveal: Option<(
+        msstudio::editor_engine::Revision,
+        msstudio::editor_engine::Selection,
+        Rect,
+    )>,
     preedit: composition::Preview,
     preedit_active: bool,
     logical_focus: bool,
@@ -121,6 +127,7 @@ pub(in crate::ui) fn release_inactive(
     {
         state.cancel_composition();
         state.gesture.cancel();
+        state.timer_reveal = None;
         state.text_drag = None;
         state.task_press = None;
         state.comment_link.cancel();
@@ -402,6 +409,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
                 && Interaction::lookup(ctx, widget_id(doc.epoch, doc.id, doc.generation))
                     .is_some_and(|state| {
                         state.owns_composition
+                            || state.gesture.dragging()
                             || doc
                                 .editor_buffer
                                 .as_ref()
@@ -417,7 +425,8 @@ pub(super) struct Surface<'a> {
     state: Interaction,
     old_caret: usize,
     skip_reveal: bool,
-    auto_drag: Option<Pos2>,
+    timer_reveal: bool,
+    scroll_bounds: Option<SelectionBounds>,
     pointer: Vec<PointerHit>,
     primary_paste: Option<primary_paste::Paste>,
     fills: Vec<selection_rows::Fill>,
@@ -442,6 +451,29 @@ pub(super) struct Surface<'a> {
     revision_changed: bool,
     overflow: bool,
     interrupt_previous: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SelectionBounds {
+    viewport: Rect,
+    offset: Vec2,
+    maximum: Vec2,
+    cell_width: f32,
+}
+
+fn selection_event_is_ambiguous(event: &Event) -> bool {
+    !matches!(
+        event,
+        Event::PointerMoved(_)
+            | Event::MouseMoved(_)
+            | Event::ModifiersChanged(_)
+            | Event::PointerButton {
+                button: PointerButton::Primary,
+                ..
+            }
+            | Event::Key { pressed: false, .. }
+            | Event::WindowFocused(true)
+    )
 }
 
 impl<'a> Surface<'a> {
@@ -482,6 +514,7 @@ impl<'a> Surface<'a> {
             vertical_goal: None,
             editable: active.editable,
             skip_reveal: false,
+            timer_reveal: None,
             preedit: composition::Preview::default(),
             preedit_active: false,
             logical_focus: editor_active,
@@ -520,6 +553,43 @@ impl<'a> Surface<'a> {
             state.task_press = None;
         }
         state.gesture.reconcile(model.revision);
+        let expected_reveal = state.timer_reveal.take();
+        if expected_reveal
+            .is_some_and(|expected| expected != (model.revision, model.primary, viewport_rect))
+        {
+            state.gesture.cancel();
+        }
+        if state.gesture.dragging()
+            && ui.input(|input| {
+                (state.gesture.timer_active()
+                    && input.raw.events.iter().any(selection_event_is_ambiguous))
+                    || input.raw.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Event::PointerGone
+                                | Event::WindowFocused(false)
+                                | Event::Key {
+                                    key: Key::Escape,
+                                    pressed: true,
+                                    ..
+                                }
+                        )
+                    })
+                    || (!input.pointer.primary_down()
+                        && !input.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                Event::PointerButton {
+                                    button: PointerButton::Primary,
+                                    pressed: false,
+                                    ..
+                                }
+                            )
+                        }))
+            })
+        {
+            state.gesture.cancel();
+        }
         state.comment_link.reconcile(model.revision);
         if state
             .text_drag
@@ -528,10 +598,10 @@ impl<'a> Surface<'a> {
         {
             state.text_drag = None;
         }
-        let (window_focused, pointer, overflow, auto_drag) = ui.input(|input| {
+        let (window_focused, pointer, overflow) = ui.input(|input| {
             let focused = input.focused && input.viewport().visible() != Some(false);
             if input.events.len() > MAX_PLATFORM_EVENTS {
-                return (focused, Vec::new(), true, None);
+                return (focused, Vec::new(), true);
             }
             let mut down = state.gesture.dragging() || state.captures_pointer(model);
             let mut hits = Vec::new();
@@ -573,24 +643,6 @@ impl<'a> Surface<'a> {
                     });
                 }
             }
-            let auto_drag = input.pointer.latest_pos().filter(|pos| {
-                state.gesture.dragging()
-                    && down
-                    && input.pointer.primary_down()
-                    && (pos.y < viewport_rect.top() || pos.y >= viewport_rect.bottom())
-            });
-            if let Some(pos) = auto_drag {
-                hits.push(PointerHit {
-                    pos,
-                    target_pos: bounded_pointer(pos, document_rect, viewport_rect),
-                    kind: PointerKind::Auto,
-                    target: None,
-                    selected_text: false,
-                    task: false,
-                    drop_target: None,
-                    link: None,
-                });
-            }
             if down
                 && state.text_drag.is_some()
                 && let Some(pos) = input.pointer.latest_pos()
@@ -606,7 +658,7 @@ impl<'a> Surface<'a> {
                     link: None,
                 });
             }
-            (focused, hits, false, auto_drag)
+            (focused, hits, false)
         });
         let enabled =
             ui.is_enabled() && window_focused && !eframe::egui::Popup::is_any_open(ui.ctx());
@@ -634,6 +686,10 @@ impl<'a> Surface<'a> {
                 state.task_press = None;
             }
         }
+        let timer_reveal = expected_reveal == Some((model.revision, model.primary, viewport_rect))
+            && focused
+            && state.gesture.dragging()
+            && ui.input(|input| input.pointer.primary_down());
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
         if focused && active.editable && !overflow {
@@ -711,7 +767,8 @@ impl<'a> Surface<'a> {
             state,
             old_caret,
             skip_reveal,
-            auto_drag,
+            timer_reveal,
+            scroll_bounds: None,
             pointer,
             primary_paste,
             fills: Vec::new(),
@@ -816,9 +873,8 @@ impl<'a> Surface<'a> {
     pub(super) fn needs_reveal(&self) -> bool {
         self.focused
             && self.state.caret != self.old_caret
-            && !self.state.gesture.dragging()
             && self.state.text_drag.is_none()
-            && !self.skip_reveal
+            && (self.timer_reveal || !self.state.gesture.dragging() && !self.skip_reveal)
     }
 
     pub(super) fn reveal_offset(&self, x: f32, visual_row: usize, old: Vec2) -> Vec2 {
@@ -855,7 +911,37 @@ impl<'a> Surface<'a> {
         index: usize,
         visual: &VisualLine,
         old: Vec2,
+        cell_width: f32,
     ) -> Vec2 {
+        if self.timer_reveal {
+            let (top, height) = if let Some(geometry) = &self.markdown_geometry {
+                let mut g = geometry.lock().unwrap();
+                g.set(index, visual.height());
+                let local = visual.local_rect(self.state.caret);
+                let height = local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height());
+                (
+                    g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
+                        - height * 0.5,
+                    height,
+                )
+            } else {
+                (
+                    f32::from(CONTENT_TOP) + index as f32 * metrics::EDITOR_LINE_HEIGHT,
+                    metrics::EDITOR_LINE_HEIGHT,
+                )
+            };
+            return vec2(
+                timed_selection::relative(
+                    x,
+                    metrics::EDITOR_CARET_WIDTH,
+                    old.x,
+                    self.viewport_rect.width(),
+                    3. * cell_width,
+                ),
+                timed_selection::relative(top, height, old.y, self.viewport_rect.height(), height)
+                    .min(self.max_scroll_y()),
+            );
+        }
         if let Some(geometry) = &self.markdown_geometry {
             let mut g = geometry.lock().unwrap();
             g.set(index, visual.height());
@@ -1185,13 +1271,38 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(super) fn exclude_primary_scrollbar(
+    pub(super) fn configure_scroll(
         &mut self,
         scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>,
+        cell_width: f32,
     ) {
         if let Some(paste) = &mut self.primary_paste {
             paste.exclude_scrollbar(scroll);
         }
+        let rect = scroll.inner_rect.intersect(self.viewport_rect);
+        let maximum = (scroll.content_size - rect.size()).max(Vec2::ZERO);
+        let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+        for hit in &mut self.pointer {
+            if hit.kind == PointerKind::Press
+                && rect.contains(hit.pos)
+                && ((maximum.y > 0. && hit.pos.x >= rect.right() - strip)
+                    || (maximum.x > 0. && hit.pos.y >= rect.bottom() - strip))
+            {
+                hit.target = None;
+                hit.selected_text = false;
+                hit.link = None;
+                hit.task = false;
+                self.task_toggle = None;
+                self.state.task_press = None;
+            }
+        }
+        self.state.gesture.set_viewport(rect);
+        self.scroll_bounds = Some(SelectionBounds {
+            viewport: rect,
+            offset: scroll.state.clamped_offset(),
+            maximum,
+            cell_width,
+        });
     }
 
     pub(super) fn paint_selection(
@@ -1278,32 +1389,7 @@ impl<'a> Surface<'a> {
                 .unwrap_or_default()
                 .map(|offset| offset as f32);
             text_drag::auto_scroll(ui, self.viewport_rect, vec2(x, y), self.max_scroll_y());
-            return;
         }
-        let Some(pos) = self.auto_drag.filter(|_| self.focused) else {
-            return;
-        };
-        let overflow = if pos.y < self.viewport_rect.top() {
-            pos.y - self.viewport_rect.top()
-        } else {
-            pos.y - self.viewport_rect.bottom()
-        };
-        let old = self.active.scroll.map_or(0., |[_, y]| y as f32);
-        let max = self.max_scroll_y();
-        if overflow < 0. && old <= 0. || overflow > 0. && old >= max - 1. {
-            return;
-        }
-        let step = overflow.signum()
-            * overflow.abs().clamp(
-                metrics::EDITOR_LINE_HEIGHT,
-                metrics::EDITOR_LINE_HEIGHT * 5.,
-            );
-        ui.scroll_with_delta_animation(
-            vec2(0., -step),
-            eframe::egui::style::ScrollAnimation::none(),
-        );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(32));
     }
 
     pub(super) fn set_caret_rect(&mut self, visual: &VisualLine, origin: Pos2, row: Rect) {
@@ -1464,6 +1550,8 @@ impl<'a> Surface<'a> {
                         && input.events.iter().any(|event| matches!(event, Event::Ime(ImeEvent::Commit(text)) if !text.is_empty())),
                 )
             });
+            let timer_input =
+                ui.input(|input| !input.raw.events.iter().any(selection_event_is_ambiguous));
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -1495,23 +1583,41 @@ impl<'a> Surface<'a> {
                             focused = target.is_some();
                             interrupt_ime |= self.state.cancel_composition();
                             if let Some(target) = target {
-                                Some(self.state.gesture.press(
+                                let command = self.state.gesture.press(
                                     target,
                                     *pos,
                                     time,
                                     (delay, distance),
                                     modifiers.shift,
                                     modifiers.is_none(),
-                                ))
+                                );
+                                if let Some(bounds) = self.scroll_bounds {
+                                    self.state.gesture.set_viewport(bounds.viewport);
+                                }
+                                Some(command)
                             } else {
                                 self.state.gesture.cancel();
                                 was_focused.then_some(EditorInput::EndTyping)
                             }
                         }
                         Event::PointerMoved(pos) if self.state.gesture.dragging() => {
-                            hit(*pos, PointerKind::Move).and_then(|target| {
-                                self.state.gesture.move_to(target, *pos, distance)
-                            })
+                            let scrolling = timer_input
+                                && self.scroll_bounds.is_some_and(|bounds| {
+                                    self.state.gesture.scroll_moved(
+                                        *pos,
+                                        bounds.viewport,
+                                        bounds.offset,
+                                        bounds.maximum,
+                                        time,
+                                    )
+                                });
+                            if scrolling {
+                                None
+                            } else {
+                                hit(*pos, PointerKind::Move).and_then(|target| {
+                                    self.state.gesture.move_to(target, *pos, distance)
+                                })
+                            }
                         }
                         Event::PointerButton {
                             pos,
@@ -1519,8 +1625,16 @@ impl<'a> Surface<'a> {
                             pressed: false,
                             ..
                         } => {
+                            let preserve = self.scroll_bounds.is_some_and(|bounds| {
+                                self.state
+                                    .gesture
+                                    .preserve_timed_release(*pos, bounds.viewport)
+                            });
                             let command = hit(*pos, PointerKind::Release)
-                                .filter(|_| self.state.gesture.release_needs_move(*pos, distance))
+                                .filter(|_| {
+                                    !preserve
+                                        && self.state.gesture.release_needs_move(*pos, distance)
+                                })
                                 .and_then(|target| {
                                     self.state.gesture.move_to(target, *pos, distance)
                                 });
@@ -1707,16 +1821,81 @@ impl<'a> Surface<'a> {
                     matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_))
                 });
             });
-            if let Some(hit) = self
-                .pointer
-                .iter()
-                .find(|hit| hit.kind == PointerKind::Auto)
-                && let Some(target) = &hit.target
-                && let Some(command) = self.state.gesture.move_to(target, hit.pos, distance)
+            if focused
+                && self.state.gesture.timer_active()
+                && let Some(bounds) = self.scroll_bounds
+                && let Some(pos) = ui.input(|input| {
+                    input
+                        .pointer
+                        .latest_pos()
+                        .filter(|_| input.pointer.primary_down())
+                })
+                && let Some(lead) = self.state.gesture.lead()
             {
-                self.state.skip_reveal = true;
-                self.state.vertical_goal = None;
-                commands.push(command);
+                let doc = &self.active.document;
+                let range = doc.line_range(doc.line_index(lead));
+                // No timed wake once no real text position lies ahead.
+                let dx = self.state.gesture.timer_direction(0);
+                let dy = self.state.gesture.timer_direction(1);
+                if (dx < 0 && lead <= range.start) || (dx > 0 && lead >= range.end) {
+                    self.state.gesture.stop_scroll_axis(0);
+                }
+                if (dy < 0 && lead == 0) || (dy > 0 && lead == doc.text.len()) {
+                    self.state.gesture.stop_scroll_axis(1);
+                }
+                let step = self.state.gesture.tick(time, commands.is_empty());
+                if step.x != 0 || step.y != 0 {
+                    match timed_selection::target(
+                        ui,
+                        self.active,
+                        palette,
+                        self.markdown,
+                        lead,
+                        [step.x, step.y],
+                        bounds.cell_width,
+                    ) {
+                        Some(hit) if hit.byte != lead => {
+                            if let Some(command) = self.state.gesture.move_to(&hit, pos, distance) {
+                                let expected = match &command {
+                                    EditorInput::SetCaret { byte, extend: true } => {
+                                        msstudio::editor_engine::Selection {
+                                            anchor: model.primary.anchor,
+                                            head: *byte,
+                                        }
+                                    }
+                                    EditorInput::SetSelection { anchor, head } => {
+                                        msstudio::editor_engine::Selection {
+                                            anchor: *anchor,
+                                            head: *head,
+                                        }
+                                    }
+                                    _ => model.primary,
+                                };
+                                if expected != model.primary {
+                                    self.state.timer_reveal =
+                                        Some((model.revision, expected, self.viewport_rect));
+                                    self.state.skip_reveal = false;
+                                    self.state.vertical_goal = None;
+                                    commands.push(command);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
+                        _ => {
+                            if step.x != 0 {
+                                self.state.gesture.stop_scroll_axis(0);
+                            }
+                            if step.y != 0 {
+                                self.state.gesture.stop_scroll_axis(1);
+                            }
+                        }
+                    }
+                }
+                if self.state.gesture.timer_active()
+                    && let Some(delay) = step.repaint
+                {
+                    ui.ctx().request_repaint_after(delay);
+                }
             }
         }
         if self.enabled || !self.state.logical_focus {
@@ -2062,6 +2241,98 @@ mod tests {
         )
         .drop_without_applying_deltas();
         batch
+    }
+
+    #[test]
+    fn stationary_outside_selection_uses_timer_and_release_keeps_accepted_lead() {
+        use super::super::test_fixture;
+        let ctx = Context::default();
+        let _studio = crate::ui::Studio::demo(
+            &ctx,
+            crate::localization::Localization::russian(),
+            false,
+            false,
+            false,
+        );
+        let source = "0123456789\n".repeat(100);
+        let (mut workspace, mut document) = test_fixture::editor(&source, "a.txt", true);
+        let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+        let press = pos2(100., 110.);
+        let outside = pos2(100., 370.);
+        let event = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |time, events, active, expected_reveal| {
+            let mut batch = None;
+            ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let owner = widget_id(document.epoch, document.id, document.generation);
+                    let mut surface =
+                        Surface::new(ui, &document, owner, rect, rect, active, false).unwrap();
+                    assert_eq!(surface.needs_reveal(), expected_reveal);
+                    surface.state.gesture.set_viewport(rect);
+                    surface.scroll_bounds = Some(SelectionBounds {
+                        viewport: rect,
+                        offset: Vec2::ZERO,
+                        maximum: vec2(500., 2000.),
+                        cell_width: 8.,
+                    });
+                    for hit in &mut surface.pointer {
+                        hit.target = Some(Hit::test_at(if hit.kind == PointerKind::Press {
+                            2
+                        } else {
+                            source.len()
+                        }));
+                    }
+                    batch = surface.finish(ui, &ISLAND_DARK.editor);
+                },
+            )
+            .drop_without_applying_deltas();
+            test_fixture::apply(&ctx, &mut workspace, &mut document, batch, vec![]);
+            document.editor_buffer.as_ref().unwrap().primary
+        };
+        assert_eq!(
+            frame(
+                1.,
+                vec![Event::PointerMoved(press), event(press, true)],
+                true,
+                false
+            ),
+            Selection::caret(2)
+        );
+        assert_eq!(
+            frame(1.01, vec![Event::PointerMoved(outside)], true, false),
+            Selection::caret(2)
+        );
+        assert_eq!(frame(1.05, vec![], true, false), Selection::caret(2));
+        let selected = frame(1.111, vec![], true, false);
+        assert_eq!(selected.anchor, 2);
+        assert_eq!(selected.head / 11, 3);
+        assert_eq!(frame(1.12, vec![], true, true), selected);
+        assert_eq!(
+            frame(1.15, vec![event(outside, false)], true, false),
+            selected
+        );
+        assert_eq!(frame(2., vec![], true, false), selected);
+        // A later independent capture cannot keep ticking after losing its owner.
+        frame(
+            3.,
+            vec![Event::PointerMoved(press), event(press, true)],
+            true,
+            false,
+        );
+        frame(3.01, vec![Event::PointerMoved(outside)], true, false);
+        let lost = frame(3.02, vec![Event::WindowFocused(false)], false, false);
+        assert_eq!(frame(4., vec![], false, false), lost);
     }
 
     #[test]

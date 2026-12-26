@@ -18,7 +18,6 @@ pub(super) enum PointerKind {
     Press,
     Move,
     Release,
-    Auto,
     Hover,
 }
 
@@ -143,6 +142,21 @@ impl Hit {
             },
             line,
             gutter,
+        }
+    }
+
+    pub(super) fn timed_at(document: &PreviewText, byte: usize) -> Self {
+        let index = document.line_index(byte);
+        let logical = document.line_range(index);
+        let at = byte.min(logical.end);
+        let symbol = (at < logical.end)
+            .then_some(at)
+            .or_else(|| last_nonblank(document, logical.clone()));
+        Self {
+            byte: at,
+            word: symbol.map_or(at..at, |symbol| token_at(document, symbol, logical)),
+            line: whole_line(document, index),
+            gutter: false,
         }
     }
 
@@ -318,6 +332,12 @@ struct Drag {
     count: u8,
     granularity: Granularity,
     moved: bool,
+    lead: usize,
+    viewport: Option<Rect>,
+    timer: crate::ui::selection_scroll::Timer,
+    // Preserve the last timed lead on release outside, also after
+    // reaching BOF/EOF and stopping the actual timer.
+    timed: [i32; 2],
 }
 
 #[derive(Clone, Default)]
@@ -393,6 +413,10 @@ impl Gesture {
             count: if count_click && !hit.gutter { count } else { 0 },
             granularity,
             moved: false,
+            lead: hit.byte,
+            viewport: None,
+            timer: Default::default(),
+            timed: [0; 2],
         });
         self.completed = None;
         command
@@ -401,6 +425,7 @@ impl Gesture {
     pub fn move_to(&mut self, hit: &Hit, at: Pos2, distance: f32) -> Option<EditorInput> {
         let drag = self.drag.as_mut()?;
         drag.moved |= drag.at.distance(at) > distance;
+        drag.lead = hit.byte;
         Some(match &drag.granularity {
             Granularity::Caret => EditorInput::SetCaret {
                 byte: hit.byte,
@@ -409,6 +434,93 @@ impl Gesture {
             Granularity::Word(anchor) => extend(anchor, &hit.word),
             Granularity::Line(anchor) => extend(anchor, &hit.line),
         })
+    }
+
+    pub fn lead(&self) -> Option<usize> {
+        self.drag.as_ref().map(|drag| drag.lead)
+    }
+
+    pub fn set_viewport(&mut self, viewport: Rect) {
+        if let Some(drag) = &mut self.drag {
+            if drag.viewport.is_some_and(|old| old != viewport) {
+                self.cancel();
+            } else {
+                drag.viewport = Some(viewport);
+            }
+        }
+    }
+
+    /// The actual pointer has left the visible text. Do not clamp it
+    /// into a different caret; continue from the previous lead by timer.
+    pub fn scroll_moved(
+        &mut self,
+        pos: Pos2,
+        rect: Rect,
+        offset: eframe::egui::Vec2,
+        maximum: eframe::egui::Vec2,
+        now: f64,
+    ) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        let raw = crate::ui::selection_scroll::overflow(pos, rect);
+        let mut distances = raw;
+        if matches!(drag.granularity, Granularity::Line(_)) {
+            distances[0] = 0;
+        }
+        for (axis, distance) in distances.iter_mut().enumerate() {
+            let sign = distance.signum();
+            if raw[axis].signum() != drag.timed[axis] {
+                drag.timed[axis] = 0;
+            }
+            // While already scrolling this axis, reaching the viewport
+            // limit can still leave real rows/columns ahead of the lead.
+            if drag.timer.direction(axis) != sign
+                && (sign < 0 && offset[axis] <= 0.
+                    || sign > 0 && offset[axis] >= maximum[axis] - 0.5)
+            {
+                *distance = 0;
+            }
+            if *distance != 0 {
+                drag.timed[axis] = distance.signum();
+            }
+        }
+        drag.timer.update(distances[0], distances[1], now);
+        let outside = drag.timed.iter().any(|&axis| axis != 0);
+        drag.moved |= outside;
+        outside
+    }
+
+    pub fn preserve_timed_release(&self, pos: Pos2, rect: Rect) -> bool {
+        let raw = crate::ui::selection_scroll::overflow(pos, rect);
+        self.drag.as_ref().is_some_and(|drag| {
+            drag.timed
+                .iter()
+                .zip(raw)
+                .any(|(&sign, d)| sign != 0 && sign == d.signum())
+        })
+    }
+
+    pub fn timer_active(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.timer.active())
+    }
+
+    pub fn timer_direction(&self, axis: usize) -> i32 {
+        self.drag
+            .as_ref()
+            .map_or(0, |drag| drag.timer.direction(axis))
+    }
+
+    pub fn stop_scroll_axis(&mut self, axis: usize) {
+        if let Some(drag) = &mut self.drag {
+            drag.timer.stop_axis(axis);
+        }
+    }
+
+    pub fn tick(&mut self, now: f64, allow_step: bool) -> crate::ui::selection_scroll::Step {
+        self.drag
+            .as_mut()
+            .map_or_else(Default::default, |drag| drag.timer.tick(now, allow_step))
     }
 
     pub fn release_needs_move(&self, at: Pos2, distance: f32) -> bool {
@@ -456,6 +568,35 @@ mod tests {
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
+
+    #[test]
+    fn captured_timer_preserves_lead_and_release_at_edge() {
+        let mut gesture = Gesture::default();
+        let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+        let start = pos2(100., 110.);
+        let outside = pos2(100., 370.);
+        gesture.press(&Hit::test_at(7), start, 1., (0.5, 6.), false, true);
+        gesture.set_viewport(rect);
+        assert!(gesture.scroll_moved(outside, rect, vec2(0., 0.), vec2(500., 2000.), 1.));
+        assert_eq!(gesture.lead(), Some(7));
+        assert_eq!(gesture.tick(1.05, true).y, 0);
+        assert_eq!(gesture.tick(1.101, true).y, 3);
+        assert!(gesture.preserve_timed_release(outside, rect));
+        gesture.stop_scroll_axis(1);
+        assert!(!gesture.timer_active());
+        assert!(gesture.preserve_timed_release(outside, rect));
+        assert!(gesture.release(outside, 1.2, 6.));
+        assert!(gesture.tick(2., true).repaint.is_none());
+
+        gesture.press(&Hit::test_at(7), start, 2., (0.5, 6.), false, true);
+        gesture.set_viewport(rect);
+        assert!(gesture.scroll_moved(outside, rect, vec2(0., 0.), vec2(500., 2000.), 2.));
+        assert!(!gesture.scroll_moved(start, rect, vec2(0., 0.), vec2(500., 2000.), 2.01));
+        assert!(!gesture.preserve_timed_release(start, rect));
+        assert!(gesture.tick(5., true).repaint.is_none());
+        gesture.set_viewport(rect.translate(vec2(1., 0.)));
+        assert!(!gesture.dragging());
+    }
 
     #[test]
     fn blank_tail_is_canonical_eof_even_without_final_newline_or_with_unicode() {
