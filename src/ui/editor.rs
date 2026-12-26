@@ -37,6 +37,7 @@ pub(super) mod links;
 mod markdown;
 mod nbt;
 mod nbt_edit;
+mod overlay_hit;
 mod selection;
 mod sticky;
 pub(super) mod surface;
@@ -605,6 +606,9 @@ impl Studio {
         );
         if let Some(surface) = &mut editor_surface {
             inspection::exclude_presses(ui.ctx(), owner, surface);
+            if let Some(bounds) = overlay_hit::Layer::Sticky.previous(ui.ctx(), owner) {
+                surface.exclude_control_presses(bounds);
+            }
         }
         let projection = editor_surface
             .as_mut()
@@ -1331,6 +1335,9 @@ impl Studio {
                 surface.auto_scroll(content);
             }
             content.set_clip_rect(original_clip);
+            if ui.is_enabled() {
+                overlay_hit::Layer::Sticky.remember(ui.ctx(), owner, sticky_layout.covered());
+            }
             // Нативный статус IDEA находится выше sticky. Учитываем
             // видимую hit-цель предыдущего кадра и фактическую новую
             // геометрию, определённую при разметке строки.

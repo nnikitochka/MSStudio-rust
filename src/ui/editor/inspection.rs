@@ -64,21 +64,9 @@ impl Indicator {
     }
 }
 
-#[derive(Clone, Copy)]
-struct HitArea {
-    owner: Id,
-    frame: u64,
-    bounds: Rect,
-}
-
-const HIT: &str = "active-editor-inspection-hit";
-
 /// Одна фактическая область для перекрывающихся поверхностей редактора.
-/// Смена вкладки/сессии не наследует hit-цель предыдущего файла.
 pub(super) fn control_bounds(ctx: &Context, owner: Id) -> Option<Rect> {
-    let hit = ctx.data(|data| data.get_temp::<HitArea>(Id::unique(HIT)))?;
-    (hit.owner == owner && ctx.cumulative_frame_nr().saturating_sub(hit.frame) <= 1)
-        .then_some(hit.bounds)
+    super::overlay_hit::Layer::Inspection.previous(ctx, owner)
 }
 
 pub(super) fn exclude_presses(ctx: &Context, owner: Id, surface: &mut Surface<'_>) {
@@ -203,8 +191,9 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) {
         let Some(status) = status else {
-            ui.ctx()
-                .data_mut(|data| data.remove::<HitArea>(Id::unique(HIT)));
+            if ui.is_enabled() {
+                super::overlay_hit::Layer::Inspection.remember(ui.ctx(), owner, None);
+            }
             return;
         };
         let current = !composing
@@ -217,22 +206,13 @@ impl Studio {
         let count = indicator.count();
         let geometry = geometry_for(ui, rect, indicator, caret);
         let Some(g) = geometry else {
-            ui.ctx()
-                .data_mut(|data| data.remove::<HitArea>(Id::unique(HIT)));
+            if ui.is_enabled() {
+                super::overlay_hit::Layer::Inspection.remember(ui.ctx(), owner, None);
+            }
             return;
         };
         if ui.is_enabled() {
-            let frame = ui.ctx().cumulative_frame_nr();
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(
-                    Id::unique(HIT),
-                    HitArea {
-                        owner,
-                        frame,
-                        bounds: g.bounds,
-                    },
-                )
-            });
+            super::overlay_hit::Layer::Inspection.remember(ui.ctx(), owner, Some(g.bounds));
         }
         if ui.rect_contains_pointer(g.bounds) {
             ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Default);
@@ -605,6 +585,24 @@ mod tests {
         assert!(Indicator::new(&status, true).navigable());
         status.errors = 0;
         assert_eq!(Indicator::new(&status, true), Indicator::Incomplete);
+    }
+
+    #[test]
+    fn reserved_track_changes_only_vertical_start_and_not_document_extent() {
+        let view = Rect::from_min_size(pos2(200., 80.), vec2(700., 500.));
+        let track = scrollbar_track(view, true).unwrap();
+        assert_eq!(track.left(), view.left());
+        assert_eq!(track.right(), view.right());
+        assert_eq!(track.bottom(), view.bottom());
+        assert_eq!(track.top(), view.top() + metrics::INSPECTION_HEIGHT);
+        assert!(scrollbar_track(view, false).is_none());
+        assert!(
+            scrollbar_track(
+                view.with_max_y(view.top() + metrics::INSPECTION_HEIGHT),
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -1115,6 +1115,13 @@ impl<'a> Surface<'a> {
     /// выделение продолжает работать от первой незакрытой строки.
     pub(super) fn sticky_occlusion(&mut self, covered: Rect) {
         self.sticky_bottom = Some(covered.bottom());
+        if self
+            .primary_paste
+            .as_ref()
+            .is_some_and(|paste| paste.contains_in(covered))
+        {
+            self.primary_paste = None;
+        }
         for hit in &mut self.pointer {
             if covered.contains(hit.pos) {
                 if hit.kind == PointerKind::Press {
