@@ -820,6 +820,25 @@ fn execute(
     }
 }
 
+/// Для доказанного двоичного/изобразительного формата не скрываем
+/// существующую текстовую страховочную копию. При недоступности всего
+/// хранилища сохраняем прежний безопасный read-only маршрут.
+fn protected_nontext(
+    project: &Project,
+    recovery: Result<&RecoveryRepository, ProjectError>,
+    source: &ProjectFileId,
+) -> Result<Option<RestoredFile>, ProjectError> {
+    if let Ok(store) = recovery
+        && let Some(draft) = store.recover(project, source, None)?
+    {
+        validate_large_recovery(&draft)?;
+        return Ok(Some(RestoredFile::Text(Box::new(
+            LoadedDocument::conflict(draft, source.relative_path()),
+        ))));
+    }
+    Ok(None)
+}
+
 /// Проверяем сигнатуру только у явно открытого файла или сохранённой вкладки.
 /// Черновик текста сохраняет приоритет, даже если исходник заменили картинкой.
 fn classify_file(
@@ -835,19 +854,40 @@ fn classify_file(
         return Ok(RestoredFile::DeferredRecovery);
     }
     if let Ok(Some(format)) = project.probe_image(source) {
-        if let Ok(store) = recovery {
-            // Если конкретный черновик нельзя прочитать, ошибка не должна
-            // незаметно уступить место картинке. В отсутствие всего хранилища
-            // всё ещё доступен безопасный просмотр изображения.
-            if let Some(draft) = store.recover(project, source, None)? {
-                validate_large_recovery(&draft)?;
-                return Ok(RestoredFile::Text(Box::new(LoadedDocument::conflict(
-                    draft,
-                    source.relative_path(),
-                ))));
-            }
+        if let Some(protected) = protected_nontext(project, recovery, source)? {
+            return Ok(protected);
         }
         return Ok(RestoredFile::Image(format));
+    }
+    if project.probe_nbt(source).unwrap_or(false) {
+        let explicit = msstudio::nbt::explicit_path(source.relative_path());
+        // Явное двоичное расширение проверяем на черновик до доступа к
+        // исходнику: его исчезновение не должно скрывать пользовательский текст.
+        if explicit && let Some(protected) = protected_nontext(project, recovery, source)? {
+            return Ok(protected);
+        }
+        let parsed = match project.read_nbt(source) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                // Между пробой заголовка и открытием обычный .dat мог
+                // исчезнуть. В первую очередь сохраняем защиту черновика.
+                if let Some(protected) = protected_nontext(project, recovery, source)? {
+                    return Ok(protected);
+                }
+                return Err(error);
+            }
+        };
+        // Невалидный .dat не превращается в NBT-вкладку только из-за
+        // расширения/похожего заголовка; прежний текстовый путь сохраняется.
+        if parsed.is_ok() || explicit {
+            if !explicit && let Some(protected) = protected_nontext(project, recovery, source)? {
+                return Ok(protected);
+            }
+            return Ok(RestoredFile::Nbt(match parsed {
+                Ok(document) => crate::workspace::NbtState::Ready(Arc::new(document)),
+                Err(error) => crate::workspace::NbtState::Failed(error),
+            }));
+        }
     }
     match read_document(project, recovery, source) {
         Ok(document) => Ok(RestoredFile::Text(Box::new(document))),
@@ -913,6 +953,7 @@ fn load_bound_file(
 ) -> Result<LoadedFile, ImagePreviewError> {
     match classify_file(project, recovery, source, false).map_err(ImagePreviewError::Project)? {
         RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
+        RestoredFile::Nbt(state) => Ok(LoadedFile::Nbt(state)),
         RestoredFile::DeferredRecovery => {
             Err(ImagePreviewError::Project(ProjectError::RecoveryConflict))
         }
@@ -5458,6 +5499,161 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("texture")).unwrap(), png);
         assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), jpeg);
+    }
+
+    #[test]
+    fn nbt_tabs_follow_real_open_route_and_release_inactive_snapshot() {
+        use crate::localization::Key;
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let raw = [10, 0, 0, 3, 0, 1, b'x', 0, 0, 0, 42, 0];
+        fs::write(root.join("level.dat"), raw).unwrap();
+        fs::write(root.join("notes.dat"), "\nordinary text\n").unwrap();
+        fs::write(root.join("broken.dat"), b"\x1f\x8b\x00\xff").unwrap();
+        fs::write(root.join("broken.nbt"), [10, 0, 0]).unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let file = |state: &Presentation, name: &str| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::File(id) if row.label.as_ref() == name => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let level = file(&state, "level.dat");
+        let notes = file(&state, "notes.dat");
+        let invalid = file(&state, "broken.dat");
+        let explicit = file(&state, "broken.nbt");
+        action(&mut state, &repo, Action::OpenFile(level));
+        let model = state.model();
+        assert!(model.status.nbt_view && model.status.caret.is_none());
+        assert!(!model.editor.tabs.iter().any(|tab| tab.dirty));
+        assert!(model.editor.document.is_none());
+        let document = model.editor.nbt.unwrap().data.unwrap();
+        assert_eq!(
+            document
+                .value(document.children(document.root()).next().unwrap())
+                .as_deref(),
+            Some("42")
+        );
+        let weak = Arc::downgrade(&document);
+        drop(document);
+        assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
+        action(&mut state, &repo, Action::OpenFile(notes));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "\nordinary text\n"
+        );
+        assert!(state.model().editor.nbt.is_none());
+        action(&mut state, &repo, Action::OpenFile(invalid));
+        assert!(state.model().editor.nbt.is_none());
+        assert!(
+            !state
+                .model()
+                .editor
+                .tabs
+                .iter()
+                .any(|tab| tab.id == invalid)
+        );
+        action(&mut state, &repo, Action::OpenFile(explicit));
+        let failed = state.model().editor.nbt.unwrap();
+        assert!(failed.data.is_none());
+        assert!(matches!(failed.notice, Key::NbtInvalid));
+        action(&mut state, &repo, Action::OpenFile(level));
+        let request = state.request_active_deferred();
+        complete(&mut state, &repo, request);
+        assert!(state.model().editor.nbt.unwrap().data.is_some());
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(state.session_snapshot(Default::default()));
+        complete(&mut restored, &repo, effect);
+        assert!(restored.model().editor.nbt.unwrap().data.is_some());
+        assert_eq!(restored.model().editor.tabs.len(), 3);
+        assert_eq!(fs::read(root.join("level.dat")).unwrap(), raw);
+        assert_eq!(
+            fs::read_to_string(root.join("notes.dat")).unwrap(),
+            "\nordinary text\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nbt_classification_preserves_durable_text_conflict() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&project_id, "root", &root).unwrap();
+        let source = ProjectFileId::new(project.roots()[0].id(), "notes.dat".into());
+        fs::write(root.join("notes.dat"), "original").unwrap();
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        recovery
+            .record_draft(&project, &source, "original", "unsaved text", None)
+            .unwrap();
+        let raw = [10, 0, 0, 0];
+        fs::write(root.join("notes.dat"), raw).unwrap();
+        let binding = repo.open(&project_id).unwrap().roots()[0].binding();
+        let result = load_file(Ok(repo), Ok(recovery), project_id, &source, &binding).unwrap();
+        let LoadedFile::Text(document) = result else {
+            panic!("lost the existing text draft")
+        };
+        assert_eq!(document.preview.text.as_ref(), "unsaved text");
+        assert_eq!(fs::read(root.join("notes.dat")).unwrap(), raw);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nbt_explicit_missing_source_keeps_durable_text_conflict() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&project_id, "root", &root).unwrap();
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        for name in ["missing.nbt", "missing.dat"] {
+            let source = ProjectFileId::new(project.roots()[0].id(), name.into());
+            fs::write(root.join(name), "original").unwrap();
+            recovery
+                .record_draft(&project, &source, "original", "unsaved text", None)
+                .unwrap();
+            fs::remove_file(root.join(name)).unwrap();
+            let binding = repo.open(&project_id).unwrap().roots()[0].binding();
+            let result = load_file(
+                Ok(repo.clone()),
+                Ok(RecoveryRepository::new(
+                    repo.storage_path().join("recovery-tests"),
+                )),
+                project_id,
+                &source,
+                &binding,
+            )
+            .unwrap();
+            let LoadedFile::Text(document) = result else {
+                panic!("lost the missing text draft")
+            };
+            assert_eq!(document.preview.text.as_ref(), "unsaved text");
+            assert!(!root.join(name).exists());
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -355,6 +355,7 @@ impl Workspace {
             let accepted = match read(&source) {
                 Ok(super::RestoredFile::Text(document)) => self.insert_loaded(id, *document),
                 Ok(super::RestoredFile::Image(format)) => self.insert_image_marker(id, format),
+                Ok(super::RestoredFile::Nbt(state)) => self.insert_nbt(id, state),
                 Ok(super::RestoredFile::LargeText(handle)) => {
                     self.insert_large_text(id, handle, None)
                 }

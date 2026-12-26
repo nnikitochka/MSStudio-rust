@@ -34,6 +34,7 @@ mod indent_guides;
 mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
+mod nbt;
 mod selection;
 pub(super) mod surface;
 mod syntax;
@@ -58,6 +59,11 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
         find::retain_log_viewer(ui.ctx(), model.log.as_ref().map(|log| log.id));
+        let nbt_model = model
+            .nbt
+            .as_ref()
+            .filter(|_| model.log.as_ref().is_none_or(|log| !log.active));
+        nbt::retain(ui.ctx(), nbt_model);
         find::retain_large_viewer(
             ui.ctx(),
             model
@@ -262,6 +268,11 @@ impl Studio {
         if let Some(image) = &model.image {
             header_divider(ui, header, self.palette);
             self.image_view(ui, body, image);
+            return None;
+        }
+        if let Some(nbt) = nbt_model {
+            header_divider(ui, header, self.palette);
+            self.nbt_view(ui, body, nbt, model.active, actions);
             return None;
         }
         if let Some(deferred) = &model.deferred {
@@ -1398,6 +1409,7 @@ mod tests {
             tabs: vec![],
             document: Some(document),
             image: None,
+            nbt: None,
             deferred: None,
             large_text: None,
             full_mode: None,
@@ -1519,6 +1531,7 @@ mod tests {
             tabs: vec![],
             document: None,
             image: None,
+            nbt: None,
             deferred: None,
             large_text: None,
             full_mode: None,

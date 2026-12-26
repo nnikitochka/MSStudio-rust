@@ -231,7 +231,7 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 palette.icon,
             );
         }
-        TreeItem::File(FileKind::Text | FileKind::Other) => {
+        TreeItem::File(FileKind::Text | FileKind::Nbt | FileKind::Other) => {
             line(
                 &[
                     (4., 1.5),
