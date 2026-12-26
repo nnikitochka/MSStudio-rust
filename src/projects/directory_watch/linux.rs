@@ -335,13 +335,13 @@ impl Watches {
             },
             (kind == WatchDirectory::Build).then(PathBuf::new),
         )?;
-        if kind == WatchDirectory::Build {
-            if let Err(error) = structure.descendants(&dir, Path::new(""), &mut 0, 0) {
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-                structure.incomplete(&error);
+        if kind == WatchDirectory::Build
+            && let Err(error) = structure.descendants(&dir, Path::new(""), &mut 0, 0)
+        {
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Err(error);
             }
+            structure.incomplete(&error);
         }
         if !structure.source.current() {
             return Err(io::ErrorKind::Interrupted.into());

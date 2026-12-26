@@ -226,10 +226,10 @@ fn persistent_async_failure_has_finite_recovery_budget() {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut last = true;
     while Instant::now() < deadline {
-        if rx.recv_timeout(Duration::from_millis(300)).is_ok() {
-            if let Some(event) = watcher.take() {
-                last = event.available;
-            }
+        if rx.recv_timeout(Duration::from_millis(300)).is_ok()
+            && let Some(event) = watcher.take()
+        {
+            last = event.available;
         }
     }
     assert!(!last);
