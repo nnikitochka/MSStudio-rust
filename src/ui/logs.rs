@@ -17,8 +17,8 @@ use crate::{
     theme::metrics,
 };
 
-mod selection;
-mod text;
+pub(super) mod selection;
+pub(super) mod text;
 
 fn duration_label(
     localization: &crate::localization::Localization,
@@ -651,6 +651,7 @@ impl Studio {
                 editor_active,
                 busy: model.busy,
                 seed: model.seed_query.as_deref(),
+                generation: None,
             },
             actions,
         );
@@ -672,6 +673,7 @@ impl Studio {
                 text: visible,
                 editor_active: page.editor_active,
                 seed: page.seed,
+                loaded_scope: false,
             },
             self.localization,
             self.palette,
@@ -763,6 +765,8 @@ pub(super) struct ReadOnlyPage<'a> {
     pub editor_active: bool,
     pub busy: bool,
     pub seed: Option<&'a str>,
+    /// A verified continuous large-file stream. Logs remain page-scoped.
+    pub generation: Option<u64>,
 }
 
 #[derive(Clone)]

@@ -76,7 +76,7 @@ fn format_style(palette: &Palette, style: Style) -> TextFormat {
 /// Both inputs consist of sorted, disjoint, real UTF-8 byte ranges.
 /// Shared Find's active/background fills override a stored background only
 /// where a match actually intersects; no change to copied text or other styles.
-pub(super) fn job(
+pub(in crate::ui) fn job(
     visible: &str,
     spans: &[Span],
     marks: &[Range<usize>],
