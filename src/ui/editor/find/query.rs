@@ -30,8 +30,11 @@ impl Matches {
         if query.is_empty() || query.chars().count() > QUERY_LIMIT || query.contains(['\n', '\r']) {
             return result;
         }
-        let ascii = (!options.case && query.is_ascii() && text.is_ascii())
-            .then(|| (text.to_ascii_lowercase(), query.to_ascii_lowercase()));
+        let ascii = (!options.case
+            && query.is_ascii()
+            && text.len() as u64 <= msstudio::projects::MAX_FILE_BYTES
+            && text.is_ascii())
+        .then(|| (text.to_ascii_lowercase(), query.to_ascii_lowercase()));
         let pattern = if options.case || ascii.is_some() {
             None
         } else {
@@ -112,7 +115,14 @@ impl Matches {
         if text.len() - removed + inserted > max_bytes {
             return None;
         }
-        let mut output = String::with_capacity(end - start - removed + inserted);
+        let output_size = end - start - removed + inserted;
+        if max_bytes as u64 > msstudio::projects::MAX_FILE_BYTES
+            && end - start + output_size
+                > msstudio::editor_engine::MAX_UNDO_BYTES.saturating_sub(128)
+        {
+            return None;
+        }
+        let mut output = String::with_capacity(output_size);
         let mut cursor = start;
         for range in ranges {
             output.push_str(&text[cursor..range.start]);
@@ -258,6 +268,24 @@ mod tests {
         eprintln!(
             "1 MiB ASCII, all candidates rejected: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn full_find_replaces_one_match_but_bounds_a_large_combined_undo() {
+        let text = format!("Needle{}needle", "x".repeat(3 * 1024 * 1024));
+        let found = Matches::collect(&text, "needle", Options::default());
+        assert_eq!(found.ranges.len(), 2);
+        let limit = 5 * 1024 * 1024;
+        assert!(
+            found
+                .replacement(&text, Some(0), false, "found", limit)
+                .is_some()
+        );
+        assert!(
+            found
+                .replacement(&text, Some(0), true, "found", limit)
+                .is_none()
         );
     }
 

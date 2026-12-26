@@ -408,6 +408,7 @@ pub(super) fn render(
         source: &doc.document.text,
         editor_active,
         editable: doc.editable,
+        edit_limit: doc.document.editor_limit(),
         replace_shortcut: true,
         buffer: doc.editor_buffer.is_some(),
         composing_document: super::surface::composition_active(ui.ctx(), widget),
@@ -422,6 +423,7 @@ struct FindTarget<'a> {
     source: &'a TextSource,
     editor_active: bool,
     editable: bool,
+    edit_limit: usize,
     replace_shortcut: bool,
     buffer: bool,
     composing_document: bool,
@@ -442,6 +444,7 @@ fn render_target<'a>(
         source,
         editor_active,
         editable,
+        edit_limit,
         replace_shortcut,
         buffer,
         composing_document,
@@ -641,7 +644,7 @@ fn render_target<'a>(
             state.current,
             all,
             before_input.as_deref().unwrap_or(&state.replacement),
-            MAX_EDIT_BYTES,
+            edit_limit,
         );
         rejected = edit.is_none() && state.current.is_some() && (!all || !snapshot.matches.limited);
         if edit
@@ -738,6 +741,7 @@ pub(in crate::ui) fn render_log(
         source: &source,
         editor_active,
         editable: false,
+        edit_limit: MAX_EDIT_BYTES,
         replace_shortcut: false,
         buffer: false,
         composing_document: false,

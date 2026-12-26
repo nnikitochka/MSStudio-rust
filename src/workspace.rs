@@ -210,6 +210,7 @@ impl TextSource {
 /// Синтаксические метаданные не владеют снимком текста.
 #[derive(Clone, Default)]
 struct PreviewMetadata {
+    full_edit_limit: Option<usize>,
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
@@ -500,6 +501,10 @@ impl PreviewText {
     pub(crate) fn pathological_editor_size(&self) -> bool {
         self.line_count() > MAX_EDITOR_LINES
             || self.metadata.max_line_columns > MAX_EDITOR_LINE_COLUMNS
+    }
+
+    pub(crate) fn editor_limit(&self) -> usize {
+        self.metadata.full_edit_limit.unwrap_or(MAX_EDIT_BYTES)
     }
 
     pub(crate) fn max_line_columns(&self) -> usize {

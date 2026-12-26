@@ -210,9 +210,13 @@ impl BufferState {
             None => EditorBuffer::new_read_only(text),
         }
         .ok()?;
+        let mut metadata = preview.metadata.clone();
+        if !buffer.is_read_only() && buffer.text_limit_bytes() > super::MAX_EDIT_BYTES {
+            metadata.full_edit_limit = Some(buffer.text_limit_bytes());
+        }
         Some(Self {
             buffer,
-            metadata: preview.metadata.clone(),
+            metadata,
             pairs: Pairs::default(),
             expansion: None,
             preferred_column: None,
@@ -1039,7 +1043,7 @@ impl Workspace {
                     } => editor.drop_selection(input.revision, source, target, copy, guard),
                     EditorInput::PublishSelection => {
                         let range = editor.buffer.selections().primary().range();
-                        if !range.is_empty() {
+                        if !range.is_empty() && range.len() <= super::MAX_EDIT_BYTES {
                             feedback.primary = Some(editor.buffer.text()[range].to_owned());
                         }
                         continue;

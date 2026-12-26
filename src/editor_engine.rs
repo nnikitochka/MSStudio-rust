@@ -28,6 +28,7 @@ use snapshot::Content;
 pub use snapshot::DocumentSnapshot;
 
 const MAX_TEXT_BYTES: usize = MAX_FILE_BYTES as usize;
+pub const MAX_UNDO_BYTES: usize = history::MAX_HISTORY_BYTES;
 const MAX_REPLACEMENTS: usize = 32_768;
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 
