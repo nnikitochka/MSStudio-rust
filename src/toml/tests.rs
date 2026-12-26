@@ -250,3 +250,74 @@ fn signed_and_exponential_values_include_sign_but_quoted_values_stay_strings() {
     assert_role(source, &analysis, "\"-1\"", String);
     assert_role(source, &analysis, "-17", Key);
 }
+
+#[test]
+fn distinguishes_confirmed_toml_error_reasons() {
+    use TomlDiagnosticReason::*;
+    for (source, reason) in [
+        ("\"ключ\" =\n", MissingValue),
+        ("x=", MissingValue),
+        ("x=  ", MissingValue),
+        ("x= # comment\n", MissingValue),
+        ("x=\t# comment\r\n", MissingValue),
+        ("x=\nother=1", MissingValue),
+        ("x={a=}", MissingValue),
+        ("x={a=, b=1}", MissingValue),
+        ("x={a= # comment\n }", MissingValue),
+        (
+            "x={a= # comment then spaces  \n # second comment  \n }",
+            MissingValue,
+        ),
+        ("a='foo=", ExpectedQuote),
+        ("x={a='foo=}", UnclosedInlineTable),
+        ("key\n", MissingAssignment),
+        ("=1\n", MissingKey),
+        ("a = [1,\n", UnclosedArray),
+        ("a = {b=1\n", UnclosedInlineTable),
+        ("[table\n", UnclosedTable),
+        ("[[table]\n", UnclosedArrayTable),
+        ("a = [\"x\" \"y\"]\n", MissingArrayComma),
+        ("a = {x=\"x\" y=\"y\"}\n", MissingPairComma),
+        ("a = [,1]\n", ExtraComma),
+        ("a = ==2\n", UnexpectedAssignment),
+        ("a = bareword\n", UnquotedString),
+        ("a = \"unclosed\n", ExpectedQuote),
+        ("a = \"\\q\"\n", InvalidEscape),
+        ("a = \"\\u12\"\n", UnicodeEscapeDigits),
+        ("a = \"\\uD800\"\n", InvalidUnicodeCodePoint),
+        ("a = tru\n", InvalidBoolean),
+        ("a = 2026-99-01\n", InvalidDateTime),
+        ("a = 9223372036854775808\n", NumberOverflow),
+        ("a = 01\n", LeadingZero),
+        ("a = 1__2\n", NumericSeparator),
+        ("a = -0xFF\n", SignedNonDecimal),
+        ("a = 1\na.b = 2\n", DottedKeyExtension),
+        ("#\u{1}\n", InvalidCommentCharacter),
+    ] {
+        let analysis = analyze(source);
+        assert_ranges(source, &analysis);
+        let parser_message = toml_edit::Document::parse(source)
+            .err()
+            .map(|error| error.message().to_owned());
+        assert_eq!(
+            analysis.diagnostics[0].kind,
+            TomlDiagnosticKind::Syntax,
+            "{source:?}: {parser_message:?}"
+        );
+        assert_eq!(
+            analysis.diagnostics[0].reason,
+            Some(DiagnosticReason::Toml(reason)),
+            "{source:?}: {parser_message:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_keys_and_resource_limits_keep_specific_kinds_without_extra_reason() {
+    let source = "key=1\nkey=2\n";
+    let result = analyze(source);
+    assert_eq!(result.diagnostics[0].kind, TomlDiagnosticKind::DuplicateKey);
+    assert!(result.diagnostics[0].reason.is_none());
+    assert!(global(TomlDiagnosticKind::ResourceLimit).reason.is_none());
+    assert!(global(TomlDiagnosticKind::Unavailable).reason.is_none());
+}

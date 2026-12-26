@@ -3,10 +3,10 @@
 use std::{ops::Range, time::Instant};
 
 use crate::folding::{FoldBuilder, FoldKind, FoldLabel};
-use crate::syntax::Structure;
+use crate::syntax::{DiagnosticReason, Structure};
 
 use super::{
-    HoconDiagnostic, HoconDiagnosticKind, HoconHighlightKind as H,
+    HoconDiagnostic, HoconDiagnosticKind, HoconDiagnosticReason as R, HoconHighlightKind as H,
     lexer::{Kind, Token},
 };
 
@@ -51,7 +51,7 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
     parser.record(start);
     parser.newlines();
     if parser.kind().is_some() {
-        return Err(parser.error());
+        return Err(parser.error(R::TrailingContent));
     }
     Ok(Parsed {
         ranges: parser.ranges,
@@ -130,6 +130,9 @@ impl Parser<'_> {
                 }
                 return Ok(());
             }
+            if braced && self.kind().is_none() {
+                return Err(self.error(R::UnclosedObject));
+            }
             let start = self.range().start;
             if self.include_keyword() {
                 self.include()?;
@@ -149,13 +152,19 @@ impl Parser<'_> {
                         if self.kind() == Some(Kind::Append) && self.arrays > 0 {
                             // += требует путь к предыдущему значению; элементы
                             // списка не имеют такого HOCON-пути в Lightbend.
-                            return Err(self.error());
+                            return Err(self.error(R::AppendInsideArray));
                         }
                         self.advance()?;
                         self.newlines();
                         self.value(depth, start)?;
                     }
-                    _ => return Err(self.error()),
+                    _ => {
+                        return Err(self.error(if self.kind().is_none() && braced {
+                            R::UnclosedObject
+                        } else {
+                            R::ExpectedAssignment
+                        }));
+                    }
                 }
             }
             self.record(start);
@@ -169,6 +178,9 @@ impl Parser<'_> {
         self.arrays += 1;
         self.newlines();
         while self.kind() != Some(Kind::CloseArray) {
+            if self.kind().is_none() {
+                return Err(self.error(R::UnclosedArray));
+            }
             self.value(depth, self.range().start)?;
             self.separate(Some(Kind::CloseArray))?;
         }
@@ -186,7 +198,15 @@ impl Parser<'_> {
             self.advance()?;
             self.newlines();
         } else if !newline && self.kind() != end {
-            return Err(self.error());
+            return Err(self.error(if self.kind().is_none() {
+                match end {
+                    Some(Kind::CloseObject) => R::UnclosedObject,
+                    Some(Kind::CloseArray) => R::UnclosedArray,
+                    _ => R::ExpectedSeparator,
+                }
+            } else {
+                R::ExpectedSeparator
+            }));
         }
         Ok(())
     }
@@ -227,7 +247,7 @@ impl Parser<'_> {
                 && old != ValueKind::Unknown
                 && kind != ValueKind::Unknown
             {
-                return Err(syntax(at));
+                return Err(syntax(at, R::IncompatibleConcatenation));
             }
             if quoted {
                 Structure::record(&mut self.ranges, at, true);
@@ -239,7 +259,7 @@ impl Parser<'_> {
             previous = Some(kind);
         }
         if previous.is_none() {
-            Err(self.error())
+            Err(self.error(R::ExpectedValue))
         } else {
             self.record(start);
             if compound && only_compounds {
@@ -268,7 +288,7 @@ impl Parser<'_> {
                     if c == '.' {
                         let at = token.start + offset;
                         if !segment {
-                            return Err(syntax(at..(at + 1)));
+                            return Err(syntax(at..(at + 1), R::EmptyPathSegment));
                         }
                         segment = false;
                         last_dot = Some(at..(at + 1));
@@ -281,7 +301,10 @@ impl Parser<'_> {
             self.advance()?;
         }
         if !segment {
-            return Err(last_dot.map_or_else(|| self.error(), syntax));
+            return Err(last_dot.map_or_else(
+                || self.error(R::ExpectedPath),
+                |range| syntax(range, R::EmptyPathSegment),
+            ));
         }
         self.record(start);
         Ok(())
@@ -298,13 +321,13 @@ impl Parser<'_> {
             if self.kind() != Some(Kind::CloseArray)
                 || self.current().is_some_and(|token| token.start != end)
             {
-                return Err(self.error());
+                return Err(self.error(R::InvalidSubstitutionSuffix));
             }
             self.mark(H::Substitution);
             self.advance()?;
         }
         if self.kind() != Some(Kind::CloseObject) {
-            return Err(self.error());
+            return Err(self.error(R::UnclosedSubstitution));
         }
         self.mark(H::Substitution);
         self.advance()
@@ -340,16 +363,16 @@ impl Parser<'_> {
         }
         let url = self.word_is("url");
         if !url && !self.word_is("file") && !self.word_is("classpath") {
-            return Err(self.error());
+            return Err(self.error(R::ExpectedIncludeResource));
         }
         self.open_include_call()?;
         let Some(argument) = self.current().filter(|token| token.kind == Kind::Quoted) else {
-            return Err(self.error());
+            return Err(self.error(R::ExpectedQuotedIncludeArgument));
         };
         // Не разбираем URL и не обращаемся к нему. Отмечаем лишь очевидное
         // отсутствие обязательной схемы у литерала без escape.
         if url && impossible_url(&self.source[argument.range()]) {
-            return Err(syntax(argument.range()));
+            return Err(syntax(argument.range(), R::InvalidIncludeUrl));
         }
         self.advance()?;
         self.close_include_call()
@@ -363,7 +386,7 @@ impl Parser<'_> {
         if self.kind() != Some(Kind::OpenParen)
             || self.current().is_some_and(|token| token.start != end)
         {
-            return Err(self.error());
+            return Err(self.error(R::ExpectedIncludeOpenParen));
         }
         self.mark(H::Punctuation);
         self.advance()?;
@@ -374,7 +397,7 @@ impl Parser<'_> {
     fn close_include_call(&mut self) -> Result {
         self.newlines();
         if self.kind() != Some(Kind::CloseParen) {
-            return Err(self.error());
+            return Err(self.error(R::ExpectedIncludeCloseParen));
         }
         self.mark(H::Punctuation);
         self.advance()
@@ -410,8 +433,8 @@ impl Parser<'_> {
             .map_or_else(|| self.source.len()..self.source.len(), Token::range)
     }
 
-    fn error(&self) -> Failure {
-        syntax(self.range())
+    fn error(&self, reason: R) -> Failure {
+        syntax(self.range(), reason)
     }
 
     fn advance(&mut self) -> Result {
@@ -449,9 +472,10 @@ fn impossible_url(quoted: &str) -> bool {
         || bytes.any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'-' | b'.'))
 }
 
-fn syntax(range: Range<usize>) -> Failure {
+fn syntax(range: Range<usize>, reason: R) -> Failure {
     Failure::Syntax(HoconDiagnostic {
         range,
         kind: HoconDiagnosticKind::Syntax,
+        reason: Some(DiagnosticReason::Hocon(reason)),
     })
 }

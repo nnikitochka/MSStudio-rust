@@ -213,3 +213,24 @@ fn dynamic_shell_command_and_quoted_batch_positional_expansion_keep_roles() {
     has(source, &result, "%~dp0", H::Variable);
     has(source, &result, "%~nx1", H::Variable);
 }
+
+#[test]
+fn batch_reasons_are_proven_and_unambiguous() {
+    use super::ScriptDiagnosticReason as R;
+    use crate::syntax::DiagnosticReason::Script;
+    for (text, reason) in [
+        ("echo hi |", R::BatchUnfinishedPipe),
+        ("if exist", R::BatchIncompleteIf),
+        ("if exist file (", R::BatchUnclosedIfGroup),
+    ] {
+        let analyzed = super::analyze(text, super::ScriptKind::Batch);
+        assert!(
+            analyzed
+                .diagnostics
+                .iter()
+                .any(|d| d.reason == Some(Script(reason))),
+            "{text}: {:?}",
+            analyzed.diagnostics
+        );
+    }
+}

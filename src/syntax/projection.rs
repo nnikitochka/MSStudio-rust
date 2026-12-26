@@ -296,6 +296,7 @@ impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
                 Some(Diagnostic {
                     range: change.unchanged(error.range.clone())?,
                     kind: error.kind,
+                    reason: error.reason,
                 })
             })
             .collect();
@@ -365,6 +366,7 @@ mod tests {
             diagnostics: vec![Diagnostic {
                 range: number..before.len(),
                 kind: 1,
+                reason: None,
             }],
             ..Analysis::default()
         };

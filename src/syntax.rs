@@ -144,11 +144,24 @@ pub struct Highlight<K> {
     pub kind: K,
 }
 
+/// Подтверждённая причина конкретного диагностического события. Не хранит
+/// строки входного текста или произвольные сообщения сторонних парсеров.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticReason {
+    Yaml(crate::yaml::YamlDiagnosticReason),
+    Toml(crate::toml::TomlDiagnosticReason),
+    Json(crate::json::JsonDiagnosticReason),
+    Properties(crate::properties::PropertiesDiagnosticReason),
+    Hocon(crate::hocon::HoconDiagnosticReason),
+    Script(crate::script::ScriptDiagnosticReason),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic<K> {
     /// Точка в конце текста может иметь нулевую длину.
     pub range: Range<usize>,
     pub kind: K,
+    pub reason: Option<DiagnosticReason>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -36,6 +36,34 @@ pub enum HoconDiagnosticKind {
     Unavailable,
 }
 
+/// Причины, которые непосредственно различают лексер/грамматика.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoconDiagnosticReason {
+    TrailingContent,
+    ExpectedAssignment,
+    AppendInsideArray,
+    ExpectedSeparator,
+    ExpectedValue,
+    UnclosedObject,
+    UnclosedArray,
+    IncompatibleConcatenation,
+    ExpectedPath,
+    EmptyPathSegment,
+    InvalidSubstitutionSuffix,
+    UnclosedSubstitution,
+    ExpectedIncludeResource,
+    ExpectedQuotedIncludeArgument,
+    InvalidIncludeUrl,
+    ExpectedIncludeOpenParen,
+    ExpectedIncludeCloseParen,
+    ForbiddenUnquotedCharacter,
+    PlusOutsideNumber,
+    UnterminatedString,
+    UnterminatedMultilineString,
+    ControlInString,
+    InvalidEscape,
+}
+
 /// Проверяет единственный снимок текста, не создавая дерево значений. Никаких
 /// операций с окружением, другими файлами или сетью, даже для include.
 pub fn analyze(source: &str) -> HoconAnalysis {
@@ -132,6 +160,7 @@ pub fn analyze(source: &str) -> HoconAnalysis {
                 HoconDiagnostic {
                     range: 0..0,
                     kind: HoconDiagnosticKind::Unavailable,
+                    reason: None,
                 },
             );
         }
@@ -152,6 +181,7 @@ fn limited() -> HoconAnalysis {
         diagnostics: vec![HoconDiagnostic {
             range: 0..0,
             kind: HoconDiagnosticKind::ResourceLimit,
+            reason: None,
         }],
         ..HoconAnalysis::default()
     }

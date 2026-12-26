@@ -9,13 +9,14 @@ use std::time::Instant;
 
 use super::PropertiesHighlightKind::{self as Kind, *};
 use super::{
-    PropertiesAnalysis, PropertiesDiagnostic, PropertiesDiagnosticKind, PropertiesHighlight,
+    PropertiesAnalysis, PropertiesDiagnostic, PropertiesDiagnosticKind, PropertiesDiagnosticReason,
+    PropertiesHighlight,
 };
 use crate::folding::{
     FoldBuilder,
     regions::{CommentSyntax, CustomRegions},
 };
-use crate::syntax::MAX_HIGHLIGHTS;
+use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
     let mut scanner = Scanner::default();
@@ -249,7 +250,10 @@ impl Scanner {
                 // разрезать supplementary символ даже в ошибочном токене.
                 let remaining = remaining.saturating_sub(ch.len_utf16() as u8);
                 if remaining == 0 {
-                    self.unicode_escape(range, valid)?;
+                    self.unicode_escape(
+                        range,
+                        (!valid).then_some(PropertiesDiagnosticReason::NonHexDigit),
+                    )?;
                 } else {
                     self.escape = PendingEscape::Unicode {
                         range,
@@ -267,20 +271,32 @@ impl Scanner {
             PendingEscape::None => Ok(()),
             PendingEscape::Slash(range) => self.span(range, Escape),
             // Токен закончился раньше обязательных четырёх цифр, включая пустой \\u.
-            PendingEscape::Unicode { range, .. } => self.unicode_escape(range, false),
+            PendingEscape::Unicode { range, valid, .. } => self.unicode_escape(
+                range,
+                Some(if valid {
+                    PropertiesDiagnosticReason::IncompleteUnicodeEscape
+                } else {
+                    PropertiesDiagnosticReason::NonHexDigit
+                }),
+            ),
         }
     }
 
-    fn unicode_escape(&mut self, range: Range<usize>, valid: bool) -> Result<(), ResourceLimit> {
-        if valid {
+    fn unicode_escape(
+        &mut self,
+        range: Range<usize>,
+        reason: Option<PropertiesDiagnosticReason>,
+    ) -> Result<(), ResourceLimit> {
+        let Some(reason) = reason else {
             return self.span(range, Escape);
-        }
+        };
         // Как и Java Reader, сообщаем первую синтаксическую ошибку. Остальные
         // ошибочные escape-токены видны в подсветке, не перегружая UI диагностикой.
         if self.result.diagnostics.is_empty() {
             self.result.diagnostics.push(PropertiesDiagnostic {
                 range: range.clone(),
                 kind: PropertiesDiagnosticKind::InvalidUnicodeEscape,
+                reason: Some(DiagnosticReason::Properties(reason)),
             });
         }
         self.span(range, InvalidEscape)

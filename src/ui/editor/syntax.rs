@@ -313,6 +313,7 @@ impl Studio {
         &self,
         format: SyntaxFormat,
         kind: SyntaxDiagnosticKind,
+        reason: Option<msstudio::DiagnosticReason>,
         line: usize,
         column: usize,
     ) -> String {
@@ -329,7 +330,8 @@ impl Studio {
             .replace("{column}", &column.to_string())
             .replace(
                 "{message}",
-                self.localization.text(diagnostic_error_key(format, kind)),
+                self.localization
+                    .text(diagnostic_error_key(format, kind, reason)),
             )
     }
 
@@ -392,7 +394,13 @@ impl Studio {
                 ui.set_max_width(360.);
                 for diagnostic in diagnostics() {
                     let (line, column) = document.line_column(diagnostic.range.start);
-                    ui.label(self.syntax_error_location(format, diagnostic.kind, line, column));
+                    ui.label(self.syntax_error_location(
+                        format,
+                        diagnostic.kind,
+                        diagnostic.reason,
+                        line,
+                        column,
+                    ));
                 }
             });
         }
@@ -444,7 +452,13 @@ impl Studio {
             }
             for diagnostic in errors_on_line(document, index) {
                 let (line, column) = document.line_column(diagnostic.range.start);
-                ui.label(self.syntax_error_location(format, diagnostic.kind, line, column));
+                ui.label(self.syntax_error_location(
+                    format,
+                    diagnostic.kind,
+                    diagnostic.reason,
+                    line,
+                    column,
+                ));
             }
         });
         true

@@ -240,6 +240,7 @@ fn bounded_source_and_span_budgets() {
             vec![PropertiesDiagnostic {
                 range: 0..0,
                 kind: PropertiesDiagnosticKind::ResourceLimit,
+                reason: None,
             }]
         );
     }
@@ -306,4 +307,38 @@ fn plain_numeric_values_include_the_full_sign_and_never_partially_color_text() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn unicode_reason_distinguishes_missing_digits_and_invalid_characters() {
+    use crate::syntax::DiagnosticReason;
+    use PropertiesDiagnosticReason::*;
+    for (source, reason) in [
+        ("key=\\u", IncompleteUnicodeEscape),
+        ("key=\\u12\n", IncompleteUnicodeEscape),
+        ("key=\\u12\\\r\n  3", IncompleteUnicodeEscape),
+        ("key=\\u12G7", NonHexDigit),
+        ("key=\\u1Z", NonHexDigit),
+        ("key=\\u12\\\r\n  G🚀", NonHexDigit),
+        ("key=\\u🚀", NonHexDigit),
+        ("key=\\u2\nother=\\uZZZZ", IncompleteUnicodeEscape),
+    ] {
+        let result = analyze(source);
+        assert_ranges(source, &result);
+        assert_eq!(result.diagnostics.len(), 1, "{source:?}");
+        assert_eq!(
+            result.diagnostics[0].kind,
+            PropertiesDiagnosticKind::InvalidUnicodeEscape
+        );
+        assert_eq!(
+            result.diagnostics[0].reason,
+            Some(DiagnosticReason::Properties(reason)),
+            "{source:?}"
+        );
+    }
+    assert!(
+        analyze("# \\u1Z\nkey=\\u12\\\r\n  34\\q\\uD800")
+            .diagnostics
+            .is_empty()
+    );
 }

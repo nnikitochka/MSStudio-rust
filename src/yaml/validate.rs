@@ -6,7 +6,8 @@ use std::time::Instant;
 use saphyr::{Yaml, YamlLoader};
 use saphyr_parser::{Event, Marker, Parser, ScanError, SpannedEventReceiver};
 
-use super::{YamlDiagnostic, YamlDiagnosticKind};
+use super::{YamlDiagnostic, YamlDiagnosticKind, YamlDiagnosticReason};
+use crate::syntax::DiagnosticReason;
 
 const MAX_EVENTS: usize = 65_536;
 const MAX_DEPTH: usize = 64;
@@ -20,6 +21,7 @@ pub(super) fn validate(source: &str, deadline: Instant) -> Option<YamlDiagnostic
         return Some(YamlDiagnostic {
             range: offset..offset + 1,
             kind: YamlDiagnosticKind::Syntax,
+            reason: Some(DiagnosticReason::Yaml(YamlDiagnosticReason::NullCharacter)),
         });
     }
 
@@ -73,7 +75,12 @@ fn scan_diagnostic(source: &str, error: &ScanError) -> YamlDiagnostic {
         }
         _ => YamlDiagnosticKind::Syntax,
     };
-    diagnostic(source, *error.marker(), kind)
+    let mut diagnostic = diagnostic(source, *error.marker(), kind);
+    if kind == YamlDiagnosticKind::Syntax {
+        diagnostic.reason =
+            YamlDiagnosticReason::from_scan_info(error.info()).map(DiagnosticReason::Yaml);
+    }
+    diagnostic
 }
 
 fn diagnostic(source: &str, marker: Marker, kind: YamlDiagnosticKind) -> YamlDiagnostic {
@@ -86,6 +93,7 @@ fn diagnostic(source: &str, marker: Marker, kind: YamlDiagnosticKind) -> YamlDia
     YamlDiagnostic {
         range: offset..end,
         kind,
+        reason: None,
     }
 }
 

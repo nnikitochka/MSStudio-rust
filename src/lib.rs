@@ -16,6 +16,7 @@ pub mod properties;
 pub mod script;
 pub mod session;
 mod syntax;
+pub use syntax::DiagnosticReason;
 pub mod terminal;
 pub mod text_colors;
 pub mod toml;

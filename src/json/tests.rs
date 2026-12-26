@@ -286,3 +286,65 @@ fn negative_and_exponential_tokens_include_sign_but_strings_are_not_numbers() {
     assert!(spans.contains(&("\"-17\"", Key)));
     assert!(spans.contains(&("\"-1\"", String)));
 }
+
+#[test]
+fn parser_reason_distinguishes_grammar_tokens_and_eof() {
+    use JsonDiagnosticReason::*;
+    for (source, reason) in [
+        (r#"{"ключ" 1}"#, ExpectedColon),
+        ("[1 2]", ExpectedArraySeparator),
+        (r#"{"a":1 "b":2}"#, ExpectedObjectSeparator),
+        (r#"{"a":}"#, ExpectedValue),
+        ("trux", ExpectedLiteral),
+        ("{bare:1}", KeyMustBeString),
+        ("[1", IncompleteArray),
+        (r#"{"a":1"#, IncompleteObject),
+        ("\"unterminated", IncompleteString),
+        ("", IncompleteValue),
+        ("[1, \r\n]", TrailingComma),
+        (r#"{"a":1, }"#, TrailingComma),
+        ("true false", TrailingCharacters),
+        ("-01", InvalidNumber),
+        (r#""\q""#, InvalidEscape),
+        (r#""\u12""#, InvalidUnicodeEscape),
+        (r#""\uZZZZ""#, InvalidUnicodeEscape),
+        ("\"literal\nnewline\"", UnescapedControl),
+        ("[/* comment */1]", CommentNotAllowed),
+        ("{'single':1}", SingleQuotedString),
+    ] {
+        let analysis = analyze(source);
+        assert_ranges(source, &analysis);
+        assert_eq!(
+            analysis.diagnostics.len(),
+            1,
+            "{source:?}: {:?}",
+            analysis.diagnostics
+        );
+        assert_eq!(
+            analysis.diagnostics[0].reason,
+            Some(DiagnosticReason::Json(reason)),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn precise_json_reasons_do_not_override_the_actual_first_error() {
+    use JsonDiagnosticReason::*;
+    for (source, reason) in [
+        (r#"{"a":,"b":1}"#, ExpectedValue),
+        (r#"{"a" "// not comment"}"#, ExpectedColon),
+        (r#"{"a":1 "b":"\q"}"#, ExpectedObjectSeparator),
+        (r#"[1, "\q"]"#, InvalidEscape),
+    ] {
+        let analysis = analyze(source);
+        assert_ranges(source, &analysis);
+        assert_eq!(
+            analysis.diagnostics[0].reason,
+            Some(DiagnosticReason::Json(reason)),
+            "{source:?}"
+        );
+    }
+    assert_valid(r#"{"a":"//not a comment", "b":"'quote'", "c":"\\q"}"#);
+    assert!(limited().diagnostics[0].reason.is_none());
+}

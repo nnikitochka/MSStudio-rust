@@ -29,6 +29,12 @@ pub enum PropertiesDiagnosticKind {
     ResourceLimit,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropertiesDiagnosticReason {
+    IncompleteUnicodeEscape,
+    NonHexDigit,
+}
+
 /// Анализирует именно снимок UTF-8 текста. Вызывать в файловом worker.
 /// Не декодирует значения и не изменяет исходные байты.
 pub fn analyze(source: &str) -> PropertiesAnalysis {
@@ -42,6 +48,7 @@ pub fn analyze(source: &str) -> PropertiesAnalysis {
         diagnostics: vec![PropertiesDiagnostic {
             range: 0..0,
             kind: PropertiesDiagnosticKind::ResourceLimit,
+            reason: None,
         }],
         ..PropertiesAnalysis::default()
     }

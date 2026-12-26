@@ -3,6 +3,7 @@
 
 mod build_live;
 pub(crate) mod diagnostic;
+mod diagnostic_reason;
 mod editing;
 #[cfg(test)]
 mod folding_tests;

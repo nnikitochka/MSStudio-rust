@@ -2,9 +2,12 @@
 
 use std::{ops::Range, time::Instant};
 
-use crate::syntax::MAX_HIGHLIGHTS;
+use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 
-use super::{HoconDiagnostic, HoconDiagnosticKind as D, HoconHighlight, HoconHighlightKind as H};
+use super::{
+    HoconDiagnostic, HoconDiagnosticKind as D, HoconDiagnosticReason as R, HoconHighlight,
+    HoconHighlightKind as H,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Kind {
@@ -115,7 +118,11 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<Lexical, ()> {
                 (Kind::Substitution, Some(H::Substitution))
             }
             c if reserved(c) => {
-                lexer.fail(start..lexer.position, D::Syntax);
+                lexer.fail(
+                    start..lexer.position,
+                    D::Syntax,
+                    R::ForbiddenUnquotedCharacter,
+                );
                 (Kind::Invalid, None)
             }
             c if !after_paren && (c == '-' || c.is_ascii_digit()) => {
@@ -201,7 +208,11 @@ impl Lexer<'_> {
             H::Number
         } else {
             if let Some(plus) = value.find('+') {
-                self.fail((start + plus)..(start + plus + 1), D::Syntax);
+                self.fail(
+                    (start + plus)..(start + plus + 1),
+                    D::Syntax,
+                    R::PlusOutsideNumber,
+                );
             }
             H::String
         }
@@ -218,7 +229,11 @@ impl Lexer<'_> {
                 }
             } else {
                 self.position = self.source.len();
-                self.fail(start..self.position, D::Syntax);
+                self.fail(
+                    start..self.position,
+                    D::Syntax,
+                    R::UnterminatedMultilineString,
+                );
             }
             return Ok(());
         }
@@ -235,7 +250,7 @@ impl Lexer<'_> {
                     self.escape(at)?;
                 }
                 '\u{0}'..='\u{1f}' => {
-                    self.fail(at..(at + c.len_utf8()), D::Syntax);
+                    self.fail(at..(at + c.len_utf8()), D::Syntax, R::ControlInString);
                     // Сохраняем следующую строку доступной для подсветки.
                     if matches!(c, '\r' | '\n') {
                         return Ok(());
@@ -247,7 +262,7 @@ impl Lexer<'_> {
                 }
             }
         }
-        self.fail(start..self.position, D::Syntax);
+        self.fail(start..self.position, D::Syntax, R::UnterminatedString);
         Ok(())
     }
 
@@ -276,7 +291,7 @@ impl Lexer<'_> {
             _ => false,
         };
         if !valid {
-            self.fail(start..self.position, D::InvalidEscape);
+            self.fail(start..self.position, D::InvalidEscape, R::InvalidEscape);
         }
         self.span(
             start..self.position,
@@ -292,9 +307,13 @@ impl Lexer<'_> {
         Ok(())
     }
 
-    fn fail(&mut self, range: Range<usize>, kind: D) {
+    fn fail(&mut self, range: Range<usize>, kind: D, reason: R) {
         if self.output.error.is_none() {
-            self.output.error = Some(HoconDiagnostic { range, kind });
+            self.output.error = Some(HoconDiagnostic {
+                range,
+                kind,
+                reason: Some(DiagnosticReason::Hocon(reason)),
+            });
         }
     }
 }

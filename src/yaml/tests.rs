@@ -314,3 +314,70 @@ fn signed_numbers_are_full_tokens_but_keys_and_quoted_values_are_not_numbers() {
         assert!(matches(source, &analysis, Plain, text), "{text}");
     }
 }
+
+#[test]
+fn isolated_dash_in_mapping_value_reports_exact_marker_and_context() {
+    use crate::syntax::DiagnosticReason;
+    let reason = Some(DiagnosticReason::Yaml(
+        YamlDiagnosticReason::BlockSequenceEntryNotAllowed,
+    ));
+    for source in [
+        "chunks:\n  fixed-chunk-inhabited-time: -",
+        "chunks:\n  fixed-chunk-inhabited-time: -\n  another: 1\n",
+        "описание: 🚀\r\nchunks:\r\n  fixed-chunk-inhabited-time: -\r\n",
+    ] {
+        let analysis = analyze(source);
+        assert_ranges(source, &analysis);
+        assert_eq!(analysis.diagnostics.len(), 1, "{source:?}");
+        let diagnostic = &analysis.diagnostics[0];
+        let dash = source.find(": -").unwrap() + 2;
+        assert_eq!(diagnostic.kind, YamlDiagnosticKind::Syntax);
+        assert_eq!(diagnostic.reason, reason);
+        assert_eq!(diagnostic.range, dash..dash + 1);
+    }
+    // YAML не требует числового значения именно для этого ключа.
+    // Кавычки и корректный отступ означают другие допустимые значения.
+    for source in [
+        "chunks:\n  fixed-chunk-inhabited-time: -1\n",
+        "chunks:\n  fixed-chunk-inhabited-time: '-'\n",
+        "chunks:\n  fixed-chunk-inhabited-time:\n    -\n",
+    ] {
+        assert!(analyze(source).diagnostics.is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn yaml_reasons_distinguish_real_saphyr_failures_and_manual_guard() {
+    use crate::syntax::DiagnosticReason;
+    use YamlDiagnosticReason::*;
+    for (source, reason) in [
+        ("key: [1, 2", FlowSequenceSeparator),
+        ("key: {a: 1, b: 2", FlowMappingSeparator),
+        ("ключ: @here", ReservedCharacter),
+        ("x: \"bad\\q\"", UnknownEscape),
+        ("x: \"unclosed", UnterminatedQuotedScalar),
+        ("x: |\n\tbad\n", TabNotAllowed),
+        ("a: 1\nbad key\nb: 2\n", ExpectedKeyColon),
+        ("a:\n  b: 1\n c: 2\n", ExpectedMappingKey),
+        ("x: a: b\n", MappingValueNotAllowed),
+        ("value: \0", NullCharacter),
+    ] {
+        let analysis = analyze(source);
+        assert_ranges(source, &analysis);
+        assert_eq!(analysis.diagnostics.len(), 1, "{source:?}");
+        assert_eq!(analysis.diagnostics[0].kind, YamlDiagnosticKind::Syntax);
+        assert_eq!(
+            analysis.diagnostics[0].reason,
+            Some(DiagnosticReason::Yaml(reason)),
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        YamlDiagnosticReason::from_scan_info("unrecognized upstream error"),
+        None
+    );
+    assert_eq!(
+        YamlDiagnosticReason::from_scan_info("unexpected character: \x60x'"),
+        None
+    );
+}

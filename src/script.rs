@@ -47,6 +47,25 @@ pub enum ScriptDiagnosticKind {
     Unavailable,
 }
 
+/// Синтаксические ожидания грамматики Bash и доказанные формы ошибки BAT.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptDiagnosticReason {
+    MissingFi,
+    MissingDone,
+    MissingEsac,
+    MissingThen,
+    MissingDo,
+    MissingCloseParen,
+    MissingCloseBracket,
+    MissingCloseBrace,
+    MissingQuote,
+    MissingElement,
+    UnexpectedBashSyntax,
+    BatchUnclosedIfGroup,
+    BatchUnfinishedPipe,
+    BatchIncompleteIf,
+}
+
 pub type ScriptAnalysis = Analysis<ScriptHighlightKind, ScriptDiagnosticKind>;
 
 static SHELL: OnceLock<Option<Grammar>> = OnceLock::new();
@@ -59,7 +78,11 @@ pub fn analyze(original: &str, kind: ScriptKind) -> ScriptAnalysis {
             HighlightError::Unavailable => ScriptDiagnosticKind::Unavailable,
         };
         ScriptAnalysis {
-            diagnostics: vec![Diagnostic { range: 0..0, kind }],
+            diagnostics: vec![Diagnostic {
+                range: 0..0,
+                kind,
+                reason: None,
+            }],
             ..ScriptAnalysis::default()
         }
     })

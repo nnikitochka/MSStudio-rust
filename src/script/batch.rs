@@ -7,7 +7,7 @@ use tree_sitter::Node;
 use crate::syntax::HighlightError;
 
 use super::{
-    ScriptDiagnosticKind,
+    ScriptDiagnosticKind, ScriptDiagnosticReason as R,
     ScriptHighlightKind::{Escape, Keyword, Variable},
     inspection::{Spans, first_character, highlight},
 };
@@ -15,13 +15,13 @@ use super::{
 pub(super) fn diagnostic(
     source: &str,
     range: Range<usize>,
-) -> (ScriptDiagnosticKind, Range<usize>) {
+) -> (ScriptDiagnosticKind, Range<usize>, Option<R>) {
     use ScriptDiagnosticKind::{Syntax, Uncertain};
     // Не объявляем любой ERROR ошибкой cmd.exe: подстановка может изменить
     // синтаксис, а грамматика покрывает не все допустимые формы. Красная
     // диагностика только для узкого, доказуемого поднабора у конца файла.
     let Some(prefix) = source.get(..range.start) else {
-        return (Uncertain, 0..0);
+        return (Uncertain, 0..0, None);
     };
     let start = prefix.rfind('\n').map_or(0, |at| at + 1);
     let tail = source[start..].trim_end();
@@ -58,17 +58,17 @@ pub(super) fn diagnostic(
             && tail.ends_with('|');
         if group_open {
             let at = start + tail.lines().next().unwrap_or("").trim_end().len() - 1;
-            return (Syntax, at..at + 1);
+            return (Syntax, at..at + 1, Some(R::BatchUnclosedIfGroup));
         }
         let end = start + tail.len();
         if unfinished_pipe {
-            return (Syntax, end - 1..end);
+            return (Syntax, end - 1..end, Some(R::BatchUnfinishedPipe));
         }
         if incomplete_if {
-            return (Syntax, end..end);
+            return (Syntax, end..end, Some(R::BatchIncompleteIf));
         }
     }
-    (Uncertain, first_character(source, range))
+    (Uncertain, first_character(source, range), None)
 }
 
 pub(super) fn inspect(node: Node<'_>, text: &str, spans: &mut Spans) -> Result<(), HighlightError> {

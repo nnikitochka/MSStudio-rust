@@ -1,5 +1,6 @@
 //! Анализ исходного JSON: подсветка IntelliJ и строгая проверка RFC 8259.
 
+mod diagnostic;
 mod highlight;
 mod lexical;
 
@@ -9,8 +10,11 @@ use std::time::Instant;
 use serde::de::IgnoredAny;
 
 use crate::syntax::{
-    Analysis, Diagnostic, Highlight, HighlightError, MAX_SOURCE_BYTES, PHASE_BUDGET,
+    Analysis, Diagnostic, DiagnosticReason, Highlight, HighlightError, MAX_SOURCE_BYTES,
+    PHASE_BUDGET,
 };
+
+pub use diagnostic::JsonDiagnosticReason;
 
 pub type JsonAnalysis = Analysis<JsonHighlightKind, JsonDiagnosticKind>;
 pub type JsonHighlight = Highlight<JsonHighlightKind>;
@@ -69,18 +73,25 @@ pub fn analyze(source: &str) -> JsonAnalysis {
     let mut result = JsonAnalysis::default();
     if let Err(error) = parsed {
         let mut range = error_range(body, &error);
-        let kind = if let Some(span) = lexical.iter().find(|span| {
+        let (kind, reason) = if let Some(span) = lexical.iter().find(|span| {
             span.kind == JsonHighlightKind::InvalidEscape
                 && relates_to_error(body, &span.range, range.start)
         }) {
             range = span.range.clone();
-            JsonDiagnosticKind::InvalidEscape
+            (
+                JsonDiagnosticKind::InvalidEscape,
+                Some(diagnostic::escape_reason(&body[range.clone()])),
+            )
         } else {
-            JsonDiagnosticKind::Syntax
+            (
+                JsonDiagnosticKind::Syntax,
+                diagnostic::reason(body, range.start, &error, &lexical),
+            )
         };
         result.diagnostics.push(JsonDiagnostic {
             range: (range.start + offset)..(range.end + offset),
             kind,
+            reason: reason.map(DiagnosticReason::Json),
         });
     }
     match highlight::highlight(body, &lexical, Instant::now() + PHASE_BUDGET) {
@@ -127,7 +138,11 @@ fn limited() -> JsonAnalysis {
 }
 
 fn global(kind: JsonDiagnosticKind) -> JsonDiagnostic {
-    JsonDiagnostic { range: 0..0, kind }
+    JsonDiagnostic {
+        range: 0..0,
+        kind,
+        reason: None,
+    }
 }
 
 /// В serde_json строка и байтовая колонка начинаются с 1. При EOF нужен

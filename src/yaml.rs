@@ -1,7 +1,10 @@
 //! Анализ текста YAML без доступа к файлам, UI и хранилищу проекта.
 
 mod highlight;
+mod reason;
 mod validate;
+
+pub use reason::YamlDiagnosticReason;
 
 use std::time::Instant;
 
@@ -90,7 +93,11 @@ pub fn analyze(source: &str) -> YamlAnalysis {
 }
 
 fn global_diagnostic(kind: YamlDiagnosticKind) -> YamlDiagnostic {
-    YamlDiagnostic { range: 0..0, kind }
+    YamlDiagnostic {
+        range: 0..0,
+        kind,
+        reason: None,
+    }
 }
 
 #[cfg(test)]

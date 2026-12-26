@@ -157,6 +157,9 @@ fn malformed_escape_precise_and_no_false_unicode_ranges() {
             HoconDiagnostic {
                 range: start..start + needle.len(),
                 kind: HoconDiagnosticKind::InvalidEscape,
+                reason: Some(crate::syntax::DiagnosticReason::Hocon(
+                    super::HoconDiagnosticReason::InvalidEscape
+                )),
             }
         );
         assert_role(
@@ -222,6 +225,7 @@ fn resource_limits_are_not_syntax_errors() {
             vec![HoconDiagnostic {
                 range: 0..0,
                 kind: HoconDiagnosticKind::ResourceLimit,
+                reason: None,
             }]
         );
     }
@@ -289,4 +293,27 @@ fn assert_ranges(source: &str, analyzed: &HoconAnalysis) {
             .windows(2)
             .all(|pair| pair[0].range.start <= pair[1].range.start)
     );
+}
+
+#[test]
+fn precise_parser_branch_reasons() {
+    use super::HoconDiagnosticReason as R;
+    use crate::syntax::DiagnosticReason::Hocon;
+    for (source, reason) in [
+        ("a = ", R::ExpectedValue),
+        ("a b", R::ExpectedAssignment),
+        ("a { b = 1", R::UnclosedObject),
+        ("a = [1", R::UnclosedArray),
+        ("a..b = 1", R::EmptyPathSegment),
+        ("a = \"unclosed", R::UnterminatedString),
+        ("a = \"bad\\q\"", R::InvalidEscape),
+        ("include file(noquote)", R::ExpectedQuotedIncludeArgument),
+    ] {
+        let analyzed = analyze(source);
+        let first = analyzed
+            .diagnostics
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert_eq!(first.reason, Some(Hocon(reason)), "{source}");
+    }
 }

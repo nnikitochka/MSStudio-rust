@@ -1,5 +1,6 @@
 //! Анализ TOML: подсветка исходного текста и независимая строгая проверка.
 
+mod diagnostic;
 mod highlight;
 mod lexical;
 
@@ -7,8 +8,11 @@ use std::ops::Range;
 use std::time::Instant;
 
 use crate::syntax::{
-    Analysis, Diagnostic, Highlight, HighlightError, MAX_SOURCE_BYTES, PHASE_BUDGET,
+    Analysis, Diagnostic, DiagnosticReason, Highlight, HighlightError, MAX_SOURCE_BYTES,
+    PHASE_BUDGET,
 };
+
+pub use diagnostic::TomlDiagnosticReason;
 
 pub type TomlAnalysis = Analysis<TomlHighlightKind, TomlDiagnosticKind>;
 pub type TomlHighlight = Highlight<TomlHighlightKind>;
@@ -83,9 +87,17 @@ pub fn analyze(source: &str) -> TomlAnalysis {
             } else {
                 TomlDiagnosticKind::Syntax
             };
+            let span = error.span();
+            let reason = if kind == TomlDiagnosticKind::Syntax {
+                diagnostic::reason(message, source, span.as_ref(), &lexical)
+                    .map(DiagnosticReason::Toml)
+            } else {
+                None
+            };
             result.diagnostics.push(TomlDiagnostic {
-                range: byte_range(source, error.span().unwrap_or(0..0)),
+                range: byte_range(source, span.unwrap_or(0..0)),
                 kind,
+                reason,
             });
         }
     }
@@ -124,7 +136,11 @@ pub fn analyze(source: &str) -> TomlAnalysis {
 }
 
 fn global(kind: TomlDiagnosticKind) -> TomlDiagnostic {
-    TomlDiagnostic { range: 0..0, kind }
+    TomlDiagnostic {
+        range: 0..0,
+        kind,
+        reason: None,
+    }
 }
 
 /// Парсер даёт байтовые позиции. Не разрезаем Unicode-символ, даже если

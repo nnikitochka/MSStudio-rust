@@ -344,6 +344,7 @@ impl PreviewText {
                     let (line, column) = self.line_column(diagnostic.range.start);
                     SyntaxErrorPosition {
                         kind: diagnostic.kind,
+                        reason: diagnostic.reason,
                         line,
                         column,
                     }

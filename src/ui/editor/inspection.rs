@@ -428,6 +428,7 @@ impl Studio {
             ui.label(self.syntax_error_location(
                 status.format,
                 first.kind,
+                first.reason,
                 first.line,
                 first.column,
             ));

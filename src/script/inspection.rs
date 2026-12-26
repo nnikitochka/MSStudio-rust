@@ -2,9 +2,14 @@ use std::{ops::Range, time::Instant};
 
 use tree_sitter::Node;
 
-use crate::syntax::{Diagnostic, Highlight, HighlightError, MAX_HIGHLIGHTS, Structure};
+use crate::syntax::{
+    Diagnostic, DiagnosticReason, Highlight, HighlightError, MAX_HIGHLIGHTS, Structure,
+};
 
-use super::{ScriptDiagnosticKind, ScriptHighlightKind, ScriptKind, batch, shell, source::Source};
+use super::{
+    ScriptDiagnosticKind, ScriptDiagnosticReason as R, ScriptHighlightKind, ScriptKind, batch,
+    shell, source::Source,
+};
 
 const MAX_TREE_NODES: usize = 65_536;
 const MAX_DIAGNOSTICS: usize = 64;
@@ -48,16 +53,18 @@ pub(super) fn inspect(
         if (node.is_missing() || node.is_error()) && range.start >= enclosing_error_end {
             enclosing_error_end = range.end;
             if diagnostics.len() < MAX_DIAGNOSTICS {
-                let (kind, range) = match kind {
+                let (kind, range, reason) = match kind {
                     ScriptKind::Shell => (
                         ScriptDiagnosticKind::Syntax,
                         first_character(text, range.clone()),
+                        Some(shell_reason(node)),
                     ),
                     ScriptKind::Batch => batch::diagnostic(text, range.clone()),
                 };
                 diagnostics.push(Diagnostic {
                     range: source.original_range(range),
                     kind,
+                    reason: reason.map(DiagnosticReason::Script),
                 });
             } else if diagnostics.len() == MAX_DIAGNOSTICS {
                 // Частичный список не должен выглядеть точным счётчиком
@@ -65,6 +72,7 @@ pub(super) fn inspect(
                 diagnostics.push(Diagnostic {
                     range: 0..0,
                     kind: ScriptDiagnosticKind::ResourceLimit,
+                    reason: None,
                 });
             }
         }
@@ -108,6 +116,26 @@ pub(super) fn inspect(
         }
     }
     Err(HighlightError::ResourceLimit)
+}
+
+fn shell_reason(node: Node<'_>) -> R {
+    if !node.is_missing() {
+        return R::UnexpectedBashSyntax;
+    }
+    // is_missing — конкретное ожидание grammar, не угадываем тип
+    // произвольного ERROR и не выполняем сценарий.
+    match node.kind() {
+        "fi" => R::MissingFi,
+        "done" => R::MissingDone,
+        "esac" => R::MissingEsac,
+        "then" => R::MissingThen,
+        "do" => R::MissingDo,
+        ")" => R::MissingCloseParen,
+        "]" => R::MissingCloseBracket,
+        "}" => R::MissingCloseBrace,
+        "'" | "\"" => R::MissingQuote,
+        _ => R::MissingElement,
+    }
 }
 
 pub(super) fn first_character(source: &str, range: Range<usize>) -> Range<usize> {

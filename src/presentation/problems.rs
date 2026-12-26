@@ -84,13 +84,21 @@ impl Presentation {
                         // В списке нужен номер строки, без лишнего подсчёта
                         // UTF-8 столбца длинной строки на каждом кадре.
                         rows.push(ProblemRow {
-                            message: diagnostic_error_key(format, diagnostic.kind),
+                            message: diagnostic_error_key(
+                                format,
+                                diagnostic.kind,
+                                diagnostic.reason,
+                            ),
                             line: document.line_index(byte) + 1,
                             action: Action::NavigateDiagnosticAt(id, generation, revision, byte),
                         });
                     } else if notice.is_none() {
                         // Лимит/неполный анализ не являются ошибкой в файле.
-                        notice = Some(diagnostic_error_key(format, diagnostic.kind));
+                        notice = Some(diagnostic_error_key(
+                            format,
+                            diagnostic.kind,
+                            diagnostic.reason,
+                        ));
                     }
                 }
                 if rows.is_empty() && notice.is_none() {
@@ -119,7 +127,15 @@ impl Presentation {
     }
 }
 
-pub(crate) fn diagnostic_error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
+pub(crate) fn diagnostic_error_key(
+    format: SyntaxFormat,
+    kind: SyntaxDiagnosticKind,
+    reason: Option<msstudio::DiagnosticReason>,
+) -> Key {
+    if let Some(reason) = reason {
+        return super::diagnostic_reason::reason_key(reason);
+    }
+
     use SyntaxDiagnosticKind::*;
     match (format, kind) {
         (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
@@ -176,6 +192,35 @@ mod tests {
         workspace::LoadedDocument,
     };
     use std::{path::Path, time::Instant};
+
+    #[test]
+    fn yaml_lone_dash_reason_reaches_problems_and_exact_position() {
+        let mut state = Presentation::default();
+        let file = FileId::ServerProperties;
+        let source = "chunks:\n  auto-save-interval: default\n  delay-chunk-unloads-by: 10s\n  entity-per-chunk-save-limit:\n    arrow: -1\n    ender_pearl: -1\n    experience_orb: -1\n    fireball: -1\n    small_fireball: -1\n    snowball: -1\n  fixed-chunk-inhabited-time: -";
+        assert!(state.workspace.insert_loaded(
+            file,
+            LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.yml"))
+        ));
+        let document = state.workspace.document(file).unwrap();
+        let diagnostic = document
+            .analysis()
+            .unwrap()
+            .diagnostics()
+            .find(|diagnostic| diagnostic.kind.is_error())
+            .unwrap();
+        assert_eq!(diagnostic.range, &(source.len() - 1..source.len()));
+        assert_eq!(
+            diagnostic.reason,
+            Some(msstudio::DiagnosticReason::Yaml(
+                msstudio::yaml::YamlDiagnosticReason::BlockSequenceEntryNotAllowed
+            ))
+        );
+        let problem = state.problems_model(Some(file)).file.unwrap();
+        assert_eq!(problem.rows.len(), 1);
+        assert_eq!(problem.rows[0].line, 11);
+        assert!(problem.rows[0].message == Key::YamlReasonBlockSequenceEntryNotAllowed);
+    }
 
     #[test]
     fn current_file_row_targets_exact_error_and_rejects_reloaded_generation() {
