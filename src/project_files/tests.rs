@@ -353,3 +353,32 @@ fn preserves_non_utf8_names_without_lossy_conversion() {
         NodeKind::File(FileKind::Yaml)
     ));
 }
+
+#[test]
+fn root_build_cache_is_hidden_with_the_platform_case_rules() {
+    for (name, hidden) in [(".msstudio", true), (".MSSTUDIO", cfg!(windows))] {
+        let fixture = TestDir::new();
+        fixture.dir(name);
+        fixture.file(&format!("{name}/artifacts.json"));
+        fixture.dir(".msstudio-neighbor");
+        fixture.file(".msstudio-neighbor/user.yml");
+        let tree = ProjectTree::scan(fixture.path()).unwrap();
+        assert_eq!(
+            tree.entries().iter().any(|entry| entry.name() == name),
+            !hidden
+        );
+        assert!(
+            tree.entries()
+                .iter()
+                .any(|entry| entry.name() == ".msstudio-neighbor")
+        );
+
+        let files =
+            registered_directory_files(fixture.path(), Some(OsStr::new(name)), 10, 10, |_| true);
+        if hidden {
+            assert_eq!(files.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        } else {
+            assert_eq!(files.unwrap(), [PathBuf::from("artifacts.json")]);
+        }
+    }
+}

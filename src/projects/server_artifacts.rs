@@ -1,5 +1,6 @@
 //! Локальная инспекция сборки и переносимый кэш, независимо от UI.
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
@@ -29,6 +30,15 @@ mod cache_io;
 mod tests;
 
 pub(crate) const CACHE_DIR: &str = ".msstudio";
+
+pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(CACHE_DIR)
+    } else {
+        name == CACHE_DIR
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CACHE_FILE: &str = "artifacts.json";
 const FORMAT_VERSION: u32 = 2;

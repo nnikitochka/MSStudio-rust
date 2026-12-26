@@ -7,7 +7,7 @@ use std::{
 
 use crate::project_files::safe_open;
 
-use super::{BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ServerRootId};
+use super::{Project, ProjectError, ProjectFileId, ServerRootId, is_build_cache_name};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "import/unix.rs"]
@@ -98,15 +98,15 @@ fn import_names<'a>(
     target: Option<&Path>,
     sources: &'a [PathBuf],
 ) -> Result<Vec<&'a OsStr>, ProjectError> {
-    #[cfg(windows)]
     if target.is_some_and(|path| {
-        path.components()
-            .any(|c| super::file_entry::cache_component(c.as_os_str()))
-    }) {
-        return Err(ProjectError::ImportTargetInvalid);
-    }
-    if target.is_some_and(|path| {
-        !safe_open::valid_relative_path(path) || path.starts_with(BUILD_CACHE_DIR)
+        if !safe_open::valid_relative_path(path) {
+            return true;
+        }
+        let mut names = path.iter();
+        #[cfg(windows)]
+        return names.any(is_build_cache_name);
+        #[cfg(not(windows))]
+        names.next().is_some_and(is_build_cache_name)
     }) {
         return Err(ProjectError::ImportTargetInvalid);
     }
@@ -118,12 +118,8 @@ fn import_names<'a>(
     for path in sources {
         let name = path
             .file_name()
-            .filter(|name| path.is_absolute() && *name != BUILD_CACHE_DIR)
+            .filter(|name| path.is_absolute() && !is_build_cache_name(name))
             .ok_or(ProjectError::ImportSourceInvalid)?;
-        #[cfg(windows)]
-        if super::file_entry::cache_component(name) {
-            return Err(ProjectError::ImportSourceInvalid);
-        }
         let stat = fs::symlink_metadata(path).map_err(|_| ProjectError::ImportSourceInvalid)?;
         if safe_open::is_indirect(&stat) || !stat.is_file() || !paths.insert(path) {
             return Err(ProjectError::ImportSourceInvalid);

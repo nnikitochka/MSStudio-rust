@@ -66,8 +66,8 @@ pub use run_settings::{
     MEMORY_STEP_MB, MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings, discover_java,
     validate_local_java,
 };
-pub(crate) use server_artifacts::CACHE_DIR as BUILD_CACHE_DIR;
 pub use server_artifacts::{BuildArtifacts, PluginJar};
+pub(crate) use server_artifacts::{CACHE_DIR as BUILD_CACHE_DIR, is_build_cache_name};
 pub use server_core::{CoreDetection, CoreEvidence, ServerCore, ServerCoreKind};
 pub use server_launch::ServerLaunch;
 pub use server_plugins::{

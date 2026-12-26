@@ -283,7 +283,7 @@ impl<'a> FileMovement<'a> {
             .any(|file| {
                 root.join(file.relative_path())
                     .components()
-                    .any(|c| super::file_entry::cache_component(c.as_os_str()))
+                    .any(|c| super::is_build_cache_name(c.as_os_str()))
             })
         {
             return Err(ProjectError::MoveInvalid);

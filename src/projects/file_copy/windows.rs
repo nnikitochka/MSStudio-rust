@@ -5,7 +5,7 @@ use crate::project_files::safe_open::{
     windows::{FileOptions, PinnedDir},
 };
 use crate::projects::{
-    BUILD_CACHE_DIR, MAX_DELETE_ALIAS_CANDIDATES,
+    MAX_DELETE_ALIAS_CANDIDATES,
     file_entry::{
         PhysicalFile,
         platform::{
@@ -15,6 +15,7 @@ use crate::projects::{
         same_name,
     },
     import::platform::StagedFile,
+    is_build_cache_name,
 };
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -83,7 +84,7 @@ fn source_root<'a>(project: &'a Project, request: &CopyRequest) -> Result<&'a Pa
     if root
         .join(request.source.relative_path())
         .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(BUILD_CACHE_DIR))
+        .any(|c| is_build_cache_name(c.as_os_str()))
     {
         return Err(ProjectError::CopyInvalid);
     }
@@ -171,7 +172,7 @@ pub(super) fn paste(
         || target_root
             .join(folder)
             .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(BUILD_CACHE_DIR))
+            .any(|c| is_build_cache_name(c.as_os_str()))
     {
         return Err(ProjectError::CopyInvalid);
     }

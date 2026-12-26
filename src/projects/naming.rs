@@ -294,14 +294,14 @@ fn validate<'a>(project: &'a Project, request: &NameRequest) -> Result<&'a Path,
         || root
             .join(parent)
             .components()
-            .any(|c| super::file_entry::cache_component(c.as_os_str()))
+            .any(|c| super::is_build_cache_name(c.as_os_str()))
         || request.intent.source().is_some_and(|source| {
             source.root_id() != request.binding.id()
                 || !valid_relative_path(source.relative_path())
                 || source
                     .relative_path()
                     .components()
-                    .any(|c| super::file_entry::cache_component(c.as_os_str()))
+                    .any(|c| super::is_build_cache_name(c.as_os_str()))
         })
     {
         return Err(ProjectError::NameInvalid);

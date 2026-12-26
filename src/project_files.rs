@@ -9,7 +9,7 @@ pub(crate) mod safe_open;
 #[cfg(test)]
 mod tests;
 
-use crate::projects::BUILD_CACHE_DIR;
+use crate::projects::is_build_cache_name;
 
 use directory::{Directory, EntryKind};
 
@@ -42,7 +42,10 @@ pub(crate) fn registered_directory_files(
         None => root_dir,
         Some(name) => {
             let path = Path::new(name);
-            if !safe_open::valid_relative_path(path) || path.components().count() != 1 {
+            if !safe_open::valid_relative_path(path)
+                || path.components().count() != 1
+                || is_build_cache_name(name)
+            {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput));
             }
             match root_dir.open_child(name) {
@@ -56,7 +59,7 @@ pub(crate) fn registered_directory_files(
     let mut visited = 0;
     while let Some(entry) = directory.next_entry() {
         let entry = entry?;
-        if child.is_none() && entry.name == BUILD_CACHE_DIR {
+        if child.is_none() && is_build_cache_name(&entry.name) {
             continue;
         }
         if visited == max_entries {
@@ -358,7 +361,7 @@ impl Scan {
             };
             if depth == 0
                 && entry.as_ref().is_ok_and(|entry| {
-                    matches!(entry.kind, EntryKind::Directory) && entry.name == BUILD_CACHE_DIR
+                    matches!(entry.kind, EntryKind::Directory) && is_build_cache_name(&entry.name)
                 })
             {
                 continue;

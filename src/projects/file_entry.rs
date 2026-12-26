@@ -75,14 +75,3 @@ pub(super) fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
         a == b
     }
 }
-
-pub(super) fn cache_component(name: &std::ffi::OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        name.eq_ignore_ascii_case(super::BUILD_CACHE_DIR)
-    }
-    #[cfg(not(windows))]
-    {
-        name == super::BUILD_CACHE_DIR
-    }
-}

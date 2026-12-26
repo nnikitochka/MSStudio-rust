@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    BUILD_CACHE_DIR, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
-    RecoveryRepository, RootBinding, TrashRepository, file_entry::FileStamp,
+    Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
+    RootBinding, TrashRepository, file_entry::FileStamp,
 };
 
 pub const MAX_DELETE_ALIAS_CANDIDATES: usize = 4096;
@@ -161,9 +161,7 @@ impl<'a> FileDeletion<'a> {
         if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
             return Err(ProjectError::DeleteAliasLimit);
         }
-        if request.binding.id() != request.source.root_id()
-            || request.source.relative_path().starts_with(BUILD_CACHE_DIR)
-        {
+        if request.binding.id() != request.source.root_id() {
             return Err(ProjectError::DeleteInvalidFile);
         }
         project.check_catalog_snapshot(&request.expected)?;
@@ -172,7 +170,7 @@ impl<'a> FileDeletion<'a> {
         if root
             .join(request.source.relative_path())
             .components()
-            .any(|c| super::file_entry::cache_component(c.as_os_str()))
+            .any(|c| super::is_build_cache_name(c.as_os_str()))
         {
             return Err(ProjectError::DeleteInvalidFile);
         }

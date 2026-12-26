@@ -386,3 +386,22 @@ fn search_worker_rejects_scope_after_another_instance_relinks_or_removes() {
         Err(ProjectError::RootBindingChanged)
     ));
 }
+
+#[test]
+fn content_scope_excludes_the_reserved_root_cache_even_in_explicit_sources() {
+    let mut fixture = Fixture::new();
+    fixture.add_root("game");
+    let root = fixture.project.roots()[0].id();
+    let sources = [
+        ".msstudio/artifacts.json",
+        ".MSSTUDIO/artifacts.json",
+        ".msstudio-neighbor/config.yml",
+        "plugins/.msstudio/config.yml",
+    ]
+    .map(|path| ProjectFileId::new(root, path.into()));
+    let scope = SearchScope::from_sources(fixture.project.clone(), &sources, 0);
+    assert!(!scope.files.contains(&sources[0]));
+    assert_eq!(scope.files.contains(&sources[1]), !cfg!(windows));
+    assert!(scope.files.contains(&sources[2]));
+    assert!(scope.files.contains(&sources[3]));
+}
