@@ -882,7 +882,7 @@ impl WorkbenchModel {
                         editable: state.workspace.can_edit(id) && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
                         nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
-                            generation: edit.generation,
+                            generation: edit.choice_generation(),
                             analysis: edit.analysis.clone(),
                             saving: edit.saving,
                             notice: edit.notice,

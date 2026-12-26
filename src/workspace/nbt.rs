@@ -79,6 +79,10 @@ pub(crate) struct NbtEditSession {
 }
 
 impl NbtEditSession {
+    pub(crate) fn choice_generation(&self) -> u64 {
+        self.serial
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.dirty || self.saving
     }
@@ -275,7 +279,7 @@ impl Workspace {
             return false;
         }
         let Some(edit) = self.nbt_edit_mut(file).filter(|edit| {
-            edit.generation == generation
+            edit.choice_generation() == generation
                 && edit.editor.buffer.revision() == revision
                 && !edit.saving
         }) else {

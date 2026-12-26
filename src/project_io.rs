@@ -5725,16 +5725,10 @@ mod tests {
             .iter()
             .position(|option| option.kind == TagKind::Byte)
             .unwrap() as u16;
-        assert_eq!(
-            state.dispatch(Action::ChooseNbtType(
-                level,
-                edit.generation,
-                revision,
-                byte,
-                choice
-            )),
-            Effect::Changed
-        );
+        let choose = Action::ChooseNbtType(level, edit.generation, revision, byte, choice);
+        assert_eq!(state.dispatch(choose), Effect::Changed);
+        settle(&mut state);
+        assert_eq!(state.dispatch(choose), Effect::None);
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         settle(&mut state);
         assert!(!state.nbt_pending_exit(&[level]));
