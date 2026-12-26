@@ -780,9 +780,13 @@ struct PageGalley {
     galley: std::sync::Arc<egui::Galley>,
 }
 
+pub(super) fn clear_log_galley(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
+}
+
 pub(super) fn clear_viewer_cache(ctx: &egui::Context) {
     selection::clear(ctx);
-    ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
+    clear_log_galley(ctx);
 }
 
 fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
