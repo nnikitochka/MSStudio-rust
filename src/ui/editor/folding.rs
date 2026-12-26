@@ -28,7 +28,7 @@ pub(super) fn projection(active: &EditorDocument) -> Option<&Arc<FoldProjection>
         .filter(|projection| projection.effective_regions().next().is_some())
 }
 
-fn snapshot(active: &EditorDocument) -> Option<&DocumentSnapshot> {
+pub(super) fn snapshot(active: &EditorDocument) -> Option<&DocumentSnapshot> {
     match &active.document.text {
         TextSource::Buffer(snapshot) => Some(snapshot),
         _ => None,
@@ -67,7 +67,7 @@ fn plural(language: Localization, count: u32, keys: [Key; 3]) -> &'static str {
     )
 }
 
-fn label(language: Localization, label: &FoldLabel) -> String {
+pub(super) fn label(language: Localization, label: &FoldLabel) -> String {
     match label {
         FoldLabel::Fixed(text) => (*text).to_owned(),
         FoldLabel::Text(text) => text.to_string(),
@@ -435,9 +435,25 @@ pub(super) fn layout(
                         (range, PartKind::Source { markdown: None })
                     }
                 } else {
-                    let raw =
-                        document_layout(doc, &doc.text[range.clone()], range.start, palette, false);
-                    append_fragment(&mut job, &raw, 0..raw.text.len());
+                    let physical = doc.line_index(range.start);
+                    if let Some((_, spans)) = doc.markdown().and_then(|md| md.line(physical)) {
+                        let base = doc.line_range(physical);
+                        let raw = markdown::source_job(&doc.text[base.clone()], spans, palette);
+                        append_fragment(
+                            &mut job,
+                            &raw,
+                            range.start - base.start..range.end - base.start,
+                        );
+                    } else {
+                        let raw = document_layout(
+                            doc,
+                            &doc.text[range.clone()],
+                            range.start,
+                            palette,
+                            false,
+                        );
+                        append_fragment(&mut job, &raw, 0..raw.text.len());
+                    }
                     (range, PartKind::Source { markdown: None })
                 }
             }

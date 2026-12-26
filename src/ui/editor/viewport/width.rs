@@ -118,9 +118,25 @@ pub(in crate::ui::editor) fn measure_folded(
             collapsed.next();
             folded = true;
         }
-        if folded {
-            width = width.max(actual(row));
-        } else if let Some(columns) = mono.then(|| fixed_columns(doc.line(physical))).flatten() {
+        let columns = mono
+            .then(|| {
+                if !folded {
+                    return fixed_columns(doc.line(physical));
+                }
+                use msstudio::folding::RowPart;
+                let projected = projection.row(super::super::folding::snapshot(active)?, row)?;
+                projected.parts().try_fold(0usize, |sum, part| {
+                    let columns = match part {
+                        RowPart::Source(range) => fixed_columns(&doc.text[range]),
+                        RowPart::Placeholder(region) => {
+                            fixed_columns(&super::super::folding::label(language, &region.label))
+                        }
+                    }?;
+                    Some(sum + columns)
+                })
+            })
+            .flatten();
+        if let Some(columns) = columns {
             if longest.is_none_or(|(previous, _)| columns > previous) {
                 longest = Some((columns, row));
             }
