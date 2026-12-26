@@ -6,7 +6,7 @@ use unicode_segmentation::GraphemeCursor;
 use crate::{presentation::EditorDocument, theme::EditorPalette};
 
 use super::{
-    super::{markdown, viewport::VisualLine},
+    super::{folding, markdown},
     pointer::Hit,
 };
 
@@ -27,13 +27,19 @@ pub(super) fn target(
     if lead > doc.text.len() || !doc.text.is_char_boundary(lead) {
         return None;
     }
-    let layout = |index| {
-        live.map_or_else(
-            || VisualLine::layout(ui.painter(), doc, index, None, palette, false),
-            |view| view.layout(ui.painter(), doc, index, palette),
+    let layout = |row| {
+        folding::layout(
+            ui.painter(),
+            active,
+            row,
+            None,
+            live,
+            palette,
+            crate::localization::Localization::russian(),
         )
     };
-    let mut index = doc.line_index(lead);
+    let mut index = folding::visual(active, doc.line_index(lead));
+    let rows = folding::row_count(active);
     let source_index = index;
     let mut visual = layout(index);
     let caret = visual.local_rect(lead)?;
@@ -64,7 +70,7 @@ pub(super) fn target(
                 };
                 index = previous;
             } else {
-                if index + 1 == doc.line_count() {
+                if index + 1 == rows {
                     return Some(Hit::eof(doc));
                 }
                 index += 1;
@@ -81,7 +87,7 @@ pub(super) fn target(
         if target < 0 {
             return Some(Hit::boundary(doc, 0, false));
         }
-        if target >= doc.line_count() as i64 {
+        if target >= rows as i64 {
             return Some(Hit::eof(doc));
         }
         index = target as usize;
@@ -104,12 +110,20 @@ pub(super) fn target(
         .get(sub)
         .map_or(visual.galley.size().y * 0.5, |r| r.rect().center().y);
     let point = origin + vec2(x - visual.layout_inset(), y);
-    let hit = Hit::from_visual(doc, &visual, origin, row, point, index, false);
+    let hit = Hit::from_visual(
+        doc,
+        &visual,
+        origin,
+        row,
+        point,
+        folding::physical(active, index),
+        false,
+    );
     if hit.byte == lead && index == source_index && (delta[0] != 0 || delta[1] != 0) {
         // A wide grapheme or concealed/soft-wrap boundary may map a
         // one-column step back to the same insertion byte. Never split it,
         // and never get stuck if a genuine neighbouring glyph exists.
-        let line = doc.line_range(index);
+        let line = doc.line_range(doc.line_index(lead));
         let source = &doc.text[line.clone()];
         let at = lead.saturating_sub(line.start).min(source.len());
         let mut cursor = GraphemeCursor::new(at, source.len(), true);
@@ -122,7 +136,20 @@ pub(super) fn target(
         .ok()
         .flatten();
         if let Some(next) = next {
-            return Some(Hit::timed_at(doc, line.start + next));
+            let byte = line.start + next;
+            let byte = folding::projection(active)
+                .and_then(|p| p.hidden_at(byte))
+                .map_or(byte, |r| {
+                    if direction < 0 {
+                        r.range().start
+                    } else {
+                        r.range().end
+                    }
+                });
+            return Some(Hit::timed_at(doc, byte));
+        }
+        if let Some(byte) = folding::adjacent_boundary(active, lead, direction) {
+            return Some(Hit::timed_at(doc, byte));
         }
     }
     Some(hit)

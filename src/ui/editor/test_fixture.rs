@@ -17,6 +17,7 @@ pub(super) fn editor(source: &str, path: &str, editable: bool) -> (Workspace, Ed
         LoadedDocument::new(source.into(), Ok(None), Path::new(path))
     ));
     let doc = EditorDocument {
+        folding: None,
         epoch: workspace.epoch(),
         id,
         generation: workspace.edit_generation(id),

@@ -78,8 +78,10 @@ impl Hit {
         index: usize,
         gutter: bool,
     ) -> Self {
-        let line = whole_line(document, index);
         if gutter {
+            let line = whole_line(document, index);
+            let last = visual.last_source_row(index);
+            let line = line.start..whole_line(document, last).end;
             return Self {
                 byte: line.start,
                 word: line.start..line.start,
@@ -88,13 +90,19 @@ impl Hit {
             };
         }
         let raw_byte = visual.hit(position, origin).0;
+        let index = if visual.fold_map().is_some() {
+            document.line_index(raw_byte)
+        } else {
+            index
+        };
+        let line = whole_line(document, index);
         let logical = document.line_range(index);
         let fragment = visual.range();
         let byte = nearest_grapheme(document, visual, origin, position, index, raw_byte);
         let symbol =
             if !row.contains(position) || position.y >= row.bottom() || position.x < origin.x {
                 None
-            } else if visual.is_markdown() {
+            } else if visual.is_mapped() {
                 visual.glyph_byte(position, origin)
             } else if position.x < origin.x + visual.galley.size().x {
                 // Реальная ячейка под мышью, а не только ближайшая вставочная
@@ -115,7 +123,9 @@ impl Hit {
             } else {
                 None
             };
-        let word = symbol.map_or(byte..byte, |at| token_at(document, at, logical));
+        let word = symbol.map_or(byte..byte, |at| {
+            token_at(document, at, document.line_range(document.line_index(at)))
+        });
         Self {
             byte,
             word,

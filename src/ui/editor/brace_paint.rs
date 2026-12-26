@@ -169,6 +169,7 @@ mod tests {
                 .nth(caret.1.saturating_sub(1))
                 .map_or(line.len(), |(byte, _)| byte);
         EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(1),
             generation: 1,
@@ -208,6 +209,7 @@ mod tests {
             let mut actions = Vec::new();
             if preview {
                 let raw = EditorDocument {
+                    folding: None,
                     epoch: doc.epoch,
                     id: doc.id,
                     generation: doc.generation,

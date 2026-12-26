@@ -276,6 +276,7 @@ struct RcDoc;
 impl RcDoc {
     fn replace(doc: &mut EditorDocument, id: FileId, text: &str) -> EditorDocument {
         let mut new = EditorDocument {
+            folding: None,
             epoch: doc.epoch,
             generation: doc.generation,
             id,

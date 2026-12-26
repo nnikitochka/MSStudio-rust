@@ -49,6 +49,7 @@ struct Interaction {
     caret: usize,
     revision: msstudio::editor_engine::Revision,
     gesture: Gesture,
+    folds: Option<std::sync::Weak<msstudio::folding::FoldProjection>>,
     text_drag: Option<text_drag::Drag>,
     task_press: Option<TaskPress>,
     comment_link: comment_link::LinkGesture,
@@ -165,7 +166,10 @@ pub(in crate::ui) fn loses_input_owner(
     queued.iter().any(|action| match *action {
         Action::NextFile | Action::PreviousFile => has_other_tabs,
         Action::OpenFile(other) => other != file,
-        Action::CloseFile(closed) | Action::SetCaret(closed, ..) => closed == file,
+        Action::CloseFile(closed)
+        | Action::SetCaret(closed, ..)
+        | Action::ToggleFold(closed, ..)
+        | Action::ExpandFold(closed, ..) => closed == file,
         Action::PageLargeFile(..)
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)
@@ -516,6 +520,7 @@ impl<'a> Surface<'a> {
             caret,
             revision: model.revision,
             gesture: Gesture::default(),
+            folds: None,
             text_drag: None,
             task_press: None,
             comment_link: comment_link::LinkGesture::default(),
@@ -540,6 +545,18 @@ impl<'a> Surface<'a> {
         });
         let mut interrupt_previous =
             interrupt_previous || std::mem::take(&mut state.interrupt_ime_next);
+        let folds = super::folding::projection(active).map(std::sync::Arc::downgrade);
+        if !super::folding::same_projection(&state.folds, &folds) {
+            // Same source revision does not imply the same pointer geometry.
+            state.gesture.cancel();
+            state.timer_reveal = None;
+            state.text_drag = None;
+            state.task_press = None;
+            state.comment_link.cancel();
+            state.vertical_goal = None;
+            interrupt_previous |= state.cancel_composition();
+            state.folds = folds;
+        }
         if state.owns_composition && state.composition_revision != Some(model.revision) {
             interrupt_previous |= state.cancel_composition();
         }
@@ -912,7 +929,14 @@ impl<'a> Surface<'a> {
     }
     fn max_scroll_y(&self) -> f32 {
         let rows_height = self.markdown_geometry.as_ref().map_or_else(
-            || self.active.document.line_count() as f32 * metrics::EDITOR_LINE_HEIGHT,
+            || {
+                (if self.projecting {
+                    self.active.document.line_count()
+                } else {
+                    super::folding::row_count(self.active)
+                }) as f32
+                    * metrics::EDITOR_LINE_HEIGHT
+            },
             |g| g.lock().unwrap().total(),
         );
         max_scroll_y(rows_height, self.viewport_rect.height())
@@ -1063,6 +1087,20 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Folding controls own their own click, never an editor selection or drag.
+    pub(super) fn fold_control(&mut self, response: &Response) {
+        if response.clicked_by(PointerButton::Primary) || response.is_pointer_button_down_on() {
+            for hit in &mut self.pointer {
+                if response.rect.contains(hit.pos) {
+                    hit.task = true;
+                }
+            }
+            self.state.gesture.cancel();
+            self.state.text_drag = None;
+            self.state.vertical_goal = None;
+        }
+    }
+
     pub(super) fn collect_row_hits(
         &mut self,
         ui: &Ui,
@@ -1074,8 +1112,8 @@ impl<'a> Surface<'a> {
     ) {
         if self.enabled {
             if self.active.editable
-                && index
-                    == self.active.document.line_index(
+                && (index..=visual.last_source_row(index)).contains(
+                    &self.active.document.line_index(
                         self.active
                             .editor_buffer
                             .as_ref()
@@ -1083,10 +1121,19 @@ impl<'a> Surface<'a> {
                             .primary
                             .range()
                             .start,
-                    )
+                    ),
+                )
             {
                 self.composition_row = Some(composition::Row {
-                    index,
+                    index: self.active.document.line_index(
+                        self.active
+                            .editor_buffer
+                            .as_ref()
+                            .unwrap()
+                            .primary
+                            .range()
+                            .start,
+                    ),
                     rect: row.rect,
                     origin,
                 });
@@ -1134,7 +1181,7 @@ impl<'a> Surface<'a> {
                                 .editor_buffer
                                 .as_ref()
                                 .expect("virtual document");
-                            hit.selected_text = if visual.is_markdown() {
+                            hit.selected_text = if visual.is_mapped() {
                                 selection_rows::mapped_bounds(
                                     &self.active.document,
                                     &chosen.primary.range(),
@@ -1167,12 +1214,10 @@ impl<'a> Surface<'a> {
                         }
                     }
                     if links_current
-                        && !visual.is_markdown()
                         && matches!(hit.kind, PointerKind::Press | PointerKind::Release)
                     {
-                        hit.link = super::links::hit(
-                            &visual.galley,
-                            visual.range().start,
+                        hit.link = super::folding::link_hit(
+                            visual,
                             self.active.document.links(),
                             origin,
                             text_area,
@@ -1195,12 +1240,17 @@ impl<'a> Surface<'a> {
                     ));
                 } else if hit.kind != PointerKind::Press && hit.target.is_none() {
                     let before_first = index == 0 && hit.target_pos.y < row.rect.top();
-                    let after_last = index + 1 == self.active.document.line_count()
+                    let last = visual.last_source_row(index);
+                    let after_last = last + 1 == self.active.document.line_count()
                         && hit.target_pos.y >= row.rect.bottom();
                     if before_first || after_last {
                         // Между концом короткого файла и низом редактора нет
                         // галлеи, но уже захваченный drag продолжается до EOF.
-                        let target = Hit::boundary(&self.active.document, index, after_last);
+                        let target = Hit::boundary(
+                            &self.active.document,
+                            if after_last { last } else { index },
+                            after_last,
+                        );
                         if self.active.editable && !self.projecting {
                             hit.record_drop(
                                 &target,
@@ -1349,17 +1399,28 @@ impl<'a> Surface<'a> {
             .expect("virtual document")
             .primary
             .range();
-        if visual.is_markdown() {
+        if visual.is_mapped() || super::folding::projection(self.active).is_some() {
             let color = color(if self.focused {
                 crate::theme::ISLAND_DARK.editor.selection
             } else {
                 crate::theme::ISLAND_DARK.editor.inactive_selection
             });
-            for r in selection_rows::mapped_bounds(
+            if visual.is_mapped() {
+                for r in selection_rows::mapped_bounds(
+                    &self.active.document,
+                    &selected,
+                    visual,
+                    geometry.0,
+                    index,
+                    cell_width,
+                ) {
+                    ui.painter().rect_filled(r, 2., color);
+                }
+            } else if let Some(r) = selection_rows::bounds(
                 &self.active.document,
                 &selected,
                 visual,
-                geometry.0,
+                geometry,
                 index,
                 cell_width,
             ) {
@@ -1867,7 +1928,9 @@ impl<'a> Surface<'a> {
                 && let Some(lead) = self.state.gesture.lead()
             {
                 let doc = &self.active.document;
-                let range = doc.line_range(doc.line_index(lead));
+                let row = super::folding::visual(self.active, doc.line_index(lead));
+                let range = super::folding::row_range(self.active, row)
+                    .unwrap_or_else(|| doc.line_range(doc.line_index(lead)));
                 // No timed wake once no real text position lies ahead.
                 let dx = self.state.gesture.timer_direction(0);
                 let dy = self.state.gesture.timer_direction(1);
@@ -2232,6 +2295,7 @@ mod tests {
     fn fixture() -> EditorDocument {
         let buffer = EditorBuffer::new("x = 'Ж'\n".into(), TextLimit::default()).unwrap();
         EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,

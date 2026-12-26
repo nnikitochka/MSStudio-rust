@@ -26,6 +26,7 @@ pub(super) struct Gutter {
     active_number: Color32,
     error: Color32,
     current_line: Color32,
+    fold_icon: Color32,
 }
 
 impl Gutter {
@@ -65,6 +66,7 @@ impl Gutter {
             active_number: color(palette.gutter_active),
             error: color(palette.error),
             current_line: color(palette.current_line),
+            fold_icon: color(palette.fold_icon),
         }
     }
 
@@ -100,6 +102,46 @@ impl Gutter {
                 self.number
             },
         );
+    }
+
+    pub(super) fn folding_marker(
+        &self,
+        ui: &Ui,
+        row: Rect,
+        id: eframe::egui::Id,
+        marker: super::folding::Marker,
+        tooltip: &str,
+    ) -> eframe::egui::Response {
+        // NewUI AllIcons.Gutter.{Fold,Unfold}: exact 9×9 paths and neutral
+        // dark stroke. Existing gutter already reserves the separator gap.
+        let center = pos2(self.rect.right() - 8., row.center().y);
+        let hit = Rect::from_center_size(center, eframe::egui::vec2(11., row.height()))
+            .intersect(self.painter.clip_rect());
+        let response = ui
+            .interact(hit, id, eframe::egui::Sense::click())
+            .on_hover_text(tooltip);
+        let expanded = matches!(marker, super::folding::Marker::Top);
+        let show = !expanded
+            || ui.input(|input| {
+                input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| self.rect.contains(p))
+            });
+        if show {
+            let start = center - eframe::egui::vec2(4.5, 4.5);
+            let point = |x, y| start + eframe::egui::vec2(x, y);
+            let points = if expanded {
+                vec![point(8., 2.75), point(4.5, 6.25), point(1., 2.75)]
+            } else {
+                vec![point(3., 8.), point(6.5, 4.5), point(3., 1.)]
+            };
+            self.painter.add(eframe::egui::Shape::line(
+                points,
+                eframe::egui::Stroke::new(1., self.fold_icon),
+            ));
+        }
+        response.on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
     }
 
     pub(super) fn diagnostic(&self, y: f32) {
@@ -162,6 +204,7 @@ mod tests {
                 (
                     None,
                     EditorDocument {
+                        folding: None,
                         epoch: 1,
                         id: FileId::Live(1),
                         generation: 1,

@@ -764,15 +764,18 @@ pub(super) struct Geometry {
     tree: Vec<f32>,
 }
 impl Geometry {
-    fn new(doc: &PreviewText, view: View) -> Self {
+    fn new(active: &EditorDocument, view: View) -> Self {
+        let doc = &active.document;
+        let count = super::folding::row_count(active);
         let mut g = Self {
-            heights: vec![0.; doc.line_count()],
-            tree: vec![0.; doc.line_count() + 1],
+            heights: vec![0.; count],
+            tree: vec![0.; count + 1],
         };
-        for index in 0..doc.line_count() {
+        for index in 0..count {
+            let physical = super::folding::physical(active, index);
             let (block, cols) = doc
                 .markdown()
-                .and_then(|m| m.line(index))
+                .and_then(|m| m.line(physical))
                 .map_or((Block::Literal, 0), |(line, _)| (line.block, line.columns));
             let per_row =
                 ((view.width - SIDE * 2. - block_indent(block)) / (size(block) * 0.55)).max(1.);
@@ -827,6 +830,7 @@ struct CachedGeometry {
     owner: Id,
     width: u32,
     scale: u32,
+    projection: Option<std::sync::Weak<msstudio::folding::FoldProjection>>,
     data: Arc<Mutex<Geometry>>,
 }
 pub(super) fn geometry(
@@ -838,22 +842,29 @@ pub(super) fn geometry(
     let width = view.width.to_bits();
     let scale = ui.pixels_per_point().to_bits();
     let key = Id::unique("markdown-geometry");
+    let projection = super::folding::projection(active).map(Arc::downgrade);
     ui.ctx().data_mut(|d| {
         if let Some(cache) = d.get_temp::<CachedGeometry>(key)
             && cache.owner == owner
             && cache.width == width
             && cache.scale == scale
-            && cache.data.lock().unwrap().count() == active.document.line_count()
+            && cache.data.lock().unwrap().count() == super::folding::row_count(active)
+            && match (&cache.projection, &projection) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                _ => false,
+            }
         {
             return cache.data;
         }
-        let data = Arc::new(Mutex::new(Geometry::new(&active.document, view)));
+        let data = Arc::new(Mutex::new(Geometry::new(active, view)));
         d.insert_temp(
             key,
             CachedGeometry {
                 owner,
                 width,
                 scale,
+                projection,
                 data: data.clone(),
             },
         );

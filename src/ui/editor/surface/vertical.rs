@@ -9,7 +9,7 @@ use crate::{
     theme::{EditorPalette, metrics::EDITOR_LINE_HEIGHT},
 };
 
-use super::{super::viewport::VisualLine, pointer::nearest_grapheme};
+use super::{super::folding, pointer::nearest_grapheme};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Motion {
@@ -144,11 +144,18 @@ impl Plan {
         let model = active.editor_buffer.as_ref()?;
         let source = model.primary;
         let doc = &active.document;
-        let source_row = doc.line_index(source.head);
+        let source_physical = doc.line_index(source.head);
+        let source_row = folding::visual(active, source_physical);
+        let rows = folding::row_count(active);
         let layout = |row| {
-            markdown.map_or_else(
-                || VisualLine::layout(ui.painter(), doc, row, None, palette, false),
-                |v| v.layout(ui.painter(), doc, row, palette),
+            folding::layout(
+                ui.painter(),
+                active,
+                row,
+                None,
+                markdown,
+                palette,
+                crate::localization::Localization::russian(),
             )
         };
         let source_visual = layout(source_row);
@@ -194,7 +201,7 @@ impl Plan {
             None
         };
         let destination = if let Ok(index) = usize::try_from(row)
-            && index < doc.line_count()
+            && index < rows
         {
             // Одна целевая строка, даже если она сейчас за пределом viewport.
             let visual = layout(index);
@@ -213,16 +220,21 @@ impl Plan {
             });
             let point = pos2(x - visual.layout_inset(), y);
             let byte = visual.hit(point, origin).0;
-            let dest = nearest_grapheme(doc, &visual, origin, point, index, byte);
+            let physical = doc.line_index(byte);
+            let dest = nearest_grapheme(doc, &visual, origin, point, physical, byte);
             // At a soft-wrap boundary the canonical affinity is the next
             // visual row. Up from that boundary must not get stuck at its
             // own byte when the prior row ends at the same position.
             if markdown.is_some() && dest == source.head && motion.rows < 0 && source_row == index {
                 use unicode_segmentation::UnicodeSegmentation;
-                doc.text[doc.line_range(index).start..dest]
+                let start = doc.line_range(physical).start;
+                let previous = doc.text[start..dest]
                     .grapheme_indices(true)
                     .next_back()
-                    .map_or(dest, |(at, _)| doc.line_range(index).start + at)
+                    .map_or(dest, |(at, _)| start + at);
+                folding::projection(active)
+                    .and_then(|p| p.hidden_at(previous))
+                    .map_or(previous, |r| r.range().start)
             } else {
                 dest
             }
@@ -233,8 +245,12 @@ impl Plan {
         };
         Some(Self {
             motion,
-            logical_rows: row - source_row as i32,
-            visual_page: page_y.is_some(),
+            logical_rows: if folding::projection(active).is_some() {
+                doc.line_index(destination) as i32 - source_physical as i32
+            } else {
+                row - source_row as i32
+            },
+            visual_page: page_y.is_some() || folding::projection(active).is_some(),
             exact: (source, destination),
             goal: Goal {
                 revision: model.revision,

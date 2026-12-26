@@ -63,6 +63,7 @@ pub(super) fn mapped_bounds(
     if start > end {
         return Vec::new();
     }
+    let index = visual.last_source_row(index);
     let newline = range.end == document.line_range(index).end
         && selected.start <= end
         && selected.end > end
