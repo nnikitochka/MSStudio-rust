@@ -180,8 +180,10 @@ impl Studio {
                 visible: &page.text,
                 styles: None,
                 editor_active: active,
+                busy: model.loading,
                 seed: None,
             },
+            actions,
         );
     }
 }
