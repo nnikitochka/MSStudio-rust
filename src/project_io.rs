@@ -874,6 +874,27 @@ fn validate_large_recovery(draft: &msstudio::projects::RecoveryDraft) -> Result<
     Ok(())
 }
 
+fn restore_large_document(
+    project: &Project,
+    store: &RecoveryRepository,
+    source: &ProjectFileId,
+    disk: String,
+    draft: msstudio::projects::RecoveryDraft,
+) -> Result<LoadedDocument, ProjectError> {
+    validate_large_recovery(&draft)?;
+    let limit = crate::workspace::recovery_full_limit(draft.baseline.len().max(draft.text.len()))
+        .filter(|&limit| {
+            draft.baseline == disk
+                && store
+                    .check_full_edit_capacity(project, source, disk.len(), limit)
+                    .is_ok()
+        });
+    let mut document =
+        LoadedDocument::new_large_recovered(disk, draft, source.relative_path(), limit);
+    document.prepare_buffer();
+    Ok(document)
+}
+
 fn read_document(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
@@ -882,20 +903,15 @@ fn read_document(
     match project.read_text(source) {
         Ok(disk) => {
             let draft = recovery.and_then(|store| store.recover(project, source, Some(&disk)));
-            if let Ok(Some(draft)) = &draft {
-                validate_large_recovery(draft)?;
+            match draft {
+                Ok(Some(draft))
+                    if draft.baseline.len().max(draft.text.len()) as u64
+                        > msstudio::projects::MAX_FILE_BYTES =>
+                {
+                    restore_large_document(project, recovery?, source, disk, draft)
+                }
+                draft => Ok(LoadedDocument::new(disk, draft, source.relative_path())),
             }
-            let large_recovery = draft.as_ref().is_ok_and(|draft| {
-                draft.as_ref().is_some_and(|draft| {
-                    draft.baseline.len().max(draft.text.len()) as u64
-                        > msstudio::projects::MAX_FILE_BYTES
-                })
-            });
-            let mut document = LoadedDocument::new(disk, draft, source.relative_path());
-            if large_recovery {
-                document.prepare_buffer();
-            }
-            Ok(document)
         }
         Err(error) => {
             let store = recovery?;
@@ -919,11 +935,7 @@ fn read_document(
                     // silently restored heavy full buffer.
                     return Err(ProjectError::FileTooLarge);
                 };
-                validate_large_recovery(&recovered)?;
-                let mut document =
-                    LoadedDocument::new(disk, Ok(Some(recovered)), source.relative_path());
-                document.prepare_buffer();
-                return Ok(document);
+                return restore_large_document(project, store, source, disk, recovered);
             }
             let mut document = LoadedDocument::conflict(draft, source.relative_path());
             document.prepare_buffer();
@@ -2513,10 +2525,10 @@ mod tests {
         action(&mut state, &repo, modal.confirm);
         let large = state.model().editor.large_text.unwrap();
         assert!(large.page.is_none());
-        assert_eq!(
+        assert!(matches!(
             large.error,
             Some(crate::localization::Key::LargeTextChanged)
-        );
+        ));
         assert!(state.model().editor.document.is_none());
         assert_eq!(fs::read_to_string(path).unwrap(), "replaced");
     }

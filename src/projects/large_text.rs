@@ -110,7 +110,7 @@ impl Project {
     ) -> Result<String, ProjectError> {
         let root = self.edit_root(source)?;
         let open = || safe_open::open_regular_file(root, source.relative_path());
-        let file = open()?;
+        let mut file = open()?;
         let stamp = FileStamp::for_file(&file)?;
         if expected.is_some_and(|expected| *expected != stamp) {
             return Err(ProjectError::SaveConflict);
@@ -118,9 +118,10 @@ impl Project {
         if stamp.len() > MAX_FULL_EDIT_BYTES as u64 {
             return Err(ProjectError::FileTooLarge);
         }
-        let mut bytes = Vec::with_capacity(stamp.len() as usize);
-        (&file).take(stamp.len() + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != stamp.len()
+        let mut bytes = vec![0; stamp.len() as usize];
+        file.read_exact(&mut bytes)?;
+        let mut tail = [0u8; 1];
+        if file.read(&mut tail)? != 0
             || FileStamp::for_file(&file)? != stamp
             || FileStamp::for_file(&open()?)? != stamp
         {
@@ -173,8 +174,8 @@ impl Project {
             // Align the arbitrary start to a whole scalar/CRLF boundary.
             a = boundary_before(&bytes, a)?;
             let mut lines = 0;
-            for index in (a..b).rev() {
-                if bytes[index] == b'\n' {
+            for (index, &byte) in bytes.iter().enumerate().take(b).skip(a).rev() {
+                if byte == b'\n' {
                     lines += 1;
                     if lines > PAGE_LINES {
                         a = index + 1;
@@ -189,8 +190,8 @@ impl Project {
                 a = boundary_before(&bytes, a)?;
             }
             let mut lines = 0;
-            for index in a..b {
-                if bytes[index] == b'\n' {
+            for (index, &byte) in bytes.iter().enumerate().take(b).skip(a) {
+                if byte == b'\n' {
                     lines += 1;
                     if lines == PAGE_LINES {
                         b = index + 1;

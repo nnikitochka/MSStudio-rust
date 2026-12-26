@@ -30,6 +30,7 @@ pub(crate) use analysis::{
 pub(crate) use cache::{DeferredError, DeferredState};
 pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
+    recovery_full_limit,
 };
 pub(crate) use image::{ImageState, LoadedFile, RestoredFile};
 pub(crate) use session::{ROOT_SCROLL_METADATA_COST, TreeScrollRestore, session_path_cost};

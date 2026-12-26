@@ -95,6 +95,7 @@ impl Presentation {
                     .workspace
                     .full_edit_capacity(id, pending.handle.size() as usize)
                     .is_none_or(|current| current < limit)
+                || !self.workspace.reserve_full_editor(id, limit)
             {
                 if let Some(tab) = self.workspace.large_text_mut(id) {
                     tab.full_error = Some(msstudio::projects::ProjectError::FileTooLarge);

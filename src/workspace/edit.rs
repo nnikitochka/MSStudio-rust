@@ -30,6 +30,10 @@ pub(crate) fn full_edit_limit(size: usize, available: usize) -> Option<usize> {
     (size > MAX_EDIT_BYTES && size <= limit).then_some(limit)
 }
 
+pub(crate) fn recovery_full_limit(size: usize) -> Option<usize> {
+    full_edit_limit(size, super::MAX_PREVIEW_BYTES)
+}
+
 fn full_weight(limit: usize) -> usize {
     3 * limit + FULL_OVERHEAD
 }
@@ -134,7 +138,7 @@ impl LoadedDocument {
         recovery: Result<Option<RecoveryDraft>, ProjectError>,
         path: &Path,
     ) -> Self {
-        Self::new_with_limit(disk, recovery, path, None)
+        Self::new_with_limit(disk, recovery, path, None, false)
     }
 
     pub(crate) fn new_full(
@@ -149,7 +153,7 @@ impl LoadedDocument {
         {
             return Err(ProjectError::FileTooLarge);
         }
-        let mut document = Self::new_with_limit(disk, recovery, path, Some(limit));
+        let mut document = Self::new_with_limit(disk, recovery, path, Some(limit), false);
         // Already verified on the worker, no expensive full editor creation
         // in the frame that publishes the result.
         document.prepare_buffer();
@@ -159,11 +163,21 @@ impl LoadedDocument {
         Ok(document)
     }
 
+    pub(crate) fn new_large_recovered(
+        disk: String,
+        draft: RecoveryDraft,
+        path: &Path,
+        limit: Option<usize>,
+    ) -> Self {
+        Self::new_with_limit(disk, Ok(Some(draft)), path, limit, limit.is_none())
+    }
+
     fn new_with_limit(
         disk: String,
         recovery: Result<Option<RecoveryDraft>, ProjectError>,
         path: &Path,
         full_limit: Option<usize>,
+        locked_recovery: bool,
     ) -> Self {
         let disk: Arc<str> = disk.into();
         let mut failure = None;
@@ -183,12 +197,7 @@ impl LoadedDocument {
         };
         let encoding = TextEncoding::detect(&raw);
         let source = encoding.decode(raw.clone());
-        let full_limit = full_limit.or_else(|| {
-            recovered_draft
-                .then(|| full_edit_limit(base.len().max(raw.len()), super::MAX_PREVIEW_BYTES))
-                .flatten()
-        });
-        let preview = if full_limit.is_some() {
+        let preview = if full_limit.is_some() || locked_recovery {
             PreviewText::new_arc(source)
         } else {
             PreviewText::for_path_arc(source, path)
@@ -197,6 +206,7 @@ impl LoadedDocument {
             preview,
             state: EditState {
                 full_limit,
+                locked_recovery,
                 base,
                 raw: Some(raw),
                 editor_buffer: None,
@@ -223,6 +233,7 @@ impl LoadedDocument {
             preview: PreviewText::for_path_arc(source, path),
             state: EditState {
                 full_limit: None,
+                locked_recovery: false,
                 base: baseline,
                 raw: Some(raw.clone()),
                 editor_buffer: None,
@@ -243,6 +254,7 @@ impl LoadedDocument {
 
 struct EditState {
     full_limit: Option<usize>,
+    locked_recovery: bool,
     base: Arc<str>,
     raw: Option<Arc<str>>,
     editor_buffer: Option<Box<BufferState>>,
@@ -271,7 +283,7 @@ impl EditState {
     }
 
     fn editable(&self) -> bool {
-        cfg!(target_os = "linux") && self.encoding != TextEncoding::Mixed
+        cfg!(target_os = "linux") && !self.locked_recovery && self.encoding != TextEncoding::Mixed
             // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
             && (self.failure.is_none() || self.dirty())
     }
@@ -457,11 +469,15 @@ impl Workspace {
         full_edit_limit(size, super::MAX_PREVIEW_BYTES.saturating_sub(protected))
     }
 
+    pub(crate) fn reserve_full_editor(&mut self, id: FileId, limit: usize) -> bool {
+        self.reserve_preview(id, full_weight(limit))
+    }
+
     pub(crate) fn editor_full_mode(&self, id: FileId) -> bool {
         self.edits
             .states
             .get(&id)
-            .is_some_and(|state| state.full_limit.is_some())
+            .is_some_and(|state| state.full_limit.is_some() || state.locked_recovery)
     }
 
     pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
