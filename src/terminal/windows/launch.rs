@@ -188,10 +188,7 @@ fn directory(
     match dir {
         Directory::Unavailable => Err(Failure::Directory),
         Directory::Home => {
-            let home = env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or(Failure::Directory)?;
+            let home = crate::user_paths::absolute_home_override().ok_or(Failure::Directory)?;
             let home = fs::canonicalize(home).map_err(|_| Failure::Directory)?;
             PinnedDir::open_for_spawn(&home).map_err(|_| Failure::Directory)
         }

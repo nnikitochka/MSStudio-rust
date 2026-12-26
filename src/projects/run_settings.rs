@@ -443,10 +443,7 @@ pub fn discover_java(root: &Path) -> Vec<JavaCandidate> {
                 }
             }
         }
-        if let Some(home) = env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .filter(|p| local_disk(p))
-        {
+        if let Some(home) = crate::user_paths::absolute_home_override().filter(|p| local_disk(p)) {
             dirs.push(home.join(".jdks"));
         }
         dirs.sort();
@@ -486,10 +483,7 @@ pub fn discover_java(root: &Path) -> Vec<JavaCandidate> {
             PathBuf::from("/usr/lib/jvm"),
             PathBuf::from("/Library/Java/JavaVirtualMachines"),
         ];
-        if let Some(home) = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
+        if let Some(home) = crate::user_paths::absolute_home_override() {
             dirs.push(home.join(".jdks"));
             dirs.push(home.join(".sdkman/candidates/java"));
         }

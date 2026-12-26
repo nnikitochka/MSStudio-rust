@@ -29,20 +29,7 @@ impl ProjectRepository {
     }
 
     pub fn default_local() -> Result<Self, ProjectError> {
-        let absolute_env = |key| {
-            std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        #[cfg(target_os = "macos")]
-        let local = absolute_env("HOME").map(|home| home.join("Library/Application Support"));
-        #[cfg(windows)]
-        let local = absolute_env("LOCALAPPDATA")
-            .or_else(|| absolute_env("USERPROFILE").map(|home| home.join("AppData/Local")));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let local = absolute_env("XDG_DATA_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/share")));
-        let local = local.ok_or(ProjectError::StorageUnavailable)?;
+        let local = crate::user_paths::data_local_dir().ok_or(ProjectError::StorageUnavailable)?;
         Ok(Self::new(local.join("msstudio").join("projects")))
     }
 

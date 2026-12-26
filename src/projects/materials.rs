@@ -62,7 +62,7 @@ impl MaterialCatalog {
                 let root = current.root(&binding.id())?;
                 Ok(resolve(
                     root.path(),
-                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                    crate::user_paths::absolute_env_path("HOME").as_deref(),
                 ))
             })
             .map_err(MaterialError::Project)?

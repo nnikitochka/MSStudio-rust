@@ -15,4 +15,5 @@ mod syntax;
 pub mod terminal;
 pub mod text_colors;
 pub mod toml;
+mod user_paths;
 pub mod yaml;

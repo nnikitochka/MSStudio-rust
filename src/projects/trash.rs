@@ -35,27 +35,10 @@ impl TrashRepository {
     }
 
     pub fn default_local() -> Result<Self, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            let absolute = |key| {
-                std::env::var_os(key)
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-            };
-            let data_home = absolute("XDG_DATA_HOME")
-                .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
-                .ok_or(ProjectError::DeleteTrashUnavailable)?;
-            Ok(Self {
-                data_home,
-                volume_trash: true,
-            })
-        }
-        #[cfg(windows)]
-        {
-            let data_home = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or(ProjectError::DeleteTrashUnavailable)?;
+            let data_home =
+                crate::user_paths::data_local_dir().ok_or(ProjectError::DeleteTrashUnavailable)?;
             Ok(Self {
                 data_home,
                 volume_trash: true,

@@ -104,9 +104,7 @@ fn cwd(
     match directory {
         Directory::Unavailable => Err(Failure::Directory),
         Directory::Home => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
+            let home = crate::user_paths::absolute_home_override()
                 .or_else(|| account().map(|(_, home)| home))
                 .ok_or(Failure::Directory)?;
             let path = fs::canonicalize(home).map_err(|_| Failure::Directory)?;
