@@ -121,34 +121,20 @@ pub(crate) fn open(
     resolve: &CheckedPath<'_>,
     target: ExternalOpenTarget,
 ) -> Result<ExternalOpenOutcome, ExternalOpenError> {
-    let path = resolve()?;
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr};
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut std::ffi::c_void,
-            operation: *const u16,
-            file: *const u16,
-            parameters: *const u16,
-            directory: *const u16,
-            show: i32,
-        ) -> *mut std::ffi::c_void;
-    }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(reserved: *mut std::ffi::c_void, flags: u32) -> i32;
-        fn CoUninitialize();
-    }
+    use windows_sys::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
 
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain([0]).collect()
     }
 
+    let path = resolve()?;
     // ShellExecute (включая расширения оболочки) может требовать STA.
     // SAFETY: этот рабочий поток создаётся специально для одного запуска.
-    if unsafe { CoInitializeEx(ptr::null_mut(), 2) } < 0 {
+    if unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) } < 0 {
         return Err(ExternalOpenError::HandlerFailed);
     }
     let verb = wide(OsStr::new("open"));
@@ -179,7 +165,7 @@ pub(crate) fn open(
                 arguments.as_ptr()
             },
             ptr::null(),
-            1, // SW_SHOWNORMAL
+            SW_SHOWNORMAL,
         )
     } as isize;
     // SAFETY: парный вызов после успешной инициализации этого потока.

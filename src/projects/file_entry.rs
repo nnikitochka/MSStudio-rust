@@ -49,25 +49,20 @@ pub(super) fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CompareStringOrdinal(
-                a: *const u16,
-                a_len: i32,
-                b: *const u16,
-                b_len: i32,
-                ignore_case: i32,
-            ) -> i32;
-        }
+        use windows_sys::Win32::{
+            Foundation::TRUE,
+            Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        };
+
         let a: Vec<_> = a.encode_wide().collect();
         let b: Vec<_> = b.encode_wide().collect();
         // SAFETY: both UTF-16 buffers are valid for their explicit lengths.
         // A comparison failure is treated conservatively as a possible alias.
         matches!(
             unsafe {
-                CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, TRUE)
             },
-            0 | 2
+            0 | CSTR_EQUAL
         )
     }
     #[cfg(not(windows))]
