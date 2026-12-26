@@ -87,6 +87,21 @@ impl Parser<'_> {
         Structure::record(&mut self.ranges, start..end, false);
     }
 
+    fn sticky(&mut self, start: usize) {
+        if let Some(end) = self
+            .position
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map(|token| token.end)
+            && self
+                .source
+                .get(start..end)
+                .is_some_and(|text| text.contains('\n'))
+        {
+            self.folds.push_sticky(start..end);
+        }
+    }
+
     fn fold_container(&mut self, start: usize, kind: FoldKind, label: &'static str) {
         if let Some(end) = self
             .position
@@ -128,6 +143,7 @@ impl Parser<'_> {
                         self.advance()?;
                         self.object(true, depth + 1)?;
                         self.record(object);
+                        self.sticky(start);
                     }
                     Some(Kind::Colon | Kind::Equals | Kind::Append) => {
                         if self.kind() == Some(Kind::Append) && self.arrays > 0 {
@@ -137,7 +153,7 @@ impl Parser<'_> {
                         }
                         self.advance()?;
                         self.newlines();
-                        self.value(depth)?;
+                        self.value(depth, start)?;
                     }
                     _ => return Err(self.error()),
                 }
@@ -153,7 +169,7 @@ impl Parser<'_> {
         self.arrays += 1;
         self.newlines();
         while self.kind() != Some(Kind::CloseArray) {
-            self.value(depth)?;
+            self.value(depth, self.range().start)?;
             self.separate(Some(Kind::CloseArray))?;
         }
         self.advance()?;
@@ -175,9 +191,11 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn value(&mut self, depth: usize) -> Result {
+    fn value(&mut self, depth: usize, anchor: usize) -> Result {
         let start = self.range().start;
         let mut previous = None;
+        let mut compound = false;
+        let mut only_compounds = true;
         loop {
             let at = self.range();
             let quoted = self.kind() == Some(Kind::Quoted);
@@ -216,12 +234,17 @@ impl Parser<'_> {
             } else {
                 self.record(at.start);
             }
+            compound |= matches!(kind, ValueKind::Object | ValueKind::Array);
+            only_compounds &= matches!(kind, ValueKind::Object | ValueKind::Array);
             previous = Some(kind);
         }
         if previous.is_none() {
             Err(self.error())
         } else {
             self.record(start);
+            if compound && only_compounds {
+                self.sticky(anchor);
+            }
             Ok(())
         }
     }

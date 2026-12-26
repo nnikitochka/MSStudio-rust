@@ -191,6 +191,7 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    NavigateStickyScope(FileId, u64, u64, msstudio::editor_engine::Revision, usize),
     ToggleFold(
         FileId,
         u64,
@@ -951,6 +952,36 @@ impl Presentation {
             Action::SetCaret(file, line, column) => {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::NavigateStickyScope(file, epoch, generation, revision, anchor) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                    || self.workspace.epoch() != epoch
+                    || self.workspace.active_file() != Some(file)
+                    || self.workspace.edit_generation(file) != generation
+                {
+                    false
+                } else if let Some(document) = self.workspace.document(file)
+                    && matches!(&document.text, crate::workspace::TextSource::Buffer(snapshot) if snapshot.revision() == revision)
+                    && document.highlight_analysis().is_some_and(|analysis| {
+                        analysis
+                            .sticky_scopes()
+                            .overlapping(anchor..anchor.saturating_add(1))
+                            .iter()
+                            .any(|scope| scope.range().start == anchor)
+                    })
+                {
+                    let (line, column) = document.line_column(anchor);
+                    self.set_focus(FocusTarget::Editor);
+                    self.jump_to_caret(file, line, column);
+                    true
+                } else {
+                    false
+                }
             }
             Action::ToggleFold(file, epoch, generation, revision, token, region) => {
                 if self.project_busy()

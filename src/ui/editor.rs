@@ -37,6 +37,7 @@ mod markdown;
 mod nbt;
 mod nbt_edit;
 mod selection;
+mod sticky;
 pub(super) mod surface;
 mod syntax;
 #[cfg(test)]
@@ -834,13 +835,23 @@ impl Studio {
             let column = displayed_caret.1;
             let visual = layout_line(ui.painter(), caret_row, Some(column));
             if let Some(x) = visual.source_caret_x(caret_byte, column, cell_width) {
-                requested_offset = Some(surface.reveal_line_offset(
+                let mut offset = surface.reveal_line_offset(
                     x,
                     caret_row,
                     &visual,
                     saved_offset.unwrap_or_default(),
                     cell_width,
-                ));
+                );
+                if geometry.is_none() {
+                    offset.y = sticky::Layout::reveal_y(
+                        active,
+                        gutter.content(),
+                        typography.line_height(),
+                        caret_row,
+                        offset.y,
+                    );
+                }
+                requested_offset = Some(offset);
             }
         }
         // Не рисуем с прежним X за пределами новой ширины файла
@@ -883,6 +894,7 @@ impl Studio {
                 }
             });
         }
+        let mut sticky_hovered = false;
         let mut eof_bottom = None;
         let mut nbt_popup = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
@@ -1009,6 +1021,25 @@ impl Studio {
                 }
                 return;
             }
+            let original_clip = content.clip_rect();
+            let mut sticky_layout = sticky::Layout::default();
+            if geometry.is_none() && active.editor_buffer.is_some() {
+                sticky_layout = sticky::Layout::at_rows(
+                    active,
+                    content,
+                    rect,
+                    gutter,
+                    &rows,
+                    typography.line_height(),
+                    count,
+                );
+                if let Some(covered) = sticky_layout.covered() {
+                    content.set_clip_rect(sticky_layout.clip(original_clip));
+                    if let Some(surface) = &mut editor_surface {
+                        surface.sticky_occlusion(covered);
+                    }
+                }
+            }
             let column = displayed_caret.1;
             let anchors = folding::anchors(active, rows.clone());
             let sense = if editor_surface.is_some() {
@@ -1051,7 +1082,7 @@ impl Studio {
                 }
                 gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
-                    gutter.hit_rect(row),
+                    sticky_layout.clip(gutter.hit_rect(row)),
                     owner.with(("preview-line-number", index)),
                     sense,
                 );
@@ -1083,6 +1114,7 @@ impl Studio {
                         owner.with(("fold-marker", anchor.region)),
                         anchor.marker,
                         self.localization.text(label),
+                        sticky_layout.clip(rect),
                     );
                     if let Some(surface) = &mut editor_surface {
                         surface.fold_control(&button);
@@ -1280,6 +1312,18 @@ impl Studio {
                 surface.finish_selection(content, cell_width, &palette.editor);
                 surface.auto_scroll(content);
             }
+            content.set_clip_rect(original_clip);
+            sticky_hovered = sticky_layout.paint(
+                ui,
+                active,
+                owner,
+                gutter,
+                cell_width,
+                palette,
+                self.localization,
+                None,
+                actions,
+            );
         };
         let output = if let Some(g) = &geometry {
             viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
@@ -1333,7 +1377,7 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        editor_surface.and_then(|mut surface| {
+        let update = editor_surface.and_then(|mut surface| {
             surface.collect_eof_press(
                 ui,
                 viewport::eof_tail(
@@ -1346,7 +1390,12 @@ impl Studio {
             surface.configure_scroll(ui, &output, cell_width);
             let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
-        })
+        });
+        if sticky_hovered {
+            ui.ctx()
+                .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+        }
+        update
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {

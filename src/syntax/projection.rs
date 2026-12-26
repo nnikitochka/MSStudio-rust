@@ -11,6 +11,7 @@ pub(crate) struct VisualEvidence<D> {
     pub(crate) strings: Vec<Range<u32>>,
     pub(super) certified: bool,
     pub(super) errors: Vec<Diagnostic<D>>,
+    pub(super) sticky: crate::folding::StickyIndex,
 }
 
 impl<D> Default for VisualEvidence<D> {
@@ -19,13 +20,15 @@ impl<D> Default for VisualEvidence<D> {
             strings: Vec::new(),
             certified: false,
             errors: Vec::new(),
+            sticky: Default::default(),
         }
     }
 }
 
 impl<D> VisualEvidence<D> {
     pub(super) fn bytes(&self) -> usize {
-        self.strings.capacity() * size_of::<Range<u32>>()
+        size_of_val(self.sticky.scopes())
+            + self.strings.capacity() * size_of::<Range<u32>>()
             + self.errors.capacity() * size_of::<Diagnostic<D>>()
     }
 }
@@ -215,6 +218,16 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
 
         Some(Self {
             highlights: spans,
+            visual_evidence: VisualEvidence {
+                sticky: self.sticky_scopes().project(
+                    before,
+                    after,
+                    change.start,
+                    change.old_end,
+                    change.new_end,
+                ),
+                ..VisualEvidence::default()
+            },
             ..Self::default()
         })
     }
