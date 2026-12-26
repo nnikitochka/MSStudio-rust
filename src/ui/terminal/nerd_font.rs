@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use msstudio::terminal::Screen;
 use std::{
-    cell::OnceCell,
+    cell::RefCell,
     ffi::{OsStr, OsString},
     fs::OpenOptions,
     io::Read,
@@ -15,10 +15,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::mpsc::{self, Receiver, TryRecvError},
 };
 use windows_sys::Win32::{
     Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
@@ -27,10 +24,6 @@ use windows_sys::Win32::{
 
 const FAMILY: &str = "terminal-installed-nerd";
 const LIMIT: u64 = 5 * 1024 * 1024;
-const LOADING: u8 = 0;
-const INSERTED: u8 = 1;
-const MISSING: u8 = 2;
-const READY: u8 = 3;
 
 pub(super) fn private_use(c: char) -> bool {
     matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
@@ -88,55 +81,81 @@ fn installed_font() -> Option<Vec<u8>> {
 
 #[derive(Default)]
 pub(super) struct NerdFont {
-    state: OnceCell<Arc<AtomicU8>>,
+    state: RefCell<State>,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Loading(Receiver<Option<FontData>>),
+    Inserted(FontFamily),
+    Ready(FontFamily),
+    Missing,
 }
 
 impl NerdFont {
     pub(super) fn request_if_needed(&self, context: &Context, screen: &Screen) {
-        if self.state.get().is_some() || !screen.cells.iter().any(|c| private_use(c.character)) {
+        let mut state = self.state.borrow_mut();
+        if !matches!(*state, State::Idle) || !screen.cells.iter().any(|c| private_use(c.character))
+        {
             return;
         }
-        let state = Arc::new(AtomicU8::new(LOADING));
-        let _ = self.state.set(state.clone());
+        let (sender, receiver) = mpsc::sync_channel(1);
         let context = context.clone();
-        let worker = state.clone();
-        if std::thread::Builder::new()
+        *state = if std::thread::Builder::new()
             .name("msstudio-nerd-font".into())
             .spawn(move || {
-                if let Some(bytes) = installed_font() {
-                    let data = FontData::from_owned(bytes).tweak(FontTweak {
+                let data = installed_font().map(|bytes| {
+                    FontData::from_owned(bytes).tweak(FontTweak {
                         subpixel_binning: Some(false),
                         ..Default::default()
-                    });
+                    })
+                });
+                if sender.send(data).is_ok() {
+                    context.request_repaint();
+                }
+            })
+            .is_ok()
+        {
+            State::Loading(receiver)
+        } else {
+            State::Missing
+        };
+    }
+
+    pub(super) fn font(&self, context: &Context, size: f32) -> Option<FontId> {
+        let mut state = self.state.borrow_mut();
+        if let State::Loading(receiver) = &*state {
+            *state = match receiver.try_recv() {
+                Ok(Some(data)) => {
+                    // Только UI меняет определения шрифтов. Поток чтения не
+                    // может вставить семейство между снимком и применением настроек.
+                    let family = FontFamily::Name(FAMILY.into());
                     context.add_font(FontInsert::new(
                         FAMILY,
                         data,
                         vec![InsertFontFamily {
-                            family: FontFamily::Name(FAMILY.into()),
+                            family: family.clone(),
                             priority: FontPriority::Highest,
                         }],
                     ));
-                    worker.store(INSERTED, Ordering::Release);
                     context.request_repaint();
-                } else {
-                    worker.store(MISSING, Ordering::Release);
+                    State::Inserted(family)
                 }
-            })
-            .is_err()
-        {
-            state.store(MISSING, Ordering::Release);
+                Ok(None) | Err(TryRecvError::Disconnected) => State::Missing,
+                Err(TryRecvError::Empty) => return None,
+            };
         }
-    }
-
-    pub(super) fn font(&self, context: &Context, size: f32) -> Option<FontId> {
-        let state = self.state.get()?;
-        let family = FontFamily::Name(FAMILY.into());
-        if state.load(Ordering::Acquire) == INSERTED
-            && context.fonts_mut(|fonts| fonts.families().contains(&family))
+        if let State::Inserted(family) = &*state
+            && context.fonts(|fonts| fonts.definitions().families.contains_key(family))
         {
-            state.store(READY, Ordering::Release);
+            *state = State::Ready(family.clone());
         }
-        (state.load(Ordering::Acquire) == READY).then(|| FontId::new(size, family))
+        match &*state {
+            State::Ready(family) => Some(FontId::new(size, family.clone())),
+            _ => None,
+        }
     }
 }
 
