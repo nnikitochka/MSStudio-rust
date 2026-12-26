@@ -26,7 +26,6 @@ use std::{
 };
 mod input;
 mod links;
-#[cfg(windows)]
 mod nerd_font;
 mod scrollbar;
 mod selection_scroll;
@@ -104,7 +103,6 @@ pub(super) struct Pane {
     restart: Option<servers::PendingRestart>,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
-    #[cfg(windows)]
     nerd_font: nerd_font::NerdFont,
     grid: Cell<Option<Grid>>,
     size: Cell<Size>,
@@ -670,7 +668,6 @@ impl Pane {
         let mut cache = self.screen.borrow_mut();
         if ui.is_enabled() || cache.is_none() {
             if let Some(screen) = session.screen(cache.is_none()) {
-                #[cfg(windows)]
                 self.nerd_font.request_if_needed(ui.ctx(), &screen);
                 *cache = Some(screen);
             }
@@ -716,13 +713,11 @@ impl Pane {
             .then(|| ui.input(|i| i.pointer.hover_pos()))
             .flatten()
             .and_then(|pos| links::hit(screen, grid, pos));
-        #[cfg(windows)]
         let nerd = self.nerd_font.font(ui.ctx(), metrics::BODY_SIZE);
         paint_screen(
             &painter,
             grid,
             screen,
-            #[cfg(windows)]
             nerd.as_ref(),
             model.active,
             (links_enabled, hovered_link),
@@ -1497,7 +1492,7 @@ fn paint_screen(
     painter: &egui::Painter,
     grid: Grid,
     screen: &Screen,
-    #[cfg(windows)] nerd: Option<&FontId>,
+    nerd: Option<&FontId>,
     active: bool,
     links: (bool, Option<&msstudio::terminal::TerminalLink>),
     blue: Color32,
@@ -1624,7 +1619,6 @@ fn paint_screen(
         } else {
             FontId::monospace(metrics::BODY_SIZE)
         };
-        #[cfg(windows)]
         let font = if let Some(nerd) = nerd
             && nerd_font::private_use(c.character)
             && painter

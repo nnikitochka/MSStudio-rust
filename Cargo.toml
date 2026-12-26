@@ -12,6 +12,9 @@ alacritty_terminal = { version = "=0.26.0", path = "vendor/alacritty_terminal", 
 egui-winit = { version = "=0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
 raw-window-handle = "=0.6.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links", "wayland", "x11"] }
+# Повторно используем зависимости системного font provider eframe для PUA терминала.
+fontique = { version = "=0.13.0", default-features = false, features = ["system", "fontconfig-dlopen"] }
+skrifa = { version = "=0.49.0", default-features = false, features = ["std", "autohint_shaping"] }
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
 regex = "=1.13.2"

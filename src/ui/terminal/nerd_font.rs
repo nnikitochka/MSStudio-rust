@@ -7,76 +7,16 @@ use eframe::egui::{
 use msstudio::terminal::Screen;
 use std::{
     cell::RefCell,
-    ffi::{OsStr, OsString},
-    fs::OpenOptions,
-    io::Read,
-    os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
-use windows_sys::Win32::{
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
-    System::SystemInformation::GetWindowsDirectoryW,
-};
+
+mod discovery;
+use discovery::installed_font;
 
 const FAMILY: &str = "terminal-installed-nerd";
-const LIMIT: u64 = 5 * 1024 * 1024;
 
 pub(super) fn private_use(c: char) -> bool {
     matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
-}
-
-fn system_fonts() -> Option<PathBuf> {
-    let mut buffer = [0u16; 260];
-    // SAFETY: буфер жив и передаётся точная ёмкость.
-    let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    (len > 0 && len < buffer.len())
-        .then(|| PathBuf::from(OsString::from_wide(&buffer[..len])).join("Fonts"))
-}
-
-fn read_font(path: &Path) -> Option<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.len() > LIMIT
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= LIMIT && bytes.starts_with(&[0, 1, 0, 0])).then_some(bytes)
-}
-
-fn installed_font() -> Option<Vec<u8>> {
-    let user = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("Microsoft/Windows/Fonts"));
-    let system = system_fonts();
-    // Известные имена обычных локальных установок. Нет обхода диска и скачивания.
-    for name in [
-        "JetBrainsMonoNLNerdFontMono-Regular.ttf",
-        "JetBrainsMonoNerdFontMono-Regular.ttf",
-        "JetBrainsMonoNLNerdFont-Regular.ttf",
-        "JetBrainsMonoNerdFont-Regular.ttf",
-        "CaskaydiaCoveNerdFontMono-Regular.ttf",
-        "MesloLGMNerdFontMono-Regular.ttf",
-    ] {
-        for directory in [user.as_ref(), system.as_ref()].into_iter().flatten() {
-            if let Some(bytes) = read_font(&directory.join(OsStr::new(name))) {
-                return Some(bytes);
-            }
-        }
-    }
-    None
 }
 
 #[derive(Default)]
@@ -184,6 +124,41 @@ mod tests {
                 );
             })
             .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn ordinary_terminal_output_never_starts_discovery() {
+        use msstudio::terminal::{CellView, Flags, Mode, RGB};
+        let black = RGB { r: 0, g: 0, b: 0 };
+        let screen = Screen {
+            columns: 4,
+            rows: 1,
+            mode: Mode::NONE,
+            scroll_offset: 0,
+            history_size: 0,
+            selection_line: None,
+            background: black,
+            cursor: None,
+            cells: ['A', 'я', '🦊', ' ']
+                .into_iter()
+                .enumerate()
+                .map(|(column, character)| CellView {
+                    row: 0,
+                    column,
+                    character,
+                    combining: vec![],
+                    foreground: black,
+                    background: black,
+                    flags: Flags::empty(),
+                })
+                .collect(),
+            links: vec![],
+        };
+        let nerd = NerdFont::default();
+        for _ in 0..3 {
+            nerd.request_if_needed(&Context::default(), &screen);
+            assert!(matches!(*nerd.state.borrow(), State::Idle));
+        }
     }
 
     #[test]
