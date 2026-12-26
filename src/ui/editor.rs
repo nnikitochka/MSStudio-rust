@@ -1151,15 +1151,21 @@ impl Studio {
                         Stroke::new(1., color(palette.accent)),
                     );
                 }
-                if !visual.is_mapped()
-                    && self.syntax_diagnostics(
+                let combined = response.union(number_response);
+                let error = if visual.fold_map().is_some() {
+                    self.folded_diagnostics(painter, &combined, &active.document, &visual, origin)
+                } else if !visual.is_markdown() {
+                    self.syntax_diagnostics(
                         painter,
-                        &response.union(number_response),
+                        &combined,
                         &active.document,
                         physical,
                         (&visual, origin),
                     )
-                {
+                } else {
+                    false
+                };
+                if error {
                     gutter.diagnostic(row.center().y);
                 }
             }
