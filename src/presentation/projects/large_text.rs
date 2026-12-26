@@ -244,9 +244,9 @@ impl Presentation {
                 && usize::from(keep_end - keep_start)
                     <= msstudio::projects::LARGE_WINDOW_KEEP_BYTES
                 && (if forward {
-                    window_start + u64::from(window_len) < total
+                    keep_end == window_len && window_start + u64::from(window_len) < total
                 } else {
-                    window_start > 0
+                    keep_start == 0 && window_start > 0
                 }) =>
             {
                 let (a, b) = (usize::from(keep_start), usize::from(keep_end));
@@ -344,7 +344,13 @@ impl Presentation {
         tab.seek_pending = false;
         match result {
             Ok(page) => {
-                if page.seek || !(page.offset..=page.end).contains(&tab.offset) {
+                if !page.seek && !(page.offset..=page.end).contains(&tab.offset) {
+                    // The user reversed direction while a passive read was
+                    // pending. Keep the actual old viewport and request
+                    // its new side only if it is still needed.
+                    return true;
+                }
+                if page.seek {
                     tab.offset = page.anchor;
                 }
                 tab.page = Some(page);

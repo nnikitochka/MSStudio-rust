@@ -2490,6 +2490,37 @@ mod tests {
                 forward: true,
             },
         );
+        let remember = |anchor| {
+            Action::PageLargeFile(
+                f.file,
+                P::Remember {
+                    generation,
+                    window_start: before.offset,
+                    window_len: len,
+                    anchor,
+                },
+            )
+        };
+        // A wheel reversal during a passive read must not publish the
+        // result around the now-stale anchor or move the actual viewport.
+        assert_eq!(f.state.dispatch(remember(len - 8192)), Effect::None);
+        assert_eq!(f.state.dispatch(shift), Effect::Changed);
+        let reversing = f.state.take_large_read_request().unwrap();
+        assert_eq!(f.state.dispatch(remember(0)), Effect::None);
+        let result = read_large_window(Ok(f.repo.clone()), &reversing);
+        assert!(f.state.complete_large_read(reversing, result));
+        assert_eq!(
+            f.state
+                .model()
+                .editor
+                .large_text
+                .unwrap()
+                .page
+                .unwrap()
+                .offset,
+            before.offset
+        );
+        assert_eq!(f.state.dispatch(remember(len - 8192)), Effect::None);
         assert_eq!(f.state.dispatch(shift), Effect::Changed);
         let pending = f.state.take_large_read_request().unwrap();
         // Another UI seek while the old read runs is replaceable intent,
@@ -2519,6 +2550,18 @@ mod tests {
         assert_eq!(f.state.dispatch(shift), Effect::None);
         let len = u16::try_from(tail.text.len()).unwrap();
         let anchor = 8192;
+        assert_eq!(
+            f.state.dispatch(Action::PageLargeFile(
+                f.file,
+                P::Remember {
+                    generation,
+                    window_start: tail.offset,
+                    window_len: len,
+                    anchor,
+                }
+            )),
+            Effect::None
+        );
         action(
             &mut f.state,
             &f.repo,
