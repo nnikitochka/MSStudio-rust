@@ -7,3 +7,5 @@
 Артефакты локального прогона: `target/inspection-widget-native/diagnostic-reason/{native.log,native2.log,indicator-tooltip.png,inline-tooltip.png,problems.png,corrected.png}`.
 
 Финальная проверка исходников после уточнения TOML: 35/35 примеров TOML отдельно на действующих toml_edit/toml_parser; `cargo test --release --locked --offline --jobs 2` — 383 теста библиотеки и 466 тестов приложения, ошибок нет (6 пропущено по их существующим условиям); `cargo clippy --release --locked --offline --all-targets --jobs 2 -- -D warnings`, `cargo fmt --all --check` и `git diff --check` — PASS.
+
+После объединения с параллельной dev (`dffd3a6`), в итоговой версии исходников `fe9c7b5`: 383 + 475 = 858 тестов PASS, 6 проигнорировано; строгий Clippy, release build, fmt и diff-check PASS. Итоговый release: 33 153 656 байт, SHA-256 `26098782f016d19908a6e7d5dabf0eee1e8b20282d1c0e16f9f71be99fb4f0d7`. Нативный повтор третьего прогона на этом бинарнике PASS: три локализованных поверхности, переход F2 11:31, исправление и зелёный статус, лог `native-integrated.log`. Остальные ОС нативно не проверялись.
