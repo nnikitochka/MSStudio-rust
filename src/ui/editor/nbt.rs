@@ -15,8 +15,8 @@ use crate::{
     workspace::FileId,
 };
 use eframe::egui::{
-    self, Align, Align2, Event, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui,
-    pos2, text::CCursor, vec2,
+    self, Align, Event, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
+    text::CCursor, vec2,
 };
 use msstudio::nbt::{NbtDocument, NodeId, TagKind};
 use projection::{ARRAY_PAGE, ArrayPage, Projection, Row, container, full_spans};
@@ -190,13 +190,14 @@ impl State {
                     self.choose(doc, Row::Tag(parent));
                 }
             }
-            egui::Key::ArrowRight if matches!(row, Row::Tag(_)) => {
-                if doc.node(id).is_some_and(|node| node.child_count > 0) {
-                    if !self.expanded.contains(&id) {
-                        self.toggle(doc, id);
-                    } else if let Some(next) = next_selectable(&self.rows, index, 1) {
-                        self.choose(doc, next);
-                    }
+            egui::Key::ArrowRight
+                if matches!(row, Row::Tag(_))
+                    && doc.node(id).is_some_and(|node| node.child_count > 0) =>
+            {
+                if !self.expanded.contains(&id) {
+                    self.toggle(doc, id);
+                } else if let Some(next) = next_selectable(&self.rows, index, 1) {
+                    self.choose(doc, next);
                 }
             }
             _ => {}
@@ -279,10 +280,7 @@ pub(super) fn takes_escape(ctx: &egui::Context, model: &EditorNbt) -> bool {
 
 fn copy_text(doc: &NbtDocument, row: Row, column: Column) -> Option<String> {
     match (row, column) {
-        (Row::Tag(id), Column::Name) => doc
-            .name(id)
-            .filter(|name| !name.is_empty())
-            .map(|name| name.into_owned()),
+        (Row::Tag(id), Column::Name) => doc.name(id).map(|name| name.into_owned()),
         (Row::Tag(id), Column::Value) => doc.value(id).map(|value| value.into_owned()),
         (Row::Element(id, index), Column::Value) => {
             doc.array_value(id, index).map(|value| value.to_string())
@@ -574,11 +572,19 @@ impl Studio {
                         .replace("{first}", &first.to_string())
                         .replace("{last}", &last.to_string())
                         .replace("{total}", &page.total.to_string());
-                    painter.text(
-                        pos2(origin.x + galley.size().x + 8., rect.center().y),
-                        Align2::LEFT_CENTER,
+                    let label = painter.layout_no_wrap(
                         label,
                         FontId::proportional(metrics::BODY_SIZE - 1.),
+                        color(self.palette.muted),
+                    );
+                    measured_width =
+                        measured_width.max(indent + galley.size().x + 8. + label.size().x);
+                    painter.galley(
+                        pos2(
+                            origin.x + galley.size().x + 8.,
+                            rect.center().y - label.size().y * 0.5,
+                        ),
+                        label,
                         color(self.palette.muted),
                     );
                     if response.clicked() && enabled {
@@ -664,9 +670,7 @@ impl Studio {
                         (Column::Value, Key::NbtCopyValue),
                     ] {
                         let available = match (row, column) {
-                            (Row::Tag(id), Column::Name) => doc
-                                .name_preview(id, 1)
-                                .is_some_and(|(name, _)| !name.is_empty()),
+                            (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
                             (Row::Tag(_), Column::Value) => !container(node.kind),
                             (Row::Element(..), Column::Value) => true,
                             _ => false,

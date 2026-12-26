@@ -140,6 +140,16 @@ impl RowMap {
     pub(super) fn range(&self) -> Range<usize> {
         self.source.clone()
     }
+    /// Начала значений на реально видимых фрагментах. У свёртки виден
+    /// только сам открывающий токен, но не значения скрытых потомков.
+    pub(super) fn visible_value_starts(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.parts.iter().map(|part| match &part.kind {
+            PartKind::Placeholder => {
+                part.source.start..(part.source.start + 1).min(part.source.end)
+            }
+            _ => part.source.clone(),
+        })
+    }
     fn to_display(part: &Part, byte: usize, rendered: &str) -> Option<usize> {
         if byte < part.source.start || byte > part.source.end {
             return None;
