@@ -303,7 +303,7 @@ impl ProjectIo {
                             .list(&scope, &request.cancel)
                             .map(LogResult::List),
                         LogOperation::Duration { scope, entries } => repository
-                            .durations(&scope, &entries, &request.cancel)
+                            .analyses(&scope, &entries, &request.cancel)
                             .map(LogResult::Duration),
                         LogOperation::Open {
                             scope,

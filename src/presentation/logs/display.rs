@@ -178,7 +178,7 @@ fn clip_range(range: Range<usize>, clip: &Range<usize>) -> Option<Range<usize>> 
     (a < b).then(|| a - clip.start..b - clip.start)
 }
 
-fn severity_style(style: SeverityStyle) -> Style {
+pub(crate) fn severity_style(style: SeverityStyle) -> Style {
     let color = |value| match value {
         LoggerColor::Ansi(index) => Color::Ansi(index),
         LoggerColor::Rgb(rgb) => Color::Rgb(rgb),

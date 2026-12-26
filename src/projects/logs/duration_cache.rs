@@ -1,5 +1,5 @@
 //! Постоянный ограниченный кэш результатов разбора, не содержимого логов.
-use super::{FileStamp, LogEntry, LogScope, log_kind};
+use super::{FileStamp, LogAnalysis, LogEntry, LogScope, LogSeverityCounts, log_kind};
 use crate::local_metadata;
 use crate::projects::{ProjectId, ServerRootId, stored_path};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use std::{
 
 const CACHE_FILE: &str = "log-durations.json";
 const LOCK_FILE: &str = "log-durations.lock";
-const VERSION: u32 = 1; // bump for any timestamp parser/measurement semantic change
+const VERSION: u32 = 2; // v1 не содержит подтверждённых счётчиков
 const MAX_RECORDS: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MILLIS: u64 = 10_000 * 366 * 86_400_000;
@@ -55,23 +55,29 @@ impl Key {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Value {
-    Unknown,
-    Millis(u64),
+#[serde(deny_unknown_fields)]
+struct Value {
+    millis: Option<u64>,
+    counts: Option<LogSeverityCounts>,
 }
 impl Value {
-    fn new(duration: Option<Duration>) -> Self {
-        duration.map_or(Self::Unknown, |d| Self::Millis(d.as_millis() as u64))
+    fn new(analysis: LogAnalysis) -> Self {
+        Self {
+            millis: analysis.duration.map(|d| d.as_millis() as u64),
+            counts: analysis.counts,
+        }
     }
-    fn duration(self) -> Option<Duration> {
-        match self {
-            Self::Unknown => None,
-            Self::Millis(n) => Some(Duration::from_millis(n)),
+    fn analysis(self) -> LogAnalysis {
+        LogAnalysis {
+            duration: self.millis.map(Duration::from_millis),
+            counts: self.counts,
         }
     }
     fn valid(self) -> bool {
-        !matches!(self, Self::Millis(n) if n > MAX_MILLIS)
+        self.millis.is_none_or(|n| n <= MAX_MILLIS)
+            && self.counts.is_none_or(|n| {
+                u64::from(n.warnings) + u64::from(n.errors) <= super::duration::MAX_BYTES
+            })
     }
 }
 
@@ -131,23 +137,23 @@ impl DurationCache {
         Self::read(storage).unwrap_or_default()
     }
 
-    pub(super) fn lookup(&self, scope: &LogScope, entry: &LogEntry) -> Option<Option<Duration>> {
+    pub(super) fn lookup(&self, scope: &LogScope, entry: &LogEntry) -> Option<LogAnalysis> {
         let key = Key::new(scope, entry)?;
         self.records
             .iter()
             .rev()
             .find(|r| r.key == key)
-            .map(|r| r.value.duration())
+            .map(|r| r.value.analysis())
     }
 
-    fn insert(&mut self, scope: &LogScope, entry: &LogEntry, duration: Option<Duration>) {
+    fn insert(&mut self, scope: &LogScope, entry: &LogEntry, analysis: LogAnalysis) {
         let Some(key) = Key::new(scope, entry) else {
             return;
         };
         self.records.retain(|r| !r.key.same_path(&key));
         self.records.push(Record {
             key,
-            value: Value::new(duration),
+            value: Value::new(analysis),
         });
         if self.records.len() > MAX_RECORDS {
             self.records.drain(..self.records.len() - MAX_RECORDS);
@@ -156,11 +162,7 @@ impl DurationCache {
 
     /// Modify only on a verified miss/batch. Independent lock + reread preserves
     /// other app instances' entries; hit-only batches do not touch the file.
-    pub(super) fn store(
-        storage: &Path,
-        scope: &LogScope,
-        entries: &[(&LogEntry, Option<Duration>)],
-    ) {
+    pub(super) fn store(storage: &Path, scope: &LogScope, entries: &[(&LogEntry, LogAnalysis)]) {
         if entries.is_empty() {
             return;
         }
@@ -170,8 +172,8 @@ impl DurationCache {
         let Ok(mut cache) = Self::read(storage) else {
             return;
         };
-        for (entry, duration) in entries {
-            cache.insert(scope, entry, *duration);
+        for (entry, analysis) in entries {
+            cache.insert(scope, entry, *analysis);
         }
         loop {
             match local_metadata::encode_json(&cache, MAX_BYTES) {
@@ -215,14 +217,23 @@ mod tests {
         let dir = root.join("logs");
         fs::create_dir(&dir).unwrap();
         let positive = dir.join(OsString::from_vec(b"native-\xff.log".to_vec()));
-        fs::write(&positive, "[12:00:00 INFO]: start\n[12:05:00 INFO]: end\n").unwrap();
+        fs::write(&positive, "[12:00:00 INFO]: start\n[12:05:00 WARN]: end\n").unwrap();
         let negative = dir.join("unknown.log");
         fs::write(&negative, "no timestamp").unwrap();
         let cancel = AtomicBool::new(false);
         let logs = LogsRepository::new(&repo);
         let listing = logs.list(&scope, &cancel).unwrap();
-        let expected = vec![Some(Duration::from_secs(300)), None];
-        let result = logs.durations(&scope, &listing.rows, &cancel).unwrap();
+        let expected = vec![
+            LogAnalysis {
+                duration: Some(Duration::from_secs(300)),
+                counts: Some(LogSeverityCounts {
+                    warnings: 1,
+                    errors: 0,
+                }),
+            },
+            LogAnalysis::default(),
+        ];
+        let result = logs.analyses(&scope, &listing.rows, &cancel).unwrap();
         let measured = |entry: &LogEntry| {
             result
                 .iter()
@@ -259,7 +270,7 @@ mod tests {
             revision: scope.binding.revision() + 1,
         };
         assert_eq!(cache.lookup(&rebound, a), None);
-        let hits = logs.durations(&scope, &listing.rows, &cancel).unwrap();
+        let hits = logs.analyses(&scope, &listing.rows, &cancel).unwrap();
         assert_eq!(hits, result);
         // No cache rewrite or timestamp churn on a hit-only batch.
         assert_eq!(fs::read(&cache_file).unwrap(), bytes);
@@ -269,7 +280,7 @@ mod tests {
         );
         fs::write(
             &positive,
-            "[12:00:00 INFO]: start\n[12:06:00 INFO]: changed\n",
+            "[12:00:00 INFO]: start\n[12:06:00 ERROR]: changed\n",
         )
         .unwrap();
         let fresh = logs.list(&scope, &cancel).unwrap();
@@ -280,29 +291,41 @@ mod tests {
             .unwrap();
         assert_eq!(cache.lookup(&scope, fresh_a), None);
         assert_eq!(
-            logs.durations(&scope, std::slice::from_ref(a), &cancel)
+            logs.analyses(&scope, std::slice::from_ref(a), &cancel)
                 .unwrap()[0]
                 .1,
             Err(LogError::Changed)
         );
         assert_eq!(
-            logs.durations(&scope, std::slice::from_ref(fresh_a), &cancel)
+            logs.analyses(&scope, std::slice::from_ref(fresh_a), &cancel)
                 .unwrap()[0]
                 .1,
-            Ok(Some(Duration::from_secs(360)))
+            Ok(LogAnalysis {
+                duration: Some(Duration::from_secs(360)),
+                counts: Some(LogSeverityCounts {
+                    warnings: 0,
+                    errors: 1
+                })
+            })
         );
         let cache = DurationCache::load(repo.storage_path());
         assert_eq!(cache.lookup(&scope, a), None);
         assert_eq!(
             cache.lookup(&scope, fresh_a),
-            Some(Some(Duration::from_secs(360)))
+            Some(LogAnalysis {
+                duration: Some(Duration::from_secs(360)),
+                counts: Some(LogSeverityCounts {
+                    warnings: 0,
+                    errors: 1
+                })
+            })
         );
-        assert_eq!(cache.lookup(&scope, b), Some(None));
+        assert_eq!(cache.lookup(&scope, b), Some(LogAnalysis::default()));
         // Source bytes remain untouched by the repository.
         assert_eq!(fs::read_to_string(&negative).unwrap(), "no timestamp");
         assert_eq!(
             fs::read_to_string(&positive).unwrap(),
-            "[12:00:00 INFO]: start\n[12:06:00 INFO]: changed\n"
+            "[12:00:00 INFO]: start\n[12:06:00 ERROR]: changed\n"
         );
     }
 
@@ -329,7 +352,10 @@ mod tests {
         let b = &listing.rows[1];
         let storage = repo.storage_path();
         let cache = storage.join(CACHE_FILE);
-        let value = Some(Duration::from_secs(60));
+        let value = LogAnalysis {
+            duration: Some(Duration::from_secs(60)),
+            counts: Some(LogSeverityCounts::default()),
+        };
         DurationCache::store(storage, &scope, &[(a, value)]);
         // Simulate second account/process: the cache lock is best-effort,
         // so opening/measuring a log never waits behind cache persistence.
@@ -338,7 +364,7 @@ mod tests {
             .unwrap();
         let before = fs::read(&cache).unwrap();
         assert_eq!(
-            logs.durations(&scope, std::slice::from_ref(b), &cancel)
+            logs.analyses(&scope, std::slice::from_ref(b), &cancel)
                 .unwrap()[0]
                 .1,
             Ok(value)
@@ -347,15 +373,19 @@ mod tests {
         drop(lock);
         let another = ProjectRepository::new(storage.to_path_buf());
         LogsRepository::new(&another)
-            .durations(&scope, std::slice::from_ref(b), &cancel)
+            .analyses(&scope, std::slice::from_ref(b), &cancel)
             .unwrap();
         let both = DurationCache::load(storage);
         assert_eq!(both.lookup(&scope, a), Some(value));
         assert_eq!(both.lookup(&scope, b), Some(value));
-        for corrupt in [b"{broken".as_slice(), b"{\"version\":999,\"records\":[]}"] {
+        for corrupt in [
+            b"{broken".as_slice(),
+            b"{\"version\":999,\"records\":[]}",
+            b"{\"version\":1,\"records\":[]}",
+        ] {
             fs::write(&cache, corrupt).unwrap();
             assert_eq!(DurationCache::load(storage).lookup(&scope, a), None);
-            logs.durations(&scope, &listing.rows, &cancel).unwrap();
+            logs.analyses(&scope, &listing.rows, &cancel).unwrap();
             assert_eq!(DurationCache::load(storage).lookup(&scope, a), Some(value));
         }
         fs::File::create(&cache)
@@ -363,9 +393,18 @@ mod tests {
             .set_len(MAX_BYTES as u64 + 1)
             .unwrap();
         assert_eq!(DurationCache::load(storage).lookup(&scope, a), None);
-        logs.durations(&scope, &listing.rows, &cancel).unwrap();
+        logs.analyses(&scope, &listing.rows, &cancel).unwrap();
         assert!(fs::metadata(&cache).unwrap().len() < MAX_BYTES as u64);
         assert_eq!(DurationCache::load(storage).lookup(&scope, b), Some(value));
+        // A real v1 positive hit must never masquerade as zero warnings/errors.
+        let old_cache = serde_json::json!({
+            "version": 1,
+            "records": [{ "key": Key::new(&scope, a).unwrap(), "value": {"millis": 60_000}}]
+        });
+        fs::write(&cache, serde_json::to_vec(&old_cache).unwrap()).unwrap();
+        assert_eq!(DurationCache::load(storage).lookup(&scope, a), None);
+        logs.analyses(&scope, &listing.rows, &cancel).unwrap();
+        assert_eq!(DurationCache::load(storage).lookup(&scope, a), Some(value));
         // At the entry cap, drop oldest records rather than growing without a limit.
         let key = Key::new(&scope, a).unwrap();
         let mut bounded = DurationCache {
@@ -375,7 +414,7 @@ mod tests {
                     key.relative = format!("logs/{}.log", i).into();
                     Record {
                         key,
-                        value: Value::Unknown,
+                        value: Value::new(LogAnalysis::default()),
                     }
                 })
                 .collect(),

@@ -26,7 +26,7 @@ pub(crate) use build_live::BuildRequest;
 pub(crate) use editing::EditExit;
 pub(crate) use logs::{
     DisplayLogPage, LogByteMap, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel,
-    LogsModel,
+    LogsModel, severity_style,
 };
 use msstudio::{
     config_search::SearchWorker,

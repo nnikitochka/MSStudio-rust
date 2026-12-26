@@ -2,8 +2,8 @@
 use super::{Effect, FocusTarget, LargePageAction, PanelId, Presentation};
 use crate::localization::Key;
 use msstudio::projects::{
-    DURATION_BATCH, LARGE_WINDOW_KEEP_BYTES, LargeWindowPosition, LogDurationResult, LogEntry,
-    LogError, LogHit, LogIdentity, LogListing, LogScope, LogSearchResult, LoggerProfile,
+    DURATION_BATCH, LARGE_WINDOW_KEEP_BYTES, LargeWindowPosition, LogAnalysis, LogAnalysisResult,
+    LogEntry, LogError, LogHit, LogIdentity, LogListing, LogScope, LogSearchResult, LoggerProfile,
     MAX_QUERY_CHARS, OpenLog, WatchEvent,
 };
 use std::{
@@ -16,14 +16,14 @@ use std::{
 };
 
 mod display;
-pub(crate) use display::{DisplayLogPage, LogByteMap};
+pub(crate) use display::{DisplayLogPage, LogByteMap, severity_style};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const DURATION_QUIET: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy)]
 enum DurationOutcome {
-    Verified(Option<Duration>),
+    Verified(LogAnalysis),
     // A changed/missing/unreadable file is not a verified negative.
     // Suppress repeated demands only until the next list revision/reopen.
     Unverified,
@@ -82,7 +82,7 @@ pub(crate) struct LogRequest {
 }
 pub(crate) enum LogResult {
     List(LogListing),
-    Duration(Vec<LogDurationResult>),
+    Duration(Vec<LogAnalysisResult>),
     Search(LogSearchResult),
     Open(Arc<OpenLog>, DisplayLogPage),
     Page(DisplayLogPage),
@@ -101,6 +101,7 @@ pub(crate) struct LogsModel {
     durations: Arc<Durations>,
     duration_quiet: Arc<HashSet<LogIdentity>>,
     duration_available: bool,
+    pub profile: Option<Arc<LoggerProfile>>,
     pub selected: Option<usize>,
     pub query: Arc<str>,
     pub content: Option<Arc<LogSearchResult>>,
@@ -114,10 +115,10 @@ pub(crate) struct LogsModel {
     pub has_scope: bool,
 }
 impl LogsModel {
-    pub fn duration(&self, row: usize) -> Option<Duration> {
+    pub fn analysis(&self, row: usize) -> Option<LogAnalysis> {
         let identity = self.listing.as_ref()?.rows.get(row)?.identity.as_ref()?;
         match self.durations.get(identity)? {
-            DurationOutcome::Verified(duration) => *duration,
+            DurationOutcome::Verified(analysis) => Some(*analysis),
             DurationOutcome::Unverified => None,
         }
     }
@@ -758,6 +759,7 @@ impl LogsState {
             durations: self.durations.clone(),
             duration_quiet: self.duration_quiet.clone(),
             duration_available: self.duration_available(),
+            profile: self.profile_cache.clone(),
             selected: self.selected,
             query: self.query.clone(),
             content: self.content.clone(),
@@ -1090,7 +1092,16 @@ mod tests {
             let LogOperation::Duration { entries, .. } = &request.operation else {
                 panic!("duration")
             };
-            LogResult::Duration(vec![(entries[0].identity.clone().unwrap(), Ok(value))])
+            LogResult::Duration(vec![(
+                entries[0].identity.clone().unwrap(),
+                Ok(LogAnalysis {
+                    duration: value,
+                    counts: value.map(|_| msstudio::projects::LogSeverityCounts {
+                        warnings: 2,
+                        errors: 1,
+                    }),
+                }),
+            )])
         };
         assert!(!state.model(true).busy);
         assert!(!state.measure_durations(generation, &[row_b]));
@@ -1117,8 +1128,15 @@ mod tests {
         assert_eq!(state.generation, generation);
         assert_eq!(state.selected, Some(row_b));
         assert_eq!(
-            state.model(true).duration(row_a),
+            state.model(true).analysis(row_a).and_then(|a| a.duration),
             Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            state.model(true).analysis(row_a).unwrap().counts,
+            Some(msstudio::projects::LogSeverityCounts {
+                warnings: 2,
+                errors: 1
+            })
         );
         assert!(!state.model(true).wants_duration(row_a));
         assert!(state.measure_durations(generation, &[row_b]));
@@ -1134,7 +1152,10 @@ mod tests {
             LogResult::List(logs.list(&scope, &cancel).unwrap())
         ));
         assert_eq!(
-            state.model(true).duration(row(&state, "a.log")),
+            state
+                .model(true)
+                .analysis(row(&state, "a.log"))
+                .and_then(|a| a.duration),
             Some(Duration::from_secs(60))
         );
         assert!(!state.model(true).wants_duration(row(&state, "b.log")));
@@ -1151,7 +1172,13 @@ mod tests {
             list.serial,
             LogResult::List(logs.list(&scope, &cancel).unwrap())
         ));
-        assert_eq!(state.model(true).duration(row(&state, "a.log")), None);
+        assert_eq!(
+            state
+                .model(true)
+                .analysis(row(&state, "a.log"))
+                .and_then(|a| a.duration),
+            None
+        );
         assert!(!state.model(true).wants_duration(row(&state, "a.log")));
         assert!(state.model(true).wants_duration(row(&state, "c.log.gz")));
         // Another changed stamp while quiet cannot starve the same archive.
