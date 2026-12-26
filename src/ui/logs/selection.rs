@@ -25,7 +25,7 @@ fn state_id() -> Id {
     Id::unique("read-only-page-selection")
 }
 
-pub(super) fn clear(context: &egui::Context) {
+pub(in crate::ui) fn clear(context: &egui::Context) {
     context.data_mut(|data| data.remove::<Selection>(state_id()));
 }
 
@@ -34,6 +34,7 @@ struct Owner {
     widget: Id,
     offset: u64,
     visible: Weak<str>,
+    generation: Option<u64>,
 }
 
 impl Owner {
@@ -42,13 +43,59 @@ impl Owner {
             widget: page.widget,
             offset: page.offset,
             visible: Arc::downgrade(page.visible),
+            generation: page.generation,
         }
     }
 
     fn matches(&self, page: &ReadOnlyPage<'_>) -> bool {
         self.widget == page.widget
+            && self.generation == page.generation
             && self.offset == page.offset
             && self.visible.ptr_eq(&Arc::downgrade(page.visible))
+    }
+    fn same_stream(&self, page: &ReadOnlyPage<'_>) -> bool {
+        self.widget == page.widget
+            && self.generation.is_some()
+            && self.generation == page.generation
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Canonical {
+    primary: (u64, bool),
+    secondary: (u64, bool),
+}
+impl Canonical {
+    fn from_range(page: &ReadOnlyPage<'_>, range: CCursorRange) -> Self {
+        let at = |cursor: CCursor| {
+            let byte = page
+                .visible
+                .char_indices()
+                .nth(cursor.index.0)
+                .map_or(page.visible.len(), |(i, _)| i);
+            (page.offset + byte as u64, cursor.prefer_next_row)
+        };
+        Self {
+            primary: at(range.primary),
+            secondary: at(range.secondary),
+        }
+    }
+    fn into_range(self, page: &ReadOnlyPage<'_>) -> Option<CCursorRange> {
+        let at = |(byte, prefer_next_row): (u64, bool)| {
+            let local = usize::try_from(byte.checked_sub(page.offset)?).ok()?;
+            Some(CCursor {
+                index: CharIndex(page.visible.get(..local)?.chars().count()),
+                prefer_next_row,
+            })
+        };
+        Some(CCursorRange {
+            primary: at(self.primary)?,
+            secondary: at(self.secondary)?,
+            h_pos: None,
+        })
+    }
+    fn range(self) -> std::ops::Range<u64> {
+        self.primary.0.min(self.secondary.0)..self.primary.0.max(self.secondary.0)
     }
 }
 
@@ -80,6 +127,7 @@ struct Selection {
     drag: Option<Drag>,
     settled: Option<CCursorRange>,
     geometry: Option<Geometry>,
+    canonical: Option<(CCursorRange, Canonical)>,
 }
 
 impl Selection {
@@ -91,6 +139,7 @@ impl Selection {
             drag: None,
             settled: None,
             geometry: None,
+            canonical: None,
         }
     }
 
@@ -106,6 +155,45 @@ impl Selection {
         self.drag = None;
         self.settled = None;
         self.geometry = None;
+        self.canonical = None;
+    }
+    fn remember(&mut self, page: &ReadOnlyPage<'_>) {
+        if page.generation.is_none() {
+            return;
+        }
+        let Some(range) = self.cursor.char_range() else {
+            self.canonical = None;
+            return;
+        };
+        if self.canonical.is_none_or(|(old, _)| old != range) {
+            self.canonical = Some((range, Canonical::from_range(page, range)));
+        }
+    }
+    fn rebase(&mut self, page: &ReadOnlyPage<'_>, galley: &Arc<Galley>) -> bool {
+        if !self.owner.same_stream(page) {
+            return false;
+        }
+        let Some((old, absolute)) = self.canonical else {
+            self.owner = Owner::new(page);
+            return true;
+        };
+        let Some(range) = absolute.into_range(page) else {
+            return false;
+        };
+        self.owner = Owner::new(page);
+        self.cursor = TextCursorState::from(range);
+        self.canonical = Some((range, absolute));
+        self.geometry = None;
+        if self.settled == Some(old) {
+            self.settled = Some(range)
+        } else {
+            self.settled = None;
+        }
+        if let Some(drag) = &mut self.drag {
+            drag.lead = range.primary;
+            drag.galley = Arc::downgrade(galley);
+        }
+        true
     }
 }
 
@@ -275,7 +363,7 @@ fn select_text(galley: &Galley, range: CCursorRange) -> String {
     }
 }
 
-fn keyboard(ui: &Ui, state: &mut Selection, galley: &Galley, widget: Id) {
+fn keyboard(ui: &Ui, state: &mut Selection, galley: &Galley, widget: Id, continuous: bool) {
     let mut range = state
         .cursor
         .char_range()
@@ -288,7 +376,7 @@ fn keyboard(ui: &Ui, state: &mut Selection, galley: &Galley, widget: Id) {
             if matches!(event, Event::Copy | Event::Cut)
                 || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt)
             {
-                copied = Some(select_text(galley, range));
+                if !continuous || !range.is_empty() { copied = Some(select_text(galley, range)); }
                 false
             } else if matches!(event, Event::Key { modifiers, .. } if modifiers.alt) {
                 true
@@ -394,6 +482,16 @@ fn paint(ui: &Ui, state: &mut Selection, galley: Arc<Galley>, origin: Pos2, clip
 
 fn queued_owner_loss(actions: &[Action]) -> bool {
     actions.iter().any(|action| {
+        if matches!(
+            action,
+            Action::PageLargeFile(
+                _,
+                crate::presentation::LargePageAction::Shift { .. }
+                    | crate::presentation::LargePageAction::Remember { .. }
+            )
+        ) {
+            return false;
+        }
         matches!(
             action,
             Action::Escape
@@ -441,7 +539,7 @@ fn queued_owner_loss(actions: &[Action]) -> bool {
     })
 }
 
-pub(super) fn show(
+pub(in crate::ui) fn show(
     ui: &mut Ui,
     viewport: Rect,
     margin: Margin,
@@ -463,7 +561,8 @@ pub(super) fn show(
     let frame = ctx.cumulative_frame_nr();
     let mut state = ctx
         .data(|d| d.get_temp::<Selection>(state_id()))
-        .filter(|s| s.owner.matches(page) && frame.saturating_sub(s.frame) <= 1)
+        .filter(|s| frame.saturating_sub(s.frame) <= 1)
+        .and_then(|mut s| (s.owner.matches(page) || s.rebase(page, &galley)).then_some(s))
         .unwrap_or_else(|| Selection::new(page, frame));
     state.frame = frame;
     let (focused, visible, down, press, released, other_button, gone, escape, shift, pointer, now) = ui.input(|input| (
@@ -489,6 +588,7 @@ pub(super) fn show(
         .inverse();
     let pointer = pointer.map(|p| from_global * p);
     let press = press.map(|p| from_global * p);
+    let is_scrollbar = |p| page.generation.is_none() && scrollbar_press(p, clip, max);
     let started = enabled
         && ctx.current_pass_index() == 0
         && !other_button
@@ -496,9 +596,7 @@ pub(super) fn show(
         && !escape
         && (response.is_pointer_button_down_on()
             || response.clicked_by(egui::PointerButton::Primary))
-        && press.is_some_and(|p| {
-            clip.contains(p) && response.rect.contains(p) && !scrollbar_press(p, clip, max)
-        });
+        && press.is_some_and(|p| clip.contains(p) && response.rect.contains(p) && !is_scrollbar(p));
     if started {
         let p = press.unwrap();
         let raw = galley.cursor_from_pos(p - origin);
@@ -606,7 +704,13 @@ pub(super) fn show(
         ctx.set_cursor_icon(CursorIcon::Text);
     }
     if owns && state.drag.is_none() {
-        keyboard(ui, &mut state, &galley, response.id);
+        keyboard(
+            ui,
+            &mut state,
+            &galley,
+            response.id,
+            page.generation.is_some(),
+        );
         let range = state.cursor.char_range();
         if !down && range != state.settled {
             state.settled = range;
@@ -617,6 +721,7 @@ pub(super) fn show(
             }
         }
     }
+    state.remember(page);
     paint(ui, &mut state, galley, origin, clip);
     ctx.data_mut(|d| d.insert_temp(state_id(), state));
 }
@@ -775,6 +880,7 @@ mod tests {
                 editor_active: true,
                 busy: false,
                 seed: None,
+                generation: None,
             }
         }
         let owner = Owner::new(&page(&old));
@@ -825,6 +931,7 @@ mod tests {
                         editor_active: true,
                         busy: false,
                         seed: None,
+                        generation: None,
                     };
                     ScrollArea::both()
                         .id_salt("test-viewport")
@@ -873,5 +980,63 @@ mod tests {
         copy.drop_without_applying_deltas();
         assert_eq!(state().cursor.char_range().unwrap(), advanced);
         assert!(state().drag.is_none());
+    }
+}
+
+/// Current canonical selection and outside-drag direction of a continuous
+/// viewer only. A changed/reopened stream never inherits a prior range.
+pub(in crate::ui) fn continuous_selection(
+    ctx: &egui::Context,
+    page: &ReadOnlyPage<'_>,
+) -> (Option<std::ops::Range<u64>>, i32) {
+    let Some(state) = ctx
+        .data(|d| d.get_temp::<Selection>(state_id()))
+        .filter(|s| s.owner.same_stream(page))
+    else {
+        return (None, 0);
+    };
+    let range = state
+        .canonical
+        .map(|(_, a)| a.range())
+        .filter(|r| !r.is_empty());
+    let direction = state
+        .drag
+        .as_ref()
+        .map_or(0, |d| overflow(d.pointer, d.clip)[1].signum());
+    (range, direction)
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    #[test]
+    fn canonical_selection_maps_over_prepend_and_refuses_evicted_endpoint() {
+        let old: Arc<str> = Arc::from("β🚀\r\nlast");
+        let new: Arc<str> = Arc::from("first\nβ🚀\r\nlast\nnew");
+        let page = ReadOnlyPage {
+            widget: Id::unique("stream"),
+            offset: 106,
+            visible: &old,
+            styles: None,
+            editor_active: true,
+            busy: false,
+            seed: None,
+            generation: Some(1),
+        };
+        let range = CCursorRange::two(CCursor::new(0), CCursor::new(2));
+        let exact = Canonical::from_range(&page, range);
+        let prepended = ReadOnlyPage {
+            offset: 100,
+            visible: &new,
+            ..page
+        };
+        let mapped = exact.into_range(&prepended).unwrap();
+        assert_eq!(mapped.slice_str(&new), "β🚀");
+        let evicted = ReadOnlyPage {
+            offset: 107,
+            visible: &new,
+            ..prepended
+        };
+        assert!(exact.into_range(&evicted).is_none());
     }
 }

@@ -76,6 +76,13 @@ impl Studio {
         {
             super::logs::clear_viewer_cache(ui.ctx());
         }
+        if model
+            .large_text
+            .as_ref()
+            .is_none_or(|large| large.page.is_none())
+        {
+            super::large_text::clear_cache(ui.ctx());
+        }
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());
         }

@@ -414,6 +414,7 @@ pub(super) fn render(
         composing_document: super::surface::composition_active(ui.ctx(), widget),
         body_has_pointer: super::surface::pointer_captured(ui.ctx(), doc),
         seed: None,
+        loaded_scope: false,
     };
     render_target(ui, body, target, || initial_caret(doc), language, theme)
 }
@@ -429,6 +430,7 @@ struct FindTarget<'a> {
     composing_document: bool,
     body_has_pointer: bool,
     seed: Option<&'a str>,
+    loaded_scope: bool,
 }
 
 fn render_target<'a>(
@@ -450,6 +452,7 @@ fn render_target<'a>(
         composing_document,
         body_has_pointer,
         seed,
+        loaded_scope,
     } = target;
     let id = state_id(widget);
     let enabled = ui.is_enabled()
@@ -549,6 +552,7 @@ fn render_target<'a>(
                 theme,
                 editable,
                 composing,
+                loaded_scope,
             },
         )
     };
@@ -711,6 +715,7 @@ pub(in crate::ui) struct LogFindTarget<'a> {
     pub text: &'a Arc<str>,
     pub editor_active: bool,
     pub seed: Option<&'a str>,
+    pub loaded_scope: bool,
 }
 pub(in crate::ui) fn render_log(
     ui: &mut Ui,
@@ -724,6 +729,7 @@ pub(in crate::ui) fn render_log(
         text,
         editor_active,
         seed,
+        loaded_scope,
     } = input;
     let source = TextSource::Static(text.clone());
     ui.interact(
@@ -747,6 +753,7 @@ pub(in crate::ui) fn render_log(
         composing_document: false,
         body_has_pointer: false,
         seed,
+        loaded_scope,
     };
     let (body, frame) = if editor_active {
         render_target(ui, body, target, || (0, None), language, theme)

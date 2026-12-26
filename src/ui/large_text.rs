@@ -3,7 +3,6 @@ use eframe::egui::{Align, Button, Frame, Id, Layout, Modal, Rect, Ui};
 use super::{
     Studio,
     editor::find,
-    logs::ReadOnlyPage,
     modal_action::{self, Fields},
     widgets::{color, section},
 };
@@ -11,6 +10,11 @@ use crate::{
     localization::{Key, Localization},
     presentation::{Action, EditorLargeText, LargeDialogModel, LargePageAction},
 };
+
+mod continuous;
+pub(super) fn clear_cache(ctx: &eframe::egui::Context) {
+    continuous::clear(ctx);
+}
 
 fn size_label(t: Localization, size: u64) -> String {
     t.text(Key::LargeTextSize)
@@ -82,7 +86,6 @@ impl Studio {
         let t = self.localization;
         let mut child = section(ui, "large-text-viewer", rect, Layout::top_down(Align::Min));
         child.horizontal_wrapped(|ui| {
-            ui.weak(t.text(Key::LargeTextReadOnly));
             let full = !model.loading
                 && model.error.is_none()
                 && model.size <= msstudio::projects::MAX_FULL_EDIT_BYTES as u64;
@@ -102,7 +105,7 @@ impl Studio {
                 actions.push(Action::PageLargeFile(model.id, LargePageAction::Reload));
             }
         }
-        if model.loading {
+        if model.loading && model.page.is_none() {
             child.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(t.text(Key::ProjectReadingFile));
@@ -118,70 +121,16 @@ impl Studio {
             }
             return;
         };
-        child.horizontal_wrapped(|ui| {
-            let ready = !model.loading && model.error.is_none();
-            for (key, action, enabled) in [
-                (Key::LargeTextFirst, LargePageAction::First, page.offset > 0),
-                (
-                    Key::LogsPrevious,
-                    LargePageAction::Previous,
-                    page.offset > 0,
-                ),
-                (Key::LogsNext, LargePageAction::Next, page.end < page.total),
-                (
-                    Key::LargeTextLast,
-                    LargePageAction::Last,
-                    page.end < page.total,
-                ),
-            ] {
-                if ui
-                    .add_enabled(ready && enabled, Button::new(t.text(key)))
-                    .clicked()
-                {
-                    actions.push(Action::PageLargeFile(model.id, action));
-                }
-            }
-            ui.weak(format!(
-                "{}–{} / {} {}",
-                page.offset,
-                page.end,
-                page.total,
-                t.text(Key::LogsBytes)
-            ));
-            // Store only one current target, independent of the number of pages.
-            let input_id = Id::unique("large-file-offset");
-            let owner = (epoch, model.id, page.offset);
-            let mut target = ui
-                .ctx()
-                .data(|data| data.get_temp::<((u64, crate::workspace::FileId, u64), u64)>(input_id))
-                .filter(|(old, _)| *old == owner)
-                .map_or(page.offset, |(_, value)| value);
-            ui.weak(t.text(Key::LargeTextOffset));
-            ui.add_enabled(
-                ready,
-                eframe::egui::DragValue::new(&mut target)
-                    .range(0..=page.total.saturating_sub(1))
-                    .speed(1.),
-            );
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(input_id, (owner, target)));
-            if ui
-                .add_enabled(ready, Button::new(t.text(Key::LargeTextGo)))
-                .clicked()
-            {
-                actions.push(Action::PageLargeFile(model.id, LargePageAction::At(target)));
-            }
-        });
-        self.read_only_page(
+        let body = child.available_rect_before_wrap();
+        continuous::show(
+            self,
             &mut child,
-            ReadOnlyPage {
-                widget: find::large_widget(epoch, model.id),
-                offset: page.offset,
-                visible: &page.text,
-                styles: None,
-                editor_active: active,
-                busy: model.loading,
-                seed: None,
+            body,
+            continuous::View {
+                owner: find::large_widget(epoch, model.id),
+                model,
+                page,
+                active,
             },
             actions,
         );

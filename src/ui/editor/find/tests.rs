@@ -588,6 +588,7 @@ fn log_uses_shared_find_only_open_and_close_without_replace() {
                         text: &source,
                         editor_active: true,
                         seed: None,
+                        loaded_scope: false,
                     },
                     Localization::russian(),
                     &crate::theme::ISLAND_DARK,
