@@ -13,6 +13,7 @@ use msstudio::{
 
 use crate::{
     localization::Key,
+    presentation::diagnostic_error_key,
     theme::{EditorPalette, metrics},
     workspace::{
         PreviewText, SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxFormat,
@@ -288,37 +289,6 @@ pub(super) fn errors_on_line(
         })
 }
 
-fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
-    use SyntaxDiagnosticKind::*;
-    match (format, kind) {
-        (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
-        (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
-        (_, UnknownAlias) => Key::YamlUnknownAlias,
-        (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
-        (SyntaxFormat::Hocon, InvalidEscape) => Key::HoconEscapeError,
-        (_, InvalidEscape) => Key::JsonEscapeError,
-        (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
-        (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
-        (SyntaxFormat::Toml, Syntax) => Key::TomlSyntaxError,
-        (SyntaxFormat::Toml, DuplicateKey) => Key::TomlKeyRepeated,
-        (SyntaxFormat::Toml, ResourceLimit) => Key::TomlResourceLimit,
-        (SyntaxFormat::Toml, Unavailable) => Key::TomlUnavailable,
-        (SyntaxFormat::Properties, Syntax | DuplicateKey) => Key::PropertiesSyntaxError,
-        (SyntaxFormat::Properties, ResourceLimit) => Key::PropertiesResourceLimit,
-        (SyntaxFormat::Properties, Unavailable) => Key::PropertiesUnavailable,
-        (SyntaxFormat::Json, Syntax | DuplicateKey) => Key::JsonSyntaxError,
-        (SyntaxFormat::Json, ResourceLimit) => Key::JsonResourceLimit,
-        (SyntaxFormat::Json, Unavailable) => Key::JsonUnavailable,
-        (SyntaxFormat::Hocon, Syntax | DuplicateKey) => Key::HoconSyntaxError,
-        (SyntaxFormat::Hocon, ResourceLimit) => Key::HoconResourceLimit,
-        (SyntaxFormat::Hocon, Unavailable) => Key::HoconUnavailable,
-        (SyntaxFormat::Script(_), Syntax | DuplicateKey) => Key::ScriptSyntaxError,
-        (SyntaxFormat::Script(_), ResourceLimit) => Key::ScriptResourceLimit,
-        (SyntaxFormat::Script(_), Unavailable) => Key::ScriptUnavailable,
-        (_, Uncertain) => Key::ScriptUncertain,
-    }
-}
-
 /// Обрезаем диапазон до видимой части строки, не теряя точку EOF/перевода
 /// строки. Если ошибка далеко за горизонтально обрезанным фрагментом,
 /// остаётся только отметка в gutter.
@@ -357,7 +327,10 @@ impl Studio {
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())
-            .replace("{message}", self.localization.text(error_key(format, kind)))
+            .replace(
+                "{message}",
+                self.localization.text(diagnostic_error_key(format, kind)),
+            )
     }
 
     /// Mark precisely the visible source fragments or the atomic folded token

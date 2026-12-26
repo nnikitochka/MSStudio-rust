@@ -21,6 +21,7 @@ pub(super) struct WorkbenchLayout {
     pub notifications: Option<Rect>,
     pub editor: Rect,
     pub terminal: Option<Rect>,
+    pub problems: Option<Rect>,
     pub status: Rect,
     dividers: Vec<PanelDivider>,
 }
@@ -36,7 +37,7 @@ struct PanelDivider {
 
 impl PanelDivider {
     fn new(panel: PanelId, gap: Rect, current_size: f32, total_size: f32, max_size: f32) -> Self {
-        let size = if panel == PanelId::Terminal {
+        let size = if panel.is_bottom() {
             vec2(gap.width(), metrics::SPLITTER_MOUSE_ZONE)
         } else {
             vec2(metrics::SPLITTER_MOUSE_ZONE, gap.height())
@@ -52,7 +53,7 @@ impl PanelDivider {
     }
 
     fn direction(self) -> CursorIcon {
-        if self.panel == PanelId::Terminal {
+        if self.panel.is_bottom() {
             CursorIcon::ResizeVertical
         } else {
             CursorIcon::ResizeHorizontal
@@ -65,7 +66,7 @@ impl PanelDivider {
             .interact(self.hit, id, Sense::drag())
             .on_hover_and_drag_cursor(self.direction());
 
-        if self.panel == PanelId::Terminal {
+        if self.panel.is_bottom() {
             // Нижняя панель по-прежнему хранит долю, обновляем её покадрово.
             return (response.dragged_by(PointerButton::Primary) && !response.drag_started())
                 .then(|| self.action(self.current_size, response.drag_delta()))
@@ -95,12 +96,12 @@ impl PanelDivider {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
             PanelId::Logs | PanelId::Notifications => -delta.x,
-            PanelId::Terminal => -delta.y,
+            PanelId::Terminal | PanelId::Problems => -delta.y,
         };
         let maximum = self.max_size.max(0.);
         let minimum = metrics::SPLITTER_MIN.min(maximum);
         let size = (start + change).clamp(minimum, maximum);
-        if self.panel == PanelId::Terminal {
+        if self.panel.is_bottom() {
             if change == 0. {
                 return None;
             }
@@ -150,12 +151,19 @@ impl WorkbenchLayout {
         let maxed = model.maximized_panel;
 
         // Bottom stripe spans the whole workspace in the default (non-widescreen) layout.
-        let terminal = model.terminal.as_ref().map(|_| {
+        let bottom_panel = if model.problems.is_some() {
+            Some((PanelId::Problems, model.sizes.problems_ratio))
+        } else if model.terminal.is_some() {
+            Some((PanelId::Terminal, model.sizes.terminal_ratio))
+        } else {
+            None
+        };
+        let bottom = bottom_panel.map(|(id, ratio)| {
             let maximum = (workbench.height() - gap - metrics::PANE_HEADER_HEIGHT).max(minimum);
-            let height = if maxed == Some(PanelId::Terminal) {
+            let height = if maxed == Some(id) {
                 maximum
             } else {
-                fraction_size(workbench.height(), model.sizes.terminal_ratio, maximum)
+                fraction_size(workbench.height(), ratio, maximum)
             };
             let panel = Rect::from_min_max(
                 pos2(workbench.left(), workbench.bottom() - height),
@@ -163,7 +171,7 @@ impl WorkbenchLayout {
             );
             editor.max.y = panel.top() - gap;
             dividers.push(PanelDivider::new(
-                PanelId::Terminal,
+                id,
                 Rect::from_min_max(
                     pos2(panel.left(), editor.bottom()),
                     pos2(panel.right(), panel.top()),
@@ -295,21 +303,22 @@ impl WorkbenchLayout {
             logs: right_rect.filter(|_| right_panel == PanelId::Logs),
             notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
-            terminal,
+            terminal: bottom.filter(|_| model.terminal.is_some()),
+            problems: bottom.filter(|_| model.problems.is_some()),
             status,
             dividers,
         }
     }
 
     pub(super) fn island_surfaces(&self) -> impl Iterator<Item = Rect> {
-        let above_terminal = self.terminal.is_some();
+        let bottom = self.terminal.or(self.problems);
         let between = |mut rect: Rect, right: bool| {
             // Закрашиваем только внутренние стыки, оставляя наружные отступы,
             // клип содержимого и зону перетаскивания на прежних местах.
             if right {
                 rect.max.x += metrics::ISLAND_TRAILING_EDGE;
             }
-            if above_terminal {
+            if bottom.is_some() {
                 rect.max.y += metrics::ISLAND_TRAILING_EDGE;
             }
             rect
@@ -323,7 +332,7 @@ impl WorkbenchLayout {
             self.logs
                 .or(self.notifications)
                 .map(|rect| between(rect, false)),
-            self.terminal,
+            bottom,
         ]
         .into_iter()
         .flatten()

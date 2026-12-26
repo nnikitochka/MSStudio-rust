@@ -3,6 +3,47 @@ use super::{DiagnosticDirection, FocusTarget, Presentation};
 use crate::workspace::{FileId, PreviewText};
 
 impl Presentation {
+    pub(super) fn jump_diagnostic_at(
+        &mut self,
+        file: FileId,
+        generation: u64,
+        revision: Option<msstudio::editor_engine::Revision>,
+        byte: usize,
+    ) -> bool {
+        if self.workspace.active_file() != Some(file)
+            || self.logs.active()
+            || self.project_busy()
+            || self.project_is_modal()
+            || self.show_menu
+            || self.search.is_some()
+            || self.switcher.is_some()
+            || self.workspace.edit_generation(file) != generation
+            || self
+                .workspace
+                .editor_buffer_view(file)
+                .map(|buffer| buffer.revision)
+                != revision
+        {
+            return false;
+        }
+        let Some(document) = self.workspace.document(file) else {
+            return false;
+        };
+        let Some(analysis) = document.analysis() else {
+            return false;
+        };
+        if !analysis
+            .diagnostics()
+            .any(|error| error.kind.is_error() && error.range.start == byte)
+        {
+            return false;
+        }
+        let (line, column) = document.line_column(byte);
+        self.set_focus(FocusTarget::Editor);
+        self.jump_to_caret(file, line, column);
+        true
+    }
+
     pub(super) fn jump_diagnostic(&mut self, file: FileId, direction: DiagnosticDirection) -> bool {
         if self.workspace.active_file() != Some(file)
             || self.project_busy()

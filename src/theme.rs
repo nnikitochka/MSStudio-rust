@@ -38,6 +38,7 @@ pub(crate) struct Palette {
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
+    pub problems_error_icon: u32,
     pub success: u32,
     pub dialog_primary: u32,
     pub warning: u32,
@@ -180,6 +181,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     accent: 0x3871e1,
     on_accent: 0xffffff,
     danger: 0xa63640,
+    // Цвет пиктограммы Problems, замер IU-262 Islands Dark.
+    problems_error_icon: 0xd64d5b,
     success: 0x73bd79,
     // Явное решение владельца: положительное действие модального окна.
     // Белый текст на тёмно-зелёной заливке, не цвет статуса.
@@ -378,6 +381,9 @@ pub(crate) mod metrics {
     pub const FIND_ICON_SIZE: f32 = 16.;
     pub const FIND_BUTTON_RADIUS: f32 = 4.;
     pub const TERMINAL_CAPTION_WIDTH: f32 = 100.;
+    pub const PROBLEMS_CAPTION_WIDTH: f32 = 90.;
+    pub const PROBLEMS_FILE_TEXT: f32 = 72.;
+    pub const PROBLEMS_ROW_TEXT: f32 = 92.;
     pub const TERMINAL_HEADER_TRAILING: f32 = 48.;
     pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.

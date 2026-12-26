@@ -51,7 +51,7 @@ impl Studio {
 
     /// Заголовок tool window активирует её; двойной клик разворачивает
     /// именно панель, а не системное окно. Семантика действия в диспетчере.
-    fn tool_window_heading(
+    pub(super) fn tool_window_heading(
         &self,
         ui: &mut Ui,
         rect: Rect,
@@ -108,11 +108,11 @@ fn pane_heading(painter: &eframe::egui::Painter, rect: Rect, label: &str, palett
     );
 }
 
-struct Heading<'a> {
-    title: &'a str,
-    hide: Control,
-    focus: Action,
-    maximize: Action,
-    active: bool,
-    title_width: Option<f32>,
+pub(super) struct Heading<'a> {
+    pub title: &'a str,
+    pub hide: Control,
+    pub focus: Action,
+    pub maximize: Action,
+    pub active: bool,
+    pub title_width: Option<f32>,
 }
