@@ -7,7 +7,10 @@ use crate::project_files::safe_open::open_registered_root;
 use alacritty_terminal::vte::ansi::Processor;
 use rustix_openpty::{
     openpty,
-    rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr},
+    rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize},
+    },
 };
 use std::{
     env,
@@ -160,18 +163,7 @@ impl Pty {
         Ok(status)
     }
     fn resize(&mut self, size: Size) -> io::Result<()> {
-        let ws = libc::winsize {
-            ws_row: size.rows,
-            ws_col: size.columns,
-            ws_xpixel: size.columns.saturating_mul(size.cell_width),
-            ws_ypixel: size.rows.saturating_mul(size.cell_height),
-        };
-        // SAFETY: live PTY fd, valid winsize for ioctl.
-        if unsafe { libc::ioctl(self.master().as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        tcsetwinsize(self.master(), window_size(size)).map_err(io::Error::from)
     }
     fn shutdown(&mut self) {
         if !self.reaped {
@@ -209,26 +201,26 @@ impl Drop for Pty {
     }
 }
 
-fn launch(mut command: Command, cwd: OwnedFd, size: Size) -> io::Result<Pty> {
-    let winsize = Winsize {
+fn window_size(size: Size) -> Winsize {
+    Winsize {
         ws_row: size.rows,
         ws_col: size.columns,
         ws_xpixel: size.columns.saturating_mul(size.cell_width),
         ws_ypixel: size.rows.saturating_mul(size.cell_height),
-    };
-    let pty = openpty(None, Some(&winsize)).map_err(io::Error::from)?;
+    }
+}
+
+fn launch(mut command: Command, cwd: OwnedFd, size: Size) -> io::Result<Pty> {
+    let pty = openpty(None, Some(&window_size(size))).map_err(io::Error::from)?;
     if let Ok(mut attributes) = tcgetattr(&pty.user) {
         attributes.input_modes.set(InputModes::IUTF8, true);
         let _ = tcsetattr(&pty.user, OptionalActions::Now, &attributes);
     }
     let master = File::from(pty.controller);
     let slave = File::from(pty.user);
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    if flags == -1
-        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
+    // Сохраняем исходные status flags master и добавляем неблокирующее чтение/запись.
+    let flags = fcntl_getfl(&master)?;
+    fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
     command
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -635,6 +627,30 @@ mod tests {
         ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn real_pty_preserves_nonblocking_io_and_updates_pixel_and_cell_size() {
+        use rustix_openpty::rustix::termios::tcgetwinsize;
+
+        let path = synthetic_dir();
+        let cwd = open_registered_root(&fs::canonicalize(&path).unwrap()).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().args(["-c", "IFS= read -r line"]);
+        let mut pty = launch(command, cwd, Size::new(80, 10, 8, 19)).unwrap();
+        let flags = fcntl_getfl(pty.master()).unwrap();
+        assert!(flags.contains(OFlags::NONBLOCK));
+        assert_eq!(flags & OFlags::ACCMODE, OFlags::RDWR);
+        let actual = tcgetwinsize(pty.master()).unwrap();
+        assert_eq!((actual.ws_col, actual.ws_row), (80, 10));
+        assert_eq!((actual.ws_xpixel, actual.ws_ypixel), (640, 190));
+
+        pty.resize(Size::new(150, 43, 9, 20)).unwrap();
+        let resized = tcgetwinsize(pty.master()).unwrap();
+        assert_eq!((resized.ws_col, resized.ws_row), (150, 43));
+        assert_eq!((resized.ws_xpixel, resized.ws_ypixel), (1350, 860));
+        assert_eq!(fcntl_getfl(pty.master()).unwrap(), flags);
+        drop(pty);
+        fs::remove_dir(path).unwrap();
     }
     #[test]
     fn real_pty_reports_size_cwd_and_final_output_tail() {
