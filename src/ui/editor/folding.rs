@@ -3,7 +3,9 @@
 use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
-    self, FontId, Galley, LayoutJob, Painter, Pos2, Rect, TextFormat, text::CharIndex, vec2,
+    self, FontId, Galley, Painter, Pos2, Rect, TextFormat,
+    text::{CharIndex, LayoutJob},
+    vec2,
 };
 use msstudio::{
     editor_engine::DocumentSnapshot,
