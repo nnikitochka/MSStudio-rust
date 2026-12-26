@@ -3,7 +3,7 @@ use eframe::egui::{Event, InputState, Key, Modifiers, os::OperatingSystem};
 
 use crate::presentation::{DiagnosticDirection, EditorInput, EditorMove, EditorOperation};
 
-pub(super) fn primary_modifier(os: OperatingSystem, modifiers: Modifiers) -> bool {
+pub(in crate::ui) fn primary_modifier(os: OperatingSystem, modifiers: Modifiers) -> bool {
     !modifiers.alt
         && if os == OperatingSystem::Mac {
             modifiers.mac_cmd && !modifiers.ctrl

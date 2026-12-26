@@ -115,6 +115,72 @@ pub(crate) struct LogsModel {
     pub has_scope: bool,
 }
 impl LogsModel {
+    #[cfg(test)]
+    pub(crate) fn ui_lab_fixture(query: &str, empty: bool) -> Self {
+        let mut model = LogsState::default().model(true);
+        model.has_scope = true;
+        model.query = Arc::from(query);
+        model.selected = (!empty).then_some(0);
+        if empty {
+            model.listing = Some(Arc::new(LogListing {
+                rows: Vec::new(),
+                missing: false,
+                limited: false,
+            }));
+            return model;
+        }
+        // Real repository listing and severity/duration analysis on isolated generated files.
+        // One fixture per runner process, never read the owner's project or profile.
+        static SAMPLE: std::sync::OnceLock<(Arc<LogListing>, Arc<Durations>)> =
+            std::sync::OnceLock::new();
+        let (listing, durations) = SAMPLE.get_or_init(|| {
+            use msstudio::projects::{LogsRepository, ProjectRepository};
+            use flate2::{Compression, write::GzEncoder};
+            use std::{fs, io::Write, path::PathBuf};
+            let request = PathBuf::from(std::env::var_os("MSSTUDIO_UI_LAB_REQUEST").expect("validated UI Lab request"));
+            let dir = request.parent().unwrap().join("fixture-logs");
+            fs::create_dir(&dir).unwrap();
+            let root = dir.join("server");
+            fs::create_dir_all(root.join("logs")).unwrap();
+            let repo = ProjectRepository::new(dir.join("metadata"));
+            let project = repo.create("UI Lab Logs").unwrap();
+            let project = repo.add_root(&project.id(), "Fixture", &root).unwrap();
+            let scope = LogScope { project: project.id(), binding: project.roots()[0].binding() };
+            let logs = LogsRepository::new(&repo);
+            let cancel = AtomicBool::new(false);
+            for i in 0..24 {
+                let mut body = String::from("[00:00:00 INFO]: start\n");
+                let warnings = if i == 2 { 873 } else { i * 7 };
+                for _ in 0..warnings { body.push_str("[00:00:01 WARN]: fixture warning\n"); }
+                for _ in 0..(i % 4) { body.push_str("[00:00:02 ERROR]: fixture error\n"); }
+                body.push_str(&format!("[{:02}:05:06 INFO]: stop\n", i % 24));
+                let path = root.join("logs").join(if i == 0 { "latest.log".to_owned() } else { format!("2026-12-{:02}-1.log.gz", 27 - i) });
+                let mut file = fs::File::create(path).unwrap();
+                if i == 0 {
+                    file.write_all(body.as_bytes()).unwrap();
+                } else {
+                    let mut gzip = GzEncoder::new(&mut file, Compression::fast());
+                    gzip.write_all(body.as_bytes()).unwrap();
+                    gzip.finish().unwrap();
+                }
+                file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000 - i as u64 * 86_400))).unwrap();
+            }
+            let listing = logs.list(&scope, &cancel).unwrap();
+            let durations: Durations = listing.rows.iter().map(|row| {
+                let identity = row.identity.clone().expect("fixture file stamp");
+                let analysis = logs.analyze(&scope, row, &cancel).unwrap();
+                assert!(analysis.duration.is_some() && analysis.counts.is_some());
+                (identity, DurationOutcome::Verified(analysis))
+            }).collect();
+            assert_eq!(listing.rows.len(), 24);
+            assert!(durations.values().any(|outcome| matches!(outcome, DurationOutcome::Verified(a) if a.counts.is_some_and(|c| c.warnings == 873))));
+            (Arc::new(listing), Arc::new(durations))
+        });
+        model.listing = Some(listing.clone());
+        model.durations = durations.clone();
+        model
+    }
+
     pub fn analysis(&self, row: usize) -> Option<LogAnalysis> {
         let identity = self.listing.as_ref()?.rows.get(row)?.identity.as_ref()?;
         match self.durations.get(identity)? {
@@ -810,6 +876,45 @@ impl Presentation {
             binding: self.workspace.root_binding(root)?.clone(),
         })
     }
+    #[cfg(test)]
+    pub(crate) fn ui_lab_seed_registered_logs(
+        &mut self,
+        repo: &msstudio::projects::ProjectRepository,
+    ) {
+        // Precompute all generated log analyses so the frozen visual fixture
+        // cannot dispatch more asynchronous demands to the disabled worker.
+        self.sync_logs();
+        let scope = self.log_scope().expect("registered fixture scope");
+        let repo = msstudio::projects::LogsRepository::new(repo);
+        let cancel = AtomicBool::new(false);
+        let listing = repo.list(&scope, &cancel).unwrap();
+        let durations: Durations = listing
+            .rows
+            .iter()
+            .filter_map(|row| {
+                row.identity.clone().map(|id| {
+                    (
+                        id,
+                        match repo.analyze(&scope, row, &cancel) {
+                            Ok(analysis) => DurationOutcome::Verified(analysis),
+                            Err(_) => DurationOutcome::Unverified,
+                        },
+                    )
+                })
+            })
+            .collect();
+        self.logs.cancel();
+        self.logs.list_dirty = false;
+        self.logs.notice = None;
+        self.logs.generation = self.logs.generation.wrapping_add(1);
+        self.logs.selected = listing
+            .rows
+            .iter()
+            .position(|row| row.name.as_ref() == "latest.log");
+        self.logs.listing = Some(Arc::new(listing));
+        self.logs.durations = Arc::new(durations);
+    }
+
     pub(crate) fn sync_logs(&mut self) -> bool {
         let shown = self.panel_visible(PanelId::Logs);
         if !shown

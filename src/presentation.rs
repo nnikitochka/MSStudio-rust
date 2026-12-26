@@ -44,6 +44,8 @@ pub(crate) use plugins::{PluginRow, PluginsModel};
 #[cfg(test)]
 pub(crate) use problems::fixture_with_problem;
 pub(crate) use problems::{ProblemsModel, diagnostic_error_key};
+#[cfg(test)]
+pub(crate) use projects::RunSettingsTask;
 pub(crate) use projects::display_native_path;
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
@@ -58,6 +60,8 @@ pub(crate) use projects::{
     ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker,
     UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
+#[cfg(test)]
+pub(crate) use projects::{ProjectListEntry, RootDialog};
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
 };

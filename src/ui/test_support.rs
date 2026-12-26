@@ -32,3 +32,6 @@ fn headless_frame_discards_texture_uploads_but_preserves_paint_commands() {
     assert!(frame.textures_delta.is_empty());
     assert!(!frame.shapes.is_empty());
 }
+
+// The visual lab is available only in the test binary.
+pub(in crate::ui) mod ui_lab;

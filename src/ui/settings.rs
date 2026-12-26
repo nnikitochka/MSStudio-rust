@@ -3,7 +3,8 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     modal_action::{self, Fields},
-    widgets::{color, text},
+    scroll::IslandScrollArea,
+    widgets::{color, section, text},
 };
 use crate::{
     localization::Key,
@@ -11,8 +12,8 @@ use crate::{
     theme::metrics,
 };
 use eframe::egui::{
-    self, Align, Align2, ComboBox, Frame, Id, Layout, Modal, ScrollArea, Sense, Stroke, TextEdit,
-    Ui, UiBuilder, pos2, vec2,
+    self, Align, Align2, ComboBox, Frame, Id, Layout, Modal, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use msstudio::appearance::{AppearanceScale, InterfaceFont, MonoFont};
 
@@ -29,20 +30,138 @@ fn mono_key(font: MonoFont) -> Key {
     }
 }
 
-/// На узком окне подписи над полями: сохраняем доступность при любом DPI.
-fn field(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) {
-    if ui.available_width() >= 410. {
-        ui.horizontal(|ui| {
-            ui.add_sized([175., 28.], egui::Label::new(label).wrap());
-            ui.add_space(12.);
-            body(ui);
-        });
+const FOOTER_BUTTON_WIDTH: f32 = 96.;
+const FOOTER_GAP: f32 = 8.;
+const FOOTER_MARGIN: f32 = 16.;
+const HEADER_HEIGHT: f32 = 38.;
+
+struct SettingsLayout {
+    header: Rect,
+    footer: Rect,
+    side: Rect,
+    main: Rect,
+    buttons: [Rect; 3],
+}
+
+fn settings_size(viewport: Vec2) -> Vec2 {
+    // Only one settings page exists today. Use a compact preferred size
+    // instead of filling the desktop; still adapt to the scaled viewport.
+    (viewport - vec2(32., 40.))
+        .max(vec2(280., 240.))
+        .min(vec2(700., 370.))
+}
+
+fn settings_layout(rect: Rect) -> SettingsLayout {
+    let h = metrics::DIALOG_CONTROL_HEIGHT;
+    let available = (rect.width() - 2. * FOOTER_MARGIN).max(1.);
+    let button_width = FOOTER_BUTTON_WIDTH.min(available);
+    let columns = ((available + FOOTER_GAP) / (button_width + FOOTER_GAP))
+        .floor()
+        .clamp(1., 3.) as usize;
+    let rows = 3usize.div_ceil(columns);
+    let footer_height = 20. + rows as f32 * h + (rows - 1) as f32 * FOOTER_GAP;
+    let header = rect.with_max_y(rect.top() + HEADER_HEIGHT);
+    let footer = rect.with_min_y(rect.bottom() - footer_height);
+    let body = rect
+        .with_min_y(header.bottom() + 1.)
+        .with_max_y(footer.top());
+    let side_width = (body.width() * 0.25)
+        .clamp(168., 220.)
+        .min(body.width() * 0.46);
+    let side = body.with_max_x(body.left() + side_width);
+    let main = body.with_min_x(side.right() + 1.);
+    let buttons = std::array::from_fn(|index| {
+        let row = index / columns;
+        let column = index % columns;
+        let count = (3 - row * columns).min(columns);
+        let x = footer.right()
+            - FOOTER_MARGIN
+            - (count - column) as f32 * button_width
+            - (count - column - 1) as f32 * FOOTER_GAP;
+        let y = footer.top() + 10. + row as f32 * (h + FOOTER_GAP);
+        Rect::from_min_size(pos2(x, y), vec2(button_width, h))
+    });
+    SettingsLayout {
+        header,
+        footer,
+        side,
+        main,
+        buttons,
+    }
+}
+
+/// Left-aligned labels, common control column; stack only if the page is narrow.
+fn field(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui, f32)) {
+    const LABEL_WIDTH: f32 = 176.;
+    const CONTROL_WIDTH: f32 = 260.;
+    const GAP: f32 = 12.;
+    let width = ui.available_width();
+    let height = metrics::DIALOG_CONTROL_HEIGHT;
+    let control = if width >= 360. {
+        let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let label_rect = row.with_max_x(row.left() + LABEL_WIDTH);
+        let mut label_ui = section(
+            ui,
+            ("label", label),
+            label_rect,
+            Layout::left_to_right(Align::Center),
+        );
+        label_ui.add(egui::Label::new(label).wrap());
+        Rect::from_min_size(
+            pos2(label_rect.right() + GAP, row.top()),
+            vec2((width - LABEL_WIDTH - GAP).min(CONTROL_WIDTH), height),
+        )
     } else {
         ui.label(label);
-        ui.add_space(4.);
-        body(ui);
-    }
-    ui.add_space(10.);
+        ui.allocate_exact_size(vec2(width.min(CONTROL_WIDTH), height), Sense::hover())
+            .0
+    };
+    let mut field = section(
+        ui,
+        ("control", label),
+        control,
+        Layout::left_to_right(Align::Center),
+    );
+    body(&mut field, control.width());
+}
+
+fn settings_combo(id: &'static str, width: f32) -> ComboBox<'static> {
+    ComboBox::from_id_salt(id).width(width).truncate()
+}
+
+/// Consume the application's platform-primary zoom keys before any editor
+/// or modal sees them. Per-event modifiers exclude AltGr and mixed modifiers.
+pub(super) fn take_interface_scale(
+    context: &egui::Context,
+    mut scale: AppearanceScale,
+) -> Option<AppearanceScale> {
+    let os = context.os();
+    let mut consumed = false;
+    context.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if !super::editor::keyboard_commands::primary_modifier(os, *modifiers) {
+                return true;
+            }
+            scale = match key {
+                egui::Key::Plus | egui::Key::Equals => scale.adjacent(true),
+                egui::Key::Minus if !modifiers.shift => scale.adjacent(false),
+                egui::Key::Num0 if !modifiers.shift => AppearanceScale::default(),
+                _ => return true,
+            };
+            consumed = true;
+            false
+        });
+    });
+    consumed.then_some(scale)
 }
 
 impl Studio {
@@ -61,16 +180,15 @@ impl Studio {
             Some(id),
             Fields::Preserve,
             |ui, primary| {
-                // IDEA: preferred editor 800×600, default sidebar split .2,
-                // one-pixel splitter. Bound the total to the actual viewport.
-                let available = ui.ctx().content_rect().size() - vec2(32., 40.);
-                let size = vec2(
-                    available.x.clamp(280., 1000.),
-                    available.y.clamp(240., 650.),
-                );
+                let size = settings_size(ui.ctx().content_rect().size());
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let header = rect.with_max_y(rect.top() + 36.);
-                let footer = rect.with_min_y(rect.bottom() - 48.);
+                let SettingsLayout {
+                    header,
+                    footer,
+                    side,
+                    main,
+                    buttons,
+                } = settings_layout(rect);
                 text(
                     ui.painter(),
                     header.left_center() + vec2(16., 0.),
@@ -85,27 +203,66 @@ impl Studio {
                         Stroke::new(1., color(palette.outline)),
                     );
                 }
-                let body = rect
-                    .with_min_y(header.bottom() + 1.)
-                    .with_max_y(footer.top());
-                let side_width = (body.width() * 0.2).max(168.).min(body.width() * 0.49);
-                let side = body.with_max_x(body.left() + side_width);
-                let main = body.with_min_x(side.right() + 1.);
                 ui.painter().rect_filled(side, 0., color(palette.island));
                 ui.painter().line_segment(
                     [side.right_top(), side.right_bottom()],
                     Stroke::new(1., color(palette.outline)),
                 );
-                let search = side.shrink2(vec2(8., 7.)).with_max_y(side.top() + 35.);
+                let search = Rect::from_min_max(
+                    side.left_top() + vec2(10., 10.),
+                    pos2(
+                        side.right() - 10.,
+                        side.top() + 10. + metrics::DIALOG_CONTROL_HEIGHT,
+                    ),
+                );
                 let mut query = model.query.to_owned();
-                let editing =
-                    search.with_max_x(search.right() - if query.is_empty() { 0. } else { 23. });
-                let response = ui.put(
+                let editing = search
+                    .with_min_x(search.left() + 27.)
+                    .with_max_x(search.right() - if query.is_empty() { 7. } else { 23. });
+                ui.painter()
+                    .rect_filled(search, metrics::CONTROL_RADIUS, color(palette.alternate));
+                glyph(
+                    ui.painter(),
+                    Icon::Search,
+                    search.left_center() + vec2(14., 0.),
+                    16.,
+                    palette.muted,
+                );
+                let mut search_ui = section(
+                    ui,
+                    id.with("search-field"),
+                    editing,
+                    Layout::top_down(Align::Min),
+                );
+                search_ui.visuals_mut().text_cursor.blink = false;
+                let response = search_ui.put(
                     editing,
                     TextEdit::singleline(&mut query)
                         .id(id.with("search"))
                         .hint_text(t.text(Key::SettingsSearch))
+                        .frame(Frame::NONE)
+                        .margin(0)
+                        .align(Align2::LEFT_CENTER)
+                        .desired_width(editing.width())
+                        .min_size(editing.size())
                         .char_limit(256),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &search_ui,
+                    "settings.search",
+                    &response,
+                );
+                let border = if response.has_focus() {
+                    palette.accent
+                } else {
+                    palette.toolbar_border
+                };
+                ui.painter().rect_stroke(
+                    search,
+                    metrics::CONTROL_RADIUS,
+                    Stroke::new(1., color(border)),
+                    StrokeKind::Inside,
                 );
                 if model.focus_search {
                     response.request_focus();
@@ -138,8 +295,8 @@ impl Studio {
                 if model.matches_appearance {
                     let row = side
                         .shrink2(vec2(8., 0.))
-                        .with_min_y(search.bottom() + 7.)
-                        .with_max_y(search.bottom() + 7. + metrics::TREE_ROW_HEIGHT);
+                        .with_min_y(search.bottom() + 10.)
+                        .with_max_y(search.bottom() + 10. + metrics::TREE_ROW_HEIGHT);
                     ui.painter().rect_filled(
                         row,
                         metrics::CONTROL_RADIUS,
@@ -153,42 +310,40 @@ impl Studio {
                         metrics::BODY_SIZE,
                         palette.primary,
                     );
-                    let mut page = ui.new_child(
-                        UiBuilder::new()
-                            .scope_id(id.with("appearance"))
-                            .max_rect(main.shrink2(vec2(16., 12.)))
-                            .layout(Layout::top_down(Align::Min)),
+                    let mut page = section(
+                        ui,
+                        id.with("appearance"),
+                        main.shrink2(vec2(20., 16.)),
+                        Layout::top_down(Align::Min),
                     );
-                    page.set_clip_rect(main.intersect(ui.clip_rect()));
-                    page.heading(t.text(Key::SettingsAppearance));
-                    page.add_space(16.);
+                    modal_action::dialog_style(&mut page);
+                    modal_action::title(&mut page, t.text(Key::SettingsAppearance));
+                    page.separator();
                     ScrollArea::vertical()
                         .id_salt(id.with("appearance-scroll"))
-                        .max_height((main.height() - 58.).max(60.))
-                        .show(&mut page, |ui| {
-                            field(ui, t.text(Key::SettingsTheme), |ui| {
+                        .max_height(page.available_height())
+                        .auto_shrink([false, true])
+                        .show_island(&mut page, |ui| {
+                            field(ui, t.text(Key::SettingsTheme), |ui, width| {
                                 ui.add_enabled_ui(false, |ui| {
-                                    ComboBox::from_id_salt("theme")
-                                        .width(150.)
+                                    settings_combo("theme", width)
                                         .selected_text(t.text(Key::SettingsThemeValue))
                                         .show_ui(ui, |_| {});
                                 })
                                 .response
                                 .on_hover_text(t.text(Key::SettingsOnlyTheme));
                             });
-                            field(ui, t.text(Key::SettingsLanguage), |ui| {
+                            field(ui, t.text(Key::SettingsLanguage), |ui, width| {
                                 ui.add_enabled_ui(false, |ui| {
-                                    ComboBox::from_id_salt("language")
-                                        .width(150.)
+                                    settings_combo("language", width)
                                         .selected_text(t.text(Key::SettingsLanguageValue))
                                         .show_ui(ui, |_| {});
                                 })
                                 .response
                                 .on_hover_text(t.text(Key::SettingsOnlyLanguage));
                             });
-                            field(ui, t.text(Key::SettingsInterfaceFont), |ui| {
-                                ComboBox::from_id_salt("interface-font")
-                                    .width(150.)
+                            field(ui, t.text(Key::SettingsInterfaceFont), |ui, width| {
+                                settings_combo("interface-font", width)
                                     .selected_text(
                                         t.text(interface_key(model.draft.interface_font)),
                                     )
@@ -208,9 +363,8 @@ impl Studio {
                                         }
                                     });
                             });
-                            field(ui, t.text(Key::SettingsMonoFont), |ui| {
-                                ComboBox::from_id_salt("mono-font")
-                                    .width(150.)
+                            field(ui, t.text(Key::SettingsMonoFont), |ui, width| {
+                                settings_combo("mono-font", width)
                                     .selected_text(t.text(mono_key(model.draft.mono_font)))
                                     .show_ui(ui, |ui| {
                                         for font in [MonoFont::JetBrainsMono, MonoFont::Hack] {
@@ -228,9 +382,8 @@ impl Studio {
                                     .response
                                     .on_hover_text(t.text(Key::SettingsMonoHint));
                             });
-                            field(ui, t.text(Key::SettingsScale), |ui| {
-                                ComboBox::from_id_salt("scale")
-                                    .width(150.)
+                            field(ui, t.text(Key::SettingsScale), |ui, width| {
+                                settings_combo("scale", width)
                                     .selected_text(format!("{}%", model.draft.scale.percent()))
                                     .show_ui(ui, |ui| {
                                         for scale in AppearanceScale::ALL {
@@ -246,9 +399,8 @@ impl Studio {
                                         }
                                     });
                             });
-                            field(ui, t.text(Key::SettingsEditorScale), |ui| {
-                                ComboBox::from_id_salt("editor-scale")
-                                    .width(150.)
+                            field(ui, t.text(Key::SettingsEditorScale), |ui, width| {
+                                settings_combo("editor-scale", width)
                                     .selected_text(format!(
                                         "{}%",
                                         model.draft.editor_scale.percent()
@@ -278,30 +430,61 @@ impl Studio {
                         palette.muted,
                     );
                 }
-                let mut controls = ui.new_child(
-                    UiBuilder::new()
-                        .scope_id(id.with("footer"))
-                        .max_rect(footer.shrink2(vec2(14., 7.)))
-                        .layout(Layout::right_to_left(Align::Center)),
+                let mut controls =
+                    section(ui, id.with("footer"), footer, Layout::top_down(Align::Min));
+                modal_action::dialog_style(&mut controls);
+                // All three actions occupy identical, explicitly reserved
+                // rectangles. The compact layout reflows instead of clipping.
+                let [ok, cancel, apply] = buttons;
+                let mut ok_ui = section(
+                    &mut controls,
+                    "ok",
+                    ok,
+                    Layout::left_to_right(Align::Center),
                 );
-                controls.spacing_mut().item_spacing.x = 8.;
-                if controls
-                    .add_enabled(
-                        model.dirty,
-                        egui::Button::new(t.text(Key::SettingsApply)).min_size(vec2(90., 28.)),
-                    )
-                    .clicked()
-                {
-                    actions.push(SettingsAction::Apply);
+                if primary.sized_button(&mut ok_ui, t.text(Key::SettingsOk), true, ok.size()) {
+                    actions.push(SettingsAction::Ok);
                 }
-                if controls
-                    .add(egui::Button::new(t.text(Key::SettingsCancel)).min_size(vec2(90., 28.)))
-                    .clicked()
-                {
+                let mut cancel_ui = section(
+                    &mut controls,
+                    "cancel",
+                    cancel,
+                    Layout::left_to_right(Align::Center),
+                );
+                let cancel_response = cancel_ui.add(
+                    egui::Button::new(t.text(Key::SettingsCancel))
+                        .min_size(cancel.size())
+                        .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &cancel_ui,
+                    "settings.footer.cancel",
+                    &cancel_response,
+                );
+                if cancel_response.clicked() {
                     actions.push(SettingsAction::Cancel);
                 }
-                if primary.button(&mut controls, t.text(Key::SettingsOk), true) {
-                    actions.push(SettingsAction::Ok);
+                let mut apply_ui = section(
+                    &mut controls,
+                    "apply",
+                    apply,
+                    Layout::left_to_right(Align::Center),
+                );
+                let apply_response = apply_ui.add_enabled(
+                    model.dirty,
+                    egui::Button::new(t.text(Key::SettingsApply))
+                        .min_size(apply.size())
+                        .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &apply_ui,
+                    "settings.footer.apply",
+                    &apply_response,
+                );
+                if apply_response.clicked() {
+                    actions.push(SettingsAction::Apply);
                 }
             },
         );
@@ -315,5 +498,102 @@ impl Studio {
             actions.push(SettingsAction::Cancel);
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        localization::Localization, theme::ISLAND_DARK, ui::test_support::HeadlessContextExt,
+    };
+
+    #[test]
+    fn settings_footer_reserves_equal_buttons_at_normal_and_narrow_widths() {
+        for viewport in [
+            vec2(1440., 900.),
+            vec2(800., 550.),
+            vec2(450., 350.),
+            vec2(320., 280.),
+        ] {
+            let rect = Rect::from_min_size(pos2(10., 10.), settings_size(viewport));
+            let layout = settings_layout(rect);
+            assert!(layout.side.right() < layout.main.left());
+            assert!(layout.main.bottom() <= layout.footer.top());
+            assert!(layout.header.bottom() < layout.main.top());
+            for (i, button) in layout.buttons.iter().enumerate() {
+                assert!(layout.footer.contains_rect(*button));
+                assert_eq!(button.height(), metrics::DIALOG_CONTROL_HEIGHT);
+                assert_eq!(button.width(), FOOTER_BUTTON_WIDTH);
+                for other in &layout.buttons[i + 1..] {
+                    assert!(!button.intersects(*other));
+                }
+            }
+            assert_eq!(
+                layout.buttons[2].right(),
+                layout.footer.right() - FOOTER_MARGIN
+            );
+            if rect.width() >= 336. {
+                assert_eq!(layout.buttons[0].top(), layout.buttons[2].top());
+            } else {
+                assert!(layout.buttons[0].top() < layout.buttons[2].top());
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_combos_keep_the_same_width_and_left_edge_with_real_fonts() {
+        let t = Localization::russian();
+        for width in [520., 380., 240., 140.] {
+            let ctx = egui::Context::default();
+            crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
+            let _ = ctx.run_headless_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 620.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = Rect::from_min_size(pos2(20., 20.), vec2(width, 560.));
+                    let mut page = section(ui, "fixture", rect, Layout::top_down(Align::Min));
+                    modal_action::dialog_style(&mut page);
+                    let mut fields = Vec::new();
+                    for (id, label, value) in [
+                        ("theme", Key::SettingsTheme, Key::SettingsThemeValue),
+                        (
+                            "language",
+                            Key::SettingsLanguage,
+                            Key::SettingsLanguageValue,
+                        ),
+                        ("font", Key::SettingsInterfaceFont, Key::SettingsInter),
+                        ("mono", Key::SettingsMonoFont, Key::SettingsJetBrains),
+                        ("scale", Key::SettingsScale, Key::SettingsScale),
+                    ] {
+                        field(&mut page, t.text(label), |ui, width| {
+                            let response = settings_combo(id, width)
+                                .selected_text(t.text(value))
+                                .show_ui(ui, |_| {})
+                                .response;
+                            assert!(
+                                rect.contains_rect(response.rect),
+                                "{:?} outside {:?}",
+                                response.rect,
+                                rect
+                            );
+                            assert!((response.rect.width() - width).abs() <= 1.);
+                            assert!(response.rect.height() >= metrics::DIALOG_CONTROL_HEIGHT - 1.);
+                            fields.push(response.rect);
+                        });
+                    }
+                    for pair in fields.windows(2) {
+                        assert!(
+                            (pair[0].left() - pair[1].left()).abs() < 1.,
+                            "width {width}: {pair:?}"
+                        );
+                        assert!((pair[0].right() - pair[1].right()).abs() < 1.);
+                        assert!(pair[0].bottom() < pair[1].top());
+                    }
+                },
+            );
+        }
     }
 }

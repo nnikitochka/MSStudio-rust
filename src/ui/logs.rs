@@ -291,9 +291,12 @@ impl Studio {
             vec2(child.available_width().max(0.), 24.),
             TextEdit::singleline(&mut query)
                 .id(query_id.with("input"))
+                .align(Align2::LEFT_CENTER)
                 .hint_text(self.localization.text(Key::LogsFilter))
                 .char_limit(256),
         );
+        #[cfg(test)]
+        super::test_support::ui_lab::observe::response(&child, "logs.search", &response);
         let query_changed = response.changed();
         if query_changed && child.is_enabled() {
             query_edits.push(LogQueryEdit {

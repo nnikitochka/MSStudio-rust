@@ -296,6 +296,10 @@ pub(crate) mod metrics {
     pub const RAIL_BUTTON_HEIGHT: f32 = 40.;
     pub const TOOLBAR_BUTTON_SIZE: f32 = 30.;
     pub const TITLE_BUTTON_SIZE: f32 = 40.;
+    pub const TITLE_ICON_SIZE: f32 = 20.;
+    pub const PROJECT_DIALOG_WIDTH: f32 = 480.;
+    pub const DIALOG_CONTROL_HEIGHT: f32 = 28.;
+    pub const DIALOG_BUTTON_WIDTH: f32 = 88.;
     pub const TOOLBAR_GROUP_GAP: f32 = 10.;
     pub const TOOLBAR_DRAG_MIN: f32 = 32.;
     pub const RUN_WIDGET_TRAILING: f32 = 16.;
@@ -359,7 +363,9 @@ pub(crate) mod metrics {
     pub const TERMINAL_SCROLLBAR_HIT_WIDTH: f32 = 14.;
     pub const TERMINAL_SCROLLBAR_TRACK_WIDTH: f32 = 11.;
     // JBTabsImpl: полоса 5 px, нижний отступ бегунка 2 px до наведения.
-    pub const TAB_SCROLLBAR_TOP_INSET: i8 = 1;
+    pub const TAB_SCROLLBAR_TOP_INSET: i8 = 2;
+    pub const TAB_SCROLLBAR_TRACK_TOP: f32 = 2.;
+    pub const TAB_SCROLLBAR_EDGE_INSET: f32 = 8.;
     pub const TAB_SCROLLBAR_IDLE_WIDTH: f32 = 3.;
     pub const TAB_SCROLLBAR_HOVER_WIDTH: f32 = 5.;
     // EditorTabLabel: 28 − (−6) − (−6) = 40, плюс верхний отступ ряда 1.
