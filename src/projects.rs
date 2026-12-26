@@ -81,7 +81,8 @@ pub use undo::{
 };
 
 pub use large_text::{
-    LARGE_TEXT_CONFIRM_BYTES, LargePagePosition, LargeText, LargeTextPage,
+    LARGE_TEXT_CONFIRM_BYTES, LARGE_WINDOW_BYTES, LARGE_WINDOW_KEEP_BYTES, LARGE_WINDOW_KEEP_LINES,
+    LARGE_WINDOW_LINES, LargePagePosition, LargeText, LargeTextPage, LargeWindowPosition,
     validate_large_editor_shape,
 };
 

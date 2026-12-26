@@ -20,8 +20,8 @@ use msstudio::projects::{
 use crate::{
     presentation::{
         BuildRequest, DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest,
-        LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange,
-        RootUpdate,
+        LargeReadRequest, LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation,
+        RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -37,6 +37,10 @@ mod undo;
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    large_pending: Option<(
+        LargeReadRequest,
+        Receiver<Result<msstudio::projects::LargeTextPage, ProjectError>>,
+    )>,
     log_pending: Option<(u64, Receiver<LogResult>)>,
     log_watch: DirectorySubscription,
     build_watch: DirectorySubscription,
@@ -97,6 +101,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            large_pending: None,
             log_pending: None,
             log_watch: DirectorySubscription::default(),
             build_watch: DirectorySubscription::default(),
@@ -142,6 +147,47 @@ impl ProjectIo {
         {
             context.request_repaint();
         }
+    }
+
+    pub(crate) fn large_pending(&self) -> bool {
+        self.large_pending.is_some()
+    }
+
+    pub(crate) fn submit_large_read(&mut self, context: &Context, request: LargeReadRequest) {
+        debug_assert!(self.large_pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        let projects = self.repository.clone();
+        let worker = request.clone();
+        self.large_pending = Some((request, receiver));
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-large-view-io".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| read_large_window(projects, &worker))
+                    .unwrap_or(Err(ProjectError::InvalidMetadata));
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_large_completed(
+        &mut self,
+    ) -> Option<(
+        LargeReadRequest,
+        Result<msstudio::projects::LargeTextPage, ProjectError>,
+    )> {
+        let result = match self.large_pending.as_ref()?.1.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(ProjectError::InvalidMetadata),
+        };
+        let (request, _) = self.large_pending.take()?;
+        Some((request, result))
     }
 
     pub(crate) fn poll_log_watch(
@@ -655,22 +701,6 @@ fn execute(
             });
             ProjectCompletion::FullFileRead { id, handle, result }
         }
-        ProjectOperation::ReadLargePage {
-            id,
-            handle,
-            position,
-        } => {
-            let result = repository.and_then(|repo| {
-                repo.with_project(&handle.project(), |project| {
-                    project
-                        .read_large_text_page(&handle, position)
-                        .map_err(|error| {
-                            unavailable_root(project, handle.source().root_id()).unwrap_or(error)
-                        })
-                })
-            });
-            ProjectCompletion::LargePageRead { id, handle, result }
-        }
         ProjectOperation::LoadImage {
             binding,
             project,
@@ -825,6 +855,21 @@ fn load_file(
         .map_err(ImagePreviewError::Project)?
 }
 
+fn read_large_window(
+    repository: Result<ProjectRepository, ProjectError>,
+    request: &LargeReadRequest,
+) -> Result<msstudio::projects::LargeTextPage, ProjectError> {
+    repository.and_then(|repo| {
+        repo.with_project(&request.handle.project(), |project| {
+            project
+                .read_large_text_window(&request.handle, request.position)
+                .map_err(|error| {
+                    unavailable_root(project, request.handle.source().root_id()).unwrap_or(error)
+                })
+        })
+    })
+}
+
 fn load_bound_file(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
@@ -841,9 +886,9 @@ fn load_bound_file(
             } else {
                 Some(
                     project
-                        .read_large_text_page(
+                        .read_large_text_window(
                             &handle,
-                            msstudio::projects::LargePagePosition::From(0),
+                            msstudio::projects::LargeWindowPosition::Seek(0),
                         )
                         .map_err(ImagePreviewError::Project)?,
                 )
@@ -1076,20 +1121,23 @@ mod tests {
     }
 
     fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
-        let Effect::Project(operation) = effect else {
-            return;
-        };
-        let effect = state.complete_project(execute(
-            Ok(repo.clone()),
-            Ok(RecoveryRepository::new(
-                repo.storage_path().join("recovery-tests"),
-            )),
-            Ok(TrashRepository::home_only(
-                repo.storage_path().to_path_buf(),
-            )),
-            operation,
-        ));
-        complete(state, repo, effect);
+        if let Effect::Project(operation) = effect {
+            let effect = state.complete_project(execute(
+                Ok(repo.clone()),
+                Ok(RecoveryRepository::new(
+                    repo.storage_path().join("recovery-tests"),
+                )),
+                Ok(TrashRepository::home_only(
+                    repo.storage_path().to_path_buf(),
+                )),
+                operation,
+            ));
+            complete(state, repo, effect);
+        }
+        while let Some(request) = state.take_large_read_request() {
+            let result = read_large_window(Ok(repo.clone()), &request);
+            state.complete_large_read(request, result);
+        }
     }
 
     fn project_action(state: &mut Presentation, repo: &ProjectRepository, action: ProjectAction) {
@@ -2422,6 +2470,89 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn large_window_navigation_is_passive_and_coalesces_latest_seek() {
+        use crate::presentation::LargePageAction as P;
+        let original = format!("{}\n", "x".repeat(1023)).repeat(2048);
+        let mut f = EditingFixture::for_file("large.txt", &original);
+        let model = f.state.model().editor.large_text.unwrap();
+        let generation = model.stream_generation;
+        let before = model.page.unwrap();
+        let len = u16::try_from(before.text.len()).unwrap();
+        let shift = Action::PageLargeFile(
+            f.file,
+            P::Shift {
+                generation,
+                window_start: before.offset,
+                window_len: len,
+                anchor: len - 8192,
+                keep_start: len - 8192,
+                keep_end: len,
+                forward: true,
+            },
+        );
+        assert_eq!(f.state.dispatch(shift), Effect::Changed);
+        let pending = f.state.take_large_read_request().unwrap();
+        // Another UI seek while the old read runs is replaceable intent,
+        // not another project busy state or a second simultaneous worker.
+        let seek = |byte| Action::PageLargeFile(f.file, P::Seek { generation, byte });
+        assert_eq!(f.state.dispatch(seek(100_000)), Effect::Changed);
+        assert_eq!(
+            f.state.dispatch(seek(original.len() as u64)),
+            Effect::Changed
+        );
+        // Production controller does not take this until the passively
+        // outstanding receiver completes. Its predecessor cannot publish.
+        let old = read_large_window(Ok(f.repo.clone()), &pending);
+        assert!(!f.state.complete_large_read(pending, old));
+        let newest = f.state.take_large_read_request().unwrap();
+        assert_eq!(
+            newest.position,
+            msstudio::projects::LargeWindowPosition::Seek(original.len() as u64)
+        );
+        let result = read_large_window(Ok(f.repo.clone()), &newest);
+        assert!(f.state.complete_large_read(newest, result));
+        let tail = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert!(tail.seek && tail.anchor == tail.total && tail.end == tail.total);
+        assert_eq!(&*tail.text, &original[tail.offset as usize..]);
+        // A stale local viewport action from the old window is ignored,
+        // and a valid backward shift preserves the precise visible slice.
+        assert_eq!(f.state.dispatch(shift), Effect::None);
+        let len = u16::try_from(tail.text.len()).unwrap();
+        let anchor = 8192;
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(
+                f.file,
+                P::Shift {
+                    generation,
+                    window_start: tail.offset,
+                    window_len: len,
+                    anchor,
+                    keep_start: 0,
+                    keep_end: anchor + 1024,
+                    forward: false,
+                },
+            ),
+        );
+        let back = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert!(
+            !back.seek
+                && back.offset < tail.offset
+                && back.end >= tail.offset + u64::from(anchor + 1024)
+        );
+        assert_eq!(
+            &*back.text,
+            &original[back.offset as usize..back.end as usize]
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("large.txt")).unwrap(),
+            original
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn large_file_safe_view_full_consent_autosave_and_deferred_recovery() {
         use crate::presentation::{EditorInput as E, LargePageAction as P};
         // Ordinary LF text larger than the search/automatic editor limit.
@@ -2434,10 +2565,24 @@ mod tests {
         assert!(f.state.model().editor.document.is_none());
         assert!(!f.state.model().editor.tabs[0].dirty);
 
+        let generation = f
+            .state
+            .model()
+            .editor
+            .large_text
+            .as_ref()
+            .unwrap()
+            .stream_generation;
         action(
             &mut f.state,
             &f.repo,
-            Action::PageLargeFile(f.file, P::Last),
+            Action::PageLargeFile(
+                f.file,
+                P::Seek {
+                    generation,
+                    byte: original.len() as u64,
+                },
+            ),
         );
         let end = f.state.model().editor.large_text.unwrap().page.unwrap();
         assert_eq!(end.end, original.len() as u64);

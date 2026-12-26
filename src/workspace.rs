@@ -600,6 +600,7 @@ pub(crate) struct Workspace {
     previews: HashMap<FileId, PreviewText>,
     images: HashMap<FileId, image::ImageState>,
     large_texts: HashMap<FileId, LargeTab>,
+    large_generation: u64,
     edits: edit::Documents,
     cache: cache::DocumentCache,
     open_files: Vec<FileId>,

@@ -1,7 +1,7 @@
 //! Лёгкие вкладки больших файлов: страница только у активного владельца.
 use std::sync::Arc;
 
-use msstudio::projects::{LargeText, LargeTextPage, ProjectError};
+use msstudio::projects::{LargeText, LargeTextPage, LargeWindowPosition, ProjectError};
 
 use super::{FileId, Workspace};
 
@@ -13,6 +13,10 @@ pub(crate) struct LargeTab {
     pub error: Option<ProjectError>,
     pub full_error: Option<ProjectError>,
     pub offset: u64,
+    pub generation: u64,
+    pub serial: Option<u64>,
+    pub pending: Option<LargeWindowPosition>,
+    pub seek_pending: bool,
 }
 
 impl Workspace {
@@ -41,6 +45,8 @@ impl Workspace {
         self.carets.remove(&id);
         self.editor_scroll.remove(&id);
         self.restore_editor_scroll.remove(&id);
+        self.large_generation = self.large_generation.wrapping_add(1);
+        let offset = page.as_ref().map_or(0, |window| window.anchor);
         self.large_texts.insert(
             id,
             LargeTab {
@@ -50,20 +56,27 @@ impl Workspace {
                 loading: false,
                 error: None,
                 full_error: None,
-                offset: 0,
+                offset,
+                generation: self.large_generation,
+                serial: None,
+                pending: None,
+                seek_pending: false,
             },
         );
         self.open(id);
         true
     }
 
-    pub(super) fn release_active_large_text(&mut self) {
+    pub(crate) fn release_active_large_text(&mut self) {
         if let Some(tab) = self
             .active_file
             .and_then(|id| self.large_texts.get_mut(&id))
         {
             tab.page = None;
             tab.loading = false;
+            tab.serial = None;
+            tab.pending = None;
+            tab.seek_pending = false;
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Typed consent and navigation for ordinary large text tabs.
 use std::sync::Arc;
 
-use msstudio::projects::{LargePagePosition, LargeText};
+use msstudio::projects::{LargeText, LargeTextPage, LargeWindowPosition, ProjectError};
 
 use crate::{
     presentation::{Action, Effect, FocusTarget, Presentation, ProjectOperation},
@@ -11,13 +11,39 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum LargePageAction {
     Resume,
-    First,
-    Previous,
-    Next,
-    Last,
     Reload,
     Full,
-    At(u64),
+    Seek {
+        generation: u64,
+        byte: u64,
+    },
+    Shift {
+        generation: u64,
+        window_start: u64,
+        window_len: u16,
+        anchor: u16,
+        keep_start: u16,
+        keep_end: u16,
+        forward: bool,
+    },
+    Remember {
+        generation: u64,
+        window_start: u64,
+        window_len: u16,
+        anchor: u16,
+    },
+}
+
+/// A one-shot passive worker read, with exact owner and latest serial.
+/// No global modal/busy state; a newer intent replaces the pending one.
+#[derive(Clone, Debug)]
+pub(crate) struct LargeReadRequest {
+    pub id: FileId,
+    pub epoch: u64,
+    pub generation: u64,
+    pub serial: u64,
+    pub handle: Arc<LargeText>,
+    pub position: LargeWindowPosition,
 }
 
 pub(in crate::presentation) struct LargeConfirmation {
@@ -142,18 +168,22 @@ impl Presentation {
         let Some(tab) = self.workspace.large_text_mut(id) else {
             return Effect::None;
         };
-        if tab.loading {
-            return Effect::None;
-        }
         if action == LargePageAction::Reload {
+            tab.serial = None;
+            tab.pending = None;
+            tab.seek_pending = false;
+            tab.loading = false;
             return self.request_file(id);
         }
         if tab.error.is_some() {
             return Effect::None;
         }
         if action == LargePageAction::Full {
+            if tab.loading {
+                return Effect::None;
+            }
             let Some(limit) = full_limit else {
-                tab.full_error = Some(msstudio::projects::ProjectError::FileTooLarge);
+                tab.full_error = Some(ProjectError::FileTooLarge);
                 return Effect::Changed;
             };
             self.projects.large_serial = self.projects.large_serial.wrapping_add(1);
@@ -167,6 +197,11 @@ impl Presentation {
             return Effect::Changed;
         }
         if !tab.approved && tab.handle.needs_confirmation() {
+            // Only explicit open/resume can authorize a restored tab. A
+            // stale scrollbar action must not open another generation.
+            if action != LargePageAction::Resume {
+                return Effect::None;
+            }
             self.projects.large_serial = self.projects.large_serial.wrapping_add(1);
             self.projects.large_confirmation = Some(LargeConfirmation {
                 id,
@@ -178,30 +213,151 @@ impl Presentation {
             return Effect::Changed;
         }
         let total = tab.handle.size();
+        let current = |generation, start, len| {
+            tab.generation == generation
+                && tab.page.as_ref().is_some_and(|page| {
+                    page.offset == start && page.end - page.offset == u64::from(len)
+                })
+        };
         let position = match action {
-            LargePageAction::Resume => LargePagePosition::From(tab.offset),
-            LargePageAction::First => LargePagePosition::From(0),
-            LargePageAction::Previous => match tab.page.as_ref() {
-                Some(page) if page.offset > 0 => LargePagePosition::Before(page.offset),
-                _ => return Effect::None,
-            },
-            LargePageAction::Next => match tab.page.as_ref() {
-                Some(page) if page.end < total => LargePagePosition::From(page.end),
-                _ => return Effect::None,
-            },
-            LargePageAction::Last => LargePagePosition::Before(total),
-            LargePageAction::At(offset) if offset < total => LargePagePosition::Around(offset),
-            LargePageAction::At(_) => return Effect::None,
-            LargePageAction::Reload | LargePageAction::Full => unreachable!(),
+            LargePageAction::Resume if !tab.loading && tab.page.is_none() => {
+                LargeWindowPosition::Seek(tab.offset.min(total))
+            }
+            LargePageAction::Seek { generation, byte }
+                if generation == tab.generation && byte <= total && tab.page.is_some() =>
+            {
+                LargeWindowPosition::Seek(byte)
+            }
+            LargePageAction::Shift {
+                generation,
+                window_start,
+                window_len,
+                anchor,
+                keep_start,
+                keep_end,
+                forward,
+            } if !tab.loading
+                && current(generation, window_start, window_len)
+                && keep_start <= anchor
+                && anchor <= keep_end
+                && keep_end <= window_len
+                && usize::from(keep_end - keep_start)
+                    <= msstudio::projects::LARGE_WINDOW_KEEP_BYTES
+                && (if forward {
+                    window_start + u64::from(window_len) < total
+                } else {
+                    window_start > 0
+                }) =>
+            {
+                let (a, b) = (usize::from(keep_start), usize::from(keep_end));
+                let page = tab.page.as_ref().expect("checked window");
+                let Some(keep) = page.text.get(a..b) else {
+                    return Effect::None;
+                };
+                if !page.text.is_char_boundary(usize::from(anchor))
+                    || keep.bytes().filter(|&b| b == b'\n').count()
+                        > msstudio::projects::LARGE_WINDOW_KEEP_LINES
+                {
+                    return Effect::None;
+                }
+                LargeWindowPosition::Shift {
+                    anchor: window_start + u64::from(anchor),
+                    keep_start: window_start + u64::from(keep_start),
+                    keep_end: window_start + u64::from(keep_end),
+                    forward,
+                }
+            }
+            LargePageAction::Remember {
+                generation,
+                window_start,
+                window_len,
+                anchor,
+            } if current(generation, window_start, window_len) && anchor <= window_len => {
+                // A passive prefetch may complete after more wheel input.
+                // Keep the latest actual visible source position, but do
+                // not overwrite an exact explicit seek still in flight.
+                if !tab.seek_pending
+                    && tab
+                        .page
+                        .as_ref()
+                        .is_some_and(|page| page.text.is_char_boundary(usize::from(anchor)))
+                {
+                    tab.offset = window_start + u64::from(anchor);
+                }
+                return Effect::None;
+            }
+            _ => return Effect::None,
         };
         tab.approved = true;
         tab.loading = true;
-        self.focus = FocusTarget::Editor;
-        self.projects.request(ProjectOperation::ReadLargePage {
+        tab.seek_pending = matches!(position, LargeWindowPosition::Seek(_));
+        self.projects.large_serial = self.projects.large_serial.wrapping_add(1);
+        tab.serial = Some(self.projects.large_serial);
+        tab.pending = Some(position);
+        if tab.seek_pending {
+            self.focus = FocusTarget::Editor;
+        }
+        Effect::Changed
+    }
+
+    pub(crate) fn take_large_read_request(&mut self) -> Option<LargeReadRequest> {
+        if self.project_busy() || self.project_is_modal() || self.logs.active() {
+            return None;
+        }
+        let epoch = self.workspace.epoch();
+        let id = self.workspace.active_file()?;
+        let tab = self.workspace.large_text_mut(id)?;
+        let serial = tab.serial?;
+        let position = tab.pending.take()?;
+        Some(LargeReadRequest {
             id,
+            epoch,
+            generation: tab.generation,
+            serial,
             handle: tab.handle.clone(),
             position,
         })
+    }
+
+    pub(crate) fn complete_large_read(
+        &mut self,
+        request: LargeReadRequest,
+        result: Result<LargeTextPage, ProjectError>,
+    ) -> bool {
+        if self.logs.active()
+            || self.workspace.epoch() != request.epoch
+            || self.workspace.active_file() != Some(request.id)
+            || self.workspace.project_id() != Some(request.handle.project())
+        {
+            return false;
+        }
+        let Some(tab) = self.workspace.large_text_mut(request.id).filter(|tab| {
+            tab.generation == request.generation
+                && tab.serial == Some(request.serial)
+                && tab.loading
+                && tab.handle == request.handle
+        }) else {
+            return false;
+        };
+        tab.loading = false;
+        tab.serial = None;
+        tab.seek_pending = false;
+        match result {
+            Ok(page) => {
+                if page.seek || !(page.offset..=page.end).contains(&tab.offset) {
+                    tab.offset = page.anchor;
+                }
+                tab.page = Some(page);
+            }
+            Err(error) => {
+                tab.error = Some(error);
+                tab.approved = false;
+                tab.page = None;
+                self.workspace
+                    .apply_file_root_failure(request.id, error.into());
+            }
+        }
+        true
     }
 
     pub(in crate::presentation) fn open_economic_file(&mut self, id: FileId) -> Effect {
@@ -216,9 +372,13 @@ impl Presentation {
         self.request_file(id)
     }
 
-    /// Автоматически перечитываем лишь одну уже разрешённую страницу при
+    /// Автоматически перечитываем лишь одно уже разрешённое окно при
     /// возвращении к вкладке в текущем сеансе. После рестарта — явное открытие.
     pub(crate) fn request_active_large_text(&mut self) -> Effect {
+        if self.logs.active() {
+            self.workspace.release_active_large_text();
+            return Effect::None;
+        }
         let Some(id) = self.workspace.active_file() else {
             return Effect::None;
         };

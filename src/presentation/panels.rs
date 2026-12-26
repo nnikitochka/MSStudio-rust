@@ -427,6 +427,7 @@ pub(crate) struct EditorDeferred {
 
 pub(crate) struct EditorLargeText {
     pub id: FileId,
+    pub stream_generation: u64,
     pub size: u64,
     pub page: Option<msstudio::projects::LargeTextPage>,
     pub loading: bool,
@@ -603,6 +604,7 @@ impl WorkbenchModel {
             let tab = state.workspace.large_text(id)?;
             Some(EditorLargeText {
                 id,
+                stream_generation: tab.generation,
                 size: tab.handle.size(),
                 page: tab.page.clone(),
                 loading: tab.loading,

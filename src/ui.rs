@@ -545,6 +545,16 @@ impl Studio {
             let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
         }
+        if let Some((request, result)) = self.project_io.take_large_completed()
+            && self.presentation.complete_large_read(request, result)
+        {
+            context.request_repaint();
+        }
+        if !self.project_io.large_pending()
+            && let Some(request) = self.presentation.take_large_read_request()
+        {
+            self.project_io.submit_large_read(context, request);
+        }
         // Scope must reflect a new project/relink completion in this same
         // frame before accepting a log result or painting the workspace.
         if self.presentation.sync_logs() {

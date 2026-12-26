@@ -22,7 +22,7 @@ use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, Panel
 
 mod deletion;
 mod large_text;
-pub(crate) use large_text::{LargeDialogModel, LargePageAction};
+pub(crate) use large_text::{LargeDialogModel, LargePageAction, LargeReadRequest};
 mod file_copy;
 pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
 mod materials;
@@ -146,11 +146,6 @@ pub(crate) enum ProjectOperation {
         handle: Arc<msstudio::projects::LargeText>,
         limit: usize,
     },
-    ReadLargePage {
-        id: FileId,
-        handle: Arc<msstudio::projects::LargeText>,
-        position: msstudio::projects::LargePagePosition,
-    },
     LoadImage {
         binding: RootBinding,
         project: ProjectId,
@@ -255,11 +250,6 @@ pub(crate) enum ProjectCompletion {
         id: FileId,
         handle: Arc<msstudio::projects::LargeText>,
         result: Result<Box<crate::workspace::LoadedDocument>, ProjectError>,
-    },
-    LargePageRead {
-        id: FileId,
-        handle: Arc<msstudio::projects::LargeText>,
-        result: Result<msstudio::projects::LargeTextPage, ProjectError>,
     },
     ImageLoaded {
         project: ProjectId,
@@ -443,7 +433,6 @@ impl Projects {
             }
             ProjectOperation::ReadFile { .. }
             | ProjectOperation::LoadImage { .. }
-            | ProjectOperation::ReadLargePage { .. }
             | ProjectOperation::ReadFullFile { .. } => Key::ProjectReadingFile,
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
             ProjectOperation::UndoFile(_) => Key::ProjectUndoRunning,
@@ -1425,28 +1414,6 @@ impl Presentation {
                     }
                 }
             }
-            ProjectCompletion::LargePageRead { id, handle, result } => {
-                if self.workspace.active_file() == Some(id)
-                    && self.workspace.project_id() == Some(handle.project())
-                    && let Some(tab) = self.workspace.large_text_mut(id)
-                    && tab.loading
-                    && tab.handle == handle
-                {
-                    tab.loading = false;
-                    match result {
-                        Ok(page) => {
-                            tab.offset = page.offset;
-                            tab.page = Some(page);
-                        }
-                        Err(error) => {
-                            tab.error = Some(error);
-                            // The old consent cannot authorize changed content.
-                            tab.approved = false;
-                            changed |= self.workspace.apply_file_root_failure(id, error.into());
-                        }
-                    }
-                }
-            }
             ProjectCompletion::ImageLoaded {
                 project,
                 id,
@@ -1613,7 +1580,11 @@ impl Presentation {
                     );
                 }
                 if let Some(id) = self.workspace.active_file() {
-                    if let Some(tab) = self.workspace.large_text_mut(id).filter(|tab| tab.loading) {
+                    if let Some(tab) = self
+                        .workspace
+                        .large_text_mut(id)
+                        .filter(|tab| tab.loading && tab.serial.is_none())
+                    {
                         tab.loading = false;
                         tab.error = Some(ProjectError::Io(ErrorKind::Other));
                         tab.approved = false;

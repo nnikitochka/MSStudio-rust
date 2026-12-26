@@ -15,6 +15,12 @@ pub const LARGE_TEXT_CONFIRM_BYTES: u64 = 32 * 1024 * 1024;
 const PAGE_BYTES: usize = 64 * 1024;
 // Ограничиваем и число строк: 64 КиБ одних LF не должны создать 65536 galleys.
 const PAGE_LINES: usize = 1024;
+/// Bounded contiguous in-memory viewport; the scrollbar addresses the
+/// whole file, not just this window. One third remains spare for adjacent I/O.
+pub const LARGE_WINDOW_BYTES: usize = 24 * 1024;
+pub const LARGE_WINDOW_LINES: usize = 384;
+pub const LARGE_WINDOW_KEEP_BYTES: usize = 16 * 1024;
+pub const LARGE_WINDOW_KEEP_LINES: usize = 256;
 pub const MAX_EDITOR_LINES: usize = 25_000;
 pub const MAX_EDITOR_LINE_COLUMNS: usize = 65_536;
 
@@ -61,12 +67,28 @@ pub enum LargePagePosition {
     Around(u64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LargeWindowPosition {
+    /// Inclusive absolute byte seek; total denotes true EOF.
+    Seek(u64),
+    /// Preserve this canonical interval and extend one side. The UI supplies
+    /// its real visible/selected range from the previous verified window.
+    Shift {
+        anchor: u64,
+        keep_start: u64,
+        keep_end: u64,
+        forward: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct LargeTextPage {
     pub offset: u64,
     pub end: u64,
     pub total: u64,
     pub text: Arc<str>,
+    pub anchor: u64,
+    pub seek: bool,
 }
 
 impl Project {
@@ -130,6 +152,111 @@ impl Project {
         let text = String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)?;
         validate_edit_text(&text)?;
         Ok(text)
+    }
+
+    /// One passive worker operation, exact verified contiguous raw bytes.
+    /// No complete scan, no page index, no text separators inserted.
+    pub fn read_large_text_window(
+        &self,
+        handle: &LargeText,
+        position: LargeWindowPosition,
+    ) -> Result<LargeTextPage, ProjectError> {
+        if self.id() != handle.project {
+            return Err(ProjectError::RootBindingChanged);
+        }
+        self.check_binding(&handle.binding)?;
+        let root = self.edit_root(&handle.source)?;
+        let open = || safe_open::open_regular_file(root, handle.source.relative_path());
+        let mut file = open()?;
+        if FileStamp::for_file(&file)? != handle.stamp {
+            return Err(ProjectError::SaveConflict);
+        }
+        let total = handle.size();
+        let (anchor, seek, mut keep, forward) = match position {
+            LargeWindowPosition::Seek(byte) if byte <= total => {
+                let anchor = align_at(&mut file, total, byte, false)?;
+                let keep = if anchor == 0 || anchor == total {
+                    Span::empty(anchor)
+                } else {
+                    span_before(
+                        &mut file,
+                        total,
+                        anchor,
+                        LARGE_WINDOW_BYTES / 3,
+                        LARGE_WINDOW_LINES / 3,
+                    )?
+                };
+                (anchor, true, keep, anchor != total)
+            }
+            LargeWindowPosition::Shift {
+                anchor,
+                keep_start,
+                keep_end,
+                forward,
+            } if keep_start <= anchor
+                && anchor <= keep_end
+                && keep_end <= total
+                && keep_end - keep_start <= LARGE_WINDOW_KEEP_BYTES as u64 =>
+            {
+                let a = align_at(&mut file, total, keep_start, false)?;
+                let b = align_at(&mut file, total, keep_end, true)?;
+                let anchor = align_at(&mut file, total, anchor, false)?;
+                let keep = read_exact_span(&mut file, a, b)?;
+                if keep.lines > LARGE_WINDOW_KEEP_LINES + 1
+                    || keep.text.len() > LARGE_WINDOW_KEEP_BYTES + 8
+                {
+                    return Err(ProjectError::FileTooLarge);
+                }
+                (anchor, false, keep, forward)
+            }
+            _ => return Err(ProjectError::InvalidFilePath),
+        };
+        // The preferred side always consumes available budget first, while
+        // a real BOF/EOF may leave room on the other side. Exact adjacency
+        // means a split long logical line rejoins without a synthetic LF.
+        let (mut front, mut back) = (Span::empty(keep.start), Span::empty(keep.end));
+        let remaining = |bytes: usize, lines: usize| {
+            (
+                LARGE_WINDOW_BYTES.saturating_sub(bytes),
+                LARGE_WINDOW_LINES.saturating_sub(lines),
+            )
+        };
+        for side in [forward, !forward] {
+            let (bytes, lines) = remaining(
+                front.text.len() + keep.text.len() + back.text.len(),
+                front.lines + keep.lines + back.lines,
+            );
+            if side {
+                back = span_after(&mut file, total, keep.end, bytes, lines)?;
+            } else {
+                front = span_before(&mut file, total, keep.start, bytes, lines)?;
+            }
+        }
+        if front.text.is_empty() && keep.text.is_empty() && back.text.is_empty() {
+            return Err(ProjectError::InvalidText);
+        }
+        if FileStamp::for_file(&file)? != handle.stamp
+            || FileStamp::for_file(&open()?)? != handle.stamp
+        {
+            return Err(ProjectError::SaveConflict);
+        }
+        let offset = front.start;
+        let end = back.end;
+        // Move prefix if possible; at most 24 KiB is retained.
+        let mut text = std::mem::take(&mut front.text);
+        text.reserve_exact(keep.text.len() + back.text.len());
+        text.push_str(&std::mem::take(&mut keep.text));
+        text.push_str(&back.text);
+        debug_assert_eq!(end - offset, text.len() as u64);
+        debug_assert!(text.len() <= LARGE_WINDOW_BYTES);
+        Ok(LargeTextPage {
+            offset,
+            end,
+            total,
+            text: Arc::from(text),
+            anchor,
+            seek,
+        })
     }
 
     /// Повторная проверка привязки и точного штампа перед/после каждой страницы.
@@ -222,8 +349,156 @@ impl Project {
             end: read_start + b as u64,
             total,
             text: Arc::from(text),
+            anchor: read_start + a as u64,
+            seek: true,
         })
     }
+}
+
+/// Small worker-only span. Byte offsets are never inferred from lines or
+/// a rounded scroll position.
+struct Span {
+    start: u64,
+    end: u64,
+    text: String,
+    lines: usize,
+}
+
+impl Span {
+    fn empty(at: u64) -> Self {
+        Self {
+            start: at,
+            end: at,
+            text: String::new(),
+            lines: 0,
+        }
+    }
+}
+
+fn read_exact_span(file: &mut std::fs::File, start: u64, end: u64) -> Result<Span, ProjectError> {
+    let len = usize::try_from(end - start).map_err(|_| ProjectError::FileTooLarge)?;
+    if len > LARGE_WINDOW_BYTES {
+        return Err(ProjectError::FileTooLarge);
+    }
+    let mut bytes = vec![0; len];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut bytes)?;
+    let text = String::from_utf8(bytes).map_err(|_| ProjectError::InvalidText)?;
+    validate_text(&text)?;
+    let lines = text.bytes().filter(|&b| b == b'\n').count();
+    Ok(Span {
+        start,
+        end,
+        text,
+        lines,
+    })
+}
+
+/// Read only neighbouring bytes to align an arbitrary seek, not the
+/// preceding logical line. Inclusive EOF remains exact.
+fn align_at(
+    file: &mut std::fs::File,
+    total: u64,
+    at: u64,
+    after: bool,
+) -> Result<u64, ProjectError> {
+    if at == 0 || at == total {
+        return Ok(at);
+    }
+    let start = at.saturating_sub(3);
+    let end = at.saturating_add(4).min(total);
+    let mut bytes = [0; 7];
+    file.seek(SeekFrom::Start(start))?;
+    let bytes = &mut bytes[..(end - start) as usize];
+    file.read_exact(bytes)?;
+    let index = (at - start) as usize;
+    let aligned = boundary_before(bytes, index)?;
+    if !after || aligned == index {
+        return Ok(start + aligned as u64);
+    }
+    // Boundary after a CRLF interior or a complete UTF8 scalar.
+    let advance = if bytes[aligned] == b'\r' && bytes.get(aligned + 1) == Some(&b'\n') {
+        2
+    } else {
+        let tail = &bytes[aligned..];
+        (1..=4.min(tail.len()))
+            .find(|&n| std::str::from_utf8(&tail[..n]).is_ok_and(|s| s.chars().count() == 1))
+            .ok_or(ProjectError::InvalidText)?
+    };
+    Ok(start + (aligned + advance) as u64)
+}
+
+fn span_after(
+    file: &mut std::fs::File,
+    total: u64,
+    from: u64,
+    budget: usize,
+    line_budget: usize,
+) -> Result<Span, ProjectError> {
+    if from == total || budget == 0 || line_budget == 0 {
+        return Ok(Span::empty(from));
+    }
+    let end = align_at(
+        file,
+        total,
+        from.saturating_add(budget as u64).min(total),
+        false,
+    )?
+    .max(from);
+    let mut span = read_exact_span(file, from, end)?;
+    let cutoff = span
+        .text
+        .match_indices('\n')
+        .nth(line_budget - 1)
+        .map(|(i, _)| i + 1);
+    // Prefer a real line boundary within IDEA's 1000 byte border shift.
+    let border = if end < total {
+        span.text
+            .rfind('\n')
+            .map(|i| i + 1)
+            .filter(|i| span.text.len() - i <= 1000)
+    } else {
+        None
+    };
+    if let Some(cut) = cutoff.or(border) {
+        span.text.truncate(cut);
+        span.end = from + cut as u64;
+        span.lines = span.text.bytes().filter(|&b| b == b'\n').count();
+    }
+    Ok(span)
+}
+
+fn span_before(
+    file: &mut std::fs::File,
+    total: u64,
+    until: u64,
+    budget: usize,
+    line_budget: usize,
+) -> Result<Span, ProjectError> {
+    if until == 0 || budget == 0 || line_budget == 0 {
+        return Ok(Span::empty(until));
+    }
+    let start = align_at(file, total, until.saturating_sub(budget as u64), true)?.min(until);
+    let mut span = read_exact_span(file, start, until)?;
+    let cutoff = span
+        .text
+        .rmatch_indices('\n')
+        .nth(line_budget)
+        .map(|(i, _)| i + 1);
+    let border = if start > 0 {
+        span.text
+            .find('\n')
+            .map(|i| i + 1)
+            .filter(|i| *i <= 1000 && *i < span.text.len())
+    } else {
+        None
+    };
+    if let Some(cut) = cutoff.or(border) {
+        span.text.drain(..cut);
+        span.start += cut as u64;
+        span.lines = span.text.bytes().filter(|&b| b == b'\n').count();
+    }
+    Ok(span)
 }
 
 fn is_continuation(byte: u8) -> bool {
@@ -255,6 +530,96 @@ mod tests {
     use super::super::tests::TestArea;
     use super::*;
     use std::fs;
+
+    #[test]
+    fn continuous_window_preserves_exact_unicode_crlf_and_long_line_overlap() {
+        let area = TestArea::new();
+        let repo = area.repo();
+        let project = repo.create("test").unwrap();
+        let root = area.dir("root");
+        let project = repo.add_root(&project.id(), "root", &root).unwrap();
+        let id = ProjectFileId::new(project.roots()[0].id(), "config.txt".into());
+        let target = root.join("config.txt");
+        let text = format!(
+            "{}{}{}",
+            "я🚀\r\n".repeat(80_000),
+            "Ж𐐷".repeat(200_000),
+            "\r\nпоследняя"
+        );
+        fs::write(&target, &text).unwrap();
+        let handle = project.inspect_large_text(&id).unwrap();
+        let check = |page: &LargeTextPage| {
+            assert!(page.text.len() <= LARGE_WINDOW_BYTES);
+            assert!(page.text.bytes().filter(|&b| b == b'\n').count() <= LARGE_WINDOW_LINES);
+            assert_eq!(&*page.text, &text[page.offset as usize..page.end as usize]);
+            assert!((page.offset..=page.end).contains(&page.anchor));
+            assert!(text.is_char_boundary(page.anchor as usize));
+            for at in [page.offset, page.end, page.anchor] {
+                assert!(
+                    !(at > 0
+                        && at < page.total
+                        && text.as_bytes()[(at - 1) as usize] == b'\r'
+                        && text.as_bytes()[at as usize] == b'\n')
+                );
+            }
+        };
+        let mut page = project
+            .read_large_text_window(&handle, LargeWindowPosition::Seek(0))
+            .unwrap();
+        check(&page);
+        assert_eq!(page.offset, 0);
+        // Traverse many dense-line boundaries without a fabricated newline.
+        for _ in 0..24 {
+            let from = page.end - 8;
+            let next = project
+                .read_large_text_window(
+                    &handle,
+                    LargeWindowPosition::Shift {
+                        anchor: from,
+                        keep_start: from,
+                        keep_end: page.end,
+                        forward: true,
+                    },
+                )
+                .unwrap();
+            check(&next);
+            assert!(!next.seek && next.end > page.end && next.offset <= from);
+            page = next;
+        }
+        // Arbitrary seek into a wide UTF-8 scalar on a huge unbroken line.
+        let seek = (text.find('Ж').unwrap() + 1) as u64;
+        let near = project
+            .read_large_text_window(&handle, LargeWindowPosition::Seek(seek))
+            .unwrap();
+        check(&near);
+        assert_eq!(near.anchor, seek - 1);
+        let end = project
+            .read_large_text_window(&handle, LargeWindowPosition::Seek(handle.size()))
+            .unwrap();
+        check(&end);
+        assert_eq!(end.end, handle.size());
+        assert_eq!(end.anchor, end.total);
+        let prev = project
+            .read_large_text_window(
+                &handle,
+                LargeWindowPosition::Shift {
+                    anchor: end.offset,
+                    keep_start: end.offset,
+                    keep_end: end.offset + 6,
+                    forward: false,
+                },
+            )
+            .unwrap();
+        check(&prev);
+        assert!(prev.offset < end.offset && prev.end >= end.offset + 6);
+        fs::write(&target, "changed").unwrap();
+        assert_eq!(
+            project
+                .read_large_text_window(&handle, LargeWindowPosition::Seek(0))
+                .unwrap_err(),
+            ProjectError::SaveConflict
+        );
+    }
 
     #[test]
     fn large_pages_cover_exact_utf8_crlf_and_reject_changed_stamps() {
