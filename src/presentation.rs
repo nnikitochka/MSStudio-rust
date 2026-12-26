@@ -10,6 +10,7 @@ mod logs;
 mod notifications;
 mod panels;
 mod plugins;
+mod problems;
 mod projects;
 mod search;
 mod server_run;
@@ -39,6 +40,9 @@ pub(crate) use notifications::{
 };
 pub(crate) use panels::*;
 pub(crate) use plugins::{PluginRow, PluginsModel};
+#[cfg(test)]
+pub(crate) use problems::fixture_with_problem;
+pub(crate) use problems::{ProblemsModel, diagnostic_error_key};
 pub(crate) use projects::display_native_path;
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
@@ -71,16 +75,22 @@ pub(crate) enum PanelId {
     Logs,
     Plugins,
     Notifications,
+    Problems,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
         Self::Plugins,
         Self::Notifications,
+        Self::Problems,
     ];
+
+    pub(crate) const fn is_bottom(self) -> bool {
+        matches!(self, Self::Terminal | Self::Problems)
+    }
 
     const fn index(self) -> usize {
         match self {
@@ -89,6 +99,7 @@ impl PanelId {
             Self::Logs => 2,
             Self::Plugins => 3,
             Self::Notifications => 4,
+            Self::Problems => 5,
         }
     }
 }
@@ -108,6 +119,7 @@ pub(crate) struct PanelSizes {
     pub notifications_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
+    pub problems_ratio: u16,
 }
 
 impl Default for PanelSizes {
@@ -118,6 +130,7 @@ impl Default for PanelSizes {
             plugins_width: DEFAULT_SIDE_WIDTH,
             notifications_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
+            problems_ratio: 3300,
         }
     }
 }
@@ -130,6 +143,7 @@ impl PanelSizes {
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
+            PanelId::Problems => (&mut self.problems_ratio, 10_000),
         };
         let target = value.min(limit);
         if *size == target {
@@ -191,6 +205,7 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    NavigateStickyScope(FileId, u64, u64, msstudio::editor_engine::Revision, usize),
     ToggleFold(
         FileId,
         u64,
@@ -208,6 +223,12 @@ pub(crate) enum Action {
         u32,
     ),
     NavigateDiagnostic(FileId, DiagnosticDirection),
+    NavigateDiagnosticAt(
+        FileId,
+        u64,
+        Option<msstudio::editor_engine::Revision>,
+        usize,
+    ),
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
     AddServerRoot,
@@ -358,7 +379,7 @@ impl Presentation {
             notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
-            visible: [true, true, false, false, false],
+            visible: [true, true, false, false, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -643,7 +664,8 @@ third: value
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
             PanelId::Logs => changed |= self.hide_panel(PanelId::Notifications),
             PanelId::Notifications => changed |= self.hide_panel(PanelId::Logs),
-            PanelId::Terminal => {}
+            PanelId::Terminal => changed |= self.hide_panel(PanelId::Problems),
+            PanelId::Problems => changed |= self.hide_panel(PanelId::Terminal),
         }
         self.visible[panel.index()] = true;
         self.focus_panel(panel) || changed
@@ -977,6 +999,36 @@ third: value
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
+            Action::NavigateStickyScope(file, epoch, generation, revision, anchor) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                    || self.workspace.epoch() != epoch
+                    || self.workspace.active_file() != Some(file)
+                    || self.workspace.edit_generation(file) != generation
+                {
+                    false
+                } else if let Some(document) = self.workspace.document(file)
+                    && matches!(&document.text, crate::workspace::TextSource::Buffer(snapshot) if snapshot.revision() == revision)
+                    && document.highlight_analysis().is_some_and(|analysis| {
+                        analysis
+                            .sticky_scopes()
+                            .overlapping(anchor..anchor.saturating_add(1))
+                            .iter()
+                            .any(|scope| scope.range().start == anchor)
+                    })
+                {
+                    let (line, column) = document.line_column(anchor);
+                    self.set_focus(FocusTarget::Editor);
+                    self.jump_to_caret(file, line, column);
+                    true
+                } else {
+                    false
+                }
+            }
             Action::ToggleFold(file, epoch, generation, revision, token, region) => {
                 if self.project_busy()
                     || self.project_is_modal()
@@ -1029,6 +1081,9 @@ third: value
                 }
             }
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
+            Action::NavigateDiagnosticAt(file, generation, revision, byte) => {
+                self.jump_diagnostic_at(file, generation, revision, byte)
+            }
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
             Action::SelectRoot(root) => return self.select_server_root(root),
             Action::AddServerRoot => return self.open_add_root(),

@@ -112,6 +112,14 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 (16.3, 14.5),
             ]);
         }
+        Icon::Problems => {
+            circle(10., 10., 8.25);
+            painter.line_segment(
+                [point((10., 6.)), point((10., 10.))],
+                Stroke::new(2. * scale, color(rgb)),
+            );
+            painter.circle_filled(point((10., 14.)), 1.2 * scale, color(rgb));
+        }
         Icon::Terminal => {
             rect(2.8, 4.4, 17.2, 15.6, 2.);
             path(&[(6.3, 7.7), (8.8, 10.), (6.3, 12.3)]);

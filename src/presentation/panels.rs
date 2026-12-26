@@ -31,6 +31,7 @@ pub(crate) enum Icon {
     Package,
     Plugin,
     Terminal,
+    Problems,
     Panel,
     X,
     HideToolWindow,
@@ -146,6 +147,7 @@ pub(crate) struct RailsModel {
     pub project: Control,
     pub plugins: Control,
     pub terminal: Control,
+    pub problems: Control,
 }
 
 pub(crate) struct MenuItem {
@@ -154,7 +156,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 6],
+    pub items: [MenuItem; 7],
 }
 
 #[derive(Clone, Copy)]
@@ -472,6 +474,15 @@ pub(crate) struct EditorModel {
     pub focus_action: Action,
 }
 
+impl EditorModel {
+    #[cfg(test)]
+    pub(crate) fn syntax(&self) -> Option<SyntaxStatus> {
+        self.document
+            .as_ref()
+            .and_then(|active| SyntaxStatus::from_document(&active.document))
+    }
+}
+
 pub(crate) struct TerminalModel {
     pub title: Key,
     pub active: bool,
@@ -517,7 +528,7 @@ impl SyntaxStatus {
         status
     }
 
-    fn from_document(document: &PreviewText) -> Option<Self> {
+    pub(crate) fn from_document(document: &PreviewText) -> Option<Self> {
         if let Some(analysis) = document.analysis() {
             return Some(Self::from_analysis(analysis, document.first_error()));
         }
@@ -551,7 +562,6 @@ pub(crate) struct StatusModel {
     pub nbt_view: bool,
     pub deferred_view: bool,
     pub image_dimensions: Option<(u32, u32)>,
-    pub syntax: Option<SyntaxStatus>,
     pub line_ending: Key,
     pub notice: Key,
     pub save_error: bool,
@@ -590,6 +600,7 @@ pub(crate) struct WorkbenchModel {
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
+    pub problems: Option<super::ProblemsModel>,
     pub status: StatusModel,
     pub focus: FocusTarget,
     pub sizes: PanelSizes,
@@ -773,6 +784,12 @@ impl WorkbenchModel {
                     PanelId::Terminal,
                     state,
                 ),
+                problems: Control::panel(
+                    Key::ProblemsTitle,
+                    Icon::Problems,
+                    PanelId::Problems,
+                    state,
+                ),
             },
             menu: state.show_menu.then(|| workbench_menu(state)),
             plugins: state
@@ -950,6 +967,9 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),
+            problems: state
+                .panel_visible(PanelId::Problems)
+                .then(|| state.problems_model(current_file)),
             status: StatusModel {
                 project: project_name.clone(),
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
@@ -967,9 +987,6 @@ impl WorkbenchModel {
                 nbt_view,
                 deferred_view,
                 image_dimensions,
-                syntax: current_file
-                    .and_then(|id| state.workspace.document(id))
-                    .and_then(|document| SyntaxStatus::from_document(&document)),
                 line_ending: match current_file.and_then(|id| state.workspace.edit_encoding(id)) {
                     Some(crate::workspace::TextEncoding::Crlf { .. }) => Key::EditorCrlf,
                     Some(crate::workspace::TextEncoding::Mixed) => Key::EditorMixedEndingsShort,
@@ -1082,6 +1099,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
             },
             MenuItem {
                 control: Control::new(
+                    Key::ProblemsTitle,
+                    Icon::Problems,
+                    Action::ActivatePanel(PanelId::Problems),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
                     Key::NotificationsTitle,
                     Icon::Bell,
                     Action::ActivatePanel(PanelId::Notifications),
@@ -1143,6 +1168,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Logs, Key::LogsTitle),
             (PanelId::Plugins, Key::PluginsTitle),
             (PanelId::Notifications, Key::NotificationsTitle),
+            (PanelId::Problems, Key::ProblemsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

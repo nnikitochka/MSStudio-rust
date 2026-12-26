@@ -26,6 +26,7 @@ mod materials;
 mod modal_action;
 mod naming;
 mod notifications;
+mod problems;
 mod project;
 mod projects;
 mod run_settings;
@@ -1262,7 +1263,10 @@ impl Studio {
                 editor::surface::widget_id(document.epoch, document.id, document.generation);
             !editor::surface::composition_active(ui.ctx(), owner)
         });
-        self.status_bar(ui, layout.status, &model.status, syntax_current, actions);
+        if let (Some(rect), Some(panel)) = (layout.problems, &model.problems) {
+            self.problems_panel(ui, rect, panel, syntax_current, actions);
+        }
+        self.status_bar(ui, layout.status, &model.status, actions);
         if let Some(menu) = &model.menu {
             self.main_menu(ui, layout.toolbar.left_bottom(), menu, actions);
         }

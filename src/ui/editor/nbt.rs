@@ -548,6 +548,7 @@ impl Studio {
                             } else {
                                 Key::FoldExpand
                             }),
+                            child.clip_rect(),
                         )
                         .clicked()
                         && enabled

@@ -44,7 +44,9 @@ impl Action {
                 | Self::ResizePanel(_, _)
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
+                | Self::NavigateStickyScope(..)
                 | Self::NavigateDiagnostic(_, _)
+                | Self::NavigateDiagnosticAt(_, _, _, _)
                 | Self::SetTreeScroll(_, _, _)
                 | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)
@@ -101,6 +103,13 @@ impl Presentation {
                 width: self.sizes.plugins_width,
                 restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
             },
+            problems: msstudio::session::ProblemsPanelState {
+                visible: self.panel_visible(PanelId::Problems),
+                ratio: self.sizes.problems_ratio,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Problems.index()]),
+            },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.and_then(to_saved_panel),
             focus: match self.focus {
@@ -123,10 +132,11 @@ impl Presentation {
         }
         self.visible = [
             state.visible[0] && !state.plugins.visible,
-            state.visible[1],
+            state.visible[1] && !state.problems.visible,
             state.logs.visible,
             state.plugins.visible,
             false,
+            state.problems.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -135,6 +145,7 @@ impl Presentation {
         self.sizes.resize(PanelId::Project, state.project_size);
         self.sizes.resize(PanelId::Plugins, state.plugins.width);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
+        self.sizes.resize(PanelId::Problems, state.problems.ratio);
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.maximized_panel = state
             .maximized
@@ -152,10 +163,11 @@ impl Presentation {
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
             let visible = [
                 visible[0] && !state.plugins.restore_visible,
-                visible[1],
+                visible[1] && !state.problems.restore_visible,
                 state.logs.restore_visible,
                 state.plugins.restore_visible,
                 false,
+                state.problems.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -287,6 +299,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
         PanelId::Plugins => SessionPanel::Plugins,
+        PanelId::Problems => SessionPanel::Problems,
         PanelId::Notifications => return None,
     })
 }
@@ -296,6 +309,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Terminal => Some(PanelId::Terminal),
         SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Plugins => Some(PanelId::Plugins),
+        SessionPanel::Problems => Some(PanelId::Problems),
         SessionPanel::Details => None,
     }
 }

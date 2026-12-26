@@ -9,7 +9,6 @@ use crate::{
         Action, Control, MenuModel, RailsModel, StatusModel, ToolbarModel, WindowAction,
     },
     theme::{Palette, metrics},
-    workspace::SyntaxFormat,
 };
 
 use super::{
@@ -421,8 +420,9 @@ impl Studio {
         let size = vec2(metrics::RAIL_BUTTON_WIDTH, metrics::RAIL_BUTTON_HEIGHT);
         let project =
             Rect::from_center_size(pos2(left.center().x, left.top() + size.y * 0.5), size);
-        let terminal =
+        let problems =
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
+        let terminal = problems.translate(vec2(0., -size.y));
         let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
         for (id, rect, control, unread) in [
             ("project-tool", project, model.project, None),
@@ -433,6 +433,7 @@ impl Studio {
                 None,
             ),
             ("terminal-tool", terminal, model.terminal, None),
+            ("problems-tool", problems, model.problems, None),
             ("logs-tool", logs, model.logs, None),
             (
                 "notifications-tool",
@@ -501,7 +502,6 @@ impl Studio {
         ui: &mut Ui,
         rect: Rect,
         model: &StatusModel,
-        syntax_current: bool,
         actions: &mut Vec<Action>,
     ) {
         let palette = self.palette;
@@ -642,139 +642,6 @@ impl Studio {
                     right -= width + 14.;
                 }
             }
-        }
-
-        if let Some(syntax) = &model.syntax {
-            let pending = syntax.pending || !syntax_current;
-            let known_errors = if syntax_current { syntax.errors } else { 0 };
-            let partial = syntax.limited || syntax.unavailable || syntax.uncertain;
-            let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
-                match syntax.format {
-                    SyntaxFormat::Yaml => (
-                        Key::YamlStatusOk,
-                        Key::YamlStatusErrors,
-                        Key::YamlStatusPartial,
-                        Key::YamlStatusPartialErrors,
-                        Key::YamlStatusExplanation,
-                        Key::YamlResourceLimit,
-                        Key::YamlUnavailable,
-                    ),
-                    SyntaxFormat::Toml => (
-                        Key::TomlStatusOk,
-                        Key::TomlStatusErrors,
-                        Key::TomlStatusPartial,
-                        Key::TomlStatusPartialErrors,
-                        Key::TomlStatusExplanation,
-                        Key::TomlResourceLimit,
-                        Key::TomlUnavailable,
-                    ),
-                    SyntaxFormat::Properties => (
-                        Key::PropertiesStatusOk,
-                        Key::PropertiesStatusErrors,
-                        Key::PropertiesStatusPartial,
-                        Key::PropertiesStatusPartialErrors,
-                        Key::PropertiesStatusExplanation,
-                        Key::PropertiesResourceLimit,
-                        Key::PropertiesUnavailable,
-                    ),
-                    SyntaxFormat::Json => (
-                        Key::JsonStatusOk,
-                        Key::JsonStatusErrors,
-                        Key::JsonStatusPartial,
-                        Key::JsonStatusPartialErrors,
-                        Key::JsonStatusExplanation,
-                        Key::JsonResourceLimit,
-                        Key::JsonUnavailable,
-                    ),
-                    SyntaxFormat::Script(_) => (
-                        Key::ScriptStatusOk,
-                        Key::ScriptStatusErrors,
-                        Key::ScriptStatusPartial,
-                        Key::ScriptStatusPartialErrors,
-                        match syntax.format {
-                            SyntaxFormat::Script(msstudio::script::ScriptKind::Batch) => {
-                                Key::BatchStatusExplanation
-                            }
-                            _ => Key::ShellStatusExplanation,
-                        },
-                        Key::ScriptResourceLimit,
-                        Key::ScriptUnavailable,
-                    ),
-                    SyntaxFormat::Hocon => (
-                        Key::HoconStatusOk,
-                        Key::HoconStatusErrors,
-                        Key::HoconStatusPartial,
-                        Key::HoconStatusPartialErrors,
-                        Key::HoconStatusExplanation,
-                        Key::HoconResourceLimit,
-                        Key::HoconUnavailable,
-                    ),
-                };
-            let key = if pending {
-                if known_errors > 0 {
-                    Key::SyntaxCheckingErrors
-                } else {
-                    Key::SyntaxChecking
-                }
-            } else {
-                match (known_errors > 0, partial) {
-                    (false, false) => ok,
-                    (true, false) => errors,
-                    (false, true) => incomplete,
-                    (true, true) => incomplete_errors,
-                }
-            };
-            let label = self
-                .localization
-                .text(key)
-                .replace("{count}", &known_errors.to_string())
-                .replace("{format}", syntax.format.name());
-            let width = text_width(&painter, &label, metrics::SMALL_SIZE);
-            let hit =
-                Rect::from_min_size(pos2(right - width - 6., y - 11.), vec2(width + 12., 22.));
-            control_response(ui, "status-syntax", hit, &label, false).on_hover_ui(|ui| {
-                ui.set_max_width(320.);
-                if pending {
-                    ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
-                    return;
-                }
-                ui.label(self.localization.text(explanation));
-                if let Some(first) = syntax.first_error {
-                    ui.label(self.syntax_error_location(
-                        syntax.format,
-                        first.kind,
-                        first.line,
-                        first.column,
-                    ));
-                }
-                if syntax.limited {
-                    ui.label(self.localization.text(limit));
-                }
-                if syntax.unavailable {
-                    ui.label(self.localization.text(unavailable));
-                }
-                if syntax.uncertain {
-                    ui.label(self.localization.text(Key::ScriptUncertain));
-                }
-            });
-            let rgb = if known_errors > 0 {
-                palette.editor.error
-            } else if pending {
-                palette.muted
-            } else if partial {
-                palette.warning
-            } else {
-                palette.success
-            };
-            text(
-                &painter,
-                pos2(right, y),
-                Align2::RIGHT_CENTER,
-                &label,
-                metrics::SMALL_SIZE,
-                rgb,
-            );
-            right -= width + 14.;
         }
 
         let painter = painter.with_clip_rect(rect.with_max_x(right));

@@ -14,6 +14,9 @@ use std::{
 use crate::editor_engine::{DocumentSnapshot, Revision};
 
 mod projection;
+mod sticky;
+use sticky::StickyBuilder;
+pub use sticky::{StickyIndex, StickyScope};
 pub(crate) mod regions;
 pub use projection::{FoldProjection, RowPart, VisualRow};
 
@@ -123,6 +126,7 @@ impl FoldRegion {
 pub struct FoldIndex {
     serial: u64,
     regions: Arc<[FoldRegion]>,
+    sticky: StickyIndex,
 }
 
 impl FoldIndex {
@@ -135,8 +139,13 @@ impl FoldIndex {
         &self.regions
     }
 
+    pub fn sticky(&self) -> &StickyIndex {
+        &self.sticky
+    }
+
     pub fn bytes(&self) -> usize {
-        self.regions.len() * size_of::<FoldRegion>()
+        self.sticky.bytes()
+            + self.regions.len() * size_of::<FoldRegion>()
             + self
                 .regions
                 .iter()
@@ -145,6 +154,7 @@ impl FoldIndex {
     }
 
     pub(crate) fn shift(&mut self, offset: usize) {
+        self.sticky.shift(offset);
         let Ok(offset) = u32::try_from(offset) else {
             self.regions = Arc::default();
             return;
@@ -178,9 +188,14 @@ impl FoldIndex {
 pub(crate) struct FoldBuilder {
     candidates: Vec<FoldRegion>,
     limited: bool,
+    sticky: StickyBuilder,
 }
 
 impl FoldBuilder {
+    pub(crate) fn push_sticky(&mut self, range: Range<usize>) {
+        self.sticky.push(range);
+    }
+
     pub(crate) fn push(&mut self, range: Range<usize>, kind: FoldKind, label: FoldLabel) {
         if self.limited || range.is_empty() || range.end > u32::MAX as usize || !label.valid() {
             return;
@@ -198,8 +213,12 @@ impl FoldBuilder {
     }
 
     pub(crate) fn finish(mut self, source: &str) -> FoldIndex {
+        let sticky = self.sticky.finish(source);
         if self.limited {
-            return FoldIndex::default();
+            return FoldIndex {
+                sticky,
+                ..FoldIndex::default()
+            };
         }
         // Syntax ranges are normally nested. Custom user markers can cross a
         // structural boundary; keep the earliest outer descriptor and omit the
@@ -225,6 +244,7 @@ impl FoldBuilder {
         FoldIndex {
             serial: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
             regions: accepted.into(),
+            sticky,
         }
     }
 }

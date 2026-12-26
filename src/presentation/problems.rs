@@ -1,0 +1,300 @@
+//! Панель проблем: только авторитетная диагностика текущего документа.
+use std::sync::Arc;
+
+use super::{Action, Control, FocusTarget, Icon, PanelId, Presentation, display_native_path};
+use crate::{
+    localization::Key,
+    workspace::{FileId, FileKind, SyntaxDiagnosticKind, SyntaxFormat},
+};
+
+pub(crate) struct ProblemRow {
+    pub message: Key,
+    pub line: usize,
+    pub action: Action,
+}
+
+pub(crate) struct ProblemFile {
+    pub id: FileId,
+    pub name: Arc<str>,
+    pub directory: String,
+    pub kind: FileKind,
+    pub rows: Vec<ProblemRow>,
+    pub count_label: Option<Key>,
+    pub notice: Option<Key>,
+}
+
+pub(crate) struct ProblemsModel {
+    pub title: Key,
+    pub active: bool,
+    pub hide: Control,
+    pub focus_action: Action,
+    pub maximize_action: Action,
+    pub file: Option<ProblemFile>,
+}
+
+impl Presentation {
+    pub(super) fn problems_model(&self, active_file: Option<FileId>) -> ProblemsModel {
+        ProblemsModel {
+            title: Key::ProblemsTitle,
+            active: self.focus == FocusTarget::Panel(PanelId::Problems),
+            hide: Control::new(
+                Key::ProblemsHide,
+                Icon::HideToolWindow,
+                Action::HidePanel(PanelId::Problems),
+            ),
+            focus_action: Action::FocusPanel(PanelId::Problems),
+            maximize_action: Action::TogglePanelMaximized(PanelId::Problems),
+            file: active_file.and_then(|id| self.problem_file(id)),
+        }
+    }
+
+    fn problem_file(&self, id: FileId) -> Option<ProblemFile> {
+        let meta = self.workspace.file(id)?;
+        let directory = meta
+            .source
+            .as_ref()
+            .and_then(|source| {
+                let root = self.workspace.root_binding(source.root_id())?;
+                Some(display_native_path(
+                    &root.path().join(source.relative_path().parent()?),
+                ))
+            })
+            .unwrap_or_else(|| {
+                meta.directory
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .collect::<Vec<&str>>()
+                    .join("/")
+            });
+        let generation = self.workspace.edit_generation(id);
+        let revision = self
+            .workspace
+            .editor_buffer_view(id)
+            .map(|view| view.revision);
+        let document = self.workspace.document(id);
+        let mut rows = Vec::new();
+        let mut notice = Some(Key::ProblemsUnavailable);
+        if let Some(document) = &document {
+            if let Some(analysis) = document.analysis() {
+                let format = analysis.format();
+                notice = None;
+                for diagnostic in analysis.diagnostics() {
+                    if diagnostic.kind.is_error() {
+                        let byte = diagnostic.range.start;
+                        // В списке нужен номер строки, без лишнего подсчёта
+                        // UTF-8 столбца длинной строки на каждом кадре.
+                        rows.push(ProblemRow {
+                            message: diagnostic_error_key(format, diagnostic.kind),
+                            line: document.line_index(byte) + 1,
+                            action: Action::NavigateDiagnosticAt(id, generation, revision, byte),
+                        });
+                    } else if notice.is_none() {
+                        // Лимит/неполный анализ не являются ошибкой в файле.
+                        notice = Some(diagnostic_error_key(format, diagnostic.kind));
+                    }
+                }
+                if rows.is_empty() && notice.is_none() {
+                    notice = Some(Key::ProblemsNone);
+                }
+            } else if document.syntax_format().is_some() {
+                notice = Some(Key::ProblemsChecking);
+            }
+        }
+        let count_label = if notice.is_none() || notice == Some(Key::ProblemsNone) {
+            Some(Key::ProblemsCount)
+        } else if !rows.is_empty() {
+            Some(Key::ProblemsPartialCount)
+        } else {
+            None
+        };
+        Some(ProblemFile {
+            id,
+            name: meta.name.clone(),
+            directory,
+            kind: meta.kind,
+            rows,
+            count_label,
+            notice,
+        })
+    }
+}
+
+pub(crate) fn diagnostic_error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
+    use SyntaxDiagnosticKind::*;
+    match (format, kind) {
+        (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
+        (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
+        (_, UnknownAlias) => Key::YamlUnknownAlias,
+        (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
+        (SyntaxFormat::Hocon, InvalidEscape) => Key::HoconEscapeError,
+        (_, InvalidEscape) => Key::JsonEscapeError,
+        (SyntaxFormat::Yaml, ResourceLimit) => Key::YamlResourceLimit,
+        (SyntaxFormat::Yaml, Unavailable) => Key::YamlUnavailable,
+        (SyntaxFormat::Toml, Syntax) => Key::TomlSyntaxError,
+        (SyntaxFormat::Toml, DuplicateKey) => Key::TomlKeyRepeated,
+        (SyntaxFormat::Toml, ResourceLimit) => Key::TomlResourceLimit,
+        (SyntaxFormat::Toml, Unavailable) => Key::TomlUnavailable,
+        (SyntaxFormat::Properties, Syntax | DuplicateKey) => Key::PropertiesSyntaxError,
+        (SyntaxFormat::Properties, ResourceLimit) => Key::PropertiesResourceLimit,
+        (SyntaxFormat::Properties, Unavailable) => Key::PropertiesUnavailable,
+        (SyntaxFormat::Json, Syntax | DuplicateKey) => Key::JsonSyntaxError,
+        (SyntaxFormat::Json, ResourceLimit) => Key::JsonResourceLimit,
+        (SyntaxFormat::Json, Unavailable) => Key::JsonUnavailable,
+        (SyntaxFormat::Hocon, Syntax | DuplicateKey) => Key::HoconSyntaxError,
+        (SyntaxFormat::Hocon, ResourceLimit) => Key::HoconResourceLimit,
+        (SyntaxFormat::Hocon, Unavailable) => Key::HoconUnavailable,
+        (SyntaxFormat::Script(_), Syntax | DuplicateKey) => Key::ScriptSyntaxError,
+        (SyntaxFormat::Script(_), ResourceLimit) => Key::ScriptResourceLimit,
+        (SyntaxFormat::Script(_), Unavailable) => Key::ScriptUnavailable,
+        (_, Uncertain) => Key::ScriptUncertain,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_with_problem() -> Presentation {
+    use crate::workspace::LoadedDocument;
+    use msstudio::projects::ProjectError;
+    let mut state = Presentation::default();
+    let file = FileId::ServerProperties;
+    assert!(state.workspace.insert_loaded(
+        file,
+        LoadedDocument::new(
+            "name=valid\nключ=\\uXYZQ\n".to_owned(),
+            Err(ProjectError::RecoveryConflict),
+            std::path::Path::new("probe.properties"),
+        )
+    ));
+    state.dispatch(Action::ActivatePanel(PanelId::Problems));
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        presentation::{EditorBatch, EditorInput, Effect},
+        workspace::LoadedDocument,
+    };
+    use std::{path::Path, time::Instant};
+
+    #[test]
+    fn current_file_row_targets_exact_error_and_rejects_reloaded_generation() {
+        let mut state = Presentation::default();
+        let file = FileId::ServerProperties;
+        let source = "name=valid\nключ=\\uXYZQ\n";
+        // Чистый диск можно перечитать; конфликт восстановления
+        // намеренно запрещает замену поколения и не подходит для теста.
+        assert!(state.workspace.insert_loaded(
+            file,
+            LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.properties"))
+        ));
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        let old = state.workspace.document(file).unwrap();
+        let model = state.model();
+        assert!(model.terminal.is_none());
+        let problems = model.problems.unwrap();
+        assert!(problems.active);
+        let problematic = problems.file.unwrap();
+        assert_eq!(problematic.id, file);
+        assert_eq!(problematic.rows.len(), 1);
+        let row = &problematic.rows[0];
+        assert_eq!(row.line, 2);
+        let expected = old
+            .analysis()
+            .unwrap()
+            .diagnostics()
+            .find(|d| d.kind.is_error())
+            .unwrap();
+        assert_eq!(state.dispatch(row.action), Effect::Changed);
+        assert_eq!(
+            state.workspace.caret(file),
+            old.line_column(expected.range.start)
+        );
+        assert_eq!(state.focus, FocusTarget::Editor);
+        assert!(
+            old.text
+                .same_identity(&state.workspace.document(file).unwrap().text)
+        );
+        assert!(state.model().editor.document.unwrap().reveal_caret);
+        assert!(state.workspace.insert_loaded(
+            file,
+            LoadedDocument::new(
+                "name=valid\nключ=\\uXYZQ\n".to_owned(),
+                Ok(None),
+                Path::new("probe.properties"),
+            )
+        ));
+        assert_eq!(state.dispatch(row.action), Effect::None);
+        state.workspace.open(FileId::Plugin);
+        assert_eq!(state.dispatch(row.action), Effect::None);
+        let other = state.model().problems.unwrap().file.unwrap();
+        assert_eq!(other.id, FileId::Plugin);
+        assert!(other.rows.is_empty());
+        assert!(other.notice == Some(Key::ProblemsUnavailable));
+        assert!(state.problems_model(None).file.is_none());
+    }
+
+    #[test]
+    fn pending_new_revision_never_exposes_old_problem_rows() {
+        let mut state = Presentation::default();
+        let id = FileId::ServerProperties;
+        let source = "key=\\uXYZQ\n";
+        assert!(state.workspace.insert_loaded(
+            id,
+            LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.properties"))
+        ));
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        let action = state.model().problems.unwrap().file.unwrap().rows[0].action;
+        state.dispatch(Action::FocusEditor);
+        let view = state.workspace.editor_buffer_view(id).unwrap();
+        let changed = state.apply_editor_batch(
+            EditorBatch {
+                id,
+                epoch: state.workspace.epoch(),
+                generation: state.workspace.edit_generation(id),
+                revision: view.revision,
+                commands: vec![EditorInput::ReplaceRange {
+                    range: 0..source.len(),
+                    text: "key=valid\n".to_owned(),
+                }],
+            },
+            Instant::now(),
+        );
+        assert!(changed.changed);
+        let pending = state.model().problems.unwrap().file.unwrap();
+        assert!(pending.rows.is_empty());
+        assert!(
+            pending.notice == Some(Key::ProblemsChecking)
+                || pending.notice == Some(Key::ProblemsNone)
+        );
+        assert_eq!(state.dispatch(action), Effect::None);
+    }
+
+    #[test]
+    fn lower_panels_have_independent_session_sizes_and_restore_only_one() {
+        use msstudio::session::WindowState;
+        let mut state = fixture_with_problem();
+        state.dispatch(Action::ResizePanel(PanelId::Problems, 4200));
+        state.dispatch(Action::ActivatePanel(PanelId::Terminal));
+        assert!(state.model().problems.is_none());
+        state.dispatch(Action::ResizePanel(PanelId::Terminal, 2100));
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        assert!(state.model().terminal.is_none());
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Problems));
+        state.dispatch(Action::ToggleAllPanels);
+        let snapshot = state.session_snapshot(WindowState::default());
+        let mut restored = Presentation::default();
+        let _ = restored
+            .load_session(serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap());
+        restored.dispatch(Action::ToggleAllPanels);
+        let restored_model = restored.model();
+        assert!(restored_model.terminal.is_none());
+        assert!(restored_model.problems.is_some());
+        assert_eq!(restored_model.maximized_panel, Some(PanelId::Problems));
+        assert_eq!(restored_model.sizes.problems_ratio, 4200);
+        assert_eq!(restored_model.sizes.terminal_ratio, 2100);
+        restored.dispatch(Action::FocusEditor);
+        restored.dispatch(Action::TogglePanel(PanelId::Problems));
+        assert!(restored.model().problems.is_none());
+    }
+}

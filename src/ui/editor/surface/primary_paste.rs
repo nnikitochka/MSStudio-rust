@@ -126,13 +126,19 @@ impl Paste {
         }
     }
 
-    pub fn exclude_scrollbar(&mut self, scroll: &ScrollAreaOutput<()>) {
+    pub fn contains_in(&self, bounds: Rect) -> bool {
+        bounds.contains(self.local)
+    }
+
+    pub fn exclude_scrollbar(&mut self, scroll: &ScrollAreaOutput<()>, vertical_start: f32) {
         // Плавающие полосы не уменьшают clip содержимого. Нажатие на
         // их активную область не является нажатием текста под полосой.
         let rect = scroll.inner_rect;
         let width = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
         if !rect.contains(self.local)
-            || scroll.content_size.y > rect.height() && self.local.x >= rect.right() - width
+            || scroll.content_size.y > rect.height()
+                && self.local.y >= vertical_start
+                && self.local.x >= rect.right() - width
             || scroll.content_size.x > rect.width() && self.local.y >= rect.bottom() - width
         {
             self.target = None;

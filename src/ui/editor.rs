@@ -31,12 +31,15 @@ mod folding;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
+mod inspection;
 pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
 mod nbt;
 mod nbt_edit;
+mod overlay_hit;
 mod selection;
+mod sticky;
 pub(super) mod surface;
 mod syntax;
 #[cfg(test)]
@@ -601,6 +604,12 @@ impl Studio {
             editor_active,
             search.field_focus,
         );
+        if let Some(surface) = &mut editor_surface {
+            inspection::exclude_presses(ui.ctx(), owner, surface);
+            if let Some(bounds) = overlay_hit::Layer::Sticky.previous(ui.ctx(), owner) {
+                surface.exclude_control_presses(bounds);
+            }
+        }
         let projection = editor_surface
             .as_mut()
             .and_then(surface::Surface::take_projection);
@@ -706,6 +715,11 @@ impl Studio {
             ("editor-preview", owner)
         };
         let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
+        if let Some(track) =
+            inspection::scrollbar_track(gutter.content(), active.document.syntax_format().is_some())
+        {
+            scroll = scroll.scroll_bar_rect(track);
+        }
         let mut requested_offset = None;
         let page_delta = enabled
             .then(|| {
@@ -834,13 +848,23 @@ impl Studio {
             let column = displayed_caret.1;
             let visual = layout_line(ui.painter(), caret_row, Some(column));
             if let Some(x) = visual.source_caret_x(caret_byte, column, cell_width) {
-                requested_offset = Some(surface.reveal_line_offset(
+                let mut offset = surface.reveal_line_offset(
                     x,
                     caret_row,
                     &visual,
                     saved_offset.unwrap_or_default(),
                     cell_width,
-                ));
+                );
+                if geometry.is_none() {
+                    offset.y = sticky::Layout::reveal_y(
+                        active,
+                        gutter.content(),
+                        typography.line_height(),
+                        caret_row,
+                        offset.y,
+                    );
+                }
+                requested_offset = Some(offset);
             }
         }
         // Не рисуем с прежним X за пределами новой ширины файла
@@ -883,8 +907,11 @@ impl Studio {
                 }
             });
         }
+        let mut sticky_hovered = false;
         let mut eof_bottom = None;
         let mut nbt_popup = None;
+        let inspection_status = crate::presentation::SyntaxStatus::from_document(&active.document);
+        let mut inspection_caret = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -1003,11 +1030,31 @@ impl Studio {
                             surface.projection_changed(),
                             &palette.editor,
                         ) {
+                            inspection_caret = Some(caret.min);
                             surface.set_projection_cursor(caret);
                         }
                     }
                 }
                 return;
+            }
+            let original_clip = content.clip_rect();
+            let mut sticky_layout = sticky::Layout::default();
+            if geometry.is_none() && active.editor_buffer.is_some() {
+                sticky_layout = sticky::Layout::at_rows(
+                    active,
+                    content,
+                    rect,
+                    gutter,
+                    &rows,
+                    typography.line_height(),
+                    count,
+                );
+                if let Some(covered) = sticky_layout.covered() {
+                    content.set_clip_rect(sticky_layout.clip(original_clip));
+                    if let Some(surface) = &mut editor_surface {
+                        surface.sticky_occlusion(covered);
+                    }
+                }
             }
             let column = displayed_caret.1;
             let anchors = folding::anchors(active, rows.clone());
@@ -1051,11 +1098,17 @@ impl Studio {
                 }
                 gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
-                    gutter.hit_rect(row),
+                    sticky_layout.clip(gutter.hit_rect(row)),
                     owner.with(("preview-line-number", index)),
                     sense,
                 );
                 let origin = visual.origin(row, cell_width);
+                if index == caret_row && inspection_status.is_some() {
+                    inspection_caret = visual
+                        .source_caret_x(caret_byte, column, cell_width)
+                        .map(|x| pos2(row.left() + x, row.top()));
+                }
+
                 if active.nbt_edit.is_some()
                     && let Some(popup) = nbt_edit::paint(
                         content,
@@ -1083,6 +1136,7 @@ impl Studio {
                         owner.with(("fold-marker", anchor.region)),
                         anchor.marker,
                         self.localization.text(label),
+                        sticky_layout.clip(rect),
                     );
                     if let Some(surface) = &mut editor_surface {
                         surface.fold_control(&button);
@@ -1280,6 +1334,39 @@ impl Studio {
                 surface.finish_selection(content, cell_width, &palette.editor);
                 surface.auto_scroll(content);
             }
+            content.set_clip_rect(original_clip);
+            if ui.is_enabled() {
+                overlay_hit::Layer::Sticky.remember(ui.ctx(), owner, sticky_layout.covered());
+            }
+            // Нативный статус IDEA находится выше sticky. Учитываем
+            // видимую hit-цель предыдущего кадра и фактическую новую
+            // геометрию, определённую при разметке строки.
+            let status_occlusion = [
+                inspection::control_bounds(ui.ctx(), owner),
+                inspection::candidate_bounds(
+                    ui,
+                    rect,
+                    inspection_status.as_ref(),
+                    inspection_caret,
+                    editor_surface
+                        .as_ref()
+                        .is_some_and(surface::Surface::composing),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(|first, second| first.union(second));
+            sticky_hovered = sticky_layout.paint(
+                ui,
+                active,
+                owner,
+                gutter,
+                cell_width,
+                palette,
+                self.localization,
+                status_occlusion,
+                actions,
+            );
         };
         let output = if let Some(g) = &geometry {
             viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
@@ -1333,7 +1420,17 @@ impl Studio {
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
-        editor_surface.and_then(|mut surface| {
+        let composing = editor_surface
+            .as_ref()
+            .is_some_and(surface::Surface::composing);
+        let candidate_inspection_bounds = inspection::candidate_bounds(
+            ui,
+            rect,
+            inspection_status.as_ref(),
+            inspection_caret,
+            composing,
+        );
+        let update = editor_surface.and_then(|mut surface| {
             surface.collect_eof_press(
                 ui,
                 viewport::eof_tail(
@@ -1344,9 +1441,30 @@ impl Studio {
                 ),
             );
             surface.configure_scroll(ui, &output, cell_width);
+            // Пресекаем попадание в реальный widget текущего кадра после
+            // определения его геометрии, но до обработки text/PRIMARY.
+            if let Some(bounds) = candidate_inspection_bounds {
+                surface.exclude_control_presses(bounds);
+            }
             let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
-        })
+        });
+        if sticky_hovered {
+            ui.ctx()
+                .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+        }
+        self.inspection_widget(
+            ui,
+            rect,
+            active,
+            inspection_status.as_ref(),
+            owner,
+            inspection_caret,
+            composing,
+            update.as_ref(),
+            actions,
+        );
+        update
     }
 
     fn empty_editor(&self, ui: &Ui, rect: Rect, model: &EditorModel) {

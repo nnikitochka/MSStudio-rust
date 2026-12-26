@@ -55,6 +55,57 @@ pub(crate) enum SyntaxAnalysis {
 }
 
 impl SyntaxAnalysis {
+    pub(crate) fn sticky_scopes(&self) -> &msstudio::folding::StickyIndex {
+        match self {
+            Self::Yaml(a) => a.sticky_scopes(),
+            Self::Toml(a) => a.sticky_scopes(),
+            Self::Properties(a) => a.sticky_scopes(),
+            Self::Json(a) => a.sticky_scopes(),
+            Self::Hocon(a) => a.sticky_scopes(),
+            Self::Script(_, a) => a.sticky_scopes(),
+        }
+    }
+
+    /// Отдельный случай — синтаксически неполный снимок. Удерживаем
+    /// только визуальные markers этой ревизии, которые уже прошли перенос.
+    /// При полном (даже пустом) результате прежние markers не используются.
+    pub(super) fn retain_sticky_if_incomplete(&mut self, previous: &Self) {
+        if self.format() != previous.format()
+            || previous.sticky_scopes().scopes().is_empty()
+            || !self.sticky_scopes().scopes().is_empty()
+        {
+            return;
+        }
+        let incomplete = match self {
+            Self::Yaml(a) => !a.has_structure(),
+            Self::Json(a) => !a.has_structure(),
+            Self::Toml(a) => !a.has_structure(),
+            // HOCON публикует FoldIndex только при отсутствии ошибок
+            // лексера и грамматики, даже если общий диапазон найден.
+            Self::Hocon(a) => !a.has_structure() || !a.diagnostics.is_empty(),
+            Self::Properties(_) | Self::Script(..) => false,
+        };
+        use SyntaxDiagnosticKind as D;
+        if !incomplete
+            || self
+                .diagnostics()
+                .any(|d| matches!(d.kind, D::ResourceLimit | D::Unavailable))
+            || !self
+                .diagnostics()
+                .any(|d| matches!(d.kind, D::Syntax | D::InvalidEscape))
+        {
+            return;
+        }
+        let markers = previous.sticky_scopes();
+        match self {
+            Self::Yaml(a) => a.retain_visual_sticky(markers),
+            Self::Json(a) => a.retain_visual_sticky(markers),
+            Self::Toml(a) => a.retain_visual_sticky(markers),
+            Self::Hocon(a) => a.retain_visual_sticky(markers),
+            Self::Properties(_) | Self::Script(..) => {}
+        }
+    }
+
     pub(super) fn folds(&self) -> &msstudio::folding::FoldIndex {
         match self {
             Self::Yaml(a) => a.folds(),

@@ -72,6 +72,10 @@ impl Gutter {
         }
     }
 
+    pub(super) fn rect(&self) -> Rect {
+        self.rect
+    }
+
     pub(super) fn content(&self) -> Rect {
         self.content
     }
@@ -93,7 +97,11 @@ impl Gutter {
     }
 
     pub(super) fn number(&self, line: usize, y: f32, active: bool) {
-        self.painter.text(
+        self.number_on(&self.painter, line, y, active);
+    }
+
+    pub(super) fn number_on(&self, painter: &Painter, line: usize, y: f32, active: bool) {
+        painter.text(
             pos2(self.number_right, y),
             Align2::RIGHT_CENTER,
             line.to_string(),
@@ -113,12 +121,14 @@ impl Gutter {
         id: eframe::egui::Id,
         marker: super::folding::Marker,
         tooltip: &str,
+        hit_clip: Rect,
     ) -> eframe::egui::Response {
         // NewUI AllIcons.Gutter.{Fold,Unfold}: exact 9×9 paths and neutral
         // dark stroke. Existing gutter already reserves the separator gap.
         let center = pos2(self.rect.right() - 8., row.center().y);
         let hit = Rect::from_center_size(center, eframe::egui::vec2(11., row.height()))
-            .intersect(self.painter.clip_rect());
+            .intersect(self.painter.clip_rect())
+            .intersect(hit_clip);
         let response = ui
             .interact(hit, id, eframe::egui::Sense::click())
             .on_hover_text(tooltip);

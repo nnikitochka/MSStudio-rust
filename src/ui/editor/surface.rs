@@ -168,6 +168,7 @@ pub(in crate::ui) fn loses_input_owner(
         Action::OpenFile(other) => other != file,
         Action::CloseFile(closed)
         | Action::SetCaret(closed, ..)
+        | Action::NavigateStickyScope(closed, ..)
         | Action::ToggleFold(closed, ..)
         | Action::ExpandFold(closed, ..)
         | Action::ChooseNbtType(closed, ..) => closed == file,
@@ -176,6 +177,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::OpenEconomicFile(_)
         | Action::OpenFileAt(..)
         | Action::NavigateDiagnostic(..)
+        | Action::NavigateDiagnosticAt(..)
         | Action::CloseFocusedContent
         | Action::CloseFileGroup(..)
         | Action::SelectRoot(_)
@@ -455,6 +457,7 @@ pub(super) struct Surface<'a> {
     enabled: bool,
     focused: bool,
     viewport_rect: Rect,
+    sticky_bottom: Option<f32>,
     previous_owner: bool,
     prepaint_activity: bool,
     revision_changed: bool,
@@ -822,6 +825,7 @@ impl<'a> Surface<'a> {
             enabled,
             focused,
             viewport_rect,
+            sticky_bottom: None,
             previous_owner,
             prepaint_activity: prepaint.is_some_and(|(_, _, activity)| activity),
             revision_changed,
@@ -843,6 +847,19 @@ impl<'a> Surface<'a> {
                 .text_drag
                 .as_ref()
                 .is_some_and(text_drag::Drag::moving)
+    }
+
+    /// Верхний плавающий индикатор принадлежит UI, а не тексту под ним.
+    pub(super) fn exclude_control_presses(&mut self, bounds: Rect) {
+        self.pointer
+            .retain(|hit| hit.kind != PointerKind::Press || !bounds.contains(hit.pos));
+        if self
+            .primary_paste
+            .as_ref()
+            .is_some_and(|paste| paste.contains_in(bounds))
+        {
+            self.primary_paste = None;
+        }
     }
 
     pub(super) fn composing(&self) -> bool {
@@ -1088,6 +1105,30 @@ impl<'a> Surface<'a> {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    /// Закреплённые заголовки — отдельная навигационная поверхность.
+    /// Новое нажатие не может попасть в скрытую строку; уже начатое
+    /// выделение продолжает работать от первой незакрытой строки.
+    pub(super) fn sticky_occlusion(&mut self, covered: Rect) {
+        self.sticky_bottom = Some(covered.bottom());
+        if self
+            .primary_paste
+            .as_ref()
+            .is_some_and(|paste| paste.contains_in(covered))
+        {
+            self.primary_paste = None;
+        }
+        for hit in &mut self.pointer {
+            if covered.contains(hit.pos) {
+                if hit.kind == PointerKind::Press {
+                    hit.task = true;
+                    hit.target = None;
+                } else {
+                    hit.target_pos.y = hit.target_pos.y.max(covered.bottom() + 0.01);
                 }
             }
         }
@@ -1355,16 +1396,23 @@ impl<'a> Surface<'a> {
         scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>,
         cell_width: f32,
     ) {
-        if let Some(paste) = &mut self.primary_paste {
-            paste.exclude_scrollbar(scroll);
-        }
         let rect = scroll.inner_rect.intersect(self.viewport_rect);
+        let vertical_start = super::inspection::scrollbar_track(
+            self.viewport_rect,
+            self.active.document.syntax_format().is_some(),
+        )
+        .map_or(rect.top(), |track| track.top());
+        if let Some(paste) = &mut self.primary_paste {
+            paste.exclude_scrollbar(scroll, vertical_start);
+        }
         let maximum = (scroll.content_size - rect.size()).max(Vec2::ZERO);
         let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
         for hit in &mut self.pointer {
             if hit.kind == PointerKind::Press
                 && rect.contains(hit.pos)
-                && ((maximum.y > 0. && hit.pos.x >= rect.right() - strip)
+                && ((maximum.y > 0.
+                    && hit.pos.y >= vertical_start
+                    && hit.pos.x >= rect.right() - strip)
                     || (maximum.x > 0. && hit.pos.y >= rect.bottom() - strip))
             {
                 hit.target = None;
@@ -1377,8 +1425,10 @@ impl<'a> Surface<'a> {
         }
         text_cursor(
             ui,
-            rect,
+            self.sticky_bottom
+                .map_or(rect, |y| rect.with_min_y(rect.top().max(y))),
             maximum,
+            vertical_start,
             self.enabled && self.active.editable && !self.hover_selected,
         );
         self.state.gesture.set_viewport(rect);
@@ -1541,6 +1591,10 @@ impl<'a> Surface<'a> {
         if !self.enabled || ui.input(|input| !input.pointer.primary_down()) {
             self.state.task_press = None;
         }
+        let paint_viewport = self.sticky_bottom.map_or(self.viewport_rect, |y| {
+            self.viewport_rect
+                .with_min_y(self.viewport_rect.top().max(y))
+        });
         let mut focused = self.focused;
         let mut interrupt_ime = self.interrupt_previous;
         let mut commands = Vec::new();
@@ -1601,7 +1655,7 @@ impl<'a> Surface<'a> {
             commands.push(primary);
         } else if let Some(drag) = drag {
             self.state.vertical_goal = None;
-            drag.paint(ui, self.viewport_rect, color(palette.caret));
+            drag.paint(ui, paint_viewport, color(palette.caret));
             self.state.skip_reveal = true;
             if drag.interrupt_ime {
                 self.state.invalid_ime_commit = true;
@@ -2087,7 +2141,7 @@ impl<'a> Surface<'a> {
                             self.state.owner,
                             self.state.caret,
                             (rect, left),
-                            self.viewport_rect,
+                            paint_viewport,
                             composition_activity
                                 || interrupt_ime
                                 || !self.previous_owner
@@ -2107,7 +2161,7 @@ impl<'a> Surface<'a> {
                                 selection: model.primary,
                                 row: self.composition_row,
                                 caret: rect,
-                                clip: self.viewport_rect,
+                                clip: paint_viewport,
                                 owner: self.state.owner,
                                 restart: composition_activity,
                             },
@@ -2167,12 +2221,19 @@ impl<'a> Surface<'a> {
 
 /// Default editable text cursor. Preserve explicit row controls, links,
 /// resize or DnD cursors; only the real text viewport owns this default.
-fn text_cursor(ui: &Ui, mut rect: Rect, maximum: Vec2, enabled: bool) {
+fn text_cursor(ui: &Ui, mut rect: Rect, maximum: Vec2, vertical_start: f32, enabled: bool) {
     if !enabled || ui.ctx().output(|o| o.cursor_icon != CursorIcon::Default) {
         return;
     }
     let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
-    if maximum.y > 0. {
+    if maximum.y > 0.
+        && ui.input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| pos.y >= vertical_start)
+        })
+    {
         rect.max.x -= strip;
     }
     if maximum.x > 0. {
@@ -2304,6 +2365,17 @@ mod tests {
         frozen: bool,
         events: Vec<Event>,
     ) -> Option<Result<EditorBatch, Label>> {
+        route_with_control(ctx, document, active, frozen, events, None)
+    }
+
+    fn route_with_control(
+        ctx: &Context,
+        document: &EditorDocument,
+        active: bool,
+        frozen: bool,
+        events: Vec<Event>,
+        control: Option<Rect>,
+    ) -> Option<Result<EditorBatch, Label>> {
         let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
         let mut batch = None;
         ctx.run_headless_ui(
@@ -2338,6 +2410,9 @@ mod tests {
                             caret: Rect::from_min_size(hit.pos, vec2(0., 20.)),
                         });
                     }
+                    if let Some(bounds) = control {
+                        surface.exclude_control_presses(bounds);
+                    }
                     batch = surface.finish(child, &ISLAND_DARK.editor, &mut Vec::new());
                 });
             },
@@ -2359,7 +2434,7 @@ mod tests {
                 },
                 |ui| {
                     ui.ctx().set_cursor_icon(previous);
-                    text_cursor(ui, rect, vec2(500., 2000.), enabled);
+                    text_cursor(ui, rect, vec2(500., 2000.), rect.top(), enabled);
                 },
             )
             .platform_output
@@ -3299,6 +3374,46 @@ mod tests {
                     .all(|cmd| !matches!(cmd, EditorInput::PastePrimaryAt { .. }))
             }));
         }
+    }
+
+    #[test]
+    fn floating_control_owns_primary_press_and_linux_primary_paste() {
+        let doc = fixture();
+        let bounds = Rect::from_min_size(pos2(360., 70.), vec2(78., 26.));
+        let at = bounds.center();
+        let outside = pos2(100., 120.);
+        for events in [
+            vec![
+                primary(at, true, Modifiers::NONE),
+                primary(at, false, Modifiers::NONE),
+            ],
+            vec![middle_press(at), primary_text(at)],
+        ] {
+            let input =
+                route_with_control(&Context::default(), &doc, true, false, events, Some(bounds));
+            assert!(input.and_then(Result::ok).is_none_or(|batch| {
+                batch.commands.iter().all(|command| {
+                    !matches!(
+                        command,
+                        EditorInput::SetSelection { .. } | EditorInput::PastePrimaryAt { .. }
+                    )
+                })
+            }));
+        }
+        let input = route_with_control(
+            &Context::default(),
+            &doc,
+            true,
+            false,
+            vec![middle_press(outside), primary_text(outside)],
+            Some(bounds),
+        )
+        .and_then(Result::ok)
+        .expect("ordinary text retains PRIMARY");
+        assert!(matches!(
+            input.commands.as_slice(),
+            [EditorInput::PastePrimaryAt { .. }]
+        ));
     }
 
     #[test]

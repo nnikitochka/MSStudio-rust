@@ -4370,7 +4370,7 @@ mod tests {
         assert_eq!(doc.line(0), "ключ: \"Привет 🚀\"");
         assert_eq!(doc.line_column(good.find('🚀').unwrap()), (1, 15));
         assert_eq!(doc.line_column(doc.text.find("count").unwrap()), (2, 1));
-        assert_eq!(state.model().status.syntax.unwrap().errors, 0);
+        assert_eq!(state.model().editor.syntax().unwrap().errors, 0);
 
         action(&mut state, &repo, Action::OpenFile(broken_id));
         let invalid = state.model().editor.document.unwrap().document;
@@ -4381,13 +4381,13 @@ mod tests {
                 .diagnostics()
                 .any(|d| d.kind == SyntaxDiagnosticKind::Syntax)
         );
-        assert_eq!(state.model().status.syntax.unwrap().errors, 1);
+        assert_eq!(state.model().editor.syntax().unwrap().errors, 1);
         action(&mut state, &repo, Action::OpenFile(properties_id));
-        let status = state.model().status.syntax.unwrap();
+        let status = state.model().editor.syntax().unwrap();
         assert_eq!(status.format, SyntaxFormat::Properties);
         assert_eq!(status.errors, 0);
         action(&mut state, &repo, Action::OpenFile(json_id));
-        assert!(state.model().status.syntax.is_none());
+        assert!(state.model().editor.syntax().is_none());
         assert!(
             state
                 .model()
@@ -4419,7 +4419,7 @@ mod tests {
                 .any(|d| d.kind == SyntaxDiagnosticKind::Syntax)
         );
         assert!(!std::ptr::eq(analysis, active.analysis().unwrap()));
-        assert_eq!(restored.model().status.syntax.unwrap().errors, 1);
+        assert_eq!(restored.model().editor.syntax().unwrap().errors, 1);
         assert_eq!(fs::read_to_string(root.join("good.YML")).unwrap(), broken);
         assert_eq!(
             fs::read_to_string(root.join("broken.yaml")).unwrap(),
@@ -4451,7 +4451,7 @@ mod tests {
         assert!(!toml.highlights.is_empty());
         assert!(toml.diagnostics.is_empty());
         assert!(document.bytes() > PreviewText::new(initial.into()).bytes());
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.format, SyntaxFormat::Toml);
         assert_eq!(status.errors, 0);
 
@@ -4464,19 +4464,19 @@ mod tests {
         assert!(f.state.update_text(f.file, valid.into(), now));
         f.save(stale).unwrap();
         let current = f.state.model();
-        let preview = current.editor.document.unwrap().document;
+        let preview = &current.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
         assert!(
             current
-                .status
-                .syntax
+                .editor
+                .syntax()
                 .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
         );
 
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
         let commit = f.state.next_save(now, true).0.unwrap();
         f.save(commit).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), valid);
@@ -4487,7 +4487,7 @@ mod tests {
         assert!(f.state.update_text(f.file, duplicate.into(), now));
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.errors, 1);
         let error = status.first_error.unwrap();
         assert_eq!(error.kind, SyntaxDiagnosticKind::DuplicateKey);
@@ -4523,7 +4523,7 @@ mod tests {
         assert!(!properties.highlights.is_empty());
         assert!(properties.diagnostics.is_empty());
         assert!(document.bytes() > PreviewText::new(initial.into()).bytes());
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.format, SyntaxFormat::Properties);
         assert_eq!(status.errors, 0);
 
@@ -4534,18 +4534,18 @@ mod tests {
         assert!(f.state.update_text(f.file, valid.into(), now));
         f.save(stale).unwrap();
         let current = f.state.model();
-        let preview = current.editor.document.unwrap().document;
+        let preview = &current.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
         assert!(
             current
-                .status
-                .syntax
+                .editor
+                .syntax()
                 .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
         );
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
         let commit = f.state.next_save(now, true).0.unwrap();
         f.save(commit).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), valid);
@@ -4554,7 +4554,7 @@ mod tests {
         assert!(f.state.update_text(f.file, invalid.into(), now));
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.errors, 1);
         let error = status.first_error.unwrap();
         assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidUnicodeEscape);
@@ -4577,6 +4577,91 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn sticky_headers_survive_incomplete_worker_roundtrip_without_reinstating_folds() {
+        for (name, initial, invalid, flat) in [
+            (
+                "sticky.json",
+                "{\n  \"root\": {\n    \"a\": 1,\n    \"b\": 2,\n    \"c\": 3,\n    \"d\": 4\n  }\n}\n",
+                "{\n  \"root\": {\n    \"a\": 1,\n    \"b\": ,\n    \"c\": 3,\n    \"d\": 4\n  }\n}\n",
+                "{\"root\": false}\n",
+            ),
+            (
+                "sticky.conf",
+                "root {\n  a = 1\n  b = 2\n  c = 3\n  d = 4\n}\n",
+                "root {\n  a = 1\n  b = \n  c = 3\n  d = 4\n}\n",
+                "root = false\n",
+            ),
+        ] {
+            let mut fixture = EditingFixture::for_file(name, initial);
+            let now = std::time::Instant::now();
+            let headers = |state: &Presentation| {
+                let doc = state.model().editor.document.unwrap().document;
+                doc.highlight_analysis()
+                    .unwrap()
+                    .sticky_scopes()
+                    .scopes()
+                    .iter()
+                    .map(|scope| {
+                        let range = scope.range();
+                        assert!(doc.text.get(range.clone()).is_some());
+                        doc.line(doc.line_index(range.start)).trim().to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let original = headers(&fixture.state);
+            assert_eq!(original.len(), 1, "{name}");
+            assert!(fixture.state.update_text(fixture.file, invalid.into(), now));
+            assert_eq!(headers(&fixture.state), original, "{name}: pending");
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            let model = fixture.state.model();
+            assert!(model.editor.syntax().unwrap().errors > 0, "{name}");
+            let doc = model.editor.document.unwrap();
+            assert!(
+                doc.document.analysis().is_some(),
+                "{name}: worker result must be authoritative for diagnostics"
+            );
+            assert!(
+                doc.folding.is_none(),
+                "{name}: no semantic folding from projected header"
+            );
+            assert_eq!(
+                headers(&fixture.state),
+                original,
+                "{name}: worker returned an incomplete structure"
+            );
+
+            // Вторая ошибка в той же строке не сбрасывает сохранённый
+            // визуальный индекс: предыдущий результат уже authoritative
+            // по диагностике, но ещё не содержит доказанной структуры.
+            let edited = invalid.replace("b", "bb");
+            assert!(fixture.state.update_text(fixture.file, edited, now));
+            assert_eq!(headers(&fixture.state), original, "{name}: next revision");
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            assert_eq!(
+                headers(&fixture.state),
+                original,
+                "{name}: repeated incomplete result"
+            );
+
+            assert!(fixture.state.update_text(fixture.file, flat.into(), now));
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            assert!(
+                headers(&fixture.state).is_empty(),
+                "{name}: exact empty index replaces old markers"
+            );
+            assert_eq!(
+                fixture.state.model().editor.syntax().unwrap().errors,
+                0,
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn json_analysis_is_revision_bound_and_autosave_preserves_raw_text() {
         let initial = "\u{feff}{\r\n  \"motd\": \"Привет🚀\", \"enabled\": true\r\n}\r\n";
         let target_name = "server.JSON";
@@ -4590,7 +4675,7 @@ mod tests {
         assert!(!json.highlights.is_empty());
         assert!(json.diagnostics.is_empty());
         assert!(document.bytes() > PreviewText::new(document.text.to_string()).bytes());
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.format, SyntaxFormat::Json);
         assert_eq!(status.errors, 0);
 
@@ -4601,18 +4686,18 @@ mod tests {
         assert!(f.state.update_text(f.file, valid.into(), now));
         f.save(stale).unwrap();
         let model = f.state.model();
-        let preview = model.editor.document.unwrap().document;
+        let preview = &model.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
         assert!(
             model
-                .status
-                .syntax
+                .editor
+                .syntax()
                 .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
         );
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
         let commit = f.state.next_save(now, true).0.unwrap();
         f.save(commit).unwrap();
         let raw = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
@@ -4622,7 +4707,7 @@ mod tests {
         assert!(f.state.update_text(f.file, invalid.into(), now));
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.errors, 1);
         let error = status.first_error.unwrap();
         assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidEscape);
@@ -4668,14 +4753,14 @@ mod tests {
         for text in [second, third, latest] {
             assert!(f.state.update_text(f.file, text.into(), now));
             let current = f.state.model();
-            let document = current.editor.document.unwrap().document;
+            let document = &current.editor.document.as_ref().unwrap().document;
             assert_eq!(&*document.text, text);
             assert!(document.analysis().is_none());
             assert!(document.first_error().is_none());
             assert!(
                 current
-                    .status
-                    .syntax
+                    .editor
+                    .syntax()
                     .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
             );
             let Some(SyntaxAnalysis::Yaml(analysis)) = document.highlight_analysis() else {
@@ -4704,9 +4789,9 @@ mod tests {
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
         let exact = f.state.model();
-        let document = exact.editor.document.unwrap().document;
+        let document = &exact.editor.document.as_ref().unwrap().document;
         assert!(document.analysis().is_some());
-        assert_eq!(exact.status.syntax.unwrap().errors, 0);
+        assert_eq!(exact.editor.syntax().unwrap().errors, 0);
         let Some(SyntaxAnalysis::Yaml(analysis)) = document.analysis() else {
             panic!("YAML expected")
         };
@@ -4734,7 +4819,7 @@ mod tests {
         assert!(!hocon.highlights.is_empty());
         assert!(hocon.diagnostics.is_empty());
         assert!(doc.bytes() > PreviewText::new(doc.text.to_string()).bytes());
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert_eq!(status.format, SyntaxFormat::Hocon);
         assert_eq!(status.errors, 0);
         assert!(!status.limited && !status.unavailable);
@@ -4746,13 +4831,13 @@ mod tests {
         assert!(f.state.update_text(f.file, valid.into(), now));
         f.save(stale).unwrap();
         let model = f.state.model();
-        let preview = model.editor.document.unwrap().document;
+        let preview = &model.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
         assert!(
             model
-                .status
-                .syntax
+                .editor
+                .syntax()
                 .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
         );
         let Some(SyntaxAnalysis::Hocon(projected)) = preview.highlight_analysis() else {
@@ -4763,7 +4848,7 @@ mod tests {
 
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        assert_eq!(f.state.model().status.syntax.unwrap().errors, 0);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
         let commit = f.state.next_save(now, true).0.unwrap();
         f.save(commit).unwrap();
         let raw = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
@@ -4772,7 +4857,7 @@ mod tests {
         assert!(f.state.update_text(f.file, invalid.into(), now));
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
-        let status = f.state.model().status.syntax.unwrap();
+        let status = f.state.model().editor.syntax().unwrap();
         assert!(status.errors > 0);
         let error = status.first_error.unwrap();
         assert_eq!(error.kind, SyntaxDiagnosticKind::InvalidEscape);
@@ -4832,13 +4917,13 @@ mod tests {
             assert!(f.state.update_text(f.file, valid.into(), now));
             f.save(stale).unwrap();
             let model = f.state.model();
-            let preview = model.editor.document.unwrap().document;
+            let preview = &model.editor.document.as_ref().unwrap().document;
             assert_eq!(&*preview.text, valid);
             assert!(preview.analysis().is_none());
             assert!(
                 model
-                    .status
-                    .syntax
+                    .editor
+                    .syntax()
                     .is_some_and(|s| s.pending && s.errors == 0)
             );
             let Some(SyntaxAnalysis::Script(_, projected)) = preview.highlight_analysis() else {
@@ -4855,7 +4940,7 @@ mod tests {
             assert!(f.state.update_text(f.file, invalid.into(), now));
             let record = f.state.next_save(now, true).0.unwrap();
             f.save(record).unwrap();
-            let status = f.state.model().status.syntax.unwrap();
+            let status = f.state.model().editor.syntax().unwrap();
             assert!(status.errors > 0 || status.uncertain, "{name}");
             let commit = f.state.next_save(now, true).0.unwrap();
             f.save(commit).unwrap();
