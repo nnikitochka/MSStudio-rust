@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    localization::Key,
     presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_menu},
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
