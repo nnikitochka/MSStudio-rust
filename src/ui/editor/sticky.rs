@@ -3,7 +3,8 @@
 //! проекцию свёрток. Обычная строка остаётся единственным редактируемым текстом.
 
 use eframe::egui::{Color32, Id, Rect, Sense, Ui, pos2, vec2};
-use std::ops::Range;
+use msstudio::folding::{StickyIndex, StickyScope};
+use std::ops::{Range, RangeInclusive};
 
 use crate::{
     localization::Localization,
@@ -109,16 +110,7 @@ impl Layout {
         let top = viewport.top() - base_y;
         let first = ((top / h).floor() as usize).min(count - 1);
         let last = (first + MAX_LINES + 2).min(count - 1);
-        let first_physical = folding::physical(active, first);
-        let last_physical = folding::physical(active, last);
-        let begin = doc.line_range(first_physical).start;
-        let end = doc
-            .line_range(last_physical)
-            .end
-            .saturating_add(1)
-            .min(doc.text.len());
-        let candidates = index
-            .overlapping(begin..end)
+        let candidates = Self::visible_scopes(active, index, first..=last)
             .into_iter()
             .filter_map(|scope| {
                 let range = scope.range();
@@ -145,6 +137,37 @@ impl Layout {
             viewport,
             base_x,
         }
+    }
+
+    /// Физические строки после проекции свёрток могут отстоять друг
+    /// от друга на десятки тысяч строк. Ищем только предков начала и
+    /// заголовки непосредственно на каждой из максимум восьми строк.
+    fn visible_scopes(
+        active: &EditorDocument,
+        index: &StickyIndex,
+        rows: RangeInclusive<usize>,
+    ) -> Vec<StickyScope> {
+        let doc = &active.document;
+        let begin = doc
+            .line_range(folding::physical(active, *rows.start()))
+            .start;
+        let mut scopes = index.ancestors_before(begin);
+        for row in rows {
+            let line = doc.line_range(folding::physical(active, row));
+            // Все многострочные области, начинающиеся на одной физической
+            // строке, вложены. В отсортированном индексе первая внешняя
+            // обладает наибольшим концом; остальные всё равно дали бы
+            // тот же visual header. Не копируем даже тысячи таких узлов.
+            if let Some(scope) = index
+                .starting_in(line.clone())
+                .iter()
+                .find(|scope| scope.range().end > line.end)
+            {
+                scopes.push(*scope);
+            }
+        }
+        scopes.dedup();
+        scopes
     }
 
     pub(super) fn at_rows(
@@ -443,5 +466,71 @@ mod tests {
             active.document.line_count(),
         );
         assert!(end.slots.is_empty());
+    }
+
+    #[test]
+    fn large_collapsed_yaml_group_never_enters_visible_scope_query() {
+        let hidden = (0..400)
+            .map(|i| format!("    group{i}:\n      value: x\n"))
+            .collect::<String>();
+        let source = format!(
+            "root:\n  hidden:\n{hidden}  visible:\n    one: x\n    two: x\n    three: x\n    four: x\n    five: x\noutside: yes\n"
+        );
+        let (mut workspace, mut active) = test_fixture::editor(&source, "sticky.yml", true);
+        let view = active.folding.as_ref().unwrap();
+        let hidden_id = view
+            .index
+            .regions()
+            .iter()
+            .position(|region| source[region.range()].starts_with("hidden:"))
+            .unwrap();
+        assert!(workspace.toggle_editor_fold(
+            active.id,
+            active.epoch,
+            active.generation,
+            view.revision,
+            view.index.token(),
+            hidden_id
+        ));
+        test_fixture::sync(&workspace, &mut active);
+        assert!(folding::physical(&active, 2) > 800);
+        let index = active
+            .document
+            .highlight_analysis()
+            .unwrap()
+            .sticky_scopes();
+        assert!(index.scopes().len() > 400);
+        let scopes = Layout::visible_scopes(&active, index, 1..=8);
+        let headers: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                active
+                    .document
+                    .line(active.document.line_index(scope.range().start))
+                    .trim()
+            })
+            .collect();
+        assert_eq!(headers, ["root:", "hidden:", "visible:"]);
+        // После свёртки сам hidden не занимает пять визуальных строк.
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 440.));
+        let layout = Layout::from_origin(
+            &active,
+            rect,
+            70.,
+            -3. * 22.,
+            22.,
+            folding::row_count(&active),
+        );
+        assert_eq!(
+            layout
+                .slots
+                .iter()
+                .map(|slot| active
+                    .document
+                    .line(active.document.line_index(slot.candidate.anchor))
+                    .trim())
+                .collect::<Vec<_>>(),
+            ["root:", "visible:"]
+        );
     }
 }

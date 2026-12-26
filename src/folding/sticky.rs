@@ -32,28 +32,40 @@ impl StickyIndex {
         size_of_val(self.0.as_ref())
     }
 
-    /// Только предки первой видимой строки и заголовки внутри верхней зоны.
-    /// На кадре не требуется обход всего документа.
-    pub fn overlapping(&self, range: Range<usize>) -> Vec<StickyScope> {
-        let next = self
-            .0
-            .partition_point(|scope| (scope.start as usize) < range.start);
+    /// Предки точки, начинающиеся строго раньше неё. Идём по индексам
+    /// родителей, а не по всем предшествующим (в т.ч. скрытым) группам.
+    pub fn ancestors_before(&self, at: usize) -> Vec<StickyScope> {
+        let next = self.0.partition_point(|scope| (scope.start as usize) < at);
         let mut result = Vec::new();
         let mut parent = next.checked_sub(1);
         while let Some(i) = parent {
             let scope = self.0[i];
-            if scope.end as usize > range.start {
+            if scope.end as usize > at {
                 result.push(scope);
             }
             parent = (scope.parent != NO_PARENT).then_some(scope.parent as usize);
         }
         result.reverse();
-        result.extend(
-            self.0[next..]
-                .iter()
-                .copied()
-                .take_while(|scope| (scope.start as usize) < range.end),
-        );
+        result
+    }
+
+    /// Начала маркеров строго внутри одного заданного диапазона. Срез
+    /// заимствован из индекса; ни промежуточный текст, ни скрытые группы
+    /// между двумя такими запросами не обходятся.
+    pub fn starting_in(&self, range: Range<usize>) -> &[StickyScope] {
+        let first = self
+            .0
+            .partition_point(|scope| (scope.start as usize) < range.start);
+        let last = self
+            .0
+            .partition_point(|scope| (scope.start as usize) < range.end);
+        &self.0[first..last.max(first)]
+    }
+
+    /// Для проверки конкретного anchor и локальных диапазонов.
+    pub fn overlapping(&self, range: Range<usize>) -> Vec<StickyScope> {
+        let mut result = self.ancestors_before(range.start);
+        result.extend_from_slice(self.starting_in(range));
         result
     }
 
