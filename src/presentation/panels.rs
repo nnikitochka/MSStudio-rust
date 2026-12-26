@@ -31,6 +31,7 @@ pub(crate) enum Icon {
     Package,
     Plugin,
     Terminal,
+    Problems,
     Panel,
     X,
     HideToolWindow,
@@ -146,6 +147,7 @@ pub(crate) struct RailsModel {
     pub project: Control,
     pub plugins: Control,
     pub terminal: Control,
+    pub problems: Control,
 }
 
 pub(crate) struct MenuItem {
@@ -154,7 +156,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 6],
+    pub items: [MenuItem; 7],
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +600,7 @@ pub(crate) struct WorkbenchModel {
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
+    pub problems: Option<super::ProblemsModel>,
     pub status: StatusModel,
     pub focus: FocusTarget,
     pub sizes: PanelSizes,
@@ -781,6 +784,12 @@ impl WorkbenchModel {
                     PanelId::Terminal,
                     state,
                 ),
+                problems: Control::panel(
+                    Key::ProblemsTitle,
+                    Icon::Problems,
+                    PanelId::Problems,
+                    state,
+                ),
             },
             menu: state.show_menu.then(|| workbench_menu(state)),
             plugins: state
@@ -958,6 +967,9 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),
+            problems: state
+                .panel_visible(PanelId::Problems)
+                .then(|| state.problems_model(current_file)),
             status: StatusModel {
                 project: project_name.clone(),
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
@@ -1087,6 +1099,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
             },
             MenuItem {
                 control: Control::new(
+                    Key::ProblemsTitle,
+                    Icon::Problems,
+                    Action::ActivatePanel(PanelId::Problems),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
                     Key::NotificationsTitle,
                     Icon::Bell,
                     Action::ActivatePanel(PanelId::Notifications),
@@ -1148,6 +1168,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Logs, Key::LogsTitle),
             (PanelId::Plugins, Key::PluginsTitle),
             (PanelId::Notifications, Key::NotificationsTitle),
+            (PanelId::Problems, Key::ProblemsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

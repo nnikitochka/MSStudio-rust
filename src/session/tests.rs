@@ -96,6 +96,7 @@ fn example(project: &Project) -> SessionState {
             details_size: 190,
             logs: Default::default(),
             plugins: Default::default(),
+            problems: Default::default(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
@@ -437,4 +438,14 @@ fn logs_panel_is_independent_of_retired_details_and_roundtrips() {
     legacy["panels"].as_object_mut().unwrap().remove("logs");
     let reopened: SessionState = serde_json::from_value(legacy).unwrap();
     assert!(!reopened.panels.logs.visible);
+}
+
+#[test]
+fn old_session_without_problems_restores_terminal_and_default_hidden_problems() {
+    let mut json = serde_json::to_value(SessionState::default()).unwrap();
+    json["panels"].as_object_mut().unwrap().remove("problems");
+    let loaded: SessionState = serde_json::from_value(json).unwrap();
+    assert!(loaded.panels.visible[1]);
+    assert!(!loaded.panels.problems.visible);
+    assert_eq!(loaded.panels.problems.ratio, 3300);
 }

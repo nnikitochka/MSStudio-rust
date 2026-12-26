@@ -4,7 +4,9 @@ use eframe::egui::{Align2, Context, Id, Pos2, Rect, Response, Sense, Stroke, Ui,
 
 use crate::{
     localization::Key,
-    presentation::{Action, DiagnosticDirection, EditorDocument, EditorInput, SyntaxStatus},
+    presentation::{
+        Action, DiagnosticDirection, EditorDocument, EditorInput, PanelId, SyntaxStatus,
+    },
     theme::{EditorPalette, metrics},
     workspace::SyntaxFormat,
 };
@@ -292,43 +294,12 @@ impl Studio {
             );
         }
         let response =
-            response.on_hover_ui(|ui| self.inspection_detail(ui, status, indicator, current, true));
-        // Клик по счётчику открывает проблемы именно текущего файла.
-        // Не создаём второй анализатор и не сканируем сборку.
-        eframe::egui::Popup::menu(&response).show(|ui| {
-            self.inspection_detail(ui, status, indicator, current, false);
-            if indicator.navigable() && current {
-                ui.separator();
-                if let Some(analysis) = active.document.analysis() {
-                    eframe::egui::ScrollArea::vertical()
-                        .max_height(240.)
-                        .show(ui, |ui| {
-                            for error in
-                                analysis.diagnostics().filter(|error| error.kind.is_error())
-                            {
-                                let (line, column) = active.document.line_column(error.range.start);
-                                if ui
-                                    .button(self.syntax_error_location(
-                                        status.format,
-                                        error.kind,
-                                        line,
-                                        column,
-                                    ))
-                                    .clicked()
-                                {
-                                    actions.push(Action::NavigateDiagnosticAt(
-                                        active.id,
-                                        active.generation,
-                                        active.editor_buffer.as_ref().map(|buffer| buffer.revision),
-                                        error.range.start,
-                                    ));
-                                    ui.close();
-                                }
-                            }
-                        });
-                }
-            }
-        });
+            response.on_hover_ui(|ui| self.inspection_detail(ui, status, indicator, current));
+        // Как в TrafficLightAction IDEA, тот же клик переключает нижний
+        // Problems независимо от фокуса; диагностика не дублируется.
+        if response.clicked() {
+            actions.push(Action::TogglePanel(PanelId::Problems));
+        }
         for (area, direction, key) in [
             (
                 g.previous,
@@ -381,7 +352,6 @@ impl Studio {
         status: &SyntaxStatus,
         indicator: Indicator,
         current: bool,
-        show_first: bool,
     ) {
         ui.set_max_width(320.);
         let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
@@ -474,7 +444,7 @@ impl Studio {
             return;
         }
         ui.label(self.localization.text(explanation));
-        if show_first && let Some(first) = status.first_error {
+        if let Some(first) = status.first_error {
             ui.label(self.syntax_error_location(
                 status.format,
                 first.kind,

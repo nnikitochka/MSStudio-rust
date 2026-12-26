@@ -11,6 +11,7 @@ impl Presentation {
         byte: usize,
     ) -> bool {
         if self.workspace.active_file() != Some(file)
+            || self.logs.active()
             || self.project_busy()
             || self.project_is_modal()
             || self.show_menu

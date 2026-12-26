@@ -101,6 +101,7 @@ pub enum SessionPanel {
     Terminal,
     Logs,
     Plugins,
+    Problems,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
@@ -119,6 +120,8 @@ pub struct PanelState {
     pub logs: SidePanelState,
     #[serde(default)]
     pub plugins: SidePanelState,
+    #[serde(default)]
+    pub problems: ProblemsPanelState,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
@@ -146,6 +149,25 @@ impl Default for SidePanelState {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProblemsPanelState {
+    pub visible: bool,
+    /// Доля высоты в базисных пунктах, независимо от терминала.
+    pub ratio: u16,
+    pub restore_visible: bool,
+}
+
+impl Default for ProblemsPanelState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            ratio: 3300,
+            restore_visible: false,
+        }
+    }
+}
+
 impl Default for PanelState {
     fn default() -> Self {
         Self {
@@ -155,6 +177,7 @@ impl Default for PanelState {
             details_size: DEFAULT_SIDE_WIDTH,
             logs: SidePanelState::default(),
             plugins: SidePanelState::default(),
+            problems: ProblemsPanelState::default(),
             side_sizes_are_widths: true,
             maximized: None,
             focus: None,
@@ -309,7 +332,8 @@ impl PanelState {
             visible[2] = false;
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
-                || self.plugins.restore_visible)
+                || self.plugins.restore_visible
+                || self.problems.restore_visible)
                 .then_some((
                     visible,
                     maximized.filter(|&panel| panel != SessionPanel::Details),
@@ -318,6 +342,7 @@ impl PanelState {
         if self.restore.is_none() {
             self.logs.restore_visible = false;
             self.plugins.restore_visible = false;
+            self.problems.restore_visible = false;
         }
         *self != before
     }
@@ -348,6 +373,7 @@ impl PanelState {
             && self.logs.width <= MAX_SIDE_WIDTH
             && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
+            && self.problems.ratio <= 10_000
     }
 }
 

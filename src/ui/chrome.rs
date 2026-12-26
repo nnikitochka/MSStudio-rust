@@ -420,8 +420,9 @@ impl Studio {
         let size = vec2(metrics::RAIL_BUTTON_WIDTH, metrics::RAIL_BUTTON_HEIGHT);
         let project =
             Rect::from_center_size(pos2(left.center().x, left.top() + size.y * 0.5), size);
-        let terminal =
+        let problems =
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
+        let terminal = problems.translate(vec2(0., -size.y));
         let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
         for (id, rect, control, unread) in [
             ("project-tool", project, model.project, None),
@@ -432,6 +433,7 @@ impl Studio {
                 None,
             ),
             ("terminal-tool", terminal, model.terminal, None),
+            ("problems-tool", problems, model.problems, None),
             ("logs-tool", logs, model.logs, None),
             (
                 "notifications-tool",

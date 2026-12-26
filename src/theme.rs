@@ -402,6 +402,9 @@ pub(crate) mod metrics {
     pub const FIND_ICON_SIZE: f32 = 16.;
     pub const FIND_BUTTON_RADIUS: f32 = 4.;
     pub const TERMINAL_CAPTION_WIDTH: f32 = 100.;
+    pub const PROBLEMS_CAPTION_WIDTH: f32 = 90.;
+    pub const PROBLEMS_FILE_TEXT: f32 = 72.;
+    pub const PROBLEMS_ROW_TEXT: f32 = 92.;
     pub const TERMINAL_HEADER_TRAILING: f32 = 48.;
     pub const TERMINAL_LINE_HEIGHT: f32 = 19.;
     // IU-262: editor.caret.width; масштаб задаёт egui.
