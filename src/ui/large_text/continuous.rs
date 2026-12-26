@@ -466,6 +466,10 @@ fn queue_seek(
         return;
     }
     selection::clear(ctx);
+    ctx.memory_mut(|m| m.request_focus(view.owner));
+    if !view.active {
+        actions.push(Action::FocusEditor);
+    }
     nav.pending = 0.;
     nav.sent = None;
     if !model.loading
@@ -773,10 +777,9 @@ pub(super) fn show(
             ),
             &mut nav.horizontal_grab,
             palette,
-        ) {
-            if enabled {
-                nav.offset.x = (f * f64::from(max.x)) as f32;
-            }
+        ) && enabled
+        {
+            nav.offset.x = (f * f64::from(max.x)) as f32;
         }
     }
     if nav.seek.is_some() || nav.sent.is_none() {
