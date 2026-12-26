@@ -271,6 +271,8 @@ pub enum FileKind {
     Ini,
     Conf,
     Hocon,
+    Shell,
+    Batch,
     Text,
     Other,
 }
@@ -291,6 +293,8 @@ impl FileKind {
             ("ini", Self::Ini),
             ("conf", Self::Hocon),
             ("hocon", Self::Hocon),
+            ("sh", Self::Shell),
+            ("bat", Self::Batch),
             ("cfg", Self::Conf),
             ("txt", Self::Text),
             ("md", Self::Text),

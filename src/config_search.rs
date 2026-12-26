@@ -123,6 +123,8 @@ fn searchable(path: &Path) -> bool {
                 "ini",
                 "conf",
                 "hocon",
+                "sh",
+                "bat",
                 "cfg",
                 "xml",
                 "txt",

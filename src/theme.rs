@@ -104,6 +104,7 @@ pub(crate) struct EditorPalette {
     pub number: u32,
     pub comment: u32,
     pub function: u32,
+    pub script_command: u32,
     pub yaml_comment: u32,
     pub yaml_reference: u32,
     pub properties_separator: u32,
@@ -243,6 +244,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         number: 0x2aacb8,
         comment: 0x7a7e85,
         function: 0x56a8f5,
+        // BASH.EXTERNAL_COMMAND from ShDarcula.xml, inherited by Islands Dark.
+        script_command: 0xc57633,
         // YAML Darcula → IslandSchemeDark token inheritance.
         yaml_comment: 0x5f826b,
         yaml_reference: 0xe8bf6a,

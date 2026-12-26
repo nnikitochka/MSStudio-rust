@@ -487,6 +487,7 @@ pub(crate) struct SyntaxStatus {
     pub pending: bool,
     pub limited: bool,
     pub unavailable: bool,
+    pub uncertain: bool,
     pub first_error: Option<SyntaxErrorPosition>,
 }
 
@@ -498,6 +499,7 @@ impl SyntaxStatus {
             pending: false,
             limited: false,
             unavailable: false,
+            uncertain: false,
             first_error,
         };
         for diagnostic in analysis.diagnostics() {
@@ -509,6 +511,7 @@ impl SyntaxStatus {
                 | SyntaxDiagnosticKind::InvalidEscape => status.errors += 1,
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
+                SyntaxDiagnosticKind::Uncertain => status.uncertain = true,
             }
         }
         status
@@ -531,6 +534,7 @@ impl SyntaxStatus {
             pending: true,
             limited: false,
             unavailable: false,
+            uncertain: false,
             first_error: None,
         })
     }
@@ -1219,6 +1223,25 @@ fn nbt_error_key(error: msstudio::nbt::NbtError) -> Key {
 #[cfg(test)]
 mod syntax_status_projection_tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_batch_is_partial_but_not_an_error_or_navigation_target() {
+        let document = PreviewText::for_path(
+            "if exist \"%ROOT%server.jar\" (\n echo ready".into(),
+            std::path::Path::new("start.bat"),
+        );
+        let status = SyntaxStatus::from_document(&document).unwrap();
+        assert_eq!(status.errors, 0);
+        assert!(status.uncertain && !status.pending && status.first_error.is_none());
+        assert_eq!(
+            crate::presentation::diagnostic::target_byte(
+                &document,
+                0,
+                crate::presentation::DiagnosticDirection::Next,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn status_keeps_proven_error_as_pending_not_an_authoritative_result() {

@@ -1108,6 +1108,8 @@ fn text_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str
         DiskKind::Ini => (FileKind::Configuration, "INI"),
         DiskKind::Conf => (FileKind::Configuration, "CONF"),
         DiskKind::Hocon => (FileKind::Configuration, "HOCON"),
+        DiskKind::Shell => (FileKind::Text, "SH"),
+        DiskKind::Batch => (FileKind::Text, "BAT"),
         DiskKind::Text
             if relative
                 .extension()

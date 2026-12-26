@@ -8,6 +8,7 @@ use msstudio::{
     json::{self, JsonAnalysis, JsonDiagnosticKind},
     project_files::FileKind,
     properties::{self, PropertiesAnalysis, PropertiesDiagnosticKind},
+    script::{self, ScriptAnalysis, ScriptDiagnosticKind, ScriptHighlightKind, ScriptKind},
     toml::{self, TomlAnalysis, TomlDiagnosticKind},
     yaml::{self, YamlAnalysis, YamlDiagnosticKind},
 };
@@ -19,6 +20,7 @@ pub(crate) enum SyntaxFormat {
     Properties,
     Json,
     Hocon,
+    Script(ScriptKind),
 }
 
 impl SyntaxFormat {
@@ -29,6 +31,8 @@ impl SyntaxFormat {
             Self::Properties => "Properties",
             Self::Json => "JSON",
             Self::Hocon => "HOCON",
+            Self::Script(ScriptKind::Shell) => "SH",
+            Self::Script(ScriptKind::Batch) => "BAT",
         }
     }
 }
@@ -47,6 +51,7 @@ pub(crate) enum SyntaxAnalysis {
     Properties(PropertiesAnalysis),
     Json(JsonAnalysis),
     Hocon(HoconAnalysis),
+    Script(ScriptKind, ScriptAnalysis),
 }
 
 impl SyntaxAnalysis {
@@ -57,6 +62,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.folds(),
             Self::Json(a) => a.folds(),
             Self::Hocon(a) => a.folds(),
+            Self::Script(_, a) => a.folds(),
         }
     }
 }
@@ -68,6 +74,7 @@ pub(crate) enum SyntaxDiagnosticKind {
     UnknownAlias,
     InvalidUnicodeEscape,
     InvalidEscape,
+    Uncertain,
     ResourceLimit,
     Unavailable,
 }
@@ -105,6 +112,14 @@ impl SyntaxAnalysis {
             FileKind::Properties => Some(Self::Properties(properties::analyze(source))),
             FileKind::Json => Some(Self::Json(json::analyze(source))),
             FileKind::Hocon => Some(Self::Hocon(hocon::analyze(source))),
+            FileKind::Shell => Some(Self::Script(
+                ScriptKind::Shell,
+                script::analyze(source, ScriptKind::Shell),
+            )),
+            FileKind::Batch => Some(Self::Script(
+                ScriptKind::Batch,
+                script::analyze(source, ScriptKind::Batch),
+            )),
             _ => None,
         }
     }
@@ -116,6 +131,7 @@ impl SyntaxAnalysis {
             Self::Properties(_) => SyntaxFormat::Properties,
             Self::Json(_) => SyntaxFormat::Json,
             Self::Hocon(_) => SyntaxFormat::Hocon,
+            Self::Script(kind, _) => SyntaxFormat::Script(*kind),
         }
     }
 
@@ -126,6 +142,7 @@ impl SyntaxAnalysis {
             Self::Properties(analysis) => !analysis.highlights.is_empty(),
             Self::Json(analysis) => !analysis.highlights.is_empty(),
             Self::Hocon(analysis) => !analysis.highlights.is_empty(),
+            Self::Script(_, analysis) => !analysis.highlights.is_empty(),
         }
     }
 
@@ -138,6 +155,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Json(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Hocon(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Script(_, a) => a.selection_ranges(offset).for_each(&mut visit),
         }
     }
 
@@ -194,6 +212,11 @@ impl SyntaxAnalysis {
             Self::Properties(a) => lexeme!(a, P::Separator, P::Comment),
             Self::Json(a) => lexeme!(a, J::Punctuation, J::Comment),
             Self::Hocon(a) => lexeme!(a, H::Punctuation, H::Comment),
+            Self::Script(_, a) => lexeme!(
+                a,
+                ScriptHighlightKind::Punctuation,
+                ScriptHighlightKind::Comment
+            ),
         }
     }
 
@@ -204,6 +227,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.selection_escapes(offset),
             Self::Json(a) => a.selection_escapes(offset),
             Self::Hocon(a) => a.selection_escapes(offset),
+            Self::Script(_, a) => a.selection_escapes(offset),
         }
     }
 
@@ -237,6 +261,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => find!(a, P::Number),
             Self::Json(a) => find!(a, J::Number),
             Self::Hocon(a) => find!(a, H::Number),
+            Self::Script(_, a) => find!(a, ScriptHighlightKind::Number),
         }
     }
 
@@ -246,6 +271,7 @@ impl SyntaxAnalysis {
             Self::Json(a) => a.adjacent_brace(caret),
             Self::Toml(a) => a.adjacent_brace(caret),
             Self::Hocon(a) => a.adjacent_brace(caret),
+            Self::Script(_, a) => a.adjacent_brace(caret),
             Self::Properties(_) => None,
         }
     }
@@ -257,6 +283,7 @@ impl SyntaxAnalysis {
             Self::Properties(analysis) => analysis.bytes(),
             Self::Json(analysis) => analysis.bytes(),
             Self::Hocon(analysis) => analysis.bytes(),
+            Self::Script(_, analysis) => analysis.bytes(),
         }
     }
 
@@ -348,6 +375,24 @@ impl SyntaxAnalysis {
                     |_| false,
                 )
                 .map(Self::Hocon),
+            Self::Script(kind, a) => a
+                .project_highlights(
+                    before,
+                    after,
+                    |role| {
+                        matches!(
+                            role,
+                            ScriptHighlightKind::String
+                                | ScriptHighlightKind::Comment
+                                | ScriptHighlightKind::Number
+                                | ScriptHighlightKind::Text
+                                | ScriptHighlightKind::Command
+                                | ScriptHighlightKind::Variable
+                        )
+                    },
+                    |role| role,
+                )
+                .map(|analysis| Self::Script(*kind, analysis)),
         }
     }
 
@@ -388,6 +433,13 @@ impl SyntaxAnalysis {
                     .filter(|token| token.kind == J::Comment)
                     .map(|token| token.range.clone()),
             ),
+            Self::Script(_, a) => msstudio::links::detect_comments(
+                source,
+                a.highlights
+                    .iter()
+                    .filter(|token| token.kind == ScriptHighlightKind::Comment)
+                    .map(|token| token.range.clone()),
+            ),
             Self::Hocon(a) => msstudio::links::detect_comments(
                 source,
                 a.highlights
@@ -409,9 +461,10 @@ impl SyntaxAnalysis {
     }
 
     fn diagnostic_ranges(&self, visual: bool) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
-        let (yaml, toml, properties, json, hocon) = match self {
+        let (yaml, toml, properties, json, hocon, script) = match self {
             Self::Yaml(analysis) => (
                 analysis.diagnostics.as_slice(),
+                &[][..],
                 &[][..],
                 &[][..],
                 &[][..],
@@ -427,11 +480,13 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
+                &[][..],
             ),
             Self::Properties(analysis) => (
                 &[][..],
                 &[][..],
                 analysis.diagnostics.as_slice(),
+                &[][..],
                 &[][..],
                 &[][..],
             ),
@@ -441,8 +496,18 @@ impl SyntaxAnalysis {
                 &[][..],
                 analysis.diagnostics.as_slice(),
                 &[][..],
+                &[][..],
             ),
             Self::Hocon(analysis) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                analysis.diagnostics.as_slice(),
+                &[][..],
+            ),
+            Self::Script(_, analysis) => (
+                &[][..],
                 &[][..],
                 &[][..],
                 &[][..],
@@ -497,6 +562,15 @@ impl SyntaxAnalysis {
                     HoconDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },
             }))
+            .chain(script.iter().map(|diagnostic| SyntaxDiagnostic {
+                range: &diagnostic.range,
+                kind: match diagnostic.kind {
+                    ScriptDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
+                    ScriptDiagnosticKind::Uncertain => SyntaxDiagnosticKind::Uncertain,
+                    ScriptDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
+                    ScriptDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
+                },
+            }))
     }
 }
 
@@ -516,6 +590,22 @@ mod visual_projection_tests {
             .flat_map(SyntaxAnalysis::display_diagnostics)
             .map(|error| (error.range.clone(), error.kind))
             .collect()
+    }
+
+    #[test]
+    fn script_command_highlight_survives_typing_without_old_diagnostics() {
+        let initial = document("printf '%s' \"hello\"\n# document\n", "start.sh");
+        let projected =
+            initial.projected_for_test(Arc::from("prinxtf '%s' \"hello\"\n# document\n"));
+        assert!(projected.analysis().is_none());
+        let Some(SyntaxAnalysis::Script(_, analysis)) = projected.highlight_analysis() else {
+            panic!("script projection expected");
+        };
+        assert!(analysis.highlights.iter().any(|token| {
+            token.kind == ScriptHighlightKind::Command
+                && &projected.text[token.range.clone()] == "prinxtf"
+        }));
+        assert!(analysis.diagnostics.is_empty());
     }
 
     #[test]

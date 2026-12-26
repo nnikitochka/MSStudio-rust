@@ -222,7 +222,10 @@ mod saving {
         let target = next.join("level.dat");
         fs::write(&target, ORIGINAL).unwrap();
         let repo = f.area.repo();
-        let journal = RecoveryRepository::new(f.area.dir("journal"));
+        // Журнал обязан быть приватным независимо от umask процесса тестов.
+        let journal_path = f.area.dir("journal");
+        fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = RecoveryRepository::new(journal_path);
         let relinked = RootMaintenance::new(&repo, &journal)
             .relink(&f.project, f.source.root_id(), &next)
             .unwrap();

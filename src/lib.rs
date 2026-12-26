@@ -13,6 +13,7 @@ pub mod nbt;
 pub mod project_files;
 pub mod projects;
 pub mod properties;
+pub mod script;
 pub mod session;
 mod syntax;
 pub mod terminal;

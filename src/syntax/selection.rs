@@ -98,7 +98,14 @@ impl Structure {
         }
     }
 
-    pub(crate) fn from_ranges(mut ranges: Vec<(Range<usize>, bool)>) -> Self {
+    pub(crate) fn from_ranges(ranges: Vec<(Range<usize>, bool)>) -> Self {
+        Self::from_inspected_ranges(ranges, true)
+    }
+
+    pub(crate) fn from_inspected_ranges(
+        mut ranges: Vec<(Range<usize>, bool)>,
+        complete: bool,
+    ) -> Self {
         if ranges.len() > MAX_NODES {
             return Self::default();
         }
@@ -132,7 +139,7 @@ impl Structure {
         }
         Self {
             nodes,
-            complete: true,
+            complete,
             escapes: Vec::new(),
             multiline_plain: Vec::new(),
             folds: FoldIndex::default(),
