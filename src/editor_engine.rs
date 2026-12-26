@@ -97,6 +97,7 @@ pub struct EditImpact {
     pub lines: usize,
     pub max_edited_line_columns: usize,
     pub upper_retained_bytes: usize,
+    pub after_retained_bytes: usize,
 }
 
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
@@ -388,8 +389,13 @@ impl EditorBuffer {
             before_lines: self.line_count(),
             after_lines: future_lines,
         };
-        self.current
-            .replace(sequence, entry.changes.iter().map(Delta::forward), new_len);
+        let full = self.text_limit_bytes() > MAX_TEXT_BYTES;
+        self.current.replace(
+            sequence,
+            entry.changes.iter().map(Delta::forward),
+            new_len,
+            full,
+        );
         self.selections = next;
         self.history.push(entry);
         Ok(EditOutcome::TextChanged)
@@ -495,6 +501,20 @@ impl EditorBuffer {
                 + 2 * lines * size_of::<u32>()
                 + delta_bytes
                 + 128 * 1024,
+            // Full buffers grow with exact-capacity rebuilds (snapshot.rs).
+            // A unique unchanged allocation may stay larger after shrink.
+            // Count bounded history, both possible line-index capacities,
+            // selections and small engine allocations independently of old
+            // snapshots temporarily retained by the worker.
+            after_retained_bytes: self.current.content.text.capacity().max(new_len)
+                + self
+                    .current
+                    .content
+                    .lines
+                    .heap_bytes()
+                    .max(2 * lines * size_of::<u32>())
+                + history::MAX_HISTORY_BYTES
+                + 256 * 1024,
         }
     }
 
@@ -566,12 +586,14 @@ impl EditorBuffer {
             return Err(EditError::BudgetRejected);
         }
         let sequence = self.next_sequence()?;
+        let full = self.text_limit_bytes() > MAX_TEXT_BYTES;
         if redo {
             let entry = self.history.redo.pop().expect("есть отменённая правка");
             self.current.replace(
                 sequence,
                 entry.changes.iter().map(Delta::forward),
                 entry.after_len,
+                full,
             );
             self.selections = entry.after.clone();
             self.history.undo.push_back(entry);
@@ -581,6 +603,7 @@ impl EditorBuffer {
                 sequence,
                 entry.changes.iter().map(Delta::inverse),
                 entry.before_len,
+                full,
             );
             self.selections = entry.before.clone();
             self.history.redo.push(entry);

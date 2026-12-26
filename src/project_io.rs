@@ -904,7 +904,15 @@ fn read_document(
                 } else {
                     Some(draft)
                 };
-                let mut document = LoadedDocument::new(disk, Ok(recovered), source.relative_path());
+                let Some(recovered) = recovered else {
+                    // The already saved draft was synchronized and removed.
+                    // Ordinary reopening is once again economical, not a
+                    // silently restored heavy full buffer.
+                    return Err(ProjectError::FileTooLarge);
+                };
+                validate_large_recovery(&recovered)?;
+                let mut document =
+                    LoadedDocument::new(disk, Ok(Some(recovered)), source.relative_path());
                 document.prepare_buffer();
                 return Ok(document);
             }

@@ -53,10 +53,10 @@ impl DocumentSnapshot {
         sequence: u64,
         mut edits: impl ExactSizeIterator<Item = (Range<usize>, &'a str)>,
         size: usize,
+        exact_growth: bool,
     ) {
         if edits.len() == 1
-            && (size <= crate::projects::MAX_FILE_BYTES as usize
-                || size <= self.content.text.capacity())
+            && (!exact_growth || size <= self.content.text.capacity())
             && let Some(content) = Arc::get_mut(&mut self.content)
         {
             let (range, value) = edits.next().expect("одна правка");

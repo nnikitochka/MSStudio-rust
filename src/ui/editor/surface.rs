@@ -159,7 +159,9 @@ pub(in crate::ui) fn loses_input_owner(
         Action::NextFile | Action::PreviousFile => has_other_tabs,
         Action::OpenFile(other) => other != file,
         Action::CloseFile(closed) | Action::SetCaret(closed, ..) => closed == file,
-        Action::OpenEconomicFile(_)
+        Action::PageLargeFile(..)
+        | Action::ResolveLargeFile(..)
+        | Action::OpenEconomicFile(_)
         | Action::OpenFileAt(..)
         | Action::NavigateDiagnostic(..)
         | Action::CloseFocusedContent

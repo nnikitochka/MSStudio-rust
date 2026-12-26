@@ -119,9 +119,7 @@ impl Project {
             return Err(ProjectError::FileTooLarge);
         }
         let mut bytes = Vec::with_capacity(stamp.len() as usize);
-        (&file)
-            .take(MAX_FULL_EDIT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        (&file).take(stamp.len() + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != stamp.len()
             || FileStamp::for_file(&file)? != stamp
             || FileStamp::for_file(&open()?)? != stamp

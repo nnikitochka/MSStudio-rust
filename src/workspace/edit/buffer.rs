@@ -908,14 +908,22 @@ impl Workspace {
                 let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
                 let guard = |impact: msstudio::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
+                    let bytes = full_weight.map_or(
+                        impact.upper_retained_bytes + disk_bytes + metadata_bytes,
+                        |reserved| {
+                            reserved.max(impact.after_retained_bytes + disk_bytes + metadata_bytes)
+                        },
+                    );
+                    // 64MiB is the retained workspace budget; Full explicitly
+                    // allows a bounded temporary COW edit while an older
+                    // snapshot is still held by the drawing/save worker.
+                    let temporary_ok = full_weight.is_none()
+                        || impact.upper_retained_bytes + disk_bytes + metadata_bytes
+                            <= 128 * 1024 * 1024;
                     impact.lines <= MAX_EDITOR_LINES
                         && max_columns <= MAX_EDITOR_LINE_COLUMNS
-                        && self.reserve_preview(
-                            input.id,
-                            full_weight.unwrap_or(
-                                impact.upper_retained_bytes + disk_bytes + metadata_bytes,
-                            ),
-                        )
+                        && temporary_ok
+                        && self.reserve_preview(input.id, bytes)
                 };
                 let outcome = match event {
                     EditorInput::SetCaret { byte, extend } => {
