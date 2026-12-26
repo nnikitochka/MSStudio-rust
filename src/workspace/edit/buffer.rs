@@ -852,14 +852,14 @@ impl EditorSlot {
 
     fn editor(&self) -> Option<&BufferState> {
         match self {
-            Self::Text(state) => state.editor_buffer.as_ref(),
+            Self::Text(state) => state.editor_buffer.as_deref(),
             Self::Nbt(edit) => Some(&edit.editor),
         }
     }
 
     fn editor_mut(&mut self) -> Option<&mut BufferState> {
         match self {
-            Self::Text(state) => state.editor_buffer.as_mut(),
+            Self::Text(state) => state.editor_buffer.as_deref_mut(),
             Self::Nbt(edit) => Some(&mut edit.editor),
         }
     }
@@ -902,14 +902,14 @@ impl Workspace {
     fn editor_for(&self, id: FileId) -> Option<&BufferState> {
         self.nbt_edit(id)
             .map(|edit| &edit.editor)
-            .or_else(|| self.edits.states.get(&id)?.editor_buffer.as_ref())
+            .or_else(|| self.edits.states.get(&id)?.editor_buffer.as_deref())
     }
 
     fn editor_for_mut(&mut self, id: FileId) -> Option<&mut BufferState> {
         if let Some(crate::workspace::NbtState::Editable(edit)) = self.nbts.get_mut(&id) {
             Some(&mut edit.editor)
         } else {
-            self.edits.states.get_mut(&id)?.editor_buffer.as_mut()
+            self.edits.states.get_mut(&id)?.editor_buffer.as_deref_mut()
         }
     }
 

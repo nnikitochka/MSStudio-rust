@@ -40,7 +40,7 @@ impl NbtState {
             && cfg!(target_os = "linux")
             && let Ok(projected) = source.document().project_json()
         {
-            let view = PreviewText::for_path(projected.text, nbt_json_path());
+            let view = PreviewText::for_path_arc(projected.text.into(), nbt_json_path());
             if !view.pathological_editor_size()
                 && let Some(editor) =
                     BufferState::new(&view, Some(TextLimit::new(MAX_JSON_BYTES, false, false)))
