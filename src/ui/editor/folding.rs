@@ -3,7 +3,7 @@
 use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
-    self, FontId, Galley, LayoutJob, Painter, Pos2, Rect, TextFormat, pos2, text::CharIndex, vec2,
+    self, FontId, Galley, LayoutJob, Painter, Pos2, Rect, TextFormat, text::CharIndex, vec2,
 };
 use msstudio::{
     editor_engine::DocumentSnapshot,
@@ -209,6 +209,13 @@ impl RowMap {
                 (p.source.start + byte, p.start_col + local)
             }
         }
+    }
+    pub(super) fn source_glyph_index(&self, byte: usize, rendered: &str) -> Option<usize> {
+        let part = self
+            .parts
+            .iter()
+            .find(|p| p.source.contains(&byte) && matches!(p.kind, PartKind::Source { .. }))?;
+        Self::to_display(part, byte, rendered).filter(|at| part.glyphs.contains(at))
     }
     pub(super) fn glyph(&self, index: usize, rendered: &str) -> Option<usize> {
         let p = self.parts.iter().find(|p| p.glyphs.contains(&index))?;
@@ -724,5 +731,89 @@ pub(super) fn adjacent_boundary(
         Some(range.end)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
+    use eframe::egui::{Context, RawInput};
+
+    #[test]
+    fn collapsed_row_contains_exact_visible_suffix_and_atomic_source_mapping() {
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let source = "{ \"items\": [\n  1,\n  2\n], \"next\": \"ключ🚀\" }\n";
+        let (mut workspace, mut active) =
+            super::super::test_fixture::editor(source, "probe.json", true);
+        let view = workspace.editor_folding(active.id).unwrap();
+        let id = view
+            .index
+            .regions()
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.label,
+                    FoldLabel::Collection {
+                        style: CollectionStyle::JsonArray,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(workspace.toggle_editor_fold(
+            active.id,
+            active.epoch,
+            active.generation,
+            view.revision,
+            view.index.token(),
+            id
+        ));
+        active.folding = workspace.editor_folding(active.id);
+        let range = active
+            .folding
+            .as_ref()
+            .unwrap()
+            .projection
+            .effective_regions()
+            .next()
+            .unwrap()
+            .range();
+        assert_eq!(row_count(&active), 2);
+        ctx.run_ui(RawInput::default(), |ui| {
+            let line = layout(
+                ui.painter(),
+                &active,
+                0,
+                None,
+                None,
+                &ISLAND_DARK.editor,
+                Localization::russian(),
+            );
+            let map = line.fold_map().unwrap();
+            assert!(line.galley.text().contains("next"));
+            assert!(line.galley.text().contains("ключ🚀"));
+            assert_eq!(map.last, 3);
+            let rendered = line.galley.text();
+            let (placeholder, glyphs) = map.placeholders().next().unwrap();
+            assert_eq!(placeholder, range);
+            assert_eq!(map.hit(glyphs.start, rendered).0, range.start);
+            assert_eq!(map.hit(glyphs.end - 1, rendered).0, range.end);
+            assert!(map.glyph(glyphs.start, rendered).is_none());
+            assert!(map.cursor(range.start + 1, rendered).is_none());
+            let suffix = source.find("ключ🚀").unwrap();
+            let index = map.cursor(suffix, rendered).unwrap();
+            assert_eq!(map.hit(index, rendered).0, suffix);
+            assert_eq!(map.glyph(index, rendered), Some(suffix));
+            assert!(!line.range_rects(range.clone(), Pos2::ZERO, 0.).is_empty());
+            assert!(map.source_glyph_index(range.start + 1, rendered).is_none());
+            assert!(matches!(
+                expand_action(&active, range.clone()),
+                Some(Action::ExpandFold(..))
+            ));
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(active.document.text.as_ref(), source);
     }
 }

@@ -1888,9 +1888,30 @@ impl<'a> Surface<'a> {
                             command
                         }
                     };
-                    let Some(command) = command else {
+                    let Some(mut command) = command else {
                         return true;
                     };
+                    if commands.is_empty()
+                        && let EditorInput::Move { direction, extend } = command
+                    {
+                        // Plain horizontal navigation treats a folded placeholder as one atom.
+                        let delta = match direction {
+                            EditorMove::Left => -1,
+                            EditorMove::Right => 1,
+                            _ => 0,
+                        };
+                        if delta != 0
+                            && (extend || model.primary.head == model.primary.anchor)
+                            && let Some(byte) = super::folding::adjacent_boundary(
+                                self.active,
+                                model.primary.head,
+                                delta,
+                            )
+                        {
+                            command = EditorInput::SetCaret { byte, extend };
+                            publish |= extend;
+                        }
+                    }
                     if !self.active.editable && !command.permitted_read_only() {
                         return false;
                     }

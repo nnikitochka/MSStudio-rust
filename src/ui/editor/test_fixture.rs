@@ -17,7 +17,7 @@ pub(super) fn editor(source: &str, path: &str, editable: bool) -> (Workspace, Ed
         LoadedDocument::new(source.into(), Ok(None), Path::new(path))
     ));
     let doc = EditorDocument {
-        folding: None,
+        folding: workspace.editor_folding(id),
         epoch: workspace.epoch(),
         id,
         generation: workspace.edit_generation(id),
@@ -36,6 +36,7 @@ pub(super) fn editor(source: &str, path: &str, editable: bool) -> (Workspace, Ed
 pub(super) fn sync(workspace: &Workspace, doc: &mut EditorDocument) {
     doc.document = workspace.document(doc.id).unwrap();
     doc.editor_buffer = workspace.editor_buffer_view(doc.id);
+    doc.folding = workspace.editor_folding(doc.id);
     doc.caret = workspace.caret(doc.id);
 }
 

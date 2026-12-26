@@ -581,7 +581,7 @@ impl Studio {
             viewport::width::clear(ui.ctx());
         }
         let extent = geometry.is_none().then(|| {
-            let width = (folding_active
+            let width = folding_active
                 .then(|| {
                     viewport::width::measure_folded(
                         ui,
@@ -592,18 +592,18 @@ impl Studio {
                         self.localization,
                     )
                 })
-                .flatten())
-            .unwrap_or_else(|| {
-                viewport::width::measure(
-                    ui,
-                    owner,
-                    &active.document,
-                    cell_width,
-                    &palette.editor,
-                    active.epoch == 0,
-                    displayed_caret,
-                )
-            });
+                .flatten()
+                .unwrap_or_else(|| {
+                    viewport::width::measure(
+                        ui,
+                        owner,
+                        &active.document,
+                        cell_width,
+                        &palette.editor,
+                        active.epoch == 0,
+                        displayed_caret,
+                    )
+                });
             projection.as_ref().map_or(width, |projection| {
                 width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
             })
@@ -1133,10 +1133,12 @@ impl Studio {
                     actions.push(Action::SetCaret(active.id, physical + 1, column));
                 }
                 visual.paint(painter, origin, row, &palette.editor);
-                if let Some(braces) = &brace_paint
-                    && visual.fold_map().is_none()
-                {
-                    braces.preview_row(painter, galley, origin, range.clone(), row, matches);
+                if let Some(braces) = &brace_paint {
+                    if visual.fold_map().is_some() {
+                        braces.folded_row(painter, &visual, origin, row, matches);
+                    } else {
+                        braces.preview_row(painter, galley, origin, range.clone(), row, matches);
+                    }
                 }
                 if editor_surface.is_none()
                     && index == caret_row
