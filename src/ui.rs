@@ -1217,6 +1217,25 @@ impl Studio {
         actions: &mut Vec<Action>,
         log_queries: &mut Vec<crate::presentation::LogQueryEdit>,
     ) -> Option<editor::DocumentUpdate> {
+        #[cfg(test)]
+        {
+            for (id, rect) in [
+                ("workbench.toolbar", Some(layout.toolbar)),
+                ("workbench.left-rail", Some(layout.left_rail)),
+                ("workbench.right-rail", Some(layout.right_rail)),
+                ("workbench.project", layout.project),
+                ("workbench.logs", layout.logs),
+                ("workbench.editor", Some(layout.editor)),
+                ("workbench.terminal", layout.terminal),
+                ("workbench.status", Some(layout.status)),
+            ] {
+                if let Some(rect) = rect
+                    && rect.is_positive()
+                {
+                    test_support::ui_lab::observe::region(ui, id, rect);
+                }
+            }
+        }
         self.toolbar(ui, layout.toolbar, &model.toolbar, actions);
         self.rails(
             ui,

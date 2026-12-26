@@ -683,6 +683,12 @@ impl Studio {
                                 },
                             )),
                         );
+                        #[cfg(test)]
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "project.footer.close",
+                            &close,
+                        );
                         if close.clicked() {
                             actions.push(ProjectAction::Close);
                         }

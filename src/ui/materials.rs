@@ -183,10 +183,14 @@ impl Studio {
                                 }
                             }
                         });
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::region(ui, "materials.body", body.inner_rect);
                 let _ = body;
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
                     let button = ui.add(modal_action::dialog_button(t.text(Key::ProjectsClose)));
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::response(ui, "materials.close", &button);
                     close = button.clicked();
                 });
                 close

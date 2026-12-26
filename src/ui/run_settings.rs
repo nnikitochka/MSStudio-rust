@@ -111,6 +111,8 @@ impl Studio {
                                         }
                                     }
                                 }).response;
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.combo", &combo_response);
                             let _ = combo_response;
                             if let JavaRuntime::Local(path) = &model.draft.java {
                                 ui.add(egui::Label::new(crate::presentation::display_native_path(path)).truncate()).on_hover_text(crate::presentation::display_native_path(path));
@@ -141,15 +143,21 @@ impl Studio {
                                     .margin(egui::Margin::symmetric(8, 4))
                                     .min_size(path_rect.size())
                                     .hint_text(t.text(Key::RunSettingsJavaPath)).char_limit(MAX_RUN_ROW_BYTES));
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.path", &response);
                             if response.changed() { actions.push(RunSettingsAction::JavaPath(path.clone())); }
                             let add_response = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center))
                                 .add_enabled(std::path::Path::new(&path).is_absolute(),
                                     egui::Button::new(add).min_size(add_rect.size()).truncate());
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.add", &add_response);
                             if add_response.clicked() {
                                 actions.push(RunSettingsAction::AddJavaPath);
                             }
                             let browse_response = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center))
                                 .add(egui::Button::new(browse).min_size(browse_rect.size()).truncate());
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.browse", &browse_response);
                             if browse_response.clicked() {
                                 actions.push(RunSettingsAction::Browse(t.text(Key::RunSettingsChoosingJava)));
                             }
@@ -178,6 +186,12 @@ impl Studio {
                             ui.set_width((content_width - 12.).max(100.));
                             draw_contents(ui);
                         });
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::region(
+                        ui,
+                        "run.scroll.viewport",
+                        scroll.inner_rect,
+                    );
                     let _ = scroll;
                 } else {
                     draw_contents(ui);
@@ -193,6 +207,12 @@ impl Studio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let cancel_response =
                             ui.add_enabled(!saving, run_button(t.text(Key::RunSettingsCancel)));
+                        #[cfg(test)]
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "run.footer.cancel",
+                            &cancel_response,
+                        );
                         if cancel_response.clicked() {
                             actions.push(RunSettingsAction::Cancel);
                         }
@@ -265,6 +285,15 @@ impl Studio {
                     &mut enabled,
                     self.localization.text(key),
                 ));
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::scroll_response(
+                    &label,
+                    match kind {
+                        HeapKind::Initial => "run.jvm.initial",
+                        HeapKind::Maximum => "run.jvm.maximum",
+                    },
+                    &checkbox,
+                );
                 if checkbox.changed() {
                     actions.push(RunSettingsAction::ToggleHeap(kind, enabled));
                 }

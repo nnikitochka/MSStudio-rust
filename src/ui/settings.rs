@@ -247,6 +247,12 @@ impl Studio {
                         .min_size(editing.size())
                         .char_limit(256),
                 );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &search_ui,
+                    "settings.search",
+                    &response,
+                );
                 let border = if response.has_focus() {
                     palette.accent
                 } else {
@@ -450,6 +456,12 @@ impl Studio {
                         .min_size(cancel.size())
                         .truncate(),
                 );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &cancel_ui,
+                    "settings.footer.cancel",
+                    &cancel_response,
+                );
                 if cancel_response.clicked() {
                     actions.push(SettingsAction::Cancel);
                 }
@@ -464,6 +476,12 @@ impl Studio {
                     egui::Button::new(t.text(Key::SettingsApply))
                         .min_size(apply.size())
                         .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &apply_ui,
+                    "settings.footer.apply",
+                    &apply_response,
                 );
                 if apply_response.clicked() {
                     actions.push(SettingsAction::Apply);

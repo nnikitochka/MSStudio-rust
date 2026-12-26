@@ -333,7 +333,7 @@ pub(crate) struct ProjectListEntry {
 }
 
 impl ProjectListEntry {
-    fn from_project(project: &Project) -> Self {
+    pub(crate) fn from_project(project: &Project) -> Self {
         Self {
             id: project.id(),
             name: project.name().into(),

@@ -24,6 +24,17 @@ pub(super) struct PendingExit {
 }
 
 impl Studio {
+    #[cfg(test)]
+    pub(in crate::ui) fn ui_lab_pending_exit(&mut self, context: &Context, timeout: bool) {
+        self.begin_edit_exit(
+            context,
+            EditExit::Action(Action::Window(WindowAction::Close)),
+            Vec::new(),
+        );
+        if timeout {
+            self.pending_edit_exit.as_mut().unwrap().deadline = Instant::now();
+        }
+    }
     pub(super) fn guard_action(&mut self, context: &Context, action: Action) -> bool {
         if action == Action::Window(WindowAction::Close) {
             self.terminal.cancel_restart();

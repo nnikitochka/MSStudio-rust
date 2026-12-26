@@ -1,0 +1,167 @@
+[
+  {
+    "id": "settings",
+    "description": "Настройки внешнего вида",
+    "variants": [
+      "normal",
+      "dirty",
+      "no-results",
+      "hover-search"
+    ]
+  },
+  {
+    "id": "run.jvm",
+    "description": "Параметры JVM",
+    "variants": [
+      "normal",
+      "populated",
+      "loading",
+      "invalid"
+    ]
+  },
+  {
+    "id": "run.program",
+    "description": "Аргументы программы",
+    "variants": [
+      "normal",
+      "populated"
+    ]
+  },
+  {
+    "id": "run.java",
+    "description": "Выбор JDK",
+    "variants": [
+      "normal",
+      "long-path"
+    ]
+  },
+  {
+    "id": "logs",
+    "description": "Список логов и поиск",
+    "variants": [
+      "normal",
+      "query",
+      "empty",
+      "hover-search"
+    ]
+  },
+  {
+    "id": "chrome",
+    "description": "Рабочий экран и виджет проекта",
+    "variants": [
+      "normal",
+      "tooltip"
+    ]
+  },
+  {
+    "id": "workbench",
+    "description": "Настоящий рабочий экран целиком",
+    "variants": [
+      "normal",
+      "empty",
+      "editor",
+      "terminal",
+      "plugins",
+      "logs",
+      "settings",
+      "search",
+      "menu",
+      "switcher",
+      "demo",
+      "server-plugins",
+      "server-minimal",
+      "server-many",
+      "server-many-logs",
+      "server-many-plugins"
+    ]
+  },
+  {
+    "id": "project.manager",
+    "description": "Проекты и добавление сборки",
+    "variants": [
+      "normal",
+      "empty",
+      "add",
+      "busy",
+      "error",
+      "filled",
+      "relink",
+      "remove"
+    ]
+  },
+  {
+    "id": "dialog.name",
+    "description": "Имя файла/папки",
+    "variants": [
+      "normal",
+      "error"
+    ]
+  },
+  {
+    "id": "dialog.delete",
+    "description": "Удаление файла",
+    "variants": [
+      "normal",
+      "uncertain"
+    ]
+  },
+  {
+    "id": "dialog.move",
+    "description": "Перемещение файла",
+    "variants": [
+      "normal",
+      "uncertain"
+    ]
+  },
+  {
+    "id": "dialog.undo",
+    "description": "Отмена файловой операции",
+    "variants": [
+      "normal",
+      "uncertain"
+    ]
+  },
+  {
+    "id": "dialog.import",
+    "description": "Конфликт импорта",
+    "variants": [
+      "normal"
+    ]
+  },
+  {
+    "id": "dialog.large",
+    "description": "Открытие большого файла",
+    "variants": [
+      "normal",
+      "full"
+    ]
+  },
+  {
+    "id": "dialog.terminal",
+    "description": "Закрытие терминала",
+    "variants": [
+      "normal"
+    ]
+  },
+  {
+    "id": "materials",
+    "description": "Справочник материалов",
+    "variants": [
+      "normal",
+      "loading",
+      "unavailable",
+      "empty",
+      "legacy",
+      "copied",
+      "scrolled"
+    ]
+  },
+  {
+    "id": "dialog.save",
+    "description": "Сохранение перед выходом",
+    "variants": [
+      "normal",
+      "timeout"
+    ]
+  }
+]

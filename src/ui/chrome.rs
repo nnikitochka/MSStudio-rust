@@ -37,6 +37,12 @@ impl Studio {
         let window_left =
             self.window_controls(ui, rect.right(), middle, &model.window_controls, actions);
         let mut right = window_left - gap;
+        #[cfg(test)]
+        super::test_support::ui_lab::observe::region(
+            ui,
+            "chrome.window-controls",
+            rect.with_min_x(window_left),
+        );
         let root_min = if model.add_root.is_some() {
             2. * metrics::ROOT_CHIP_BUTTON_SIZE + metrics::ROOT_CHIP_GAP
         } else {
@@ -61,7 +67,17 @@ impl Studio {
             let available = (hard_limit - 2. * button - run_width)
                 .max(root_min.min(hard_limit))
                 .min(hard_limit);
+            let start = left;
             left = self.roots_widget(ui, left, middle, available, model, actions);
+            #[cfg(test)]
+            if left > start {
+                super::test_support::ui_lab::observe::region(
+                    ui,
+                    "chrome.roots",
+                    rect.with_min_x(start).with_max_x(left),
+                );
+            }
+            let _ = start;
             left += gap;
         }
         if !model.branch.is_empty() {
@@ -290,6 +306,11 @@ impl Studio {
             rect.left_center() + vec2(INSET + LOGO * 0.5, 0.),
             vec2(LOGO, LOGO),
         );
+        #[cfg(test)]
+        {
+            super::test_support::ui_lab::observe::response(ui, "chrome.project", &response);
+            super::test_support::ui_lab::observe::region(ui, "chrome.project.logo", logo);
+        }
         ui.painter()
             .rect_filled(logo, 5., color(self.palette.accent));
         glyph(
