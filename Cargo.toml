@@ -41,9 +41,13 @@ libc = "=0.2.192"
 rustix-openpty = "=0.2.0"
 signal-hook = "=0.4.3"
 
-# Только событийные нативные backend inotify и ReadDirectoryChangesExW.
+# Событийные нативные backend inotify и ReadDirectoryChangesExW.
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 notify = { version = "=9.0.1", default-features = false }
+
+# FSEvents только для macOS, без подключения macOS backend в Linux/Windows.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "=9.0.1", default-features = false, features = ["macos_fsevent"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "=0.8.9"

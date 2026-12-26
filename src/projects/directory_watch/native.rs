@@ -1,6 +1,8 @@
 //! Одна логическая подписка, ограниченное накопление сигналов и единый worker.
 #[cfg(target_os = "linux")]
 use super::linux::Watches;
+#[cfg(target_os = "macos")]
+use super::macos::Watches;
 #[cfg(windows)]
 use super::windows::Watches;
 use super::{
@@ -377,7 +379,7 @@ fn run(
                         })
                     });
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 batch.rearm = true;
             }

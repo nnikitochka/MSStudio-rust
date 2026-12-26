@@ -19,7 +19,7 @@ use std::{
 pub(super) const NAMES: EventKindMask = EventKindMask::CREATE
     .union(EventKindMask::REMOVE)
     .union(EventKindMask::MODIFY_NAME);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) const CONTENT: EventKindMask = NAMES
     .union(EventKindMask::MODIFY_META)
     .union(EventKindMask::ACCESS_CLOSE)
@@ -44,7 +44,7 @@ pub(super) enum Role {
     RootContent,
     #[cfg(target_os = "linux")]
     PluginContent,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     BuildTree,
 }
 
@@ -102,11 +102,11 @@ fn hint(dirty: bool, rearm: bool, artifacts: bool) -> Hint {
 }
 impl Role {
     fn recursive(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             matches!(self, Self::BuildTree)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             false
         }
@@ -116,6 +116,13 @@ impl Role {
         let Some(Component::Normal(first)) = parts.next() else {
             if !relative.as_os_str().is_empty() {
                 return Hint::FULL;
+            }
+            // FSEvents can report coalesced metadata on the watched directory.
+            // Its explicit RootChanged and rescan flags are handled separately.
+            // Ordinary metadata may refresh a snapshot, but not rebuild a stream.
+            #[cfg(target_os = "macos")]
+            if modified(kind) && matches!(self, Self::BuildTree | Self::LogsRoot | Self::Logs) {
+                return hint(true, false, false);
             }
             // Self removal/move/attrs can invalidate the registered path.
             if !namespace(kind) && !modified(kind) {
@@ -136,11 +143,20 @@ impl Role {
         let named = |n: &str| same_name(first, OsStr::new(n));
         match self {
             Self::Ancestor(expected) => {
+                #[cfg(not(target_os = "macos"))]
                 let found = same_name(expected, first) && (names || writes);
+                // On macOS this ancestor is monitored only while the intended
+                // path is inaccessible. Namespace changes on a case/normalization
+                // alias can restore it, so do not insist on exact name spelling.
+                #[cfg(target_os = "macos")]
+                let found = names || (writes && first.eq_ignore_ascii_case(expected));
                 hint(found, found, found)
             }
             Self::LogsRoot => {
+                #[cfg(not(target_os = "macos"))]
                 let found = named("logs") && (names || writes);
+                #[cfg(target_os = "macos")]
+                let found = first.eq_ignore_ascii_case("logs") && (names || writes);
                 hint(found, found, found)
             }
             Self::Logs => hint(
@@ -172,12 +188,17 @@ impl Role {
             }
             #[cfg(target_os = "linux")]
             Self::Nested => hint(names, names && folder_or_unknown(kind), false),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::BuildTree => {
                 if named(BUILD_CACHE_DIR) {
                     return Hint::default();
                 }
+                #[cfg(windows)]
                 let plugins = named("plugins");
+                // Conservative on a case-sensitive APFS volume too: a
+                // differently cased directory can at most trigger a refresh.
+                #[cfg(target_os = "macos")]
+                let plugins = first.eq_ignore_ascii_case("plugins");
                 let artifacts = match second {
                     None => {
                         (plugins && names)
@@ -259,6 +280,10 @@ impl Registry {
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both))
             ) && event.paths.len() != 2
         {
+            return full();
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(event.info(), Some("root changed" | "mount")) {
             return full();
         }
         let mut result = Hint::default();
@@ -447,6 +472,45 @@ mod tests {
         );
         assert_eq!(
             Role::LogsRoot.classify(Path::new("logs"), EventKind::Modify(ModifyKind::Any)),
+            Hint::FULL
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fsevents_namespace_and_content_are_distinct() {
+        let role = Role::BuildTree;
+        let write = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        assert_eq!(
+            role.classify(Path::new("world/region/r.mca"), write),
+            Hint::default()
+        );
+        assert_eq!(
+            role.classify(Path::new("Plugins/a.jar.disabled"), write),
+            hint(true, false, true)
+        );
+        assert_eq!(
+            role.classify(
+                Path::new(".msstudio/artifacts.json"),
+                EventKind::Create(CreateKind::File)
+            ),
+            Hint::default()
+        );
+        assert_eq!(
+            role.classify(
+                Path::new("world/directory"),
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            ),
+            hint(true, false, false)
+        );
+        let registry = Registry::default();
+        assert_eq!(
+            registry
+                .classify(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                        .set_info("root changed")
+                        .add_path(PathBuf::from("/old/root"))
+                )
+                .0,
             Hint::FULL
         );
     }

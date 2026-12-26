@@ -2,7 +2,7 @@
 //! Нет read/fs-операций в egui и нет фонового таймера в простое.
 use super::{ProjectId, RootBinding};
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod timing;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,21 +27,23 @@ pub struct WatchEvent {
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod source;
 #[cfg(windows)]
 mod windows;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use native::DirectoryWatcher;
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub struct DirectoryWatcher;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl DirectoryWatcher {
     pub fn new(
         _directory: WatchDirectory,

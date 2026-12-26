@@ -115,6 +115,8 @@ fn create_rotate_delete_and_missing_dir_rearm() {
 fn transient_failure_recovers_and_scope_switch_discards_old_notifications() {
     #[cfg(target_os = "linux")]
     use super::linux::Watches;
+    #[cfg(target_os = "macos")]
+    use super::macos::Watches;
     #[cfg(windows)]
     use super::windows::Watches;
     use std::sync::{
@@ -181,6 +183,8 @@ fn transient_failure_recovers_and_scope_switch_discards_old_notifications() {
 fn persistent_async_failure_has_finite_recovery_budget() {
     #[cfg(target_os = "linux")]
     use super::linux::Watches;
+    #[cfg(target_os = "macos")]
+    use super::macos::Watches;
     use super::native::{Hint, Signal};
     #[cfg(windows)]
     use super::windows::Watches;
