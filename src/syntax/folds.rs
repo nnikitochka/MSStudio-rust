@@ -126,6 +126,9 @@ impl Collector {
                     ),
                     _ => return,
                 };
+                if multiline(node) {
+                    self.builder.push_sticky(node.byte_range());
+                }
                 self.builder.push(
                     node.byte_range(),
                     kind,
@@ -135,6 +138,15 @@ impl Collector {
                         prefix: Some(prefix),
                     },
                 );
+            }
+            "flow_node"
+                if multiline(node)
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "flow_sequence")
+                    && compound(node).is_some() =>
+            {
+                self.builder.push_sticky(node.byte_range());
             }
             "block_scalar" | "plain_scalar" | "single_quote_scalar" | "double_quote_scalar"
                 if multiline(node) =>
@@ -178,6 +190,13 @@ impl Collector {
             ),
             _ => return,
         };
+        if let Some(parent) = node.parent() {
+            match parent.kind() {
+                "pair" => self.builder.push_sticky(parent.byte_range()),
+                "array" => self.builder.push_sticky(node.byte_range()),
+                _ => {} // Корневой объект/массив не является заголовком группы.
+            }
+        }
         self.builder.push(
             node.byte_range(),
             kind,
@@ -191,17 +210,25 @@ impl Collector {
 
     fn toml(&mut self, source: &str, node: Node<'_>) {
         match node.kind() {
-            "array" if children(node, |child| child.kind() != "comment") > 0 => self.builder.push(
-                node.byte_range(),
-                FoldKind::Array,
-                FoldLabel::Fixed("[...]"),
-            ),
-            "inline_table" if children(node, |child| child.kind() == "pair") > 0 => {
-                self.builder.push(
-                    node.byte_range(),
-                    FoldKind::Object,
-                    FoldLabel::Fixed("{...}"),
-                )
+            "array" | "inline_table" => {
+                let (kind, label) = if node.kind() == "array" {
+                    (FoldKind::Array, "[...]")
+                } else {
+                    (FoldKind::Object, "{...}")
+                };
+                if children(node, |child| child.kind() != "comment") > 0 {
+                    self.builder
+                        .push(node.byte_range(), kind, FoldLabel::Fixed(label));
+                    if multiline(node)
+                        && let Some(parent) = node.parent()
+                    {
+                        match parent.kind() {
+                            "pair" => self.builder.push_sticky(parent.byte_range()),
+                            "array" => self.builder.push_sticky(node.byte_range()),
+                            _ => {}
+                        }
+                    }
+                }
             }
             "table" | "table_array_element" => {
                 let end_marker = if node.kind() == "table" { "]" } else { "]]" };
@@ -219,6 +246,7 @@ impl Collector {
                     && let Some(body) = source.get(start..end)
                 {
                     let end = start + body.trim_end_matches(['\r', '\n', ' ', '\t']).len();
+                    self.builder.push_sticky(node.start_byte()..end);
                     self.builder
                         .push(start..end, FoldKind::Table, FoldLabel::Fixed("{...}"));
                 }

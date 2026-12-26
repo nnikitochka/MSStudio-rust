@@ -805,7 +805,8 @@ impl Documents {
             editor.pairs.clear();
             editor.expansion = None;
             editor.preferred_column = None;
-            if editor.buffer.selections().primary().head != byte {
+            let primary = editor.buffer.selections().primary();
+            if primary.head != byte || primary.anchor != byte {
                 let _ = editor.select(byte, false);
             }
             return editor.folding.reveal_offsets(editor.buffer.view(), [byte]);

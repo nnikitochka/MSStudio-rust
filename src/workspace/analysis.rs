@@ -55,6 +55,17 @@ pub(crate) enum SyntaxAnalysis {
 }
 
 impl SyntaxAnalysis {
+    pub(crate) fn sticky_scopes(&self) -> &msstudio::folding::StickyIndex {
+        match self {
+            Self::Yaml(a) => a.sticky_scopes(),
+            Self::Toml(a) => a.sticky_scopes(),
+            Self::Properties(a) => a.sticky_scopes(),
+            Self::Json(a) => a.sticky_scopes(),
+            Self::Hocon(a) => a.sticky_scopes(),
+            Self::Script(_, a) => a.sticky_scopes(),
+        }
+    }
+
     pub(super) fn folds(&self) -> &msstudio::folding::FoldIndex {
         match self {
             Self::Yaml(a) => a.folds(),

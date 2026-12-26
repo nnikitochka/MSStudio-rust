@@ -44,6 +44,7 @@ impl Action {
                 | Self::ResizePanel(_, _)
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
+                | Self::NavigateStickyScope(..)
                 | Self::NavigateDiagnostic(_, _)
                 | Self::NavigateDiagnosticAt(_, _, _, _)
                 | Self::SetTreeScroll(_, _, _)

@@ -54,6 +54,16 @@ impl<H, D> Analysis<H, D> {
         self.structure.folds()
     }
 
+    /// Визуальные markers заголовков, включая перенос на ожидающую ревизию.
+    /// В отличие от fold regions, временные markers не доказывают структуру.
+    pub fn sticky_scopes(&self) -> &crate::folding::StickyIndex {
+        if self.structure.folds().sticky().scopes().is_empty() {
+            &self.visual_evidence.sticky
+        } else {
+            self.structure.folds().sticky()
+        }
+    }
+
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)

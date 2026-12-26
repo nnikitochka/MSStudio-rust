@@ -168,6 +168,7 @@ pub(in crate::ui) fn loses_input_owner(
         Action::OpenFile(other) => other != file,
         Action::CloseFile(closed)
         | Action::SetCaret(closed, ..)
+        | Action::NavigateStickyScope(closed, ..)
         | Action::ToggleFold(closed, ..)
         | Action::ExpandFold(closed, ..)
         | Action::ChooseNbtType(closed, ..) => closed == file,
@@ -456,6 +457,7 @@ pub(super) struct Surface<'a> {
     enabled: bool,
     focused: bool,
     viewport_rect: Rect,
+    sticky_bottom: Option<f32>,
     previous_owner: bool,
     prepaint_activity: bool,
     revision_changed: bool,
@@ -823,6 +825,7 @@ impl<'a> Surface<'a> {
             enabled,
             focused,
             viewport_rect,
+            sticky_bottom: None,
             previous_owner,
             prepaint_activity: prepaint.is_some_and(|(_, _, activity)| activity),
             revision_changed,
@@ -1102,6 +1105,23 @@ impl<'a> Surface<'a> {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    /// Закреплённые заголовки — отдельная навигационная поверхность.
+    /// Новое нажатие не может попасть в скрытую строку; уже начатое
+    /// выделение продолжает работать от первой незакрытой строки.
+    pub(super) fn sticky_occlusion(&mut self, covered: Rect) {
+        self.sticky_bottom = Some(covered.bottom());
+        for hit in &mut self.pointer {
+            if covered.contains(hit.pos) {
+                if hit.kind == PointerKind::Press {
+                    hit.task = true;
+                    hit.target = None;
+                } else {
+                    hit.target_pos.y = hit.target_pos.y.max(covered.bottom() + 0.01);
                 }
             }
         }
@@ -1398,7 +1418,8 @@ impl<'a> Surface<'a> {
         }
         text_cursor(
             ui,
-            rect,
+            self.sticky_bottom
+                .map_or(rect, |y| rect.with_min_y(rect.top().max(y))),
             maximum,
             vertical_start,
             self.enabled && self.active.editable && !self.hover_selected,
@@ -1563,6 +1584,10 @@ impl<'a> Surface<'a> {
         if !self.enabled || ui.input(|input| !input.pointer.primary_down()) {
             self.state.task_press = None;
         }
+        let paint_viewport = self.sticky_bottom.map_or(self.viewport_rect, |y| {
+            self.viewport_rect
+                .with_min_y(self.viewport_rect.top().max(y))
+        });
         let mut focused = self.focused;
         let mut interrupt_ime = self.interrupt_previous;
         let mut commands = Vec::new();
@@ -1623,7 +1648,7 @@ impl<'a> Surface<'a> {
             commands.push(primary);
         } else if let Some(drag) = drag {
             self.state.vertical_goal = None;
-            drag.paint(ui, self.viewport_rect, color(palette.caret));
+            drag.paint(ui, paint_viewport, color(palette.caret));
             self.state.skip_reveal = true;
             if drag.interrupt_ime {
                 self.state.invalid_ime_commit = true;
@@ -2109,7 +2134,7 @@ impl<'a> Surface<'a> {
                             self.state.owner,
                             self.state.caret,
                             (rect, left),
-                            self.viewport_rect,
+                            paint_viewport,
                             composition_activity
                                 || interrupt_ime
                                 || !self.previous_owner
@@ -2129,7 +2154,7 @@ impl<'a> Surface<'a> {
                                 selection: model.primary,
                                 row: self.composition_row,
                                 caret: rect,
-                                clip: self.viewport_rect,
+                                clip: paint_viewport,
                                 owner: self.state.owner,
                                 restart: composition_activity,
                             },
