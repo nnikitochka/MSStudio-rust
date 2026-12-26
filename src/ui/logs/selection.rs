@@ -29,6 +29,20 @@ pub(in crate::ui) fn clear(context: &egui::Context) {
     context.data_mut(|data| data.remove::<Selection>(state_id()));
 }
 
+/// Cancel an ongoing pointer selection without discarding its canonical
+/// range. A scrollbar owns scrolling, never the text selection lead.
+pub(in crate::ui) fn stop_drag(context: &egui::Context, widget: Id) {
+    context.data_mut(|data| {
+        if let Some(mut state) = data.get_temp::<Selection>(state_id())
+            && state.owner.widget == widget
+            && state.drag.is_some()
+        {
+            state.cancel_drag(true);
+            data.insert_temp(state_id(), state);
+        }
+    });
+}
+
 #[derive(Clone)]
 struct Owner {
     widget: Id,
@@ -886,6 +900,45 @@ mod tests {
         let owner = Owner::new(&page(&old));
         assert!(owner.matches(&page(&old)));
         assert!(!owner.matches(&page(&new)));
+    }
+
+    #[test]
+    fn scrollbar_stops_only_its_own_drag_and_preserves_canonical_range() {
+        let ctx = egui::Context::default();
+        let visible: Arc<str> = Arc::from("aβc\nd");
+        let page = ReadOnlyPage {
+            widget: Id::unique("economic-scrollbar-owner"),
+            offset: 100,
+            visible: &visible,
+            styles: None,
+            editor_active: true,
+            busy: false,
+            seed: None,
+            generation: Some(5),
+        };
+        let mut state = Selection::new(&page, 1);
+        let range = CCursorRange::two(CCursor::new(1), CCursor::new(3));
+        state.cursor.set_char_range(Some(range));
+        state.remember(&page);
+        let mut timer = Timer::default();
+        timer.update(10, -10, 0.);
+        state.drag = Some(Drag {
+            lead: range.primary,
+            clip: Rect::NOTHING,
+            galley: Weak::new(),
+            pointer: Pos2::ZERO,
+            moved: true,
+            timer,
+        });
+        ctx.data_mut(|d| d.insert_temp(state_id(), state));
+        stop_drag(&ctx, Id::unique("different-owner"));
+        assert!(ctx.data(|d| d.get_temp::<Selection>(state_id()).unwrap().drag.is_some()));
+        stop_drag(&ctx, page.widget);
+        let state = ctx.data(|d| d.get_temp::<Selection>(state_id()).unwrap());
+        assert!(state.drag.is_none());
+        assert_eq!(state.cursor.char_range(), Some(range));
+        assert_eq!(state.settled, Some(range));
+        assert_eq!(state.canonical.unwrap().1.range(), 101..104);
     }
 
     #[test]

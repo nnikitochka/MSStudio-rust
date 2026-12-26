@@ -205,7 +205,6 @@ struct Nav {
     offset: Vec2,
     anchor: u64,
     intra: f32,
-    anchor_x: f32,
     pending: f32,
     direction: i32,
     seek: Option<u64>,
@@ -228,7 +227,6 @@ impl Nav {
             offset: Vec2::ZERO,
             anchor: page.anchor,
             intra: 0.,
-            anchor_x: 0.,
             pending: 0.,
             direction: 1,
             seek: None,
@@ -261,31 +259,10 @@ impl Nav {
             if self.seek.is_none() {
                 self.pending = 0.;
             }
-            self.offset.y = if self.anchor == page.total {
-                maximum.y
-            } else {
-                cache.y_for(self.anchor, 0.) + f32::from(margin.top)
-            };
-            if self.anchor == 0 {
-                self.offset.y = 0.;
-            }
-            self.offset.x = if self.anchor == page.total {
-                0.
-            } else {
-                cache
-                    .galley
-                    .pos_from_cursor(cache.cursor(self.anchor))
-                    .left()
-                    .max(0.)
-            };
+            self.seek_y(page, cache, margin, maximum, self.anchor);
             self.seek = None;
         } else {
             self.offset.y = cache.y_for(self.anchor, self.intra) + f32::from(margin.top);
-            self.offset.x += cache
-                .galley
-                .pos_from_cursor(cache.cursor(self.anchor))
-                .left()
-                - self.anchor_x;
         }
         if self.start != page.offset || self.end != page.end {
             self.sent = None;
@@ -296,6 +273,26 @@ impl Nav {
         self.seen = Some(Arc::downgrade(&page.text));
         self.offset = self.offset.clamp(Vec2::ZERO, maximum);
     }
+    /// Global seek is a vertical scroll, not a cursor reveal. An absolute
+    /// byte can point inside a wide physical line; its column must not move X.
+    fn seek_y(
+        &mut self,
+        page: &LargeTextPage,
+        cache: &Cache,
+        margin: Margin,
+        maximum: Vec2,
+        byte: u64,
+    ) {
+        self.offset.y = if byte == page.total {
+            maximum.y
+        } else if byte == 0 {
+            0.
+        } else {
+            (cache.y_for(byte, 0.) + f32::from(margin.top)).clamp(0., maximum.y)
+        };
+        self.offset.x = self.offset.x.clamp(0., maximum.x);
+    }
+
     fn scroll_y(&mut self, delta: f32, limits: (f32, f32), max: f32, page: &LargeTextPage) {
         if !delta.is_finite() {
             return;
@@ -480,7 +477,7 @@ fn queue_seek(
     if nav.seek == Some(byte) {
         return;
     }
-    selection::clear(ctx);
+    selection::stop_drag(ctx, view.owner);
     ctx.memory_mut(|m| m.request_focus(view.owner));
     if !view.active {
         actions.push(Action::FocusEditor);
@@ -490,22 +487,7 @@ fn queue_seek(
     if !model.loading
         && ((page.offset..page.end).contains(&byte) || byte == page.total && page.end == page.total)
     {
-        nav.offset.y = if byte == page.total {
-            max.y
-        } else if byte == 0 {
-            0.
-        } else {
-            (cache.y_for(byte, 0.) + f32::from(margin.top)).clamp(0., max.y)
-        };
-        nav.offset.x = if byte == page.total {
-            0.
-        } else {
-            cache
-                .galley
-                .pos_from_cursor(cache.cursor(byte))
-                .left()
-                .clamp(0., max.x)
-        };
+        nav.seek_y(page, cache, margin, max, byte);
         nav.seek = None;
     } else {
         nav.seek = Some(byte);
@@ -712,6 +694,10 @@ pub(super) fn show(
             })
         });
         if let Some(byte) = seek {
+            // Explicit keyboard navigation to document endpoints (unlike a
+            // vertical scrollbar gesture) intentionally returns to column 0.
+            nav.offset.x = 0.;
+            selection::clear(ui.ctx());
             queue_seek(
                 &mut nav,
                 view,
@@ -795,6 +781,7 @@ pub(super) fn show(
             palette,
         ) && enabled
         {
+            selection::stop_drag(ui.ctx(), widget);
             nav.offset.x = (f * f64::from(max.x)) as f32;
         }
     }
@@ -851,11 +838,6 @@ pub(super) fn show(
     let (anchor, intra) = cache.at(nav.offset.y - f32::from(margin.top));
     nav.anchor = anchor;
     nav.intra = intra;
-    nav.anchor_x = cache
-        .galley
-        .rows
-        .get(cache.row(nav.offset.y - f32::from(margin.top)))
-        .map_or(0., |r| r.pos.x);
     let visible = cache.interval(nav.offset.y - f32::from(margin.top), viewport.height());
     let (selected, drag_direction) = selection::continuous_selection(ui.ctx(), &readonly);
     let direction = if nav.pending != 0. {
@@ -1003,6 +985,110 @@ mod tests {
             seek: false,
         }
     }
+    #[test]
+    fn vertical_seek_keeps_horizontal_offset_inside_and_between_windows() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = ("prefix ".to_owned() + &"x".repeat(180) + "\n").repeat(12);
+            let owner = Id::unique("axis-independent");
+            let first = page(0, &text, 50_000);
+            let palette = &crate::theme::ISLAND_DARK;
+            let make_cache =
+                |p: &LargeTextPage| Cache::build(ui, owner, 1, p, vec2(600., 100.), None, palette);
+            let margin = Margin::ZERO;
+            let max = vec2(500., 120.);
+            let mut nav = Nav::new(owner, 1, &first);
+            let cache = make_cache(&first);
+            nav.replace(&first, &cache, margin, max);
+            // Real same-window vertical thumb seek into the middle of a
+            // wide row, not a cursor reveal or horizontal scroll.
+            let model = EditorLargeText {
+                id: crate::workspace::FileId::Commands,
+                stream_generation: 1,
+                size: first.total,
+                page: None,
+                loading: false,
+                error: None,
+                full_error: None,
+            };
+            let mut actions = Vec::new();
+            let view = View {
+                owner,
+                model: &model,
+                page: &first,
+                active: true,
+            };
+            let byte = text.find('\n').unwrap() as u64 + 81;
+            assert!(cache.galley.pos_from_cursor(cache.cursor(byte)).left() > 0.);
+            nav.offset.x = 0.;
+            queue_seek(
+                &mut nav,
+                view,
+                byte,
+                &cache,
+                (margin, max),
+                &ctx,
+                &mut actions,
+            );
+            assert_eq!(nav.offset.x, 0.);
+            assert!(nav.offset.y > 0.);
+            assert!(actions.is_empty());
+            nav.offset.x = 137.;
+            queue_seek(
+                &mut nav,
+                view,
+                byte + 15,
+                &cache,
+                (margin, max),
+                &ctx,
+                &mut actions,
+            );
+            assert_eq!(nav.offset.x, 137.);
+            // Actual asynchronous global seek and publication after I/O.
+            queue_seek(
+                &mut nav,
+                view,
+                10_083,
+                &cache,
+                (margin, max),
+                &ctx,
+                &mut actions,
+            );
+            assert!(matches!(
+                actions.as_slice(),
+                [Action::PageLargeFile(
+                    _,
+                    LargePageAction::Seek {
+                        byte: 10_083,
+                        passive: false,
+                        ..
+                    }
+                )]
+            ));
+            let mut second = page(10_000, &text, first.total);
+            second.anchor = 10_083;
+            second.seek = true;
+            nav.replace(&second, &make_cache(&second), margin, max);
+            assert_eq!(nav.offset.x, 137.);
+            assert_eq!(nav.seek, None);
+            // A passive contiguous replacement also preserves the column.
+            nav.anchor = second.offset + 188;
+            nav.intra = 5.;
+            let third = page(10_000 + 188, &text, first.total);
+            nav.replace(&third, &make_cache(&third), margin, max);
+            assert_eq!(nav.offset.x, 137.);
+            // End seeks keep X except when actual horizontal extent shrinks.
+            let mut last = page(first.total - text.len() as u64, &text, first.total);
+            last.seek = true;
+            last.anchor = first.total;
+            nav.replace(&last, &make_cache(&last), margin, max);
+            assert_eq!(nav.offset, vec2(137., 120.));
+            nav.seek_y(&last, &make_cache(&last), margin, vec2(50., 120.), 0);
+            assert_eq!(nav.offset, vec2(50., 0.));
+        })
+        .drop_without_applying_deltas();
+    }
+
     #[test]
     fn wheel_residual_and_protected_reversal_are_preserved() {
         let p = page(100, "a\nb\nc\n", 1000);
