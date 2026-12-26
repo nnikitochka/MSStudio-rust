@@ -4,6 +4,8 @@
 mod build_live;
 pub(crate) mod diagnostic;
 mod editing;
+#[cfg(test)]
+mod folding_tests;
 mod logs;
 mod panels;
 mod plugins;
