@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -304,16 +307,41 @@ impl ProjectRepository {
         scope: &super::WatchScope,
         check_artifacts: bool,
     ) -> Result<super::BuildSnapshot, ProjectError> {
+        self.inspect_build_cancellable(scope, true, check_artifacts, &AtomicBool::new(false))
+    }
+
+    /// Одна сборка за операцию: начальная проверка JAR может идти отдельно
+    /// от уже построенного дерева. Блокировку каталога освобождаем между
+    /// сборками, отмена хеширования не публикует промежуточный кэш.
+    pub fn inspect_build_cancellable(
+        &self,
+        scope: &super::WatchScope,
+        scan_tree: bool,
+        check_artifacts: bool,
+        cancel: &AtomicBool,
+    ) -> Result<super::BuildSnapshot, ProjectError> {
+        let cancelled = || ProjectError::Io(io::ErrorKind::Interrupted);
         self.with_project(&scope.project, |project| {
             project.check_binding(&scope.binding)?;
-            let tree =
-                crate::project_files::ProjectTree::scan_registered_root(scope.binding.path());
-            let artifacts = (check_artifacts && tree.is_ok())
-                .then(|| server_artifacts::refresh(scope.binding.path()));
-            Ok(super::BuildSnapshot {
-                tree: tree.map_err(ProjectError::from),
-                artifacts,
-            })
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let tree = scan_tree.then(|| {
+                crate::project_files::ProjectTree::scan_registered_root(scope.binding.path())
+                    .map_err(ProjectError::from)
+            });
+            let artifacts = if check_artifacts && tree.as_ref().is_none_or(Result::is_ok) {
+                Some(
+                    server_artifacts::refresh_cancellable(scope.binding.path(), cancel)
+                        .ok_or_else(cancelled)?,
+                )
+            } else {
+                None
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            Ok(super::BuildSnapshot { tree, artifacts })
         })
     }
 

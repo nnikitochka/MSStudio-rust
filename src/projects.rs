@@ -214,7 +214,7 @@ impl ServerRoot {
 }
 
 pub struct BuildSnapshot {
-    pub tree: Result<ProjectTree, ProjectError>,
+    pub tree: Option<Result<ProjectTree, ProjectError>>,
     pub artifacts: Option<BuildArtifacts>,
 }
 
@@ -237,6 +237,13 @@ impl Project {
 
     pub fn roots(&self) -> &[ServerRoot] {
         &self.roots
+    }
+
+    /// Начальное открытие не выдаёт старые данные каталога за проверку JAR.
+    pub fn clear_legacy_core(&mut self) {
+        for root in &mut self.roots {
+            root.legacy_core = None;
+        }
     }
 
     /// Сохраняет уже проверенные снимки неизменившихся привязок.

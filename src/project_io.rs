@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
+        atomic::Ordering,
         mpsc::{self, Receiver, TryRecvError},
     },
 };
@@ -119,6 +120,26 @@ impl ProjectIo {
     }
 
     pub(crate) fn submit(&mut self, context: &Context, operation: ProjectOperation) {
+        // Приоритет явной операции, изменяющей каталог/файлы. Одна
+        // отложенная проверка JAR не удерживает общую блокировку до
+        // конца большого архива, если пользователь уже выбрал действие.
+        if matches!(
+            &operation,
+            ProjectOperation::Open { .. }
+                | ProjectOperation::Create(_)
+                | ProjectOperation::AddRoot { .. }
+                | ProjectOperation::MaintainRoot { .. }
+                | ProjectOperation::CommitName(_)
+                | ProjectOperation::UndoFile(_)
+                | ProjectOperation::PasteFile { .. }
+                | ProjectOperation::MoveFile { .. }
+                | ProjectOperation::MoveToTrash { .. }
+                | ProjectOperation::Import { .. }
+                | ProjectOperation::SaveRunSettings { .. }
+        ) && let Some((request, _)) = &self.build_pending
+        {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
         if self.saving() {
             debug_assert!(self.queued.is_none());
             self.queued = Some(operation);
@@ -217,13 +238,17 @@ impl ProjectIo {
         let projects = self.repository.clone();
         let scope = request.scope.clone();
         let artifacts = request.artifacts;
+        let scan_tree = request.scan_tree;
+        let cancel = request.cancel.clone();
         self.build_pending = Some((request, receiver));
         let wake = context.clone();
         if std::thread::Builder::new()
             .name("msstudio-build-io".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
-                    projects.and_then(|projects| projects.inspect_build(&scope, artifacts))
+                    projects.and_then(|projects| {
+                        projects.inspect_build_cancellable(&scope, scan_tree, artifacts, &cancel)
+                    })
                 })
                 .unwrap_or(Err(ProjectError::InvalidMetadata));
                 if sender.send(result).is_ok() {
@@ -233,6 +258,14 @@ impl ProjectIo {
             .is_err()
         {
             context.request_repaint();
+        }
+    }
+
+    pub(crate) fn cancel_stale_build(&self, current: impl FnOnce(&BuildRequest) -> bool) {
+        if let Some((request, _)) = &self.build_pending
+            && !current(request)
+        {
+            request.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -553,7 +586,8 @@ fn execute(
         ProjectOperation::Open { id, restore } => {
             ProjectCompletion::Opened(repository.and_then(|repo| {
                 repo.with_project(&id, |current| {
-                    let project = repo.refresh_server_artifacts(current.clone(), None);
+                    let mut project = current.clone();
+                    project.clear_legacy_core();
                     let mut workspace = scan_project(&project);
                     if let Some(state) = restore {
                         workspace.restore_incomplete =
@@ -1120,6 +1154,7 @@ mod tests {
 
     fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
         if let Effect::Project(operation) = effect {
+            let opening = matches!(operation, ProjectOperation::Open { .. });
             let effect = state.complete_project(execute(
                 Ok(repo.clone()),
                 Ok(RecoveryRepository::new(
@@ -1131,6 +1166,20 @@ mod tests {
                 operation,
             ));
             complete(state, repo, effect);
+            if opening {
+                // Большинство прежних сценариев проверяют уже готовую
+                // сцену. Начальную очередь выполняем детерминированно,
+                // без зависимости теста от событий нативного watcher.
+                while let Some(request) = state.take_build_request() {
+                    let result = repo.inspect_build_cancellable(
+                        &request.scope,
+                        request.scan_tree,
+                        request.artifacts,
+                        &request.cancel,
+                    );
+                    state.complete_build(request, result);
+                }
+            }
         }
         while let Some(request) = state.take_large_read_request() {
             let result = read_large_window(Ok(repo.clone()), &request);
@@ -1146,6 +1195,134 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[test]
+    fn open_publishes_tree_before_artifacts_and_prioritizes_selected_binding() {
+        use crate::localization::Key;
+
+        let area = Sandbox::new();
+        let a = area.0.join("a");
+        let b = area.0.join("b");
+        fs::create_dir_all(a.join("plugins/Config")).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("config.yml"), "test: yes\n").unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let first = repo.add_root(&id, "a", &a).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "b", &b).unwrap().roots()[1].id();
+        let open = |state: &mut Presentation| {
+            action(state, &repo, Action::ManageProjects);
+            let Effect::Project(operation @ ProjectOperation::Open { .. }) =
+                state.dispatch_project(ProjectAction::Open(id))
+            else {
+                panic!("expected opening request");
+            };
+            execute(
+                Ok(repo.clone()),
+                Ok(RecoveryRepository::new(area.0.join("recovery"))),
+                Ok(TrashRepository::home_only(
+                    repo.storage_path().to_path_buf(),
+                )),
+                operation,
+            )
+        };
+        let mut state = Presentation::new(Localization::russian());
+        let completion = open(&mut state);
+        let ProjectCompletion::Opened(Ok((project, workspace))) = &completion else {
+            panic!("open failed");
+        };
+        assert!(
+            project
+                .roots()
+                .iter()
+                .all(|root| root.artifacts().is_none())
+        );
+        assert_eq!(workspace.file_ids().len(), 1);
+        assert!(!a.join(".msstudio").exists());
+        state.complete_project(completion);
+        let run = state.model().toolbar.server_run.unwrap();
+        assert!(matches!(run.core, Err(Key::ToolbarRunInspecting)));
+        assert!(!run.settings_available);
+        state.dispatch(Action::ActivatePanel(crate::presentation::PanelId::Plugins));
+        let waiting = state.model().plugins.unwrap();
+        assert!(matches!(waiting.notice, Some(Key::PluginsInspecting)));
+        assert!(waiting.rows.is_empty());
+
+        // Watcher initial arm is the first computation for active root.
+        let (_, watched) = state.sync_build_watch().unwrap();
+        assert_eq!(watched.binding.id(), first);
+        assert!(state.take_build_request().is_none());
+        state.build_watch_event(WatchEvent {
+            scope: watched,
+            available: true,
+            artifacts: true,
+        });
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), first);
+        assert!(request.scan_tree && request.artifacts);
+        let result = repo.inspect_build_cancellable(
+            &request.scope,
+            request.scan_tree,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(state.complete_build(request, result));
+        let next = state.take_build_request().unwrap();
+        assert_eq!(next.scope.binding.id(), second);
+        assert!(!next.scan_tree);
+        let result = repo.inspect_build_cancellable(
+            &next.scope,
+            next.scan_tree,
+            next.artifacts,
+            &next.cancel,
+        );
+        assert!(state.complete_build(next, result));
+        assert!(state.take_build_request().is_none());
+
+        // Reopening, no panels visible: finite initial queue still works,
+        // and a different selected binding preempts an old in-flight job.
+        let completion = open(&mut state);
+        state.complete_project(completion);
+        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Plugins));
+        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
+        assert!(state.sync_build_watch().is_none());
+        let old = state.take_build_request().unwrap();
+        assert_eq!(old.scope.binding.id(), first);
+        action(&mut state, &repo, Action::SelectRoot(second));
+        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
+        assert!(state.sync_build_watch().is_none());
+        assert!(!state.build_request_current(&old));
+        let old_result = repo.inspect_build_cancellable(&old.scope, false, true, &old.cancel);
+        assert!(!state.complete_build(old, old_result));
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), second);
+        assert!(!request.scan_tree);
+        request.cancel.store(true, Ordering::Relaxed);
+        let cancelled =
+            repo.inspect_build_cancellable(&request.scope, false, true, &request.cancel);
+        assert!(!state.complete_build(request, cancelled));
+        let retry = state.take_build_request().unwrap();
+        assert_eq!(retry.scope.binding.id(), second);
+        // Показ/скрытие панели не должно стирать известие об изменении
+        // JAR так, чтобы запоздавший снимок снова считался актуальным.
+        state.dispatch(Action::ActivatePanel(crate::presentation::PanelId::Project));
+        let (_, watched) = state.sync_build_watch().unwrap();
+        state.build_watch_event(WatchEvent {
+            scope: watched,
+            available: true,
+            artifacts: true,
+        });
+        state.dispatch(Action::HidePanel(crate::presentation::PanelId::Project));
+        assert!(state.sync_build_watch().is_none());
+        let stale = repo.inspect_build_cancellable(&retry.scope, false, true, &retry.cancel);
+        assert!(!state.complete_build(retry, stale));
+        let retry = state.take_build_request().unwrap();
+        let old_epoch_result =
+            repo.inspect_build_cancellable(&retry.scope, false, true, &retry.cancel);
+        let completion = open(&mut state);
+        state.complete_project(completion);
+        assert!(!state.complete_build(retry, old_epoch_result));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1745,7 +1922,7 @@ mod tests {
         drop(zip.finish().unwrap());
 
         let op = ProjectOperation::Open { id, restore: None };
-        let ProjectCompletion::Opened(Ok((project, _))) = execute(
+        let ProjectCompletion::Opened(Ok((mut project, _))) = execute(
             Ok(repo.clone()),
             recovery.clone(),
             Ok(TrashRepository::home_only(
@@ -1755,6 +1932,22 @@ mod tests {
         ) else {
             panic!("expected successful open");
         };
+        assert!(project.roots()[0].artifacts().is_none());
+        assert!(!root.join(".msstudio/artifacts.json").exists());
+        let scope = WatchScope {
+            project: id,
+            binding: project.roots()[0].binding(),
+        };
+        let result = repo
+            .inspect_build_cancellable(
+                &scope,
+                false,
+                true,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(result.tree.is_none());
+        project.update_artifacts(&scope.binding, result.artifacts.unwrap());
         assert!(
             matches!(project.roots()[0].core(), Some(CoreDetection::Detected { core })
             if core.kind == ServerCoreKind::Vanilla)
@@ -2349,7 +2542,7 @@ mod tests {
         assert!(state.complete_build(
             next,
             Ok(BuildSnapshot {
-                tree: Err(ProjectError::Io(std::io::ErrorKind::PermissionDenied)),
+                tree: Some(Err(ProjectError::Io(std::io::ErrorKind::PermissionDenied))),
                 artifacts: None,
             })
         ));

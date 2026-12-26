@@ -131,7 +131,7 @@ impl Presentation {
             return Effect::None;
         };
         let binding = server.binding();
-        if self.workspace.root_binding(root) != Some(&binding) {
+        if server.artifacts().is_none() || self.workspace.root_binding(root) != Some(&binding) {
             return Effect::None;
         }
         let task = RunSettingsTask {
@@ -470,6 +470,7 @@ mod tests {
         let repo = ProjectRepository::new(path.join("metadata"));
         let project = repo.create("Settings").unwrap();
         let project = repo.add_root(&project.id(), "Game", &root_path).unwrap();
+        let project = repo.refresh_server_artifacts(project, None);
         let binding = project.roots()[0].binding();
         let root = binding.id();
         let mut state = Presentation::new(crate::localization::Localization::russian());
