@@ -10,7 +10,9 @@ use std::{
 
 use unicode_segmentation::GraphemeCursor;
 
-use crate::projects::{MAX_FILE_BYTES, validate_text};
+use crate::projects::{
+    MAX_FILE_BYTES, MAX_FULL_EDIT_BYTES, validate_edit_text, validate_large_editor_shape,
+};
 
 mod history;
 mod line_index;
@@ -26,6 +28,7 @@ use snapshot::Content;
 pub use snapshot::DocumentSnapshot;
 
 const MAX_TEXT_BYTES: usize = MAX_FILE_BYTES as usize;
+pub const MAX_UNDO_BYTES: usize = history::MAX_HISTORY_BYTES;
 const MAX_REPLACEMENTS: usize = 32_768;
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +38,12 @@ static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 pub struct Revision {
     document: u64,
     sequence: u64,
+}
+
+impl Revision {
+    pub(crate) fn same_document(self, other: Self) -> bool {
+        self.document == other.document
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,9 +65,9 @@ impl TextLimit {
     }
 
     fn permits(self, len: usize, newlines: usize) -> bool {
-        len <= MAX_TEXT_BYTES
+        len <= MAX_FULL_EDIT_BYTES
             && len + if self.crlf { newlines } else { 0 } + if self.bom { 3 } else { 0 }
-                <= self.encoded_bytes.min(MAX_TEXT_BYTES)
+                <= self.encoded_bytes.min(MAX_FULL_EDIT_BYTES)
     }
 }
 
@@ -95,6 +104,18 @@ pub struct EditImpact {
     pub lines: usize,
     pub max_edited_line_columns: usize,
     pub upper_retained_bytes: usize,
+    pub after_retained_bytes: usize,
+}
+
+/// Conservative contiguous envelope of an accepted text transaction. Multi-
+/// range edits include intervening bytes, so consumers may drop choices inside
+/// the envelope without retaining a full old snapshot or guessing a diff.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceChange {
+    pub from: Revision,
+    pub to: Revision,
+    pub old: Range<usize>,
+    pub inserted_len: usize,
 }
 
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
@@ -128,6 +149,7 @@ pub struct EditorBuffer {
     read_only: bool,
     selections: SelectionSet,
     history: History,
+    last_change: Option<SourceChange>,
 }
 
 impl EditorBuffer {
@@ -139,11 +161,19 @@ impl EditorBuffer {
     /// Неизменяемый снимок для смешанных переводов строк и других
     /// закрытых для записи документов. CR/BOM остаются исходными байтами.
     pub fn new_read_only(text: String) -> Result<Self, EditError> {
-        if text.len() > MAX_TEXT_BYTES {
+        if text.len() > MAX_FULL_EDIT_BYTES {
             return Err(EditError::FileTooLarge);
         }
-        validate_text(&text).map_err(|_| EditError::InvalidText)?;
-        Self::from_validated(text, TextLimit::default(), true)
+        validate_edit_text(&text).map_err(|_| EditError::InvalidText)?;
+        Self::from_validated(
+            text,
+            TextLimit::new(MAX_FULL_EDIT_BYTES, false, false),
+            true,
+        )
+    }
+
+    pub fn text_limit_bytes(&self) -> usize {
+        self.limit.encoded_bytes.min(MAX_FULL_EDIT_BYTES)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -151,10 +181,13 @@ impl EditorBuffer {
     }
 
     fn from_validated(text: String, limit: TextLimit, read_only: bool) -> Result<Self, EditError> {
-        let lines = LineIndex::new(&text);
-        if !limit.permits(text.len(), lines.len() - 1) {
+        if !limit.permits(text.len(), text.bytes().filter(|&b| b == b'\n').count()) {
             return Err(EditError::FileTooLarge);
         }
+        if text.len() > MAX_TEXT_BYTES && validate_large_editor_shape(&text).is_err() {
+            return Err(EditError::BudgetRejected);
+        }
+        let lines = LineIndex::new(&text);
         let document = NEXT_DOCUMENT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| EditError::RevisionExhausted)?;
@@ -170,6 +203,7 @@ impl EditorBuffer {
             read_only,
             selections: SelectionSet::one(Selection::caret(0)),
             history: History::default(),
+            last_change: None,
         })
     }
 
@@ -194,6 +228,33 @@ impl EditorBuffer {
             + size_of::<Content>()
             + self.selections.heap_bytes()
             + self.history.heap_bytes()
+    }
+
+    pub fn change_from(&self, revision: Revision) -> Option<&SourceChange> {
+        self.last_change
+            .as_ref()
+            .filter(|change| change.from == revision && change.to == self.revision())
+    }
+
+    fn record_change(&mut self, from: Revision, entry: &Entry, forward: bool) {
+        let first = entry.changes.first().expect("accepted transaction");
+        let last = entry.changes.last().expect("accepted transaction");
+        let old = if forward {
+            first.before..last.before + last.deleted.len()
+        } else {
+            first.after..last.after + last.inserted.len()
+        };
+        let new = if forward {
+            first.after..last.after + last.inserted.len()
+        } else {
+            first.before..last.before + last.deleted.len()
+        };
+        self.last_change = Some(SourceChange {
+            from,
+            to: self.revision(),
+            old,
+            inserted_len: new.len(),
+        });
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -297,7 +358,7 @@ impl EditorBuffer {
             validate_fragment(edit.text)?;
             let start = output + range.start - head;
             output = start + edit.text.len();
-            if output > MAX_TEXT_BYTES {
+            if output > self.text_limit_bytes() {
                 return Err(EditError::FileTooLarge);
             }
             head = range.end;
@@ -344,6 +405,12 @@ impl EditorBuffer {
             .iter()
             .map(|edit| edit.before.len() + edit.value.len() + size_of::<Delta>())
             .sum::<usize>();
+        // A large replacement must fit the bounded undo history. Refuse it
+        // before creating huge delta copies or silently losing the ability
+        // to undo. Ordinary one-MiB documents already satisfy this bound.
+        if self.text_limit_bytes() > MAX_TEXT_BYTES && delta_bytes > history::MAX_HISTORY_BYTES {
+            return Err(EditError::BudgetRejected);
+        }
         if !guard(self.impact(
             new_len,
             future_lines,
@@ -369,9 +436,15 @@ impl EditorBuffer {
             before_lines: self.line_count(),
             after_lines: future_lines,
         };
-        self.current
-            .replace(sequence, entry.changes.iter().map(Delta::forward), new_len);
+        let full = self.text_limit_bytes() > MAX_TEXT_BYTES;
+        self.current.replace(
+            sequence,
+            entry.changes.iter().map(Delta::forward),
+            new_len,
+            full,
+        );
         self.selections = next;
+        self.record_change(expected, &entry, true);
         self.history.push(entry);
         Ok(EditOutcome::TextChanged)
     }
@@ -425,7 +498,7 @@ impl EditorBuffer {
             Command::Insert(value) => value,
             _ => "",
         };
-        if value.len() > MAX_TEXT_BYTES {
+        if value.len() > self.text_limit_bytes() {
             return Err(EditError::FileTooLarge);
         }
         if let [target] = targets.ranges() {
@@ -476,6 +549,20 @@ impl EditorBuffer {
                 + 2 * lines * size_of::<u32>()
                 + delta_bytes
                 + 128 * 1024,
+            // Full buffers grow with exact-capacity rebuilds (snapshot.rs).
+            // A unique unchanged allocation may stay larger after shrink.
+            // Count bounded history, both possible line-index capacities,
+            // selections and small engine allocations independently of old
+            // snapshots temporarily retained by the worker.
+            after_retained_bytes: self.current.content.text.capacity().max(new_len)
+                + self
+                    .current
+                    .content
+                    .lines
+                    .heap_bytes()
+                    .max(2 * lines * size_of::<u32>())
+                + history::MAX_HISTORY_BYTES
+                + 256 * 1024,
         }
     }
 
@@ -547,14 +634,18 @@ impl EditorBuffer {
             return Err(EditError::BudgetRejected);
         }
         let sequence = self.next_sequence()?;
+        let before = self.revision();
+        let full = self.text_limit_bytes() > MAX_TEXT_BYTES;
         if redo {
             let entry = self.history.redo.pop().expect("есть отменённая правка");
             self.current.replace(
                 sequence,
                 entry.changes.iter().map(Delta::forward),
                 entry.after_len,
+                full,
             );
             self.selections = entry.after.clone();
+            self.record_change(before, &entry, true);
             self.history.undo.push_back(entry);
         } else {
             let entry = self.history.undo.pop_back().expect("есть правка");
@@ -562,8 +653,10 @@ impl EditorBuffer {
                 sequence,
                 entry.changes.iter().map(Delta::inverse),
                 entry.before_len,
+                full,
             );
             self.selections = entry.before.clone();
+            self.record_change(before, &entry, false);
             self.history.redo.push(entry);
         }
         Ok(EditOutcome::TextChanged)
@@ -591,10 +684,10 @@ fn unchanged_text(original: &str, plan: &[PlannedEdit<'_>]) -> bool {
 }
 
 fn validate_fragment(text: &str) -> Result<(), EditError> {
-    if text.len() > MAX_TEXT_BYTES {
+    if text.len() > MAX_FULL_EDIT_BYTES {
         return Err(EditError::FileTooLarge);
     }
-    if text.contains('\r') || validate_text(text).is_err() {
+    if text.contains('\r') || validate_edit_text(text).is_err() {
         return Err(EditError::InvalidText);
     }
     Ok(())

@@ -6,6 +6,7 @@ pub(crate) struct Palette {
     pub island: u32,
     pub alternate: u32,
     pub outline: u32,
+    pub log_duration_border: u32,
     pub header_divider: u32,
     pub primary: u32,
     pub muted: u32,
@@ -75,6 +76,9 @@ pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
     pub gutter_active: u32,
+    pub fold_icon: u32,
+    pub folded_text: u32,
+    pub folded_background: u32,
     pub gutter_divider: u32,
     pub guide_active: u32,
     pub brace_matched: u32,
@@ -123,6 +127,7 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     island: 0x191a1c,
     alternate: 0x212326,
     outline: 0x33353b,
+    log_duration_border: 0x4c4f56,
     // ManyIslandsDark: ToolWindow.Header.borderColor и EditorTabs.underTabsBorderColor.
     header_divider: 0x26282c,
     // Reworked IDEA terminal (BlockTerminalColors, inherited Darcula scheme).
@@ -208,6 +213,9 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         text: 0xbcbec4,
         gutter: 0x4b5059,
         gutter_active: 0xa1a3ab,
+        fold_icon: 0x6f737a,
+        folded_text: 0x868991,
+        folded_background: 0x393b40,
         gutter_divider: 0x323438,
         guide_active: 0x4e5157,
         brace_matched: 0x43454a,
@@ -283,6 +291,13 @@ pub(crate) mod metrics {
     pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
     pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    pub const LOG_DURATION_HEIGHT: f32 = 18.;
+    pub const LOG_DURATION_PADDING: f32 = 4.5;
+    pub const LOG_DURATION_RADIUS: f32 = 4.;
+    pub const LOG_DURATION_GAP: f32 = 5.;
+    pub const LOG_SEVERITY_ICON: f32 = 11.;
+    pub const LOG_SEVERITY_ICON_GAP: f32 = 3.;
+    pub const LOG_SEVERITY_GROUP_GAP: f32 = 7.;
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
     pub const PROJECT_MENU_OUTER_X: i8 = 7;

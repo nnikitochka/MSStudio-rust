@@ -13,7 +13,7 @@ use crate::{
     workspace::{PreviewText, TextSource},
 };
 
-use super::{color, document_layout, gutter, markdown, scroll, scroll::IslandScrollArea};
+use super::{color, document_layout, folding, gutter, markdown, scroll, scroll::IslandScrollArea};
 
 pub(super) mod width;
 
@@ -226,6 +226,7 @@ pub(super) struct VisualLine {
     offset: usize,
     first_column: usize,
     clipped_right: bool,
+    folded: Option<Arc<folding::RowMap>>,
     markdown: Option<(
         Arc<markdown::SourceMap>,
         msstudio::markdown::Block,
@@ -282,6 +283,7 @@ impl VisualLine {
             offset,
             first_column,
             clipped_right,
+            folded: None,
             markdown: None,
             task: None,
             table: None,
@@ -301,10 +303,38 @@ impl VisualLine {
             galley,
             first_column: 0,
             clipped_right: false,
+            folded: None,
             markdown: Some((Arc::new(map), block, height, inset)),
             task,
             table: None,
         }
+    }
+
+    pub(super) fn folded(galley: Arc<Galley>, map: folding::RowMap) -> Self {
+        Self {
+            offset: map.range().start,
+            galley,
+            first_column: 0,
+            clipped_right: false,
+            folded: Some(Arc::new(map)),
+            markdown: None,
+            task: None,
+            table: None,
+        }
+    }
+
+    pub(super) fn markdown_map(&self) -> Option<&Arc<markdown::SourceMap>> {
+        self.markdown.as_ref().map(|(map, _, _, _)| map)
+    }
+
+    pub(super) fn fold_map(&self) -> Option<&folding::RowMap> {
+        self.folded.as_deref()
+    }
+    pub(super) fn is_mapped(&self) -> bool {
+        self.is_markdown() || self.folded.is_some()
+    }
+    pub(super) fn last_source_row(&self, first: usize) -> usize {
+        self.folded.as_ref().map_or(first, |m| m.last)
     }
 
     pub(super) fn with_table(mut self, table: markdown::TableVisual) -> Self {
@@ -326,18 +356,28 @@ impl VisualLine {
     }
 
     pub(super) fn height(&self) -> f32 {
-        self.markdown
-            .as_ref()
-            .map_or(metrics::EDITOR_LINE_HEIGHT, |(_, _, h, _)| *h)
+        self.folded.as_ref().map_or_else(
+            || {
+                self.markdown
+                    .as_ref()
+                    .map_or(metrics::EDITOR_LINE_HEIGHT, |(_, _, h, _)| *h)
+            },
+            |map| map.height,
+        )
     }
     pub(super) fn is_markdown(&self) -> bool {
-        self.markdown.is_some()
+        self.markdown.is_some() || self.folded.as_ref().is_some_and(|map| map.live)
     }
 
     pub(super) fn range(&self) -> Range<usize> {
-        self.markdown.as_ref().map_or_else(
-            || self.offset..self.offset + self.galley.text().len(),
-            |(m, _, _, _)| m.range(),
+        self.folded.as_ref().map_or_else(
+            || {
+                self.markdown.as_ref().map_or_else(
+                    || self.offset..self.offset + self.galley.text().len(),
+                    |(m, _, _, _)| m.range(),
+                )
+            },
+            |map| map.range(),
         )
     }
 
@@ -346,6 +386,9 @@ impl VisualLine {
     }
 
     fn inset(&self, cell_width: f32) -> f32 {
+        if let Some(map) = &self.folded {
+            return if map.live { map.inset } else { text_inset() };
+        }
         if let Some((_, _, _, inset)) = &self.markdown {
             return *inset;
         }
@@ -377,7 +420,9 @@ impl VisualLine {
     }
 
     pub(super) fn local_rect(&self, byte: usize) -> Option<Rect> {
-        let index = if let Some((map, _, _, _)) = &self.markdown {
+        let index = if let Some(map) = &self.folded {
+            map.cursor(byte, self.galley.text())?
+        } else if let Some((map, _, _, _)) = &self.markdown {
             map.cursor(byte)?
         } else {
             let source = self.galley.text();
@@ -393,7 +438,10 @@ impl VisualLine {
     }
 
     pub(super) fn layout_inset(&self) -> f32 {
-        self.markdown.as_ref().map_or(0., |(_, _, _, inset)| *inset)
+        self.folded.as_ref().map_or_else(
+            || self.markdown.as_ref().map_or(0., |(_, _, _, inset)| *inset),
+            |map| if map.live { map.inset } else { 0. },
+        )
     }
     pub(super) fn caret_y(&self, byte: usize) -> f32 {
         (self.height() - self.galley.size().y) * 0.5
@@ -401,6 +449,21 @@ impl VisualLine {
     }
 
     pub(super) fn glyph_byte(&self, pointer: Pos2, origin: Pos2) -> Option<usize> {
+        if let Some(map) = &self.folded {
+            let local = pointer - origin;
+            let mut offset = 0;
+            for row in &self.galley.rows {
+                if row.min_y() <= local.y && local.y < row.max_y() {
+                    let index = row.glyphs.iter().position(|glyph| {
+                        let left = row.pos.x + glyph.pos.x;
+                        left <= local.x && local.x < left + glyph.advance_width
+                    })?;
+                    return map.glyph(offset + index, self.galley.text());
+                }
+                offset += row.char_count_including_newline().0;
+            }
+            return None;
+        }
         let (map, _, _, _) = self.markdown.as_ref()?;
         if self
             .table
@@ -453,6 +516,9 @@ impl VisualLine {
         origin: Pos2,
         newline: f32,
     ) -> Vec<Rect> {
+        if let Some(map) = &self.folded {
+            return map.match_rects(selected, &self.galley, origin, newline);
+        }
         let Some((map, _, _, _)) = &self.markdown else {
             return Vec::new();
         };
@@ -500,6 +566,19 @@ impl VisualLine {
         }
     }
 
+    pub(super) fn source_caret_x(
+        &self,
+        byte: usize,
+        column: usize,
+        cell_width: f32,
+    ) -> Option<f32> {
+        if self.folded.is_some() {
+            Some(self.inset(cell_width) + self.local_x(byte)?)
+        } else {
+            self.caret_x(column, cell_width)
+        }
+    }
+
     /// Координата для прежнего 1-based caret представления в Workspace.
     pub(super) fn caret_x(&self, column: usize, cell_width: f32) -> Option<f32> {
         let index = column.checked_sub(self.first_column + 1)?;
@@ -518,6 +597,12 @@ impl VisualLine {
     /// возвращается граница *окна*, не скрытый конец логической строки.
     /// Результат: абсолютный байт и 1-based колонка старого Workspace.
     pub(super) fn hit(&self, pointer: Pos2, origin: Pos2) -> (usize, usize) {
+        if let Some(map) = &self.folded {
+            return map.hit(
+                self.galley.cursor_from_pos(pointer - origin).index.0,
+                self.galley.text(),
+            );
+        }
         if let Some((map, _, _, _)) = &self.markdown {
             if let Some(at) = self
                 .table

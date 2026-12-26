@@ -19,6 +19,7 @@ pub(super) struct UndoEntry {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct UndoTask {
+    pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
     pub receipt: Arc<UndoReceipt>,
     pub request: UndoRequest,
@@ -26,6 +27,7 @@ pub(crate) struct UndoTask {
 impl PartialEq for UndoTask {
     fn eq(&self, other: &Self) -> bool {
         self.epoch == other.epoch
+            && self.loaded_roots == other.loaded_roots
             && Arc::ptr_eq(&self.receipt, &other.receipt)
             && self.request == other.request
     }
@@ -233,6 +235,7 @@ impl Presentation {
             return Effect::Changed;
         };
         let task = Box::new(UndoTask {
+            loaded_roots: self.workspace.loaded_root_ids(),
             epoch: entry.epoch,
             receipt: entry.receipt,
             request: UndoRequest {

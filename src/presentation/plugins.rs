@@ -132,6 +132,11 @@ impl Presentation {
         let Some(root) = root else {
             return model;
         };
+        if self.workspace.root_health(root) == Some(crate::workspace::RootHealth::Pending) {
+            model.notice = Some(Key::ProjectTreeLoading);
+            return model;
+        }
+
         let artifacts = self
             .projects
             .active_project()
@@ -141,15 +146,17 @@ impl Presentation {
                 })
             })
             .and_then(|r| r.artifacts());
+        let Some(artifacts) = artifacts else {
+            model.notice = Some(Key::PluginsInspecting);
+            return model;
+        };
         model.notice = match self.build_notice(root) {
             Some(Key::BuildWatchUnavailable) => Some(Key::PluginsWatchUnavailable),
             Some(_) => Some(Key::PluginsIncomplete),
-            None => artifacts
-                .is_none_or(|a| !a.plugins_complete())
-                .then_some(Key::PluginsIncomplete),
+            None => (!artifacts.plugins_complete()).then_some(Key::PluginsIncomplete),
         };
 
-        let plugins = inventory(artifacts.map_or(&[], |a| a.plugins()));
+        let plugins = inventory(artifacts.plugins());
         let aliases = folder_matches(&plugins);
         let mut seen = vec![false; plugins.len()];
         let mut identified = Vec::new();

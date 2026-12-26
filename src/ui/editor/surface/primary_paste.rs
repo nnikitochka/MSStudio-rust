@@ -83,10 +83,18 @@ impl Paste {
         self.hit_mapped(
             ui,
             row,
-            (index == 0, index + 1 == document.line_count()),
+            (
+                index == 0,
+                visual.last_source_row(index) + 1 == document.line_count(),
+            ),
             document.text.len(),
             |position| {
                 let byte = visual.hit(position, origin).0;
+                let index = if visual.fold_map().is_some() {
+                    document.line_index(byte)
+                } else {
+                    index
+                };
                 nearest_grapheme(document, visual, origin, position, index, byte)
             },
         );

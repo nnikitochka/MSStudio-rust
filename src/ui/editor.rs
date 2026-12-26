@@ -27,6 +27,7 @@ mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
 pub(super) mod find;
+mod folding;
 mod gutter;
 pub(super) mod image;
 mod indent_guides;
@@ -41,6 +42,11 @@ mod test_fixture;
 mod viewport;
 use viewport::{Viewport, VisualLine};
 
+pub(super) fn clear_font_layout(context: &eframe::egui::Context) {
+    viewport::width::clear(context);
+    markdown::clear_font_layout(context);
+}
+
 pub(super) type DocumentUpdate = Result<EditorBatch, crate::localization::Key>;
 
 impl Studio {
@@ -52,8 +58,24 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
         find::retain_log_viewer(ui.ctx(), model.log.as_ref().map(|log| log.id));
-        if model.log.as_ref().is_none_or(|log| !log.active) {
-            super::logs::clear_viewer_cache(ui.ctx());
+        find::retain_large_viewer(
+            ui.ctx(),
+            model
+                .large_text
+                .as_ref()
+                .map(|large| find::large_widget(model.epoch, large.id)),
+        );
+        let log_inactive = model
+            .log
+            .as_ref()
+            .is_none_or(|log| !log.active || log.page.is_none());
+        let large_inactive = model
+            .large_text
+            .as_ref()
+            .is_none_or(|large| large.page.is_none());
+        if log_inactive && large_inactive {
+            super::logs::selection::clear(ui.ctx());
+            super::continuous_text::clear(ui.ctx());
         }
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());
@@ -102,6 +124,8 @@ impl Studio {
         let mut mode_changed = false;
         let control_width = if markdown_owner.is_some() {
             220_f32.min(tab_header.width() * 0.5)
+        } else if model.full_mode.is_some() {
+            170_f32.min(tab_header.width() * 0.5)
         } else {
             0.
         };
@@ -187,6 +211,31 @@ impl Studio {
                 }
             }
         }
+        if let Some((id, can_switch)) = model.full_mode {
+            let controls = tab_header.with_min_x(tab_area.right() + 2.);
+            let mut child = section(
+                ui,
+                "full-editor-mode",
+                controls,
+                Layout::left_to_right(Align::Center),
+            );
+            let response = child
+                .add_enabled(
+                    can_switch,
+                    eframe::egui::Button::new(
+                        self.localization
+                            .text(crate::localization::Key::LargeTextEconomic),
+                    ),
+                )
+                .on_disabled_hover_text(
+                    self.localization
+                        .text(crate::localization::Key::LargeTextEconomicPending),
+                );
+            if response.clicked() {
+                actions.push(Action::OpenEconomicFile(id));
+                mode_changed = true;
+            }
+        }
         let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
@@ -199,8 +248,15 @@ impl Studio {
         if let Some(log) = &model.log
             && log.active
         {
-            header_divider(ui, header, self.palette);
-            self.log_viewer(ui, body, log, model.active, actions);
+            if !self.log_viewer(ui, body, log, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
+            return None;
+        }
+        if let Some(large) = &model.large_text {
+            if !self.large_text_viewer(ui, body, model.epoch, large, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
             return None;
         }
         if let Some(image) = &model.image {
@@ -479,6 +535,24 @@ impl Studio {
                 surface.update_projection_viewport(viewport.gutter.content());
             }
         }
+        let folding_active = projection.is_none() && folding::projection(active).is_some();
+        let count = if folding_active {
+            folding::row_count(active)
+        } else {
+            active.document.line_count()
+        };
+        if folding_active {
+            viewport.project((count, 0));
+        }
+        let caret_byte = active
+            .editor_buffer
+            .as_ref()
+            .map_or(0, |model| model.displayed_caret);
+        let caret_row = if folding_active {
+            folding::visual(active, displayed_caret.0 - 1)
+        } else {
+            displayed_caret.0 - 1
+        };
         let live = (active.document.is_markdown()
             && active.editor_buffer.is_some()
             && markdown::mode(ui.ctx(), owner) == markdown::Mode::Live
@@ -490,18 +564,15 @@ impl Studio {
             surface.set_markdown(live, geometry.clone());
         }
         let layout_line = |painter: &eframe::egui::Painter, index: usize, column: Option<usize>| {
-            if let Some(view) = live {
-                view.layout(painter, &active.document, index, &palette.editor)
-            } else {
-                VisualLine::layout(
-                    painter,
-                    &active.document,
-                    index,
-                    column,
-                    &palette.editor,
-                    active.epoch == 0,
-                )
-            }
+            folding::layout(
+                painter,
+                active,
+                index,
+                column,
+                live,
+                &palette.editor,
+                self.localization,
+            )
         };
         let gutter = &viewport.gutter;
         if let Some(surface) = &mut editor_surface {
@@ -513,15 +584,29 @@ impl Studio {
             viewport::width::clear(ui.ctx());
         }
         let extent = geometry.is_none().then(|| {
-            let width = viewport::width::measure(
-                ui,
-                owner,
-                &active.document,
-                cell_width,
-                &palette.editor,
-                active.epoch == 0,
-                displayed_caret,
-            );
+            let width = folding_active
+                .then(|| {
+                    viewport::width::measure_folded(
+                        ui,
+                        owner,
+                        active,
+                        cell_width,
+                        &palette.editor,
+                        self.localization,
+                    )
+                })
+                .flatten()
+                .unwrap_or_else(|| {
+                    viewport::width::measure(
+                        ui,
+                        owner,
+                        &active.document,
+                        cell_width,
+                        &palette.editor,
+                        active.epoch == 0,
+                        displayed_caret,
+                    )
+                });
             projection.as_ref().map_or(width, |projection| {
                 width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
             })
@@ -615,15 +700,17 @@ impl Studio {
         } else if enabled && (active.reveal_caret || markdown::take_mode_reveal(ui.ctx(), owner)) {
             // Прямой offset работает и для строки за пределами виртуализированного
             // viewport: не ждём, пока scroll_to_me увидит отрисованную строку.
-            let (line, column) = displayed_caret;
-            let visual = layout_line(ui.painter(), line - 1, Some(column));
-            let x = visual.caret_x(column, cell_width).unwrap_or(0.);
+            let column = displayed_caret.1;
+            let visual = layout_line(ui.painter(), caret_row, Some(column));
+            let x = visual
+                .source_caret_x(caret_byte, column, cell_width)
+                .unwrap_or(0.);
             let offset = if let Some(g) = &geometry {
                 let mut g = g.lock().unwrap();
-                g.set(line - 1, visual.height());
+                g.set(caret_row, visual.height());
                 vec2(
                     (x - viewport.gutter.content().width() * 0.4).max(0.),
-                    (g.top(line - 1)
+                    (g.top(caret_row)
                         + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
                         - viewport.gutter.content().height() * 0.4)
                         .clamp(
@@ -632,7 +719,7 @@ impl Studio {
                         ),
                 )
             } else {
-                viewport.reveal_offset(line - 1, x, active.document.line_count())
+                viewport.reveal_offset(caret_row, x, count)
             };
             requested_offset = Some(offset);
             actions.push(Action::CaretRevealHandled(active.id));
@@ -646,6 +733,8 @@ impl Studio {
         } else if let Some(delta) = page_delta {
             let previous = saved_offset.unwrap_or_default();
             requested_offset = Some(vec2(previous.x, (previous.y + delta).max(0.)));
+        } else if let Some(y) = folding::restored_y(ui, active, owner, geometry.as_deref()) {
+            requested_offset = Some(vec2(saved_offset.unwrap_or_default().x, y));
         }
         if projection.is_none()
             && !active.restore_scroll
@@ -654,14 +743,15 @@ impl Studio {
             && let Some(surface) = &editor_surface
             && (surface.needs_reveal() || surface.reveal_projection_exit())
         {
-            let (line, column) = displayed_caret;
-            let visual = layout_line(ui.painter(), line - 1, Some(column));
-            if let Some(x) = visual.caret_x(column, cell_width) {
+            let column = displayed_caret.1;
+            let visual = layout_line(ui.painter(), caret_row, Some(column));
+            if let Some(x) = visual.source_caret_x(caret_byte, column, cell_width) {
                 requested_offset = Some(surface.reveal_line_offset(
                     x,
-                    line - 1,
+                    caret_row,
                     &visual,
                     saved_offset.unwrap_or_default(),
+                    cell_width,
                 ));
             }
         }
@@ -830,17 +920,19 @@ impl Studio {
                 }
                 return;
             }
-            let (line, column) = displayed_caret;
+            let column = displayed_caret.1;
+            let anchors = folding::anchors(active, rows.clone());
             let sense = if editor_surface.is_some() {
                 Sense::click_and_drag()
             } else {
                 Sense::click()
             };
             for index in rows {
+                let physical = folding::physical(active, index);
                 let visual = layout_line(
                     content.painter(),
                     index,
-                    (index + 1 == line).then_some(column),
+                    (index == caret_row).then_some(column),
                 );
                 if let Some(g) = &geometry {
                     g.lock().unwrap().set(index, visual.height());
@@ -856,31 +948,82 @@ impl Studio {
                 } else {
                     viewport::document_row(content, width, visual.height(), sense)
                 };
-                if index + 1 == active.document.line_count() {
+                if index + 1 == count {
                     eof_bottom = Some(row.bottom());
                 }
                 let painter = content.painter();
                 visual.decorate(painter, row);
-                let active_row = editor_focused && index + 1 == line;
+                let active_row = editor_focused && index == caret_row;
                 if active_row {
                     if !visual.is_markdown() {
                         painter.rect_filled(row, 0, color(palette.editor.current_line));
                     }
                     gutter.highlight(row);
                 }
-                gutter.number(index + 1, row.center().y, active_row);
+                gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
                     gutter.hit_rect(row),
                     owner.with(("preview-line-number", index)),
                     sense,
                 );
                 let origin = visual.origin(row, cell_width);
+                if let Some(anchor) = anchors.get(&index) {
+                    let label = if matches!(anchor.marker, folding::Marker::Collapsed) {
+                        crate::localization::Key::FoldExpand
+                    } else {
+                        crate::localization::Key::FoldCollapse
+                    };
+                    let button = gutter.folding_marker(
+                        ui,
+                        row,
+                        owner.with(("fold-marker", anchor.region)),
+                        anchor.marker,
+                        self.localization.text(label),
+                    );
+                    if let Some(surface) = &mut editor_surface {
+                        surface.fold_control(&button);
+                    }
+                    if button.clicked()
+                        && let Some(action) = folding::marker_action(active, anchor)
+                    {
+                        actions.push(action);
+                    }
+                }
+                if let Some(map) = visual.fold_map() {
+                    for (range, glyphs) in map.placeholders() {
+                        for (part, mark) in folding::glyph_rects(galley, glyphs, origin)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            painter.rect_filled(mark, 2., color(palette.editor.folded_background));
+                            let button = content
+                                .interact(
+                                    mark.intersect(painter.clip_rect()),
+                                    owner.with(("fold-placeholder", range.start, range.end, part)),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(
+                                    self.localization.text(crate::localization::Key::FoldExpand),
+                                )
+                                .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+                            if let Some(surface) = &mut editor_surface {
+                                surface.fold_control(&button);
+                            }
+                            if button.clicked()
+                                && let Some(action) = folding::expand_action(active, range.clone())
+                            {
+                                actions.push(action);
+                            }
+                        }
+                    }
+                }
                 if let Some(guides) = &guide_paint
                     && visual.first_fragment()
+                    && visual.fold_map().is_none()
                 {
                     let mut shapes = Vec::new();
                     guides.row(
-                        index,
+                        physical,
                         row.with_min_x(origin.x),
                         painter.clip_rect(),
                         &mut shapes,
@@ -888,7 +1031,7 @@ impl Studio {
                     painter.extend(shapes);
                 }
                 if let Some((ranges, current)) = matches
-                    && visual.is_markdown()
+                    && visual.is_mapped()
                 {
                     let first = ranges.partition_point(|r| r.end <= range.start);
                     for (n, m) in ranges[first..]
@@ -929,12 +1072,8 @@ impl Studio {
                     painter.extend(shapes);
                 }
                 let find_link = |position| {
-                    if visual.is_markdown() {
-                        return None;
-                    }
-                    links::hit(
-                        galley,
-                        range.start,
+                    folding::link_hit(
+                        &visual,
                         active.document.links(),
                         origin,
                         painter.clip_rect(),
@@ -983,25 +1122,29 @@ impl Studio {
                         origin,
                         &response,
                         &number_response,
-                        (index, cell_width),
+                        (physical, cell_width),
                     );
-                    surface.paint_selection(content, &visual, (origin, row), index, cell_width);
-                    if index + 1 == line {
+                    surface.paint_selection(content, &visual, (origin, row), physical, cell_width);
+                    if index == caret_row {
                         surface.set_caret_rect(&visual, origin, row);
                     }
                 } else if number_response.clicked() {
-                    actions.push(Action::SetCaret(active.id, index + 1, 1));
+                    actions.push(Action::SetCaret(active.id, physical + 1, 1));
                 } else if response.clicked() && !opened {
                     let (_, column) =
                         visual.hit(response.interact_pointer_pos().unwrap_or(origin), origin);
-                    actions.push(Action::SetCaret(active.id, index + 1, column));
+                    actions.push(Action::SetCaret(active.id, physical + 1, column));
                 }
                 visual.paint(painter, origin, row, &palette.editor);
                 if let Some(braces) = &brace_paint {
-                    braces.preview_row(painter, galley, origin, range.clone(), row, matches);
+                    if visual.fold_map().is_some() {
+                        braces.folded_row(painter, &visual, origin, row, matches);
+                    } else {
+                        braces.preview_row(painter, galley, origin, range.clone(), row, matches);
+                    }
                 }
                 if editor_surface.is_none()
-                    && index + 1 == line
+                    && index == caret_row
                     && editor_active
                     && let Some(local_x) = visual.caret_x(column, cell_width)
                 {
@@ -1011,15 +1154,21 @@ impl Studio {
                         Stroke::new(1., color(palette.accent)),
                     );
                 }
-                if !visual.is_markdown()
-                    && self.syntax_diagnostics(
+                let combined = response.union(number_response);
+                let error = if visual.fold_map().is_some() {
+                    self.folded_diagnostics(painter, &combined, &active.document, &visual, origin)
+                } else if !visual.is_markdown() {
+                    self.syntax_diagnostics(
                         painter,
-                        &response.union(number_response),
+                        &combined,
                         &active.document,
-                        index,
+                        physical,
                         (&visual, origin),
                     )
-                {
+                } else {
+                    false
+                };
+                if error {
                     gutter.diagnostic(row.center().y);
                 }
             }
@@ -1062,6 +1211,15 @@ impl Studio {
                 vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
             ));
         }
+        if projection.is_none() && enabled {
+            folding::remember_scroll(
+                ui,
+                active,
+                owner,
+                geometry.as_deref(),
+                output.state.clamped_offset().y,
+            );
+        }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if projection.is_none()
             && enabled
@@ -1080,7 +1238,7 @@ impl Studio {
                     gutter.content().intersect(ui.clip_rect()),
                 ),
             );
-            surface.exclude_primary_scrollbar(&output);
+            surface.configure_scroll(ui, &output, cell_width);
             let input = surface.finish(ui, &palette.editor, actions);
             surface::find_input::merge(active, search, input)
         })
@@ -1244,6 +1402,8 @@ mod tests {
             document: Some(document),
             image: None,
             deferred: None,
+            large_text: None,
+            full_mode: None,
             empty_prompt: Key::EditorEmpty,
             empty_shortcut: Key::EditorEmptyShortcut,
             active: true,
@@ -1305,6 +1465,150 @@ mod tests {
     }
 
     #[test]
+    fn tab_divider_follows_rendered_log_and_large_file_search() {
+        use crate::{
+            localization::{Key, Localization},
+            presentation::{DisplayLogPage, EditorLargeText, LogViewerModel},
+            workspace::FileId,
+        };
+        use eframe::egui::{Context, Event, Key as KeyboardKey, Modifiers, RawInput, Shape};
+        use msstudio::projects::{LargeTextPage, LogWindow, LoggerProfile};
+        use std::sync::Arc;
+
+        let ctx = Context::default();
+        ctx.set_os(eframe::egui::os::OperatingSystem::Windows);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let raw = b"first needle\nsecond\n";
+        let log = LogViewerModel {
+            id: 77,
+            name: Arc::from("latest.log"),
+            active: true,
+            page: Some(DisplayLogPage::from_window(
+                LogWindow {
+                    offset: 0,
+                    end: raw.len() as u64,
+                    total: raw.len() as u64,
+                    anchor: 0,
+                    seek: true,
+                    context_start: 0,
+                    context_starts_line: true,
+                    bytes: raw.to_vec(),
+                },
+                Arc::new(LoggerProfile::fallback()),
+            )),
+            busy: false,
+            notice: None,
+            seed_query: None,
+        };
+        let mut model = EditorModel {
+            log: Some(log),
+            epoch: 1,
+            tabs: vec![],
+            document: None,
+            image: None,
+            deferred: None,
+            large_text: None,
+            full_mode: None,
+            empty_prompt: Key::EditorEmpty,
+            empty_shortcut: Key::EditorEmptyShortcut,
+            active: true,
+            focus_action: Action::FocusEditor,
+        };
+        let frame = |model: &EditorModel, events, should_show| {
+            let output = ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = studio.editor(ui, rect, model, &mut Vec::new());
+                },
+            );
+            let found = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Rect(line)
+                if line.fill == color(ISLAND_DARK.header_divider)
+                    && line.rect.width() > rect.width() - 2.
+                    && line.rect.height() == 1.
+                    && line.rect.bottom() == metrics::TAB_HEADER_HEIGHT)
+            });
+            assert_eq!(found, should_show);
+            output.drop_without_applying_deltas();
+        };
+        let key = |key, modifiers, pressed| Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed,
+            repeat: false,
+        };
+        let find = |pressed| vec![key(KeyboardKey::F, ctrl, pressed)];
+        let escape = |pressed| vec![key(KeyboardKey::Escape, Modifiers::NONE, pressed)];
+        frame(&model, vec![], true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        // Потеря фокуса не закрывает реально видимую полосу.
+        model.active = false;
+        frame(&model, vec![], false);
+        model.active = true;
+        // Сохранённое состояние открыто, но содержимое лога ещё не получено.
+        let page = model.log.as_mut().unwrap().page.take();
+        model.log.as_mut().unwrap().busy = true;
+        frame(&model, vec![], true);
+        model.log.as_mut().unwrap().page = page;
+        model.log.as_mut().unwrap().busy = false;
+        frame(&model, vec![], false);
+        // Поиск открытого лога не влияет на соседнюю вкладку конфигурации.
+        model.log.as_mut().unwrap().active = false;
+        let (_, document) = test_fixture::editor("a: needle\n", "a.yml", true);
+        model.document = Some(document);
+        frame(&model, vec![], true);
+        model.document = None;
+        model.log.as_mut().unwrap().active = true;
+        frame(&model, vec![], false);
+        frame(&model, escape(true), true);
+        frame(&model, escape(false), true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        model.log.as_mut().unwrap().id = 78;
+        frame(&model, vec![], true);
+        model.log = None;
+        frame(&model, vec![], true);
+
+        // Экономный просмотр использует ту же полосу Find и своё состояние.
+        let text: Arc<str> = Arc::from("large needle\n");
+        model.large_text = Some(EditorLargeText {
+            id: FileId::Live(9),
+            stream_generation: 1,
+            size: text.len() as u64,
+            page: Some(LargeTextPage {
+                offset: 0,
+                end: text.len() as u64,
+                total: text.len() as u64,
+                anchor: 0,
+                seek: true,
+                text,
+            }),
+            loading: false,
+            error: None,
+            full_error: None,
+        });
+        frame(&model, vec![], true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        let page = model.large_text.as_mut().unwrap().page.take();
+        model.large_text.as_mut().unwrap().loading = true;
+        frame(&model, vec![], true);
+        model.large_text.as_mut().unwrap().page = page;
+        model.large_text.as_mut().unwrap().loading = false;
+        frame(&model, vec![], false);
+        frame(&model, escape(true), true);
+        frame(&model, escape(false), true);
+    }
+
+    #[test]
     fn modal_editor_preserves_scroll_selection_and_pending_reveal() {
         use crate::{localization::Localization, presentation::BufferView, workspace::FileId};
         use eframe::egui::{
@@ -1321,6 +1625,7 @@ mod tests {
             PreviewText::for_engine_snapshot(buffer.view().clone(), std::path::Path::new("x.yml"));
         let selection = Selection { anchor: 0, head: 7 };
         let mut active = EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,
@@ -1446,6 +1751,7 @@ mod tests {
             std::path::Path::new("test.yml"),
         );
         let doc = EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,
@@ -1704,6 +2010,7 @@ mod tests {
         let document =
             PreviewText::for_engine_snapshot(buffer.view().clone(), std::path::Path::new("x.txt"));
         let mut active = EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,

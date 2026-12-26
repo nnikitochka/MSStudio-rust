@@ -18,6 +18,7 @@ pub(crate) enum DeleteDecision {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DeleteTask {
+    pub(crate) loaded_roots: Vec<ServerRootId>,
     pub(crate) epoch: u64,
     pub(crate) file: FileId,
     pub(crate) request: DeleteRequest,
@@ -121,6 +122,7 @@ impl Presentation {
             return Effect::Changed;
         };
         let task = DeleteTask {
+            loaded_roots: self.workspace.loaded_root_ids(),
             epoch: self.workspace.epoch(),
             file,
             request: DeleteRequest {

@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use super::{Project, ProjectError, ProjectFileId, validate_text};
+use super::{
+    FULL_EDIT_SUPPORTED, Project, ProjectError, ProjectFileId, validate_edit_text, validate_text,
+};
 use crate::project_files::safe_open;
 
 impl Project {
@@ -15,8 +17,15 @@ impl Project {
         updated: &str,
     ) -> Result<(), ProjectError> {
         let root = self.edit_root(id)?;
-        validate_text(expected)?;
-        validate_text(updated)?;
+        // Полная запись и соответствующий журнал должны поддерживаться вместе.
+        // Windows сохраняет прежний предел v1; Linux допускает снимки v2.
+        let validate: fn(&str) -> Result<(), ProjectError> = if FULL_EDIT_SUPPORTED {
+            validate_edit_text
+        } else {
+            validate_text
+        };
+        validate(expected)?;
+        validate(updated)?;
         #[cfg(target_os = "linux")]
         {
             linux::replace_text(root, id.relative_path(), expected, updated)
@@ -53,7 +62,7 @@ pub(super) mod linux {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 
     use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root};
-    use crate::projects::{MAX_FILE_BYTES, ProjectError};
+    use crate::projects::ProjectError;
 
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
@@ -126,10 +135,27 @@ pub(super) mod linux {
         if before.st_size as u64 != expected.len() as u64 {
             return Err(ProjectError::SaveConflict);
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        // The editor already owns the exact expected bytes. Compare in place
+        // without allocating a second full-file snapshot (up to 20 MiB).
+        let mut reader = file;
+        let mut buffer = [0u8; 64 * 1024];
+        for chunk in expected.as_bytes().chunks(buffer.len()) {
+            if let Err(error) = reader.read_exact(&mut buffer[..chunk.len()]) {
+                return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
+                    ProjectError::SaveConflict
+                } else {
+                    error.into()
+                });
+            }
+            if buffer[..chunk.len()] != *chunk {
+                return Err(ProjectError::SaveConflict);
+            }
+        }
+        if reader.read(&mut buffer[..1])? != 0 {
+            return Err(ProjectError::SaveConflict);
+        }
         let after = fs::fstat(file).map_err(io::Error::from)?;
-        if bytes != expected.as_bytes() || !same_revision(&before, &after) {
+        if !same_revision(&before, &after) {
             return Err(ProjectError::SaveConflict);
         }
         Ok(after)

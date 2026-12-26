@@ -1,5 +1,11 @@
 //! Scope и очередь автообновления активной сборки, без файлового ввода-вывода.
-use msstudio::projects::{BuildSnapshot, ProjectError, WatchEvent, WatchScope};
+use msstudio::projects::{
+    BuildArtifacts, BuildSnapshot, BuildTreeInspection, ProjectError, WatchEvent, WatchScope,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::{localization::Key, workspace::RootHealth};
 
@@ -18,6 +24,31 @@ pub(crate) struct BuildRequest {
     pub scope: WatchScope,
     pub generation: u64,
     pub artifacts: bool,
+    pub tree_mode: BuildTreeInspection,
+    watched: bool,
+    epoch: u64,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl BuildRequest {
+    fn new(
+        scope: WatchScope,
+        epoch: u64,
+        generation: u64,
+        tree_mode: BuildTreeInspection,
+        watched: bool,
+        artifacts: bool,
+    ) -> Self {
+        Self {
+            scope,
+            epoch,
+            generation,
+            tree_mode,
+            watched,
+            artifacts,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl BuildLive {
@@ -48,12 +79,15 @@ impl BuildLive {
     }
 
     fn take(&mut self) -> Option<BuildRequest> {
-        let (_, scope) = self.scope.as_ref()?;
-        Some(BuildRequest {
-            generation: self.generation,
-            scope: scope.clone(),
-            artifacts: self.wanted.take()?,
-        })
+        let (epoch, scope) = self.scope.as_ref()?;
+        Some(BuildRequest::new(
+            scope.clone(),
+            *epoch,
+            self.generation,
+            BuildTreeInspection::Scan,
+            true,
+            self.wanted.take()?,
+        ))
     }
 }
 
@@ -67,6 +101,11 @@ impl Presentation {
             }
             let project = self.workspace.project_id()?;
             let root = self.workspace.active_root()?;
+            // Сначала показываем запрошенное дерево; установка подписки
+            // сама перечисляет каталоги, не должна задерживать первую сцену.
+            if self.workspace.root_health(root) == Some(RootHealth::Pending) {
+                return None;
+            }
             let binding = self.workspace.root_binding(root)?.clone();
             Some((self.workspace.epoch(), WatchScope { project, binding }))
         })();
@@ -96,7 +135,133 @@ impl Presentation {
     }
 
     pub(crate) fn take_build_request(&mut self) -> Option<BuildRequest> {
-        self.build_live.take()
+        let project = self.projects.active_project()?;
+        let epoch = self.workspace.epoch();
+        let active = self.workspace.active_root();
+        let pending = |root: &&msstudio::projects::ServerRoot| {
+            self.workspace.root_health(root.id()) == Some(RootHealth::Pending)
+                && self.workspace.root_binding(root.id()) == Some(&root.binding())
+        };
+        // Активная сборка всегда первой. По непустому глобальному запросу
+        // последовательно дополняем индекс всех остальных корней, не читая JAR.
+        let search = self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.needs_index());
+        if let Some(root) = project
+            .roots()
+            .iter()
+            .filter(pending)
+            .filter(|root| Some(root.id()) == active || search)
+            .min_by_key(|root| Some(root.id()) != active)
+        {
+            let mode = if self.workspace.can_index_root() {
+                BuildTreeInspection::Scan
+            } else {
+                BuildTreeInspection::Probe
+            };
+            return Some(BuildRequest::new(
+                WatchScope {
+                    project: project.id(),
+                    binding: root.binding(),
+                },
+                epoch,
+                self.build_live.generation,
+                mode,
+                false,
+                false,
+            ));
+        }
+        // Первое событие после установки подписки сверяет дерево и JAR
+        // выбранной сборки; не запускаем перед ним вторую SHA-проверку.
+        if let Some(request) = self.build_live.take() {
+            return Some(request);
+        }
+        let root = project.roots().iter().find(|root| {
+            Some(root.id()) == active
+                && root.artifacts().is_none()
+                && self.workspace.root_binding(root.id()) == Some(&root.binding())
+        })?;
+        let scope = WatchScope {
+            project: project.id(),
+            binding: root.binding(),
+        };
+        // Сразу после публикации ленивого дерева scope ещё не пересчитан.
+        // Видимая панель на следующем пробуждении установит подписку;
+        // проверка JAR до её первого события была бы лишней.
+        if (self.panel_visible(PanelId::Project) || self.panel_visible(PanelId::Plugins))
+            && !self
+                .build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(owner, watched)| *owner == epoch && *watched == scope)
+        {
+            return None;
+        }
+        if self
+            .build_live
+            .scope
+            .as_ref()
+            .is_some_and(|(owner, watched)| *owner == epoch && *watched == scope)
+            && self.build_live.available.is_none()
+        {
+            return None;
+        }
+        // При скрытой/недоступной подписке проверка выбранного ядра всё
+        // равно конечна. Нет проверки невыбранных сборок ради открытия проекта.
+        Some(BuildRequest::new(
+            scope,
+            epoch,
+            self.build_live.generation,
+            BuildTreeInspection::Skip,
+            false,
+            true,
+        ))
+    }
+
+    pub(crate) fn build_request_current(&self, request: &BuildRequest) -> bool {
+        if request.epoch != self.workspace.epoch()
+            || request.generation != self.build_live.generation
+            || self.workspace.project_id() != Some(request.scope.project)
+            || self.workspace.root_binding(request.scope.binding.id())
+                != Some(&request.scope.binding)
+        {
+            return false;
+        }
+        if request.watched {
+            return self
+                .build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(_, scope)| *scope == request.scope);
+        }
+        let root = request.scope.binding.id();
+        let active = self.workspace.active_root();
+        if request.tree_mode == BuildTreeInspection::Skip {
+            return active == Some(root);
+        }
+        if self.workspace.root_health(root) != Some(RootHealth::Pending) {
+            return false;
+        }
+        // При смене сборки или закрытии поиска незапрошенное дерево не
+        // публикуется. Уже установленные снимки не теряем.
+        active == Some(root)
+            || (self
+                .search
+                .as_ref()
+                .is_some_and(|search| search.needs_index())
+                && active
+                    .is_none_or(|id| self.workspace.root_health(id) != Some(RootHealth::Pending)))
+    }
+
+    pub(crate) fn build_request_should_continue(&self, request: &BuildRequest) -> bool {
+        self.build_request_current(request)
+            && !(request.artifacts
+                && self.workspace.has_pending_roots()
+                && self
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.needs_index()))
     }
 
     pub(crate) fn complete_build(
@@ -104,38 +269,77 @@ impl Presentation {
         request: BuildRequest,
         result: Result<BuildSnapshot, ProjectError>,
     ) -> bool {
-        let live = &mut self.build_live;
-        if live.generation != request.generation
-            || !live.scope.as_ref().is_some_and(|(epoch, scope)| {
-                *epoch == self.workspace.epoch() && *scope == request.scope
-            })
-        {
+        if !self.build_request_current(&request) {
             return false;
+        }
+        let live = &mut self.build_live;
+        if request.cancel.load(Ordering::Relaxed) {
+            if request.watched {
+                live.wanted = Some(live.wanted.unwrap_or(false) || request.artifacts);
+            }
+            return false;
+        }
+        if !request.watched {
+            if request.tree_mode != BuildTreeInspection::Skip {
+                let tree = result
+                    .and_then(|snapshot| snapshot.tree.ok_or(ProjectError::InvalidMetadata)?);
+                let changed = self.workspace.complete_pending_root(
+                    request.scope.binding.id(),
+                    tree.as_ref()
+                        .map(|tree| tree.as_ref())
+                        .map_err(|error| *error),
+                );
+                if changed {
+                    self.complete_search_index();
+                }
+                return changed;
+            }
+            if live
+                .scope
+                .as_ref()
+                .is_some_and(|(_, scope)| *scope == request.scope)
+                && live.wanted == Some(true)
+            {
+                return false;
+            }
+            let artifacts = result
+                .ok()
+                .and_then(|snapshot| snapshot.artifacts)
+                .unwrap_or_else(BuildArtifacts::incomplete);
+            return self
+                .projects
+                .update_build_artifacts(&request.scope, artifacts);
         }
 
         if let Some(waiting) = &mut live.wanted {
-            // Снимок уже заведомо промежуточный. Не показываем его
-            // даже на один кадр и не теряем ещё не опубликованную проверку JAR.
             *waiting |= request.artifacts;
             return false;
         }
         let Ok(snapshot) = result else {
             return live.tree_incomplete.replace(true) != Some(true);
         };
+        let Some(tree) = snapshot.tree else {
+            return false;
+        };
+        let tree = tree.and_then(|tree| tree.ok_or(ProjectError::InvalidMetadata));
         let (tree_changed, incomplete) = self
             .workspace
-            .replace_live_snapshot(request.scope.binding.id(), snapshot.tree);
+            .replace_live_snapshot(request.scope.binding.id(), tree);
         let notice_changed = live.tree_incomplete.replace(incomplete) != Some(incomplete);
         let artifacts_changed = snapshot.artifacts.is_some_and(|artifacts| {
             self.projects
                 .update_build_artifacts(&request.scope, artifacts)
         });
-        // Те же FileId/FolderId, фокус, буферы и открытые вкладки.
-        // Вкладка в своём прежнем состоянии, даже если путь исчез.
+        if tree_changed {
+            self.search_tree_changed();
+        }
         tree_changed || notice_changed || artifacts_changed
     }
 
     pub(super) fn build_notice(&self, root: msstudio::projects::ServerRootId) -> Option<Key> {
+        if self.workspace.root_health(root) == Some(RootHealth::Pending) {
+            return Some(Key::ProjectTreeLoading);
+        }
         let live = &self.build_live;
         let scoped = live.scope.as_ref().is_some_and(|(epoch, scope)| {
             *epoch == self.workspace.epoch()

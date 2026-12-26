@@ -39,7 +39,9 @@ impl Workspace {
     }
 
     pub(crate) fn set_tree_scroll(&mut self, root: ServerRootId, x: u32, y: u32) -> bool {
-        if self.active_root != Some(root) {
+        if self.active_root != Some(root)
+            || self.root_health(root) == Some(super::RootHealth::Pending)
+        {
             return false;
         }
         self.restore_tree_scroll = None;
@@ -107,8 +109,9 @@ impl Workspace {
         let expanded = self
             .expanded
             .iter()
-            .filter_map(|id| {
-                let path = self.folders.get(id)?;
+            .filter_map(|id| self.folders.get(id))
+            .chain(self.pending_expanded.iter())
+            .filter_map(|path| {
                 let cost = session_path_cost(path);
                 if cost > budget {
                     return None;
@@ -157,7 +160,8 @@ impl Workspace {
         paths: &[ProjectFileId],
         mut read: impl FnMut(
             &ProjectFileId,
-        ) -> Result<super::LoadedDocument, msstudio::projects::ProjectError>,
+        )
+            -> Result<Option<super::LoadedDocument>, msstudio::projects::ProjectError>,
     ) -> bool {
         if paths.is_empty() {
             return false;
@@ -185,12 +189,13 @@ impl Workspace {
                 continue;
             }
             match read(path) {
-                Ok(document) => {
+                Ok(Some(document)) => {
                     if !self.insert_loaded(id, document) {
                         self.fail_deferred_load(id, DeferredError::CacheFull);
                         skipped = true;
                     }
                 }
+                Ok(None) => self.fail_deferred_load(id, DeferredError::RecoveryLarge),
                 Err(error) => {
                     self.fail_deferred_load(id, DeferredError::Read(error.into()));
                     skipped = true;
@@ -236,6 +241,11 @@ impl Workspace {
             .filter(|path| current.contains(&path.root_id()))
             .collect();
         self.expanded.clear();
+        self.pending_expanded = wanted
+            .iter()
+            .filter(|path| self.root_health(path.root_id()) == Some(super::RootHealth::Pending))
+            .map(|path| (**path).clone())
+            .collect();
         for (&folder, path) in &self.folders {
             if wanted.contains(path) {
                 self.expanded.insert(folder);
@@ -345,6 +355,14 @@ impl Workspace {
             let accepted = match read(&source) {
                 Ok(super::RestoredFile::Text(document)) => self.insert_loaded(id, *document),
                 Ok(super::RestoredFile::Image(format)) => self.insert_image_marker(id, format),
+                Ok(super::RestoredFile::LargeText(handle)) => {
+                    self.insert_large_text(id, handle, None)
+                }
+                Ok(super::RestoredFile::DeferredRecovery) => {
+                    self.defer_tab(id, true);
+                    self.fail_deferred_load(id, DeferredError::RecoveryLarge);
+                    true
+                }
                 Err(error) => {
                     self.fail_deferred_load(id, DeferredError::Read(error.into()));
                     skipped = true;

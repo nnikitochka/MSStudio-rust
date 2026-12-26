@@ -13,10 +13,12 @@ use msstudio::session::{SessionRepository, SessionState, WindowState};
 use std::time::{Duration, Instant};
 
 mod chrome;
+mod continuous_text;
 mod double_shift;
 mod editor;
 mod file_drop;
 mod icons;
+mod large_text;
 mod layout;
 mod logs;
 mod materials;
@@ -28,7 +30,9 @@ mod run_settings;
 mod save;
 mod scroll;
 mod search;
+mod selection_scroll;
 mod server_run;
+mod settings;
 mod switcher;
 mod terminal;
 #[cfg(test)]
@@ -380,6 +384,16 @@ impl Studio {
         match effect {
             Effect::None => {}
             Effect::Changed => context.request_repaint(),
+            Effect::AppearanceChanged => {
+                let appearance = self.presentation.appearance();
+                let scale_changed =
+                    context.zoom_factor() != f32::from(appearance.scale.percent()) / 100.;
+                widgets::apply_appearance(context, appearance);
+                if scale_changed {
+                    self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
+                    context.request_repaint_after(Duration::from_millis(450));
+                }
+            }
             Effect::Window(action) => window::apply_window_action(context, action),
             Effect::Project(operation) => {
                 self.project_io.submit(context, operation);
@@ -540,6 +554,16 @@ impl Studio {
             let effect = self.presentation.complete_project(result);
             self.apply_effect(context, effect);
         }
+        if let Some((request, result)) = self.project_io.take_large_completed()
+            && self.presentation.complete_large_read(request, result)
+        {
+            context.request_repaint();
+        }
+        if !self.project_io.large_pending()
+            && let Some(request) = self.presentation.take_large_read_request()
+        {
+            self.project_io.submit_large_read(context, request);
+        }
         // Scope must reflect a new project/relink completion in this same
         // frame before accepting a log result or painting the workspace.
         if self.presentation.sync_logs() {
@@ -551,6 +575,8 @@ impl Studio {
         {
             context.request_repaint();
         }
+        self.project_io
+            .cancel_stale_build(|request| self.presentation.build_request_should_continue(request));
         if self.presentation.build_refresh_allowed() {
             if let Some((request, result)) = self.project_io.take_build_completed()
                 && self.presentation.complete_build(request, result)
@@ -599,7 +625,9 @@ impl Studio {
                     self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
                     // Единственный отложенный кадр после запроса оконному менеджеру.
                     context.request_repaint_after(Duration::from_millis(450));
+                    let appearance = state.appearance;
                     let effect = self.presentation.load_session(state);
+                    widgets::apply_appearance(context, appearance);
                     if failed {
                         self.presentation.session_notice(Key::SessionLoadError);
                     }
@@ -692,6 +720,21 @@ impl Studio {
             self.apply_effect(ui.ctx(), effect);
             let effect = self.presentation.request_active_image();
             self.apply_effect(ui.ctx(), effect);
+            let effect = self.presentation.request_active_large_text();
+            self.apply_effect(ui.ctx(), effect);
+        }
+        // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
+        if self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && !project::drag::captured(ui.ctx())
+            && !eframe::egui::Popup::is_any_open(ui.ctx())
+            && self.presentation.can_open_settings()
+            && ui.ctx().input_mut(|input| {
+                input.consume_key(Modifiers::CTRL | Modifiers::ALT, KeyboardKey::S)
+            })
+        {
+            self.apply_actions(ui.ctx(), vec![Action::OpenSettings]);
         }
         let terminal_owner = self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
@@ -801,6 +844,15 @@ impl Studio {
             return;
         }
         project::menu::clear_picker_anchor(ui.ctx());
+        if let Some(settings) = self.presentation.settings_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            for action in self.settings_modal(ui, settings) {
+                let effect = self.presentation.dispatch_settings(action);
+                self.apply_effect(ui.ctx(), effect);
+            }
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
         if let Some(settings) = self.presentation.run_settings_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.run_settings_modal(ui, settings) {
@@ -859,6 +911,12 @@ impl Studio {
         if let Some(uncertain) = self.presentation.move_uncertain_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.move_uncertain_modal(ui, uncertain);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(large) = self.presentation.large_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.large_text_modal(ui, large);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }

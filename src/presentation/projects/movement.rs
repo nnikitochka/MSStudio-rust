@@ -32,6 +32,7 @@ pub(crate) enum MoveDecision {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MoveTask {
+    pub(crate) loaded_roots: Vec<ServerRootId>,
     pub request: MoveRequest,
     pub seed: TreeMoveSeed,
     pub folder: Option<FolderId>,
@@ -189,6 +190,7 @@ impl Presentation {
             return Effect::Changed;
         };
         let task = MoveTask {
+            loaded_roots: self.workspace.loaded_root_ids(),
             seed: intent.seed,
             folder: intent.folder,
             request: MoveRequest {

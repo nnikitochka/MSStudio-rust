@@ -81,6 +81,7 @@ pub(super) struct Appearance<'a> {
     pub theme: &'a Palette,
     pub editable: bool,
     pub composing: bool,
+    pub loaded_scope: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -398,9 +399,16 @@ pub(super) fn render(
         theme,
         editable,
         composing,
+        loaded_scope,
     } = appearance;
     let replacing = state.mode == Some(Mode::Replace);
-    let (caption, error) = status(state, language);
+    let (mut caption, error) = status(state, language);
+    if loaded_scope {
+        if !caption.is_empty() {
+            caption.push_str(" · ");
+        }
+        caption.push_str(language.text(Key::LargeTextFindScope));
+    }
     let width_sample = language
         .text(Key::EditorFindCount)
         .replace("{current}", "9888")
@@ -516,7 +524,11 @@ pub(super) fn render(
         g.query,
         query_id,
         &mut state.query,
-        language.text(Key::EditorFindQuery),
+        language.text(if loaded_scope {
+            Key::LargeTextFindQuery
+        } else {
+            Key::EditorFindQuery
+        }),
         QUERY_LIMIT,
         theme,
         error,
@@ -579,6 +591,10 @@ pub(super) fn render(
         .as_ref()
         .is_some_and(|snapshot| !snapshot.matches.limited);
     if g.status.is_positive() {
+        if loaded_scope {
+            bar.interact(g.status, widget.with("large-find-scope"), Sense::hover())
+                .on_hover_text(language.text(Key::LargeTextFindQuery));
+        }
         bar.painter_at(g.status.intersect(bar.clip_rect())).text(
             g.status.center(),
             Align2::CENTER_CENTER,

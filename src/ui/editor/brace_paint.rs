@@ -76,6 +76,44 @@ impl<'a> BracePaint<'a> {
         }
     }
 
+    pub(super) fn folded_row(
+        &self,
+        painter: &Painter,
+        visual: &super::viewport::VisualLine,
+        origin: Pos2,
+        row: Rect,
+        search: Option<(&[Range<usize>], Option<usize>)>,
+    ) {
+        let Some(map) = visual.fold_map() else { return };
+        let galley = &visual.galley;
+        for byte in self.offsets() {
+            let Some(index) = map.source_glyph_index(byte, galley.text()) else {
+                continue;
+            };
+            let Some((local_byte, _)) = galley.text().char_indices().nth(index) else {
+                continue;
+            };
+            let cursor = galley.layout_from_cursor(eframe::egui::text::CCursor::new(index));
+            let selected = search.and_then(|(ranges, _)| {
+                let i = ranges.partition_point(|r| r.end <= byte);
+                ranges.get(i).filter(|r| r.contains(&byte)).map(|_| i)
+            });
+            let bg = match selected {
+                Some(i) if search.is_some_and(|(_, selected)| selected == Some(i)) => None,
+                Some(_) => Some(color(self.palette.find_result)),
+                None => Some(color(self.palette.current_line)),
+            };
+            self.cell(
+                painter,
+                galley,
+                origin,
+                (cursor.row, cursor.column.0, local_byte),
+                bg,
+                (!visual.is_markdown()).then_some(row),
+            );
+        }
+    }
+
     fn cell(
         &self,
         painter: &Painter,
@@ -170,6 +208,7 @@ mod tests {
                 .nth(caret.1.saturating_sub(1))
                 .map_or(line.len(), |(byte, _)| byte);
         EditorDocument {
+            folding: None,
             epoch: 1,
             id: FileId::Live(1),
             generation: 1,
@@ -209,6 +248,7 @@ mod tests {
             let mut actions = Vec::new();
             if preview {
                 let raw = EditorDocument {
+                    folding: None,
                     epoch: doc.epoch,
                     id: doc.id,
                     generation: doc.generation,

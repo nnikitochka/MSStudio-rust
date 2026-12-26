@@ -150,7 +150,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 4],
+    pub items: [MenuItem; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -369,6 +369,7 @@ impl ProjectRow {
 }
 
 pub(crate) struct ProjectModel {
+    pub loading: bool,
     pub root: Option<ServerRootId>,
     pub root_revision: u64,
     pub repair: Option<(String, RootControls)>,
@@ -406,6 +407,7 @@ pub(crate) struct EditorDocument {
     pub generation: u64,
     pub editable: bool,
     pub editor_buffer: Option<super::BufferView>,
+    pub folding: Option<crate::workspace::FoldView>,
     pub document: PreviewText,
     pub caret: (usize, usize),
     pub reveal_caret: bool,
@@ -424,6 +426,16 @@ pub(crate) struct EditorDeferred {
     pub retry: bool,
 }
 
+pub(crate) struct EditorLargeText {
+    pub id: FileId,
+    pub stream_generation: u64,
+    pub size: u64,
+    pub page: Option<msstudio::projects::LargeTextPage>,
+    pub loading: bool,
+    pub error: Option<Key>,
+    pub full_error: Option<Key>,
+}
+
 pub(crate) struct EditorModel {
     pub log: Option<super::LogViewerModel>,
     pub epoch: u64,
@@ -431,6 +443,8 @@ pub(crate) struct EditorModel {
     pub document: Option<EditorDocument>,
     pub image: Option<EditorImage>,
     pub deferred: Option<EditorDeferred>,
+    pub large_text: Option<EditorLargeText>,
+    pub full_mode: Option<(FileId, bool)>,
     pub empty_prompt: Key,
     pub empty_shortcut: Key,
     pub active: bool,
@@ -587,6 +601,30 @@ impl WorkbenchModel {
                 notice,
             })
         });
+        let large_text = current_file.and_then(|id| {
+            let tab = state.workspace.large_text(id)?;
+            Some(EditorLargeText {
+                id,
+                stream_generation: tab.generation,
+                size: tab.handle.size(),
+                page: tab.page.clone(),
+                loading: tab.loading,
+                full_error: tab.full_error.map(|error| match error {
+                    msstudio::projects::ProjectError::FileTooLarge => Key::LargeTextFullLimit,
+                    msstudio::projects::ProjectError::SaveUnsupported => {
+                        Key::LargeTextFullUnavailable
+                    }
+                    _ => super::projects::image_error_key(&error.into()),
+                }),
+                error: tab.error.map(|error| {
+                    if error == msstudio::projects::ProjectError::SaveConflict {
+                        Key::LargeTextChanged
+                    } else {
+                        super::projects::image_error_key(&error.into())
+                    }
+                }),
+            })
+        });
         let deferred = current_file.and_then(|id| {
             use crate::workspace::{DeferredError, DeferredState};
             let tab = state.workspace.deferred_tab(id)?;
@@ -596,6 +634,7 @@ impl WorkbenchModel {
                     super::projects::image_error_key(&error)
                 }
                 DeferredState::Failed(DeferredError::CacheFull) => Key::ProjectPreviewLimit,
+                DeferredState::Failed(DeferredError::RecoveryLarge) => Key::LargeRecoveryPending,
             };
             Some(EditorDeferred {
                 id,
@@ -649,7 +688,10 @@ impl WorkbenchModel {
                 branch_button: Control::unavailable(Key::ToolbarBranch, Icon::ChevronDown),
                 server_run: state.server_run_model(),
                 search: Control::new(Key::ToolbarSearch, Icon::Search, Action::OpenSearch),
-                settings: Control::unavailable(Key::ToolbarSettings, Icon::Settings),
+                settings: Control {
+                    enabled: state.can_open_settings(),
+                    ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
+                },
                 window_controls: [
                     Control::new(
                         Key::CloseWindow,
@@ -698,6 +740,10 @@ impl WorkbenchModel {
                     &mut rows,
                 );
                 ProjectModel {
+                    loading: state.workspace.active_root().is_some_and(|root| {
+                        state.workspace.root_health(root)
+                            == Some(crate::workspace::RootHealth::Pending)
+                    }),
                     root: state.workspace.active_root(),
                     root_revision: state
                         .workspace
@@ -796,6 +842,7 @@ impl WorkbenchModel {
                         generation: state.workspace.edit_generation(id),
                         editable: state.workspace.can_edit(id) && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
+                        folding: state.workspace.editor_folding(id),
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),
                         reveal_caret: state.reveal_caret == Some(id),
@@ -803,6 +850,15 @@ impl WorkbenchModel {
                 }),
                 image,
                 deferred,
+                large_text,
+                full_mode: current_file
+                    .filter(|&id| state.workspace.editor_full_mode(id))
+                    .map(|id| {
+                        (
+                            id,
+                            !state.project_busy() && state.workspace.can_refresh_from_disk(id),
+                        )
+                    }),
                 empty_prompt: if project_open || demo {
                     Key::EditorEmpty
                 } else {
@@ -965,6 +1021,13 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     )
                 },
                 shortcut: "Ctrl+Shift+F12",
+            },
+            MenuItem {
+                control: Control {
+                    enabled: state.can_open_settings(),
+                    ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
+                },
+                shortcut: "Ctrl+Alt+S",
             },
         ],
     }

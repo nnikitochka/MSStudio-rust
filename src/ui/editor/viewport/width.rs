@@ -71,8 +71,101 @@ struct CachedWidth {
     width: f32,
 }
 
+#[derive(Clone)]
+struct FoldedWidth {
+    owner: Id,
+    projection: Weak<msstudio::folding::FoldProjection>,
+    layout: Layout,
+    width: f32,
+}
+
+/// Same fixed-column optimization as ordinary width; hidden physical rows
+/// are never scanned or shaped. One scalar cached for the active projection.
+pub(in crate::ui::editor) fn measure_folded(
+    ui: &Ui,
+    owner: Id,
+    active: &crate::presentation::EditorDocument,
+    cell: f32,
+    palette: &EditorPalette,
+    language: crate::localization::Localization,
+) -> Option<f32> {
+    let projection = super::super::folding::projection(active)?;
+    let id = Id::unique("active-folded-extent");
+    let layout = Layout::new(ui, &active.document, false);
+    if let Some(known) = ui.ctx().data(|data| data.get_temp::<FoldedWidth>(id))
+        && known.owner == owner
+        && known.layout == layout
+        && known.projection.ptr_eq(&Arc::downgrade(projection))
+    {
+        return Some(known.width);
+    }
+    let mono = fixed_font(ui);
+    let mut longest = None::<(usize, usize)>;
+    let mut width = text_inset() + END_PADDING;
+    let doc = &active.document;
+    let actual = |row| {
+        super::super::folding::layout(ui.painter(), active, row, None, None, palette, language)
+            .width(cell)
+    };
+    let mut collapsed = projection.effective_regions().peekable();
+    for row in 0..projection.line_count() {
+        let physical = projection.physical_row(row).expect("valid visual row");
+        let mut folded = false;
+        while collapsed
+            .peek()
+            .is_some_and(|r| projection.visual_row(doc.line_index(r.range().start)) == Some(row))
+        {
+            collapsed.next();
+            folded = true;
+        }
+        let columns = mono
+            .then(|| {
+                if !folded {
+                    return fixed_columns(doc.line(physical));
+                }
+                use msstudio::folding::RowPart;
+                let projected = projection.row(super::super::folding::snapshot(active)?, row)?;
+                projected.parts().try_fold(0usize, |sum, part| {
+                    let columns = match part {
+                        RowPart::Source(range) => fixed_columns(&doc.text[range]),
+                        RowPart::Placeholder(region) => {
+                            fixed_columns(&super::super::folding::label(language, &region.label))
+                        }
+                    }?;
+                    Some(sum + columns)
+                })
+            })
+            .flatten();
+        if let Some(columns) = columns {
+            if longest.is_none_or(|(previous, _)| columns > previous) {
+                longest = Some((columns, row));
+            }
+        } else {
+            width = width.max(actual(row));
+        }
+    }
+    if let Some((_, row)) = longest {
+        width = width.max(actual(row));
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            id,
+            FoldedWidth {
+                owner,
+                projection: Arc::downgrade(projection),
+                layout,
+                width,
+            },
+        )
+    });
+    Some(width)
+}
+
 pub(in crate::ui::editor) fn clear(context: &eframe::egui::Context) {
-    context.data_mut(|data| data.remove::<CachedWidth>(Id::unique("active-document-extent")));
+    context.data_mut(|data| {
+        data.remove::<CachedWidth>(Id::unique("active-document-extent"));
+        data.remove::<FoldedWidth>(Id::unique("active-folded-extent"));
+    });
 }
 
 /// Только одна активная ширина, без удержания прежнего содержимого или

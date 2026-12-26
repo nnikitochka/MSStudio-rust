@@ -41,7 +41,13 @@ pub(super) fn highlight(
     deadline: Instant,
 ) -> Result<(Vec<YamlHighlight>, Structure), YamlDiagnosticKind> {
     let grammar = GRAMMAR
-        .get_or_init(|| Grammar::new(tree_sitter_yaml::LANGUAGE.into(), IDEA_HIGHLIGHTS_QUERY))
+        .get_or_init(|| {
+            Grammar::new(
+                tree_sitter_yaml::LANGUAGE.into(),
+                IDEA_HIGHLIGHTS_QUERY,
+                crate::syntax::FoldLanguage::Yaml,
+            )
+        })
         .as_ref()
         .ok_or(YamlDiagnosticKind::Unavailable)?;
 

@@ -324,6 +324,72 @@ impl Studio {
             .replace("{message}", self.localization.text(error_key(format, kind)))
     }
 
+    /// Mark precisely the visible source fragments or the atomic folded token
+    /// containing an error, without iterating through its hidden physical rows.
+    pub(super) fn folded_diagnostics(
+        &self,
+        painter: &Painter,
+        response: &Response,
+        document: &PreviewText,
+        visual: &VisualLine,
+        origin: Pos2,
+    ) -> bool {
+        let Some(format) = document.syntax_format() else {
+            return false;
+        };
+        let visible = visual.range();
+        let diagnostics = || {
+            document
+                .highlight_analysis()
+                .into_iter()
+                .flat_map(SyntaxAnalysis::display_diagnostics)
+                .filter(|d| {
+                    d.kind.is_error()
+                        && d.range.start <= visible.end
+                        && d.range.end >= visible.start
+                })
+        };
+        let mut found = false;
+        for diagnostic in diagnostics() {
+            found = true;
+            let start = document
+                .text
+                .floor_char_boundary(diagnostic.range.start.max(visible.start).min(visible.end));
+            let end = document
+                .text
+                .ceil_char_boundary(diagnostic.range.end.min(visible.end).max(start));
+            let end = if end == start {
+                document
+                    .text
+                    .get(start..)
+                    .and_then(|s| s.chars().next())
+                    .map_or(start, |c| start + c.len_utf8())
+                    .min(visible.end)
+            } else {
+                end
+            };
+            for rect in visual.range_rects(start..end, origin, 0.) {
+                error_wave(
+                    painter,
+                    rect.left(),
+                    rect.right(),
+                    rect.bottom() - 1.,
+                    color(self.palette.editor.error),
+                );
+            }
+        }
+        if found {
+            response.clone().on_hover_ui(|ui| {
+                ui.set_max_width(360.);
+                for diagnostic in diagnostics() {
+                    let (line, column) = document.line_column(diagnostic.range.start);
+                    ui.label(self.syntax_error_location(format, diagnostic.kind, line, column));
+                }
+            });
+        }
+        found
+    }
+
     pub(super) fn syntax_diagnostics(
         &self,
         painter: &Painter,

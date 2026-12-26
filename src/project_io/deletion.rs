@@ -73,6 +73,7 @@ pub(super) fn execute(
                 current.check_catalog_snapshot(&task.request.expected)?;
                 Ok(affected
                     .into_iter()
+                    .filter(|root| task.loaded_roots.contains(root))
                     .map(|root| (root, current.scan_root(&root)))
                     .collect::<Vec<_>>())
             })

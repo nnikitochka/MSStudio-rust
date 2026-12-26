@@ -5,6 +5,9 @@ use std::{cmp::Reverse, ops::Range, time::Instant};
 
 use tree_sitter::Node;
 
+use super::folds::{Collector, FoldLanguage};
+use crate::folding::FoldIndex;
+
 const MAX_NODES: usize = 16_384;
 const NO_PARENT: u32 = u32::MAX;
 
@@ -16,6 +19,7 @@ pub(crate) struct Structure {
     complete: bool,
     escapes: Vec<Range<u32>>,
     multiline_plain: Vec<Range<u32>>,
+    folds: FoldIndex,
 }
 
 #[derive(Debug)]
@@ -37,8 +41,14 @@ impl Structure {
         }
     }
 
-    pub(crate) fn from_tree(root: Node<'_>, deadline: Instant) -> Self {
+    pub(crate) fn from_tree(
+        root: Node<'_>,
+        source: &str,
+        deadline: Instant,
+        language: FoldLanguage,
+    ) -> Self {
         let complete = !root.has_error();
+        let mut folds = complete.then(|| Collector::new(language, root));
         let mut ranges = Vec::new();
         let mut escapes = Vec::new();
         let mut multiline_plain = Vec::new();
@@ -49,6 +59,9 @@ impl Structure {
                 return Self::default();
             }
             let valid = !node.has_error();
+            if let Some(folds) = &mut folds {
+                folds.visit(source, node);
+            }
             if valid
                 && matches!(node.kind(), "plain_scalar" | "block_scalar")
                 && node.start_position().row < node.end_position().row
@@ -74,6 +87,11 @@ impl Structure {
                     structure.complete = complete;
                     structure.set_escapes(escapes);
                     structure.multiline_plain = multiline_plain;
+                    if Instant::now() < deadline
+                        && let Some(folds) = folds
+                    {
+                        structure.folds = folds.finish(source);
+                    }
                     return structure;
                 }
             }
@@ -117,6 +135,7 @@ impl Structure {
             complete: true,
             escapes: Vec::new(),
             multiline_plain: Vec::new(),
+            folds: FoldIndex::default(),
         }
     }
 
@@ -135,6 +154,7 @@ impl Structure {
     }
 
     pub(crate) fn shift(&mut self, offset: usize) {
+        self.folds.shift(offset);
         let offset = offset as u32;
         for node in &mut self.nodes {
             node.start += offset;
@@ -187,8 +207,17 @@ impl Structure {
             )
     }
 
+    pub(crate) fn set_folds(&mut self, folds: FoldIndex) {
+        self.folds = folds;
+    }
+
+    pub(super) fn folds(&self) -> &FoldIndex {
+        &self.folds
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Span>()
             + (self.escapes.capacity() + self.multiline_plain.capacity()) * size_of::<Range<u32>>()
+            + self.folds.bytes()
     }
 }

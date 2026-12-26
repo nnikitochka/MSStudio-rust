@@ -27,6 +27,11 @@ const MAX_STATE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::appearance::AppearanceSettings::is_default"
+    )]
+    pub appearance: crate::appearance::AppearanceSettings,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,

@@ -53,6 +53,7 @@ fn example(project: &Project) -> SessionState {
     let file = ProjectFileId::new(server, "config.yml".into());
     let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
     SessionState {
+        appearance: crate::appearance::AppearanceSettings::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
             project_id: project.id(),

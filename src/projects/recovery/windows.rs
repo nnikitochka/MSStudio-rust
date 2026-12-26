@@ -1,4 +1,5 @@
-//! Windows backend; формат Identity/StoredDraft и протокол журнала совпадают с Linux.
+//! Windows backend: обычный журнал v1 и проверенные операции с NTFS.
+//! Полный режим требует отдельной адаптации общего формата v2.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -189,6 +190,34 @@ impl RecoveryRepository {
             }
         })?;
         storage.replace(&name, &bytes, existing.as_ref())
+    }
+
+    /// Метаданные проверенной записи v1; не удаляем и не синхронизируем её
+    /// с серверным файлом при одном лишь определении формата вкладки.
+    pub fn draft_lengths(
+        &self,
+        project: &Project,
+        id: &ProjectFileId,
+    ) -> Result<Option<(usize, usize)>, ProjectError> {
+        let identity = Identity::new(project, id)?;
+        let Some(storage) = self.locked_storage(project, false)? else {
+            return Ok(None);
+        };
+        Ok(storage
+            .read_matching(&identity, &identity.name()?)?
+            .map(|draft| (draft.baseline.len(), draft.text.len())))
+    }
+
+    /// Прежний приватный JSON-журнал ограничен обычными снимками. Без
+    /// безопасной записи и восстановления v2 полный режим недоступен.
+    pub fn check_full_edit_capacity(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+        _: usize,
+        _: usize,
+    ) -> Result<(), ProjectError> {
+        Err(ProjectError::SaveUnsupported)
     }
 
     /// Переносит в оригинал только точно подтверждённую ревизию журнала.

@@ -49,6 +49,18 @@ pub(crate) enum SyntaxAnalysis {
     Hocon(HoconAnalysis),
 }
 
+impl SyntaxAnalysis {
+    pub(super) fn folds(&self) -> &msstudio::folding::FoldIndex {
+        match self {
+            Self::Yaml(a) => a.folds(),
+            Self::Toml(a) => a.folds(),
+            Self::Properties(a) => a.folds(),
+            Self::Json(a) => a.folds(),
+            Self::Hocon(a) => a.folds(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SyntaxDiagnosticKind {
     Syntax,

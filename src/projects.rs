@@ -20,6 +20,7 @@ mod file_copy;
 mod file_entry;
 mod images;
 mod import;
+mod large_text;
 mod logger_profile;
 mod logs;
 mod materials;
@@ -49,8 +50,9 @@ pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,
 };
 pub use logs::{
-    DURATION_BATCH, LOG_PAGE_BYTES, LogDurationResult, LogEntry, LogError, LogHit, LogIdentity,
-    LogListing, LogPage, LogScope, LogSearchResult, LogsRepository, MAX_QUERY_CHARS, OpenLog,
+    DURATION_BATCH, LOG_PAGE_BYTES, LogAnalysis, LogAnalysisResult, LogEntry, LogError, LogHit,
+    LogIdentity, LogListing, LogPage, LogScope, LogSearchResult, LogSeverityCounts, LogWindow,
+    LogsRepository, MAX_QUERY_CHARS, OpenLog,
 };
 pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
@@ -58,7 +60,7 @@ pub use naming::{
     EntryKind, NameChange, NameEditing, NameFailure, NameInput, NameIntent, NameRequest,
     NamedEntry, PrefixChange, PreparedName, valid_entry_name,
 };
-pub use recovery::{RecoveryDraft, RecoveryRepository};
+pub use recovery::{FULL_EDIT_SUPPORTED, RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
 pub use run_settings::{
@@ -79,7 +81,16 @@ pub use undo::{
     FileUndo, UndoChange, UndoFailure, UndoKind, UndoOutcome, UndoRebase, UndoReceipt, UndoRequest,
 };
 
+pub use large_text::{
+    LARGE_TEXT_CONFIRM_BYTES, LARGE_WINDOW_BYTES, LARGE_WINDOW_KEEP_BYTES, LARGE_WINDOW_KEEP_LINES,
+    LARGE_WINDOW_LINES, LargePagePosition, LargeText, LargeTextPage, LargeWindowPosition,
+    validate_large_editor_shape,
+};
+
+/// Small automatic editor/search/analysis limit, independent of explicit full mode.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Upper bound for explicitly admitted full editor documents and durable drafts.
+pub const MAX_FULL_EDIT_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_ROOTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -202,8 +213,16 @@ impl ServerRoot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildTreeInspection {
+    Skip,
+    Scan,
+    /// Общий бюджет узлов исчерпан: проверяем доступность, не строим дерево.
+    Probe,
+}
+
 pub struct BuildSnapshot {
-    pub tree: Result<ProjectTree, ProjectError>,
+    pub tree: Option<Result<Option<ProjectTree>, ProjectError>>,
     pub artifacts: Option<BuildArtifacts>,
 }
 
@@ -226,6 +245,13 @@ impl Project {
 
     pub fn roots(&self) -> &[ServerRoot] {
         &self.roots
+    }
+
+    /// Начальное открытие не выдаёт старые данные каталога за проверку JAR.
+    pub fn clear_legacy_core(&mut self) {
+        for root in &mut self.roots {
+            root.legacy_core = None;
+        }
     }
 
     /// Сохраняет уже проверенные снимки неизменившихся привязок.
@@ -407,6 +433,14 @@ impl Project {
 /// без изменений; BOM — допустимый символ Unicode.
 pub fn validate_text(text: &str) -> Result<(), ProjectError> {
     if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(ProjectError::FileTooLarge);
+    }
+    validate_edit_text(text)
+}
+
+/// Validates actual UTF-8 bytes for the independently capped full editor.
+pub fn validate_edit_text(text: &str) -> Result<(), ProjectError> {
+    if text.len() > MAX_FULL_EDIT_BYTES {
         return Err(ProjectError::FileTooLarge);
     }
     if text.chars().any(|ch| {

@@ -4,6 +4,8 @@
 mod build_live;
 pub(crate) mod diagnostic;
 mod editing;
+#[cfg(test)]
+mod folding_tests;
 mod logs;
 mod panels;
 mod plugins;
@@ -11,6 +13,8 @@ mod projects;
 mod search;
 mod server_run;
 mod session;
+mod settings;
+pub(crate) use settings::{SettingsAction, SettingsModel};
 
 pub(crate) use crate::workspace::editor_commands::{
     Operation as EditorOperation, diagnostic::DiagnosticDirection,
@@ -21,7 +25,8 @@ pub(crate) use crate::workspace::{
 pub(crate) use build_live::BuildRequest;
 pub(crate) use editing::EditExit;
 pub(crate) use logs::{
-    DisplayLogPage, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel, LogsModel,
+    DisplayLogPage, LogByteMap, LogOperation, LogQueryEdit, LogRequest, LogResult, LogViewerModel,
+    LogsModel, severity_style,
 };
 use msstudio::{
     config_search::SearchWorker,
@@ -37,11 +42,12 @@ pub(crate) use projects::{
 pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
-    ImportResolution, ImportTarget, MaterialAction, MaterialDialogModel, MaterialDialogState,
-    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel,
-    NameRun, NameTask, NameUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion,
-    ProjectManagerModel, ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
-    TreePathPicker, UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
+    ImportResolution, ImportTarget, LargeDialogModel, LargePageAction, LargeReadRequest,
+    MaterialAction, MaterialDialogModel, MaterialDialogState, MoveDecision, MoveDialogModel,
+    MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel, NameRun, NameTask, NameUpdate,
+    PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker,
+    UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -169,6 +175,22 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    ToggleFold(
+        FileId,
+        u64,
+        u64,
+        msstudio::editor_engine::Revision,
+        u64,
+        u32,
+    ),
+    ExpandFold(
+        FileId,
+        u64,
+        u64,
+        msstudio::editor_engine::Revision,
+        u32,
+        u32,
+    ),
     NavigateDiagnostic(FileId, DiagnosticDirection),
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
@@ -178,13 +200,17 @@ pub(crate) enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     OpenRunSettings(ServerRootId),
+    OpenSettings,
     SearchLogs,
     MeasureLogDurations(u64, [usize; msstudio::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
     OpenLog(u64, usize),
     ActivateLog(u64),
     CloseLog(u64),
-    PageLog(u64, bool),
+    PageLog(u64, projects::LargePageAction),
+    PageLargeFile(FileId, projects::LargePageAction),
+    ResolveLargeFile(FileId, u64, bool),
+    OpenEconomicFile(FileId),
     RunServer(ServerRootId),
     RerunServer(ServerRootId, msstudio::terminal::TabId),
     StopServer(msstudio::terminal::TabId),
@@ -248,6 +274,7 @@ pub(crate) enum Action {
 pub(crate) enum Effect {
     None,
     Changed,
+    AppearanceChanged,
     Window(WindowAction),
     Project(ProjectOperation),
     Clipboard(String),
@@ -266,6 +293,7 @@ pub(crate) struct Presentation {
     projects: projects::Projects,
     logs: logs::LogsState,
     session: session::Session,
+    settings: settings::SettingsState,
     visible: [bool; 4],
     restore_panels: Option<([bool; 4], Option<PanelId>)>,
     focus: FocusTarget,
@@ -309,6 +337,7 @@ impl Presentation {
             projects: projects::Projects::default(),
             logs: logs::LogsState::default(),
             session: session::Session::default(),
+            settings: settings::SettingsState::default(),
             visible: [true, true, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
@@ -412,6 +441,30 @@ impl Presentation {
             self.search_worker.cancel();
         }
         closed
+    }
+
+    pub(super) fn complete_search_index(&mut self) {
+        if let Some(search) = &mut self.search
+            && search.index_ready(&self.workspace)
+        {
+            search.restart_content(
+                &mut self.search_worker,
+                self.projects.active_project(),
+                &self.workspace,
+            );
+        }
+    }
+
+    pub(super) fn search_tree_changed(&mut self) {
+        if let Some(search) = &mut self.search
+            && search.tree_changed(&self.workspace)
+        {
+            search.restart_content(
+                &mut self.search_worker,
+                self.projects.active_project(),
+                &self.workspace,
+            );
+        }
     }
 
     pub(crate) fn dispatch_search(&mut self, action: SearchAction) -> Effect {
@@ -589,6 +642,17 @@ impl Presentation {
             || self.workspace.open_files().contains(&file)
         {
             let changed = self.workspace.open(file);
+            if self
+                .workspace
+                .large_text(file)
+                .is_some_and(|tab| tab.page.is_none() && tab.error.is_none())
+            {
+                self.set_focus(FocusTarget::Editor);
+                if changed || blurred {
+                    self.session_changed();
+                }
+                return self.request_large_page(file, projects::LargePageAction::Resume);
+            }
             return if self.set_focus(FocusTarget::Editor) || changed || blurred {
                 Effect::Changed
             } else {
@@ -691,7 +755,11 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
-        if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
+        if (self.projects.run_settings.is_some()
+            || self.settings_open()
+            || self.projects.large_confirmation.is_some())
+            && !matches!(action, Action::Window(_))
+        {
             return self.dispatch_action(action);
         }
         match action {
@@ -718,6 +786,24 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if let Some(pending) = &self.projects.large_confirmation
+            && !matches!(action, Action::Window(_))
+        {
+            return match action {
+                Action::ResolveLargeFile(id, serial, confirm) => {
+                    self.resolve_large_file(id, serial, confirm)
+                }
+                Action::Escape => self.resolve_large_file(pending.id, pending.serial, false),
+                _ => Effect::None,
+            };
+        }
+        if self.settings_open() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_settings(SettingsAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
         if self.naming_active() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_name(NameAction::Cancel)
@@ -837,6 +923,57 @@ impl Presentation {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
+            Action::ToggleFold(file, epoch, generation, revision, token, region) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                {
+                    false
+                } else {
+                    let before = self.workspace.caret(file);
+                    let changed = self.workspace.toggle_editor_fold(
+                        file,
+                        epoch,
+                        generation,
+                        revision,
+                        token,
+                        region as usize,
+                    );
+                    if changed {
+                        self.set_focus(FocusTarget::Editor);
+                        if self.workspace.caret(file) != before {
+                            self.reveal_caret = Some(file);
+                        }
+                    }
+                    changed
+                }
+            }
+            Action::ExpandFold(file, epoch, generation, revision, start, end) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                {
+                    false
+                } else {
+                    let changed = self.workspace.expand_editor_fold(
+                        file,
+                        epoch,
+                        generation,
+                        revision,
+                        start as usize..end as usize,
+                    );
+                    if changed {
+                        self.set_focus(FocusTarget::Editor);
+                    }
+                    changed
+                }
+            }
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
             Action::SelectRoot(root) => return self.select_server_root(root),
@@ -846,6 +983,7 @@ impl Presentation {
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
+            Action::OpenSettings => return self.open_settings(),
             Action::SearchLogs => return self.refresh_logs_search(),
             Action::MeasureLogDurations(generation, rows, count) => {
                 return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);
@@ -854,7 +992,7 @@ impl Presentation {
             Action::OpenLog(generation, row) => return self.select_log(generation, row, true),
             Action::ActivateLog(id) => self.activate_log(id),
             Action::CloseLog(id) => self.close_log(id),
-            Action::PageLog(id, forward) => self.page_log(id, forward),
+            Action::PageLog(id, action) => self.page_log(id, action),
             Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
             Action::ToggleMenu => {
                 self.switcher = None;
@@ -909,6 +1047,9 @@ impl Presentation {
             Action::PrepareDelete(file) => return self.request_delete(file),
             Action::ResolveDelete(decision) => return self.resolve_delete(decision),
             Action::DismissDeleteUncertain => return self.dismiss_delete_uncertain(),
+            Action::PageLargeFile(file, page) => return self.request_large_page(file, page),
+            Action::ResolveLargeFile(..) => return Effect::None,
+            Action::OpenEconomicFile(id) => return self.open_economic_file(id),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {

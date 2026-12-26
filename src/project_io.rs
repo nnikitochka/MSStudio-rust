@@ -1,7 +1,11 @@
 //! Одноразовые фоновые операции. Файловая система не вызывается рендерами,
 //! завершение будит egui ровно один раз; нет постоянного сканера/таймера.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::Ordering,
+    mpsc::{self, Receiver, TryRecvError},
+};
 
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
@@ -14,8 +18,8 @@ use msstudio::projects::{
 use crate::{
     presentation::{
         BuildRequest, DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest,
-        LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation, RootChange,
-        RootUpdate,
+        LargeReadRequest, LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation,
+        RootChange, RootUpdate,
     },
     workspace::{
         LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
@@ -34,6 +38,10 @@ use directory_picker::choose_directory;
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    large_pending: Option<(
+        LargeReadRequest,
+        Receiver<Result<msstudio::projects::LargeTextPage, ProjectError>>,
+    )>,
     log_pending: Option<(u64, Receiver<LogResult>)>,
     log_watch: DirectorySubscription,
     build_watch: DirectorySubscription,
@@ -94,6 +102,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            large_pending: None,
             log_pending: None,
             log_watch: DirectorySubscription::default(),
             build_watch: DirectorySubscription::default(),
@@ -111,6 +120,26 @@ impl ProjectIo {
     }
 
     pub(crate) fn submit(&mut self, context: &Context, operation: ProjectOperation) {
+        // Приоритет явной операции, изменяющей каталог/файлы. Одна
+        // отложенная проверка JAR не удерживает общую блокировку до
+        // конца большого архива, если пользователь уже выбрал действие.
+        if matches!(
+            &operation,
+            ProjectOperation::Open { .. }
+                | ProjectOperation::Create(_)
+                | ProjectOperation::AddRoot { .. }
+                | ProjectOperation::MaintainRoot { .. }
+                | ProjectOperation::CommitName(_)
+                | ProjectOperation::UndoFile(_)
+                | ProjectOperation::PasteFile { .. }
+                | ProjectOperation::MoveFile { .. }
+                | ProjectOperation::MoveToTrash { .. }
+                | ProjectOperation::Import { .. }
+                | ProjectOperation::SaveRunSettings { .. }
+        ) && let Some((request, _)) = &self.build_pending
+        {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
         if self.saving() {
             debug_assert!(self.queued.is_none());
             self.queued = Some(operation);
@@ -141,6 +170,47 @@ impl ProjectIo {
         }
     }
 
+    pub(crate) fn large_pending(&self) -> bool {
+        self.large_pending.is_some()
+    }
+
+    pub(crate) fn submit_large_read(&mut self, context: &Context, request: LargeReadRequest) {
+        debug_assert!(self.large_pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        let projects = self.repository.clone();
+        let worker = request.clone();
+        self.large_pending = Some((request, receiver));
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-large-view-io".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| read_large_window(projects, &worker))
+                    .unwrap_or(Err(ProjectError::InvalidMetadata));
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_large_completed(
+        &mut self,
+    ) -> Option<(
+        LargeReadRequest,
+        Result<msstudio::projects::LargeTextPage, ProjectError>,
+    )> {
+        let result = match self.large_pending.as_ref()?.1.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(ProjectError::InvalidMetadata),
+        };
+        let (request, _) = self.large_pending.take()?;
+        Some((request, result))
+    }
+
     pub(crate) fn poll_log_watch(
         &mut self,
         context: &Context,
@@ -168,13 +238,17 @@ impl ProjectIo {
         let projects = self.repository.clone();
         let scope = request.scope.clone();
         let artifacts = request.artifacts;
+        let tree_mode = request.tree_mode;
+        let cancel = request.cancel.clone();
         self.build_pending = Some((request, receiver));
         let wake = context.clone();
         if std::thread::Builder::new()
             .name("msstudio-build-io".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
-                    projects.and_then(|projects| projects.inspect_build(&scope, artifacts))
+                    projects.and_then(|projects| {
+                        projects.inspect_build_cancellable(&scope, tree_mode, artifacts, &cancel)
+                    })
                 })
                 .unwrap_or(Err(ProjectError::InvalidMetadata));
                 if sender.send(result).is_ok() {
@@ -184,6 +258,14 @@ impl ProjectIo {
             .is_err()
         {
             context.request_repaint();
+        }
+    }
+
+    pub(crate) fn cancel_stale_build(&self, current: impl FnOnce(&BuildRequest) -> bool) {
+        if let Some((request, _)) = &self.build_pending
+            && !current(request)
+        {
+            request.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -221,7 +303,7 @@ impl ProjectIo {
                             .list(&scope, &request.cancel)
                             .map(LogResult::List),
                         LogOperation::Duration { scope, entries } => repository
-                            .durations(&scope, &entries, &request.cancel)
+                            .analyses(&scope, &entries, &request.cancel)
                             .map(LogResult::Duration),
                         LogOperation::Open {
                             scope,
@@ -230,7 +312,7 @@ impl ProjectIo {
                             profile,
                             hit,
                         } => {
-                            let (handle, page) = repository.open_hit(
+                            let (handle, page) = repository.open_window_hit(
                                 scope,
                                 relative,
                                 previous,
@@ -248,7 +330,10 @@ impl ProjectIo {
                                     &request.cancel,
                                 )?)
                             };
-                            Ok(LogResult::Open(handle, DisplayLogPage::new(page, profile)))
+                            Ok(LogResult::Open(
+                                handle,
+                                DisplayLogPage::from_window(page, profile),
+                            ))
                         }
                         LogOperation::Search {
                             scope,
@@ -260,14 +345,9 @@ impl ProjectIo {
                         LogOperation::Page {
                             handle,
                             profile,
-                            offset,
-                            preceding,
+                            position,
                         } => {
-                            let page = if preceding {
-                                repository.previous_page(&handle, offset, &request.cancel)
-                            } else {
-                                repository.page(&handle, offset, &request.cancel)
-                            }?;
+                            let page = repository.window(&handle, position, &request.cancel)?;
                             // A positive or negatively resolved profile shares
                             // the same typed scope and cheap candidate stamps.
                             let profile = if profile.is_current(handle.scope()) {
@@ -279,7 +359,7 @@ impl ProjectIo {
                                     &request.cancel,
                                 )?)
                             };
-                            Ok(LogResult::Page(DisplayLogPage::new(page, profile)))
+                            Ok(LogResult::Page(DisplayLogPage::from_window(page, profile)))
                         }
                     }
                 }))
@@ -506,8 +586,17 @@ fn execute(
         ProjectOperation::Open { id, restore } => {
             ProjectCompletion::Opened(repository.and_then(|repo| {
                 repo.with_project(&id, |current| {
-                    let project = repo.refresh_server_artifacts(current.clone(), None);
-                    let mut workspace = scan_project(&project);
+                    let mut project = current.clone();
+                    project.clear_legacy_core();
+                    let recovered = recovery
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(|store| store.list(&project));
+                    let mut workspace = scan_open_project(
+                        &project,
+                        restore.as_deref(),
+                        recovered.as_deref().unwrap_or(&[]),
+                    );
                     if let Some(state) = restore {
                         workspace.restore_incomplete =
                             workspace.restore_session(&project, &state, |file| {
@@ -515,22 +604,19 @@ fn execute(
                                     &project,
                                     recovery.as_ref().map_err(|error| *error),
                                     file,
+                                    true,
                                 )
                             });
                     }
-                    match recovery
-                        .as_ref()
-                        .map_err(|error| *error)
-                        .and_then(|store| store.list(&project))
-                    {
+                    match recovered {
                         Ok(paths) => {
                             workspace.recovery_incomplete =
                                 workspace.restore_recovery(&paths, |file| {
-                                    read_document(
-                                        &project,
-                                        recovery.as_ref().map_err(|error| *error),
-                                        file,
-                                    )
+                                    let store = recovery.as_ref().map_err(|error| *error)?;
+                                    if is_large_draft(store, &project, file)? {
+                                        return Ok(None);
+                                    }
+                                    read_document(&project, Ok(store), file).map(Some)
                                 });
                         }
                         Err(_) => workspace.recovery_incomplete = true,
@@ -627,6 +713,30 @@ fn execute(
             id,
             result: load_file(repository, recovery, project, &source, &binding),
         },
+        ProjectOperation::ReadFullFile { id, handle, limit } => {
+            let result = repository.and_then(|repo| {
+                repo.with_project(&handle.project(), |project| {
+                    let store = recovery.as_ref().map_err(|error| *error)?;
+                    let source = handle.source();
+                    let size =
+                        usize::try_from(handle.size()).map_err(|_| ProjectError::FileTooLarge)?;
+                    if size > limit || limit > msstudio::projects::MAX_FULL_EDIT_BYTES {
+                        return Err(ProjectError::FileTooLarge);
+                    }
+                    store.check_full_edit_capacity(project, source, size, limit)?;
+                    let disk = project.read_full_large_text(&handle).map_err(|error| {
+                        unavailable_root(project, source.root_id()).unwrap_or(error)
+                    })?;
+                    let draft = store.recover(project, source, Some(&disk))?;
+                    if let Some(draft) = &draft {
+                        validate_large_recovery(draft)?;
+                    }
+                    LoadedDocument::new_full(disk, Ok(draft), source.relative_path(), limit)
+                        .map(Box::new)
+                })
+            });
+            ProjectCompletion::FullFileRead { id, handle, result }
+        }
         ProjectOperation::LoadImage {
             binding,
             project,
@@ -716,13 +826,21 @@ fn classify_file(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
     source: &ProjectFileId,
+    restoring: bool,
 ) -> Result<RestoredFile, ProjectError> {
+    if restoring
+        && let Ok(store) = recovery
+        && is_large_draft(store, project, source)?
+    {
+        return Ok(RestoredFile::DeferredRecovery);
+    }
     if let Ok(Some(format)) = project.probe_image(source) {
         if let Ok(store) = recovery {
             // Если конкретный черновик нельзя прочитать, ошибка не должна
             // незаметно уступить место картинке. В отсутствие всего хранилища
             // всё ещё доступен безопасный просмотр изображения.
             if let Some(draft) = store.recover(project, source, None)? {
+                validate_large_recovery(&draft)?;
                 return Ok(RestoredFile::Text(Box::new(LoadedDocument::conflict(
                     draft,
                     source.relative_path(),
@@ -731,9 +849,22 @@ fn classify_file(
         }
         return Ok(RestoredFile::Image(format));
     }
-    read_document(project, recovery, source)
-        .map(Box::new)
-        .map(RestoredFile::Text)
+    match read_document(project, recovery, source) {
+        Ok(document) => Ok(RestoredFile::Text(Box::new(document))),
+        Err(ProjectError::FileTooLarge) => {
+            // A malformed/oversized legacy draft can produce the same error.
+            // Never replace a protected recovery tab by the ordinary disk
+            // page unless the journal confirms there is no draft at all.
+            if recovery?.draft_lengths(project, source)?.is_some() {
+                return Err(ProjectError::RecoveryConflict);
+            }
+            project
+                .inspect_large_text(source)
+                .map(Arc::new)
+                .map(RestoredFile::LargeText)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn load_file(
@@ -760,13 +891,46 @@ fn load_file(
         .map_err(ImagePreviewError::Project)?
 }
 
+fn read_large_window(
+    repository: Result<ProjectRepository, ProjectError>,
+    request: &LargeReadRequest,
+) -> Result<msstudio::projects::LargeTextPage, ProjectError> {
+    repository.and_then(|repo| {
+        repo.with_project(&request.handle.project(), |project| {
+            project
+                .read_large_text_window(&request.handle, request.position)
+                .map_err(|error| {
+                    unavailable_root(project, request.handle.source().root_id()).unwrap_or(error)
+                })
+        })
+    })
+}
+
 fn load_bound_file(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
     source: &ProjectFileId,
 ) -> Result<LoadedFile, ImagePreviewError> {
-    match classify_file(project, recovery, source).map_err(ImagePreviewError::Project)? {
+    match classify_file(project, recovery, source, false).map_err(ImagePreviewError::Project)? {
         RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
+        RestoredFile::DeferredRecovery => {
+            Err(ImagePreviewError::Project(ProjectError::RecoveryConflict))
+        }
+        RestoredFile::LargeText(handle) => {
+            let page = if handle.needs_confirmation() {
+                None
+            } else {
+                Some(
+                    project
+                        .read_large_text_window(
+                            &handle,
+                            msstudio::projects::LargeWindowPosition::Seek(0),
+                        )
+                        .map_err(ImagePreviewError::Project)?,
+                )
+            };
+            Ok(LoadedFile::LargeText(handle, page))
+        }
         RestoredFile::Image(_) => match project.read_image(source) {
             Ok(image) => Ok(LoadedFile::Image(image)),
             // Сигнатура BMP/GIF может встретиться и в текстовом файле;
@@ -779,6 +943,47 @@ fn load_bound_file(
     }
 }
 
+fn is_large_draft(
+    store: &RecoveryRepository,
+    project: &Project,
+    source: &ProjectFileId,
+) -> Result<bool, ProjectError> {
+    Ok(store
+        .draft_lengths(project, source)?
+        .is_some_and(|(base, text)| base.max(text) as u64 > msstudio::projects::MAX_FILE_BYTES))
+}
+
+fn validate_large_recovery(draft: &msstudio::projects::RecoveryDraft) -> Result<(), ProjectError> {
+    for text in [&draft.baseline, &draft.text] {
+        if text.len() as u64 > msstudio::projects::MAX_FILE_BYTES {
+            msstudio::projects::validate_large_editor_shape(text)
+                .map_err(|_| ProjectError::RecoveryConflict)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_large_document(
+    project: &Project,
+    store: &RecoveryRepository,
+    source: &ProjectFileId,
+    disk: String,
+    draft: msstudio::projects::RecoveryDraft,
+) -> Result<LoadedDocument, ProjectError> {
+    validate_large_recovery(&draft)?;
+    let limit = crate::workspace::recovery_full_limit(draft.baseline.len().max(draft.text.len()))
+        .filter(|&limit| {
+            draft.baseline == disk
+                && store
+                    .check_full_edit_capacity(project, source, disk.len(), limit)
+                    .is_ok()
+        });
+    let mut document =
+        LoadedDocument::new_large_recovered(disk, draft, source.relative_path(), limit);
+    document.prepare_buffer();
+    Ok(document)
+}
+
 fn read_document(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
@@ -787,13 +992,43 @@ fn read_document(
     match project.read_text(source) {
         Ok(disk) => {
             let draft = recovery.and_then(|store| store.recover(project, source, Some(&disk)));
-            Ok(LoadedDocument::new(disk, draft, source.relative_path()))
+            match draft {
+                Ok(Some(draft))
+                    if draft.baseline.len().max(draft.text.len()) as u64
+                        > msstudio::projects::MAX_FILE_BYTES =>
+                {
+                    restore_large_document(project, recovery?, source, disk, draft)
+                }
+                draft => Ok(LoadedDocument::new(disk, draft, source.relative_path())),
+            }
         }
         Err(error) => {
-            let draft = recovery.and_then(|store| store.recover(project, source, None))?;
-            draft
-                .map(|draft| LoadedDocument::conflict(draft, source.relative_path()))
-                .ok_or(error)
+            let store = recovery?;
+            let Some(draft) = store.recover(project, source, None)? else {
+                return Err(error);
+            };
+            validate_large_recovery(&draft)?;
+            if error == ProjectError::FileTooLarge
+                && draft.baseline.len().max(draft.text.len()) as u64
+                    > msstudio::projects::MAX_FILE_BYTES
+                && let Ok(disk) = project.read_editor_text(source)
+            {
+                let recovered = if disk == draft.text {
+                    store.recover(project, source, Some(&disk))?
+                } else {
+                    Some(draft)
+                };
+                let Some(recovered) = recovered else {
+                    // The already saved draft was synchronized and removed.
+                    // Ordinary reopening is once again economical, not a
+                    // silently restored heavy full buffer.
+                    return Err(ProjectError::FileTooLarge);
+                };
+                return restore_large_document(project, store, source, disk, recovered);
+            }
+            let mut document = LoadedDocument::conflict(draft, source.relative_path());
+            document.prepare_buffer();
+            Ok(document)
         }
     }
 }
@@ -823,7 +1058,8 @@ fn execute_save(
             }
         })
     });
-    let analysis = (job.phase == SavePhase::Record).then(|| job.analyze());
+    let analysis =
+        (job.phase == SavePhase::Record && job.full_limit.is_none()).then(|| job.analyze());
     SaveResult {
         job,
         result,
@@ -832,6 +1068,84 @@ fn execute_save(
     }
 }
 
+fn scan_open_project(
+    project: &Project,
+    restore: Option<&msstudio::session::ProjectSessionState>,
+    recovered: &[ProjectFileId],
+) -> Workspace {
+    let mut workspace = Workspace::for_project(project);
+    let valid_session = restore.filter(|state| state.project_id == project.id());
+    let active = valid_session
+        .and_then(|state| state.active_root)
+        .filter(|id| project.roots().iter().any(|root| root.id() == *id))
+        .or_else(|| project.roots().first().map(|root| root.id()));
+    let mut required = Vec::new();
+    if let Some(root) = active {
+        required.push(root);
+    }
+    if let Some(state) = valid_session {
+        let valid = |source: &ProjectFileId| {
+            project.roots().iter().any(|root| {
+                root.id() == source.root_id()
+                    && root.binding().revision()
+                        == state.root_revisions.get(&root.id()).copied().unwrap_or(0)
+            })
+        };
+        if let Some(source) = state.active.as_ref().filter(|source| valid(source)) {
+            required.push(source.root_id());
+        }
+        if let Some(
+            msstudio::session::TreeSelection::File(source)
+            | msstudio::session::TreeSelection::Directory(source),
+        ) = &state.selected
+            && valid(source)
+        {
+            required.push(source.root_id());
+        }
+
+        required.extend(
+            state
+                .tabs
+                .iter()
+                .take(msstudio::session::MAX_TABS)
+                .filter(|tab| valid(&tab.file))
+                .map(|tab| tab.file.root_id()),
+        );
+    }
+    required.extend(recovered.iter().map(ProjectFileId::root_id));
+    let mut scanned = std::collections::HashSet::new();
+    for id in required {
+        if !scanned.insert(id) {
+            continue;
+        }
+        let Some(root) = project.roots().iter().find(|root| root.id() == id) else {
+            continue;
+        };
+        let tree = if workspace.can_index_root() {
+            project.scan_root(&id).map(Some)
+        } else {
+            project.check_root(&id).map(|()| None)
+        };
+        workspace.append_root(
+            root,
+            tree.as_ref()
+                .map(|tree| tree.as_ref())
+                .map_err(|error| *error),
+            false,
+        );
+    }
+    for root in project
+        .roots()
+        .iter()
+        .filter(|root| !scanned.contains(&root.id()))
+    {
+        workspace.append_pending_root(root, project.check_root(&root.id()));
+    }
+    workspace.order_roots(project);
+    workspace
+}
+
+#[cfg(test)]
 fn scan_project(project: &Project) -> Workspace {
     let mut workspace = Workspace::for_project(project);
     for root in project.roots() {
@@ -887,20 +1201,58 @@ mod tests {
     }
 
     fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
-        let Effect::Project(operation) = effect else {
-            return;
-        };
-        let effect = state.complete_project(execute(
-            Ok(repo.clone()),
-            Ok(RecoveryRepository::new(
-                repo.storage_path().join("recovery-tests"),
-            )),
-            Ok(TrashRepository::home_only(
-                repo.storage_path().to_path_buf(),
-            )),
-            operation,
-        ));
-        complete(state, repo, effect);
+        if let Effect::Project(operation) = effect {
+            let completion = execute(
+                Ok(repo.clone()),
+                Ok(RecoveryRepository::new(
+                    repo.storage_path().join("recovery-tests"),
+                )),
+                Ok(TrashRepository::home_only(
+                    repo.storage_path().to_path_buf(),
+                )),
+                operation,
+            );
+            // Законченный снимок для существующих тестов операций над
+            // всеми сборками. Саму ленивую очередь проверяем ниже через
+            // настоящие действия и запросы, без этой оснастки.
+            let completion = match completion {
+                ProjectCompletion::Opened(Ok((project, mut workspace))) => {
+                    for root in project
+                        .roots()
+                        .iter()
+                        .filter(|root| {
+                            workspace.root_health(root.id())
+                                == Some(crate::workspace::RootHealth::Pending)
+                        })
+                        .map(|root| root.id())
+                        .collect::<Vec<_>>()
+                    {
+                        let tree = if workspace.can_index_root() {
+                            project.scan_root(&root).map(Some)
+                        } else {
+                            project.check_root(&root).map(|()| None)
+                        };
+                        workspace.complete_pending_root(
+                            root,
+                            tree.as_ref()
+                                .map(|tree| tree.as_ref())
+                                .map_err(|error| *error),
+                        );
+                    }
+                    ProjectCompletion::Opened(Ok((
+                        repo.refresh_server_artifacts(project, None),
+                        workspace,
+                    )))
+                }
+                other => other,
+            };
+            let effect = state.complete_project(completion);
+            complete(state, repo, effect);
+        }
+        while let Some(request) = state.take_large_read_request() {
+            let result = read_large_window(Ok(repo.clone()), &request);
+            state.complete_large_read(request, result);
+        }
     }
 
     fn project_action(state: &mut Presentation, repo: &ProjectRepository, action: ProjectAction) {
@@ -911,6 +1263,205 @@ mod tests {
     fn action(state: &mut Presentation, repo: &ProjectRepository, action: Action) {
         let effect = state.dispatch(action);
         complete(state, repo, effect);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lazy_open_preserves_session_and_recovery_then_indexes_on_explicit_search() {
+        use crate::{localization::Key, presentation::SearchTab, workspace::RootHealth};
+        use msstudio::{
+            projects::BuildTreeInspection as TreeMode,
+            session::{ProjectSessionState, TabState},
+        };
+
+        let area = Sandbox::new();
+        let a = area.0.join("a");
+        let b = area.0.join("b");
+        let c = area.0.join("c");
+        fs::create_dir_all(a.join("unopened/folder")).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::create_dir(&c).unwrap();
+        fs::write(a.join("unopened/folder/needle.yml"), "needle: yes\n").unwrap();
+        fs::write(b.join("active.yml"), "value: active\n").unwrap();
+        fs::write(c.join("draft.yml"), "value: original\n").unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let recovery = RecoveryRepository::new(area.0.join("recovery-tests"));
+        let id = repo.create("test").unwrap().id();
+        let first = repo.add_root(&id, "a", &a).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "b", &b).unwrap().roots()[1].id();
+        let project = repo.add_root(&id, "c", &c).unwrap();
+        let third = project.roots()[2].id();
+        let active = ProjectFileId::new(second, "active.yml".into());
+        let draft = ProjectFileId::new(third, "draft.yml".into());
+        let expanded = ProjectFileId::new(first, "unopened".into());
+        let nested = ProjectFileId::new(first, "unopened/folder".into());
+        recovery
+            .record_draft(
+                &project,
+                &draft,
+                "value: original\n",
+                "value: recovered\n",
+                None,
+            )
+            .unwrap();
+        let mut saved = ProjectSessionState::new(id);
+        saved.active_root = Some(second);
+        saved.active = Some(active.clone());
+        saved.tabs.push(TabState {
+            file: active.clone(),
+            caret: (1, 4),
+            scroll: None,
+        });
+        saved.expanded = vec![expanded.clone(), nested.clone()];
+        saved.tree_scroll_by_root.insert(first, [0.0, 64.0]);
+
+        let mut state = Presentation::new(Localization::russian());
+        let open = |state: &mut Presentation, restore: Option<Box<ProjectSessionState>>| {
+            action(state, &repo, Action::ManageProjects);
+            assert!(matches!(
+                state.dispatch_project(ProjectAction::Open(id)),
+                Effect::Project(ProjectOperation::Open { .. })
+            ));
+            execute(
+                Ok(repo.clone()),
+                Ok(recovery.clone()),
+                Ok(TrashRepository::home_only(
+                    repo.storage_path().to_path_buf(),
+                )),
+                ProjectOperation::Open { id, restore },
+            )
+        };
+        let completion = open(&mut state, Some(Box::new(saved)));
+        let ProjectCompletion::Opened(Ok((project, workspace))) = &completion else {
+            panic!("open failed");
+        };
+        assert_eq!(workspace.root_health(first), Some(RootHealth::Pending));
+        assert_eq!(workspace.root_health(second), Some(RootHealth::Ready));
+        assert_eq!(workspace.root_health(third), Some(RootHealth::Ready));
+        assert_eq!(workspace.partial_roots(), 0);
+        assert!(
+            project
+                .roots()
+                .iter()
+                .all(|root| root.artifacts().is_none())
+        );
+        assert!(workspace.pending_sources().contains(&draft));
+        assert_eq!(workspace.file_ids().len(), 2);
+        assert!(workspace.loaded_root_ids().contains(&second));
+        assert!(workspace.loaded_root_ids().contains(&third));
+        assert!(!workspace.loaded_root_ids().contains(&first));
+        let before = workspace.session_state().unwrap();
+        assert!(before.expanded.contains(&expanded) && before.expanded.contains(&nested));
+        assert_eq!(before.tree_scroll_by_root.get(&first), Some(&[0.0, 64.0]));
+        state.complete_project(completion);
+        let run = state.model().toolbar.server_run.unwrap();
+        assert!(matches!(run.core, Err(Key::ToolbarRunInspecting)));
+        assert!(!run.settings_available);
+        let active_id = state.model().editor.tabs[0].id;
+        assert_eq!(
+            &*state.model().editor.document.unwrap().document.text,
+            "value: active\n"
+        );
+
+        // Единственная первичная проверка — выбранная сборка.
+        let (_, watched) = state.sync_build_watch().unwrap();
+        assert_eq!(watched.binding.id(), second);
+        assert!(state.take_build_request().is_none());
+        state.build_watch_event(WatchEvent {
+            scope: watched,
+            available: true,
+            artifacts: true,
+        });
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), second);
+        assert!(request.artifacts);
+        let result = repo.inspect_build_cancellable(
+            &request.scope,
+            request.tree_mode,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(state.complete_build(request, result));
+        assert!(
+            state.take_build_request().is_none(),
+            "unused root stays pending"
+        );
+
+        // Непустой глобальный поиск требует ещё не прочитанное дерево,
+        // без JAR и без объявления частичного индекса полным.
+        state.dispatch(Action::OpenSearch);
+        state.dispatch_search(SearchAction::SetTab(SearchTab::Files));
+        state.dispatch_search(SearchAction::EditQuery("needle".into()));
+        let search = state.search_model().unwrap();
+        assert!(matches!(search.empty, Key::SearchIndexing));
+        assert!(search.rows.is_empty());
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), first);
+        assert_eq!(request.tree_mode, TreeMode::Scan);
+        assert!(!request.artifacts);
+        let loaded = repo.inspect_build_cancellable(
+            &request.scope,
+            request.tree_mode,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(state.complete_build(request, loaded));
+        assert_eq!(state.search_model().unwrap().rows.len(), 1);
+        assert!(state.take_build_request().is_none());
+
+        // Если во время индексации подписка накопила изменение активного
+        // дерева, новый текстовый поиск не должен принять прежний scope.
+        state.configure_search_wake(Ok(repo.clone()), || {});
+        state.dispatch_search(SearchAction::SetTab(SearchTab::Text));
+        fs::write(b.join("late-needle.yml"), "needle: new\n").unwrap();
+        let (_, watched) = state.sync_build_watch().unwrap();
+        state.build_watch_event(WatchEvent {
+            scope: watched,
+            available: true,
+            artifacts: false,
+        });
+        let live = state.take_build_request().unwrap();
+        let result = repo.inspect_build_cancellable(
+            &live.scope,
+            live.tree_mode,
+            live.artifacts,
+            &live.cancel,
+        );
+        assert!(state.complete_build(live, result));
+        let start = std::time::Instant::now();
+        while !state.poll_search() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.search_model().unwrap().rows.len(), 2);
+        state.dispatch_search(SearchAction::Dismiss);
+        assert_eq!(state.model().editor.tabs[0].id, active_id);
+
+        // Пересоздание рабочего пространства сбрасывает поколение и
+        // оставляет невыбранный корень отложенным.
+        let completion = open(&mut state, None);
+        state.complete_project(completion);
+        state.dispatch(Action::SelectRoot(second));
+        assert!(state.sync_build_watch().is_none());
+        assert!(state.model().project.unwrap().loading);
+        assert!(
+            state
+                .import_target(state.model().editor.epoch, second, None)
+                .is_none()
+        );
+        let request = state.take_build_request().unwrap();
+        assert_eq!(request.scope.binding.id(), second);
+        assert!(!request.artifacts);
+        state.dispatch(Action::SelectRoot(first));
+        state.sync_build_watch();
+        assert!(!state.build_request_current(&request));
+        let result = repo.inspect_build_cancellable(
+            &request.scope,
+            request.tree_mode,
+            request.artifacts,
+            &request.cancel,
+        );
+        assert!(!state.complete_build(request, result));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1510,7 +2061,7 @@ mod tests {
         drop(zip.finish().unwrap());
 
         let op = ProjectOperation::Open { id, restore: None };
-        let ProjectCompletion::Opened(Ok((project, _))) = execute(
+        let ProjectCompletion::Opened(Ok((mut project, _))) = execute(
             Ok(repo.clone()),
             recovery.clone(),
             Ok(TrashRepository::home_only(
@@ -1520,6 +2071,22 @@ mod tests {
         ) else {
             panic!("expected successful open");
         };
+        assert!(project.roots()[0].artifacts().is_none());
+        assert!(!root.join(".msstudio/artifacts.json").exists());
+        let scope = WatchScope {
+            project: id,
+            binding: project.roots()[0].binding(),
+        };
+        let result = repo
+            .inspect_build_cancellable(
+                &scope,
+                msstudio::projects::BuildTreeInspection::Skip,
+                true,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(result.tree.is_none());
+        project.update_artifacts(&scope.binding, result.artifacts.unwrap());
         assert!(
             matches!(project.roots()[0].core(), Some(CoreDetection::Detected { core })
             if core.kind == ServerCoreKind::Vanilla)
@@ -2114,7 +2681,7 @@ mod tests {
         assert!(state.complete_build(
             next,
             Ok(BuildSnapshot {
-                tree: Err(ProjectError::Io(std::io::ErrorKind::PermissionDenied)),
+                tree: Some(Err(ProjectError::Io(std::io::ErrorKind::PermissionDenied))),
                 artifacts: None,
             })
         ));
@@ -2229,6 +2796,374 @@ mod tests {
                 .revision,
             commands,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_ordinary_v1_recovery_and_refuses_full_large_editing() {
+        use crate::{localization::Key, presentation::LargePageAction};
+        let f = EditingFixture::for_file("config.yml", "base");
+        assert!(f.state.model().editor.document.unwrap().editable);
+        let project = f.repo.open(&f.project_id).unwrap();
+        let id = ProjectFileId::new(project.roots()[0].id(), "config.yml".into());
+        assert_eq!(f.recovery.draft_lengths(&project, &id), Ok(None));
+        f.recovery
+            .record_draft(&project, &id, "base", "черновик", None)
+            .unwrap();
+        assert_eq!(
+            f.recovery.draft_lengths(&project, &id),
+            Ok(Some(("base".len(), "черновик".len())))
+        );
+        let oversized = "x".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1);
+        assert_eq!(
+            f.recovery
+                .check_full_edit_capacity(&project, &id, oversized.len(), oversized.len()),
+            Err(ProjectError::SaveUnsupported)
+        );
+        assert_eq!(
+            project.save_text(&id, "base", &oversized),
+            Err(ProjectError::FileTooLarge)
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            "base"
+        );
+        assert_eq!(
+            f.recovery
+                .recover(&project, &id, Some("base"))
+                .unwrap()
+                .unwrap()
+                .text,
+            "черновик"
+        );
+        f.recovery
+            .commit_draft(&project, &id, "base", "черновик")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            "черновик"
+        );
+        assert_eq!(f.recovery.draft_lengths(&project, &id), Ok(None));
+
+        let mut f = EditingFixture::for_file("large.txt", &oversized);
+        assert!(f.state.model().editor.large_text.unwrap().page.is_some());
+        assert_eq!(
+            f.state
+                .dispatch(Action::PageLargeFile(f.file, LargePageAction::Full)),
+            Effect::Changed,
+        );
+        assert!(f.state.large_dialog_model().is_none());
+        let viewer = f.state.model().editor.large_text.unwrap();
+        assert!(matches!(
+            viewer.full_error,
+            Some(Key::LargeTextFullUnavailable)
+        ));
+        assert!(viewer.page.is_some());
+        assert_eq!(
+            fs::read_to_string(f.root.join("large.txt")).unwrap(),
+            oversized
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_window_navigation_is_passive_and_coalesces_latest_seek() {
+        use crate::presentation::LargePageAction as P;
+        let original = format!("{}\n", "x".repeat(1023)).repeat(2048);
+        let mut f = EditingFixture::for_file("large.txt", &original);
+        let model = f.state.model().editor.large_text.unwrap();
+        let generation = model.stream_generation;
+        let before = model.page.unwrap();
+        let len = u16::try_from(before.text.len()).unwrap();
+        let shift = Action::PageLargeFile(
+            f.file,
+            P::Shift {
+                generation,
+                window_start: before.offset,
+                window_len: len,
+                anchor: len - 8192,
+                keep_start: len - 8192,
+                keep_end: len,
+                forward: true,
+            },
+        );
+        let remember = |anchor| {
+            Action::PageLargeFile(
+                f.file,
+                P::Remember {
+                    generation,
+                    window_start: before.offset,
+                    window_len: len,
+                    anchor,
+                },
+            )
+        };
+        // A wheel reversal during a passive read must not publish the
+        // result around the now-stale anchor or move the actual viewport.
+        assert_eq!(f.state.dispatch(remember(len - 8192)), Effect::None);
+        assert_eq!(f.state.dispatch(shift), Effect::Changed);
+        let reversing = f.state.take_large_read_request().unwrap();
+        assert_eq!(f.state.dispatch(remember(0)), Effect::None);
+        let result = read_large_window(Ok(f.repo.clone()), &reversing);
+        assert!(f.state.complete_large_read(reversing, result));
+        assert_eq!(
+            f.state
+                .model()
+                .editor
+                .large_text
+                .unwrap()
+                .page
+                .unwrap()
+                .offset,
+            before.offset
+        );
+        assert_eq!(f.state.dispatch(remember(len - 8192)), Effect::None);
+        assert_eq!(f.state.dispatch(shift), Effect::Changed);
+        let pending = f.state.take_large_read_request().unwrap();
+        // Another UI seek while the old read runs is replaceable intent,
+        // not another project busy state or a second simultaneous worker.
+        let seek = |byte| {
+            Action::PageLargeFile(
+                f.file,
+                P::Seek {
+                    generation,
+                    byte,
+                    passive: false,
+                },
+            )
+        };
+        assert_eq!(f.state.dispatch(seek(100_000)), Effect::Changed);
+        assert_eq!(
+            f.state.dispatch(seek(original.len() as u64)),
+            Effect::Changed
+        );
+        // Production controller does not take this until the passively
+        // outstanding receiver completes. Its predecessor cannot publish.
+        let old = read_large_window(Ok(f.repo.clone()), &pending);
+        assert!(!f.state.complete_large_read(pending, old));
+        let newest = f.state.take_large_read_request().unwrap();
+        assert_eq!(
+            newest.position,
+            msstudio::projects::LargeWindowPosition::Seek(original.len() as u64)
+        );
+        let result = read_large_window(Ok(f.repo.clone()), &newest);
+        assert!(f.state.complete_large_read(newest, result));
+        let tail = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert!(tail.seek && tail.anchor == tail.total && tail.end == tail.total);
+        assert_eq!(&*tail.text, &original[tail.offset as usize..]);
+        // A stale local viewport action from the old window is ignored,
+        // and a valid backward shift preserves the precise visible slice.
+        assert_eq!(f.state.dispatch(shift), Effect::None);
+        let len = u16::try_from(tail.text.len()).unwrap();
+        let anchor = 8192;
+        assert_eq!(
+            f.state.dispatch(Action::PageLargeFile(
+                f.file,
+                P::Remember {
+                    generation,
+                    window_start: tail.offset,
+                    window_len: len,
+                    anchor,
+                }
+            )),
+            Effect::None
+        );
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(
+                f.file,
+                P::Shift {
+                    generation,
+                    window_start: tail.offset,
+                    window_len: len,
+                    anchor,
+                    keep_start: 0,
+                    keep_end: anchor + 1024,
+                    forward: false,
+                },
+            ),
+        );
+        let back = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert!(
+            !back.seek
+                && back.offset < tail.offset
+                && back.end >= tail.offset + u64::from(anchor + 1024)
+        );
+        assert_eq!(
+            &*back.text,
+            &original[back.offset as usize..back.end as usize]
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("large.txt")).unwrap(),
+            original
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_file_safe_view_full_consent_autosave_and_deferred_recovery() {
+        use crate::presentation::{EditorInput as E, LargePageAction as P};
+        // Ordinary LF text larger than the search/automatic editor limit.
+        let original = format!("{}\n", "x".repeat(1023)).repeat(16_384);
+        let mut f = EditingFixture::for_file("large.txt", &original);
+        let path = f.root.join("large.txt");
+        let page = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert_eq!(page.offset, 0);
+        assert!(page.end < page.total);
+        assert!(f.state.model().editor.document.is_none());
+        assert!(!f.state.model().editor.tabs[0].dirty);
+
+        let generation = f
+            .state
+            .model()
+            .editor
+            .large_text
+            .as_ref()
+            .unwrap()
+            .stream_generation;
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(
+                f.file,
+                P::Seek {
+                    generation,
+                    byte: original.len() as u64,
+                    passive: false,
+                },
+            ),
+        );
+        let end = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert_eq!(end.end, original.len() as u64);
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(f.file, P::Full),
+        );
+        let first = f.state.large_dialog_model().unwrap();
+        assert!(first.full_limit.unwrap() >= original.len());
+        action(&mut f.state, &f.repo, first.cancel);
+        assert!(f.state.model().editor.large_text.is_some());
+        assert!(f.state.model().editor.document.is_none());
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(f.file, P::Full),
+        );
+        let confirm = f.state.large_dialog_model().unwrap();
+        assert_eq!(f.state.dispatch(first.confirm), Effect::None);
+        let Effect::Project(op) = f.state.dispatch(confirm.confirm) else {
+            panic!("confirmed full")
+        };
+        let result = execute(
+            Ok(f.repo.clone()),
+            Ok(f.recovery.clone()),
+            Ok(TrashRepository::home_only(
+                f.repo.storage_path().to_path_buf(),
+            )),
+            op,
+        );
+        f.state.complete_project(result);
+        assert!(f.state.model().editor.large_text.is_none());
+        assert!(f.state.model().editor.document.unwrap().editable);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let now = std::time::Instant::now();
+        let input = editor_batch(&f.state, vec![E::Insert("ё".into())]);
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        let updated = format!("ё{original}");
+        let record = f.state.next_save(now, true).0.expect("large draft");
+        assert_eq!(record.phase, SavePhase::Record);
+        f.save(record).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let restored = f.fresh();
+        let id = restored.active_file().unwrap();
+        assert!(restored.deferred_tab(id).is_some_and(|tab| tab.recovery
+            && tab.state
+                == crate::workspace::DeferredState::Failed(
+                    crate::workspace::DeferredError::RecoveryLarge
+                )));
+        assert!(!restored.has_preview(id));
+        assert!(restored.tab_has_pending_data(id));
+        let commit = f.state.next_save(now, true).0.expect("large saved");
+        assert_eq!(commit.phase, SavePhase::Commit);
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        action(&mut f.state, &f.repo, Action::OpenEconomicFile(f.file));
+        assert!(f.state.model().editor.large_text.is_some());
+        assert!(f.state.model().editor.document.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_legacy_draft_never_becomes_an_ordinary_large_view() {
+        let f = EditingFixture::for_file("large.txt", "base");
+        let project = f.repo.open(&f.project_id).unwrap();
+        let id = ProjectFileId::new(project.roots()[0].id(), "large.txt".into());
+        f.recovery
+            .record_draft(&project, &id, "base", "draft", None)
+            .unwrap();
+        let entry = fs::read_dir(f.recovery.storage_path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "draft"))
+            .unwrap()
+            .path();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+        stored["text"] =
+            serde_json::Value::String("x".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1));
+        let corrupt = serde_json::to_vec(&stored).unwrap();
+        fs::write(&entry, &corrupt).unwrap();
+        fs::write(
+            f.root.join("large.txt"),
+            "z".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert!(classify_file(&project, Ok(&f.recovery), &id, false).is_err());
+        assert_eq!(fs::read(entry).unwrap(), corrupt);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_approval_cannot_authorize_replaced_file() {
+        use msstudio::projects::LARGE_TEXT_CONFIRM_BYTES;
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("huge.txt");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(LARGE_TEXT_CONFIRM_BYTES + 1)
+            .unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let TreeId::File(id) = state.model().project.unwrap().rows[0].id else {
+            panic!("file")
+        };
+        action(&mut state, &repo, Action::OpenFile(id));
+        let modal = state.large_dialog_model().expect("actual size consent");
+        assert_eq!(modal.size, LARGE_TEXT_CONFIRM_BYTES + 1);
+        assert!(state.model().editor.large_text.unwrap().page.is_none());
+        action(&mut state, &repo, modal.cancel);
+        assert!(state.model().editor.tabs.is_empty());
+        action(&mut state, &repo, Action::OpenFile(id));
+        let modal = state.large_dialog_model().unwrap();
+        fs::write(&path, "replaced").unwrap();
+        action(&mut state, &repo, modal.confirm);
+        let large = state.model().editor.large_text.unwrap();
+        assert!(large.page.is_none());
+        assert!(matches!(
+            large.error,
+            Some(crate::localization::Key::LargeTextChanged)
+        ));
+        assert!(state.model().editor.document.is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), "replaced");
     }
 
     #[cfg(any(target_os = "linux", windows))]

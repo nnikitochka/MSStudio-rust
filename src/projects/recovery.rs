@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 use super::{Project, ProjectError, ProjectFileId};
 
+/// Полное редактирование большого файла требует журнала v2 и записи больших
+/// снимков. Обычный v1-редактор Windows от этой возможности не зависит.
+pub const FULL_EDIT_SUPPORTED: bool = cfg!(target_os = "linux");
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryDraft {
     /// Точные исходные байты, на которых основаны изменения.
@@ -72,6 +76,24 @@ impl RecoveryRepository {
         _: &str,
         _: &str,
         _: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        Err(ProjectError::SaveUnsupported)
+    }
+
+    pub fn draft_lengths(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+    ) -> Result<Option<(usize, usize)>, ProjectError> {
+        Ok(None)
+    }
+
+    pub fn check_full_edit_capacity(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+        _: usize,
+        _: usize,
     ) -> Result<(), ProjectError> {
         Err(ProjectError::SaveUnsupported)
     }

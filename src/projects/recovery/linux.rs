@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::OwnedFd;
@@ -8,19 +8,20 @@ use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use super::{Project, ProjectError, ProjectFileId, RecoveryDraft, RecoveryRepository};
-use crate::local_metadata;
 use crate::project_files::safe_open::OPEN_DIRECTORY;
 use crate::projects::edit::linux::{TemporaryFile, regular_at};
-use crate::projects::{MAX_FILE_BYTES, ProjectId, stored_path, validate_text};
+use crate::projects::{
+    MAX_FILE_BYTES, ProjectId, stored_path, validate_edit_text, validate_large_editor_shape,
+};
+
+mod format;
+use format::{DraftFile, Encoded};
 
 const MAX_DRAFTS: usize = 32;
 const MAX_ENTRIES: usize = 128;
-// JSON может экранировать один байт шестью байтами; хранится два снимка.
-const MAX_DRAFT_BYTES: usize = (12 * MAX_FILE_BYTES) as usize + 64 * 1024;
 const MAX_STORAGE_BYTES: u64 = 64 * 1024 * 1024;
 const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
 const LOCK: &str = "recovery.lock";
-const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,15 +50,6 @@ impl Identity {
         });
         Ok(format!("p{}-{hash:016x}.draft", self.project.0).into())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredDraft {
-    version: u32,
-    identity: Identity,
-    baseline: String,
-    text: String,
 }
 
 impl RecoveryRepository {
@@ -124,18 +116,17 @@ impl RecoveryRepository {
             return Ok(None);
         };
         let name = identity.name()?;
-        let Some(draft) = storage.read_matching(&identity, &name)? else {
+        let Some(mut draft) = storage.read_matching(&identity, &name)? else {
             return Ok(None);
         };
-        if disk == Some(draft.text.as_str()) {
-            project.save_text(id, &draft.text, &draft.text)?;
+        if let Some(disk) = disk
+            && draft.same_current(disk)?
+        {
+            project.save_text(id, disk, disk)?;
             storage.remove(&name)?;
             return Ok(None);
         }
-        Ok(Some(RecoveryDraft {
-            baseline: draft.baseline,
-            text: draft.text,
-        }))
+        Ok(Some(draft.recover()?))
     }
 
     /// Запись в журнал, в том числе если оригинал уже изменён извне.
@@ -148,40 +139,86 @@ impl RecoveryRepository {
         text: &str,
         previous: Option<&str>,
     ) -> Result<(), ProjectError> {
-        validate_text(baseline)?;
-        validate_text(text)?;
+        validate_edit_text(baseline)?;
+        validate_edit_text(text)?;
+        for snapshot in [baseline, text] {
+            if snapshot.len() as u64 > MAX_FILE_BYTES {
+                validate_large_editor_shape(snapshot)?;
+            }
+        }
         let identity = Identity::new(project, id)?;
         let storage = self
             .locked_storage(project, true)?
             .ok_or(ProjectError::StorageUnavailable)?;
         let name = identity.name()?;
         if let Some(old) = storage.read_matching(&identity, &name)? {
-            if old.baseline != baseline {
+            let comparison = old.compare(baseline, text, previous)?;
+            if !comparison.baseline {
                 return Err(ProjectError::RecoveryConflict);
             }
-            if old.text == text {
+            if comparison.text {
                 // На случай сбоя синхронизации после уже видимой записи.
                 fs::fsync(&storage.dir).map_err(io::Error::from)?;
                 return Ok(());
             }
-            if previous != Some(old.text.as_str()) {
+            if !comparison.previous {
                 return Err(ProjectError::RecoveryConflict);
             }
         }
-        let stored = StoredDraft {
-            version: VERSION,
-            identity,
-            baseline: baseline.into(),
-            text: text.into(),
+        let encoded = Encoded::new(&identity, baseline, text)?;
+        storage.replace(&name, &encoded)
+    }
+
+    /// Метаданные сохранённой записи; v2 не читает большой текст для проверки
+    /// допустимости открытия вкладки. При recover тело проверяется полностью.
+    pub fn draft_lengths(
+        &self,
+        project: &Project,
+        id: &ProjectFileId,
+    ) -> Result<Option<(usize, usize)>, ProjectError> {
+        let identity = Identity::new(project, id)?;
+        let Some(storage) = self.locked_storage(project, false)? else {
+            return Ok(None);
         };
-        let bytes = local_metadata::encode_json(&stored, MAX_DRAFT_BYTES).map_err(|error| {
-            if error.kind() == io::ErrorKind::FileTooLarge {
-                ProjectError::RecoveryLimit
-            } else {
-                error.into()
-            }
-        })?;
-        storage.replace(&name, &bytes)
+        Ok(storage
+            .read_matching(&identity, &identity.name()?)?
+            .map(|draft| draft.lengths()))
+    }
+
+    /// Предварительная проверка свободного пространства журнала под большой
+    /// снимок. Подготавливает только приватный каталог/lock, не резервирует
+    /// место и не создаёт draft; Record под lock снова проверит фактический
+    /// размер и сохранит исходный черновик при отказе.
+    pub fn check_full_edit_capacity(
+        &self,
+        project: &Project,
+        id: &ProjectFileId,
+        baseline_len: usize,
+        future_limit: usize,
+    ) -> Result<(), ProjectError> {
+        let identity = Identity::new(project, id)?;
+        let size = format::projected_size(&identity, baseline_len, future_limit)?;
+        if size > MAX_STORAGE_BYTES {
+            return Err(ProjectError::RecoveryLimit);
+        }
+        let storage = self
+            .locked_storage(project, true)?
+            .ok_or(ProjectError::StorageUnavailable)?;
+        let info = fs::fstat(&storage.dir).map_err(io::Error::from)?;
+        if info.st_mode & 0o300 != 0o300 {
+            return Err(ProjectError::StorageUnavailable);
+        }
+        fs::accessat(
+            &storage.dir,
+            ".",
+            fs::Access::WRITE_OK | fs::Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(io::Error::from)?;
+        let name = identity.name()?;
+        // Нельзя считать чужую запись свободным пространством при коллизии.
+        storage.read_matching(&identity, &name)?;
+        storage.check_capacity(&name, size)
     }
 
     /// Переносит в оригинал только точно подтверждённую ревизию журнала.
@@ -193,8 +230,8 @@ impl RecoveryRepository {
         baseline: &str,
         text: &str,
     ) -> Result<(), ProjectError> {
-        validate_text(baseline)?;
-        validate_text(text)?;
+        validate_edit_text(baseline)?;
+        validate_edit_text(text)?;
         let identity = Identity::new(project, id)?;
         let storage = self
             .locked_storage(project, false)?
@@ -203,17 +240,21 @@ impl RecoveryRepository {
         let draft = storage
             .read_matching(&identity, &name)?
             .ok_or(ProjectError::RecoveryConflict)?;
-        if draft.baseline != baseline || draft.text != text {
+        let comparison = draft.compare(baseline, text, None)?;
+        if !comparison.baseline || !comparison.text {
             return Err(ProjectError::RecoveryConflict);
         }
-        // Идемпотентный повтор, если предыдущее сохранение уже выполнило
-        // rename, но не удалило черновик. Ничего не переписываем без сверки.
-        let expected = if project.read_text(id).is_ok_and(|current| current == text) {
-            text
+        // Идемпотентный повтор после уже выполненного rename: используем тот
+        // же потоковый CAS (и sync), не выделяем отдельный снимок до 20 МиБ.
+        if baseline == text {
+            project.save_text(id, baseline, text)?;
         } else {
-            baseline
-        };
-        project.save_text(id, expected, text)?;
+            match project.save_text(id, text, text) {
+                Ok(()) => {}
+                Err(ProjectError::SaveConflict) => project.save_text(id, baseline, text)?,
+                Err(error) => return Err(error),
+            }
+        }
         storage.remove(&name)
     }
 
@@ -356,7 +397,7 @@ impl LockedStorage {
         &self,
         identity: &Identity,
         name: &OsStr,
-    ) -> Result<Option<StoredDraft>, ProjectError> {
+    ) -> Result<Option<DraftFile>, ProjectError> {
         let draft = self.read(name)?;
         if draft
             .as_ref()
@@ -367,23 +408,15 @@ impl LockedStorage {
         Ok(draft)
     }
 
-    fn read(&self, name: &OsStr) -> Result<Option<StoredDraft>, ProjectError> {
+    fn read(&self, name: &OsStr) -> Result<Option<DraftFile>, ProjectError> {
         let file = match regular_at(&self.dir, name, OFlags::RDONLY) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         check_private_file(&file)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_DRAFT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_DRAFT_BYTES {
-            return Err(ProjectError::RecoveryLimit);
-        }
-        let draft: StoredDraft =
-            serde_json::from_slice(&bytes).map_err(|_| ProjectError::InvalidMetadata)?;
-        if draft.version != VERSION
-            || draft.identity.name()? != name
+        let draft = DraftFile::open(file)?;
+        if draft.identity.name()? != name
             || !draft.identity.root.is_absolute()
             || !crate::project_files::safe_open::valid_relative_path(
                 draft.identity.file.relative_path(),
@@ -391,16 +424,14 @@ impl LockedStorage {
         {
             return Err(ProjectError::InvalidMetadata);
         }
-        validate_text(&draft.baseline)?;
-        validate_text(&draft.text)?;
         Ok(Some(draft))
     }
 
-    fn replace(&self, name: &OsStr, bytes: &[u8]) -> Result<(), ProjectError> {
+    fn check_capacity(&self, name: &OsStr, new_size: u64) -> Result<(), ProjectError> {
         let entries = self.entries()?;
         let entry_limit = entries.len() == MAX_ENTRIES;
         let mut count = 0;
-        let mut size = bytes.len() as u64;
+        let mut size = new_size;
         let mut exists = false;
         for (entry, length) in entries {
             if entry == name {
@@ -420,11 +451,16 @@ impl LockedStorage {
             let file = regular_at(&self.dir, name, OFlags::RDONLY)?;
             check_private_file(&file)?;
         }
+        Ok(())
+    }
+
+    fn replace(&self, name: &OsStr, encoded: &Encoded<'_>) -> Result<(), ProjectError> {
+        self.check_capacity(name, encoded.len())?;
         let mut temp = TemporaryFile::create(&self.dir)?;
         // Не позволяем наследованию ACL/umask ослабить приватность файла.
         fs::fchmod(&temp.file, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
         check_private_file(&temp.file)?;
-        temp.file.write_all(bytes)?;
+        encoded.write_to(&mut temp.file)?;
         temp.seal()?;
         temp.replace(name)?;
         Ok(())

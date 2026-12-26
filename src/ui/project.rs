@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    localization::Key,
     presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_menu},
     theme::{Palette, metrics},
     workspace::{TreeId, TreeScrollRestore},
@@ -156,6 +157,11 @@ impl TreeWidth {
 
 /// Скрытая панель не пересчитывает ширину, поэтому освобождаем
 /// старые Arc с именами строк при смене workspace независимо от видимости.
+pub(super) fn clear_font_widths(context: &Context) {
+    context.data_mut(|data| data.remove::<TreeWidth>(TreeWidth::id()));
+    plugins::release_width(context, 0, false);
+}
+
 pub(super) fn release_tree_width(context: &Context, epoch: u64) {
     context.data_mut(|data| {
         let id = TreeWidth::id();
@@ -311,6 +317,19 @@ impl Studio {
         header_divider(ui, header.intersect(rect), self.palette);
         // Insets относятся к самому дереву, а не к острову или viewport.
         let body = rect.with_min_y(header.bottom());
+        if panel.loading {
+            drag::cancel(ui.ctx());
+            text(
+                &ui.painter().with_clip_rect(body),
+                body.center(),
+                Align2::CENTER_CENTER,
+                self.localization.text(Key::ProjectTreeLoading),
+                metrics::BODY_SIZE,
+                self.palette.muted,
+            );
+            return;
+        }
+
         // Состояние прокрутки принадлежит UI. Сравнение только с последней отрисованной
         // строкой позволяет прокрутить к новому выделению, не мешая обычному скроллу.
         if let Some((path, controls)) = &panel.repair {

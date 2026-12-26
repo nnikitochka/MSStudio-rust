@@ -10,8 +10,13 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 mod structure;
 use structure::Expansion;
+mod folding;
+use folding::BufferFolds;
+pub(crate) use folding::FoldView;
 
-use super::{Documents, EditState, MAX_EDIT_BYTES};
+#[cfg(test)]
+use super::MAX_EDIT_BYTES;
+use super::{Documents, EditState};
 use crate::workspace::{
     AnalysisSnapshot, FileId, MAX_EDITOR_LINE_COLUMNS, MAX_EDITOR_LINES, PreviewMetadata,
     PreviewText, SyntaxAnalysis, Workspace,
@@ -190,6 +195,7 @@ impl EditorFeedback {
 pub(super) struct BufferState {
     pub(super) buffer: EditorBuffer,
     pub(super) metadata: PreviewMetadata,
+    folding: BufferFolds,
     pairs: Pairs,
     expansion: Option<Expansion>,
     // Только запасная логическая колонка для смешанных пакетов.
@@ -208,16 +214,22 @@ impl BufferState {
             None => EditorBuffer::new_read_only(text),
         }
         .ok()?;
+        let mut metadata = preview.metadata.clone();
+        if !buffer.is_read_only() && buffer.text_limit_bytes() > super::MAX_EDIT_BYTES {
+            metadata.full_edit_limit = Some(buffer.text_limit_bytes());
+        }
+        let folding = BufferFolds::new(buffer.view(), metadata.fold_index());
         Some(Self {
             buffer,
-            metadata: preview.metadata.clone(),
+            metadata,
+            folding,
             pairs: Pairs::default(),
             expansion: None,
             preferred_column: None,
         })
     }
 
-    fn preview(&self) -> PreviewText {
+    pub(super) fn preview(&self) -> PreviewText {
         PreviewText::from_buffer(self.buffer.view().clone(), self.metadata.clone())
     }
 
@@ -226,7 +238,15 @@ impl BufferState {
     }
 
     pub(super) fn retained_with_metadata(&self, metadata: &PreviewMetadata) -> usize {
-        self.buffer.retained_bytes() + metadata.bytes() + self.pairs.heap_bytes()
+        self.buffer.retained_bytes()
+            + metadata.bytes()
+            + self.pairs.heap_bytes()
+            + self.folding.bytes()
+    }
+
+    pub(super) fn refresh_folds(&mut self) {
+        self.folding
+            .install(self.buffer.view(), self.metadata.fold_index());
     }
 
     fn analysis(&self) -> Option<&SyntaxAnalysis> {
@@ -331,7 +351,7 @@ impl BufferState {
         value: &str,
         guard: impl FnOnce(EditImpact) -> bool,
     ) -> Result<EditOutcome, EditError> {
-        let value = normalize_input(value)?;
+        let value = normalize_input(value, self.buffer.text_limit_bytes())?;
         let range = self.buffer.selections().primary().range();
         let selection = Selection::caret(range.start + value.len());
         self.replace_tracked(range, &value, selection, guard)
@@ -355,7 +375,7 @@ impl BufferState {
         {
             return Err(EditError::InvalidBoundary);
         }
-        let value = normalize_input(text)?;
+        let value = normalize_input(text, self.buffer.text_limit_bytes())?;
         if value.is_empty() {
             return Ok(EditOutcome::Unchanged);
         }
@@ -565,6 +585,7 @@ impl BufferState {
             head: if select { range.end } else { range.start },
         })?;
         self.pairs.clear();
+        self.folding.reveal_range(self.buffer.view(), range);
         Ok(outcome)
     }
 
@@ -580,7 +601,7 @@ impl BufferState {
             .ok_or(EditError::InvalidBoundary)?;
         // План поиска уже описан в нормализованных байтах. Скрытая
         // нормализация изменила бы рассчитанную позицию следующего совпадения.
-        if text.len() > MAX_EDIT_BYTES {
+        if text.len() > self.buffer.text_limit_bytes() {
             return Err(EditError::FileTooLarge);
         }
         let selection = Selection::caret(range.start + text.len());
@@ -766,10 +787,13 @@ impl Documents {
 
     pub(in crate::workspace) fn buffer_bytes(&self, id: FileId) -> Option<usize> {
         let state = self.states.get(&id)?;
-        Some(state.editor_buffer.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+        Some(
+            (state.editor_buffer.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+                .max(state.full_limit.map_or(0, super::full_weight)),
+        )
     }
 
-    pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) {
+    pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) -> bool {
         if let Some(editor) = self
             .states
             .get_mut(&id)
@@ -781,7 +805,9 @@ impl Documents {
             if editor.buffer.selections().primary().head != byte {
                 let _ = editor.select(byte, false);
             }
+            return editor.folding.reveal_offsets(editor.buffer.view(), [byte]);
         }
+        false
     }
 
     pub(in crate::workspace) fn buffer_caret(&self, id: FileId) -> Option<(usize, usize)> {
@@ -814,6 +840,114 @@ impl Workspace {
             primary: editor.buffer.selections().primary(),
             displayed_caret: editor.displayed_caret(),
         })
+    }
+
+    pub(crate) fn editor_folding(&self, id: FileId) -> Option<FoldView> {
+        self.edits
+            .states
+            .get(&id)?
+            .editor_buffer
+            .as_ref()?
+            .folding
+            .view()
+            .cloned()
+    }
+
+    pub(crate) fn toggle_editor_fold(
+        &mut self,
+        id: FileId,
+        epoch: u64,
+        generation: u64,
+        revision: Revision,
+        token: u64,
+        region_id: usize,
+    ) -> bool {
+        if self.epoch != epoch
+            || self.active_file != Some(id)
+            || self.edit_generation(id) != generation
+        {
+            return false;
+        }
+        let Some(mut state) = self.edits.states.remove(&id) else {
+            return false;
+        };
+        let disk_bytes = state.disk_snapshot_bytes();
+        let full_weight = state.full_limit.map_or(0, super::full_weight);
+        let changed = (|| {
+            let editor = state.editor_buffer.as_mut()?;
+            if editor.buffer.revision() != revision {
+                return None;
+            }
+            let (region, collapse) = editor.folding.prepare_toggle(revision, token, region_id)?;
+            let range = region.range();
+            let selections = editor.buffer.selections();
+            let selection = selections.primary();
+            let interior = |at| range.start < at && at < range.end;
+            let needs_move = collapse
+                && (selections
+                    .ranges()
+                    .iter()
+                    .any(|selection| interior(selection.head) || interior(selection.anchor))
+                    || interior(editor.displayed_caret()));
+            // Do not silently change a selected canonical text range. An
+            // explicit collapse may relocate a lone caret to its visible start.
+            if needs_move && (selections.ranges().len() != 1 || selection.head != selection.anchor)
+            {
+                return None;
+            }
+            let budget = (editor.retained_bytes() + disk_bytes + editor.folding.toggle_headroom())
+                .max(full_weight);
+            if collapse && !self.reserve_preview(id, budget) {
+                return None;
+            }
+            if needs_move && editor.select(range.start, false).is_err() {
+                return None;
+            }
+            if editor.folding.toggle(editor.buffer.view(), region_id) {
+                editor.pairs.clear();
+                editor.preferred_column = None;
+                self.carets.insert(id, editor.line_column());
+                Some(())
+            } else {
+                None
+            }
+        })()
+        .is_some();
+        self.edits.states.insert(id, state);
+        changed
+    }
+
+    pub(crate) fn expand_editor_fold(
+        &mut self,
+        id: FileId,
+        epoch: u64,
+        generation: u64,
+        revision: Revision,
+        range: Range<usize>,
+    ) -> bool {
+        if self.epoch != epoch
+            || self.active_file != Some(id)
+            || self.edit_generation(id) != generation
+        {
+            return false;
+        }
+        let Some(mut state) = self.edits.states.remove(&id) else {
+            return false;
+        };
+        let changed = (|| {
+            let editor = state.editor_buffer.as_mut()?;
+            if editor.buffer.revision() != revision {
+                return None;
+            }
+            if editor.folding.expand(editor.buffer.view(), range) {
+                Some(())
+            } else {
+                None
+            }
+        })()
+        .is_some();
+        self.edits.states.insert(id, state);
+        changed
     }
 
     pub(crate) fn apply_editor_batch(
@@ -861,6 +995,7 @@ impl Workspace {
             return feedback;
         }
         let disk_bytes = state.disk_snapshot_bytes();
+        let full_weight = state.full_limit.map(super::full_weight);
         let mut text_changed = false;
         if state
             .editor_buffer
@@ -899,15 +1034,26 @@ impl Workspace {
                 let vertical = matches!(event, EditorInput::MoveVertical { .. });
                 let mut clipboard_on_change = None;
                 let mut max_columns = 0;
-                let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
+                let metadata_bytes =
+                    editor.metadata.bytes() + editor.pairs.heap_bytes() + editor.folding.bytes();
                 let guard = |impact: msstudio::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
+                    let bytes = full_weight.map_or(
+                        impact.upper_retained_bytes + disk_bytes + metadata_bytes,
+                        |reserved| {
+                            reserved.max(impact.after_retained_bytes + disk_bytes + metadata_bytes)
+                        },
+                    );
+                    // 64MiB is the retained workspace budget; Full explicitly
+                    // allows a bounded temporary COW edit while an older
+                    // snapshot is still held by the drawing/save worker.
+                    let temporary_ok = full_weight.is_none()
+                        || impact.upper_retained_bytes + disk_bytes + metadata_bytes
+                            <= 128 * 1024 * 1024;
                     impact.lines <= MAX_EDITOR_LINES
                         && max_columns <= MAX_EDITOR_LINE_COLUMNS
-                        && self.reserve_preview(
-                            input.id,
-                            impact.upper_retained_bytes + disk_bytes + metadata_bytes,
-                        )
+                        && temporary_ok
+                        && self.reserve_preview(input.id, bytes)
                 };
                 let outcome = match event {
                     EditorInput::SetCaret { byte, extend } => {
@@ -1023,7 +1169,7 @@ impl Workspace {
                     } => editor.drop_selection(input.revision, source, target, copy, guard),
                     EditorInput::PublishSelection => {
                         let range = editor.buffer.selections().primary().range();
-                        if !range.is_empty() {
+                        if !range.is_empty() && range.len() <= super::MAX_EDIT_BYTES {
                             feedback.primary = Some(editor.buffer.text()[range].to_owned());
                         }
                         continue;
@@ -1141,7 +1287,25 @@ impl Workspace {
                         outcome
                     }
                 };
+                if outcome == Ok(EditOutcome::TextChanged) {
+                    editor.folding.changed(&editor.buffer, revision);
+                }
                 if outcome.is_ok() {
+                    let displayed = editor.displayed_caret();
+                    let endpoints = editor
+                        .buffer
+                        .selections()
+                        .ranges()
+                        .iter()
+                        .flat_map(|selection| [selection.anchor, selection.head])
+                        .chain(std::iter::once(displayed));
+                    if editor
+                        .folding
+                        .reveal_offsets(editor.buffer.view(), endpoints)
+                    {
+                        feedback.changed = true;
+                        feedback.reveal_caret = true;
+                    }
                     if !vertical {
                         editor.preferred_column = None;
                     }
@@ -1224,12 +1388,13 @@ impl Workspace {
 /// CRLF сокращается максимум вдвое. Проверяем предел сначала для сырого
 /// ввода, затем для точной нормализованной длины до выделения новой строки.
 /// Дальнейшие ограничения итогового документа проверяет транзакция.
-fn normalize_input(text: &str) -> Result<Cow<'_, str>, EditError> {
-    if text.len() > MAX_EDIT_BYTES * 2 {
+fn normalize_input(text: &str, limit: usize) -> Result<Cow<'_, str>, EditError> {
+    let limit = limit.min(4 * 1024 * 1024);
+    if text.len() > limit * 2 {
         return Err(EditError::FileTooLarge);
     }
     if !text.contains('\r') {
-        return if text.len() <= MAX_EDIT_BYTES {
+        return if text.len() <= limit {
             Ok(Cow::Borrowed(text))
         } else {
             Err(EditError::FileTooLarge)
@@ -1242,7 +1407,7 @@ fn normalize_input(text: &str) -> Result<Cow<'_, str>, EditError> {
         .filter(|pair| *pair == b"\r\n")
         .count();
     let len = text.len() - crlf;
-    if len > MAX_EDIT_BYTES {
+    if len > limit {
         return Err(EditError::FileTooLarge);
     }
 

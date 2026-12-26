@@ -10,11 +10,17 @@ pub(crate) enum LoadedFile {
     // передаётся по IO-очереди так же, как при восстановлении сессии.
     Text(Box<LoadedDocument>),
     Image(ImagePreview),
+    LargeText(
+        Arc<msstudio::projects::LargeText>,
+        Option<msstudio::projects::LargeTextPage>,
+    ),
 }
 
 pub(crate) enum RestoredFile {
     Text(Box<LoadedDocument>),
     Image(ImagePreviewFormat),
+    LargeText(Arc<msstudio::projects::LargeText>),
+    DeferredRecovery,
 }
 
 pub(crate) enum ImageState {
@@ -39,6 +45,7 @@ impl Workspace {
         match loaded {
             LoadedFile::Text(document) => self.insert_loaded(file, *document),
             LoadedFile::Image(image) => self.insert_image(file, image),
+            LoadedFile::LargeText(handle, page) => self.insert_large_text(file, handle, page),
         }
     }
 
@@ -52,6 +59,7 @@ impl Workspace {
         }
         // Изменённый внешним приложением чистый текстовый файл мог стать картинкой.
         self.previews.remove(&file);
+        self.large_texts.remove(&file);
         self.forget_edit(file);
         self.forget_cached_file(file);
         self.carets.remove(&file);

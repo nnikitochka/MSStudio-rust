@@ -7,7 +7,10 @@ use std::{
 
 use msstudio::{
     editor_engine::{DocumentSnapshot, TextLimit},
-    projects::{ProjectError, ProjectFileId, ProjectId, RecoveryDraft, validate_text},
+    projects::{
+        MAX_FULL_EDIT_BYTES, ProjectError, ProjectFileId, ProjectId, RecoveryDraft,
+        validate_edit_text,
+    },
 };
 
 use super::{FileId, PreviewText, TextSource, Workspace};
@@ -16,6 +19,24 @@ pub(super) mod buffer;
 use buffer::BufferState;
 
 pub(crate) const MAX_EDIT_BYTES: usize = msstudio::projects::MAX_FILE_BYTES as usize;
+// A writable large document reserves base + current + confirmed draft, 4MiB
+// history, line index/metadata. Other documents cannot borrow this headroom.
+const FULL_OVERHEAD: usize = 5 * 1024 * 1024;
+
+pub(crate) fn full_edit_limit(size: usize, available: usize) -> Option<usize> {
+    let limit = MAX_FULL_EDIT_BYTES
+        .min(available.saturating_sub(FULL_OVERHEAD) / 3)
+        .min(size.saturating_add((size / 4).max(MAX_EDIT_BYTES)));
+    (size > MAX_EDIT_BYTES && size <= limit).then_some(limit)
+}
+
+pub(crate) fn recovery_full_limit(size: usize) -> Option<usize> {
+    full_edit_limit(size, super::MAX_PREVIEW_BYTES)
+}
+
+fn full_weight(limit: usize) -> usize {
+    3 * limit + FULL_OVERHEAD
+}
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(1);
 
@@ -61,12 +82,17 @@ impl TextEncoding {
         }
     }
 
-    fn encode_with(self, text: &str, unmodified: impl FnOnce() -> Arc<str>) -> Option<Arc<str>> {
-        if text.contains('\r') || validate_text(text).is_err() {
+    fn encode_with(
+        self,
+        text: &str,
+        limit: usize,
+        unmodified: impl FnOnce() -> Arc<str>,
+    ) -> Option<Arc<str>> {
+        if text.contains('\r') || validate_edit_text(text).is_err() {
             return None;
         }
         let (bom, crlf) = match self {
-            Self::Lf { bom: false } => return (text.len() <= MAX_EDIT_BYTES).then(unmodified),
+            Self::Lf { bom: false } => return (text.len() <= limit).then(unmodified),
             Self::Lf { bom: true } => (true, false),
             Self::Crlf { bom } => (bom, true),
             Self::Mixed => return None,
@@ -78,7 +104,7 @@ impl TextEncoding {
             } else {
                 0
             };
-        if size > MAX_EDIT_BYTES {
+        if size > limit {
             return None;
         }
         let mut raw = String::with_capacity(size);
@@ -112,6 +138,47 @@ impl LoadedDocument {
         recovery: Result<Option<RecoveryDraft>, ProjectError>,
         path: &Path,
     ) -> Self {
+        Self::new_with_limit(disk, recovery, path, None, false)
+    }
+
+    pub(crate) fn new_full(
+        disk: String,
+        recovery: Result<Option<RecoveryDraft>, ProjectError>,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Self, ProjectError> {
+        if disk.len() > limit
+            || limit > MAX_FULL_EDIT_BYTES
+            || TextEncoding::detect(&disk) == TextEncoding::Mixed
+        {
+            return Err(ProjectError::FileTooLarge);
+        }
+        let mut document = Self::new_with_limit(disk, recovery, path, Some(limit), false);
+        // Already verified on the worker, no expensive full editor creation
+        // in the frame that publishes the result.
+        document.prepare_buffer();
+        if !document.state.has_writable_buffer() && document.state.failure.is_none() {
+            return Err(ProjectError::SaveUnsupported);
+        }
+        Ok(document)
+    }
+
+    pub(crate) fn new_large_recovered(
+        disk: String,
+        draft: RecoveryDraft,
+        path: &Path,
+        limit: Option<usize>,
+    ) -> Self {
+        Self::new_with_limit(disk, Ok(Some(draft)), path, limit, limit.is_none())
+    }
+
+    fn new_with_limit(
+        disk: String,
+        recovery: Result<Option<RecoveryDraft>, ProjectError>,
+        path: &Path,
+        full_limit: Option<usize>,
+        locked_recovery: bool,
+    ) -> Self {
         let disk: Arc<str> = disk.into();
         let mut failure = None;
         let mut recovered_draft = false;
@@ -130,10 +197,16 @@ impl LoadedDocument {
         };
         let encoding = TextEncoding::detect(&raw);
         let source = encoding.decode(raw.clone());
-        let preview = PreviewText::for_path_arc(source, path);
+        let preview = if full_limit.is_some() || locked_recovery {
+            PreviewText::new_arc(source)
+        } else {
+            PreviewText::for_path_arc(source, path)
+        };
         Self {
             preview,
             state: EditState {
+                full_limit,
+                locked_recovery,
                 base,
                 raw: Some(raw),
                 editor_buffer: None,
@@ -159,6 +232,8 @@ impl LoadedDocument {
         Self {
             preview: PreviewText::for_path_arc(source, path),
             state: EditState {
+                full_limit: None,
+                locked_recovery: false,
                 base: baseline,
                 raw: Some(raw.clone()),
                 editor_buffer: None,
@@ -178,6 +253,8 @@ impl LoadedDocument {
 }
 
 struct EditState {
+    full_limit: Option<usize>,
+    locked_recovery: bool,
     base: Arc<str>,
     raw: Option<Arc<str>>,
     editor_buffer: Option<Box<BufferState>>,
@@ -206,7 +283,10 @@ impl EditState {
     }
 
     fn editable(&self) -> bool {
-        cfg!(any(target_os = "linux", windows)) && self.encoding != TextEncoding::Mixed
+        cfg!(any(target_os = "linux", windows))
+            && !self.locked_recovery
+            && (self.full_limit.is_none() || msstudio::projects::FULL_EDIT_SUPPORTED)
+            && self.encoding != TextEncoding::Mixed
             // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
             && (self.failure.is_none() || self.dirty())
     }
@@ -215,9 +295,10 @@ impl EditState {
         if !self.editable() {
             return None;
         }
+        let limit = self.full_limit.unwrap_or(MAX_EDIT_BYTES);
         match self.encoding {
-            TextEncoding::Lf { bom } => Some(TextLimit::new(MAX_EDIT_BYTES, false, bom)),
-            TextEncoding::Crlf { bom } => Some(TextLimit::new(MAX_EDIT_BYTES, true, bom)),
+            TextEncoding::Lf { bom } => Some(TextLimit::new(limit, false, bom)),
+            TextEncoding::Crlf { bom } => Some(TextLimit::new(limit, true, bom)),
             TextEncoding::Mixed => None,
         }
     }
@@ -273,6 +354,7 @@ pub(crate) enum SavePhase {
 #[derive(Clone)]
 pub(crate) struct SaveJob {
     pub epoch: u64,
+    pub full_limit: Option<usize>,
     pub project: ProjectId,
     pub file: FileId,
     pub generation: u64,
@@ -308,9 +390,13 @@ impl SaveJob {
                 snapshot,
                 encoding,
                 recorded,
-            } => recorded
-                .clone()
-                .or_else(|| encoding.encode_with(snapshot.text(), || snapshot.text().into())),
+            } => recorded.clone().or_else(|| {
+                encoding.encode_with(
+                    snapshot.text(),
+                    self.full_limit.unwrap_or(MAX_EDIT_BYTES),
+                    || snapshot.text().into(),
+                )
+            }),
         }
     }
 
@@ -355,22 +441,62 @@ pub(super) struct Documents {
     generation: u64,
 }
 
-impl Workspace {
-    pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
-        if !document.preview.pathological_editor_size()
-            && let Some(editor) = BufferState::new(&document.preview, document.state.write_limit())
+impl LoadedDocument {
+    pub(crate) fn prepare_buffer(&mut self) {
+        if self.state.editor_buffer.is_none()
+            && !self.preview.pathological_editor_size()
+            && let Some(editor) = BufferState::new(&self.preview, self.state.write_limit())
         {
-            // Ровно подтверждённый raw нужен для восстановления
-            // грязного, но неизменяемого (например Mixed) черновика.
-            if !(editor.buffer.is_read_only() && document.state.dirty()) {
-                document.state.raw = None;
+            // Keep the exact durable raw for a dirty read-only recovery.
+            if !(editor.buffer.is_read_only() && self.state.dirty()) {
+                self.state.raw = None;
             }
-            document.state.editor_buffer = Some(Box::new(editor));
+            self.preview = editor.preview();
+            self.state.editor_buffer = Some(Box::new(editor));
         }
-        let bytes = document.state.editor_buffer.as_ref().map_or_else(
-            || document.preview.bytes() + document.state.bytes_extra(&document.preview),
-            |editor| editor.retained_bytes() + document.state.disk_snapshot_bytes(),
-        );
+    }
+}
+
+impl Workspace {
+    pub(crate) fn full_edit_capacity(&self, id: FileId, size: usize) -> Option<usize> {
+        if !msstudio::projects::FULL_EDIT_SUPPORTED {
+            return None;
+        }
+        let protected = self
+            .previews
+            .keys()
+            .copied()
+            .chain(self.edits.buffer_files())
+            .filter(|&file| {
+                file != id && (self.active_file == Some(file) || !self.edit_evictable(file))
+            })
+            .filter_map(|file| self.preview_storage_bytes(file))
+            .sum::<usize>();
+        full_edit_limit(size, super::MAX_PREVIEW_BYTES.saturating_sub(protected))
+    }
+
+    pub(crate) fn reserve_full_editor(&mut self, id: FileId, limit: usize) -> bool {
+        self.reserve_preview(id, full_weight(limit))
+    }
+
+    pub(crate) fn editor_full_mode(&self, id: FileId) -> bool {
+        self.edits
+            .states
+            .get(&id)
+            .is_some_and(|state| state.full_limit.is_some() || state.locked_recovery)
+    }
+
+    pub(crate) fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
+        document.prepare_buffer();
+        let bytes = document
+            .state
+            .editor_buffer
+            .as_ref()
+            .map_or_else(
+                || document.preview.bytes() + document.state.bytes_extra(&document.preview),
+                |editor| editor.retained_bytes() + document.state.disk_snapshot_bytes(),
+            )
+            .max(document.state.full_limit.map_or(0, full_weight));
         if !self.can_open_tab(id)
             || !self.can_refresh_from_disk(id)
             || !self.reserve_preview(id, bytes)
@@ -386,6 +512,7 @@ impl Workspace {
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
         self.images.remove(&id);
+        self.large_texts.remove(&id);
         self.track_resident(id);
         self.restore_text_metadata(id);
         self.open(id);
@@ -544,6 +671,7 @@ impl Workspace {
             return (
                 Some(SaveJob {
                     epoch: self.epoch,
+                    full_limit: state.full_limit,
                     project,
                     file,
                     generation: state.generation,
@@ -608,12 +736,17 @@ impl Workspace {
             {
                 preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
             }
-            let bytes = state.editor_buffer.as_ref().map_or_else(
-                || preview.bytes() + state.bytes_extra(&preview),
-                |editor| {
-                    editor.retained_with_metadata(&preview.metadata) + state.disk_snapshot_bytes()
-                },
-            );
+            let bytes = state
+                .editor_buffer
+                .as_ref()
+                .map_or_else(
+                    || preview.bytes() + state.bytes_extra(&preview),
+                    |editor| {
+                        editor.retained_with_metadata(&preview.metadata)
+                            + state.disk_snapshot_bytes()
+                    },
+                )
+                .max(state.full_limit.map_or(0, full_weight));
             if self.reserve_preview(job.file, bytes) {
                 if let Some(editor) = self
                     .edits
@@ -628,6 +761,7 @@ impl Workspace {
                         }
                     {
                         editor.metadata = preview.metadata;
+                        editor.refresh_folds();
                     }
                 } else {
                     self.previews.insert(job.file, preview);

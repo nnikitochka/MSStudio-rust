@@ -41,6 +41,7 @@ enum Activity {
     #[default]
     Idle,
     NoProject,
+    WaitingIndex,
     Searching(SearchRequestId),
     Failed,
     Stale,
@@ -76,6 +77,11 @@ impl TextSearch {
         if query.trim().is_empty() {
             return;
         }
+        if workspace.has_pending_roots() {
+            self.scope = None;
+            self.activity = Activity::WaitingIndex;
+            return;
+        }
         let scope = self.scope.get_or_insert_with(|| {
             SearchScope::from_sources(
                 project.clone(),
@@ -89,6 +95,10 @@ impl TextSearch {
         self.activity = worker
             .submit(scope.clone(), query.to_owned())
             .map_or(Activity::Failed, Activity::Searching);
+    }
+
+    pub(super) fn reset_scope(&mut self) {
+        self.scope = None;
     }
 
     pub(super) fn complete(
@@ -166,6 +176,7 @@ impl TextSearch {
         match self.activity {
             Activity::Idle => Key::SearchTextEnterQuery,
             Activity::NoProject => Key::SearchTextNoProject,
+            Activity::WaitingIndex => Key::SearchIndexing,
             Activity::Searching(_) => Key::SearchTextSearching,
             Activity::Failed => Key::SearchTextFailed,
             Activity::Stale => Key::SearchTextBindingChanged,

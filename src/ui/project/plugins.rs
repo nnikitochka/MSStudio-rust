@@ -155,7 +155,8 @@ impl Studio {
                 &ui.painter().with_clip_rect(body),
                 body.center(),
                 Align2::CENTER_CENTER,
-                self.localization.text(Key::PluginsEmpty),
+                self.localization
+                    .text(panel.notice.unwrap_or(Key::PluginsEmpty)),
                 metrics::BODY_SIZE,
                 self.palette.muted,
             );

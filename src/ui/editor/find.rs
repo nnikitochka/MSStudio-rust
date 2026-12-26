@@ -182,6 +182,13 @@ pub(in crate::ui) fn takes_escape(
                     .is_some_and(|state| state.mode.is_some())
             });
     }
+    if let Some(large) = &editor.large_text {
+        return editor.active
+            && context.data_mut(|data| {
+                data.get_temp::<State>(state_id(large_widget(editor.epoch, large.id)))
+                    .is_some_and(|state| state.mode.is_some())
+            });
+    }
     let Some(document) = &editor.document else {
         return false;
     };
@@ -401,11 +408,13 @@ pub(super) fn render(
         source: &doc.document.text,
         editor_active,
         editable: doc.editable,
+        edit_limit: doc.document.editor_limit(),
         replace_shortcut: true,
         buffer: doc.editor_buffer.is_some(),
         composing_document: super::surface::composition_active(ui.ctx(), widget),
         body_has_pointer: super::surface::pointer_captured(ui.ctx(), doc),
         seed: None,
+        loaded_scope: false,
     };
     render_target(ui, body, target, || initial_caret(doc), language, theme)
 }
@@ -415,11 +424,13 @@ struct FindTarget<'a> {
     source: &'a TextSource,
     editor_active: bool,
     editable: bool,
+    edit_limit: usize,
     replace_shortcut: bool,
     buffer: bool,
     composing_document: bool,
     body_has_pointer: bool,
     seed: Option<&'a str>,
+    loaded_scope: bool,
 }
 
 fn render_target<'a>(
@@ -435,11 +446,13 @@ fn render_target<'a>(
         source,
         editor_active,
         editable,
+        edit_limit,
         replace_shortcut,
         buffer,
         composing_document,
         body_has_pointer,
         seed,
+        loaded_scope,
     } = target;
     let id = state_id(widget);
     let enabled = ui.is_enabled()
@@ -539,6 +552,7 @@ fn render_target<'a>(
                 theme,
                 editable,
                 composing,
+                loaded_scope,
             },
         )
     };
@@ -634,7 +648,7 @@ fn render_target<'a>(
             state.current,
             all,
             before_input.as_deref().unwrap_or(&state.replacement),
-            MAX_EDIT_BYTES,
+            edit_limit,
         );
         rejected = edit.is_none() && state.current.is_some() && (!all || !snapshot.matches.limited);
         if edit
@@ -664,8 +678,12 @@ fn render_target<'a>(
     (body.with_min_y(bar.bottom()), frame)
 }
 
-fn log_widget(id: u64) -> Id {
+pub(in crate::ui) fn log_widget(id: u64) -> Id {
     Id::unique(("log-viewer-find", id))
+}
+
+pub(in crate::ui) fn large_widget(epoch: u64, id: crate::workspace::FileId) -> Id {
+    Id::unique(("large-file-find", epoch, id))
 }
 
 #[derive(Clone)]
@@ -693,10 +711,12 @@ pub(in crate::ui) struct LogFindFrame {
 /// Same Find bar, keyboard model and match engine; no replacement mode,
 /// no EditorBatch or mutable configuration identity for log pages.
 pub(in crate::ui) struct LogFindTarget<'a> {
-    pub id: u64,
+    pub widget: Id,
     pub text: &'a Arc<str>,
     pub editor_active: bool,
     pub seed: Option<&'a str>,
+    pub initial_byte: usize,
+    pub loaded_scope: bool,
 }
 pub(in crate::ui) fn render_log(
     ui: &mut Ui,
@@ -706,13 +726,14 @@ pub(in crate::ui) fn render_log(
     theme: &Palette,
 ) -> (Rect, LogFindFrame) {
     let LogFindTarget {
-        id,
+        widget,
         text,
         editor_active,
         seed,
+        initial_byte,
+        loaded_scope,
     } = input;
     let source = TextSource::Static(text.clone());
-    let widget = log_widget(id);
     ui.interact(
         body,
         widget,
@@ -728,17 +749,19 @@ pub(in crate::ui) fn render_log(
         source: &source,
         editor_active,
         editable: false,
+        edit_limit: MAX_EDIT_BYTES,
         replace_shortcut: false,
         buffer: false,
         composing_document: false,
         body_has_pointer: false,
         seed,
+        loaded_scope,
     };
     let (body, frame) = if editor_active {
-        render_target(ui, body, target, || (0, None), language, theme)
+        render_target(ui, body, target, || (initial_byte, None), language, theme)
     } else {
         ui.scope_builder(eframe::egui::UiBuilder::new().disabled(), |ui| {
-            render_target(ui, body, target, || (0, None), language, theme)
+            render_target(ui, body, target, || (initial_byte, None), language, theme)
         })
         .inner
     };
@@ -759,17 +782,28 @@ pub(in crate::ui) fn render_log(
     )
 }
 pub(in crate::ui) fn retain_log_viewer(context: &Context, id: Option<u64>) {
-    let key = Id::unique("log-viewer-find-owner");
+    retain_page_viewer(
+        context,
+        Id::unique("log-viewer-find-owner"),
+        id.map(log_widget),
+    );
+}
+
+pub(in crate::ui) fn retain_large_viewer(context: &Context, id: Option<Id>) {
+    retain_page_viewer(context, Id::unique("large-viewer-find-owner"), id);
+}
+
+fn retain_page_viewer(context: &Context, key: Id, id: Option<Id>) {
     context.data_mut(|data| {
-        let old = data.get_temp::<u64>(key);
+        let old = data.get_temp::<Id>(key);
         if old != id {
             if let Some(old) = old {
-                release(data, log_widget(old));
+                release(data, old);
             }
             if let Some(id) = id {
                 data.insert_temp(key, id);
             } else {
-                data.remove::<u64>(key);
+                data.remove::<Id>(key);
             }
         }
     });

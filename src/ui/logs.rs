@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Align, Align2, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
     vec2,
 };
+use msstudio::projects::{LogSeverityCounts, Severity};
 
 use super::{
     Studio,
@@ -17,7 +18,8 @@ use crate::{
     theme::metrics,
 };
 
-mod text;
+pub(super) mod selection;
+pub(super) mod text;
 
 fn duration_label(
     localization: &crate::localization::Localization,
@@ -43,6 +45,140 @@ fn duration_label(
             .replace("{n}", "0");
     }
     label
+}
+
+/// Keep the filename and sequence ahead of the optional duration. The
+/// reserved right edge is already outside the independent content-hit badge.
+fn duration_badge_rect(
+    row: Rect,
+    left: f32,
+    right: f32,
+    title_width: f32,
+    seq_width: f32,
+    duration_width: f32,
+) -> Option<Rect> {
+    let width = duration_width + 2. * metrics::LOG_DURATION_PADDING;
+    if left + title_width + seq_width + metrics::LOG_DURATION_GAP + width > right {
+        return None;
+    }
+    Some(Rect::from_center_size(
+        pos2(right - width * 0.5, row.center().y),
+        vec2(width, metrics::LOG_DURATION_HEIGHT),
+    ))
+}
+
+/// Только ненулевые уровни получают подпись, место и подсказку.
+fn severity_labels(counts: Option<LogSeverityCounts>) -> [Option<String>; 2] {
+    let counts = counts.unwrap_or_default();
+    [counts.warnings, counts.errors].map(|n| (n != 0).then(|| n.to_string()))
+}
+
+fn append_severity_hint(
+    tooltip: &mut String,
+    localization: &crate::localization::Localization,
+    warning: Option<&str>,
+    error: Option<&str>,
+) {
+    for (key, label) in [(Key::LogsWarningHint, warning), (Key::LogsErrorHint, error)] {
+        if let Some(label) = label {
+            tooltip.push('\n');
+            tooltip.push_str(&localization.text(key).replace("{n}", label));
+        }
+    }
+}
+
+struct SeverityLayout {
+    rect: Rect,
+    warning_x: Option<f32>,
+    error_x: Option<f32>,
+}
+
+/// Место только для ненулевых счётчиков; при тесной ширине сохраняем
+/// номер и длительность, а ненулевые счётчики доступны в подсказке.
+fn severity_layout(
+    row: Rect,
+    left: f32,
+    right: f32,
+    warning_width: Option<f32>,
+    error_width: Option<f32>,
+) -> Option<SeverityLayout> {
+    if warning_width.is_none() && error_width.is_none() {
+        return None;
+    }
+    let group_width =
+        |text_width| metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP + text_width;
+    let warning = warning_width.map(group_width);
+    let error = error_width.map(group_width);
+    let gap = if warning.is_some() && error.is_some() {
+        metrics::LOG_SEVERITY_GROUP_GAP
+    } else {
+        0.
+    };
+    let width = warning.unwrap_or(0.) + error.unwrap_or(0.) + gap;
+    if left + metrics::LOG_DURATION_GAP + width > right {
+        return None;
+    }
+    let rect = Rect::from_center_size(
+        pos2(right - width * 0.5, row.center().y),
+        vec2(width, metrics::LOG_SEVERITY_ICON),
+    );
+    Some(SeverityLayout {
+        rect,
+        warning_x: warning.map(|_| rect.left()),
+        error_x: error.map(|_| rect.left() + warning.unwrap_or(0.) + gap),
+    })
+}
+
+/// Минималистичный контур без отдельной фоновой плашки.
+fn severity_icon(painter: &egui::Painter, center: egui::Pos2, warning: bool, color: egui::Color32) {
+    let r = metrics::LOG_SEVERITY_ICON * 0.5;
+    let stroke = egui::Stroke::new(1.1, color);
+    if warning {
+        painter.add(egui::Shape::closed_line(
+            vec![
+                pos2(center.x, center.y - r),
+                pos2(center.x + r, center.y + r - 0.5),
+                pos2(center.x - r, center.y + r - 0.5),
+            ],
+            stroke,
+        ));
+    } else {
+        painter.circle_stroke(center, r - 0.3, stroke);
+    }
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - 2.),
+            pos2(center.x, center.y + 0.7),
+        ],
+        stroke,
+    );
+    painter.circle_filled(pos2(center.x, center.y + 2.8), 0.65, color);
+}
+
+fn paint_severity_count(
+    painter: &egui::Painter,
+    x: f32,
+    center_y: f32,
+    label: &str,
+    warning: bool,
+    tint: egui::Color32,
+) {
+    severity_icon(
+        painter,
+        pos2(x + metrics::LOG_SEVERITY_ICON * 0.5, center_y),
+        warning,
+        tint,
+    );
+    painter.text(
+        pos2(
+            x + metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP,
+            center_y,
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.),
+        tint,
+    );
 }
 
 impl Studio {
@@ -185,12 +321,6 @@ impl Studio {
                 response.surrender_focus();
             }
         }
-        if model.busy {
-            child.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.localization.text(Key::LogsLoading));
-            });
-        }
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
@@ -315,19 +445,19 @@ impl Studio {
                 }
                 let (row, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-                if model.selected == Some(i) {
-                    ui.painter().rect_filled(
-                        row,
-                        4.,
-                        color(if model.active {
-                            self.palette.selection
-                        } else {
-                            self.palette.inactive_selection
-                        }),
-                    );
+                let row_background = if model.selected == Some(i) {
+                    if model.active {
+                        self.palette.selection
+                    } else {
+                        self.palette.inactive_selection
+                    }
                 } else if response.hovered() {
-                    ui.painter()
-                        .rect_filled(row, 4., color(self.palette.row_hover));
+                    self.palette.row_hover
+                } else {
+                    self.palette.island
+                };
+                if row_background != self.palette.island {
+                    ui.painter().rect_filled(row, 4., color(row_background));
                 }
                 let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
                 glyph(
@@ -347,54 +477,106 @@ impl Studio {
                     row.right() - 4.
                 }
                 .max(left);
-                let duration = model
-                    .duration(i)
+                let analysis = model.analysis(i);
+                let duration = analysis
+                    .and_then(|analysis| analysis.duration)
                     .map(|d| duration_label(&self.localization, d));
-                // Separate the right-hand content-hit badge; clip name and
-                // reserve the sequence, with the duration omitted if no room.
+                let [warning, error] =
+                    severity_labels(analysis.and_then(|analysis| analysis.counts));
+                // Name + sequence stay together on the left. The outlined
+                // duration is aligned to the free right edge, only when it
+                // fits without clipping either label or the content-hit badge.
                 let seq_width = entry
                     .sequence
                     .as_ref()
                     .map_or(0., |s| text_width(&painter, s, 14.) + 5.);
-                let duration_width = duration
-                    .as_ref()
-                    .map_or(0., |s| text_width(&painter, s, 12.) + 5.);
-                let show_duration =
-                    duration.is_some() && right - left >= seq_width + duration_width + 40.;
-                let suffix_width = seq_width + if show_duration { duration_width } else { 0. };
-                let name_right = (right - suffix_width).max(left);
-                let name_painter =
-                    painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
-                let galley = name_painter.layout_no_wrap(
+                let galley = painter.layout_no_wrap(
                     label.to_owned(),
                     FontId::proportional(14.),
                     color(self.palette.primary),
                 );
-                let mut x = left + galley.size().x.min(name_right - left);
+                let badge = duration.as_ref().and_then(|duration| {
+                    duration_badge_rect(
+                        row,
+                        left,
+                        right,
+                        galley.size().x,
+                        seq_width,
+                        text_width(&painter, duration, 12.),
+                    )
+                });
+                let labels_right =
+                    badge.map_or(right, |badge| badge.left() - metrics::LOG_DURATION_GAP);
+                let severity = severity_layout(
+                    row,
+                    left + galley.size().x + seq_width,
+                    labels_right,
+                    warning
+                        .as_deref()
+                        .map(|label| text_width(&painter, label, 12.)),
+                    error
+                        .as_deref()
+                        .map(|label| text_width(&painter, label, 12.)),
+                );
+                let labels_right = severity.as_ref().map_or(labels_right, |layout| {
+                    layout.rect.left() - metrics::LOG_DURATION_GAP
+                });
+                let name_right = (labels_right - seq_width).max(left);
+                let name_painter =
+                    painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
+                let x = left + galley.size().x.min(name_right - left);
                 name_painter.galley(
                     pos2(left, row.center().y - galley.size().y * 0.5),
                     galley,
                     color(self.palette.primary),
                 );
-                let suffix_painter = painter.with_clip_rect(row.with_min_x(left).with_max_x(right));
-                if show_duration && let Some(duration) = &duration {
-                    text(
-                        &suffix_painter,
-                        pos2(x + 5., row.center().y),
-                        Align2::LEFT_CENTER,
-                        duration,
-                        12.,
-                        self.palette.muted,
-                    );
-                    x += duration_width;
-                }
                 if let Some(seq) = &entry.sequence {
+                    let seq_painter =
+                        painter.with_clip_rect(row.with_min_x(left).with_max_x(labels_right));
                     text(
-                        &suffix_painter,
+                        &seq_painter,
                         pos2(x + 5., row.center().y),
                         Align2::LEFT_CENTER,
                         seq,
                         14.,
+                        self.palette.muted,
+                    );
+                }
+                if let Some(layout) = severity {
+                    for (x, label, level, is_warning) in [
+                        (layout.warning_x, warning.as_deref(), Severity::Warn, true),
+                        (layout.error_x, error.as_deref(), Severity::Error, false),
+                    ] {
+                        if let (Some(x), Some(label)) = (x, label) {
+                            paint_severity_count(
+                                &painter,
+                                x,
+                                layout.rect.center().y,
+                                label,
+                                is_warning,
+                                text::severity_indicator_color(
+                                    self.palette,
+                                    color(row_background),
+                                    model.profile.as_deref(),
+                                    level,
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let (Some(badge), Some(duration)) = (badge, &duration) {
+                    painter.rect_stroke(
+                        badge,
+                        metrics::LOG_DURATION_RADIUS,
+                        egui::Stroke::new(1., color(self.palette.log_duration_border)),
+                        egui::StrokeKind::Inside,
+                    );
+                    text(
+                        &painter,
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        duration,
+                        12.,
                         self.palette.muted,
                     );
                 }
@@ -422,6 +604,12 @@ impl Studio {
                             self.localization.text(Key::LogsBytes)
                         ));
                     }
+                    append_severity_hint(
+                        &mut tooltip,
+                        &self.localization,
+                        warning.as_deref(),
+                        error.as_deref(),
+                    );
                     if let Some(duration) = &duration {
                         tooltip.push_str(&format!(
                             "\n{} · {}",
@@ -560,180 +748,216 @@ impl Studio {
         model: &LogViewerModel,
         editor_active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let mut child = section(ui, "log-viewer", rect, Layout::top_down(Align::Min));
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
         }
-        if model.busy {
-            child.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.localization.text(Key::LogsLoading));
-            });
-        }
         let Some(page) = &model.page else {
-            return;
+            return false;
         };
-        child.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !model.busy && model.can_previous,
-                    egui::Button::new(self.localization.text(Key::LogsPrevious)),
-                )
-                .clicked()
-            {
-                actions.push(Action::PageLog(model.id, false));
-            }
-            if ui
-                .add_enabled(
-                    !model.busy && page.next.is_some(),
-                    egui::Button::new(self.localization.text(Key::LogsNext)),
-                )
-                .clicked()
-            {
-                actions.push(Action::PageLog(model.id, true));
-            }
-            ui.weak(format!(
-                "{}–{} / {} {}",
-                page.offset,
-                page.next.unwrap_or(page.total),
-                page.total,
-                self.localization.text(Key::LogsBytes)
-            ));
-        });
-        if page.lossy {
-            child.weak(self.localization.text(Key::LogsLossy));
-        }
-        if page.limited {
-            child.weak(self.localization.text(Key::LogsColorsLimited));
-        }
-        // Finder and clipboard share the immutable visible projection from
-        // the worker. The original byte offsets above remain raw.
-        let visible = &page.visible;
+        // Exceptional notices only; normal scrolling never adds/removes a
+        // header or spinner, so passive publication cannot change geometry.
         let body = child.available_rect_before_wrap();
-        let (body, find) = find::render_log(
+        let find_open = super::continuous_text::show(
+            self,
             &mut child,
             body,
-            find::LogFindTarget {
-                id: model.id,
-                text: visible,
-                editor_active,
+            super::continuous_text::View {
+                owner: find::log_widget(model.id),
+                target: super::continuous_text::Target::Log(model.id),
+                generation: model.id,
+                page: page.into(),
+                active: editor_active,
+                loading: model.busy,
+                failed: model.notice.is_some(),
                 seed: model.seed_query.as_deref(),
             },
-            self.localization,
-            self.palette,
+            actions,
         );
-        let mut child = section(
-            &mut child,
-            "log-page-text",
-            body,
-            Layout::top_down(Align::Min),
-        );
-        let cache_id = Id::unique("log-page-galley");
-        let ppp = child.pixels_per_point().to_bits();
-        let cached = child
-            .ctx()
-            .data(|data| data.get_temp::<PageGalley>(cache_id))
-            .filter(|cache| {
-                cache.id == model.id
-                    && cache.offset == page.offset
-                    && cache.ppp == ppp
-                    && std::sync::Arc::ptr_eq(&cache.visible, visible)
-                    && same_styles(cache.styles.as_ref(), page.styles.as_ref())
-                    && same_marks(cache.marks.as_ref(), find.marks.as_ref())
-            });
-        let cached = cached.unwrap_or_else(|| {
-            let job = text::job(
-                visible,
-                page.styles.as_deref().unwrap_or(&[]),
-                find.marks.as_ref().map_or(&[][..], find::LogMarks::ranges),
-                find.marks.as_ref().and_then(find::LogMarks::current),
-                self.palette,
-            );
-            let galley = child.fonts_mut(|fonts| fonts.layout_job(job));
-            let cached = PageGalley {
-                id: model.id,
-                offset: page.offset,
-                visible: visible.clone(),
-                styles: page.styles.clone(),
-                marks: find.marks.clone(),
-                ppp,
-                galley,
-            };
-            child
-                .ctx()
-                .data_mut(|data| data.insert_temp(cache_id, cached.clone()));
-            cached
-        });
-        // Пять визуальных строк воздуха как в IDEA, не добавляем фиктивных
-        // строк в выделяемый текст. Страница/selection ограничены 64 KiB.
-        let scroll_id = Id::unique("log-visible-page");
-        let page_id = (model.id, page.offset);
-        let reset_scroll =
-            child.ctx().data(|d| d.get_temp::<(u64, u64)>(scroll_id)) != Some(page_id);
-        child.ctx().data_mut(|d| d.insert_temp(scroll_id, page_id));
-        let mut area = ScrollArea::both()
-            .id_salt("log-text")
-            .min_scrolled_height(child.available_height().clamp(0., 64.))
-            .auto_shrink([false, false])
-            .content_margin(Margin {
-                top: 4,
-                bottom: scroll::editor_bottom_inset(child.available_height()),
-                left: 8,
-                right: 12,
-            });
-        if reset_scroll {
-            area = area.vertical_scroll_offset(0.).horizontal_scroll_offset(0.);
-        }
-        if let Some(range) = find.jump
-            && visible.is_char_boundary(range.start)
+        // Exceptional decoding/color warnings are overlay text, not a row
+        // whose appearance would shift the scroll anchor during prefetch.
+        let mut y = body.bottom() - 10.;
+        for key in [
+            page.lossy.then_some(Key::LogsLossy),
+            page.limited.then_some(Key::LogsColorsLimited),
+        ]
+        .into_iter()
+        .flatten()
         {
-            let cursor = egui::text::CCursor::new(visible[..range.start].chars().count());
-            let point = cached.galley.pos_from_cursor(cursor).center();
-            area = area
-                .vertical_scroll_offset((point.y - child.available_height() / 3.).max(0.))
-                .horizontal_scroll_offset((point.x - child.available_width() / 3.).max(0.));
-        }
-        area.show_island(&mut child, |ui| {
-            ui.add(
-                egui::Label::new(cached.galley)
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(true),
+            let g = child.painter().layout_no_wrap(
+                self.localization.text(key).to_owned(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(self.palette.secondary),
             );
-        });
+            let rect = Rect::from_min_size(
+                pos2(
+                    (body.right() - 16. - g.size().x - 10.).max(body.left()),
+                    y - g.size().y - 6.,
+                ),
+                g.size() + vec2(10., 6.),
+            )
+            .intersect(body);
+            child
+                .painter_at(rect)
+                .rect_filled(rect, 4., color(self.palette.island));
+            child.painter_at(rect).galley(
+                rect.min + vec2(5., 3.),
+                g,
+                color(self.palette.secondary),
+            );
+            y = rect.top() - 3.;
+        }
+        find_open
     }
 }
 
-#[derive(Clone)]
-struct PageGalley {
-    id: u64,
-    offset: u64,
-    visible: std::sync::Arc<str>,
-    styles: Option<std::sync::Arc<[msstudio::text_colors::Span]>>,
-    marks: Option<find::LogMarks>,
-    ppp: u32,
-    galley: std::sync::Arc<egui::Galley>,
+pub(super) struct ReadOnlyPage<'a> {
+    pub widget: Id,
+    pub offset: u64,
+    pub end: u64,
+    pub visible: &'a std::sync::Arc<str>,
+    pub map: Option<&'a crate::presentation::LogByteMap>,
+    pub projected: bool,
+    pub editor_active: bool,
+    pub busy: bool,
+    pub generation: Option<u64>,
 }
-
-pub(super) fn clear_viewer_cache(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<PageGalley>(Id::unique("log-page-galley")));
-}
-
-fn same_marks(a: Option<&find::LogMarks>, b: Option<&find::LogMarks>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.same(b),
-        _ => false,
+impl ReadOnlyPage<'_> {
+    fn raw_at(&self, visible: usize) -> u64 {
+        self.offset + self.map.map_or(visible, |map| map.raw_at(visible)) as u64
+    }
+    fn visible_at(&self, raw: u64) -> Option<usize> {
+        if !(self.offset..=self.end).contains(&raw) {
+            return None;
+        }
+        let local = (raw - self.offset) as usize;
+        let visible = self.map.map_or(local, |map| map.visible_at(local));
+        (self.visible.is_char_boundary(visible) && self.raw_at(visible) == raw).then_some(visible)
     }
 }
 
-fn same_styles(
-    a: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
-    b: Option<&std::sync::Arc<[msstudio::text_colors::Span]>>,
-) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-        _ => false,
+#[cfg(test)]
+mod duration_badge_tests {
+    use super::*;
+
+    #[test]
+    fn positive_severity_groups_use_only_their_own_space() {
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(300., metrics::TREE_ROW_HEIGHT));
+        let badge = duration_badge_rect(row, 22., 250., 74., 21., 45.).unwrap();
+        let right = badge.left() - metrics::LOG_DURATION_GAP;
+        let name_end = 22. + 74. + 21.;
+        let group = metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP;
+        for (warnings, errors, expected_warning, expected_error) in [
+            (0, 0, None, None),
+            (0, 3, None, Some("3")),
+            (12, 0, Some("12"), None),
+            (12, 3, Some("12"), Some("3")),
+        ] {
+            let [warning, error] = severity_labels(Some(LogSeverityCounts { warnings, errors }));
+            assert_eq!(warning.as_deref(), expected_warning);
+            assert_eq!(error.as_deref(), expected_error);
+            let layout = severity_layout(
+                row,
+                name_end,
+                right,
+                warning.as_ref().map(|_| 14.),
+                error.as_ref().map(|_| 7.),
+            );
+            if warnings == 0 && errors == 0 {
+                assert!(layout.is_none());
+                continue;
+            }
+            let layout = layout.unwrap();
+            assert_eq!(layout.rect.right(), right);
+            assert!(layout.rect.left() >= name_end + metrics::LOG_DURATION_GAP);
+            assert!(layout.rect.height() < row.height());
+            let warning_group = if warnings > 0 { group + 14. } else { 0. };
+            let error_group = if errors > 0 { group + 7. } else { 0. };
+            let gap = if warnings > 0 && errors > 0 {
+                metrics::LOG_SEVERITY_GROUP_GAP
+            } else {
+                0.
+            };
+            assert_eq!(layout.rect.width(), warning_group + error_group + gap);
+            assert_eq!(
+                layout.warning_x,
+                (warnings > 0).then_some(layout.rect.left())
+            );
+            assert_eq!(
+                layout.error_x,
+                (errors > 0).then_some(layout.rect.left() + warning_group + gap)
+            );
+        }
+        assert_eq!(severity_labels(None), [None, None]);
+    }
+
+    #[test]
+    fn positive_severity_hints_survive_narrow_rows_without_zero_labels() {
+        let localization = crate::localization::Localization::russian();
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(300., metrics::TREE_ROW_HEIGHT));
+        let name_end = 117.;
+        // Ненулевой одиночный значок помещается там, где пара уже нет.
+        assert!(severity_layout(row, name_end, 150., Some(14.), None).is_some());
+        assert!(severity_layout(row, name_end, 150., None, Some(7.)).is_some());
+        assert!(severity_layout(row, name_end, 150., Some(14.), Some(7.)).is_none());
+        // Без длительности правая граница остаётся доступна для счётчиков.
+        assert_eq!(
+            severity_layout(row, name_end, 250., None, Some(7.))
+                .unwrap()
+                .rect
+                .right(),
+            250.
+        );
+        for (warnings, errors, expected) in [
+            (0, 0, "latest.log"),
+            (
+                0,
+                3,
+                "latest.log\nРаспознанные ошибки (включая критические): 3.",
+            ),
+            (12, 0, "latest.log\nРаспознанные предупреждения: 12."),
+            (
+                12,
+                3,
+                "latest.log\nРаспознанные предупреждения: 12.\nРаспознанные ошибки (включая критические): 3.",
+            ),
+        ] {
+            let [warning, error] = severity_labels(Some(LogSeverityCounts { warnings, errors }));
+            assert!(
+                severity_layout(
+                    row,
+                    name_end,
+                    130.,
+                    warning.as_ref().map(|_| 14.),
+                    error.as_ref().map(|_| 7.),
+                )
+                .is_none()
+            );
+            let mut tooltip = "latest.log".to_owned();
+            append_severity_hint(
+                &mut tooltip,
+                &localization,
+                warning.as_deref(),
+                error.as_deref(),
+            );
+            assert_eq!(tooltip, expected);
+        }
+    }
+
+    #[test]
+    fn duration_badge_is_right_aligned_after_sequence_and_yields_when_tight() {
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(250., metrics::TREE_ROW_HEIGHT));
+        let badge = duration_badge_rect(row, 22., 246., 74., 21., 45.).unwrap();
+        assert_eq!(badge.right(), 246.);
+        assert_eq!(badge.center().y, row.center().y);
+        assert!(badge.height() < row.height());
+        assert_eq!(badge.width(), 45. + 2. * metrics::LOG_DURATION_PADDING);
+        assert!(badge.left() >= 22. + 74. + 21. + metrics::LOG_DURATION_GAP);
+        // Content-hit consumes the right strip; duration stays to its left.
+        let hit = duration_badge_rect(row, 22., 198., 74., 21., 45.).unwrap();
+        assert_eq!(hit.right(), 198.);
+        assert!(duration_badge_rect(row, 22., 150., 74., 21., 45.).is_none());
+        assert!(duration_badge_rect(row, 22., 246., 210., 21., 45.).is_none());
     }
 }

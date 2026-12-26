@@ -68,6 +68,62 @@ fn font_definitions() -> egui::FontDefinitions {
     fonts
 }
 
+fn prioritize_appearance_fonts(
+    definitions: &mut egui::FontDefinitions,
+    appearance: msstudio::appearance::AppearanceSettings,
+) {
+    use msstudio::appearance::{InterfaceFont, MonoFont};
+    let primary = match appearance.interface_font {
+        InterfaceFont::Inter => "inter-reference",
+        InterfaceFont::UbuntuLight => "Ubuntu-Light",
+    };
+    let mono = match appearance.mono_font {
+        MonoFont::JetBrainsMono => "jetbrains-mono-reference",
+        MonoFont::Hack => "Hack",
+    };
+    for (family, name) in [
+        (egui::FontFamily::Proportional, primary),
+        (egui::FontFamily::Monospace, mono),
+    ] {
+        if let Some(fonts) = definitions.families.get_mut(&family)
+            && let Some(index) = fonts.iter().position(|font| font == name)
+        {
+            let selected = fonts.remove(index);
+            fonts.insert(0, selected);
+        }
+    }
+}
+
+pub(super) fn apply_appearance(
+    context: &egui::Context,
+    appearance: msstudio::appearance::AppearanceSettings,
+) {
+    let id = egui::Id::unique("applied-appearance");
+    let previous = context
+        .data(|data| data.get_temp::<msstudio::appearance::AppearanceSettings>(id))
+        .unwrap_or_default();
+    if appearance.interface_font != previous.interface_font
+        || appearance.mono_font != previous.mono_font
+    {
+        // Клонируем только ссылки на данные шрифтов и списки семейств.
+        // Дополнительные семейства, уже установленные UI (например, терминалом),
+        // сохраняются при изменении приоритета основных шрифтов.
+        let mut definitions = context.fonts(|fonts| fonts.definitions().clone());
+        prioritize_appearance_fonts(&mut definitions, appearance);
+        context.set_fonts(definitions);
+        super::project::clear_font_widths(context);
+        super::editor::clear_font_layout(context);
+        super::logs::selection::clear(context);
+        super::continuous_text::clear_galley(context);
+    }
+    let scale = f32::from(appearance.scale.percent()) / 100.;
+    if context.zoom_factor() != scale {
+        context.set_zoom_factor(scale);
+    }
+    context.data_mut(|data| data.insert_temp(id, appearance));
+    context.request_repaint();
+}
+
 pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     context.set_fonts(font_definitions());
     context.set_theme(egui::Theme::Dark);
@@ -372,6 +428,104 @@ mod tests {
                         );
                     }
                 });
+            })
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn appearance_font_choices_change_primary_family_without_losing_fallbacks() {
+        use msstudio::appearance::{AppearanceSettings, InterfaceFont, MonoFont};
+        let settings = AppearanceSettings {
+            interface_font: InterfaceFont::UbuntuLight,
+            mono_font: MonoFont::Hack,
+            ..Default::default()
+        };
+        let mut fonts = font_definitions();
+        prioritize_appearance_fonts(&mut fonts, settings);
+        assert_eq!(
+            fonts.families[&egui::FontFamily::Proportional][0],
+            "Ubuntu-Light"
+        );
+        assert_eq!(fonts.families[&egui::FontFamily::Monospace][0], "Hack");
+        assert!(
+            fonts.families[&egui::FontFamily::Proportional].contains(&"inter-reference".into())
+        );
+        assert!(
+            fonts.families[&egui::FontFamily::Monospace]
+                .contains(&"jetbrains-mono-reference".into())
+        );
+    }
+
+    #[test]
+    fn applying_appearance_preserves_registered_terminal_family() {
+        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+        use msstudio::appearance::{AppearanceSettings, InterfaceFont, MonoFont};
+        use std::sync::Arc;
+
+        let context = egui::Context::default();
+        configure_theme(&context, &crate::theme::ISLAND_DARK);
+        let family = egui::FontFamily::Name("synthetic-terminal-family".into());
+        let name = "synthetic-terminal-font";
+        let font = egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMonoNL-Regular.ttf"
+        ));
+        context.add_font(FontInsert::new(
+            name,
+            font,
+            vec![InsertFontFamily {
+                family: family.clone(),
+                priority: FontPriority::Highest,
+            }],
+        ));
+        let mut original = None;
+        let apply = |ui: &mut Ui, appearance| {
+            // Смена после раскладки текста применяется в следующем кадре,
+            // как и нажатие «Применить» в открытом окне настроек.
+            ui.label("Настройки");
+            apply_appearance(ui.ctx(), appearance);
+        };
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                original = Some(ui.ctx().fonts(|fonts| {
+                    let definitions = fonts.definitions();
+                    assert_eq!(definitions.families[&family], [name]);
+                    definitions.font_data[name].clone()
+                }));
+                apply(
+                    ui,
+                    AppearanceSettings {
+                        interface_font: InterfaceFont::UbuntuLight,
+                        mono_font: MonoFont::Hack,
+                        ..Default::default()
+                    },
+                );
+            })
+            .drop_without_applying_deltas();
+        let original = original.unwrap();
+        let check = |ui: &Ui, proportional: &str, monospace: &str| {
+            ui.ctx().fonts(|fonts| {
+                let definitions = fonts.definitions();
+                assert_eq!(definitions.families[&family], [name]);
+                assert!(Arc::ptr_eq(&original, &definitions.font_data[name]));
+                assert_eq!(
+                    definitions.families[&egui::FontFamily::Proportional][0],
+                    proportional
+                );
+                assert_eq!(
+                    definitions.families[&egui::FontFamily::Monospace][0],
+                    monospace
+                );
+            });
+        };
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                check(ui, "Ubuntu-Light", "Hack");
+                apply(ui, AppearanceSettings::default());
+            })
+            .drop_without_applying_deltas();
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                check(ui, "inter-reference", "jetbrains-mono-reference");
             })
             .drop_without_applying_deltas();
     }

@@ -39,6 +39,7 @@ pub(super) fn execute(
                 Ok(project
                     .roots()
                     .iter()
+                    .filter(|root| task.loaded_roots.contains(&root.id()))
                     .map(|root| (root.id(), project.scan_root(&root.id())))
                     .collect::<Vec<_>>())
             })

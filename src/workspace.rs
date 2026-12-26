@@ -14,9 +14,13 @@ mod cache;
 mod demo;
 mod edit;
 pub(crate) mod editor_commands;
-pub(crate) use edit::buffer::{BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove};
+pub(crate) use edit::buffer::{
+    BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove, FoldView,
+};
 pub(crate) mod guides;
 mod image;
+mod large_text;
+pub(crate) use large_text::LargeTab;
 pub(crate) mod navigation;
 mod project;
 mod selection;
@@ -28,6 +32,7 @@ pub(crate) use analysis::{
 pub(crate) use cache::{DeferredError, DeferredState};
 pub(crate) use edit::{
     EditStatus, LoadedDocument, MAX_EDIT_BYTES, SaveJob, SavePhase, SaveResult, TextEncoding,
+    recovery_full_limit,
 };
 pub(crate) use image::{ImageState, LoadedFile, RestoredFile};
 pub(crate) use session::{ROOT_SCROLL_METADATA_COST, TreeScrollRestore, session_path_cost};
@@ -208,6 +213,7 @@ impl TextSource {
 /// Синтаксические метаданные не владеют снимком текста.
 #[derive(Clone, Default)]
 struct PreviewMetadata {
+    full_edit_limit: Option<usize>,
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
@@ -219,6 +225,16 @@ struct PreviewMetadata {
 }
 
 impl PreviewMetadata {
+    fn fold_index(&self) -> Option<&msstudio::folding::FoldIndex> {
+        if self.markdown_file {
+            return self.markdown.as_ref()?.folds();
+        }
+        match &self.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(snapshot.analysis.folds()),
+            _ => None,
+        }
+    }
+
     fn bytes(&self) -> usize {
         let syntax = match &self.analysis {
             Some(
@@ -500,6 +516,10 @@ impl PreviewText {
             || self.metadata.max_line_columns > MAX_EDITOR_LINE_COLUMNS
     }
 
+    pub(crate) fn editor_limit(&self) -> usize {
+        self.metadata.full_edit_limit.unwrap_or(MAX_EDIT_BYTES)
+    }
+
     pub(crate) fn max_line_columns(&self) -> usize {
         self.metadata.max_line_columns
     }
@@ -540,6 +560,8 @@ pub(crate) enum TabGroup {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RootHealth {
+    /// Привязка доступна, полное дерево ещё не запрошено.
+    Pending,
     Ready,
     Partial,
     Missing,
@@ -547,6 +569,14 @@ pub(crate) enum RootHealth {
 }
 
 impl RootHealth {
+    pub(crate) fn indexed(self) -> bool {
+        matches!(self, Self::Ready | Self::Partial)
+    }
+
+    pub(crate) fn incomplete(self) -> bool {
+        matches!(self, Self::Partial | Self::Missing | Self::Inaccessible)
+    }
+
     pub(crate) fn unavailable(self) -> bool {
         matches!(self, Self::Missing | Self::Inaccessible)
     }
@@ -579,6 +609,8 @@ pub(crate) struct Workspace {
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
     images: HashMap<FileId, image::ImageState>,
+    large_texts: HashMap<FileId, LargeTab>,
+    large_generation: u64,
     edits: edit::Documents,
     cache: cache::DocumentCache,
     open_files: Vec<FileId>,
@@ -586,6 +618,7 @@ pub(crate) struct Workspace {
     // Порядок обращения к файлам, а не физический порядок вкладок.
     recent_files: Vec<FileId>,
     expanded: BTreeSet<FolderId>,
+    pending_expanded: BTreeSet<ProjectFileId>,
     selected_node: Option<TreeId>,
     carets: HashMap<FileId, (usize, usize)>,
     tree_scroll_by_root: BTreeMap<ServerRootId, [u32; 2]>,
@@ -608,6 +641,22 @@ impl Workspace {
 
     pub(crate) fn partial_roots(&self) -> usize {
         self.partial_roots
+    }
+
+    pub(crate) fn has_pending_roots(&self) -> bool {
+        self.server_trees
+            .iter()
+            .any(|tree| tree.health == RootHealth::Pending)
+    }
+
+    /// После файловой мутации обновляем только уже существующие деревья.
+    /// Правила проверки физических алиасов от наличия снимка не зависят.
+    pub(crate) fn loaded_root_ids(&self) -> Vec<ServerRootId> {
+        self.server_trees
+            .iter()
+            .filter(|tree| tree.health != RootHealth::Pending)
+            .map(|tree| tree.id)
+            .collect()
     }
 
     pub(crate) fn project_id(&self) -> Option<ProjectId> {
@@ -706,6 +755,8 @@ impl Workspace {
         });
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
+        self.large_texts
+            .retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
         // документы освобождаются и прочитаются заново при следующем открытии.
         self.previews.retain(|file, _| {
@@ -757,6 +808,7 @@ impl Workspace {
         if self.active_file != file {
             self.end_editor_typing();
             self.release_active_image();
+            self.release_active_large_text();
         }
         self.active_file = file;
         if let Some(file) = file {
@@ -781,7 +833,9 @@ impl Workspace {
     pub(crate) fn open(&mut self, file: FileId) -> bool {
         if !self.open_files.contains(&file) {
             if !self.can_open_tab(file)
-                || (!self.has_preview(file) && !self.images.contains_key(&file))
+                || (!self.has_preview(file)
+                    && !self.images.contains_key(&file)
+                    && !self.large_texts.contains_key(&file))
             {
                 return false;
             }
@@ -862,15 +916,16 @@ impl Workspace {
         let source = &preview.text[range.clone()];
         let width = source.chars().count();
         let target = (line, column.clamp(1, width + 1));
+        let mut folding_changed = false;
         if self.edits.has_editor_buffer(file) {
             let at = source
                 .char_indices()
                 .nth(target.1 - 1)
                 .map_or(range.end, |(pos, _)| range.start + pos);
-            self.edits.sync_buffer_caret(file, at);
+            folding_changed = self.edits.sync_buffer_caret(file, at);
         }
         if target == self.caret(file) {
-            return false;
+            return folding_changed;
         }
         self.carets.insert(file, target);
         true

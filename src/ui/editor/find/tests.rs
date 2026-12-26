@@ -307,6 +307,7 @@ struct RcDoc;
 impl RcDoc {
     fn replace(doc: &mut EditorDocument, id: FileId, text: &str) -> EditorDocument {
         let mut new = EditorDocument {
+            folding: None,
             epoch: doc.epoch,
             generation: doc.generation,
             id,
@@ -615,10 +616,12 @@ fn log_uses_shared_find_only_open_and_close_without_replace() {
                     ui,
                     AREA,
                     LogFindTarget {
-                        id: 77,
+                        widget: log_widget(77),
                         text: &source,
                         editor_active: true,
                         seed: None,
+                        initial_byte: 0,
+                        loaded_scope: false,
                     },
                     Localization::russian(),
                     &crate::theme::ISLAND_DARK,

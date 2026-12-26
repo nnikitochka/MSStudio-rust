@@ -1,6 +1,8 @@
+pub mod appearance;
 mod application_log;
 pub mod config_search;
 pub mod editor_engine;
+pub mod folding;
 pub mod hocon;
 pub mod image_preview;
 pub mod json;

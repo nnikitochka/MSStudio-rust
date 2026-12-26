@@ -54,9 +54,9 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     let mut result = HoconAnalysis::default();
     // Лексическая ошибка имеет более точную позицию, например внутри строки.
     // Показываем первую ошибку, а не вторичные последствия её восстановления.
-    let (ranges, failure) = match parsed {
-        Ok(ranges) => (ranges, None),
-        Err(failure) => (Vec::new(), Some(failure)),
+    let (ranges, folds, failure) = match parsed {
+        Ok(parsed) => (parsed.ranges, Some(parsed.folds), None),
+        Err(failure) => (Vec::new(), None, Some(failure)),
     };
     let diagnostic = match (lexical.error, failure) {
         (Some(lexical), Some(grammar::Failure::Syntax(grammar)))
@@ -105,6 +105,11 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         }
     }
     result.structure = Structure::from_ranges(ranges);
+    if result.diagnostics.is_empty()
+        && let Some(folds) = folds
+    {
+        result.structure.set_folds(folds.finish(source));
+    }
     result.structure.set_escapes(
         lexical
             .spans
