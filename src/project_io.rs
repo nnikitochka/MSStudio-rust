@@ -4690,6 +4690,75 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn scripts_share_revision_bound_analysis_links_and_autosave_without_execution() {
+        use msstudio::script::ScriptKind;
+        for (name, kind, initial, invalid, valid) in [
+            (
+                "start.SH",
+                ScriptKind::Shell,
+                "#!/bin/bash\n# https://example.com/doc\nprintf '%s' \"https://example.com/value\"\n",
+                "#!/bin/bash\n# https://example.com/doc\nif true; then\n echo hello\n",
+                "#!/bin/bash\n# https://example.com/doc\nprintf '%s' \"https://example.com/updated\"\n",
+            ),
+            (
+                "start.BAT",
+                ScriptKind::Batch,
+                "@echo off\nREM https://example.com/doc\necho https://example.com/value\n",
+                "@echo off\nREM https://example.com/doc\nif exist file (\n echo hello\n",
+                "@echo off\nREM https://example.com/doc\necho https://example.com/updated\n",
+            ),
+        ] {
+            let raw = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
+            let mut f = EditingFixture::for_file(name, &raw(initial));
+            let target = f.root.join(name);
+            let now = std::time::Instant::now();
+            let document = f.state.model().editor.document.unwrap().document;
+            let analysis = document.analysis().unwrap();
+            assert_eq!(analysis.format(), SyntaxFormat::Script(kind));
+            assert!(analysis.diagnostics().all(|d| !d.kind.is_error()), "{name}");
+            assert_eq!(document.links().len(), 1, "{name}");
+            assert_eq!(
+                &document.text[document.links()[0].clone()],
+                "https://example.com/doc"
+            );
+            assert!(f.state.update_text(f.file, invalid.into(), now));
+            let stale = f.state.next_save(now, false).0.unwrap();
+            assert!(f.state.update_text(f.file, valid.into(), now));
+            f.save(stale).unwrap();
+            let model = f.state.model();
+            let preview = model.editor.document.unwrap().document;
+            assert_eq!(&*preview.text, valid);
+            assert!(preview.analysis().is_none());
+            assert!(
+                model
+                    .status
+                    .syntax
+                    .is_some_and(|s| s.pending && s.errors == 0)
+            );
+            let Some(SyntaxAnalysis::Script(_, projected)) = preview.highlight_analysis() else {
+                panic!("script highlights expected");
+            };
+            assert!(!projected.highlights.is_empty());
+            assert!(projected.diagnostics.is_empty());
+            let record = f.state.next_save(now, true).0.unwrap();
+            f.save(record).unwrap();
+            let commit = f.state.next_save(now, true).0.unwrap();
+            f.save(commit).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), raw(valid));
+
+            assert!(f.state.update_text(f.file, invalid.into(), now));
+            let record = f.state.next_save(now, true).0.unwrap();
+            f.save(record).unwrap();
+            let status = f.state.model().status.syntax.unwrap();
+            assert!(status.errors > 0 || status.uncertain, "{name}");
+            let commit = f.state.next_save(now, true).0.unwrap();
+            f.save(commit).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), raw(invalid));
+        }
+    }
+
     #[test]
     fn many_open_tabs_restore_lazily_and_revisit_fresh_bytes() {
         use msstudio::session::SessionRepository;

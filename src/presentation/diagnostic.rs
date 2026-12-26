@@ -130,6 +130,8 @@ mod tests {
             ("s.json", "{\"key\": "),
             ("s.conf", "ключ = ["),
             ("s.properties", "имя=\\uXYZQ\n"),
+            ("s.sh", "if true; then\n echo hello\n"),
+            ("s.bat", "echo hello |"),
         ] {
             let document = PreviewText::for_path(source.into(), Path::new(file));
             let diagnostic = document

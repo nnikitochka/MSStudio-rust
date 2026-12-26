@@ -136,6 +136,29 @@ fn hocon_text_format(kind: HoconHighlightKind, palette: &EditorPalette) -> TextF
     }
 }
 
+fn script_text_format(
+    language: msstudio::script::ScriptKind,
+    kind: msstudio::script::ScriptHighlightKind,
+    palette: &EditorPalette,
+) -> TextFormat {
+    use msstudio::script::ScriptHighlightKind::*;
+    let rgb = match kind {
+        Keyword | Escape => palette.keyword,
+        Command if language == msstudio::script::ScriptKind::Shell => palette.script_command,
+        Command => palette.keyword,
+        String => palette.string,
+        Number => palette.number,
+        Variable => palette.text,
+        Comment => palette.comment,
+        Operator | Punctuation | Text => palette.text,
+    };
+    TextFormat {
+        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
+        color: color(rgb),
+        ..Default::default()
+    }
+}
+
 fn plain_format(palette: &EditorPalette) -> TextFormat {
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -183,6 +206,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| json_text_format(token.kind, palette),
+        ),
+        SyntaxAnalysis::Script(kind, analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| script_text_format(*kind, token.kind, palette),
         ),
         SyntaxAnalysis::Hocon(analysis) => layout_spans(
             &analysis.highlights,
@@ -281,6 +312,10 @@ fn error_key(format: SyntaxFormat, kind: SyntaxDiagnosticKind) -> Key {
         (SyntaxFormat::Hocon, Syntax | DuplicateKey) => Key::HoconSyntaxError,
         (SyntaxFormat::Hocon, ResourceLimit) => Key::HoconResourceLimit,
         (SyntaxFormat::Hocon, Unavailable) => Key::HoconUnavailable,
+        (SyntaxFormat::Script(_), Syntax | DuplicateKey) => Key::ScriptSyntaxError,
+        (SyntaxFormat::Script(_), ResourceLimit) => Key::ScriptResourceLimit,
+        (SyntaxFormat::Script(_), Unavailable) => Key::ScriptUnavailable,
+        (_, Uncertain) => Key::ScriptUncertain,
     }
 }
 
@@ -318,6 +353,7 @@ impl Studio {
                 SyntaxFormat::Properties => Key::PropertiesErrorLocation,
                 SyntaxFormat::Json => Key::JsonErrorLocation,
                 SyntaxFormat::Hocon => Key::HoconErrorLocation,
+                SyntaxFormat::Script(_) => Key::ScriptErrorLocation,
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())

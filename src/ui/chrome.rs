@@ -620,7 +620,7 @@ impl Studio {
         if let Some(syntax) = &model.syntax {
             let pending = syntax.pending || !syntax_current;
             let known_errors = if syntax_current { syntax.errors } else { 0 };
-            let partial = syntax.limited || syntax.unavailable;
+            let partial = syntax.limited || syntax.unavailable || syntax.uncertain;
             let (ok, errors, incomplete, incomplete_errors, explanation, limit, unavailable) =
                 match syntax.format {
                     SyntaxFormat::Yaml => (
@@ -658,6 +658,20 @@ impl Studio {
                         Key::JsonStatusExplanation,
                         Key::JsonResourceLimit,
                         Key::JsonUnavailable,
+                    ),
+                    SyntaxFormat::Script(_) => (
+                        Key::ScriptStatusOk,
+                        Key::ScriptStatusErrors,
+                        Key::ScriptStatusPartial,
+                        Key::ScriptStatusPartialErrors,
+                        match syntax.format {
+                            SyntaxFormat::Script(msstudio::script::ScriptKind::Batch) => {
+                                Key::BatchStatusExplanation
+                            }
+                            _ => Key::ShellStatusExplanation,
+                        },
+                        Key::ScriptResourceLimit,
+                        Key::ScriptUnavailable,
                     ),
                     SyntaxFormat::Hocon => (
                         Key::HoconStatusOk,
@@ -711,6 +725,9 @@ impl Studio {
                 }
                 if syntax.unavailable {
                     ui.label(self.localization.text(unavailable));
+                }
+                if syntax.uncertain {
+                    ui.label(self.localization.text(Key::ScriptUncertain));
                 }
             });
             let rgb = if known_errors > 0 {

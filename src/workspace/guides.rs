@@ -80,7 +80,7 @@ impl IndentGuides {
             SyntaxAnalysis::Json(a) => guides!(a, J::Comment, J::Punctuation),
             SyntaxAnalysis::Toml(a) => guides!(a, T::Comment, T::Punctuation),
             SyntaxAnalysis::Hocon(a) => guides!(a, H::Comment, H::Punctuation),
-            SyntaxAnalysis::Properties(_) => Some(Self::default()),
+            SyntaxAnalysis::Properties(_) | SyntaxAnalysis::Script(..) => Some(Self::default()),
         }
     }
 

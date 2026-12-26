@@ -157,6 +157,8 @@ fn searches_config_formats_but_not_logs_worlds_or_binary_extensions() {
         "ini",
         "conf",
         "HOCON",
+        "SH",
+        "BAT",
         "cfg",
         "XML",
         "txt",
@@ -179,9 +181,9 @@ fn searches_config_formats_but_not_logs_worlds_or_binary_extensions() {
     fs::write(root.join("my-custom-world/level.dat"), [0u8]).unwrap();
 
     let scope = fixture.scope(0);
-    assert_eq!(scope.file_count(), 14);
+    assert_eq!(scope.file_count(), 16);
     let report = search(&scope, "NEEDLE", || false).unwrap();
-    assert_eq!(report.hits.len(), 14);
+    assert_eq!(report.hits.len(), 16);
     assert_eq!(
         report
             .hits

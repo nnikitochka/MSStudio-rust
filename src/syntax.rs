@@ -141,16 +141,20 @@ pub(crate) enum HighlightError {
 pub(crate) struct Grammar {
     language: Language,
     query: Query,
-    folding: FoldLanguage,
+    folding: Option<FoldLanguage>,
 }
 
 impl Grammar {
-    pub(crate) fn new(language: Language, query: &str, folding: FoldLanguage) -> Option<Self> {
+    pub(crate) fn new(
+        language: Language,
+        query: &str,
+        folding: impl Into<Option<FoldLanguage>>,
+    ) -> Option<Self> {
         let query = Query::new(&language, query).ok()?;
         Some(Self {
             language,
             query,
-            folding,
+            folding: folding.into(),
         })
     }
 
@@ -158,8 +162,24 @@ impl Grammar {
         &self,
         source: &str,
         deadline: Instant,
-        mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
+        map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
     ) -> Result<(Vec<Highlight<K>>, Structure), HighlightError> {
+        self.captures_with_tree(source, deadline, map, |root, _| {
+            Ok(self.folding.map_or_else(Structure::default, |language| {
+                Structure::from_tree(root, source, deadline, language)
+            }))
+        })
+    }
+
+    /// Позволяет получить диагностику из того же дерева, что и подсветку,
+    /// не возвращая дерево вызывающей стороне и не запуская второй разбор.
+    pub(crate) fn captures_with_tree<K, T>(
+        &self,
+        source: &str,
+        deadline: Instant,
+        mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
+        inspect: impl FnOnce(Node<'_>, &mut Vec<Highlight<K>>) -> Result<T, HighlightError>,
+    ) -> Result<(Vec<Highlight<K>>, T), HighlightError> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.language)
@@ -200,10 +220,8 @@ impl Grammar {
         if cursor.did_exceed_match_limit() || Instant::now() >= deadline {
             return Err(HighlightError::ResourceLimit);
         }
-        Ok((
-            raw,
-            Structure::from_tree(tree.root_node(), source, deadline, self.folding),
-        ))
+        let metadata = inspect(tree.root_node(), &mut raw)?;
+        Ok((raw, metadata))
     }
 }
 

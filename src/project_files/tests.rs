@@ -147,6 +147,8 @@ fn categorizes_common_config_extensions_without_guessing_other_types() {
         ("settings.InI", FileKind::Ini),
         ("velocity.CONF", FileKind::Hocon),
         ("server.HOCON", FileKind::Hocon),
+        ("start.SH", FileKind::Shell),
+        ("start.BaT", FileKind::Batch),
         ("settings.CFG", FileKind::Conf),
         ("README.md", FileKind::Text),
         ("latest.LOG", FileKind::Text),
