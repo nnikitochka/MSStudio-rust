@@ -785,10 +785,18 @@ fn classify_file(
     }
     match read_document(project, recovery, source) {
         Ok(document) => Ok(RestoredFile::Text(Box::new(document))),
-        Err(ProjectError::FileTooLarge) => project
-            .inspect_large_text(source)
-            .map(Arc::new)
-            .map(RestoredFile::LargeText),
+        Err(ProjectError::FileTooLarge) => {
+            // A malformed/oversized legacy draft can produce the same error.
+            // Never replace a protected recovery tab by the ordinary disk
+            // page unless the journal confirms there is no draft at all.
+            if recovery?.draft_lengths(project, source)?.is_some() {
+                return Err(ProjectError::RecoveryConflict);
+            }
+            project
+                .inspect_large_text(source)
+                .map(Arc::new)
+                .map(RestoredFile::LargeText)
+        }
         Err(error) => Err(error),
     }
 }
@@ -2490,6 +2498,36 @@ mod tests {
         assert!(f.state.model().editor.large_text.is_some());
         assert!(f.state.model().editor.document.is_none());
         assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_legacy_draft_never_becomes_an_ordinary_large_view() {
+        let f = EditingFixture::for_file("large.txt", "base");
+        let project = f.repo.open(&f.project_id).unwrap();
+        let id = ProjectFileId::new(project.roots()[0].id(), "large.txt".into());
+        f.recovery
+            .record_draft(&project, &id, "base", "draft", None)
+            .unwrap();
+        let entry = fs::read_dir(f.recovery.storage_path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "draft"))
+            .unwrap()
+            .path();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+        stored["text"] =
+            serde_json::Value::String("x".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1));
+        let corrupt = serde_json::to_vec(&stored).unwrap();
+        fs::write(&entry, &corrupt).unwrap();
+        fs::write(
+            f.root.join("large.txt"),
+            "z".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert!(classify_file(&project, Ok(&f.recovery), &id, false).is_err());
+        assert_eq!(fs::read(entry).unwrap(), corrupt);
     }
 
     #[cfg(target_os = "linux")]
