@@ -8,7 +8,7 @@ const SHIFT: Modifiers = Modifiers::SHIFT;
 macro_rules! mapped {
     ($os:expr, $key:ident, $mods:expr, $pattern:pat) => {
         assert!(
-            matches!(key_command(Key::$key, $mods, $os), Some($pattern)),
+            matches!(key_command(Key::$key, None, $mods, $os), Some($pattern)),
             "{:?} {:?} {:?}",
             $os,
             Key::$key,
@@ -136,7 +136,7 @@ fn linux_and_windows_use_the_same_editor_commands() {
             (Key::ArrowRight, OPTION | SHIFT),
             (Key::W, CMD),
         ] {
-            assert!(key_command(key, mods, os).is_none());
+            assert!(key_command(key, None, mods, os).is_none());
         }
     }
 }
@@ -267,7 +267,10 @@ fn mac_uses_idea_option_and_command_without_reserved_chords() {
         (Key::ArrowLeft, CMD | OPTION),
         (Key::ArrowRight, CMD | Modifiers::CTRL),
     ] {
-        assert!(key_command(key, mods, mac).is_none(), "{key:?} {mods:?}");
+        assert!(
+            key_command(key, None, mods, mac).is_none(),
+            "{key:?} {mods:?}"
+        );
     }
 }
 
@@ -296,7 +299,7 @@ fn altgr_never_interprets_text_chords_as_editing_commands() {
         ] {
             for mods in [Modifiers::CTRL | OPTION, CTRL | OPTION | SHIFT] {
                 assert!(
-                    key_command(key, mods, os).is_none(),
+                    key_command(key, None, mods, os).is_none(),
                     "{os:?} {key:?} {mods:?}"
                 );
             }

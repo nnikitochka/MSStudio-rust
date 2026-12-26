@@ -62,7 +62,12 @@ pub(in crate::ui) fn consume_close_content(input: &mut InputState, os: Operating
 }
 
 /// Общие действия редактора, с отличиями только в раскладке macOS.
-pub(super) fn key_command(key: Key, mods: Modifiers, os: OperatingSystem) -> Option<EditorInput> {
+pub(super) fn key_command(
+    key: Key,
+    physical_key: Option<Key>,
+    mods: Modifiers,
+    os: OperatingSystem,
+) -> Option<EditorInput> {
     let mac = os == OperatingSystem::Mac;
     let primary = primary_modifier(os, mods);
     let option = option_modifier(mods);
@@ -77,6 +82,13 @@ pub(super) fn key_command(key: Key, mods: Modifiers, os: OperatingSystem) -> Opt
     };
     let operation = |op| Some(EditorInput::Operation(op));
 
+    // Ctrl+/ — физическая клавиша Slash независимо от раскладки.
+    // Логическая Slash также поддерживается, когда символ расположен
+    // на другой клавише или платформа не передала физический код.
+    if primary && !shift && (physical_key == Some(Key::Slash) || key == Key::Slash) {
+        return operation(EditorOperation::ToggleComment);
+    }
+
     if let Some(direction) = diagnostic_key(key, mods) {
         return Some(EditorInput::Diagnostic(direction));
     }
@@ -87,7 +99,6 @@ pub(super) fn key_command(key: Key, mods: Modifiers, os: OperatingSystem) -> Opt
             EditorOperation::Indent
         }),
         Key::Enter if plain && !shift => operation(EditorOperation::Enter),
-        Key::Slash if primary && !shift => operation(EditorOperation::ToggleComment),
         Key::D if primary && !shift => operation(EditorOperation::Duplicate),
         Key::Y if !mac && primary && !shift => operation(EditorOperation::DeleteLine),
         Key::Backspace if mac && primary && !shift => operation(EditorOperation::DeleteLine),
