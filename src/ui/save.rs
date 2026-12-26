@@ -104,7 +104,7 @@ impl Studio {
     }
 
     pub(super) fn pump_nbt(&mut self, context: &Context) {
-        if let Some((id, outcome)) = self.project_io.take_nbt()
+        if let Some((id, outcome)) = self.project_io.take_nbt(context)
             && self.presentation.finish_nbt_job(id, outcome)
         {
             context.request_repaint();

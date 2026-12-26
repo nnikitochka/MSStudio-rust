@@ -447,6 +447,10 @@ impl ProjectIo {
 
     pub(crate) fn saving(&self) -> bool {
         self.saving.is_some()
+            || self
+                .nbt_pending
+                .as_ref()
+                .is_some_and(|(id, _)| id.is_save())
     }
 
     pub(crate) fn nbt_pending(&self) -> bool {
@@ -455,6 +459,7 @@ impl ProjectIo {
 
     pub(crate) fn submit_nbt(&mut self, context: &Context, job: NbtJob) {
         debug_assert!(self.nbt_pending.is_none());
+        debug_assert!(!job.id.is_save() || (!self.saving() && !self.project_pending()));
         let (sender, receiver) = mpsc::channel();
         self.nbt_pending = Some((job.id, receiver));
         let repository = self.repository.clone();
@@ -476,7 +481,7 @@ impl ProjectIo {
         }
     }
 
-    pub(crate) fn take_nbt(&mut self) -> Option<(NbtJobId, NbtOutcome)> {
+    pub(crate) fn take_nbt(&mut self, context: &Context) -> Option<(NbtJobId, NbtOutcome)> {
         let (id, receiver) = self.nbt_pending.as_ref()?;
         let result = match receiver.try_recv() {
             Ok(result) => result,
@@ -487,11 +492,23 @@ impl ProjectIo {
         };
         let id = *id;
         self.nbt_pending = None;
+        // Тот же барьер, что и у обычного сохранения: импорт и операции
+        // над файлами ждут конца бинарной записи, включая её ошибку.
+        // Анализ JSON — только чтение снимка и барьер не удерживает.
+        if id.is_save() {
+            self.resume_queued(context);
+        }
         Some((id, result))
     }
 
+    fn resume_queued(&mut self, context: &Context) {
+        if let Some(operation) = self.queued.take() {
+            self.submit(context, operation);
+        }
+    }
+
     pub(crate) fn submit_save(&mut self, context: &Context, job: SaveJob) {
-        debug_assert!(self.saving.is_none());
+        debug_assert!(!self.saving() && !self.project_pending());
         let (sender, receiver) = mpsc::channel();
         self.saving = Some((job.clone(), receiver));
         let repository = self.repository.clone();
@@ -524,9 +541,7 @@ impl ProjectIo {
             Err(TryRecvError::Empty) => return None,
         };
         self.saving = None;
-        if let Some(operation) = self.queued.take() {
-            self.submit(context, operation);
-        }
+        self.resume_queued(context);
         Some(result)
     }
 }
@@ -5734,7 +5749,53 @@ mod tests {
         let saving = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
         action(&mut state, &repo, Action::OpenFile(other));
         assert!(state.nbt_pending_exit(&[level]));
-        assert!(state.finish_nbt_job(saving.id, nbt::execute(Ok(repo.clone()), saving)));
+        // Удерживаем транспорт результата записи, а второй файловый
+        // writer действительно отправляем через очередь ProjectIo.
+        let mut io = ProjectIo::new(Ok(repo.clone()));
+        let context = Context::default();
+        let (release, recv) = mpsc::channel();
+        io.nbt_pending = Some((saving.id, recv));
+        assert!(io.saving()); // Блокирует также pump_autosave.
+        let queued = ProjectOperation::Create("queued-after-nbt".into());
+        io.submit(&context, queued);
+        assert!(io.pending.is_none());
+        assert!(io.queued.is_some());
+        assert!(io.project_pending());
+        assert!(io.take_nbt(&context).is_none());
+        let saved_id = saving.id;
+        release
+            .send(nbt::execute(Ok(repo.clone()), saving))
+            .unwrap();
+        let (id, result) = io.take_nbt(&context).unwrap();
+        assert!(!io.saving());
+        assert!(io.queued.is_none());
+        assert!(state.finish_nbt_job(id, result));
+        assert!(matches!(
+            io.pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            ProjectCompletion::Created(Ok(_))
+        ));
+        // Отключившийся writer тоже освобождает очередь, не выдавая успех.
+        let (disconnected, recv) = mpsc::channel();
+        io.nbt_pending = Some((saved_id, recv));
+        io.submit(&context, ProjectOperation::List);
+        drop(disconnected);
+        assert!(matches!(
+            io.take_nbt(&context),
+            Some((_, NbtOutcome::Failed(_)))
+        ));
+        assert!(io.queued.is_none());
+        assert!(matches!(
+            io.pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            ProjectCompletion::Listed(Ok(_))
+        ));
         assert!(!state.nbt_pending_exit(&[level]));
         let reopen = state.dispatch(Action::OpenFile(level));
         assert!(matches!(
