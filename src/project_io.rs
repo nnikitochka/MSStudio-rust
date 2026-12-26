@@ -1,10 +1,7 @@
 //! Одноразовые фоновые операции. Файловая система не вызывается рендерами,
 //! завершение будит egui ровно один раз; нет постоянного сканера/таймера.
 
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
-};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::Context;
 use msstudio::image_preview::ImagePreviewError;
@@ -864,6 +861,7 @@ mod tests {
     };
     use std::{
         fs,
+        path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
