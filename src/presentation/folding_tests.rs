@@ -21,7 +21,7 @@ fn toggle(state: &mut Presentation, id: FileId) -> Effect {
         model.generation,
         view.revision,
         view.index.token(),
-        i,
+        u32::try_from(i).unwrap(),
     ))
 }
 #[test]
@@ -121,8 +121,8 @@ fn exact_outside_edit_remaps_pending_fold_but_old_marker_action_is_rejected() {
             pending.epoch,
             pending.generation,
             folds.revision,
-            range.start,
-            range.end
+            u32::try_from(range.start).unwrap(),
+            u32::try_from(range.end).unwrap()
         )),
         Effect::Changed
     );
