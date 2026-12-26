@@ -76,14 +76,14 @@ impl Studio {
                                     if let Some(candidates) = model.candidates {
                                         for (index, candidate) in candidates.iter().enumerate() {
                                             let selected = matches!(&model.draft.java, JavaRuntime::Local(path) if path == &candidate.path);
-                                            if ui.selectable_label(selected, format!("{} · {}", candidate.label, short_java_path(&candidate.path))).on_hover_text(candidate.path.display().to_string()).clicked() {
+                                            if ui.selectable_label(selected, format!("{} · {}", candidate.label, short_java_path(&candidate.path))).on_hover_text(crate::presentation::display_native_path(&candidate.path)).clicked() {
                                                 actions.push(RunSettingsAction::SelectJava(Some(index)));
                                             }
                                         }
                                     }
                                 });
                             if let JavaRuntime::Local(path) = &model.draft.java {
-                                ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
+                                ui.add(egui::Label::new(crate::presentation::display_native_path(path)).truncate()).on_hover_text(crate::presentation::display_native_path(path));
                             }
                             ui.horizontal(|ui| {
                                 let mut path = model.java_path.to_owned();
@@ -373,10 +373,10 @@ impl Studio {
 }
 
 fn short_java_path(path: &std::path::Path) -> String {
-    let path = path.to_string_lossy();
+    let path = crate::presentation::display_native_path(path);
     const MAX: usize = 48;
     if path.chars().count() <= MAX {
-        return path.into_owned();
+        return path;
     }
     let suffix: String = path
         .chars()

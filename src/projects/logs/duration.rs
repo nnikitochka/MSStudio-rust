@@ -470,8 +470,8 @@ impl LogsRepository<'_> {
         drop(cache);
         let revalidate = |entry: &LogEntry| -> Result<(), LogError> {
             let expected = &entry.identity.as_ref().ok_or(LogError::Invalid)?.0;
-            let source = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
-            let current = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+            let source = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
+            let current = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
             if FileStamp::for_file(&source)? != *expected
                 || FileStamp::for_file(&current)? != *expected
             {
@@ -530,7 +530,7 @@ impl LogsRepository<'_> {
             return Ok(LogAnalysis::default());
         };
         let archive = log_kind(&entry.relative).ok_or(LogError::Invalid)?;
-        let source = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+        let source = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
         let stamp = FileStamp::for_file(&source)?;
         if &stamp != expected {
             return Err(LogError::Changed);
@@ -539,7 +539,7 @@ impl LogsRepository<'_> {
         let result = if stamp.len() > MAX_BYTES {
             Ok(LogAnalysis::default())
         } else if archive {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let mut decoder = flate2::read::MultiGzDecoder::new(super::CancellableRead {
                     source: input,
@@ -550,13 +550,13 @@ impl LogsRepository<'_> {
                     _ => error,
                 })
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             return Err(LogError::Unsupported);
         } else {
             measure(&mut input, MAX_BYTES, cancel)
         };
         cancelled(cancel)?;
-        let current = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+        let current = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
         if FileStamp::for_file(&source)? != stamp || FileStamp::for_file(&current)? != stamp {
             return Err(LogError::Changed);
         }
@@ -763,7 +763,7 @@ abcd-ef-ghT12:34:56 ERROR fake date\n\
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn repository_plain_gzip_crc_limits_and_changed_stamp() {
         use crate::projects::tests::TestArea;

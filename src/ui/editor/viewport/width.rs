@@ -294,6 +294,7 @@ fn measure_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId};
     use std::path::Path;
@@ -343,7 +344,7 @@ mod tests {
                 .unwrap()
                 .native_pixels_per_point = Some(scale);
             context
-                .run_ui(raw, |ui| {
+                .run_headless_ui(raw, |ui| {
                     let p = &ISLAND_DARK.editor;
                     let cell = ui
                         .painter()

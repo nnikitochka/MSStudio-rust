@@ -81,12 +81,18 @@ impl Studio {
         let t = self.localization;
         let mut child = section(ui, "large-text-viewer", rect, Layout::top_down(Align::Min));
         child.horizontal_wrapped(|ui| {
-            let full = !model.loading
+            let full = msstudio::projects::FULL_EDIT_SUPPORTED
+                && !model.loading
                 && model.error.is_none()
                 && model.size <= msstudio::projects::MAX_FULL_EDIT_BYTES as u64;
+            let unavailable = if msstudio::projects::FULL_EDIT_SUPPORTED {
+                Key::LargeTextFullLimit
+            } else {
+                Key::LargeTextFullUnavailable
+            };
             let response = ui
                 .add_enabled(full, Button::new(t.text(Key::LargeTextFull)))
-                .on_disabled_hover_text(t.text(Key::LargeTextFullLimit));
+                .on_disabled_hover_text(t.text(unavailable));
             if response.clicked() {
                 actions.push(Action::PageLargeFile(model.id, LargePageAction::Full));
             }

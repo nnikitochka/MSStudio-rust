@@ -21,21 +21,7 @@ impl SessionRepository {
     }
 
     pub fn default_local() -> Result<Self, SessionError> {
-        let absolute_env = |key| {
-            std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        #[cfg(target_os = "macos")]
-        let config = absolute_env("XDG_CONFIG_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join("Library/Preferences")));
-        #[cfg(windows)]
-        let config = absolute_env("APPDATA")
-            .or_else(|| absolute_env("USERPROFILE").map(|home| home.join("AppData/Roaming")));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let config = absolute_env("XDG_CONFIG_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".config")));
-        let config = config.ok_or(SessionError::StorageUnavailable)?;
+        let config = crate::user_paths::preference_dir().ok_or(SessionError::StorageUnavailable)?;
         Ok(Self::new(config.join("msstudio")))
     }
 

@@ -170,6 +170,7 @@ impl Fill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
@@ -186,7 +187,7 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(1.25);
-        let output = ctx.run_ui(input, |ui| {
+        let output = ctx.run_headless_ui(input, |ui| {
             let cell = 8.;
             let mut rows = Vec::new();
             for index in 0..doc.line_count() {

@@ -366,6 +366,7 @@ impl ProjectedLine {
 mod tests {
     use super::*;
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, RawInput};
     use std::path::Path;
 
@@ -393,7 +394,7 @@ mod tests {
         assert_eq!(p.source_row(4), Some(4));
         assert_eq!(p.caret_row(), 2);
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let palette = &ISLAND_DARK.editor;
             let a = p.layout(ui.painter(), &document, 1, palette).unwrap();
             let b = p.layout(ui.painter(), &document, 2, palette).unwrap();
@@ -446,7 +447,7 @@ mod tests {
         )
         .unwrap();
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_headless_ui(RawInput::default(), |ui| {
             let row = p
                 .layout(ui.painter(), &document, 0, &ISLAND_DARK.editor)
                 .unwrap();

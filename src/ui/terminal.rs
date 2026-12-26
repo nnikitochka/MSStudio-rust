@@ -26,6 +26,7 @@ use std::{
 };
 mod input;
 mod links;
+mod nerd_font;
 mod scrollbar;
 mod selection_scroll;
 mod servers;
@@ -102,6 +103,7 @@ pub(super) struct Pane {
     restart: Option<servers::PendingRestart>,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
+    nerd_font: nerd_font::NerdFont,
     grid: Cell<Option<Grid>>,
     size: Cell<Size>,
     request: Cell<Option<Request>>,
@@ -521,7 +523,7 @@ impl Pane {
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy(),
-                directory.display()
+                crate::presentation::display_native_path(&directory)
             ),
             Status::Exited(code) => l.text(Key::TerminalExited).replace(
                 "{code}",
@@ -666,6 +668,7 @@ impl Pane {
         let mut cache = self.screen.borrow_mut();
         if ui.is_enabled() || cache.is_none() {
             if let Some(screen) = session.screen(cache.is_none()) {
+                self.nerd_font.request_if_needed(ui.ctx(), &screen);
                 *cache = Some(screen);
             }
             if session.dirty() && ui.is_enabled() && self.active_live() {
@@ -710,13 +713,14 @@ impl Pane {
             .then(|| ui.input(|i| i.pointer.hover_pos()))
             .flatten()
             .and_then(|pos| links::hit(screen, grid, pos));
+        let nerd = self.nerd_font.font(ui.ctx(), metrics::BODY_SIZE);
         paint_screen(
             &painter,
             grid,
             screen,
+            nerd.as_ref(),
             model.active,
-            links_enabled,
-            hovered_link,
+            (links_enabled, hovered_link),
             color(palette.editor.link),
         );
         if let Some(link) = hovered_link {
@@ -1488,11 +1492,12 @@ fn paint_screen(
     painter: &egui::Painter,
     grid: Grid,
     screen: &Screen,
+    nerd: Option<&FontId>,
     active: bool,
-    links_enabled: bool,
-    hovered: Option<&msstudio::terminal::TerminalLink>,
+    links: (bool, Option<&msstudio::terminal::TerminalLink>),
     blue: Color32,
 ) {
+    let (links_enabled, hovered) = links;
     let link_at = |i: usize| {
         let c = &screen.cells[i];
         (links_enabled && !screen.links.is_empty())
@@ -1614,6 +1619,16 @@ fn paint_screen(
         } else {
             FontId::monospace(metrics::BODY_SIZE)
         };
+        let font = if let Some(nerd) = nerd
+            && nerd_font::private_use(c.character)
+            && painter
+                .ctx()
+                .fonts_mut(|fonts| fonts.has_glyph(nerd, c.character))
+        {
+            nerd.clone()
+        } else {
+            font
+        };
         let mut format = egui::TextFormat::simple(font, fg);
         format.italics = c.flags.contains(Flags::ITALIC);
         let mut job = egui::text::LayoutJob::default();
@@ -1663,6 +1678,7 @@ fn paint_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     fn release(key: KeyboardKey, modifiers: Modifiers) -> Event {
         Event::Key {
             key,
@@ -1685,7 +1701,7 @@ mod tests {
             modifiers: shifted,
         };
         // No running PTY is required for the explicit New Tab chord.
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![shortcut()],
                 ..Default::default()
@@ -1697,7 +1713,7 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(pane.take_request().is_none());
         // A held key across a focus transfer is not a new shortcut.
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![release(KeyboardKey::T, Modifiers::NONE)],
                 ..Default::default()
@@ -1705,7 +1721,7 @@ mod tests {
             |ui| pane.keyboard(ui.ctx(), false, false),
         )
         .drop_without_applying_deltas();
-        ctx.run_ui(
+        ctx.run_headless_ui(
             egui::RawInput {
                 events: vec![shortcut(), Event::Text("old text".into())],
                 ..Default::default()
@@ -1731,12 +1747,12 @@ mod tests {
             },
             selection: None,
         }));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
             pane.keyboard(ui.ctx(), true, false);
         })
         .drop_without_applying_deltas();
         assert!(pane.drag.get().is_some());
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
             pane.keyboard(ui.ctx(), false, true);
         })
         .drop_without_applying_deltas();

@@ -22,10 +22,7 @@ pub(in crate::projects) struct Identity {
 
 impl Identity {
     pub(in crate::projects) fn physical(self) -> PhysicalFile {
-        PhysicalFile {
-            device: self.device,
-            inode: self.inode,
-        }
+        PhysicalFile::from_linux_parts(self.device, self.inode)
     }
     pub(in crate::projects) fn of(stat: &Statx) -> Self {
         Self {

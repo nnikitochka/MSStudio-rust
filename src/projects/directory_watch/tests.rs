@@ -1,0 +1,374 @@
+use super::{DirectoryWatcher, WatchDirectory, WatchScope};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+#[test]
+fn build_watches_names_across_root_but_ordinary_writes_do_not_publish() {
+    let area = crate::projects::tests::TestArea::new();
+    let root = area.dir("server");
+    let nested = root.join("world/region");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(root.join("plugins")).unwrap();
+    std::fs::create_dir(root.join(".msstudio")).unwrap();
+    let outside = area.dir("outside");
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    let region = nested.join("region.mca");
+    std::fs::write(&region, "old").unwrap();
+    std::fs::write(root.join("server.properties"), "old").unwrap();
+
+    let repo = area.repo();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    let wait = |watcher: &DirectoryWatcher, artifacts| {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let event = watcher.take().unwrap();
+        assert!(event.available);
+        assert_eq!(event.artifacts, artifacts);
+    };
+    watcher.sync(Some(scope));
+    wait(&watcher, true);
+    for _ in 0..10 {
+        std::fs::write(&region, "new").unwrap();
+        std::fs::write(root.join("server.properties"), "new").unwrap();
+        std::fs::write(root.join(".msstudio/artifacts.json"), "cache").unwrap();
+        std::fs::write(outside.join("outside.yml"), "outside").unwrap();
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+
+    std::fs::create_dir(nested.join("new")).unwrap();
+    wait(&watcher, false);
+    std::fs::write(nested.join("new/local.yml"), "x").unwrap();
+    wait(&watcher, false);
+    std::fs::rename(nested.join("new"), nested.join("moved")).unwrap();
+    wait(&watcher, false);
+    std::fs::remove_dir_all(nested.join("moved")).unwrap();
+    wait(&watcher, false);
+
+    // Метаданные проверяются лишь для непосредственных JAR.
+    std::fs::write(root.join("server.jar"), "fake").unwrap();
+    wait(&watcher, true);
+    std::fs::write(root.join("plugins/alpha.jar"), "fake").unwrap();
+    wait(&watcher, true);
+    std::fs::write(root.join("plugins/alpha.jar"), "changed").unwrap();
+    wait(&watcher, true);
+    std::fs::write(nested.join("ignored.jar"), "fake").unwrap();
+    wait(&watcher, false);
+    std::fs::write(nested.join("ignored.jar"), "changed").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+}
+
+#[test]
+fn create_rotate_delete_and_missing_dir_rearm() {
+    let area = crate::projects::tests::TestArea::new();
+    let root = area.dir("server");
+    let repo = area.repo();
+    let project = repo.create("Logs").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::new(WatchDirectory::Logs, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    let wait = |watcher: &DirectoryWatcher| {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(watcher.take().unwrap().available);
+    };
+    watcher.sync(Some(scope.clone()));
+    wait(&watcher);
+    let dir = root.join("logs");
+    std::fs::create_dir(&dir).unwrap();
+    wait(&watcher);
+    std::fs::write(dir.join("latest.log"), "a").unwrap();
+    wait(&watcher);
+    std::fs::rename(dir.join("latest.log"), dir.join("old.log")).unwrap();
+    wait(&watcher);
+    std::fs::remove_file(dir.join("old.log")).unwrap();
+    wait(&watcher);
+    std::fs::remove_dir(&dir).unwrap();
+    wait(&watcher);
+    let moved = area.dir("moved");
+    std::fs::rename(&root, moved.join("old-root")).unwrap();
+    wait(&watcher);
+    std::fs::create_dir(&root).unwrap();
+    wait(&watcher);
+    std::fs::create_dir(&dir).unwrap();
+    wait(&watcher);
+    std::fs::write(dir.join("again.log"), "z").unwrap();
+    wait(&watcher);
+    watcher.sync(None);
+    assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+}
+
+#[test]
+fn transient_failure_recovers_and_scope_switch_discards_old_notifications() {
+    #[cfg(target_os = "linux")]
+    use super::linux::Watches;
+    #[cfg(target_os = "macos")]
+    use super::macos::Watches;
+    #[cfg(windows)]
+    use super::windows::Watches;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let area = crate::projects::tests::TestArea::new();
+    let a = area.dir("a");
+    let b = area.dir("b");
+    let repo = area.repo();
+    let first = repo.create("First").unwrap();
+    let first = repo.add_root(&first.id(), "A", &a).unwrap();
+    let second = repo.create("Second").unwrap();
+    let second = repo.add_root(&second.id(), "B", &b).unwrap();
+    let scope_a = WatchScope {
+        project: first.id(),
+        binding: first.roots()[0].binding(),
+    };
+    let scope_b = WatchScope {
+        project: second.id(),
+        binding: second.roots()[0].binding(),
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::with_arm(
+        WatchDirectory::Logs,
+        move || {
+            let _ = tx.send(());
+        },
+        move |path, kind, signal, old, force| {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            if matches!(attempt, 0 | 2) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Watches::arm(path, kind, signal, old, force)
+        },
+    )
+    .unwrap();
+    let wait = |watcher: &DirectoryWatcher, expected: &WatchScope, available| {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let event = watcher.take().unwrap();
+        assert_eq!(&event.scope, expected);
+        assert_eq!(event.available, available);
+    };
+    watcher.sync(Some(scope_a.clone()));
+    wait(&watcher, &scope_a, false);
+    wait(&watcher, &scope_a, true);
+    std::fs::create_dir(a.join("logs")).unwrap();
+    wait(&watcher, &scope_a, false);
+    wait(&watcher, &scope_a, true);
+    watcher.sync(Some(scope_b.clone()));
+    std::fs::write(a.join("logs/old.log"), "old").unwrap();
+    wait(&watcher, &scope_b, true);
+    assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+    std::fs::create_dir(b.join("logs")).unwrap();
+    wait(&watcher, &scope_b, true);
+    std::fs::write(b.join("logs/new.log"), "new").unwrap();
+    wait(&watcher, &scope_b, true);
+    assert!(attempts.load(Ordering::SeqCst) >= 5);
+}
+
+#[test]
+fn persistent_async_failure_has_finite_recovery_budget() {
+    #[cfg(target_os = "linux")]
+    use super::linux::Watches;
+    #[cfg(target_os = "macos")]
+    use super::macos::Watches;
+    use super::native::{Hint, Signal};
+    #[cfg(windows)]
+    use super::windows::Watches;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
+    let area = crate::projects::tests::TestArea::new();
+    let root = area.dir("server");
+    let repo = area.repo();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut bad_source: Option<Signal> = None;
+    let mut watcher = DirectoryWatcher::with_arm(
+        WatchDirectory::Build,
+        move || {
+            let _ = tx.send(());
+        },
+        move |path, kind, signal, old, force| {
+            if let Some(old) = bad_source.take() {
+                old.close();
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let armed = Watches::arm(path, kind, signal, old, force)?;
+            let fault = signal();
+            fault.send(Hint::FAILED);
+            bad_source = Some(fault);
+            Ok(armed)
+        },
+    )
+    .unwrap();
+    watcher.sync(Some(scope));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut last = true;
+    while Instant::now() < deadline {
+        if rx.recv_timeout(Duration::from_millis(300)).is_ok()
+            && let Some(event) = watcher.take()
+        {
+            last = event.available;
+        }
+    }
+    assert!(!last);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ancestor_replacement_never_traverses_symlink_and_recovers_real_root() {
+    let area = crate::projects::tests::TestArea::new();
+    let parent = area.dir("parent");
+    let root = parent.join("server");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join("world")).unwrap();
+    let outside = area.dir("outside");
+    std::fs::create_dir(outside.join("server")).unwrap();
+    let repo = area.repo();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    let wait = |watcher: &DirectoryWatcher| {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        watcher.take().unwrap()
+    };
+    watcher.sync(Some(scope));
+    assert!(wait(&watcher).available);
+    let moved = parent.with_file_name("moved");
+    std::fs::rename(&parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &parent).unwrap();
+    let _ = wait(&watcher);
+    std::fs::write(outside.join("server/outside.yml"), "x").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(wait(&watcher).available);
+    std::fs::write(root.join("local.yml"), "x").unwrap();
+    assert!(wait(&watcher).available);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn metadata_repair_signal_is_not_filtered() {
+    use std::os::unix::fs::PermissionsExt;
+    let area = crate::projects::tests::TestArea::new();
+    let root = area.dir("server");
+    let repo = area.repo();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    std::fs::create_dir(root.join("plugins")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    watcher.sync(Some(scope));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(watcher.take().unwrap().available);
+    std::fs::set_permissions(root.join("plugins"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let event = watcher.take().unwrap();
+    assert!(event.available && event.artifacts);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_rename_batch_does_not_rearm_but_new_directory_does() {
+    use super::linux::Watches;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let area = crate::projects::tests::TestArea::new();
+    let root = area.dir("server");
+    let world = root.join("world");
+    std::fs::create_dir(&world).unwrap();
+    for i in 0..250 {
+        std::fs::create_dir(world.join(format!("d{i}"))).unwrap();
+    }
+    let path = world.join("source.yml");
+    std::fs::write(&path, "value: 1").unwrap();
+    let repo = area.repo();
+    let project = repo.create("Build").unwrap();
+    let project = repo.add_root(&project.id(), "A", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::with_arm(
+        WatchDirectory::Build,
+        move || {
+            let _ = tx.send(());
+        },
+        move |path, kind, signal, old, force| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Watches::arm(path, kind, signal, old, force)
+        },
+    )
+    .unwrap();
+    let wait = |watcher: &DirectoryWatcher| {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        watcher.take().unwrap()
+    };
+    watcher.sync(Some(scope));
+    assert!(wait(&watcher).available);
+    let moved = world.join("renamed.yml");
+    for _ in 0..40 {
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+    }
+    let event = wait(&watcher);
+    assert!(event.available && !event.artifacts);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let outside = area.dir("outside/incoming");
+    let incoming = world.join("incoming");
+    std::fs::rename(&outside, &incoming).unwrap();
+    let event = wait(&watcher);
+    assert!(event.available && !event.artifacts);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    std::fs::write(incoming.join("new.yml"), "x").unwrap();
+    assert!(wait(&watcher).available);
+}

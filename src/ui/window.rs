@@ -405,6 +405,7 @@ pub(super) fn capture_session_window(
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput, ViewportId, vec2};
 
     use super::*;
@@ -440,7 +441,7 @@ mod tests {
         info.fullscreen = Some(fullscreen);
         let mut result = None;
         context
-            .run_ui(input, |ui| {
+            .run_headless_ui(input, |ui| {
                 result = ui.input(|input| resize_press(window(), input));
             })
             .drop_without_applying_deltas();
@@ -467,7 +468,7 @@ mod tests {
             };
             let mut actual = false;
             context
-                .run_ui(raw, |ui| {
+                .run_headless_ui(raw, |ui| {
                     actual = ui.input(|input| modal_drag_press(window(), input));
                 })
                 .drop_without_applying_deltas();

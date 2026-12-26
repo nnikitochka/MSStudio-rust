@@ -609,12 +609,12 @@ impl WorkbenchModel {
                 size: tab.handle.size(),
                 page: tab.page.clone(),
                 loading: tab.loading,
-                full_error: tab.full_error.map(|error| {
-                    if error == msstudio::projects::ProjectError::FileTooLarge {
-                        Key::LargeTextFullLimit
-                    } else {
-                        super::projects::image_error_key(&error.into())
+                full_error: tab.full_error.map(|error| match error {
+                    msstudio::projects::ProjectError::FileTooLarge => Key::LargeTextFullLimit,
+                    msstudio::projects::ProjectError::SaveUnsupported => {
+                        Key::LargeTextFullUnavailable
                     }
+                    _ => super::projects::image_error_key(&error.into()),
                 }),
                 error: tab.error.map(|error| {
                     if error == msstudio::projects::ProjectError::SaveConflict {
@@ -766,10 +766,8 @@ impl WorkbenchModel {
                             .roots()
                             .iter()
                             .find(|r| r.id() == id)?
-                            .path()
-                            .display()
-                            .to_string();
-                        Some((path, controls))
+                            .path();
+                        Some((super::display_native_path(path), controls))
                     }),
                     notice: state
                         .workspace

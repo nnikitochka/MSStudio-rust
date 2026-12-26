@@ -252,6 +252,7 @@ pub(super) fn surrounding_packet(events: &[Event]) -> bool {
 mod tests {
     use super::*;
     use crate::theme::ISLAND_DARK;
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     #[test]
@@ -271,7 +272,7 @@ mod tests {
         let active = Stroke::new(3., Color32::GREEN);
         let mut cursor_x = None;
         let frame = |preview: &Preview, cursor_x: &mut Option<f32>| {
-            ctx.run_ui(
+            ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
                     ..Default::default()

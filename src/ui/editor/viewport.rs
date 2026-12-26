@@ -692,6 +692,7 @@ fn window(line: &str, start_column: usize) -> (&str, bool, usize) {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use std::path::Path;
 
     use eframe::egui::{Context, RawInput, Sense, ViewportId};
@@ -796,7 +797,9 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(scale);
-        context.run_ui(input, draw).drop_without_applying_deltas();
+        context
+            .run_headless_ui(input, draw)
+            .drop_without_applying_deltas();
     }
 
     #[test]

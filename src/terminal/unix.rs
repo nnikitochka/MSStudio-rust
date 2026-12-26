@@ -1,12 +1,16 @@
 //! POSIX PTY adapter. Alacritty's standalone tty ignores failed chdir and
 //! its event loop has an unbounded write queue; embedded UI needs explicit
 //! failures, bounded backpressure, and reaping owned child away from render.
+use super::ingress::{OscGuard, parse};
 use super::*;
 use crate::project_files::safe_open::open_registered_root;
 use alacritty_terminal::vte::ansi::Processor;
 use rustix_openpty::{
     openpty,
-    rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr},
+    rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize},
+    },
 };
 use std::{
     env,
@@ -103,9 +107,7 @@ fn cwd(
     match directory {
         Directory::Unavailable => Err(Failure::Directory),
         Directory::Home => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
+            let home = crate::user_paths::absolute_home_override()
                 .or_else(|| account().map(|(_, home)| home))
                 .ok_or(Failure::Directory)?;
             let path = fs::canonicalize(home).map_err(|_| Failure::Directory)?;
@@ -161,18 +163,7 @@ impl Pty {
         Ok(status)
     }
     fn resize(&mut self, size: Size) -> io::Result<()> {
-        let ws = libc::winsize {
-            ws_row: size.rows,
-            ws_col: size.columns,
-            ws_xpixel: size.columns.saturating_mul(size.cell_width),
-            ws_ypixel: size.rows.saturating_mul(size.cell_height),
-        };
-        // SAFETY: live PTY fd, valid winsize for ioctl.
-        if unsafe { libc::ioctl(self.master().as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        tcsetwinsize(self.master(), window_size(size)).map_err(io::Error::from)
     }
     fn shutdown(&mut self) {
         if !self.reaped {
@@ -210,26 +201,26 @@ impl Drop for Pty {
     }
 }
 
-fn launch(mut command: Command, cwd: OwnedFd, size: Size) -> io::Result<Pty> {
-    let winsize = Winsize {
+fn window_size(size: Size) -> Winsize {
+    Winsize {
         ws_row: size.rows,
         ws_col: size.columns,
         ws_xpixel: size.columns.saturating_mul(size.cell_width),
         ws_ypixel: size.rows.saturating_mul(size.cell_height),
-    };
-    let pty = openpty(None, Some(&winsize)).map_err(io::Error::from)?;
+    }
+}
+
+fn launch(mut command: Command, cwd: OwnedFd, size: Size) -> io::Result<Pty> {
+    let pty = openpty(None, Some(&window_size(size))).map_err(io::Error::from)?;
     if let Ok(mut attributes) = tcgetattr(&pty.user) {
         attributes.input_modes.set(InputModes::IUTF8, true);
         let _ = tcsetattr(&pty.user, OptionalActions::Now, &attributes);
     }
     let master = File::from(pty.controller);
     let slave = File::from(pty.user);
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    if flags == -1
-        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
+    // Сохраняем исходные status flags master и добавляем неблокирующее чтение/запись.
+    let flags = fcntl_getfl(&master)?;
+    fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
     command
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -622,78 +613,6 @@ fn drain_signal(stream: &mut UnixStream) {
     while matches!(stream.read(&mut buf),Ok(n) if n>0) {}
 }
 
-const OSC_LIMIT: usize = 16 * 1024;
-#[derive(Default)]
-struct OscGuard {
-    escape: bool,
-    osc: Option<usize>,
-}
-impl OscGuard {
-    fn check(&mut self, bytes: &[u8]) -> Result<(), Failure> {
-        for &byte in bytes {
-            if let Some(n) = &mut self.osc {
-                if matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b) {
-                    self.osc = None;
-                    self.escape = byte == 0x1b;
-                } else {
-                    *n += 1;
-                    if *n > OSC_LIMIT {
-                        return Err(Failure::OutputLimit);
-                    }
-                }
-            } else if self.escape && byte == b']' {
-                self.osc = Some(0);
-                self.escape = false;
-            } else if self.escape && matches!(byte,0x00..=0x17|0x19|0x1c..=0x1f|0x7f..=0xff) {
-                // VTE remains in Escape across ignored/executed control bytes.
-            } else {
-                self.escape = byte == 0x1b;
-            }
-        }
-        Ok(())
-    }
-}
-fn parse(
-    shared: &Shared,
-    parser: &mut Processor,
-    guard: &mut OscGuard,
-    reserve: &mut HistoryReserve,
-    bytes: &[u8],
-) -> Result<(), Failure> {
-    guard.check(bytes)?;
-    let mut term = shared.term.lock().unwrap();
-    parser.advance(&mut *term, bytes);
-    reserve.trim_full(&mut term);
-    // Cheap guard for pathological repeated combining marks at the active cell;
-    // upstream per-cell storage otherwise grows without a bound. Not a complete
-    // byte bound against arbitrary distributed escape sequences/combining data.
-    let mut point = term.grid().cursor.point;
-    if !term.grid().cursor.input_needs_wrap {
-        point.column.0 = point.column.0.saturating_sub(1);
-    }
-    if term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
-        point.column.0 = point.column.0.saturating_sub(1);
-    }
-    if term.grid()[point]
-        .zerowidth()
-        .is_some_and(|z| z.len() > 128)
-    {
-        return Err(Failure::OutputLimit);
-    }
-    let mut requests = shared.mail.colors.lock().unwrap();
-    for (index, format) in requests.drain(..) {
-        shared.mail.reply(format(screen::indexed(
-            &shared.mail.palette,
-            term.colors(),
-            index,
-        )));
-    }
-    drop(requests);
-    drop(term);
-    shared.mail.changed();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +627,30 @@ mod tests {
         ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn real_pty_preserves_nonblocking_io_and_updates_pixel_and_cell_size() {
+        use rustix_openpty::rustix::termios::tcgetwinsize;
+
+        let path = synthetic_dir();
+        let cwd = open_registered_root(&fs::canonicalize(&path).unwrap()).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().args(["-c", "IFS= read -r line"]);
+        let mut pty = launch(command, cwd, Size::new(80, 10, 8, 19)).unwrap();
+        let flags = fcntl_getfl(pty.master()).unwrap();
+        assert!(flags.contains(OFlags::NONBLOCK));
+        assert_eq!(flags & OFlags::ACCMODE, OFlags::RDWR);
+        let actual = tcgetwinsize(pty.master()).unwrap();
+        assert_eq!((actual.ws_col, actual.ws_row), (80, 10));
+        assert_eq!((actual.ws_xpixel, actual.ws_ypixel), (640, 190));
+
+        pty.resize(Size::new(150, 43, 9, 20)).unwrap();
+        let resized = tcgetwinsize(pty.master()).unwrap();
+        assert_eq!((resized.ws_col, resized.ws_row), (150, 43));
+        assert_eq!((resized.ws_xpixel, resized.ws_ypixel), (1350, 860));
+        assert_eq!(fcntl_getfl(pty.master()).unwrap(), flags);
+        drop(pty);
+        fs::remove_dir(path).unwrap();
     }
     #[test]
     fn real_pty_reports_size_cwd_and_final_output_tail() {
@@ -828,19 +771,5 @@ mod tests {
             "Stop must not submit console text"
         );
         fs::remove_dir_all(path).unwrap();
-    }
-    #[test]
-    fn osc_guard_counts_split_sequences_and_refuses_large_payload() {
-        let mut g = OscGuard::default();
-        g.check(b"\x1b").unwrap();
-        g.check(b"]8;;").unwrap();
-        assert_eq!(g.check(&vec![b'a'; OSC_LIMIT]), Err(Failure::OutputLimit));
-        let mut g = OscGuard::default();
-        g.check(b"\x1b\x00").unwrap();
-        g.check(b"]8;;").unwrap();
-        assert_eq!(g.check(&vec![b'a'; OSC_LIMIT]), Err(Failure::OutputLimit));
-        let mut g = OscGuard::default();
-        g.check(b"\x1b]0;test\x07hello\x1b]0;again\x1b\\").unwrap();
-        assert!(g.osc.is_none());
     }
 }

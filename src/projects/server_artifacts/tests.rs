@@ -149,6 +149,7 @@ fn deletion_rename_same_size_replacement_and_changed_core_refresh_only_facts() {
     assert_eq!(stored_cache(&root).artifacts(), deleted);
 }
 
+#[cfg(unix)]
 #[test]
 fn handles_corruption_readonly_and_future_versions_without_touching_user_files() {
     use std::os::unix::fs::PermissionsExt;
@@ -174,6 +175,7 @@ fn handles_corruption_readonly_and_future_versions_without_touching_user_files()
     assert_eq!(fs::read(&plugin).unwrap(), expected);
 }
 
+#[cfg(unix)]
 #[test]
 fn unsafe_cache_links_are_neither_followed_nor_replaced() {
     use std::os::unix::fs::symlink;
@@ -205,6 +207,7 @@ fn unsafe_cache_links_are_neither_followed_nor_replaced() {
     assert!(fs::symlink_metadata(lock).unwrap().is_symlink());
 }
 
+#[cfg(unix)]
 #[test]
 fn only_top_level_regular_jars_and_incomplete_errors_are_reported() {
     use std::os::unix::fs::symlink;
@@ -347,6 +350,7 @@ fn sha256_uses_the_whole_archive_and_does_not_consume_a_rejected_budget() {
     assert_eq!(budget, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn copied_and_renamed_jars_keep_the_parsed_metadata_until_the_bytes_change() {
     use std::os::unix::fs::MetadataExt;
@@ -443,6 +447,7 @@ fn previous_format_and_malformed_digest_are_rebuilt_in_place() {
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
 }
 
+#[cfg(unix)]
 #[test]
 fn same_fd_hash_is_not_published_if_the_jar_changes_or_is_replaced() {
     let area = TestArea::new();
@@ -492,6 +497,82 @@ fn ambiguity_is_proven_by_two_cores_even_if_another_jar_is_unreadable() {
     assert_eq!(refresh(&root).core(), &CoreDetection::Incomplete);
     fs::copy(root.join("core.jar"), root.join("second.jar")).unwrap();
     assert_eq!(refresh(&root).core(), &CoreDetection::Ambiguous);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cache_rejects_linked_files_and_preserves_future_versions() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    let inspected = refresh(&root);
+    let directory = root.join(CACHE_DIR);
+    let cache = directory.join(CACHE_FILE);
+    assert_eq!(stored_cache(&root).artifacts(), inspected);
+    let expected = fs::read(&plugin).unwrap();
+    fs::write(&cache, b"{truncated").unwrap();
+    assert_eq!(refresh(&root), inspected);
+    assert_eq!(stored_cache(&root).artifacts(), inspected);
+    let future = br#"{"version":1234,"future_payload":{"not_ours":true}}"#;
+    fs::write(&cache, future).unwrap();
+    assert_eq!(refresh(&root), inspected);
+    assert_eq!(fs::read(&cache).unwrap(), future);
+    fs::remove_file(&cache).unwrap();
+    let outside = area.dir("outside").join("cache.json");
+    fs::write(&outside, b"must not touch").unwrap();
+    fs::hard_link(&outside, &cache).unwrap();
+    assert!(read_cache(&root).is_err());
+    assert_eq!(refresh(&root), inspected);
+    assert_eq!(fs::read(&outside).unwrap(), b"must not touch");
+    assert_eq!(fs::read(&cache).unwrap(), b"must not touch");
+    assert_eq!(fs::read(&plugin).unwrap(), expected);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cache_rejects_a_hardlinked_lock_without_creating_data() {
+    let area = TestArea::new();
+    let (root, _) = fixture(&area);
+    let directory = area.dir("origin/.msstudio");
+    let outside = area.dir("outside").join("protected");
+    fs::write(&outside, b"must not touch").unwrap();
+    fs::hard_link(&outside, directory.join("artifacts.lock")).unwrap();
+    assert_eq!(refresh(&root).plugins().len(), 1);
+    assert!(!directory.join(CACHE_FILE).exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"must not touch");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_stamp_rejects_changes_and_same_size_replacement() {
+    let area = TestArea::new();
+    let (root, plugin) = fixture(&area);
+    let mut budget = 1024 * 1024;
+    let candidate = listing(&root, true).unwrap().remove(0);
+    let result = candidate.inspect(&root, &mut budget, &AtomicBool::new(false), |_, _| {
+        fs::write(&plugin, b"changed during metadata read").unwrap();
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    jar(&plugin, &[("plugin.yml", BUKKIT)]);
+    let original = File::open(&plugin).unwrap();
+    let before = FileStamp::for_file(&original).unwrap();
+    let modified = original.metadata().unwrap().modified().unwrap();
+    drop(original);
+    let replacement = root.join("replacement.tmp");
+    fs::copy(&plugin, &replacement).unwrap();
+    let replacement_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)
+        .unwrap();
+    replacement_file
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    drop(replacement_file);
+    fs::rename(&replacement, &plugin).unwrap();
+    let after = FileStamp::for_file(&File::open(&plugin).unwrap()).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_ne!(before, after);
 }
 
 #[test]

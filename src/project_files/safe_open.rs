@@ -2,6 +2,9 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 /// При регистрации один раз разрешаем путь, явно выбранный пользователем.
 /// Ссылки вместо самого корня не допускаются.
 pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
@@ -10,16 +13,25 @@ pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
     if !metadata.is_dir() || is_indirect(&metadata) {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
-    let canonical = fs::canonicalize(path)?;
+    let canonical = fs::canonicalize(&path)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::unix::fs::MetadataExt;
-        let opened = File::from(open_registered_root(&canonical)?).metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        use super::file_identity::FileIdentity;
+        let opened = File::from(open_registered_root(&canonical)?);
+        if FileIdentity::from_file(&opened)? != FileIdentity::from_metadata(&metadata) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let original = windows::PinnedDir::open(&path)?;
+        let resolved = windows::PinnedDir::open(&canonical)?;
+        if windows::file_identity(original.handle())? != windows::file_identity(resolved.handle())?
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     check_registered_root(&canonical)?;
     Ok(canonical)
 }
@@ -39,10 +51,23 @@ pub(crate) fn is_indirect(metadata: &Metadata) -> bool {
 pub(crate) fn valid_relative_path(path: &Path) -> bool {
     let mut components = path.components().peekable();
     components.peek().is_some()
-        && components.all(|component| matches!(component, Component::Normal(_)))
+        && components.all(|component| match component {
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                {
+                    windows::valid_name(name)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = name;
+                    true
+                }
+            }
+            _ => false,
+        })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn check_registered_root(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || is_indirect(&metadata) || fs::canonicalize(path)? != path {
@@ -86,6 +111,7 @@ mod unix {
 }
 
 pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result<File> {
+    #[cfg(not(windows))]
     if !valid_relative_path(relative_path) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -109,8 +135,8 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
             let fd = fs::openat(&directory, name, flags, Mode::empty())?;
             let after = fs::fstat(&fd)?;
             if FileType::from_raw_mode(after.st_mode) != FileType::RegularFile
-                || before.st_dev != after.st_dev
-                || before.st_ino != after.st_ino
+                || super::file_identity::FileIdentity::from_stat(&before)
+                    != super::file_identity::FileIdentity::from_stat(&after)
             {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput));
             }
@@ -118,7 +144,13 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
         }
         Err(io::Error::from(io::ErrorKind::InvalidInput))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        open_windows_regular_file(root, relative_path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         check_registered_root(root)?;
         let mut path = root.to_path_buf();
@@ -147,4 +179,43 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
         }
         Err(io::Error::from(io::ErrorKind::InvalidInput))
     }
+}
+
+/// Чтение журнала не должно блокировать его ротацию. Вызывающий код
+/// сверяет штамп открытого дескриптора и вновь открытого имени после чтения.
+pub(crate) fn open_rotatable_file(root: &Path, relative_path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        open_windows_regular_file(
+            root,
+            relative_path,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+    #[cfg(not(windows))]
+    open_regular_file(root, relative_path)
+}
+
+#[cfg(windows)]
+fn open_windows_regular_file(root: &Path, relative_path: &Path, share: u32) -> io::Result<File> {
+    if !valid_relative_path(relative_path) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut dir = windows::PinnedDir::open(root)?;
+    let mut parts = relative_path.iter().peekable();
+    while let Some(name) = parts.next() {
+        if parts.peek().is_some() {
+            dir = dir.child(name)?;
+        } else {
+            return dir.open_file(
+                name,
+                windows::FileOptions::new().read(true).share_mode(share),
+            );
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::InvalidInput))
 }

@@ -469,6 +469,7 @@ pub(super) fn error_wave(
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::text::CCursor;
 
     use super::*;
@@ -534,7 +535,7 @@ mod tests {
         assert_eq!(visible_error(&(0..0), 0..0, 0..0), Some(0..0));
         let context = eframe::egui::Context::default();
         context
-            .run_ui(Default::default(), |ui| {
+            .run_headless_ui(Default::default(), |ui| {
                 let galley =
                     ui.painter()
                         .layout_job(layout_fragment(&analysis, "", 0, &ISLAND_DARK.editor));

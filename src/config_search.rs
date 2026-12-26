@@ -19,6 +19,7 @@ use crate::{
     project_files::FileKind,
     projects::{
         MAX_FILE_BYTES, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
+        is_build_cache_name,
     },
 };
 
@@ -132,6 +133,9 @@ fn searchable(path: &Path) -> bool {
 }
 
 fn ignored_directory(path: &Path) -> bool {
+    if path.iter().next().is_some_and(is_build_cache_name) {
+        return true;
+    }
     path.parent().is_some_and(|parent| {
         parent.components().any(|component| {
             let name = component.as_os_str();

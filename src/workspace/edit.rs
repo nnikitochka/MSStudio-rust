@@ -283,7 +283,10 @@ impl EditState {
     }
 
     fn editable(&self) -> bool {
-        cfg!(target_os = "linux") && !self.locked_recovery && self.encoding != TextEncoding::Mixed
+        cfg!(any(target_os = "linux", windows))
+            && !self.locked_recovery
+            && (self.full_limit.is_none() || msstudio::projects::FULL_EDIT_SUPPORTED)
+            && self.encoding != TextEncoding::Mixed
             // Чужое изменение и восстановленный конфликт не заменяем новым черновиком.
             && (self.failure.is_none() || self.dirty())
     }
@@ -456,6 +459,9 @@ impl LoadedDocument {
 
 impl Workspace {
     pub(crate) fn full_edit_capacity(&self, id: FileId, size: usize) -> Option<usize> {
+        if !msstudio::projects::FULL_EDIT_SUPPORTED {
+            return None;
+        }
         let protected = self
             .previews
             .keys()

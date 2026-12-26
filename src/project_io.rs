@@ -1,13 +1,10 @@
 //! Одноразовые фоновые операции. Файловая система не вызывается рендерами,
 //! завершение будит egui ровно один раз; нет постоянного сканера/таймера.
 
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::Ordering,
-        mpsc::{self, Receiver, TryRecvError},
-    },
+use std::sync::{
+    Arc,
+    atomic::Ordering,
+    mpsc::{self, Receiver, TryRecvError},
 };
 
 use eframe::egui::Context;
@@ -30,10 +27,13 @@ use crate::{
 };
 
 mod deletion;
+mod directory_picker;
 mod file_copy;
 mod movement;
 mod naming;
 mod undo;
+
+use directory_picker::choose_directory;
 
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
@@ -1165,41 +1165,6 @@ fn scan_project(project: &Project) -> Workspace {
     workspace
 }
 
-/// На Linux при наличии системного Zenity можно выбрать папку нативным
-/// диалогом. Без него всегда остаётся ручной ввод абсолютного пути.
-/// Запускается только в ответ на нажатие «Выбрать», без оболочки и команд
-/// из пользовательского текста.
-fn choose_directory(title: &str) -> Result<Option<PathBuf>, ()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
-        let output = Command::new("zenity")
-            .args(["--file-selection", "--directory"])
-            .arg("--title")
-            .arg(title)
-            .output()
-            .map_err(|_| ())?;
-        if !output.status.success() {
-            return if output.status.code() == Some(1) {
-                Ok(None)
-            } else {
-                Err(())
-            };
-        }
-        let mut bytes = output.stdout;
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-        }
-        let path = PathBuf::from(OsString::from_vec(bytes));
-        path.is_absolute().then_some(Some(path)).ok_or(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = title;
-        Err(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1210,6 +1175,7 @@ mod tests {
     };
     use std::{
         fs,
+        path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -1578,7 +1544,7 @@ mod tests {
         assert_eq!(state.dispatch(Action::RunServer(proxy_id)), Effect::Changed);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn name_dialog_create_rename_prefix_tabs_and_collision() {
         use crate::{
@@ -1847,10 +1813,10 @@ mod tests {
                     Some(ProjectMenuEntry::Submenu { enabled: false, .. })
                 ));
                 let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
-                    assert_eq!(resolve()?, expected);
+                    assert_eq!(resolve()?, expected.canonicalize().unwrap());
                     assert_eq!(actual, target);
                     match target {
-                        ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::OpenedParent),
+                        ExternalOpenTarget::FileManager => Ok(ExternalOpenOutcome::RevealRequested),
                         ExternalOpenTarget::AssociatedApplication => {
                             Err(ExternalOpenError::HandlerFailed)
                         }
@@ -1860,7 +1826,7 @@ mod tests {
                 match target {
                     ExternalOpenTarget::FileManager => assert!(matches!(
                         state.project_status(),
-                        Some((Key::ProjectExternalOpenedParent, true))
+                        Some((Key::ProjectExternalRevealRequested, true))
                     )),
                     ExternalOpenTarget::AssociatedApplication => assert!(matches!(
                         state.project_status(),
@@ -1871,7 +1837,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn imported_tree_file_has_context_actions_and_external_completion_is_independent() {
         use crate::{
@@ -1944,8 +1910,8 @@ mod tests {
             panic!("imported file must support external open");
         };
         let result = execute_external_open(Ok(repo.clone()), request, |resolve, _| {
-            assert_eq!(resolve()?, expected);
-            Ok(ExternalOpenOutcome::Opened)
+            assert_eq!(resolve()?, expected.canonicalize().unwrap());
+            Ok(ExternalOpenOutcome::RequestDispatched)
         });
         state.complete_external_open(result);
 
@@ -2472,7 +2438,7 @@ mod tests {
         assert_eq!(proxy[0].1.as_deref(), Some("1"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn build_panels_follow_native_events_and_keep_drafts_focus_and_scope() {
         use crate::presentation::{FocusTarget, PanelId, PluginRow};
@@ -2744,7 +2710,7 @@ mod tests {
         assert!(state.take_build_request().is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     struct EditingFixture {
         _sandbox: Sandbox,
         root: PathBuf,
@@ -2755,7 +2721,7 @@ mod tests {
         file: crate::workspace::FileId,
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     impl EditingFixture {
         fn new() -> Self {
             Self::for_file("config.yml", "\u{feff}value: old\r\n")
@@ -2814,7 +2780,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn editor_batch(
         state: &Presentation,
         commands: Vec<crate::presentation::EditorInput>,
@@ -2830,6 +2796,73 @@ mod tests {
                 .revision,
             commands,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_ordinary_v1_recovery_and_refuses_full_large_editing() {
+        use crate::{localization::Key, presentation::LargePageAction};
+        let f = EditingFixture::for_file("config.yml", "base");
+        assert!(f.state.model().editor.document.unwrap().editable);
+        let project = f.repo.open(&f.project_id).unwrap();
+        let id = ProjectFileId::new(project.roots()[0].id(), "config.yml".into());
+        assert_eq!(f.recovery.draft_lengths(&project, &id), Ok(None));
+        f.recovery
+            .record_draft(&project, &id, "base", "черновик", None)
+            .unwrap();
+        assert_eq!(
+            f.recovery.draft_lengths(&project, &id),
+            Ok(Some(("base".len(), "черновик".len())))
+        );
+        let oversized = "x".repeat(msstudio::projects::MAX_FILE_BYTES as usize + 1);
+        assert_eq!(
+            f.recovery
+                .check_full_edit_capacity(&project, &id, oversized.len(), oversized.len()),
+            Err(ProjectError::SaveUnsupported)
+        );
+        assert_eq!(
+            project.save_text(&id, "base", &oversized),
+            Err(ProjectError::FileTooLarge)
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            "base"
+        );
+        assert_eq!(
+            f.recovery
+                .recover(&project, &id, Some("base"))
+                .unwrap()
+                .unwrap()
+                .text,
+            "черновик"
+        );
+        f.recovery
+            .commit_draft(&project, &id, "base", "черновик")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("config.yml")).unwrap(),
+            "черновик"
+        );
+        assert_eq!(f.recovery.draft_lengths(&project, &id), Ok(None));
+
+        let mut f = EditingFixture::for_file("large.txt", &oversized);
+        assert!(f.state.model().editor.large_text.unwrap().page.is_some());
+        assert_eq!(
+            f.state
+                .dispatch(Action::PageLargeFile(f.file, LargePageAction::Full)),
+            Effect::Changed,
+        );
+        assert!(f.state.large_dialog_model().is_none());
+        let viewer = f.state.model().editor.large_text.unwrap();
+        assert!(matches!(
+            viewer.full_error,
+            Some(Key::LargeTextFullUnavailable)
+        ));
+        assert!(viewer.page.is_some());
+        assert_eq!(
+            fs::read_to_string(f.root.join("large.txt")).unwrap(),
+            oversized
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -3133,7 +3166,7 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), "replaced");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_shared_command_and_undo_preserve_exact_bom_crlf_on_disk() {
         use crate::presentation::{EditorInput as E, EditorOperation as Op};
@@ -3217,7 +3250,7 @@ mod tests {
         assert!(!f.state.edit_pending(&[f.file]));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_text_drop_and_single_undo_preserve_disk_bom_crlf() {
         use crate::presentation::EditorInput as E;
@@ -3269,7 +3302,7 @@ mod tests {
         assert!(!f.state.apply_editor_batch(input, now).changed);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_preserves_order_bom_crlf_and_late_record() {
         use crate::presentation::{EditorInput as E, EditorMove};
@@ -3376,7 +3409,7 @@ mod tests {
         assert!(!f.state.edit_pending(&[f.file]));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_blocks_invalid_input_and_preserves_external_changes() {
         use crate::presentation::EditorInput as E;
@@ -3435,7 +3468,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "внешняя правка\r\n");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_large_raw_input_is_rejected_before_normalization_or_history() {
         use crate::presentation::EditorInput as E;
@@ -3502,7 +3535,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_same_frame_tab_shortcut_cannot_edit_either_file() {
         use eframe::egui::{Event, Key, Modifiers};
@@ -3584,7 +3617,68 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn clicking_unchanged_caret_reclaims_focus_from_visible_terminal() {
+        use crate::presentation::PanelId;
+        use eframe::egui::{Event, Modifiers, PointerButton, pos2};
+
+        let mut f = EditingFixture::for_file("config.yml", "value: old\n");
+        let active = f.state.model().editor.document.unwrap();
+        assert_eq!(active.editor_buffer.unwrap().primary.head, 0);
+        assert!(active.editable);
+        f.state.dispatch(Action::ActivatePanel(PanelId::Terminal));
+        assert!(f.state.terminal_focus());
+
+        enum Frame {
+            Idle,
+            Type(&'static str),
+            AtCaret(Option<bool>),
+        }
+        use Frame::{AtCaret, Idle, Type};
+        let (state, output) = crate::ui::workbench_resolved_frames_for_test(
+            f.state,
+            [
+                Idle,
+                Type("not for the editor"),
+                AtCaret(None),
+                AtCaret(Some(true)),
+                AtCaret(Some(false)),
+                Idle,
+                Type("# "),
+            ],
+            |context, owner, frame| match frame {
+                Idle => vec![],
+                Type(text) => vec![Event::Text(text.into())],
+                AtCaret(pressed) => {
+                    let number = context
+                        .read_response(owner.unwrap().with(("preview-line-number", 0_usize)))
+                        .unwrap()
+                        .rect;
+                    // Начало первой текстовой строки, не поле номера и не
+                    // фон панели. Клик не должен менять координату каретки.
+                    let pos = pos2(number.right() + 3., number.center().y);
+                    vec![match pressed {
+                        Some(pressed) => Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                        None => Event::PointerMoved(pos),
+                    }]
+                }
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(state.terminal_visible());
+        assert!(state.model().editor.active);
+        let active = state.model().editor.document.unwrap();
+        assert_eq!(active.document.text.as_ref(), "# value: old\n");
+        assert_eq!(active.editor_buffer.unwrap().primary.head, 2);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_keyboard_edits_are_shaped_in_the_input_frame_once() {
         use eframe::egui::{Event, Key, Modifiers, Shape};
@@ -3622,7 +3716,7 @@ mod tests {
         assert!(state.next_save(std::time::Instant::now(), true).0.is_some());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_find_routes_same_frame_query_and_restores_selected_result() {
         use eframe::egui::{Event, Key, Modifiers};
@@ -3663,7 +3757,7 @@ mod tests {
         assert!(state.next_save(std::time::Instant::now(), true).0.is_some());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_find_replace_one_and_all_from_actual_toolbar() {
         use eframe::egui::{Event, Key, Modifiers, PointerButton};
@@ -3738,7 +3832,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_structural_keys_keep_displayed_origin_and_publish_primary() {
         use eframe::egui::{Event, Key, Modifiers, OutputCommand};
@@ -3781,7 +3875,7 @@ mod tests {
         assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_find_replace_autosaves_bom_crlf_and_undo_restores_exact_disk_bytes() {
         use crate::presentation::EditorInput as E;
@@ -3832,7 +3926,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), original);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn indent_guides_survive_edit_and_exact_analysis_without_stale_semantics() {
         use crate::presentation::EditorInput as E;
@@ -3935,7 +4029,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn editor_reopen_rejects_late_save_result_from_old_generation() {
         use crate::presentation::EditorInput as E;
@@ -3967,7 +4061,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn autosave_draft_precedes_overwrite_and_stale_ack_does_not_clear_newer_edit() {
         let mut f = EditingFixture::new();
@@ -4019,7 +4113,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn autosave_recovers_unlisted_drafts_and_conflict_is_copyable_not_written() {
         use crate::workspace::EditStatus;
@@ -4053,7 +4147,7 @@ mod tests {
         assert!(!target.exists());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn bounded_mixed_recovery_uses_raw_journal_not_an_editable_encoding() {
         let name = "mixed.custom";
@@ -4110,7 +4204,7 @@ mod tests {
             names
         };
         let mut expected = files.to_vec();
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             expected.push(".msstudio");
             assert_eq!(
                 names(&root.join(".msstudio")),
@@ -4238,7 +4332,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
         let initial = "name = \"Игрок🚀\"\ncount = 1\n";
@@ -4310,7 +4404,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn properties_analysis_is_revision_bound_and_never_rewrites_java_values() {
         let initial = "name=Привет🚀\nname=\\q\n";
@@ -4377,7 +4471,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn json_analysis_is_revision_bound_and_autosave_preserves_raw_text() {
         let initial = "\u{feff}{\r\n  \"motd\": \"Привет🚀\", \"enabled\": true\r\n}\r\n";
@@ -4450,7 +4544,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn colors_survive_rapid_unicode_edits_while_save_worker_is_withheld() {
         use msstudio::yaml::YamlHighlightKind;
@@ -4520,7 +4614,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), latest);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn hocon_analysis_is_local_revision_bound_and_preserves_autosave() {
         let initial = "\u{feff}motd = \"Привет🚀\"\r\nvalue = ${?UNDEFINED}\r\ninclude file(\"missing-fixture.conf\")\r\n";
@@ -4756,7 +4850,7 @@ mod tests {
         assert!(state.project_status().is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn lazy_cache_never_evicts_dirty_or_conflicting_recovery_document() {
         let sandbox = Sandbox::new();
@@ -5460,7 +5554,7 @@ mod tests {
         assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), jpeg);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn image_classification_keeps_pending_text_recovery_conflict() {
         let sandbox = Sandbox::new();
@@ -5634,7 +5728,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn stale_save_read_external_and_session_are_not_redirected_after_relink() {
         use crate::presentation::ExternalOpenTarget;
@@ -5984,7 +6078,7 @@ mod tests {
         assert_eq!(fs::read_to_string(moved).unwrap(), "draft edit");
         assert_eq!(repo.open(&project.id()).unwrap(), project);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn internal_move_dispatch_cancel_commit_preserves_tab_order_and_other_root() {
         use crate::{
@@ -6062,7 +6156,13 @@ mod tests {
         complete(&mut state, &repo, effect);
         let dialog = state.move_dialog_model().unwrap();
         assert_eq!(dialog.source, "same.txt");
-        assert_eq!(dialog.destination, "dest/same.txt");
+        assert_eq!(
+            dialog.destination,
+            std::path::Path::new("dest")
+                .join("same.txt")
+                .to_str()
+                .unwrap()
+        );
         assert_eq!(state.dispatch(dialog.cancel), Effect::Changed);
         assert!(game.join("same.txt").exists() && !game.join("dest/same.txt").exists());
 
@@ -6114,7 +6214,7 @@ mod tests {
                 moved,
                 crate::presentation::FilePathKind::Absolute
             )),
-            Effect::Clipboard(game.join("dest/same.txt").to_str().unwrap().into())
+            Effect::Clipboard(game.join("dest").join("same.txt").to_str().unwrap().into())
         );
         let load = state.request_active_deferred();
         complete(&mut state, &repo, load);
@@ -6122,7 +6222,7 @@ mod tests {
         assert_eq!(repo.open(&project.id()).unwrap(), project);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn moved_root_during_confirmation_uses_existing_repair_state() {
         use crate::{localization::Key, presentation::TreeMoveIntent};
@@ -6176,7 +6276,7 @@ mod tests {
         );
         assert!(!relocated.join("dest/x.txt").exists());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         use crate::{

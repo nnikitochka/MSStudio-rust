@@ -8,8 +8,12 @@ use super::{
 use crate::project_files::safe_open::valid_relative_path;
 
 #[cfg(target_os = "linux")]
-pub(super) mod linux;
-#[cfg(not(target_os = "linux"))]
+#[path = "naming/linux.rs"]
+pub(super) mod platform;
+#[cfg(windows)]
+#[path = "naming/windows.rs"]
+pub(super) mod platform;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug, Eq, PartialEq)]
 struct NameProof;
 
@@ -69,9 +73,9 @@ pub struct NameInput {
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedName {
     request: NameRequest,
-    #[cfg(target_os = "linux")]
-    proof: linux::NameProof,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", windows))]
+    proof: platform::NameProof,
+    #[cfg(not(any(target_os = "linux", windows)))]
     proof: NameProof,
 }
 impl PreparedName {
@@ -120,6 +124,10 @@ impl From<MoveFailure> for NameFailure {
 
 /// Один точный UTF-8 компонент. Не обрезаем и не подставляем расширение.
 pub fn valid_entry_name(name: &str) -> bool {
+    #[cfg(windows)]
+    if !crate::project_files::safe_open::windows::valid_name(std::ffi::OsStr::new(name)) {
+        return false;
+    }
     !name.trim().is_empty()
         && name.len() <= 255
         && !matches!(name, "." | "..")
@@ -140,16 +148,16 @@ impl<'a> NameEditing<'a> {
     }
 
     pub fn prepare(&self, request: NameRequest) -> Result<PreparedName, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.projects
                 .with_project(&request.expected.id(), |project| {
                     let root = validate(project, &request)?;
-                    let proof = linux::NameProof::prepare(root, &request.intent)?;
+                    let proof = platform::NameProof::prepare(root, &request.intent)?;
                     Ok(PreparedName { request, proof })
                 })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (&self.projects, &self.recovery, request);
             Err(ProjectError::NameUnavailable)
@@ -161,7 +169,7 @@ impl<'a> NameEditing<'a> {
         prepared: &PreparedName,
         input: NameInput,
     ) -> Result<NamedEntry, NameFailure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let request = &prepared.request;
             if !valid_entry_name(&input.name) {
@@ -211,7 +219,7 @@ impl<'a> NameEditing<'a> {
                 .with_catalog_project_exclusive(&request.expected.id(), |project, all| {
                     let root = validate(project, request)?;
                     prepared.proof.check(root, &request.intent)?;
-                    let guard = linux::NameGuard::new(
+                    let guard = platform::NameGuard::new(
                         root,
                         &prepared.proof,
                         &request.intent,
@@ -237,7 +245,7 @@ impl<'a> NameEditing<'a> {
                     }
                     let aliases =
                         guard.aliases(project, request, &dest, &input.alias_candidates)?;
-                    let stamp = linux::execute(
+                    let stamp = platform::execute(
                         root,
                         &prepared.proof,
                         &request.intent,
@@ -262,7 +270,7 @@ impl<'a> NameEditing<'a> {
                     })
                 })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (prepared, input);
             Err(ProjectError::NameUnavailable.into())
@@ -270,7 +278,7 @@ impl<'a> NameEditing<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn validate<'a>(project: &'a Project, request: &NameRequest) -> Result<&'a Path, ProjectError> {
     project.check_catalog_snapshot(&request.expected)?;
     project.check_binding(&request.binding)?;
@@ -286,14 +294,14 @@ fn validate<'a>(project: &'a Project, request: &NameRequest) -> Result<&'a Path,
         || root
             .join(parent)
             .components()
-            .any(|c| c.as_os_str() == super::BUILD_CACHE_DIR)
+            .any(|c| super::is_build_cache_name(c.as_os_str()))
         || request.intent.source().is_some_and(|source| {
             source.root_id() != request.binding.id()
                 || !valid_relative_path(source.relative_path())
                 || source
                     .relative_path()
                     .components()
-                    .any(|c| c.as_os_str() == super::BUILD_CACHE_DIR)
+                    .any(|c| super::is_build_cache_name(c.as_os_str()))
         })
     {
         return Err(ProjectError::NameInvalid);

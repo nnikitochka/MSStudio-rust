@@ -40,10 +40,25 @@ fn font_definitions() -> egui::FontDefinitions {
             include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf").as_slice(),
         ),
     ] {
-        fonts.font_data.insert(
-            name.to_owned(),
-            std::sync::Arc::new(egui::FontData::from_static(bytes)),
-        );
+        let data = egui::FontData::from_static(bytes);
+        #[cfg(windows)]
+        let data = data.tweak(egui::epaint::text::FontTweak {
+            // При 13 px инструкции Inter опускают верх «т» на пиксель
+            // относительно «н» и «п». У Mono сохраняем привязку к сетке.
+            hinting: Some(!name.starts_with("inter-reference")),
+            hinting_target: egui::epaint::text::HintingTarget::Smooth(
+                egui::epaint::text::SmoothHinting {
+                    preserve_linear_metrics: false,
+                    symmetric_rendering: false,
+                    ..Default::default()
+                },
+            ),
+            subpixel_binning: Some(false),
+            ..Default::default()
+        });
+        fonts
+            .font_data
+            .insert(name.to_owned(), std::sync::Arc::new(data));
         fonts
             .families
             .entry(family)
@@ -53,11 +68,11 @@ fn font_definitions() -> egui::FontDefinitions {
     fonts
 }
 
-fn font_definitions_for(
+fn prioritize_appearance_fonts(
+    definitions: &mut egui::FontDefinitions,
     appearance: msstudio::appearance::AppearanceSettings,
-) -> egui::FontDefinitions {
+) {
     use msstudio::appearance::{InterfaceFont, MonoFont};
-    let mut fonts = font_definitions();
     let primary = match appearance.interface_font {
         InterfaceFont::Inter => "inter-reference",
         InterfaceFont::UbuntuLight => "Ubuntu-Light",
@@ -70,14 +85,13 @@ fn font_definitions_for(
         (egui::FontFamily::Proportional, primary),
         (egui::FontFamily::Monospace, mono),
     ] {
-        if let Some(fonts) = fonts.families.get_mut(&family)
+        if let Some(fonts) = definitions.families.get_mut(&family)
             && let Some(index) = fonts.iter().position(|font| font == name)
         {
             let selected = fonts.remove(index);
             fonts.insert(0, selected);
         }
     }
-    fonts
 }
 
 pub(super) fn apply_appearance(
@@ -91,7 +105,12 @@ pub(super) fn apply_appearance(
     if appearance.interface_font != previous.interface_font
         || appearance.mono_font != previous.mono_font
     {
-        context.set_fonts(font_definitions_for(appearance));
+        // Клонируем только ссылки на данные шрифтов и списки семейств.
+        // Дополнительные семейства, уже установленные UI (например, терминалом),
+        // сохраняются при изменении приоритета основных шрифтов.
+        let mut definitions = context.fonts(|fonts| fonts.definitions().clone());
+        prioritize_appearance_fonts(&mut definitions, appearance);
+        context.set_fonts(definitions);
         super::project::clear_font_widths(context);
         super::editor::clear_font_layout(context);
         super::logs::selection::clear(context);
@@ -132,6 +151,13 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
         widget.bg_stroke.color = color(palette.outline);
         widget.fg_stroke.color = color(palette.icon);
         widget.corner_radius = metrics::CONTROL_RADIUS.into();
+    }
+    #[cfg(windows)]
+    {
+        // На тёмном фоне стандартная кривая egui усиливает полупрозрачные
+        // края штрихов (50% покрытия превращается в 75% непрозрачности).
+        visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.8);
     }
     context.set_visuals(visuals);
     context.global_style_mut(|style| {
@@ -340,13 +366,14 @@ pub(super) fn control_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn editor_operators_keep_individual_glyphs() {
         let context = egui::Context::default();
         context.set_fonts(font_definitions());
         context
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.ctx().fonts_mut(|fonts| {
                     // Шаг моноширинного шрифта составляет 0,6 em. При 20 px
                     // все глифы имеют одинаковую дробную фазу растеризации.
@@ -370,6 +397,41 @@ mod tests {
             .drop_without_applying_deltas();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inter_lowercase_stems_align_at_native_dpi() {
+        let context = egui::Context::default();
+        configure_theme(&context, &crate::theme::ISLAND_DARK);
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                ui.ctx().fonts_mut(|fonts| {
+                    let row = fonts.layout_no_wrap(
+                        "тнпш".into(),
+                        FontId::proportional(13.),
+                        Color32::WHITE,
+                    );
+                    let atlas = fonts.image();
+                    for glyph in &row.rows[0].glyphs {
+                        let uv = glyph.uv_rect;
+                        let mut ink = (uv.min[1]..uv.max[1]).filter(|&y| {
+                            (uv.min[0]..uv.max[0])
+                                .any(|x| atlas[(x as usize, y as usize)].a() >= 128)
+                        });
+                        let top = ink.next().unwrap();
+                        let bottom = ink.next_back().unwrap();
+                        let baseline = uv.min[1] as i32 - uv.offset.y as i32;
+                        assert_eq!(
+                            (top as i32 - baseline, bottom as i32 - baseline),
+                            (-7, -1),
+                            "{}",
+                            glyph.chr
+                        );
+                    }
+                });
+            })
+            .drop_without_applying_deltas();
+    }
+
     #[test]
     fn appearance_font_choices_change_primary_family_without_losing_fallbacks() {
         use msstudio::appearance::{AppearanceSettings, InterfaceFont, MonoFont};
@@ -378,7 +440,8 @@ mod tests {
             mono_font: MonoFont::Hack,
             ..Default::default()
         };
-        let fonts = font_definitions_for(settings);
+        let mut fonts = font_definitions();
+        prioritize_appearance_fonts(&mut fonts, settings);
         assert_eq!(
             fonts.families[&egui::FontFamily::Proportional][0],
             "Ubuntu-Light"
@@ -394,6 +457,80 @@ mod tests {
     }
 
     #[test]
+    fn applying_appearance_preserves_registered_terminal_family() {
+        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+        use msstudio::appearance::{AppearanceSettings, InterfaceFont, MonoFont};
+        use std::sync::Arc;
+
+        let context = egui::Context::default();
+        configure_theme(&context, &crate::theme::ISLAND_DARK);
+        let family = egui::FontFamily::Name("synthetic-terminal-family".into());
+        let name = "synthetic-terminal-font";
+        let font = egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMonoNL-Regular.ttf"
+        ));
+        context.add_font(FontInsert::new(
+            name,
+            font,
+            vec![InsertFontFamily {
+                family: family.clone(),
+                priority: FontPriority::Highest,
+            }],
+        ));
+        let mut original = None;
+        let apply = |ui: &mut Ui, appearance| {
+            // Смена после раскладки текста применяется в следующем кадре,
+            // как и нажатие «Применить» в открытом окне настроек.
+            ui.label("Настройки");
+            apply_appearance(ui.ctx(), appearance);
+        };
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                original = Some(ui.ctx().fonts(|fonts| {
+                    let definitions = fonts.definitions();
+                    assert_eq!(definitions.families[&family], [name]);
+                    definitions.font_data[name].clone()
+                }));
+                apply(
+                    ui,
+                    AppearanceSettings {
+                        interface_font: InterfaceFont::UbuntuLight,
+                        mono_font: MonoFont::Hack,
+                        ..Default::default()
+                    },
+                );
+            })
+            .drop_without_applying_deltas();
+        let original = original.unwrap();
+        let check = |ui: &Ui, proportional: &str, monospace: &str| {
+            ui.ctx().fonts(|fonts| {
+                let definitions = fonts.definitions();
+                assert_eq!(definitions.families[&family], [name]);
+                assert!(Arc::ptr_eq(&original, &definitions.font_data[name]));
+                assert_eq!(
+                    definitions.families[&egui::FontFamily::Proportional][0],
+                    proportional
+                );
+                assert_eq!(
+                    definitions.families[&egui::FontFamily::Monospace][0],
+                    monospace
+                );
+            });
+        };
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                check(ui, "Ubuntu-Light", "Hack");
+                apply(ui, AppearanceSettings::default());
+            })
+            .drop_without_applying_deltas();
+        context
+            .run_headless_ui(egui::RawInput::default(), |ui| {
+                check(ui, "inter-reference", "jetbrains-mono-reference");
+            })
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn reference_fonts_are_primary_and_support_russian() {
         let definitions = font_definitions();
         assert_eq!(
@@ -404,10 +541,22 @@ mod tests {
             definitions.families[&egui::FontFamily::Monospace][0],
             "jetbrains-mono-reference"
         );
+        #[cfg(windows)]
+        for name in [
+            "inter-reference",
+            "inter-reference-bold",
+            "jetbrains-mono-reference",
+            crate::ui::editor::BOLD_BRACE_FONT,
+        ] {
+            let tweak = &definitions.font_data[name].tweak;
+            assert_eq!(tweak.subpixel_binning, Some(false));
+            assert!(matches!(tweak.hinting_target,
+                egui::epaint::text::HintingTarget::Smooth(hint) if !hint.preserve_linear_metrics));
+        }
         let context = egui::Context::default();
         context.set_fonts(definitions);
         context
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_headless_ui(egui::RawInput::default(), |ui| {
                 let alphabet =
                     "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
                 assert!(

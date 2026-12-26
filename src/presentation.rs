@@ -35,6 +35,7 @@ use msstudio::{
 };
 pub(crate) use panels::*;
 pub(crate) use plugins::{PluginRow, PluginsModel};
+pub(crate) use projects::display_native_path;
 pub(crate) use projects::{
     ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab,
 };

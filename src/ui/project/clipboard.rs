@@ -332,6 +332,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     fn v_release(modifiers: Modifiers) -> Event {
         Event::Key {
             key: Key::V,
@@ -357,7 +358,7 @@ mod tests {
             key(Key::Delete, Modifiers::NONE),
             key(Key::F6, Modifiers::SHIFT),
         ];
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: events.clone(),
@@ -383,7 +384,7 @@ mod tests {
                 modifiers: Modifiers::NONE,
             },
         );
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events,
@@ -446,7 +447,7 @@ mod tests {
     fn ambiguous_click_and_text_paste_in_one_frame_never_mutate_old_tree_target() {
         use eframe::egui::{PointerButton, RawInput, pos2};
         let ctx = Context::default();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![
@@ -473,7 +474,7 @@ mod tests {
         out.drop_without_applying_deltas();
         // Stale followup V release cannot paste into old tree even if focus
         // stayed there; editor retains real Paste when tree focus is false.
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![v_release(Modifiers::CTRL)],
@@ -484,7 +485,7 @@ mod tests {
             },
         );
         out.drop_without_applying_deltas();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![Event::Copy, Event::Paste("still text".into())],
@@ -510,7 +511,7 @@ mod tests {
     fn editor_paste_release_after_focus_transfer_is_not_a_file_paste() {
         use eframe::egui::RawInput;
         let ctx = Context::default();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![
@@ -529,7 +530,7 @@ mod tests {
             },
         );
         out.drop_without_applying_deltas();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![v_release(Modifiers::CTRL)],
@@ -540,7 +541,7 @@ mod tests {
             },
         );
         out.drop_without_applying_deltas();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![
@@ -575,7 +576,7 @@ mod tests {
             (false, false, false)
         );
         let ctx = Context::default();
-        let out = ctx.run_ui(egui_input(vec![z(false)]), |ui| {
+        let out = ctx.run_headless_ui(egui_input(vec![z(false)]), |ui| {
             assert_eq!(take(ui.ctx(), false), (false, false, false));
             assert!(ui.ctx().input(|i| {
                 i.events
@@ -584,7 +585,7 @@ mod tests {
             }));
         });
         out.drop_without_applying_deltas();
-        let out = ctx.run_ui(
+        let out = ctx.run_headless_ui(
             egui_input(vec![
                 Event::PointerButton {
                     pos: eframe::egui::pos2(200., 120.),

@@ -192,6 +192,7 @@ impl Primary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{RawInput, Rect, pos2};
 
     fn event(repeat: bool) -> Event {
@@ -237,7 +238,7 @@ mod tests {
         let id = Id::unique("primary-test-modal");
         let mut clicks = 0;
         let mut run = |stage: Id, enabled: bool, events: Vec<Event>| {
-            let _ = ctx.run_ui(
+            let _ = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_max(pos2(0., 0.), pos2(800., 600.))),
                     focused: true,
@@ -287,7 +288,7 @@ mod tests {
             } else {
                 vec![]
             };
-            let _ = ctx.run_ui(
+            let _ = ctx.run_headless_ui(
                 RawInput {
                     focused: true,
                     events,
@@ -314,7 +315,7 @@ mod tests {
         assert_eq!(clicks, 0);
         assert_eq!(text, "\n");
         let popup = Id::unique("primary-test-popup");
-        let _ = ctx.run_ui(
+        let _ = ctx.run_headless_ui(
             RawInput {
                 focused: true,
                 events: vec![event(false), release()],

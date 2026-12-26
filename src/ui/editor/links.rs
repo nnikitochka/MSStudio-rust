@@ -257,6 +257,7 @@ pub(super) fn open(context: &Context, source: &str, range: &Range<usize>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{FontId, RawInput, TextFormat, vec2};
 
     #[test]
@@ -301,7 +302,7 @@ mod tests {
         let spans = std::slice::from_ref(&span);
         let context = Context::default();
         context
-            .run_ui(RawInput::default(), |ui| {
+            .run_headless_ui(RawInput::default(), |ui| {
                 let origin = pos2(20., 10.);
                 let clip = Rect::from_min_size(origin, vec2(600., 100.));
                 let fragment_start = source.find("пример").unwrap();
@@ -345,7 +346,7 @@ mod tests {
     fn open_url_output_contains_only_a_valid_explicit_link() {
         let context = Context::default();
         let address = "https://example.test/путь?q=1#fragment";
-        let output = context.run_ui(RawInput::default(), |ui| {
+        let output = context.run_headless_ui(RawInput::default(), |ui| {
             assert!(open(ui.ctx(), address, &(0..address.len())));
             let unsafe_url = "file:///tmp/test";
             assert!(!open(ui.ctx(), unsafe_url, &(0..unsafe_url.len())));

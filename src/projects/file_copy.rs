@@ -8,10 +8,14 @@ use super::{
 };
 
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
+#[path = "file_copy/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "file_copy/windows.rs"]
+mod platform;
+#[cfg(any(target_os = "linux", windows))]
 use super::file_entry::FileStamp;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug, PartialEq, Eq)]
 struct FileStamp;
 
@@ -59,14 +63,14 @@ impl<'a> FileCopy<'a> {
         Self { projects, recovery }
     }
     pub fn prepare(&self, request: CopyRequest) -> Result<PreparedCopy, ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.projects
                 .with_project(&request.expected.id(), |project| {
-                    linux::prepare(self.recovery, project, request)
+                    platform::prepare(self.recovery, project, request)
                 })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (&self.projects, &self.recovery, request);
             Err(ProjectError::CopyUnavailable)
@@ -84,11 +88,11 @@ impl<'a> FileCopy<'a> {
         source: &PreparedCopy,
         request: &PasteRequest,
     ) -> Result<(CopiedFile, super::UndoReceipt), ProjectError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.projects
                 .with_project_exclusive(&source.project(), |project| {
-                    let (copied, stamp) = linux::paste(self.recovery, project, source, request)?;
+                    let (copied, stamp) = platform::paste(self.recovery, project, source, request)?;
                     let receipt = super::UndoReceipt::copied(
                         request.expected.clone(),
                         request.binding.clone(),
@@ -99,7 +103,7 @@ impl<'a> FileCopy<'a> {
                     Ok((copied, receipt))
                 })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (source, request);
             Err(ProjectError::CopyUnavailable)

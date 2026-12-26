@@ -33,6 +33,7 @@ pub(crate) use materials::{
 };
 pub(crate) use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
+pub(crate) use path_display::display_native_path;
 mod path_picker;
 pub(crate) use path_picker::TreePathPicker;
 mod run_settings;
@@ -60,14 +61,14 @@ pub(crate) struct ExternalOpenRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExternalOpenOutcome {
-    Opened,
-    #[cfg(target_os = "linux")]
-    OpenedParent,
+    RequestDispatched,
+    RevealRequested,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExternalOpenError {
     FileUnavailable,
+    PathUnsupported,
     HandlerUnavailable,
     HandlerFailed,
 }
@@ -640,7 +641,7 @@ impl Presentation {
                 Some(absolute.as_os_str())
             }
         };
-        let Some(path) = path.and_then(std::ffi::OsStr::to_str) else {
+        let Some(path) = path.and_then(path_display::path_text) else {
             self.projects.notice = Some(Key::ProjectPathNotUnicode);
             return Effect::Changed;
         };
@@ -689,10 +690,10 @@ impl Presentation {
             return;
         }
         let notice = match result {
-            Ok(ExternalOpenOutcome::Opened) => return,
-            #[cfg(target_os = "linux")]
-            Ok(ExternalOpenOutcome::OpenedParent) => Key::ProjectExternalOpenedParent,
+            Ok(ExternalOpenOutcome::RequestDispatched) => return,
+            Ok(ExternalOpenOutcome::RevealRequested) => Key::ProjectExternalRevealRequested,
             Err(ExternalOpenError::FileUnavailable) => Key::ProjectExternalFileUnavailable,
+            Err(ExternalOpenError::PathUnsupported) => Key::ProjectExternalPathUnsupported,
             Err(ExternalOpenError::HandlerUnavailable) => Key::ProjectExternalHandlerUnavailable,
             Err(ExternalOpenError::HandlerFailed) => Key::ProjectExternalHandlerFailed,
         };
@@ -765,7 +766,9 @@ impl Presentation {
         self.projects.add_root_only = false;
         self.projects.root_dialog = Some(RootDialog { root, remove });
         self.projects.notice = blocked.then_some(Key::ProjectRootHasDrafts);
-        self.projects.root_path = path.to_string_lossy().into_owned();
+        self.projects.root_path = path_display::path_text(path.as_os_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         self.projects.picked_path = Some(path);
         Effect::Changed
     }
@@ -1454,7 +1457,9 @@ impl Presentation {
                 }
             }
             ProjectCompletion::Picked(Ok(Some(path))) => {
-                session.root_path = path.to_string_lossy().into_owned();
+                session.root_path = path_display::path_text(path.as_os_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
                 session.picked_path = Some(path);
             }
             ProjectCompletion::Picked(Ok(None)) => {}
@@ -1687,6 +1692,7 @@ fn error_key(error: ProjectError) -> Key {
         ProjectError::NameUnverifiable => Key::ProjectNameUnverifiable,
         ProjectError::NameUnavailable => Key::ProjectNameUnavailable,
         ProjectError::CopyInvalid => Key::ProjectCopyInvalid,
+        ProjectError::CopySourceUnsupported => Key::ProjectCopySourceUnsupported,
         ProjectError::CopyChanged => Key::ProjectCopyChanged,
         ProjectError::CopyExists => Key::ProjectCopyExists,
         ProjectError::CopyHasDraft => Key::ProjectCopyHasDraft,

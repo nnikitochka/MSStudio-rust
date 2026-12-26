@@ -183,6 +183,7 @@ impl<'a> BracePaint<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         localization::Localization, presentation::EditorDocument, theme::ISLAND_DARK, ui::Studio,
         workspace::FileId,
@@ -243,7 +244,7 @@ mod tests {
             .get_mut(&ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(scale);
-        ctx.run_ui(raw, |ui| {
+        ctx.run_headless_ui(raw, |ui| {
             let mut actions = Vec::new();
             if preview {
                 let raw = EditorDocument {
