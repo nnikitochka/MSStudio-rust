@@ -190,13 +190,14 @@ impl State {
                     self.choose(doc, Row::Tag(parent));
                 }
             }
-            egui::Key::ArrowRight if matches!(row, Row::Tag(_)) => {
-                if doc.node(id).is_some_and(|node| node.child_count > 0) {
-                    if !self.expanded.contains(&id) {
-                        self.toggle(doc, id);
-                    } else if let Some(next) = next_selectable(&self.rows, index, 1) {
-                        self.choose(doc, next);
-                    }
+            egui::Key::ArrowRight
+                if matches!(row, Row::Tag(_))
+                    && doc.node(id).is_some_and(|node| node.child_count > 0) =>
+            {
+                if !self.expanded.contains(&id) {
+                    self.toggle(doc, id);
+                } else if let Some(next) = next_selectable(&self.rows, index, 1) {
+                    self.choose(doc, next);
                 }
             }
             _ => {}
