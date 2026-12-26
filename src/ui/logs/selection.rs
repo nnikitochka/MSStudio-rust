@@ -669,8 +669,34 @@ pub(in crate::ui) fn show(
             });
         }
     }
-    let owns =
-        enabled && (page.editor_active || started) && ctx.memory(|m| m.has_focus(page.widget));
+    // Egui снимает фокус отдельного owner по завершённому клику на
+    // перекрывающем его Label (SurrenderFocusOn::Clicks). На отдельных
+    // кадрах press/release восстанавливаем только доказанную свою цель.
+    let completed_click = enabled
+        && ctx.current_pass_index() == 0
+        && released
+        && !other_button
+        && !gone
+        && !escape
+        && response.clicked_by(egui::PointerButton::Primary)
+        && ctx.memory(|m| {
+            m.focused()
+                .is_none_or(|id| id == page.widget || id == response.id)
+        })
+        && state.drag.as_ref().is_some_and(|drag| {
+            !drag.moved && drag.clip == clip && drag.galley.ptr_eq(&Arc::downgrade(&galley))
+        })
+        && pointer
+            .is_some_and(|p| clip.contains(p) && response.rect.contains(p) && !is_scrollbar(p));
+    if completed_click && !started {
+        ctx.memory_mut(|mem| mem.request_focus(page.widget));
+        if !page.editor_active {
+            actions.push(Action::FocusEditor);
+        }
+    }
+    let owns = enabled
+        && (page.editor_active || started || completed_click)
+        && ctx.memory(|m| m.has_focus(page.widget));
     if escape {
         state.clear();
     } else if !owns || gone || other_button {
@@ -769,6 +795,167 @@ pub(in crate::ui) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_click_and_double_click_keep_read_only_clipboard_owner() {
+        use egui::{Context, Modifiers, OutputCommand, PointerButton, RawInput, Sense, TextEdit};
+        use std::cell::{Cell, RefCell};
+
+        let ctx = Context::default();
+        let owner = Id::unique("read-only-click-owner");
+        let field = owner.with("find-query");
+        let text: Arc<str> = Arc::from("FIRST βγ пример\nSECOND Unicode Ω\n");
+        let pos = Cell::new(Pos2::ZERO);
+        let cache: RefCell<Option<Arc<Galley>>> = RefCell::new(None);
+        let query = RefCell::new(String::from("Find query"));
+        let generation = Cell::new(1);
+        let competing_focus = Cell::new(false);
+        let run = |time, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 300.))),
+                    events,
+                    time: Some(time),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Та же раздельная регистрация Find-owner и кликабельного Label,
+                    // что в continuous_text; отдельное поле не принадлежит тексту.
+                    ui.interact(ui.max_rect(), owner, Sense::focusable_noninteractive());
+                    ui.add(TextEdit::singleline(&mut *query.borrow_mut()).id(field));
+                    if competing_focus.get() {
+                        // Find вправе получить фокус в том же кадре отпускания.
+                        ui.memory_mut(|m| m.request_focus(field));
+                    }
+                    let galley = cache
+                        .borrow_mut()
+                        .get_or_insert_with(|| {
+                            ui.fonts_mut(|fonts| {
+                                fonts.layout_no_wrap(
+                                    text.to_string(),
+                                    FontId::monospace(14.),
+                                    Color32::WHITE,
+                                )
+                            })
+                        })
+                        .clone();
+                    pos.set(
+                        ui.available_rect_before_wrap().min
+                            + galley.pos_from_cursor(CCursor::new(2)).center().to_vec2(),
+                    );
+                    let page = ReadOnlyPage {
+                        widget: owner,
+                        offset: 0,
+                        visible: &text,
+                        end: text.len() as u64,
+                        map: None,
+                        projected: true,
+                        editor_active: true,
+                        busy: false,
+                        generation: Some(generation.get()),
+                    };
+                    let viewport = ui.available_rect_before_wrap();
+                    show(
+                        ui,
+                        viewport,
+                        Margin::ZERO,
+                        &page,
+                        galley,
+                        false,
+                        &mut Vec::new(),
+                    );
+                },
+            )
+        };
+        let copy = |output: &egui::FullOutput| {
+            output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::CTRL,
+        };
+        let click = |time: f64| {
+            let p = pos.get();
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(time, vec![Event::PointerMoved(p), button(true)]).drop_without_applying_deltas();
+            run(time + 0.04, vec![button(false)]).drop_without_applying_deltas();
+        };
+        let range = || {
+            ctx.data(|d| {
+                d.get_temp::<Selection>(state_id())
+                    .unwrap()
+                    .cursor
+                    .char_range()
+            })
+        };
+        run(0., vec![]).drop_without_applying_deltas();
+        click(0.1);
+        assert!(ctx.memory(|m| m.has_focus(owner)));
+        let output = run(0.2, vec![Event::Copy]);
+        assert!(
+            copy(&output).is_empty(),
+            "пустой диапазон не меняет clipboard"
+        );
+        output.drop_without_applying_deltas();
+        run(0.3, vec![key(egui::Key::A)]).drop_without_applying_deltas();
+        let selected = range().unwrap();
+        let output = run(0.4, vec![Event::Copy]);
+        assert_eq!(copy(&output), [text.to_string()]);
+        assert_eq!(range(), Some(selected));
+        output.drop_without_applying_deltas();
+        // После двух обычных release egui выбирает слово и оставляет owner.
+        click(1.0);
+        click(1.15);
+        assert!(ctx.memory(|m| m.has_focus(owner)));
+        let selected = range().unwrap();
+        assert_eq!(selected.slice_str(text.as_ref()), "FIRST");
+        let output = run(1.4, vec![key(egui::Key::C)]);
+        assert_eq!(copy(&output), ["FIRST"]);
+        assert_eq!(range(), Some(selected));
+        output.drop_without_applying_deltas();
+        // Find получает законный фокус именно в кадре отпускания предыдущего
+        // клика по тексту. Восстановление owner не перехватывает его.
+        let p = pos.get();
+        let button = |pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(2.0, vec![Event::PointerMoved(p), button(true)]).drop_without_applying_deltas();
+        competing_focus.set(true);
+        run(2.04, vec![button(false)]).drop_without_applying_deltas();
+        assert!(ctx.memory(|m| m.has_focus(field)));
+        competing_focus.set(false);
+        // Find сам копирует своё поле; старый viewer не захватывает ввод.
+        run(2.1, vec![key(egui::Key::A)]).drop_without_applying_deltas();
+        let output = run(2.2, vec![Event::Copy]);
+        assert_eq!(copy(&output), ["Find query"]);
+        output.drop_without_applying_deltas();
+        // Тот же widget с новой ревизией потока не наследует выделение.
+        generation.set(2);
+        ctx.memory_mut(|m| m.request_focus(owner));
+        let output = run(2.3, vec![Event::Copy]);
+        assert!(copy(&output).is_empty());
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn visual_steps_preserve_unicode_anchor_and_clamp_page() {
