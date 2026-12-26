@@ -208,6 +208,7 @@ mod tests {
                     None,
                     EditorDocument {
                         folding: None,
+                        nbt_edit: None,
                         epoch: 1,
                         id: FileId::Live(1),
                         generation: 1,

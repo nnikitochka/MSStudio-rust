@@ -34,6 +34,8 @@ mod indent_guides;
 pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
+mod nbt;
+mod nbt_edit;
 mod selection;
 pub(super) mod surface;
 mod syntax;
@@ -59,6 +61,18 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
         find::retain_log_viewer(ui.ctx(), model.log.as_ref().map(|log| log.id));
+        let nbt_model = model
+            .nbt
+            .as_ref()
+            .filter(|_| model.log.as_ref().is_none_or(|log| !log.active));
+        nbt::retain(ui.ctx(), nbt_model);
+        nbt_edit::retain(
+            ui.ctx(),
+            model
+                .document
+                .as_ref()
+                .filter(|_| model.log.as_ref().is_none_or(|log| !log.active)),
+        );
         find::retain_large_viewer(
             ui.ctx(),
             model
@@ -122,11 +136,24 @@ impl Studio {
             .as_ref()
             .filter(|d| d.document.is_markdown() && d.editor_buffer.is_some())
             .map(|d| surface::widget_id(d.epoch, d.id, d.generation));
+        let nbt_save = model.document.as_ref().and_then(|document| {
+            let edit = document.nbt_edit.as_ref()?;
+            (model.log.as_ref().is_none_or(|log| !log.active)
+                && (edit.saving
+                    || edit.notice.is_some()
+                    || model
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == document.id && tab.dirty)))
+            .then_some((document, edit))
+        });
         let mut mode_changed = false;
         let control_width = if markdown_owner.is_some() {
             220_f32.min(tab_header.width() * 0.5)
         } else if model.full_mode.is_some() {
             170_f32.min(tab_header.width() * 0.5)
+        } else if nbt_save.is_some() {
+            138_f32.min(tab_header.width() * 0.5)
         } else {
             0.
         };
@@ -237,6 +264,49 @@ impl Studio {
                 mode_changed = true;
             }
         }
+        if let Some((document, edit)) = nbt_save {
+            use crate::localization::Key;
+            let controls = tab_header.with_min_x(tab_area.right() + 2.);
+            let mut child = section(
+                ui,
+                "nbt-save",
+                controls,
+                Layout::right_to_left(Align::Center),
+            );
+            let status = edit.notice.or(if edit.saving {
+                Some(Key::NbtSaving)
+            } else if edit.analysis.is_none() {
+                Some(Key::NbtAnalysisPending)
+            } else {
+                None
+            });
+            let tooltip = if let Some(status) = status {
+                format!(
+                    "{}\n{}",
+                    self.localization.text(status),
+                    self.localization.text(Key::NbtEditExplicit)
+                )
+            } else {
+                self.localization.text(Key::NbtEditExplicit).to_owned()
+            };
+            if child
+                .add_enabled(
+                    document.editable && !edit.saving,
+                    Button::new(self.localization.text(Key::NbtSave)),
+                )
+                .on_hover_text(&tooltip)
+                .on_disabled_hover_text(&tooltip)
+                .clicked()
+            {
+                actions.push(Action::FocusEditor);
+                actions.push(Action::SaveNbt(document.id));
+            }
+            if edit.notice.is_some() {
+                child
+                    .label(eframe::egui::RichText::new("!").color(color(self.palette.warning)))
+                    .on_hover_text(tooltip);
+            }
+        }
         let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
@@ -263,6 +333,12 @@ impl Studio {
         if let Some(image) = &model.image {
             header_divider(ui, header, self.palette);
             self.image_view(ui, body, image);
+            return None;
+        }
+        if let Some(nbt) = nbt_model {
+            if !self.nbt_view(ui, body, nbt, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
             return None;
         }
         if let Some(deferred) = &model.deferred {
@@ -609,6 +685,12 @@ impl Studio {
                         displayed_caret,
                     )
                 });
+            let width = width
+                + if active.nbt_edit.is_some() && projection.is_none() {
+                    nbt_edit::HINT_EXTENT
+                } else {
+                    0.
+                };
             projection.as_ref().map_or(width, |projection| {
                 width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
             })
@@ -802,6 +884,7 @@ impl Studio {
             });
         }
         let mut eof_bottom = None;
+        let mut nbt_popup = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -973,6 +1056,21 @@ impl Studio {
                     sense,
                 );
                 let origin = visual.origin(row, cell_width);
+                if active.nbt_edit.is_some()
+                    && let Some(popup) = nbt_edit::paint(
+                        content,
+                        active,
+                        &visual,
+                        row,
+                        origin,
+                        &mut editor_surface,
+                        palette,
+                        self.localization,
+                        actions,
+                    )
+                {
+                    nbt_popup = Some(popup);
+                }
                 if let Some(anchor) = anchors.get(&index) {
                     let label = if matches!(anchor.marker, folding::Marker::Collapsed) {
                         crate::localization::Key::FoldExpand
@@ -1195,6 +1293,7 @@ impl Studio {
                 draw_rows,
             )
         };
+        nbt_edit::finish(ui.ctx(), nbt_popup);
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }
@@ -1407,6 +1506,7 @@ mod tests {
             tabs: vec![],
             document: Some(document),
             image: None,
+            nbt: None,
             deferred: None,
             large_text: None,
             full_mode: None,
@@ -1514,6 +1614,7 @@ mod tests {
             tabs: vec![],
             document: None,
             image: None,
+            nbt: None,
             deferred: None,
             large_text: None,
             full_mode: None,
@@ -1632,6 +1733,7 @@ mod tests {
         let selection = Selection { anchor: 0, head: 7 };
         let mut active = EditorDocument {
             folding: None,
+            nbt_edit: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,
@@ -1758,6 +1860,7 @@ mod tests {
         );
         let doc = EditorDocument {
             folding: None,
+            nbt_edit: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,
@@ -2017,6 +2120,7 @@ mod tests {
             PreviewText::for_engine_snapshot(buffer.view().clone(), std::path::Path::new("x.txt"));
         let mut active = EditorDocument {
             folding: None,
+            nbt_edit: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,

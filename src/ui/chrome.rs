@@ -424,21 +424,35 @@ impl Studio {
         let terminal =
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
         let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
-        for (id, rect, control) in [
-            ("project-tool", project, model.project),
+        for (id, rect, control, unread) in [
+            ("project-tool", project, model.project, None),
             (
                 "plugins-tool",
                 project.translate(vec2(0., size.y)),
                 model.plugins,
+                None,
             ),
-            ("terminal-tool", terminal, model.terminal),
-            ("logs-tool", logs, model.logs),
+            ("terminal-tool", terminal, model.terminal, None),
+            ("logs-tool", logs, model.logs, None),
+            (
+                "notifications-tool",
+                logs.translate(vec2(0., size.y)),
+                model.notifications,
+                model.notification_unread,
+            ),
         ] {
-            actions.extend(self.rail_button(ui, id, rect, control));
+            actions.extend(self.rail_button(ui, id, rect, control, unread));
         }
     }
 
-    fn rail_button(&self, ui: &mut Ui, id: &str, hit: Rect, control: Control) -> Option<Action> {
+    fn rail_button(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        hit: Rect,
+        control: Control,
+        unread: Option<crate::presentation::NotificationSeverity>,
+    ) -> Option<Action> {
         // SquareStripeButtonLook paints a 30×30 background inside a 37×40 hit target.
         let painted = Rect::from_min_max(hit.min + vec2(5., 5.), hit.max - vec2(2., 5.));
         let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
@@ -463,6 +477,21 @@ impl Studio {
             self.palette.icon
         };
         glyph(ui.painter(), control.icon, painted.center(), 20., rgb);
+        if let Some(severity) = unread {
+            let at = painted.center()
+                + vec2(
+                    metrics::NOTIFICATION_DOT_OFFSET,
+                    -metrics::NOTIFICATION_DOT_OFFSET,
+                );
+            let back = fill.unwrap_or(self.palette.window);
+            ui.painter()
+                .circle_filled(at, metrics::NOTIFICATION_DOT_RADIUS + 1., color(back));
+            ui.painter().circle_filled(
+                at,
+                metrics::NOTIFICATION_DOT_RADIUS,
+                color(super::notifications::severity_color(self.palette, severity)),
+            );
+        }
         let response = response.on_hover_text(label);
         (control.enabled && response.clicked()).then_some(control.action)
     }
@@ -481,35 +510,33 @@ impl Studio {
         let mut right = rect.right() - 8.;
 
         // Индикатор автосохранения открывает повторную попытку только после ошибки.
-        for (id, icon, key) in [
-            ("status-notifications", Icon::Bell, model.notifications),
-            ("status-read-only", Icon::Lock, model.notice),
-        ] {
-            let hit = Rect::from_min_size(pos2(right - 22., y - 11.), vec2(22., 22.));
-            let label = self.localization.text(key);
-            let retry = (id == "status-read-only")
-                .then_some(model.retry_save)
-                .flatten();
-            let response =
-                control_response(ui, id, hit, label, retry.is_some()).on_hover_text(label);
-            if response.clicked()
-                && let Some(action) = retry
-            {
-                actions.push(action);
-            }
-            glyph(
-                &painter,
-                icon,
-                hit.center(),
-                16.,
-                if id == "status-read-only" && model.save_error {
-                    palette.editor.error
-                } else {
-                    palette.muted
-                },
-            );
-            right -= 25.;
+        let hit = Rect::from_min_size(pos2(right - 22., y - 11.), vec2(22., 22.));
+        let label = self.localization.text(model.notice);
+        let response = control_response(
+            ui,
+            "status-read-only",
+            hit,
+            label,
+            model.retry_save.is_some(),
+        )
+        .on_hover_text(label);
+        if response.clicked()
+            && let Some(action) = model.retry_save
+        {
+            actions.push(action);
         }
+        glyph(
+            &painter,
+            Icon::Lock,
+            hit.center(),
+            16.,
+            if model.save_error {
+                palette.editor.error
+            } else {
+                palette.muted
+            },
+        );
+        right -= 25.;
         if model.image_view {
             if let Some((width, height)) = model.image_dimensions {
                 let format = model.language.unwrap_or("");
@@ -529,7 +556,7 @@ impl Studio {
                 );
                 right -= text_width(&painter, &label, metrics::SMALL_SIZE) + 14.;
             }
-        } else if model.language.is_some() && !model.deferred_view {
+        } else if model.language.is_some() && !model.deferred_view && !model.nbt_view {
             if model.save_error
                 || matches!(
                     model.notice,

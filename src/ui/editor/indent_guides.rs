@@ -202,6 +202,7 @@ mod tests {
                 let at = parsed.line_range(1).start + 2;
                 let document = EditorDocument {
                     folding: None,
+                    nbt_edit: None,
                     epoch: 1,
                     id: FileId::Live(1),
                     generation: 1,

@@ -5,8 +5,8 @@ use msstudio::projects::{EntryKind, ServerRootId};
 use std::sync::Arc;
 
 use super::{
-    Action, ExternalOpenTarget, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget,
-    WindowAction,
+    Action, ExternalOpenTarget, FocusTarget, NotificationSeverity, NotificationsModel, PanelId,
+    PanelSizes, Presentation, SwitchTarget, WindowAction,
 };
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
@@ -46,6 +46,8 @@ pub(crate) enum Icon {
     Restore,
     Lock,
     Bell,
+    Check,
+    Trash,
     Copy,
     Paste,
 }
@@ -139,6 +141,8 @@ pub(crate) struct ToolbarModel {
 
 pub(crate) struct RailsModel {
     pub logs: Control,
+    pub notifications: Control,
+    pub notification_unread: Option<NotificationSeverity>,
     pub project: Control,
     pub plugins: Control,
     pub terminal: Control,
@@ -150,7 +154,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 5],
+    pub items: [MenuItem; 6],
 }
 
 #[derive(Clone, Copy)]
@@ -407,16 +411,31 @@ pub(crate) struct EditorDocument {
     pub generation: u64,
     pub editable: bool,
     pub editor_buffer: Option<super::BufferView>,
+    pub nbt_edit: Option<EditorNbtEdit>,
     pub folding: Option<crate::workspace::FoldView>,
     pub document: PreviewText,
     pub caret: (usize, usize),
     pub reveal_caret: bool,
 }
 
+pub(crate) struct EditorNbtEdit {
+    pub generation: u64,
+    pub analysis: Option<Arc<msstudio::nbt::NbtJsonAnalysis>>,
+    pub saving: bool,
+    pub notice: Option<Key>,
+}
+
 pub(crate) struct EditorImage {
     pub epoch: u64,
     pub id: FileId,
     pub data: Option<Arc<msstudio::image_preview::ImagePreview>>,
+    pub notice: Key,
+}
+
+pub(crate) struct EditorNbt {
+    pub epoch: u64,
+    pub id: FileId,
+    pub data: Option<Arc<msstudio::nbt::NbtDocument>>,
     pub notice: Key,
 }
 
@@ -442,6 +461,7 @@ pub(crate) struct EditorModel {
     pub tabs: Vec<EditorTab>,
     pub document: Option<EditorDocument>,
     pub image: Option<EditorImage>,
+    pub nbt: Option<EditorNbt>,
     pub deferred: Option<EditorDeferred>,
     pub large_text: Option<EditorLargeText>,
     pub full_mode: Option<(FileId, bool)>,
@@ -527,6 +547,7 @@ pub(crate) struct StatusModel {
     pub language: Option<&'static str>,
     pub caret: Option<(usize, usize)>,
     pub image_view: bool,
+    pub nbt_view: bool,
     pub deferred_view: bool,
     pub image_dimensions: Option<(u32, u32)>,
     pub syntax: Option<SyntaxStatus>,
@@ -535,7 +556,6 @@ pub(crate) struct StatusModel {
     pub save_error: bool,
     pub retry_save: Option<Action>,
     pub encoding: Key,
-    pub notifications: Key,
 }
 
 #[derive(Clone)]
@@ -566,6 +586,7 @@ pub(crate) struct WorkbenchModel {
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
     pub logs: Option<super::LogsModel>,
+    pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
     pub status: StatusModel,
@@ -599,6 +620,21 @@ impl WorkbenchModel {
                 }
             };
             Some(EditorImage {
+                epoch: state.workspace.epoch(),
+                id,
+                data,
+                notice,
+            })
+        });
+        let nbt = current_file.and_then(|id| {
+            let (data, notice) = match state.workspace.nbt_tab(id)? {
+                crate::workspace::NbtState::Ready(document) => {
+                    (Some(document.clone()), Key::NbtReadOnly)
+                }
+                crate::workspace::NbtState::Failed(error) => (None, nbt_error_key(*error)),
+                crate::workspace::NbtState::Editable(_) => return None,
+            };
+            Some(EditorNbt {
                 epoch: state.workspace.epoch(),
                 id,
                 data,
@@ -649,10 +685,15 @@ impl WorkbenchModel {
         let deferred_view = deferred.is_some();
         let deferred_notice = deferred.as_ref().map(|view| view.notice);
         let image_view = image.is_some();
+        let nbt_view = nbt.is_some();
         let image_dimensions = image
             .as_ref()
             .and_then(|view| view.data.as_ref().map(|data| (data.width, data.height)));
-        let image_notice = image.as_ref().map(|view| view.notice).or(deferred_notice);
+        let image_notice = image
+            .as_ref()
+            .map(|view| view.notice)
+            .or(deferred_notice)
+            .or_else(|| nbt.as_ref().map(|view| view.notice));
         let project_name = state
             .workspace
             .project_name()
@@ -716,6 +757,13 @@ impl WorkbenchModel {
             },
             rails: RailsModel {
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
+                notifications: Control::panel(
+                    Key::NotificationsTitle,
+                    Icon::Bell,
+                    PanelId::Notifications,
+                    state,
+                ),
+                notification_unread: state.notifications.unread(),
                 project: Control::panel(Key::ProjectToggle, Icon::Folder, PanelId::Project, state),
                 plugins: Control::panel(Key::PluginsToggle, Icon::Plugin, PanelId::Plugins, state),
                 terminal: Control::panel(
@@ -733,6 +781,11 @@ impl WorkbenchModel {
                 state
                     .logs
                     .model(state.focus == FocusTarget::Panel(PanelId::Logs))
+            }),
+            notifications: state.panel_visible(PanelId::Notifications).then(|| {
+                state
+                    .notifications
+                    .model(state.focus == FocusTarget::Panel(PanelId::Notifications))
             }),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
@@ -846,6 +899,12 @@ impl WorkbenchModel {
                         generation: state.workspace.edit_generation(id),
                         editable: state.workspace.can_edit(id) && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
+                        nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
+                            generation: edit.choice_generation(),
+                            analysis: edit.analysis.clone(),
+                            saving: edit.saving,
+                            notice: edit.notice,
+                        }),
                         folding: state.workspace.editor_folding(id),
                         document: state.workspace.document(id)?,
                         caret: state.workspace.caret(id),
@@ -853,6 +912,7 @@ impl WorkbenchModel {
                     })
                 }),
                 image,
+                nbt,
                 deferred,
                 large_text,
                 full_mode: current_file
@@ -902,6 +962,7 @@ impl WorkbenchModel {
                     .filter(|&id| state.workspace.has_preview(id))
                     .map(|id| state.workspace.caret(id)),
                 image_view,
+                nbt_view,
                 deferred_view,
                 image_dimensions,
                 syntax: current_file
@@ -916,9 +977,17 @@ impl WorkbenchModel {
                     Key::LogsReadOnly
                 } else {
                     current_file.map_or(Key::StatusPreview, |id| {
-                        image_notice.unwrap_or_else(|| {
-                            super::editing::status_label(state.workspace.edit_status(id))
-                        })
+                        if let Some(edit) = state.workspace.nbt_edit(id) {
+                            if edit.saving {
+                                Key::NbtSaving
+                            } else {
+                                edit.notice.unwrap_or(Key::NbtEditExplicit)
+                            }
+                        } else {
+                            image_notice.unwrap_or_else(|| {
+                                super::editing::status_label(state.workspace.edit_status(id))
+                            })
+                        }
                     })
                 },
                 save_error: current_file.is_some_and(|id| {
@@ -943,7 +1012,6 @@ impl WorkbenchModel {
                     ) => Key::EditorUtf8Bom,
                     _ => Key::StatusEncoding,
                 },
-                notifications: Key::StatusNotifications,
             },
             focus: state.focus,
             sizes: state.sizes,
@@ -959,8 +1027,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
     let show_project = state.panel_visible(PanelId::Project);
     let show_terminal = state.panel_visible(PanelId::Terminal);
     let show_plugins = state.panel_visible(PanelId::Plugins);
-    let any_visible =
-        show_project || show_terminal || show_plugins || state.panel_visible(PanelId::Logs);
+    let any_visible = PanelId::ALL.into_iter().any(|id| state.panel_visible(id));
     MenuModel {
         items: [
             MenuItem {
@@ -1008,6 +1075,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     },
                     Icon::Plugin,
                     Action::ActivatePanel(PanelId::Plugins),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
+                    Key::NotificationsTitle,
+                    Icon::Bell,
+                    Action::ActivatePanel(PanelId::Notifications),
                 ),
                 shortcut: "",
             },
@@ -1065,6 +1140,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Terminal, Key::TerminalTitle),
             (PanelId::Logs, Key::LogsTitle),
             (PanelId::Plugins, Key::PluginsTitle),
+            (PanelId::Notifications, Key::NotificationsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))
@@ -1125,6 +1201,20 @@ fn collect_rows(
                 });
             }
         }
+    }
+}
+
+fn nbt_error_key(error: msstudio::nbt::NbtError) -> Key {
+    use msstudio::nbt::NbtError;
+    match error {
+        NbtError::Unsupported => Key::NbtUnsupported,
+        NbtError::Invalid => Key::NbtInvalid,
+        NbtError::InputLimit => Key::NbtInputLimit,
+        NbtError::DecodedLimit => Key::NbtDecodedLimit,
+        NbtError::StructureLimit => Key::NbtStructureLimit,
+        NbtError::Encoding => Key::NbtEncoding,
+        NbtError::Compression => Key::NbtCompressionError,
+        NbtError::Changed => Key::NbtChanged,
     }
 }
 

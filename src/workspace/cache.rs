@@ -94,6 +94,7 @@ impl Workspace {
         if !self.can_open_tab(id)
             || self.has_preview(id)
             || self.image_tab(id).is_some()
+            || self.nbt_tab(id).is_some()
             || self.large_text(id).is_some()
         {
             return false;
@@ -163,6 +164,11 @@ impl Workspace {
         let mut bytes = self.preview_bytes_except(id).saturating_add(new_bytes);
         let mut count = self.previews.len()
             + self.edits.buffer_files().count()
+            + self
+                .nbts
+                .values()
+                .filter(|state| matches!(state, super::NbtState::Editable(_)))
+                .count()
             + usize::from(!self.has_preview(id));
         if bytes <= MAX_PREVIEW_BYTES && count <= SOFT_RESIDENT_FILES {
             return true;

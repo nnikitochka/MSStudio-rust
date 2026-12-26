@@ -357,6 +357,7 @@ impl Presentation {
                 };
             }
             Err(error) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(task.request.binding.id(), error)
@@ -412,6 +413,7 @@ impl Presentation {
                 self.session_changed();
             }
             Err(NameFailure::Refused(error)) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(run.task.request.binding.id(), error)
@@ -457,6 +459,7 @@ impl Presentation {
                 };
             }
             Err(NameFailure::Uncertain) => {
+                self.notify_error(NotificationSource::Files, Key::ProjectNameUncertainTitle);
                 for (root, tree) in &update.trees {
                     self.workspace.refresh_import_root(*root);
                     self.workspace.replace_root_snapshot(

@@ -192,9 +192,9 @@ impl EditorFeedback {
     }
 }
 
-pub(super) struct BufferState {
-    pub(super) buffer: EditorBuffer,
-    pub(super) metadata: PreviewMetadata,
+pub(in crate::workspace) struct BufferState {
+    pub(in crate::workspace) buffer: EditorBuffer,
+    pub(in crate::workspace) metadata: PreviewMetadata,
     folding: BufferFolds,
     pairs: Pairs,
     expansion: Option<Expansion>,
@@ -204,7 +204,10 @@ pub(super) struct BufferState {
 }
 
 impl BufferState {
-    pub(super) fn new(preview: &PreviewText, limit: Option<TextLimit>) -> Option<Self> {
+    pub(in crate::workspace) fn new(
+        preview: &PreviewText,
+        limit: Option<TextLimit>,
+    ) -> Option<Self> {
         if preview.max_line_columns() > MAX_EDITOR_LINE_COLUMNS {
             return None;
         }
@@ -229,22 +232,22 @@ impl BufferState {
         })
     }
 
-    pub(super) fn preview(&self) -> PreviewText {
+    pub(in crate::workspace) fn preview(&self) -> PreviewText {
         PreviewText::from_buffer(self.buffer.view().clone(), self.metadata.clone())
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub(in crate::workspace) fn retained_bytes(&self) -> usize {
         self.retained_with_metadata(&self.metadata)
     }
 
-    pub(super) fn retained_with_metadata(&self, metadata: &PreviewMetadata) -> usize {
+    pub(in crate::workspace) fn retained_with_metadata(&self, metadata: &PreviewMetadata) -> usize {
         self.buffer.retained_bytes()
             + metadata.bytes()
             + self.pairs.heap_bytes()
             + self.folding.bytes()
     }
 
-    pub(super) fn refresh_folds(&mut self) {
+    pub(in crate::workspace) fn refresh_folds(&mut self) {
         self.folding
             .install(self.buffer.view(), self.metadata.fold_index());
     }
@@ -819,22 +822,119 @@ impl Documents {
     }
 }
 
+// Общий механизм ввода; запись и хранение снимков по-прежнему раздельны.
+enum EditorSlot {
+    Text(super::EditState),
+    Nbt(Box<crate::workspace::nbt::NbtEditSession>),
+}
+
+impl EditorSlot {
+    fn has_writable_buffer(&self) -> bool {
+        match self {
+            Self::Text(state) => state.has_writable_buffer(),
+            Self::Nbt(edit) => !edit.saving,
+        }
+    }
+
+    fn disk_snapshot_bytes(&self) -> usize {
+        match self {
+            Self::Text(state) => state.disk_snapshot_bytes(),
+            Self::Nbt(edit) => edit.extra_bytes(),
+        }
+    }
+
+    fn full_weight(&self) -> Option<usize> {
+        match self {
+            Self::Text(state) => state.full_limit.map(super::full_weight),
+            Self::Nbt(_) => None,
+        }
+    }
+
+    fn editor(&self) -> Option<&BufferState> {
+        match self {
+            Self::Text(state) => state.editor_buffer.as_deref(),
+            Self::Nbt(edit) => Some(&edit.editor),
+        }
+    }
+
+    fn editor_mut(&mut self) -> Option<&mut BufferState> {
+        match self {
+            Self::Text(state) => state.editor_buffer.as_deref_mut(),
+            Self::Nbt(edit) => Some(&mut edit.editor),
+        }
+    }
+
+    fn begin_revision(&mut self, now: Instant) {
+        match self {
+            Self::Text(state) => state.begin_revision(now),
+            Self::Nbt(edit) => edit.changed(now),
+        }
+    }
+}
+
 impl Workspace {
+    fn take_editor_slot(&mut self, id: FileId) -> Option<EditorSlot> {
+        if let Some(state) = self.edits.states.remove(&id) {
+            return Some(EditorSlot::Text(state));
+        }
+        if matches!(
+            self.nbt_tab(id),
+            Some(crate::workspace::NbtState::Editable(_))
+        ) && let Some(crate::workspace::NbtState::Editable(edit)) = self.nbts.remove(&id)
+        {
+            return Some(EditorSlot::Nbt(edit));
+        }
+        None
+    }
+
+    fn put_editor_slot(&mut self, id: FileId, slot: EditorSlot) {
+        match slot {
+            EditorSlot::Text(state) => {
+                self.edits.states.insert(id, state);
+            }
+            EditorSlot::Nbt(edit) => {
+                self.nbts
+                    .insert(id, crate::workspace::NbtState::Editable(edit));
+            }
+        }
+    }
+
+    fn editor_for(&self, id: FileId) -> Option<&BufferState> {
+        self.nbt_edit(id)
+            .map(|edit| &edit.editor)
+            .or_else(|| self.edits.states.get(&id)?.editor_buffer.as_deref())
+    }
+
+    fn editor_for_mut(&mut self, id: FileId) -> Option<&mut BufferState> {
+        if let Some(crate::workspace::NbtState::Editable(edit)) = self.nbts.get_mut(&id) {
+            Some(&mut edit.editor)
+        } else {
+            self.edits.states.get_mut(&id)?.editor_buffer.as_deref_mut()
+        }
+    }
+
+    pub(in crate::workspace) fn sync_nbt_buffer_caret(&mut self, id: FileId, byte: usize) -> bool {
+        let Some(edit) = self.nbt_edit_mut(id) else {
+            return false;
+        };
+        let editor = &mut edit.editor;
+        if editor.select(byte, false).is_err() {
+            return false;
+        }
+        editor.folding.reveal_offsets(editor.buffer.view(), [byte])
+    }
+
     /// Не оставляем происхождение скобок после передачи ввода другой панели,
     /// вкладке или оконному/IME контексту.
     pub(crate) fn end_editor_typing(&mut self) {
-        if let Some(editor) = self
-            .active_file
-            .and_then(|id| self.edits.states.get_mut(&id))
-            .and_then(|state| state.editor_buffer.as_mut())
-        {
+        if let Some(editor) = self.active_file.and_then(|id| self.editor_for_mut(id)) {
             editor.pairs.clear();
             editor.preferred_column = None;
         }
     }
 
     pub(crate) fn editor_buffer_view(&self, id: FileId) -> Option<BufferView> {
-        let editor = self.edits.states.get(&id)?.editor_buffer.as_ref()?;
+        let editor = self.editor_for(id)?;
         Some(BufferView {
             revision: editor.buffer.revision(),
             primary: editor.buffer.selections().primary(),
@@ -843,14 +943,7 @@ impl Workspace {
     }
 
     pub(crate) fn editor_folding(&self, id: FileId) -> Option<FoldView> {
-        self.edits
-            .states
-            .get(&id)?
-            .editor_buffer
-            .as_ref()?
-            .folding
-            .view()
-            .cloned()
+        self.editor_for(id)?.folding.view().cloned()
     }
 
     pub(crate) fn toggle_editor_fold(
@@ -868,13 +961,13 @@ impl Workspace {
         {
             return false;
         }
-        let Some(mut state) = self.edits.states.remove(&id) else {
+        let Some(mut state) = self.take_editor_slot(id) else {
             return false;
         };
         let disk_bytes = state.disk_snapshot_bytes();
-        let full_weight = state.full_limit.map_or(0, super::full_weight);
+        let full_weight = state.full_weight().unwrap_or(0);
         let changed = (|| {
-            let editor = state.editor_buffer.as_mut()?;
+            let editor = state.editor_mut()?;
             if editor.buffer.revision() != revision {
                 return None;
             }
@@ -913,7 +1006,7 @@ impl Workspace {
             }
         })()
         .is_some();
-        self.edits.states.insert(id, state);
+        self.put_editor_slot(id, state);
         changed
     }
 
@@ -931,11 +1024,11 @@ impl Workspace {
         {
             return false;
         }
-        let Some(mut state) = self.edits.states.remove(&id) else {
+        let Some(mut state) = self.take_editor_slot(id) else {
             return false;
         };
         let changed = (|| {
-            let editor = state.editor_buffer.as_mut()?;
+            let editor = state.editor_mut()?;
             if editor.buffer.revision() != revision {
                 return None;
             }
@@ -946,7 +1039,7 @@ impl Workspace {
             }
         })()
         .is_some();
-        self.edits.states.insert(id, state);
+        self.put_editor_slot(id, state);
         changed
     }
 
@@ -984,27 +1077,26 @@ impl Workspace {
         }
         // Забираем ровно состояние текущего файла: reserve может вытеснить
         // другие чистые вкладки, но проверяется до изменения текста/undo.
-        let Some(mut state) = self.edits.states.remove(&input.id) else {
+        let Some(mut state) = self.take_editor_slot(input.id) else {
             return feedback;
         };
         let editable = state.has_writable_buffer();
         if !editable && !input.commands.iter().all(EditorInput::permitted_read_only) {
             // Отказ всему пакету: до проверки разрешений не передаём ни
             // выделение, ни буфер обмена, ни любую возможную правку текста.
-            self.edits.states.insert(input.id, state);
+            self.put_editor_slot(input.id, state);
             return feedback;
         }
         let disk_bytes = state.disk_snapshot_bytes();
-        let full_weight = state.full_limit.map(super::full_weight);
+        let full_weight = state.full_weight();
         let mut text_changed = false;
         if state
-            .editor_buffer
-            .as_ref()
+            .editor()
             .is_some_and(|editor| editor.buffer.revision() != input.revision)
         {
             feedback.error = Some(EditError::StaleRevision);
         }
-        if let Some(editor) = state.editor_buffer.as_mut()
+        if let Some(editor) = state.editor_mut()
             && editor.buffer.revision() == input.revision
         {
             // Прежний снимок нужен на пакет только для переноса реальных
@@ -1380,7 +1472,7 @@ impl Workspace {
             state.begin_revision(now);
             feedback.text_changed = true;
         }
-        self.edits.states.insert(input.id, state);
+        self.put_editor_slot(input.id, state);
         feedback
     }
 }

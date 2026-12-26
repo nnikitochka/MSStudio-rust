@@ -16,7 +16,10 @@ use crate::{
 
 const HISTORY_BUDGET: usize = 1024 * 1024;
 
-use super::{Action, Effect, FocusTarget, PanelId, PanelSizes, Presentation, ProjectOperation};
+use super::{
+    Action, Effect, FocusTarget, NotificationSource, PanelId, PanelSizes, Presentation,
+    ProjectOperation,
+};
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -99,15 +102,15 @@ impl Presentation {
                 restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
             },
             side_sizes_are_widths: true,
-            maximized: self.maximized_panel.map(to_saved_panel),
+            maximized: self.maximized_panel.and_then(to_saved_panel),
             focus: match self.focus {
                 FocusTarget::Editor => None,
-                FocusTarget::Panel(panel) => Some(to_saved_panel(panel)),
+                FocusTarget::Panel(panel) => to_saved_panel(panel),
             },
             restore: self.restore_panels.map(|(visible, maximized)| {
                 (
                     [visible[0], visible[1], false],
-                    maximized.map(to_saved_panel),
+                    maximized.and_then(to_saved_panel),
                 )
             }),
         }
@@ -115,13 +118,20 @@ impl Presentation {
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
+        if self.panel_visible(PanelId::Notifications) {
+            self.notifications.mark_all_read();
+        }
         self.visible = [
             state.visible[0] && !state.plugins.visible,
             state.visible[1],
             state.logs.visible,
             state.plugins.visible,
+            false,
         ];
-        self.sizes = PanelSizes::default();
+        self.sizes = PanelSizes {
+            notifications_width: self.sizes.notifications_width,
+            ..PanelSizes::default()
+        };
         self.sizes.resize(PanelId::Project, state.project_size);
         self.sizes.resize(PanelId::Plugins, state.plugins.width);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
@@ -145,6 +155,7 @@ impl Presentation {
                 visible[1],
                 state.logs.restore_visible,
                 state.plugins.restore_visible,
+                false,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -233,6 +244,9 @@ impl Presentation {
 
     pub(crate) fn session_notice(&mut self, key: Key) {
         self.projects.notice = Some(key);
+        if matches!(key, Key::SessionLoadError | Key::SessionSaveError) {
+            self.notify_error(NotificationSource::Session, key);
+        }
     }
 
     pub(crate) fn session_snapshot(&mut self, window: WindowState) -> SessionState {
@@ -267,13 +281,14 @@ fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
             })
 }
 
-fn to_saved_panel(panel: PanelId) -> SessionPanel {
-    match panel {
+fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
+    Some(match panel {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
         PanelId::Plugins => SessionPanel::Plugins,
-    }
+        PanelId::Notifications => return None,
+    })
 }
 fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
     match panel {

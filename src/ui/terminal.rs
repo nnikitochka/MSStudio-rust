@@ -59,6 +59,7 @@ struct TerminalTab {
     session: Session,
     server: Option<ServerLaunch>,
     notice: Cell<Option<Key>>,
+    failure_reported: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -246,6 +247,7 @@ impl Pane {
                 wake.request_repaint()
             }),
             notice: Cell::new(None),
+            failure_reported: false,
         };
         let created = match replace {
             Some(id) => self.sessions.replace(id, create),
@@ -295,7 +297,7 @@ impl Pane {
         self.request.take()
     }
 
-    pub fn poll(&mut self, ctx: &Context) -> Poll {
+    pub fn poll(&mut self, ctx: &Context, mut report_failure: impl FnMut(Key)) -> Poll {
         let removed = self.sessions.poll(|tab| {
             if tab.session.take_overflow() {
                 tab.notice.set(Some(Key::TerminalInputLimit));
@@ -304,6 +306,15 @@ impl Pane {
                 tab.notice.set(Some(Key::TerminalServerConsoleLost));
             }
             let done = tab.session.finished();
+            if !tab.failure_reported
+                && let Status::Failed(failure) = tab.session.status()
+            {
+                tab.failure_reported = true;
+                // Отделяем ошибку IDE от кода завершения процесса и его вывода.
+                if !matches!(failure, Failure::Platform | Failure::OutputLimit) {
+                    report_failure(Self::failure_label(failure));
+                }
+            }
             if done && matches!(tab.notice.get(), Some(Key::TerminalServerConsoleLost)) {
                 tab.notice.set(None);
             }
@@ -529,19 +540,21 @@ impl Pane {
                 "{code}",
                 &code.map_or_else(|| "—".into(), |c| c.to_string()),
             ),
-            Status::Failed(failure) => l
-                .text(match failure {
-                    Failure::Directory => Key::TerminalDirectoryError,
-                    Failure::Shell => Key::TerminalShellError,
-                    Failure::Java => Key::TerminalJavaError,
-                    Failure::ServerJar => Key::TerminalServerJarError,
-                    Failure::ServerSettings => Key::RunSettingsChanged,
-                    Failure::Pty => Key::TerminalPtyError,
-                    Failure::Platform => Key::TerminalUnsupported,
-                    Failure::Worker => Key::TerminalWorkerError,
-                    Failure::OutputLimit => Key::TerminalOutputLimit,
-                })
-                .into(),
+            Status::Failed(failure) => l.text(Self::failure_label(failure)).into(),
+        }
+    }
+
+    fn failure_label(failure: Failure) -> Key {
+        match failure {
+            Failure::Directory => Key::TerminalDirectoryError,
+            Failure::Shell => Key::TerminalShellError,
+            Failure::Java => Key::TerminalJavaError,
+            Failure::ServerJar => Key::TerminalServerJarError,
+            Failure::ServerSettings => Key::RunSettingsChanged,
+            Failure::Pty => Key::TerminalPtyError,
+            Failure::Platform => Key::TerminalUnsupported,
+            Failure::Worker => Key::TerminalWorkerError,
+            Failure::OutputLimit => Key::TerminalOutputLimit,
         }
     }
 

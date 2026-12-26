@@ -223,6 +223,7 @@ impl Presentation {
                 self.projects.notice = Some(Key::ProjectCopyReady);
             }
             Err(error) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(task.request.binding.id(), error)
@@ -241,6 +242,9 @@ impl Presentation {
             || self.workspace.project_id() != Some(update.task.request.expected.id())
         {
             return Effect::Changed;
+        }
+        if let Err(error) = &update.result {
+            self.notify_project_failure(NotificationSource::Files, *error);
         }
         if update.result.is_ok() {
             self.record_undo(update.receipt);

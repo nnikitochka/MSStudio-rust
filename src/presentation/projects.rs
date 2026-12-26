@@ -18,7 +18,10 @@ use crate::{
     workspace::{FileId, LoadedFile, Workspace},
 };
 
-use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
+use super::{
+    Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, NotificationSource, PanelId,
+    Presentation,
+};
 
 mod deletion;
 mod large_text;
@@ -459,6 +462,18 @@ impl Projects {
 }
 
 impl Presentation {
+    fn notify_file_preview_failure(&mut self, error: ImagePreviewError) {
+        match error {
+            ImagePreviewError::Project(error) => {
+                self.notify_project_failure(NotificationSource::Files, error)
+            }
+            ImagePreviewError::DecodeFailed => {
+                self.notify_error(NotificationSource::Files, image_error_key(&error))
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn import_target(
         &self,
         epoch: u64,
@@ -698,6 +713,9 @@ impl Presentation {
             Err(ExternalOpenError::HandlerFailed) => Key::ProjectExternalHandlerFailed,
         };
         self.projects.external_notice = Some((project, notice));
+        if result.is_err() {
+            self.notify_error(NotificationSource::Files, notice);
+        }
     }
 
     fn external_notice(&self) -> Option<Key> {
@@ -927,6 +945,11 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch_project(&mut self, action: ProjectAction) -> Effect {
+        if matches!(action, ProjectAction::Open(_) | ProjectAction::Create)
+            && self.nbt_pending_exit(self.workspace.open_files())
+        {
+            return Effect::None;
+        }
         if self.delete_active()
             || self.move_active()
             || self.undo_active()
@@ -1071,6 +1094,9 @@ impl Presentation {
         let Some(busy) = self.projects.busy.take() else {
             return Effect::None; // Результат вне активной операции не меняет рабочую область.
         };
+        if matches!(completion, ProjectCompletion::Failed) {
+            self.notify_error(NotificationSource::Worker, Key::ProjectIoError);
+        }
         let completion = match completion {
             ProjectCompletion::NamePrepared { task, result } => {
                 return self.complete_name_prepare(*task, result);
@@ -1290,6 +1316,9 @@ impl Presentation {
                 if let Err(error) = result {
                     changed |= self.workspace.apply_root_failure(root, error);
                     session.notice = Some(error_key(error));
+                    if self.workspace.root_binding(root).is_some() {
+                        self.notify_project_failure(NotificationSource::Projects, error);
+                    }
                 }
             }
             ProjectCompletion::RootMaintained(Ok(update)) => {
@@ -1351,7 +1380,8 @@ impl Presentation {
                 }
             }
             ProjectCompletion::RootMaintained(Err(error)) => {
-                session.notice = Some(error_key(error))
+                session.notice = Some(error_key(error));
+                self.notify_project_failure(NotificationSource::Projects, error);
             }
             ProjectCompletion::ReadFile {
                 project,
@@ -1417,6 +1447,7 @@ impl Presentation {
                                 tab.error = Some(error);
                             }
                             changed |= self.workspace.apply_file_root_failure(id, error.into());
+                            self.notify_project_failure(NotificationSource::Files, error);
                         }
                     }
                 }
@@ -1453,6 +1484,7 @@ impl Presentation {
                         } else {
                             self.workspace.fail_image_load(id, error);
                         }
+                        self.notify_file_preview_failure(error);
                     }
                 }
             }
@@ -1464,7 +1496,8 @@ impl Presentation {
             }
             ProjectCompletion::Picked(Ok(None)) => {}
             ProjectCompletion::Picked(Err(())) => {
-                session.notice = Some(Key::ProjectPickerUnavailable)
+                session.notice = Some(Key::ProjectPickerUnavailable);
+                self.notify_error(NotificationSource::Projects, Key::ProjectPickerUnavailable);
             }
             ProjectCompletion::ImportChecked {
                 binding,
@@ -1499,12 +1532,16 @@ impl Presentation {
                 });
             }
             ProjectCompletion::ImportChecked {
+                project,
                 root,
                 result: Err(error),
                 ..
             } => {
                 changed |= self.workspace.apply_root_failure(root, error);
                 session.notice = Some(error_key(error));
+                if self.workspace.project_id() == Some(project) {
+                    self.notify_project_failure(NotificationSource::Files, error);
+                }
             }
             ProjectCompletion::Imported {
                 project,
@@ -1537,16 +1574,22 @@ impl Presentation {
                     self.workspace.replace_root(root, &tree);
                 }
                 session.notice = Some(Key::ProjectImportRollbackFailed);
+                self.notify_error(NotificationSource::Files, Key::ProjectImportRollbackFailed);
             }
             ProjectCompletion::Imported {
+                project,
                 root,
                 result: Err(error),
                 ..
             } => {
                 changed |= self.workspace.apply_root_failure(root, error);
                 session.notice = Some(error_key(error));
+                if self.workspace.project_id() == Some(project) {
+                    self.notify_project_failure(NotificationSource::Files, error);
+                }
             }
             ProjectCompletion::Opened(Err(_)) if automatic => {
+                self.notify_error(NotificationSource::Session, Key::SessionProjectUnavailable);
                 self.clear_startup_project();
                 let effect = self.open_project_manager();
                 self.projects.notice = Some(Key::SessionProjectUnavailable);
@@ -1563,7 +1606,10 @@ impl Presentation {
             ProjectCompletion::Listed(Err(error))
             | ProjectCompletion::Opened(Err(error))
             | ProjectCompletion::Created(Err(error))
-            | ProjectCompletion::Added(Err(error)) => session.notice = Some(error_key(error)),
+            | ProjectCompletion::Added(Err(error)) => {
+                session.notice = Some(error_key(error));
+                self.notify_project_failure(NotificationSource::Projects, error);
+            }
             ProjectCompletion::ReadFile {
                 project,
                 id,
@@ -1577,6 +1623,7 @@ impl Presentation {
                     self.workspace
                         .fail_deferred_load(id, crate::workspace::DeferredError::Read(error));
                     session.notice = Some(image_error_key(&error));
+                    self.notify_file_preview_failure(error);
                 }
             }
             ProjectCompletion::Failed => {
@@ -1634,7 +1681,7 @@ fn root_health_key(error: ProjectError) -> Key {
     }
 }
 
-fn error_key(error: ProjectError) -> Key {
+pub(super) fn error_key(error: ProjectError) -> Key {
     match error {
         ProjectError::Io(ErrorKind::NotFound)
         | ProjectError::ProjectNotFound

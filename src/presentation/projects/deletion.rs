@@ -238,6 +238,7 @@ impl Presentation {
             }
             Ok(_) => self.projects.delete_notice = Some((project, Key::ProjectDeleteHasDraft)),
             Err(error) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(task.request.binding.id(), error)
@@ -306,6 +307,7 @@ impl Presentation {
                 ))
             }
             Err(DeleteFailure::Refused(error)) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(update.task.request.binding.id(), error)
@@ -315,9 +317,13 @@ impl Presentation {
                 self.projects.delete_notice = Some((project, error_key(error)))
             }
             Err(DeleteFailure::Uncertain { trash_path }) => {
-                self.note_uncertain(&update.task, Some(trash_path))
+                self.notify_error(NotificationSource::Files, Key::ProjectDeleteUncertainTitle);
+                self.note_uncertain(&update.task, Some(trash_path));
             }
-            Err(DeleteFailure::Unknown) => self.note_uncertain(&update.task, None),
+            Err(DeleteFailure::Unknown) => {
+                self.notify_error(NotificationSource::Files, Key::ProjectDeleteUncertainTitle);
+                self.note_uncertain(&update.task, None);
+            }
         }
         Effect::Changed
     }

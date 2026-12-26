@@ -7,6 +7,7 @@ mod editing;
 #[cfg(test)]
 mod folding_tests;
 mod logs;
+mod notifications;
 mod panels;
 mod plugins;
 mod projects;
@@ -32,6 +33,9 @@ use msstudio::{
     config_search::SearchWorker,
     projects::ServerRootId,
     session::{DEFAULT_SIDE_WIDTH, MAX_SIDE_WIDTH},
+};
+pub(crate) use notifications::{
+    Notification, NotificationAction, NotificationSeverity, NotificationSource, NotificationsModel,
 };
 pub(crate) use panels::*;
 pub(crate) use plugins::{PluginRow, PluginsModel};
@@ -66,10 +70,17 @@ pub(crate) enum PanelId {
     Terminal,
     Logs,
     Plugins,
+    Notifications,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Terminal, Self::Logs, Self::Plugins];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Project,
+        Self::Terminal,
+        Self::Logs,
+        Self::Plugins,
+        Self::Notifications,
+    ];
 
     const fn index(self) -> usize {
         match self {
@@ -77,6 +88,7 @@ impl PanelId {
             Self::Terminal => 1,
             Self::Logs => 2,
             Self::Plugins => 3,
+            Self::Notifications => 4,
         }
     }
 }
@@ -93,6 +105,7 @@ pub(crate) struct PanelSizes {
     pub project_width: u16,
     pub logs_width: u16,
     pub plugins_width: u16,
+    pub notifications_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
 }
@@ -103,6 +116,7 @@ impl Default for PanelSizes {
             project_width: DEFAULT_SIDE_WIDTH,
             logs_width: DEFAULT_SIDE_WIDTH,
             plugins_width: DEFAULT_SIDE_WIDTH,
+            notifications_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
         }
     }
@@ -114,6 +128,7 @@ impl PanelSizes {
             PanelId::Project => (&mut self.project_width, MAX_SIDE_WIDTH),
             PanelId::Logs => (&mut self.logs_width, MAX_SIDE_WIDTH),
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
+            PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
         };
         let target = value.min(limit);
@@ -169,6 +184,7 @@ pub(crate) enum Action {
     FocusPanel(PanelId),
     HidePanel(PanelId),
     HideActivePanel,
+    Notification(NotificationAction),
     ToggleAllPanels,
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
@@ -240,6 +256,8 @@ pub(crate) enum Action {
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
     RetrySave(FileId),
+    SaveNbt(FileId),
+    ChooseNbtType(FileId, u64, msstudio::editor_engine::Revision, u32, u16),
     ManageProjects,
     DismissProjectNotice,
     OpenSearch,
@@ -292,10 +310,11 @@ pub(crate) struct Presentation {
     workspace: Workspace,
     projects: projects::Projects,
     logs: logs::LogsState,
+    notifications: notifications::Notifications,
     session: session::Session,
     settings: settings::SettingsState,
-    visible: [bool; 4],
-    restore_panels: Option<([bool; 4], Option<PanelId>)>,
+    visible: [bool; PanelId::ALL.len()],
+    restore_panels: Option<([bool; PanelId::ALL.len()], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     plugin_selection: Option<plugins::PluginTarget>,
@@ -336,9 +355,10 @@ impl Presentation {
             workspace: Workspace::default(),
             projects: projects::Projects::default(),
             logs: logs::LogsState::default(),
+            notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
-            visible: [true, true, false, false],
+            visible: [true, true, false, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -592,11 +612,13 @@ impl Presentation {
 
     fn show_panel(&mut self, panel: PanelId) -> bool {
         let mut changed = !self.panel_visible(panel);
-        // Левые инструментальные панели делят один остров, но не ширину.
+        // Панели на одной боковой полосе делят остров, но не ширину.
         match panel {
             PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
-            PanelId::Terminal | PanelId::Logs => {}
+            PanelId::Logs => changed |= self.hide_panel(PanelId::Notifications),
+            PanelId::Notifications => changed |= self.hide_panel(PanelId::Logs),
+            PanelId::Terminal => {}
         }
         self.visible[panel.index()] = true;
         self.focus_panel(panel) || changed
@@ -607,6 +629,9 @@ impl Presentation {
             return false;
         }
         self.visible[panel.index()] = false;
+        if panel == PanelId::Notifications {
+            self.notifications.mark_all_read();
+        }
         if self.focus == FocusTarget::Panel(panel) {
             self.set_focus(FocusTarget::Editor);
         }
@@ -619,7 +644,10 @@ impl Presentation {
     fn toggle_all_panels(&mut self) -> bool {
         if self.visible.iter().any(|&visible| visible) {
             self.restore_panels = Some((self.visible, self.maximized_panel));
-            self.visible = [false; 4];
+            if self.panel_visible(PanelId::Notifications) {
+                self.notifications.mark_all_read();
+            }
+            self.visible = [false; PanelId::ALL.len()];
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
@@ -887,6 +915,7 @@ impl Presentation {
                     self.show_panel(panel)
                 }
             }
+            Action::Notification(action) => return self.notification_action(action),
             Action::FocusPanel(panel) => self.focus_panel(panel),
             Action::HidePanel(panel) => self.hide_panel(panel),
             Action::HideActivePanel => match self.focus {
@@ -1060,6 +1089,16 @@ impl Presentation {
                     false
                 }
             }
+            Action::SaveNbt(file) if self.nbt_editor_actions_allowed() => {
+                self.workspace.request_nbt_save(file)
+            }
+            Action::ChooseNbtType(file, generation, revision, at, option)
+                if self.nbt_editor_actions_allowed() =>
+            {
+                self.workspace
+                    .select_nbt_type(file, generation, revision, at, option)
+            }
+            Action::SaveNbt(_) | Action::ChooseNbtType(..) => false,
             Action::RetrySave(file) => {
                 self.workspace.retry_save(file);
                 true

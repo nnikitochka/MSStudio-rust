@@ -2,7 +2,7 @@
 use super::error_key;
 use crate::{
     localization::Key,
-    presentation::{Effect, Presentation, ProjectOperation},
+    presentation::{Effect, NotificationSource, Presentation, ProjectOperation},
 };
 use msstudio::projects::{
     CoreDetection, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
@@ -362,7 +362,10 @@ impl Presentation {
                 dialog.loaded = true;
             }
             Ok(_) => dialog.notice = Some(Key::RunSettingsChanged),
-            Err(error) => dialog.notice = Some(error_key(error)),
+            Err(error) => {
+                dialog.notice = Some(error_key(error));
+                self.notify_project_failure(NotificationSource::Projects, error);
+            }
         }
         Effect::Changed
     }
@@ -433,7 +436,8 @@ impl Presentation {
                 }
             }
             Err(error) => {
-                self.projects.run_settings.as_mut().unwrap().notice = Some(error_key(error))
+                self.projects.run_settings.as_mut().unwrap().notice = Some(error_key(error));
+                self.notify_project_failure(NotificationSource::Projects, error);
             }
         }
         Effect::Changed

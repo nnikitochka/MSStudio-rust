@@ -17,6 +17,8 @@ fontique = { version = "=0.13.0", default-features = false, features = ["system"
 skrifa = { version = "=0.49.0", default-features = false, features = ["std", "autohint_shaping"] }
 # Включаем штатный Rust/Deflate без добавления отдельного бэкенда сжатия.
 flate2 = "=1.1.11"
+# Java NBT использует MUTF-8; эта версия уже присутствует в lock.
+simd_cesu8 = "=1.2.1"
 regex = "=1.13.2"
 # Только буквальные JAR-конфиги логгеров; DTD запрещён.
 roxmltree = "=0.21.3"

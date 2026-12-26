@@ -39,6 +39,7 @@ impl Workspace {
         }
         self.previews.remove(&id);
         self.images.remove(&id);
+        self.nbts.remove(&id);
         self.forget_edit(id);
         self.forget_cached_file(id);
         self.restore_text_metadata(id);

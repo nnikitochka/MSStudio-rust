@@ -512,6 +512,7 @@ impl Workspace {
         document.state.generation = self.edits.generation;
         self.edits.states.insert(id, document.state);
         self.images.remove(&id);
+        self.nbts.remove(&id);
         self.large_texts.remove(&id);
         self.track_resident(id);
         self.restore_text_metadata(id);
@@ -522,8 +523,13 @@ impl Workspace {
         true
     }
 
+    pub(super) fn next_edit_generation(&mut self) -> u64 {
+        self.edits.generation = self.edits.generation.wrapping_add(1);
+        self.edits.generation
+    }
+
     pub(crate) fn can_refresh_from_disk(&self, id: FileId) -> bool {
-        self.edits.states.get(&id).is_none_or(EditState::can_drop)
+        !self.nbt_pending(id) && self.edits.states.get(&id).is_none_or(EditState::can_drop)
     }
 
     pub(super) fn edit_evictable(&self, id: FileId) -> bool {
@@ -534,10 +540,12 @@ impl Workspace {
     }
 
     pub(crate) fn tab_has_pending_data(&self, id: FileId) -> bool {
-        self.edits
-            .states
-            .get(&id)
-            .is_some_and(|state| state.dirty() || state.written.is_some())
+        self.nbt_pending(id)
+            || self
+                .edits
+                .states
+                .get(&id)
+                .is_some_and(|state| state.dirty() || state.written.is_some())
             || self.deferred_tab(id).is_some_and(|tab| tab.recovery)
     }
 
@@ -559,10 +567,13 @@ impl Workspace {
     }
 
     pub(crate) fn edit_dirty(&self, id: FileId) -> bool {
-        self.edits.states.get(&id).is_some_and(EditState::dirty)
+        self.nbt_pending(id) || self.edits.states.get(&id).is_some_and(EditState::dirty)
     }
 
     pub(crate) fn can_edit(&self, id: FileId) -> bool {
+        if let Some(edit) = self.nbt_edit(id) {
+            return !edit.saving;
+        }
         self.edits
             .states
             .get(&id)
@@ -573,6 +584,9 @@ impl Workspace {
     }
 
     pub(crate) fn edit_generation(&self, id: FileId) -> u64 {
+        if let Some(edit) = self.nbt_edit(id) {
+            return edit.generation;
+        }
         self.edits
             .states
             .get(&id)
