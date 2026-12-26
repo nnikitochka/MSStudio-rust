@@ -2525,7 +2525,16 @@ mod tests {
         let pending = f.state.take_large_read_request().unwrap();
         // Another UI seek while the old read runs is replaceable intent,
         // not another project busy state or a second simultaneous worker.
-        let seek = |byte| Action::PageLargeFile(f.file, P::Seek { generation, byte });
+        let seek = |byte| {
+            Action::PageLargeFile(
+                f.file,
+                P::Seek {
+                    generation,
+                    byte,
+                    passive: false,
+                },
+            )
+        };
         assert_eq!(f.state.dispatch(seek(100_000)), Effect::Changed);
         assert_eq!(
             f.state.dispatch(seek(original.len() as u64)),
@@ -2624,6 +2633,7 @@ mod tests {
                 P::Seek {
                     generation,
                     byte: original.len() as u64,
+                    passive: false,
                 },
             ),
         );

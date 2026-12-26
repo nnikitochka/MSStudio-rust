@@ -16,6 +16,7 @@ pub(crate) enum LargePageAction {
     Seek {
         generation: u64,
         byte: u64,
+        passive: bool,
     },
     Shift {
         generation: u64,
@@ -223,9 +224,9 @@ impl Presentation {
             LargePageAction::Resume if !tab.loading && tab.page.is_none() => {
                 LargeWindowPosition::Seek(tab.offset.min(total))
             }
-            LargePageAction::Seek { generation, byte }
-                if generation == tab.generation && byte <= total && tab.page.is_some() =>
-            {
+            LargePageAction::Seek {
+                generation, byte, ..
+            } if generation == tab.generation && byte <= total && tab.page.is_some() => {
                 LargeWindowPosition::Seek(byte)
             }
             LargePageAction::Shift {
@@ -294,7 +295,10 @@ impl Presentation {
         self.projects.large_serial = self.projects.large_serial.wrapping_add(1);
         tab.serial = Some(self.projects.large_serial);
         tab.pending = Some(position);
-        if tab.seek_pending {
+        if matches!(
+            action,
+            LargePageAction::Resume | LargePageAction::Seek { passive: false, .. }
+        ) {
             self.focus = FocusTarget::Editor;
         }
         Effect::Changed

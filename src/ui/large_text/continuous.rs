@@ -444,6 +444,21 @@ fn keep(
             <= LARGE_WINDOW_KEEP_LINES)
         .then_some(range)
 }
+/// If an exceptionally large viewport fits more raw bytes than can be
+/// retained in an overlap, an actual overscroll still advances through
+/// the file. The next absolute window includes overlap; charge a viewport
+/// of wheel debt (at least one row), so this never becomes an idle loop.
+fn overflow_seek(page: &LargeTextPage, debt: f32, height: f32) -> Option<(u64, f32)> {
+    let step = height.max(metrics::EDITOR_LINE_HEIGHT);
+    if debt > 0. && page.end < page.total {
+        Some((page.end, (debt - step).max(0.)))
+    } else if debt < 0. && page.offset > 0 {
+        Some((page.offset - 1, (debt + step).min(0.)))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct View<'a> {
     pub owner: Id,
@@ -499,6 +514,7 @@ fn queue_seek(
             LargePageAction::Seek {
                 generation: model.stream_generation,
                 byte,
+                passive: false,
             },
         ));
     }
@@ -913,6 +929,24 @@ pub(super) fn show(
             } else if selected.is_some() {
                 limited = true;
                 nav.pending = 0.;
+            } else if !model.loading
+                && drag_direction == 0
+                && let Some((byte, remaining)) = overflow_seek(page, nav.pending, viewport.height())
+            {
+                // Very wide/tall view or a single unbroken fragment can
+                // have no local scroll range and exceed the overlap cap.
+                // Do not block a real wheel gesture or steal keyboard focus.
+                nav.seek = Some(byte);
+                nav.sent = None;
+                nav.pending = remaining;
+                actions.push(Action::PageLargeFile(
+                    model.id,
+                    LargePageAction::Seek {
+                        generation: model.stream_generation,
+                        byte,
+                        passive: true,
+                    },
+                ));
             }
         }
     }
@@ -998,6 +1032,24 @@ mod tests {
         let huge = page(100, &"x".repeat(LARGE_WINDOW_KEEP_BYTES + 1), 100000);
         assert!(keep(&huge, 100..101, Some(100..huge.end), 100, true).is_none());
     }
+    #[test]
+    fn oversized_visible_interval_can_advance_on_wheel_only() {
+        let huge = page(
+            100_000,
+            &"x".repeat(msstudio::projects::LARGE_WINDOW_BYTES),
+            500_000,
+        );
+        assert!(keep(&huge, huge.offset..huge.end, None, huge.offset, true).is_none());
+        assert_eq!(overflow_seek(&huge, 0., 1900.), None);
+        assert_eq!(overflow_seek(&huge, 30., 1900.), Some((huge.end, 0.)));
+        assert_eq!(
+            overflow_seek(&huge, -4000., 1900.),
+            Some((huge.offset - 1, -2100.))
+        );
+        let last = page(499_996, "tail", 500_000);
+        assert_eq!(overflow_seek(&last, 1., 1900.), None);
+    }
+
     #[test]
     fn row_prefixes_preserve_real_utf8_and_crlf_without_inserted_wrap_bytes() {
         let ctx = egui::Context::default();
