@@ -16,9 +16,9 @@ pub(crate) fn resolve_root(path: &Path) -> io::Result<PathBuf> {
     let canonical = fs::canonicalize(&path)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::unix::fs::MetadataExt;
-        let opened = File::from(open_registered_root(&canonical)?).metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        use super::file_identity::FileIdentity;
+        let opened = File::from(open_registered_root(&canonical)?);
+        if FileIdentity::from_file(&opened)? != FileIdentity::from_metadata(&metadata) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
     }
@@ -135,8 +135,8 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
             let fd = fs::openat(&directory, name, flags, Mode::empty())?;
             let after = fs::fstat(&fd)?;
             if FileType::from_raw_mode(after.st_mode) != FileType::RegularFile
-                || before.st_dev != after.st_dev
-                || before.st_ino != after.st_ino
+                || super::file_identity::FileIdentity::from_stat(&before)
+                    != super::file_identity::FileIdentity::from_stat(&after)
             {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput));
             }

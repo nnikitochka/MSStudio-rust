@@ -4,7 +4,7 @@ use super::{
     native::Signal,
     source::{CLOSE_WRITE, NAMES, Role, Source},
 };
-use crate::project_files::safe_open;
+use crate::project_files::{file_identity::FileIdentity, safe_open};
 use crate::projects::BUILD_CACHE_DIR;
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode},
@@ -25,18 +25,13 @@ const MAX_WATCHES: usize = 4096;
 const MAX_STRUCTURE_WATCHES: usize = MAX_WATCHES - 2;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 48;
-type Identity = (u64, u64);
-type ContentIdentity = (Identity, Option<Identity>);
-fn identity(fd: &OwnedFd) -> io::Result<Identity> {
-    let stat = fs::fstat(fd)?;
-    Ok((stat.st_dev, stat.st_ino))
-}
+type ContentIdentity = (FileIdentity, Option<FileIdentity>);
 fn retry() -> io::Error {
     io::ErrorKind::WouldBlock.into()
 }
-fn check(path: &Path, expected: Identity) -> io::Result<()> {
+fn check(path: &Path, expected: FileIdentity) -> io::Result<()> {
     let current = safe_open::open_registered_root(path).map_err(|_| retry())?;
-    if identity(&current)? != expected {
+    if FileIdentity::from_fd(&current)? != expected {
         return Err(retry());
     }
     Ok(())
@@ -232,7 +227,7 @@ impl Watches {
         };
         if self
             .content_identity
-            .is_none_or(|(root_id, _)| identity(&root).ok() != Some(root_id))
+            .is_none_or(|(root_id, _)| FileIdentity::from_fd(&root).ok() != Some(root_id))
         {
             return true;
         }
@@ -297,7 +292,7 @@ impl Watches {
             if chain.len() >= MAX_DEPTH {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
-            let id = identity(&dir)?;
+            let id = FileIdentity::from_fd(&dir)?;
             structure.add(&dir, Role::Ancestor(name.to_owned()), None)?;
             chain.push((traversed.clone(), id));
             match fs::openat(&dir, name, safe_open::OPEN_DIRECTORY, Mode::empty()) {
@@ -321,7 +316,7 @@ impl Watches {
                 }
             }
         }
-        let root_id = identity(&dir)?;
+        let root_id = FileIdentity::from_fd(&dir)?;
         chain.push((traversed, root_id));
         let child_name = match kind {
             WatchDirectory::Build => "plugins",
@@ -354,7 +349,7 @@ impl Watches {
                 None
             }
         };
-        let child_id = child.as_ref().map(identity).transpose()?;
+        let child_id = child.as_ref().map(FileIdentity::from_fd).transpose()?;
         let ids = (root_id, child_id);
         let reusable = !force_artifacts
             && kind == WatchDirectory::Build
@@ -393,7 +388,7 @@ impl Watches {
         }
         let fresh = fs::openat(&dir, child_name, safe_open::OPEN_DIRECTORY, Mode::empty());
         match (child_id, fresh) {
-            (Some(old), Ok(new)) if identity(&new)? == old => {}
+            (Some(old), Ok(new)) if FileIdentity::from_fd(&new)? == old => {}
             (None, Err(_)) => {}
             _ => return Err(retry()),
         }

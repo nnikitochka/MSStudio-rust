@@ -4,11 +4,10 @@ use super::{
     native::Signal,
     source::{CONTENT, Role, Source},
 };
-use crate::project_files::safe_open;
+use crate::project_files::{file_identity::FileIdentity, safe_open};
 use std::{
     fs::File,
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -35,13 +34,12 @@ impl CheckedDirectory {
         // FSEvents cannot subscribe by fd. Require the precise canonical spelling
         // and ordinary inode of both the requested and canonical paths before
         // and after the synchronous call (including case aliases on APFS).
-        let expected = self.file.metadata()?;
+        let expected = FileIdentity::from_file(&self.file)?;
         for path in [&self.requested, &self.path] {
             let current = File::from(
                 safe_open::open_registered_root(path).map_err(|_| io::ErrorKind::WouldBlock)?,
             );
-            let actual = current.metadata()?;
-            if expected.dev() != actual.dev() || expected.ino() != actual.ino() {
+            if expected != FileIdentity::from_file(&current)? {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }

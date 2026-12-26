@@ -19,13 +19,7 @@ impl FileStamp {
     }
 }
 
-/// dev+inode, без mount ID: bind mount может давать другой путь к тому
-/// же физическому файлу. Используем только для защиты/поиска alias.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PhysicalFile {
-    pub device: (u32, u32),
-    pub inode: u128,
-}
+pub(super) use crate::project_files::file_identity::FileIdentity as PhysicalFile;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PhysicalEntry {

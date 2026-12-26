@@ -1,5 +1,8 @@
 //! Windows: проверяем каждый компонент, держим цепочку каталогов открытой
 //! без FILE_SHARE_DELETE, открываем конечный объект без reparse.
+pub(crate) use crate::project_files::file_identity::windows::{
+    IdentityWithLinks as FileIdentity, for_file as file_identity,
+};
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
@@ -15,10 +18,9 @@ use std::{
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo,
+    GetFileType, SetFileInformationByHandle,
 };
 
 use windows_sys::{
@@ -392,36 +394,6 @@ fn open_directory(path: &Path, share: u32) -> io::Result<File> {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     Ok(file)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FileIdentity {
-    pub(crate) volume: u64,
-    pub(crate) id: [u8; 16],
-    pub(crate) links: u32,
-}
-
-pub(crate) fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let mut identity = FILE_ID_INFO::default();
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: обе структуры имеют точные размеры, HANDLE валиден.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&mut identity as *mut FILE_ID_INFO).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    } == 0
-        || unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(FileIdentity {
-        volume: identity.VolumeSerialNumber,
-        id: identity.FileId.Identifier,
-        links: info.nNumberOfLinks,
-    })
 }
 
 /// Переименование именно открытой записи. Для замены вызывающий код

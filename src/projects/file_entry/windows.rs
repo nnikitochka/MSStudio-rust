@@ -33,10 +33,7 @@ pub(in crate::projects) struct Identity {
 }
 impl Identity {
     pub(in crate::projects) fn physical(self) -> PhysicalFile {
-        PhysicalFile {
-            device: ((self.volume >> 32) as u32, self.volume as u32),
-            inode: u128::from_le_bytes(self.id),
-        }
+        PhysicalFile::from_windows_id(self.volume, self.id)
     }
 }
 
@@ -339,10 +336,10 @@ pub(in crate::projects) fn physical_slot(
         if !f.metadata()?.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        identity(&f).map(Identity::physical)
+        PhysicalFile::from_file(&f)
     })
     .transpose()?;
-    Ok((identity(parent.handle())?.physical(), file))
+    Ok((PhysicalFile::from_file(parent.handle())?, file))
 }
 
 #[cfg(test)]

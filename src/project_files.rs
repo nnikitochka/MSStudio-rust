@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod directory;
+pub(crate) mod file_identity;
 pub(crate) mod safe_open;
 #[cfg(test)]
 mod tests;
