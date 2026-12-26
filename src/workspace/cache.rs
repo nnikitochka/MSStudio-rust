@@ -17,6 +17,7 @@ const TAB_METADATA_BUDGET: usize = 768 * 1024;
 pub(crate) enum DeferredError {
     Read(ImagePreviewError),
     CacheFull,
+    RecoveryLarge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,7 +91,11 @@ impl Workspace {
     }
 
     pub(super) fn defer_tab(&mut self, id: FileId, recovery: bool) -> bool {
-        if !self.can_open_tab(id) || self.has_preview(id) || self.image_tab(id).is_some() {
+        if !self.can_open_tab(id)
+            || self.has_preview(id)
+            || self.image_tab(id).is_some()
+            || self.large_text(id).is_some()
+        {
             return false;
         }
         if !self.open_files.contains(&id) {

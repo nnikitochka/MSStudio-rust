@@ -20,6 +20,7 @@ mod file_copy;
 mod file_entry;
 mod images;
 mod import;
+mod large_text;
 mod logger_profile;
 mod logs;
 mod materials;
@@ -79,7 +80,15 @@ pub use undo::{
     FileUndo, UndoChange, UndoFailure, UndoKind, UndoOutcome, UndoRebase, UndoReceipt, UndoRequest,
 };
 
+pub use large_text::{
+    LARGE_TEXT_CONFIRM_BYTES, LargePagePosition, LargeText, LargeTextPage,
+    validate_large_editor_shape,
+};
+
+/// Small automatic editor/search/analysis limit, independent of explicit full mode.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Upper bound for explicitly admitted full editor documents and durable drafts.
+pub const MAX_FULL_EDIT_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_ROOTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -407,6 +416,14 @@ impl Project {
 /// без изменений; BOM — допустимый символ Unicode.
 pub fn validate_text(text: &str) -> Result<(), ProjectError> {
     if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(ProjectError::FileTooLarge);
+    }
+    validate_edit_text(text)
+}
+
+/// Validates actual UTF-8 bytes for the independently capped full editor.
+pub fn validate_edit_text(text: &str) -> Result<(), ProjectError> {
+    if text.len() > MAX_FULL_EDIT_BYTES {
         return Err(ProjectError::FileTooLarge);
     }
     if text.chars().any(|ch| {

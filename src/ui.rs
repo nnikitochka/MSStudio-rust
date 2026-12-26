@@ -17,6 +17,7 @@ mod double_shift;
 mod editor;
 mod file_drop;
 mod icons;
+mod large_text;
 mod layout;
 mod logs;
 mod materials;
@@ -697,6 +698,8 @@ impl Studio {
             self.apply_effect(ui.ctx(), effect);
             let effect = self.presentation.request_active_image();
             self.apply_effect(ui.ctx(), effect);
+            let effect = self.presentation.request_active_large_text();
+            self.apply_effect(ui.ctx(), effect);
         }
         // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
         if self.pending_edit_exit.is_none()
@@ -886,6 +889,12 @@ impl Studio {
         if let Some(uncertain) = self.presentation.move_uncertain_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.move_uncertain_modal(ui, uncertain);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(large) = self.presentation.large_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.large_text_modal(ui, large);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }

@@ -11,7 +11,9 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 mod structure;
 use structure::Expansion;
 
-use super::{Documents, EditState, MAX_EDIT_BYTES};
+#[cfg(test)]
+use super::MAX_EDIT_BYTES;
+use super::{Documents, EditState};
 use crate::workspace::{
     AnalysisSnapshot, FileId, MAX_EDITOR_LINE_COLUMNS, MAX_EDITOR_LINES, PreviewMetadata,
     PreviewText, SyntaxAnalysis, Workspace,
@@ -217,7 +219,7 @@ impl BufferState {
         })
     }
 
-    fn preview(&self) -> PreviewText {
+    pub(super) fn preview(&self) -> PreviewText {
         PreviewText::from_buffer(self.buffer.view().clone(), self.metadata.clone())
     }
 
@@ -331,7 +333,7 @@ impl BufferState {
         value: &str,
         guard: impl FnOnce(EditImpact) -> bool,
     ) -> Result<EditOutcome, EditError> {
-        let value = normalize_input(value)?;
+        let value = normalize_input(value, self.buffer.text_limit_bytes())?;
         let range = self.buffer.selections().primary().range();
         let selection = Selection::caret(range.start + value.len());
         self.replace_tracked(range, &value, selection, guard)
@@ -355,7 +357,7 @@ impl BufferState {
         {
             return Err(EditError::InvalidBoundary);
         }
-        let value = normalize_input(text)?;
+        let value = normalize_input(text, self.buffer.text_limit_bytes())?;
         if value.is_empty() {
             return Ok(EditOutcome::Unchanged);
         }
@@ -580,7 +582,7 @@ impl BufferState {
             .ok_or(EditError::InvalidBoundary)?;
         // План поиска уже описан в нормализованных байтах. Скрытая
         // нормализация изменила бы рассчитанную позицию следующего совпадения.
-        if text.len() > MAX_EDIT_BYTES {
+        if text.len() > self.buffer.text_limit_bytes() {
             return Err(EditError::FileTooLarge);
         }
         let selection = Selection::caret(range.start + text.len());
@@ -766,7 +768,10 @@ impl Documents {
 
     pub(in crate::workspace) fn buffer_bytes(&self, id: FileId) -> Option<usize> {
         let state = self.states.get(&id)?;
-        Some(state.editor_buffer.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+        Some(
+            (state.editor_buffer.as_ref()?.retained_bytes() + state.disk_snapshot_bytes())
+                .max(state.full_limit.map_or(0, super::full_weight)),
+        )
     }
 
     pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) {
@@ -861,6 +866,7 @@ impl Workspace {
             return feedback;
         }
         let disk_bytes = state.disk_snapshot_bytes();
+        let full_weight = state.full_limit.map(super::full_weight);
         let mut text_changed = false;
         if state
             .editor_buffer
@@ -906,7 +912,9 @@ impl Workspace {
                         && max_columns <= MAX_EDITOR_LINE_COLUMNS
                         && self.reserve_preview(
                             input.id,
-                            impact.upper_retained_bytes + disk_bytes + metadata_bytes,
+                            full_weight.unwrap_or(
+                                impact.upper_retained_bytes + disk_bytes + metadata_bytes,
+                            ),
                         )
                 };
                 let outcome = match event {
@@ -1224,12 +1232,13 @@ impl Workspace {
 /// CRLF сокращается максимум вдвое. Проверяем предел сначала для сырого
 /// ввода, затем для точной нормализованной длины до выделения новой строки.
 /// Дальнейшие ограничения итогового документа проверяет транзакция.
-fn normalize_input(text: &str) -> Result<Cow<'_, str>, EditError> {
-    if text.len() > MAX_EDIT_BYTES * 2 {
+fn normalize_input(text: &str, limit: usize) -> Result<Cow<'_, str>, EditError> {
+    let limit = limit.min(4 * 1024 * 1024);
+    if text.len() > limit * 2 {
         return Err(EditError::FileTooLarge);
     }
     if !text.contains('\r') {
-        return if text.len() <= MAX_EDIT_BYTES {
+        return if text.len() <= limit {
             Ok(Cow::Borrowed(text))
         } else {
             Err(EditError::FileTooLarge)
@@ -1242,7 +1251,7 @@ fn normalize_input(text: &str) -> Result<Cow<'_, str>, EditError> {
         .filter(|pair| *pair == b"\r\n")
         .count();
     let len = text.len() - crlf;
-    if len > MAX_EDIT_BYTES {
+    if len > limit {
         return Err(EditError::FileTooLarge);
     }
 

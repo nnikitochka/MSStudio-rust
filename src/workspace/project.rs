@@ -27,6 +27,7 @@ impl Workspace {
             }
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.large_texts.remove(&id);
             self.forget_edit(id);
             self.cache.forget(id);
             if self.open_files.contains(&id) {
@@ -157,6 +158,7 @@ impl Workspace {
             self.files.remove(&id);
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.large_texts.remove(&id);
             self.forget_edit(id);
             self.carets.remove(&id);
             self.cache.forget(id);
@@ -502,6 +504,7 @@ impl Workspace {
             self.files.remove(&id);
             self.previews.remove(&id);
             self.images.remove(&id);
+            self.large_texts.remove(&id);
             self.forget_edit(id);
             self.carets.remove(&id);
             self.cache.forget(id);
@@ -783,6 +786,7 @@ impl Workspace {
                 self.files.remove(&id);
                 self.previews.remove(&id);
                 self.images.remove(&id);
+                self.large_texts.remove(&id);
                 self.forget_edit(id);
                 self.carets.remove(&id);
                 self.cache.forget(id);

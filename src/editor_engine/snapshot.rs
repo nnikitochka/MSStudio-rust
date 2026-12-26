@@ -55,6 +55,8 @@ impl DocumentSnapshot {
         size: usize,
     ) {
         if edits.len() == 1
+            && (size <= crate::projects::MAX_FILE_BYTES as usize
+                || size <= self.content.text.capacity())
             && let Some(content) = Arc::get_mut(&mut self.content)
         {
             let (range, value) = edits.next().expect("одна правка");

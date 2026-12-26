@@ -2,7 +2,7 @@ use std::{collections::VecDeque, ops::Range};
 
 use super::SelectionSet;
 
-const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 256;
 pub(super) struct Delta {
     pub(super) before: usize,

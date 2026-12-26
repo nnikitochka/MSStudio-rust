@@ -3,7 +3,10 @@
 
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 use eframe::egui::Context;
@@ -515,6 +518,7 @@ fn execute(
                                     &project,
                                     recovery.as_ref().map_err(|error| *error),
                                     file,
+                                    true,
                                 )
                             });
                     }
@@ -526,11 +530,11 @@ fn execute(
                         Ok(paths) => {
                             workspace.recovery_incomplete =
                                 workspace.restore_recovery(&paths, |file| {
-                                    read_document(
-                                        &project,
-                                        recovery.as_ref().map_err(|error| *error),
-                                        file,
-                                    )
+                                    let store = recovery.as_ref().map_err(|error| *error)?;
+                                    if is_large_draft(store, &project, file)? {
+                                        return Ok(None);
+                                    }
+                                    read_document(&project, Ok(store), file).map(Some)
                                 });
                         }
                         Err(_) => workspace.recovery_incomplete = true,
@@ -627,6 +631,46 @@ fn execute(
             id,
             result: load_file(repository, recovery, project, &source, &binding),
         },
+        ProjectOperation::ReadFullFile { id, handle, limit } => {
+            let result = repository.and_then(|repo| {
+                repo.with_project(&handle.project(), |project| {
+                    let store = recovery.as_ref().map_err(|error| *error)?;
+                    let source = handle.source();
+                    let size =
+                        usize::try_from(handle.size()).map_err(|_| ProjectError::FileTooLarge)?;
+                    if size > limit || limit > msstudio::projects::MAX_FULL_EDIT_BYTES {
+                        return Err(ProjectError::FileTooLarge);
+                    }
+                    store.check_full_edit_capacity(project, source, size, limit)?;
+                    let disk = project.read_full_large_text(&handle).map_err(|error| {
+                        unavailable_root(project, source.root_id()).unwrap_or(error)
+                    })?;
+                    let draft = store.recover(project, source, Some(&disk))?;
+                    if let Some(draft) = &draft {
+                        validate_large_recovery(draft)?;
+                    }
+                    LoadedDocument::new_full(disk, Ok(draft), source.relative_path(), limit)
+                        .map(Box::new)
+                })
+            });
+            ProjectCompletion::FullFileRead { id, handle, result }
+        }
+        ProjectOperation::ReadLargePage {
+            id,
+            handle,
+            position,
+        } => {
+            let result = repository.and_then(|repo| {
+                repo.with_project(&handle.project(), |project| {
+                    project
+                        .read_large_text_page(&handle, position)
+                        .map_err(|error| {
+                            unavailable_root(project, handle.source().root_id()).unwrap_or(error)
+                        })
+                })
+            });
+            ProjectCompletion::LargePageRead { id, handle, result }
+        }
         ProjectOperation::LoadImage {
             binding,
             project,
@@ -716,13 +760,21 @@ fn classify_file(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
     source: &ProjectFileId,
+    restoring: bool,
 ) -> Result<RestoredFile, ProjectError> {
+    if restoring
+        && let Ok(store) = recovery
+        && is_large_draft(store, project, source)?
+    {
+        return Ok(RestoredFile::DeferredRecovery);
+    }
     if let Ok(Some(format)) = project.probe_image(source) {
         if let Ok(store) = recovery {
             // Если конкретный черновик нельзя прочитать, ошибка не должна
             // незаметно уступить место картинке. В отсутствие всего хранилища
             // всё ещё доступен безопасный просмотр изображения.
             if let Some(draft) = store.recover(project, source, None)? {
+                validate_large_recovery(&draft)?;
                 return Ok(RestoredFile::Text(Box::new(LoadedDocument::conflict(
                     draft,
                     source.relative_path(),
@@ -731,9 +783,14 @@ fn classify_file(
         }
         return Ok(RestoredFile::Image(format));
     }
-    read_document(project, recovery, source)
-        .map(Box::new)
-        .map(RestoredFile::Text)
+    match read_document(project, recovery, source) {
+        Ok(document) => Ok(RestoredFile::Text(Box::new(document))),
+        Err(ProjectError::FileTooLarge) => project
+            .inspect_large_text(source)
+            .map(Arc::new)
+            .map(RestoredFile::LargeText),
+        Err(error) => Err(error),
+    }
 }
 
 fn load_file(
@@ -765,8 +822,26 @@ fn load_bound_file(
     recovery: Result<&RecoveryRepository, ProjectError>,
     source: &ProjectFileId,
 ) -> Result<LoadedFile, ImagePreviewError> {
-    match classify_file(project, recovery, source).map_err(ImagePreviewError::Project)? {
+    match classify_file(project, recovery, source, false).map_err(ImagePreviewError::Project)? {
         RestoredFile::Text(document) => Ok(LoadedFile::Text(document)),
+        RestoredFile::DeferredRecovery => {
+            Err(ImagePreviewError::Project(ProjectError::RecoveryConflict))
+        }
+        RestoredFile::LargeText(handle) => {
+            let page = if handle.needs_confirmation() {
+                None
+            } else {
+                Some(
+                    project
+                        .read_large_text_page(
+                            &handle,
+                            msstudio::projects::LargePagePosition::From(0),
+                        )
+                        .map_err(ImagePreviewError::Project)?,
+                )
+            };
+            Ok(LoadedFile::LargeText(handle, page))
+        }
         RestoredFile::Image(_) => match project.read_image(source) {
             Ok(image) => Ok(LoadedFile::Image(image)),
             // Сигнатура BMP/GIF может встретиться и в текстовом файле;
@@ -779,6 +854,25 @@ fn load_bound_file(
     }
 }
 
+fn is_large_draft(
+    store: &RecoveryRepository,
+    project: &Project,
+    source: &ProjectFileId,
+) -> Result<bool, ProjectError> {
+    Ok(store
+        .draft_lengths(project, source)?
+        .is_some_and(|(base, text)| base.max(text) as u64 > msstudio::projects::MAX_FILE_BYTES))
+}
+
+fn validate_large_recovery(draft: &msstudio::projects::RecoveryDraft) -> Result<(), ProjectError> {
+    for text in [&draft.baseline, &draft.text] {
+        if text.len() as u64 > msstudio::projects::MAX_FILE_BYTES {
+            msstudio::projects::validate_large_editor_shape(text)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_document(
     project: &Project,
     recovery: Result<&RecoveryRepository, ProjectError>,
@@ -787,13 +881,36 @@ fn read_document(
     match project.read_text(source) {
         Ok(disk) => {
             let draft = recovery.and_then(|store| store.recover(project, source, Some(&disk)));
-            Ok(LoadedDocument::new(disk, draft, source.relative_path()))
+            if let Ok(Some(draft)) = &draft {
+                validate_large_recovery(draft)?;
+            }
+            let mut document = LoadedDocument::new(disk, draft, source.relative_path());
+            document.prepare_buffer();
+            Ok(document)
         }
         Err(error) => {
-            let draft = recovery.and_then(|store| store.recover(project, source, None))?;
-            draft
-                .map(|draft| LoadedDocument::conflict(draft, source.relative_path()))
-                .ok_or(error)
+            let store = recovery?;
+            let Some(draft) = store.recover(project, source, None)? else {
+                return Err(error);
+            };
+            validate_large_recovery(&draft)?;
+            if error == ProjectError::FileTooLarge
+                && draft.baseline.len().max(draft.text.len()) as u64
+                    > msstudio::projects::MAX_FILE_BYTES
+                && let Ok(disk) = project.read_editor_text(source)
+            {
+                let recovered = if disk == draft.text {
+                    store.recover(project, source, Some(&disk))?
+                } else {
+                    Some(draft)
+                };
+                let mut document = LoadedDocument::new(disk, Ok(recovered), source.relative_path());
+                document.prepare_buffer();
+                return Ok(document);
+            }
+            let mut document = LoadedDocument::conflict(draft, source.relative_path());
+            document.prepare_buffer();
+            Ok(document)
         }
     }
 }
@@ -823,7 +940,8 @@ fn execute_save(
             }
         })
     });
-    let analysis = (job.phase == SavePhase::Record).then(|| job.analyze());
+    let analysis =
+        (job.phase == SavePhase::Record && job.full_limit.is_none()).then(|| job.analyze());
     SaveResult {
         job,
         result,
@@ -2263,6 +2381,127 @@ mod tests {
                 .revision,
             commands,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_file_safe_view_full_consent_autosave_and_deferred_recovery() {
+        use crate::presentation::{EditorInput as E, LargePageAction as P};
+        // Ordinary LF text larger than the search/automatic editor limit.
+        let original = format!("{}\n", "x".repeat(1023)).repeat(2048);
+        let mut f = EditingFixture::for_file("large.txt", &original);
+        let path = f.root.join("large.txt");
+        let page = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert_eq!(page.offset, 0);
+        assert!(page.end < page.total);
+        assert!(f.state.model().editor.document.is_none());
+        assert!(!f.state.model().editor.tabs[0].dirty);
+
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(f.file, P::Last),
+        );
+        let end = f.state.model().editor.large_text.unwrap().page.unwrap();
+        assert_eq!(end.end, original.len() as u64);
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(f.file, P::Full),
+        );
+        let first = f.state.large_dialog_model().unwrap();
+        assert!(first.full_limit.unwrap() >= original.len());
+        action(&mut f.state, &f.repo, first.cancel);
+        assert!(f.state.model().editor.large_text.is_some());
+        assert!(f.state.model().editor.document.is_none());
+        action(
+            &mut f.state,
+            &f.repo,
+            Action::PageLargeFile(f.file, P::Full),
+        );
+        let confirm = f.state.large_dialog_model().unwrap();
+        assert_eq!(f.state.dispatch(first.confirm), Effect::None);
+        let Effect::Project(op) = f.state.dispatch(confirm.confirm) else {
+            panic!("confirmed full")
+        };
+        let result = execute(
+            Ok(f.repo.clone()),
+            Ok(f.recovery.clone()),
+            Ok(TrashRepository::home_only(
+                f.repo.storage_path().to_path_buf(),
+            )),
+            op,
+        );
+        f.state.complete_project(result);
+        assert!(f.state.model().editor.large_text.is_none());
+        assert!(f.state.model().editor.document.unwrap().editable);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let now = std::time::Instant::now();
+        let input = editor_batch(&f.state, vec![E::Insert("ё".into())]);
+        assert!(f.state.apply_editor_batch(input, now).text_changed);
+        let updated = format!("ё{original}");
+        let record = f.state.next_save(now, true).0.expect("large draft");
+        assert_eq!(record.phase, SavePhase::Record);
+        f.save(record).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let restored = f.fresh();
+        let id = restored.active_file().unwrap();
+        assert!(restored.deferred_tab(id).is_some_and(|tab| tab.recovery
+            && tab.state
+                == crate::workspace::DeferredState::Failed(
+                    crate::workspace::DeferredError::RecoveryLarge
+                )));
+        assert!(!restored.has_preview(id));
+        assert!(restored.tab_has_pending_data(id));
+        let commit = f.state.next_save(now, true).0.expect("large saved");
+        assert_eq!(commit.phase, SavePhase::Commit);
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        action(&mut f.state, &f.repo, Action::OpenEconomicFile(f.file));
+        assert!(f.state.model().editor.large_text.is_some());
+        assert!(f.state.model().editor.document.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_approval_cannot_authorize_replaced_file() {
+        use msstudio::projects::LARGE_TEXT_CONFIRM_BYTES;
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("huge.txt");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(LARGE_TEXT_CONFIRM_BYTES + 1)
+            .unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        repo.add_root(&project_id, "root", &root).unwrap();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let TreeId::File(id) = state.model().project.unwrap().rows[0].id else {
+            panic!("file")
+        };
+        action(&mut state, &repo, Action::OpenFile(id));
+        let modal = state.large_dialog_model().expect("actual size consent");
+        assert_eq!(modal.size, LARGE_TEXT_CONFIRM_BYTES + 1);
+        assert!(state.model().editor.large_text.unwrap().page.is_none());
+        action(&mut state, &repo, modal.cancel);
+        assert!(state.model().editor.tabs.is_empty());
+        action(&mut state, &repo, Action::OpenFile(id));
+        let modal = state.large_dialog_model().unwrap();
+        fs::write(&path, "replaced").unwrap();
+        action(&mut state, &repo, modal.confirm);
+        let large = state.model().editor.large_text.unwrap();
+        assert!(large.page.is_none());
+        assert_eq!(
+            large.error,
+            Some(crate::localization::Key::LargeTextChanged)
+        );
+        assert!(state.model().editor.document.is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), "replaced");
     }
 
     #[cfg(target_os = "linux")]

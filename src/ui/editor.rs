@@ -57,7 +57,22 @@ impl Studio {
         actions: &mut Vec<Action>,
     ) -> Option<DocumentUpdate> {
         find::retain_log_viewer(ui.ctx(), model.log.as_ref().map(|log| log.id));
-        if model.log.as_ref().is_none_or(|log| !log.active) {
+        find::retain_large_viewer(
+            ui.ctx(),
+            model
+                .large_text
+                .as_ref()
+                .map(|large| find::large_widget(model.epoch, large.id)),
+        );
+        if model
+            .log
+            .as_ref()
+            .is_none_or(|log| !log.active || log.page.is_none())
+            && model
+                .large_text
+                .as_ref()
+                .is_none_or(|large| large.page.is_none())
+        {
             super::logs::clear_viewer_cache(ui.ctx());
         }
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
@@ -107,6 +122,8 @@ impl Studio {
         let mut mode_changed = false;
         let control_width = if markdown_owner.is_some() {
             220_f32.min(tab_header.width() * 0.5)
+        } else if model.full_mode.is_some() {
+            170_f32.min(tab_header.width() * 0.5)
         } else {
             0.
         };
@@ -192,6 +209,31 @@ impl Studio {
                 }
             }
         }
+        if let Some((id, can_switch)) = model.full_mode {
+            let controls = tab_header.with_min_x(tab_area.right() + 2.);
+            let mut child = section(
+                ui,
+                "full-editor-mode",
+                controls,
+                Layout::left_to_right(Align::Center),
+            );
+            let response = child
+                .add_enabled(
+                    can_switch,
+                    eframe::egui::Button::new(
+                        self.localization
+                            .text(crate::localization::Key::LargeTextEconomic),
+                    ),
+                )
+                .on_disabled_hover_text(
+                    self.localization
+                        .text(crate::localization::Key::LargeTextEconomicPending),
+                );
+            if response.clicked() {
+                actions.push(Action::OpenEconomicFile(id));
+                mode_changed = true;
+            }
+        }
         let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
@@ -206,6 +248,11 @@ impl Studio {
         {
             header_divider(ui, header, self.palette);
             self.log_viewer(ui, body, log, model.active, actions);
+            return None;
+        }
+        if let Some(large) = &model.large_text {
+            header_divider(ui, header, self.palette);
+            self.large_text_viewer(ui, body, model.epoch, large, model.active, actions);
             return None;
         }
         if let Some(image) = &model.image {
@@ -1246,6 +1293,8 @@ mod tests {
             document: Some(document),
             image: None,
             deferred: None,
+            large_text: None,
+            full_mode: None,
             empty_prompt: Key::EditorEmpty,
             empty_shortcut: Key::EditorEmptyShortcut,
             active: true,

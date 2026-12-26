@@ -21,6 +21,8 @@ use crate::{
 use super::{Action, Effect, ExternalOpenTarget, FilePathKind, FocusTarget, PanelId, Presentation};
 
 mod deletion;
+mod large_text;
+pub(crate) use large_text::{LargeDialogModel, LargePageAction};
 mod file_copy;
 pub(crate) use file_copy::{CopyTask, PasteTask, PasteUpdate};
 mod materials;
@@ -139,6 +141,16 @@ pub(crate) enum ProjectOperation {
         id: FileId,
         source: ProjectFileId,
     },
+    ReadFullFile {
+        id: FileId,
+        handle: Arc<msstudio::projects::LargeText>,
+        limit: usize,
+    },
+    ReadLargePage {
+        id: FileId,
+        handle: Arc<msstudio::projects::LargeText>,
+        position: msstudio::projects::LargePagePosition,
+    },
     LoadImage {
         binding: RootBinding,
         project: ProjectId,
@@ -238,6 +250,16 @@ pub(crate) enum ProjectCompletion {
         project: ProjectId,
         id: FileId,
         result: Result<LoadedFile, ImagePreviewError>,
+    },
+    FullFileRead {
+        id: FileId,
+        handle: Arc<msstudio::projects::LargeText>,
+        result: Result<Box<crate::workspace::LoadedDocument>, ProjectError>,
+    },
+    LargePageRead {
+        id: FileId,
+        handle: Arc<msstudio::projects::LargeText>,
+        result: Result<msstudio::projects::LargeTextPage, ProjectError>,
     },
     ImageLoaded {
         project: ProjectId,
@@ -348,6 +370,8 @@ pub(super) struct Projects {
     picked_path: Option<PathBuf>,
     busy: Option<Key>,
     pending_read: Option<(FileId, bool)>,
+    pub(super) large_confirmation: Option<large_text::LargeConfirmation>,
+    large_serial: u64,
     undo_history: Vec<undo::UndoEntry>,
     undo: undo::UndoState,
     file_clipboard: Option<(u64, Arc<PreparedCopy>)>,
@@ -417,9 +441,10 @@ impl Projects {
             ProjectOperation::MaintainRoot { .. } | ProjectOperation::ProbeRoot { .. } => {
                 Key::ProjectRootChecking
             }
-            ProjectOperation::ReadFile { .. } | ProjectOperation::LoadImage { .. } => {
-                Key::ProjectReadingFile
-            }
+            ProjectOperation::ReadFile { .. }
+            | ProjectOperation::LoadImage { .. }
+            | ProjectOperation::ReadLargePage { .. }
+            | ProjectOperation::ReadFullFile { .. } => Key::ProjectReadingFile,
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
             ProjectOperation::UndoFile(_) => Key::ProjectUndoRunning,
             ProjectOperation::PrepareCopy(_) => Key::ProjectCopyChecking,
@@ -592,6 +617,7 @@ impl Presentation {
             || self.projects.run_settings.is_some()
             || self.tree_path_picker.is_some()
             || self.naming_active()
+            || self.projects.large_confirmation.is_some()
     }
     pub(super) fn project_busy(&self) -> bool {
         self.projects.busy.is_some()
@@ -1344,6 +1370,20 @@ impl Presentation {
                     // Не воскрешаем её результатом фоновой операции.
                 } else if self.workspace.accept_loaded_file(id, preview) {
                     self.focus = FocusTarget::Editor;
+                    if pending_read == Some((id, false))
+                        && let Some(tab) = self.workspace.large_text(id)
+                        && tab.handle.needs_confirmation()
+                        && tab.page.is_none()
+                    {
+                        session.large_serial = session.large_serial.wrapping_add(1);
+                        session.large_confirmation = Some(large_text::LargeConfirmation {
+                            id,
+                            epoch: self.workspace.epoch(),
+                            serial: session.large_serial,
+                            full_limit: None,
+                            handle: tab.handle.clone(),
+                        });
+                    }
                     if let Some((file, line, column)) = pending_caret
                         && file == id
                         && self.workspace.has_preview(id)
@@ -1354,6 +1394,57 @@ impl Presentation {
                     self.workspace
                         .fail_deferred_load(id, crate::workspace::DeferredError::CacheFull);
                     session.notice = Some(Key::ProjectPreviewLimit);
+                }
+            }
+            ProjectCompletion::FullFileRead { id, handle, result } => {
+                if self.workspace.active_file() == Some(id)
+                    && self.workspace.project_id() == Some(handle.project())
+                    && let Some(tab) = self.workspace.large_text_mut(id)
+                    && tab.loading
+                    && tab.handle == handle
+                {
+                    tab.loading = false;
+                    match result {
+                        Ok(document) => {
+                            if !self.workspace.insert_loaded(id, *document) {
+                                if let Some(tab) = self.workspace.large_text_mut(id) {
+                                    tab.full_error = Some(ProjectError::FileTooLarge);
+                                }
+                            } else {
+                                changed = true;
+                                self.focus = FocusTarget::Editor;
+                            }
+                        }
+                        Err(error) => {
+                            tab.full_error = Some(error);
+                            if error == ProjectError::SaveConflict {
+                                tab.error = Some(error);
+                            }
+                            changed |= self.workspace.apply_file_root_failure(id, error.into());
+                        }
+                    }
+                }
+            }
+            ProjectCompletion::LargePageRead { id, handle, result } => {
+                if self.workspace.active_file() == Some(id)
+                    && self.workspace.project_id() == Some(handle.project())
+                    && let Some(tab) = self.workspace.large_text_mut(id)
+                    && tab.loading
+                    && tab.handle == handle
+                {
+                    tab.loading = false;
+                    match result {
+                        Ok(page) => {
+                            tab.offset = page.offset;
+                            tab.page = Some(page);
+                        }
+                        Err(error) => {
+                            tab.error = Some(error);
+                            // The old consent cannot authorize changed content.
+                            tab.approved = false;
+                            changed |= self.workspace.apply_file_root_failure(id, error.into());
+                        }
+                    }
                 }
             }
             ProjectCompletion::ImageLoaded {
@@ -1522,6 +1613,11 @@ impl Presentation {
                     );
                 }
                 if let Some(id) = self.workspace.active_file() {
+                    if let Some(tab) = self.workspace.large_text_mut(id).filter(|tab| tab.loading) {
+                        tab.loading = false;
+                        tab.error = Some(ProjectError::Io(ErrorKind::Other));
+                        tab.approved = false;
+                    }
                     self.workspace.fail_image_load(
                         id,
                         ImagePreviewError::Project(ProjectError::Io(ErrorKind::Other)),

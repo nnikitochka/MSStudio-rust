@@ -640,25 +640,37 @@ impl Studio {
         if page.limited {
             child.weak(self.localization.text(Key::LogsColorsLimited));
         }
-        // Finder and clipboard share the immutable visible projection from
-        // the worker. The original byte offsets above remain raw.
-        let visible = &page.visible;
-        let body = child.available_rect_before_wrap();
-        let (body, find) = find::render_log(
+        self.read_only_page(
             &mut child,
-            body,
-            find::LogFindTarget {
-                id: model.id,
-                text: visible,
+            ReadOnlyPage {
+                widget: find::log_widget(model.id),
+                offset: page.offset,
+                visible: &page.visible,
+                styles: page.styles.as_ref(),
                 editor_active,
                 seed: model.seed_query.as_deref(),
+            },
+        );
+    }
+
+    pub(super) fn read_only_page(&self, child: &mut Ui, page: ReadOnlyPage<'_>) {
+        let visible = page.visible;
+        let body = child.available_rect_before_wrap();
+        let (body, find) = find::render_log(
+            child,
+            body,
+            find::LogFindTarget {
+                widget: page.widget,
+                text: visible,
+                editor_active: page.editor_active,
+                seed: page.seed,
             },
             self.localization,
             self.palette,
         );
         let mut child = section(
-            &mut child,
-            "log-page-text",
+            child,
+            ("read-only-page", page.widget),
             body,
             Layout::top_down(Align::Min),
         );
@@ -668,27 +680,27 @@ impl Studio {
             .ctx()
             .data(|data| data.get_temp::<PageGalley>(cache_id))
             .filter(|cache| {
-                cache.id == model.id
+                cache.id == page.widget
                     && cache.offset == page.offset
                     && cache.ppp == ppp
                     && std::sync::Arc::ptr_eq(&cache.visible, visible)
-                    && same_styles(cache.styles.as_ref(), page.styles.as_ref())
+                    && same_styles(cache.styles.as_ref(), page.styles)
                     && same_marks(cache.marks.as_ref(), find.marks.as_ref())
             });
         let cached = cached.unwrap_or_else(|| {
             let job = text::job(
                 visible,
-                page.styles.as_deref().unwrap_or(&[]),
+                page.styles.map_or(&[][..], |v| v.as_ref()),
                 find.marks.as_ref().map_or(&[][..], find::LogMarks::ranges),
                 find.marks.as_ref().and_then(find::LogMarks::current),
                 self.palette,
             );
             let galley = child.fonts_mut(|fonts| fonts.layout_job(job));
             let cached = PageGalley {
-                id: model.id,
+                id: page.widget,
                 offset: page.offset,
                 visible: visible.clone(),
-                styles: page.styles.clone(),
+                styles: page.styles.cloned(),
                 marks: find.marks.clone(),
                 ppp,
                 galley,
@@ -701,9 +713,9 @@ impl Studio {
         // Пять визуальных строк воздуха как в IDEA, не добавляем фиктивных
         // строк в выделяемый текст. Страница/selection ограничены 64 KiB.
         let scroll_id = Id::unique("log-visible-page");
-        let page_id = (model.id, page.offset);
+        let page_id = (page.widget, page.offset);
         let reset_scroll =
-            child.ctx().data(|d| d.get_temp::<(u64, u64)>(scroll_id)) != Some(page_id);
+            child.ctx().data(|d| d.get_temp::<(Id, u64)>(scroll_id)) != Some(page_id);
         child.ctx().data_mut(|d| d.insert_temp(scroll_id, page_id));
         let mut area = ScrollArea::both()
             .id_salt("log-text")
@@ -737,9 +749,18 @@ impl Studio {
     }
 }
 
+pub(super) struct ReadOnlyPage<'a> {
+    pub widget: Id,
+    pub offset: u64,
+    pub visible: &'a std::sync::Arc<str>,
+    pub styles: Option<&'a std::sync::Arc<[msstudio::text_colors::Span]>>,
+    pub editor_active: bool,
+    pub seed: Option<&'a str>,
+}
+
 #[derive(Clone)]
 struct PageGalley {
-    id: u64,
+    id: Id,
     offset: u64,
     visible: std::sync::Arc<str>,
     styles: Option<std::sync::Arc<[msstudio::text_colors::Span]>>,

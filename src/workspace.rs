@@ -17,6 +17,8 @@ pub(crate) mod editor_commands;
 pub(crate) use edit::buffer::{BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove};
 pub(crate) mod guides;
 mod image;
+mod large_text;
+pub(crate) use large_text::LargeTab;
 pub(crate) mod navigation;
 mod project;
 mod selection;
@@ -579,6 +581,7 @@ pub(crate) struct Workspace {
     next_id: u32,
     previews: HashMap<FileId, PreviewText>,
     images: HashMap<FileId, image::ImageState>,
+    large_texts: HashMap<FileId, LargeTab>,
     edits: edit::Documents,
     cache: cache::DocumentCache,
     open_files: Vec<FileId>,
@@ -706,6 +709,8 @@ impl Workspace {
         });
         self.retain_open_edits();
         self.images.retain(|file, _| self.open_files.contains(file));
+        self.large_texts
+            .retain(|file, _| self.open_files.contains(file));
         // Тестовые встроенные документы не читаются с диска; реальные закрытые
         // документы освобождаются и прочитаются заново при следующем открытии.
         self.previews.retain(|file, _| {
@@ -757,6 +762,7 @@ impl Workspace {
         if self.active_file != file {
             self.end_editor_typing();
             self.release_active_image();
+            self.release_active_large_text();
         }
         self.active_file = file;
         if let Some(file) = file {
@@ -781,7 +787,9 @@ impl Workspace {
     pub(crate) fn open(&mut self, file: FileId) -> bool {
         if !self.open_files.contains(&file) {
             if !self.can_open_tab(file)
-                || (!self.has_preview(file) && !self.images.contains_key(&file))
+                || (!self.has_preview(file)
+                    && !self.images.contains_key(&file)
+                    && !self.large_texts.contains_key(&file))
             {
                 return false;
             }

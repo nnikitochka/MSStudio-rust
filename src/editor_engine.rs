@@ -10,7 +10,9 @@ use std::{
 
 use unicode_segmentation::GraphemeCursor;
 
-use crate::projects::{MAX_FILE_BYTES, validate_text};
+use crate::projects::{
+    MAX_FILE_BYTES, MAX_FULL_EDIT_BYTES, validate_edit_text, validate_large_editor_shape,
+};
 
 mod history;
 mod line_index;
@@ -56,9 +58,9 @@ impl TextLimit {
     }
 
     fn permits(self, len: usize, newlines: usize) -> bool {
-        len <= MAX_TEXT_BYTES
+        len <= MAX_FULL_EDIT_BYTES
             && len + if self.crlf { newlines } else { 0 } + if self.bom { 3 } else { 0 }
-                <= self.encoded_bytes.min(MAX_TEXT_BYTES)
+                <= self.encoded_bytes.min(MAX_FULL_EDIT_BYTES)
     }
 }
 
@@ -139,11 +141,19 @@ impl EditorBuffer {
     /// Неизменяемый снимок для смешанных переводов строк и других
     /// закрытых для записи документов. CR/BOM остаются исходными байтами.
     pub fn new_read_only(text: String) -> Result<Self, EditError> {
-        if text.len() > MAX_TEXT_BYTES {
+        if text.len() > MAX_FULL_EDIT_BYTES {
             return Err(EditError::FileTooLarge);
         }
-        validate_text(&text).map_err(|_| EditError::InvalidText)?;
-        Self::from_validated(text, TextLimit::default(), true)
+        validate_edit_text(&text).map_err(|_| EditError::InvalidText)?;
+        Self::from_validated(
+            text,
+            TextLimit::new(MAX_FULL_EDIT_BYTES, false, false),
+            true,
+        )
+    }
+
+    pub fn text_limit_bytes(&self) -> usize {
+        self.limit.encoded_bytes.min(MAX_FULL_EDIT_BYTES)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -151,10 +161,13 @@ impl EditorBuffer {
     }
 
     fn from_validated(text: String, limit: TextLimit, read_only: bool) -> Result<Self, EditError> {
-        let lines = LineIndex::new(&text);
-        if !limit.permits(text.len(), lines.len() - 1) {
+        if !limit.permits(text.len(), text.bytes().filter(|&b| b == b'\n').count()) {
             return Err(EditError::FileTooLarge);
         }
+        if text.len() > MAX_TEXT_BYTES && validate_large_editor_shape(&text).is_err() {
+            return Err(EditError::BudgetRejected);
+        }
+        let lines = LineIndex::new(&text);
         let document = NEXT_DOCUMENT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| EditError::RevisionExhausted)?;
@@ -297,7 +310,7 @@ impl EditorBuffer {
             validate_fragment(edit.text)?;
             let start = output + range.start - head;
             output = start + edit.text.len();
-            if output > MAX_TEXT_BYTES {
+            if output > self.text_limit_bytes() {
                 return Err(EditError::FileTooLarge);
             }
             head = range.end;
@@ -344,6 +357,12 @@ impl EditorBuffer {
             .iter()
             .map(|edit| edit.before.len() + edit.value.len() + size_of::<Delta>())
             .sum::<usize>();
+        // A large replacement must fit the bounded undo history. Refuse it
+        // before creating huge delta copies or silently losing the ability
+        // to undo. Ordinary one-MiB documents already satisfy this bound.
+        if self.text_limit_bytes() > MAX_TEXT_BYTES && delta_bytes > history::MAX_HISTORY_BYTES {
+            return Err(EditError::BudgetRejected);
+        }
         if !guard(self.impact(
             new_len,
             future_lines,
@@ -425,7 +444,7 @@ impl EditorBuffer {
             Command::Insert(value) => value,
             _ => "",
         };
-        if value.len() > MAX_TEXT_BYTES {
+        if value.len() > self.text_limit_bytes() {
             return Err(EditError::FileTooLarge);
         }
         if let [target] = targets.ranges() {
@@ -591,10 +610,10 @@ fn unchanged_text(original: &str, plan: &[PlannedEdit<'_>]) -> bool {
 }
 
 fn validate_fragment(text: &str) -> Result<(), EditError> {
-    if text.len() > MAX_TEXT_BYTES {
+    if text.len() > MAX_FULL_EDIT_BYTES {
         return Err(EditError::FileTooLarge);
     }
-    if text.contains('\r') || validate_text(text).is_err() {
+    if text.contains('\r') || validate_edit_text(text).is_err() {
         return Err(EditError::InvalidText);
     }
     Ok(())

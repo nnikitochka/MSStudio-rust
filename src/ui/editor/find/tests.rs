@@ -583,7 +583,7 @@ fn log_uses_shared_find_only_open_and_close_without_replace() {
                     ui,
                     AREA,
                     LogFindTarget {
-                        id: 77,
+                        widget: log_widget(77),
                         text: &source,
                         editor_active: true,
                         seed: None,

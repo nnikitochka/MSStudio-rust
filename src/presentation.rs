@@ -38,11 +38,12 @@ pub(crate) use projects::{
 pub(crate) use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
-    ImportResolution, ImportTarget, MaterialAction, MaterialDialogModel, MaterialDialogState,
-    MoveDecision, MoveDialogModel, MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel,
-    NameRun, NameTask, NameUpdate, PasteTask, PasteUpdate, ProjectAction, ProjectCompletion,
-    ProjectManagerModel, ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed,
-    TreePathPicker, UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
+    ImportResolution, ImportTarget, LargeDialogModel, LargePageAction, MaterialAction,
+    MaterialDialogModel, MaterialDialogState, MoveDecision, MoveDialogModel, MoveTask,
+    MoveUncertainModel, MoveUpdate, NameAction, NameModel, NameRun, NameTask, NameUpdate,
+    PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker,
+    UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 pub(crate) use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -187,6 +188,9 @@ pub(crate) enum Action {
     ActivateLog(u64),
     CloseLog(u64),
     PageLog(u64, bool),
+    PageLargeFile(FileId, projects::LargePageAction),
+    ResolveLargeFile(FileId, u64, bool),
+    OpenEconomicFile(FileId),
     RunServer(ServerRootId),
     RerunServer(ServerRootId, msstudio::terminal::TabId),
     StopServer(msstudio::terminal::TabId),
@@ -594,6 +598,17 @@ impl Presentation {
             || self.workspace.open_files().contains(&file)
         {
             let changed = self.workspace.open(file);
+            if self
+                .workspace
+                .large_text(file)
+                .is_some_and(|tab| tab.page.is_none() && tab.error.is_none())
+            {
+                self.set_focus(FocusTarget::Editor);
+                if changed || blurred {
+                    self.session_changed();
+                }
+                return self.request_large_page(file, projects::LargePageAction::Resume);
+            }
             return if self.set_focus(FocusTarget::Editor) || changed || blurred {
                 Effect::Changed
             } else {
@@ -696,7 +711,9 @@ impl Presentation {
     }
 
     pub(crate) fn dispatch(&mut self, action: Action) -> Effect {
-        if (self.projects.run_settings.is_some() || self.settings_open())
+        if (self.projects.run_settings.is_some()
+            || self.settings_open()
+            || self.projects.large_confirmation.is_some())
             && !matches!(action, Action::Window(_))
         {
             return self.dispatch_action(action);
@@ -725,6 +742,17 @@ impl Presentation {
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if let Some(pending) = &self.projects.large_confirmation
+            && !matches!(action, Action::Window(_))
+        {
+            return match action {
+                Action::ResolveLargeFile(id, serial, confirm) => {
+                    self.resolve_large_file(id, serial, confirm)
+                }
+                Action::Escape => self.resolve_large_file(pending.id, pending.serial, false),
+                _ => Effect::None,
+            };
+        }
         if self.settings_open() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_settings(SettingsAction::Cancel)
@@ -924,6 +952,9 @@ impl Presentation {
             Action::PrepareDelete(file) => return self.request_delete(file),
             Action::ResolveDelete(decision) => return self.resolve_delete(decision),
             Action::DismissDeleteUncertain => return self.dismiss_delete_uncertain(),
+            Action::PageLargeFile(file, page) => return self.request_large_page(file, page),
+            Action::ResolveLargeFile(..) => return Effect::None,
+            Action::OpenEconomicFile(id) => return self.open_economic_file(id),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {
