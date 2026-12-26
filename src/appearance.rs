@@ -36,6 +36,20 @@ impl AppearanceScale {
         Self::Percent125,
         Self::Percent150,
     ];
+    /// Move through the same bounded scales offered by the settings dialog.
+    pub fn adjacent(self, increase: bool) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|&value| value == self)
+            .unwrap_or_default();
+        let next = if increase {
+            (index + 1).min(Self::ALL.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        Self::ALL[next]
+    }
+
     pub fn percent(self) -> u16 {
         match self {
             Self::Percent90 => 90,

@@ -129,6 +129,9 @@ pub(super) fn apply_appearance(
 }
 
 pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
+    // AppearanceSettings is the single source of truth. egui's independent
+    // +/-/0 handler would change only its zoom, bypassing persistence.
+    context.options_mut(|options| options.zoom_with_keyboard = false);
     context.set_fonts(font_definitions());
     context.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
@@ -136,7 +139,9 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     visuals.panel_fill = color(palette.window);
     visuals.override_text_color = Some(color(palette.primary));
     visuals.selection.bg_fill = color(palette.selection);
-    visuals.selection.stroke = Stroke::new(1.0, color(palette.tab_border));
+    // egui uses selection.stroke.color for selected text, not just focus.
+    // Use the readable foreground rather than the dark tab outline.
+    visuals.selection.stroke = Stroke::new(1.0, color(palette.primary));
     visuals.weak_text_color = Some(color(palette.muted));
     visuals.extreme_bg_color = color(palette.island);
     visuals.faint_bg_color = color(palette.alternate);
@@ -219,6 +224,23 @@ pub(super) fn text(
         FontId::proportional(size),
         color(rgb),
     );
+}
+
+pub(in crate::ui) fn centered_galley(
+    painter: &Painter,
+    value: &str,
+    size: f32,
+    rgb: u32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        value.to_owned(),
+        FontId::proportional(size),
+        color(rgb),
+        width.max(1.),
+    );
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
 }
 
 pub(super) fn text_width(painter: &Painter, value: &str, size: f32) -> f32 {

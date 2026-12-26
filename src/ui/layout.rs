@@ -202,7 +202,14 @@ impl WorkbenchLayout {
         } else {
             gap.min((total_width - minimum).max(0.) / f32::from(side_count))
         };
-        let available = (total_width - side_gap * f32::from(side_count) - minimum).max(0.);
+        // Keep the editor usable during compression without changing saved panel widths.
+        // Explicitly maximizing a side panel still uses the original splitter minimum.
+        let editor_min = if maxed == Some(left_panel) || maxed == Some(PanelId::Logs) {
+            minimum
+        } else {
+            (total_width * 0.55).clamp(minimum, 160.)
+        };
+        let available = (total_width - side_gap * f32::from(side_count) - editor_min).max(0.);
         let side_min = if side_count == 0 {
             0.
         } else {
@@ -394,6 +401,19 @@ mod tests {
         for rect in [project, layout.editor, terminal, layout.status] {
             assert!(layout.window.contains_rect(rect));
         }
+    }
+
+    #[test]
+    fn compact_zoom_keeps_editor_usable_without_changing_saved_width() {
+        let mut state = Presentation::default();
+        let before = state.model().sizes;
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(640. / 1.5, 420. / 1.5));
+        let layout = WorkbenchLayout::new(rect, &state.model());
+        assert!(layout.editor.width() >= 160. - 0.01);
+        assert_eq!(state.model().sizes, before);
+        state.dispatch(Action::TogglePanel(PanelId::Logs));
+        let layout = WorkbenchLayout::new(rect, &state.model());
+        assert!(layout.editor.width() >= 160. - 0.01);
     }
 
     #[test]

@@ -97,6 +97,26 @@ impl Presentation {
         })
     }
 
+    /// Global keyboard zoom commits only scale. Keep unrelated pending
+    /// settings edits and the currently selected modal/search state intact.
+    pub(crate) fn change_interface_scale(&mut self, scale: AppearanceScale) -> Effect {
+        let changed = self.settings.current.scale != scale;
+        let draft_changed = self.settings.dialog.as_mut().is_some_and(|dialog| {
+            let previous = dialog.draft.scale;
+            dialog.draft.scale = scale;
+            previous != scale
+        });
+        if changed {
+            self.settings.current.scale = scale;
+            self.session_changed();
+            Effect::AppearanceChanged
+        } else if draft_changed {
+            Effect::Changed
+        } else {
+            Effect::None
+        }
+    }
+
     pub(crate) fn dispatch_settings(&mut self, action: SettingsAction) -> Effect {
         let Some(dialog) = &mut self.settings.dialog else {
             return Effect::None;

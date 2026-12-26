@@ -46,16 +46,21 @@ impl Bar {
     fn new(header: Rect, viewport: f32, content: f32) -> Option<Self> {
         let thickness = metrics::TAB_SCROLLBAR_HOVER_WIDTH;
         // В Swing размер бегунка округляется и ограничен двумя толщинами полосы.
-        if content <= viewport || header.width() <= 2. * thickness {
+        let safe_width = header.width() - 2. * metrics::TAB_SCROLLBAR_EDGE_INSET;
+        if content <= viewport || safe_width <= 2. * thickness {
             return None;
         }
-        let length = (header.width() * (viewport / content))
+        let length = (safe_width * (viewport / content))
             .round()
             .max(2. * thickness);
-        (length < header.width()).then_some(Self {
+        (length < safe_width).then_some(Self {
             track: Rect::from_min_size(
-                header.min + vec2(0., f32::from(metrics::TAB_SCROLLBAR_TOP_INSET)),
-                vec2(header.width(), thickness),
+                header.min
+                    + vec2(
+                        metrics::TAB_SCROLLBAR_EDGE_INSET,
+                        metrics::TAB_SCROLLBAR_TRACK_TOP,
+                    ),
+                vec2(safe_width, thickness),
             ),
             length,
             max_offset: content - viewport,
@@ -266,7 +271,7 @@ pub(in crate::ui) fn show<R>(
         };
         overlay
             .painter()
-            .with_clip_rect(header)
+            .with_clip_rect(header.intersect(overlay.clip_rect()))
             .rect_filled(thumb, height * 0.5, color);
     }
     output
