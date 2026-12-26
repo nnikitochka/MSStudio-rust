@@ -496,11 +496,8 @@ impl Pane {
                 // consequence separately from the heading and use a danger action.
                 ui.label(prompt);
                 modal_action::footer(ui, |ui| {
-                    cancel = ui
-                        .add(modal_action::dialog_button(
-                            localization.text(Key::TerminalCancel),
-                        ))
-                        .clicked();
+                    cancel =
+                        primary.secondary_button(ui, localization.text(Key::TerminalCancel), true);
                     accepted = primary.destructive_button(
                         ui,
                         localization.text(close_label),

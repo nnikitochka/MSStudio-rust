@@ -43,12 +43,7 @@ impl Studio {
                     ui.label(t.text(Key::LargeTextConfirm));
                 }
                 modal_action::footer(ui, |ui| {
-                    if ui
-                        .add(modal_action::dialog_button(
-                            t.text(Key::ProjectImportCancel),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true) {
                         action = Some(model.cancel);
                     }
                     if primary.footer_button(

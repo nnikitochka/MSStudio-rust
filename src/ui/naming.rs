@@ -96,11 +96,7 @@ impl Studio {
                             ui.label(t.text(error));
                         }
                         modal_action::footer(ui, |ui| {
-                            if ui
-                                .add(modal_action::dialog_button(
-                                    t.text(Key::ProjectImportCancel),
-                                ))
-                                .clicked()
+                            if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true)
                             {
                                 actions.push(NameAction::Cancel);
                             }

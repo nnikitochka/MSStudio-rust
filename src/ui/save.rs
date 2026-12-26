@@ -174,9 +174,13 @@ impl Studio {
         if self.presentation.nbt_pending_exit(&pending.files) {
             let saving = self.presentation.nbt_busy_exit(&pending.files);
             let mut discard = false;
-            let response = Modal::new(Id::unique("nbt-editor-exit"))
-                .frame(Frame::popup(ui.style()).inner_margin(16))
-                .show(ui.ctx(), |ui| {
+            let response = modal_action::show(
+                Modal::new(Id::unique("nbt-editor-exit"))
+                    .frame(Frame::popup(ui.style()).inner_margin(16)),
+                ui.ctx(),
+                None,
+                Fields::Preserve,
+                |ui, primary| {
                     let t = self.localization;
                     ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                     ui.heading(t.text(Key::NbtDirtyTitle));
@@ -185,12 +189,27 @@ impl Studio {
                     } else {
                         Key::NbtDirtyDescription
                     }));
-                    let cancel = ui.button(t.text(Key::EditorFlushCancel)).clicked();
-                    discard = ui
-                        .add_enabled(!saving, eframe::egui::Button::new(t.text(Key::NbtDiscard)))
-                        .clicked();
+                    let cancel_label = t.text(Key::EditorFlushCancel);
+                    let cancel = primary
+                        .secondary(
+                            ui,
+                            cancel_label,
+                            true,
+                            eframe::egui::Button::new(cancel_label),
+                        )
+                        .1;
+                    let discard_label = t.text(Key::NbtDiscard);
+                    discard = primary
+                        .secondary(
+                            ui,
+                            discard_label,
+                            !saving,
+                            eframe::egui::Button::new(discard_label),
+                        )
+                        .1;
                     cancel
-                });
+                },
+            );
             if response.inner || response.should_close() {
                 self.pending_edit_exit = None;
                 ui.ctx().request_repaint();
@@ -248,11 +267,16 @@ impl Studio {
                             .max_height(150.)
                             .show(ui, |ui| {
                                 for (file, name) in stale {
-                                    if ui
-                                        .button(
-                                            t.text(Key::EditorStaleCopy).replace("{file}", name),
+                                    let label =
+                                        t.text(Key::EditorStaleCopy).replace("{file}", name);
+                                    if primary
+                                        .secondary(
+                                            ui,
+                                            &label,
+                                            true,
+                                            eframe::egui::Button::new(&label),
                                         )
-                                        .clicked()
+                                        .1
                                     {
                                         copy = Some(*file);
                                     }
@@ -260,9 +284,7 @@ impl Studio {
                             });
                     }
                     modal_action::footer(ui, |ui| {
-                        cancel = ui
-                            .add(modal_action::dialog_button(t.text(Key::EditorFlushCancel)))
-                            .clicked();
+                        cancel = primary.secondary_button(ui, t.text(Key::EditorFlushCancel), true);
                         if pending.confirm_stale_exit {
                             discard = primary.destructive_button(
                                 ui,
@@ -270,9 +292,8 @@ impl Studio {
                                 true,
                             );
                         } else {
-                            confirm = ui
-                                .add(modal_action::dialog_button(t.text(Key::EditorStaleExit)))
-                                .clicked();
+                            confirm =
+                                primary.secondary_button(ui, t.text(Key::EditorStaleExit), true);
                         }
                     });
                     return;
@@ -287,15 +308,12 @@ impl Studio {
                     Key::EditorFlushPending
                 }));
                 modal_action::footer(ui, |ui| {
-                    cancel = ui
-                        .add(modal_action::dialog_button(t.text(Key::EditorFlushCancel)))
-                        .clicked();
+                    cancel = primary.secondary_button(ui, t.text(Key::EditorFlushCancel), true);
                     if failure {
                         retry = if stage.is_some() {
                             primary.footer_button(ui, t.text(Key::EditorRetry), true)
                         } else {
-                            ui.add(modal_action::dialog_button(t.text(Key::EditorRetry)))
-                                .clicked()
+                            primary.secondary_button(ui, t.text(Key::EditorRetry), true)
                         };
                     }
                     // Нельзя закрыть буфер, если свежая версия известна только в памяти.
@@ -303,8 +321,7 @@ impl Studio {
                         leave = if stage.is_some() {
                             primary.footer_button(ui, t.text(Key::EditorFlushLeave), true)
                         } else {
-                            ui.add(modal_action::dialog_button(t.text(Key::EditorFlushLeave)))
-                                .clicked()
+                            primary.secondary_button(ui, t.text(Key::EditorFlushLeave), true)
                         };
                     }
                 });

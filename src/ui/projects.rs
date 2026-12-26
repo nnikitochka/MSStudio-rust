@@ -48,13 +48,6 @@ fn field_width(ui: &Ui) -> f32 {
     (ui.available_width() - metrics::DIALOG_BUTTON_WIDTH - ui.spacing().item_spacing.x).max(0.)
 }
 
-fn dialog_button(label: &str) -> Button<'_> {
-    Button::new(label).min_size(vec2(
-        metrics::DIALOG_BUTTON_WIDTH,
-        metrics::DIALOG_CONTROL_HEIGHT,
-    ))
-}
-
 impl Studio {
     pub(super) fn root_context_menu(
         &self,
@@ -122,30 +115,25 @@ impl Studio {
                     ui.label(t.text(error));
                 }
                 modal_action::footer(ui, |ui| {
-                    if ui
-                        .add(modal_action::dialog_button(
-                            t.text(Key::ProjectImportCancel),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true) {
                         action = Some(model.cancel);
                     }
                     let confirm = if model.forget.is_none() {
                         primary.footer_button(ui, t.text(Key::ProjectUndoConfirm), true)
                     } else {
-                        ui.add(modal_action::dialog_button(t.text(Key::ProjectUndoConfirm)))
-                            .clicked()
+                        primary.secondary_button(ui, t.text(Key::ProjectUndoConfirm), true)
                     };
                     if confirm {
                         action = Some(model.confirm);
                     }
-                    if let Some(forget) = model.forget
-                        && ui
-                            .add(modal_action::dialog_button(t.text(Key::ProjectUndoForget)))
-                            .on_hover_text(t.text(Key::ProjectUndoForgetExplain))
-                            .clicked()
-                    {
-                        action = Some(forget);
+                    if let Some(forget) = model.forget {
+                        let label = t.text(Key::ProjectUndoForget);
+                        let (response, clicked) =
+                            primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                        response.on_hover_text(t.text(Key::ProjectUndoForgetExplain));
+                        if clicked {
+                            action = Some(forget);
+                        }
                     }
                 });
             },
@@ -160,9 +148,13 @@ impl Studio {
     }
 
     pub(super) fn undo_uncertain_modal(&mut self, ui: &mut Ui, model: UndoUncertainModel) {
-        let response = Modal::new(Id::unique("file-undo-uncertain"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let response = modal_action::show(
+            Modal::new(Id::unique("file-undo-uncertain"))
+                .frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            None,
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 modal_action::dialog_style(ui);
                 let t = self.localization;
@@ -177,12 +169,11 @@ impl Studio {
                     });
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = ui
-                        .add(modal_action::dialog_button(t.text(Key::ProjectsClose)))
-                        .clicked();
+                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
                 });
                 close
-            });
+            },
+        );
         if response.inner || response.should_close() {
             let effect = self.presentation.dispatch(model.close);
             self.apply_effect(ui.ctx(), effect);
@@ -215,12 +206,7 @@ impl Studio {
                     });
                 ui.weak(t.text(Key::ProjectMoveExplain));
                 modal_action::footer(ui, |ui| {
-                    if ui
-                        .add(modal_action::dialog_button(
-                            t.text(Key::ProjectImportCancel),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true) {
                         action = Some(model.cancel);
                     }
                     if primary.footer_button(ui, t.text(Key::ProjectMoveConfirm), true) {
@@ -239,9 +225,13 @@ impl Studio {
     }
 
     pub(super) fn move_uncertain_modal(&mut self, ui: &mut Ui, model: MoveUncertainModel) {
-        let response = Modal::new(Id::unique("file-move-uncertain"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let response = modal_action::show(
+            Modal::new(Id::unique("file-move-uncertain"))
+                .frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            None,
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 modal_action::dialog_style(ui);
                 let t = self.localization;
@@ -260,12 +250,11 @@ impl Studio {
                     });
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = ui
-                        .add(modal_action::dialog_button(t.text(Key::ProjectsClose)))
-                        .clicked();
+                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
                 });
                 close
-            });
+            },
+        );
         if response.inner || response.should_close() {
             let effect = self.presentation.dispatch(model.close);
             self.apply_effect(ui.ctx(), effect);
@@ -296,12 +285,7 @@ impl Studio {
                     });
                 ui.weak(t.text(Key::ProjectDeleteExplain));
                 modal_action::footer(ui, |ui| {
-                    if ui
-                        .add(modal_action::dialog_button(
-                            t.text(Key::ProjectImportCancel),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(ui, t.text(Key::ProjectImportCancel), true) {
                         action = Some(model.cancel);
                     }
                     if primary.destructive_button(ui, t.text(Key::ProjectDeleteConfirm), true) {
@@ -353,9 +337,13 @@ impl Studio {
 
     pub(super) fn import_conflict_modal(&mut self, ui: &mut Ui, model: ImportConflictModel) {
         let mut action = None;
-        let response = Modal::new(Id::unique("project-import-conflict"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let response = modal_action::show(
+            Modal::new(Id::unique("project-import-conflict"))
+                .frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            None,
+            Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 modal_action::dialog_style(ui);
                 let localization = self.localization;
@@ -365,32 +353,30 @@ impl Studio {
                     .replace("{count}", &model.count.to_string());
                 ui.label(body);
                 modal_action::footer(ui, |ui| {
-                    if ui
-                        .add(modal_action::dialog_button(
-                            localization.text(Key::ProjectImportCancel),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(
+                        ui,
+                        localization.text(Key::ProjectImportCancel),
+                        true,
+                    ) {
                         action = Some(model.cancel);
                     }
-                    if ui
-                        .add(modal_action::dialog_button(
-                            localization.text(Key::ProjectImportRename),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(
+                        ui,
+                        localization.text(Key::ProjectImportRename),
+                        true,
+                    ) {
                         action = Some(model.rename);
                     }
-                    if ui
-                        .add(modal_action::dialog_button(
-                            localization.text(Key::ProjectImportReplace),
-                        ))
-                        .clicked()
-                    {
+                    if primary.secondary_button(
+                        ui,
+                        localization.text(Key::ProjectImportReplace),
+                        true,
+                    ) {
                         action = Some(model.replace);
                     }
                 });
-            });
+            },
+        );
         if response.should_close() {
             action = Some(model.cancel);
         }
@@ -504,14 +490,14 @@ impl Studio {
                                         Key::ProjectRootRelinkDescription
                                     }));
                                     if !dialog.remove {
-                                        self.root_path_form(ui, &model, &mut actions);
+                                        self.root_path_form(ui, &model, primary, &mut actions);
                                     }
                                     can_change_root = dialog.remove || !model.root_path.is_empty();
                                 }
                                 return;
                             }
                             if model.add_root_only {
-                                can_add = self.root_form(ui, &model, &mut actions);
+                                can_add = self.root_form(ui, &model, primary, &mut actions);
                                 return;
                             }
                             ui.label(localization.text(Key::ProjectsSaved));
@@ -555,12 +541,7 @@ impl Studio {
                                     actions
                                         .push(ProjectAction::EditProjectName(project_name.clone()));
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !project_name.trim().is_empty(),
-                                        dialog_button(localization.text(Key::ProjectCreate)),
-                                    )
-                                    .clicked()
+                                if primary.secondary_button(ui, localization.text(Key::ProjectCreate), !project_name.trim().is_empty())
                                 {
                                     actions.push(ProjectAction::Create);
                                 }
@@ -593,12 +574,7 @@ impl Studio {
                                                 model.root_management_enabled,
                                                 |ui| {
                                                     ui.horizontal_wrapped(|ui| {
-                                                        if ui
-                                                            .button(
-                                                                localization
-                                                                    .text(Key::ProjectRootRelink),
-                                                            )
-                                                            .clicked()
+                                                        if ui.push_id((root.id(), Key::ProjectRootRelink as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRelink), true, Button::new(localization.text(Key::ProjectRootRelink))).1).inner
                                                         {
                                                             actions.push(
                                                                 ProjectAction::ManageRoot(
@@ -607,34 +583,19 @@ impl Studio {
                                                                 ),
                                                             );
                                                         }
-                                                        if ui
-                                                            .button(
-                                                                localization
-                                                                    .text(Key::ProjectRootRetry),
-                                                            )
-                                                            .clicked()
+                                                        if ui.push_id((root.id(), Key::ProjectRootRetry as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRetry), true, Button::new(localization.text(Key::ProjectRootRetry))).1).inner
                                                         {
                                                             actions.push(ProjectAction::CheckRoot(
                                                                 root.id(),
                                                             ));
                                                         }
-                                                        if ui
-                                                            .button(
-                                                                localization
-                                                                    .text(Key::MaterialsOpen),
-                                                            )
-                                                            .clicked()
+                                                        if ui.push_id((root.id(), Key::MaterialsOpen as u32), |ui| primary.secondary(ui, localization.text(Key::MaterialsOpen), true, Button::new(localization.text(Key::MaterialsOpen))).1).inner
                                                         {
                                                             actions.push(ProjectAction::Materials(
                                                                 root.id(),
                                                             ));
                                                         }
-                                                        if ui
-                                                            .button(
-                                                                localization
-                                                                    .text(Key::ProjectRootRemove),
-                                                            )
-                                                            .clicked()
+                                                        if ui.push_id((root.id(), Key::ProjectRootRemove as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRemove), true, Button::new(localization.text(Key::ProjectRootRemove))).1).inner
                                                         {
                                                             actions.push(
                                                                 ProjectAction::ManageRoot(
@@ -649,13 +610,8 @@ impl Studio {
                                         }
                                     });
                                 ui.separator();
-                                let enabled = self.root_form(ui, &model, &mut actions);
-                                if ui
-                                    .add_enabled(
-                                        enabled,
-                                        dialog_button(localization.text(Key::ProjectAddRoot)),
-                                    )
-                                    .clicked()
+                                let enabled = self.root_form(ui, &model, primary, &mut actions);
+                                if primary.secondary_button(ui, localization.text(Key::ProjectAddRoot), enabled)
                                 {
                                     actions.push(ProjectAction::AddRoot);
                                 }
@@ -673,17 +629,14 @@ impl Studio {
                     vec2(content_width, metrics::DIALOG_CONTROL_HEIGHT),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        let close = ui.add_enabled(
-                            model.busy.is_none(),
-                            dialog_button(localization.text(
-                                if model.root_dialog.is_some() || model.add_root_only {
-                                    Key::ProjectImportCancel
-                                } else {
-                                    Key::ProjectsClose
-                                },
-                            )),
+                        let close = localization.text(
+                            if model.root_dialog.is_some() || model.add_root_only {
+                                Key::ProjectImportCancel
+                            } else {
+                                Key::ProjectsClose
+                            },
                         );
-                        if close.clicked() {
+                        if primary.secondary_button(ui, close, model.busy.is_none()) {
                             actions.push(ProjectAction::Close);
                         }
                         if let Some(dialog) = model.root_dialog {
@@ -725,6 +678,7 @@ impl Studio {
         &self,
         ui: &mut Ui,
         model: &ProjectManagerModel<'_>,
+        primary: &mut modal_action::Primary,
         actions: &mut Vec<ProjectAction>,
     ) -> bool {
         let localization = self.localization;
@@ -740,7 +694,7 @@ impl Studio {
             actions.push(ProjectAction::EditRootName(root_name.clone()));
         }
         ui.add_space(4.);
-        self.root_path_form(ui, model, actions);
+        self.root_path_form(ui, model, primary, actions);
         ui.weak(localization.text(Key::ProjectRootDescription));
         !root_name.trim().is_empty() && !model.root_path.is_empty()
     }
@@ -749,6 +703,7 @@ impl Studio {
         &self,
         ui: &mut Ui,
         model: &ProjectManagerModel<'_>,
+        primary: &mut modal_action::Primary,
         actions: &mut Vec<ProjectAction>,
     ) {
         let localization = self.localization;
@@ -770,10 +725,7 @@ impl Studio {
             ) {
                 actions.push(ProjectAction::EditRootPath(path.clone()));
             }
-            if chooser
-                && ui
-                    .add(dialog_button(localization.text(Key::ProjectBrowse)))
-                    .clicked()
+            if chooser && primary.secondary_button(ui, localization.text(Key::ProjectBrowse), true)
             {
                 actions.push(ProjectAction::Browse);
             }

@@ -445,12 +445,18 @@ impl Studio {
                     cancel,
                     Layout::left_to_right(Align::Center),
                 );
-                let cancel_response = cancel_ui.add(
-                    egui::Button::new(t.text(Key::SettingsCancel))
-                        .min_size(cancel.size())
-                        .truncate(),
-                );
-                if cancel_response.clicked() {
+                let cancel_label = t.text(Key::SettingsCancel);
+                if primary
+                    .secondary(
+                        &mut cancel_ui,
+                        cancel_label,
+                        true,
+                        egui::Button::new(cancel_label)
+                            .min_size(cancel.size())
+                            .truncate(),
+                    )
+                    .1
+                {
                     actions.push(SettingsAction::Cancel);
                 }
                 let mut apply_ui = section(
@@ -459,13 +465,18 @@ impl Studio {
                     apply,
                     Layout::left_to_right(Align::Center),
                 );
-                let apply_response = apply_ui.add_enabled(
-                    model.dirty,
-                    egui::Button::new(t.text(Key::SettingsApply))
-                        .min_size(apply.size())
-                        .truncate(),
-                );
-                if apply_response.clicked() {
+                let apply_label = t.text(Key::SettingsApply);
+                if primary
+                    .secondary(
+                        &mut apply_ui,
+                        apply_label,
+                        model.dirty,
+                        egui::Button::new(apply_label)
+                            .min_size(apply.size())
+                            .truncate(),
+                    )
+                    .1
+                {
                     actions.push(SettingsAction::Apply);
                 }
             },

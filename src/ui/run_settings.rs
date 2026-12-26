@@ -85,11 +85,11 @@ impl Studio {
                     let mut draw_tab = |ui: &mut Ui| match model.tab {
                         RunSettingsTab::Jvm => {
                             ui.weak(t.text(Key::RunSettingsMemory));
-                            self.heap_adjuster(ui, HeapKind::Initial, model.draft.initial, Key::RunSettingsInitial, &mut actions);
-                            self.heap_adjuster(ui, HeapKind::Maximum, model.draft.maximum, Key::RunSettingsMaximum, &mut actions);
-                            self.arguments_table(ui, ArgumentTable::Jvm, &model, &mut actions);
+                            self.heap_adjuster(ui, HeapKind::Initial, model.draft.initial, Key::RunSettingsInitial, primary, &mut actions);
+                            self.heap_adjuster(ui, HeapKind::Maximum, model.draft.maximum, Key::RunSettingsMaximum, primary, &mut actions);
+                            self.arguments_table(ui, ArgumentTable::Jvm, &model, primary, &mut actions);
                         }
-                        RunSettingsTab::Program => self.arguments_table(ui, ArgumentTable::Program, &model, &mut actions),
+                        RunSettingsTab::Program => self.arguments_table(ui, ArgumentTable::Program, &model, primary, &mut actions),
                         RunSettingsTab::Java => {
                             ui.label(t.text(Key::RunSettingsJavaHint));
                             let label = match &model.draft.java {
@@ -142,15 +142,12 @@ impl Studio {
                                     .min_size(path_rect.size())
                                     .hint_text(t.text(Key::RunSettingsJavaPath)).char_limit(MAX_RUN_ROW_BYTES));
                             if response.changed() { actions.push(RunSettingsAction::JavaPath(path.clone())); }
-                            let add_response = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center))
-                                .add_enabled(std::path::Path::new(&path).is_absolute(),
-                                    egui::Button::new(add).min_size(add_rect.size()).truncate());
-                            if add_response.clicked() {
+                            let mut add_ui = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center));
+                            if primary.secondary(&mut add_ui, add, std::path::Path::new(&path).is_absolute(), egui::Button::new(add).min_size(add_rect.size()).truncate()).1 {
                                 actions.push(RunSettingsAction::AddJavaPath);
                             }
-                            let browse_response = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center))
-                                .add(egui::Button::new(browse).min_size(browse_rect.size()).truncate());
-                            if browse_response.clicked() {
+                            let mut browse_ui = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center));
+                            if primary.secondary(&mut browse_ui, browse, true, egui::Button::new(browse).min_size(browse_rect.size()).truncate()).1 {
                                 actions.push(RunSettingsAction::Browse(t.text(Key::RunSettingsChoosingJava)));
                             }
                         }
@@ -184,16 +181,13 @@ impl Studio {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(editable, run_button(t.text(Key::RunSettingsReset)))
-                        .clicked()
-                    {
+                    let reset = t.text(Key::RunSettingsReset);
+                    if primary.secondary(ui, reset, editable, run_button(reset)).1 {
                         actions.push(RunSettingsAction::Reset);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let cancel_response =
-                            ui.add_enabled(!saving, run_button(t.text(Key::RunSettingsCancel)));
-                        if cancel_response.clicked() {
+                        let cancel = t.text(Key::RunSettingsCancel);
+                        if primary.secondary(ui, cancel, !saving, run_button(cancel)).1 {
                             actions.push(RunSettingsAction::Cancel);
                         }
                         if primary.footer_button(
@@ -226,6 +220,7 @@ impl Studio {
         kind: HeapKind,
         heap: HeapSize,
         key: Key,
+        primary: &mut modal_action::Primary,
         actions: &mut Vec<RunSettingsAction>,
     ) {
         ui.push_id(
@@ -279,12 +274,14 @@ impl Studio {
                 controls.spacing_mut().button_padding = vec2(6., 4.);
                 controls.add_enabled_ui(enabled, |ui| {
                     let step_size = vec2(HEAP_STEP_WIDTH, height);
-                    if ui
-                        .add_enabled(
+                    if primary
+                        .secondary(
+                            ui,
+                            "−",
                             heap.mb > MIN_MEMORY_MB,
                             egui::Button::new("−").min_size(step_size),
                         )
-                        .clicked()
+                        .1
                     {
                         actions.push(RunSettingsAction::Memory(
                             kind,
@@ -325,12 +322,14 @@ impl Studio {
                             }
                         }
                     }
-                    if ui
-                        .add_enabled(
+                    if primary
+                        .secondary(
+                            ui,
+                            "+",
                             heap.mb < MAX_MEMORY_MB,
                             egui::Button::new("+").min_size(step_size),
                         )
-                        .clicked()
+                        .1
                     {
                         actions.push(RunSettingsAction::Memory(
                             kind,
@@ -363,6 +362,7 @@ impl Studio {
         ui: &mut Ui,
         table: ArgumentTable,
         model: &RunSettingsModel<'_>,
+        primary: &mut modal_action::Primary,
         actions: &mut Vec<RunSettingsAction>,
     ) {
         let (id, rows, selected) = match table {
@@ -403,14 +403,14 @@ impl Studio {
                                 RunSettingsAction::Move(table, 1),
                             ),
                         ] {
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    egui::Button::new(label).min_size(vec2(28., 28.)),
-                                )
-                                .on_hover_text(self.localization.text(key))
-                                .clicked()
-                            {
+                            let (response, clicked) = primary.secondary(
+                                ui,
+                                label,
+                                enabled,
+                                egui::Button::new(label).min_size(vec2(28., 28.)),
+                            );
+                            response.on_hover_text(self.localization.text(key));
+                            if clicked {
                                 structural = Some(action);
                             }
                         }

@@ -3,8 +3,9 @@
 use super::widgets::color;
 use crate::theme::{ISLAND_DARK, metrics};
 use eframe::egui::{
-    Align, Button, Context, Event, FontFamily, FontId, Id, ImeEvent, Key, Layout, Modal,
-    ModalResponse, Modifiers, Popup, RichText, Stroke, TextEdit, Ui, vec2,
+    Align, Button, Context, Event, FontFamily, FontId, Id, ImeEvent, Key, LayerId, Layout, Modal,
+    ModalResponse, Modifiers, Painter, Popup, Rect, Response, RichText, Stroke, TextEdit, Ui, pos2,
+    vec2,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,21 +16,35 @@ pub(super) enum Fields {
     SubmitSingleLine,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ButtonState {
+    id: Id,
+    label: Id,
+    default: bool,
+    available: bool,
+}
+
+#[derive(Clone)]
 struct Seen {
-    stage: Id,
+    layer: LayerId,
+    stage: Option<Id>,
     frame: u64,
-    enabled: bool,
+    ready: bool,
     focus: Option<Id>,
-    primary_id: Option<Id>,
+    buttons: Vec<ButtonState>,
     composing: bool,
 }
 
+struct PaintedButton {
+    state: ButtonState,
+    painter: Painter,
+    rect: Rect,
+}
+
 pub(super) struct Primary {
-    enter: bool,
+    target: Option<ButtonState>,
     raw_enter: bool,
-    enabled: bool,
-    id: Option<Id>,
+    painted: Vec<PaintedButton>,
 }
 
 fn memory_key() -> Id {
@@ -73,8 +88,41 @@ fn fresh_enter(events: &[Event]) -> bool {
     presses == 1
 }
 
-/// `stage` identifies the actual confirmation, not merely its outer area.
-/// None leaves the ordinary multi-choice dialog's existing keyboard behavior.
+fn focus_owner(ctx: &Context, layer: LayerId, focus: Option<Id>) -> (bool, bool) {
+    let modal_focus = focus.is_some_and(|id| {
+        ctx.read_response(id)
+            .is_some_and(|response| response.layer_id == layer)
+    });
+    let field_focus =
+        modal_focus && focus.is_some_and(|id| TextEdit::load_state(ctx, id).is_some());
+    (modal_focus, field_focus)
+}
+
+/// One selection rule for keyboard dispatch and the accent after painting.
+/// A disabled or unrelated focused control never falls back to the default.
+fn target(
+    buttons: impl IntoIterator<Item = ButtonState>,
+    focus: Option<Id>,
+    modal_focus: bool,
+    field_focus: bool,
+    fields: Fields,
+    has_default: bool,
+) -> Option<ButtonState> {
+    if modal_focus && !field_focus {
+        buttons
+            .into_iter()
+            .find(|button| button.available && Some(button.id) == focus)
+    } else if has_default && (!field_focus || fields == Fields::SubmitSingleLine) {
+        buttons
+            .into_iter()
+            .find(|button| button.available && button.default)
+    } else {
+        None
+    }
+}
+
+/// `stage` identifies the actual default confirmation, not merely its area.
+/// None allows explicitly focused controls, never an implicit confirmation.
 pub(super) fn show<T>(
     modal: Modal,
     ctx: &Context,
@@ -83,33 +131,32 @@ pub(super) fn show<T>(
     content: impl FnOnce(&mut Ui, &mut Primary) -> T,
 ) -> ModalResponse<T> {
     let mut primary = Primary {
-        enter: false,
+        target: None,
         raw_enter: false,
-        enabled: false,
-        id: None,
-    };
-    let Some(stage) = stage else {
-        return modal.show(ctx, |ui| content(ui, &mut primary));
+        painted: Vec::new(),
     };
     let frame = ctx.cumulative_frame_nr();
     let layer = modal.area.layer();
     let (top, focus) = ctx.memory(|m| (m.top_modal_layer(), m.focused()));
-    let modal_focus = focus.is_some_and(|id| {
-        ctx.read_response(id)
-            .is_some_and(|response| response.layer_id == layer)
-    });
-    let field_focus =
-        modal_focus && focus.is_some_and(|id| TextEdit::load_state(ctx, id).is_some());
+    let (modal_focus, field_focus) = focus_owner(ctx, layer, focus);
     let old = ctx.data(|data| data.get_temp::<Seen>(memory_key()));
-    // Enter belongs to an explicitly focused secondary control (especially
-    // Cancel). The default action must never override that choice.
-    let other_control_focus =
-        modal_focus && !field_focus && focus != old.and_then(|seen| seen.primary_id);
-    let prior = old.is_some_and(|seen| {
-        seen.stage == stage && seen.frame.checked_add(1) == Some(frame) && seen.enabled
+    let prior = old.as_ref().filter(|seen| {
+        seen.layer == layer
+            && seen.stage == stage
+            && seen.frame.checked_add(1) == Some(frame)
+            && seen.ready
     });
-    let mut composing = old.is_some_and(|seen| {
-        seen.stage == stage && seen.focus == focus && field_focus && seen.composing
+    // Secondary controls have their own availability. An ordinary focused
+    // widget (e.g. a checkbox) keeps its qualified native Enter, not default.
+    let registered_focus =
+        prior.is_some_and(|seen| seen.buttons.iter().any(|button| Some(button.id) == focus));
+    let ordinary_focus = modal_focus && !field_focus && !registered_focus;
+    let mut composing = old.as_ref().is_some_and(|seen| {
+        seen.layer == layer
+            && seen.stage == stage
+            && seen.focus == focus
+            && field_focus
+            && seen.composing
     });
     let popup = Popup::is_any_open(ctx);
     let stable_window = ctx.input_mut(|input| {
@@ -123,7 +170,7 @@ pub(super) fn show<T>(
             }
         }
         let allowed_field = !field_focus || fields == Fields::SubmitSingleLine;
-        let safe_enter = prior
+        let safe_enter = prior.is_some()
             && top == Some(layer)
             && !popup
             && input.focused
@@ -133,16 +180,22 @@ pub(super) fn show<T>(
             && input.modifiers == Modifiers::NONE
             && fresh_enter(&input.raw.events)
             && fresh_enter(&input.events);
-        primary.enter = safe_enter && !other_control_focus;
-        // Modal-only button navigation must not treat a held Enter as an
-        // egui synthetic click on Cancel (or on a disabled/default button).
-        // Inputs with an actual text/popup owner retain their events.
-        // Preserve a fresh Enter on a secondary focused control, so egui can
-        // perform its intended action rather than invoking the primary.
+        if safe_enter && let Some(seen) = prior {
+            primary.target = target(
+                seen.buttons.iter().copied(),
+                focus,
+                modal_focus,
+                field_focus,
+                fields,
+                stage.is_some(),
+            );
+        }
+        // Registered action buttons are dispatched by this coordinator, not
+        // egui's synthetic click. Never eat Enter from a text field or popup.
         if !popup
             && !field_focus
             && (top.is_none() || top == Some(layer))
-            && !(other_control_focus && safe_enter)
+            && !(ordinary_focus && safe_enter)
         {
             input.events.retain(|event| !enter_press(event));
         }
@@ -153,28 +206,72 @@ pub(super) fn show<T>(
                 .iter()
                 .any(|e| matches!(e, Event::WindowFocused(_)))
     });
-    let response = modal.show(ctx, |ui| content(ui, &mut primary));
-    // Preserve the last real painted pass; sizing and disabled buttons cannot
-    // arm the next confirmation. A repeat layout in the same frame cannot arm
-    // an Enter because `prior` requires the preceding frame.
+    let mut real_pass = false;
+    let response = modal.show(ctx, |ui| {
+        real_pass = !ui.is_sizing_pass() && ui.is_visible() && ui.is_enabled();
+        content(ui, &mut primary)
+    });
     let focus = ctx.memory(|m| m.focused());
+    let ready = real_pass
+        && stable_window
+        && response.is_top_modal
+        && !response.any_popup_open
+        && !Popup::is_any_open(ctx);
+    if ready && !composing {
+        let (modal_focus, field_focus) = focus_owner(ctx, layer, focus);
+        // Resolve only after all buttons and fields have processed focus. A
+        // Tab/click may have moved focus in this very pass; no stale green fill.
+        let selected = target(
+            primary.painted.iter().map(|button| button.state),
+            focus,
+            modal_focus,
+            field_focus,
+            fields,
+            stage.is_some(),
+        );
+        if let Some(button) = primary
+            .painted
+            .iter()
+            .find(|button| Some(button.state) == selected)
+        {
+            paint_enter_accent(&button.painter, button.rect);
+        }
+    }
     ctx.data_mut(|data| {
         data.insert_temp(
             memory_key(),
             Seen {
+                layer,
                 stage,
                 frame,
-                enabled: primary.enabled
-                    && stable_window
-                    && response.is_top_modal
-                    && !response.any_popup_open,
+                ready,
                 focus,
-                primary_id: primary.id,
+                buttons: primary
+                    .painted
+                    .into_iter()
+                    .map(|button| button.state)
+                    .collect(),
                 composing,
             },
-        )
+        );
     });
     response
+}
+
+fn enter_accent_rect(rect: Rect) -> Rect {
+    // Two logical pixels inside the lower edge; never changes the button's
+    // layout or obscures the centered label. Draw only the selected button.
+    Rect::from_min_max(
+        pos2(rect.left() + 5., rect.bottom() - 3.),
+        pos2(rect.right() - 5., rect.bottom() - 1.),
+    )
+}
+
+fn paint_enter_accent(painter: &Painter, rect: Rect) {
+    let marker = enter_accent_rect(rect);
+    if marker.is_positive() {
+        painter.rect_filled(marker, 1., color(ISLAND_DARK.dialog_primary));
+    }
 }
 
 /// Compact IDEA-style modal controls. Keep the existing modal action routing.
@@ -214,25 +311,22 @@ pub(super) fn footer(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 
 impl Primary {
     pub(super) fn footer_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
-        self.sized_button(
-            ui,
-            label,
-            enabled,
-            vec2(metrics::DIALOG_BUTTON_WIDTH, metrics::DIALOG_CONTROL_HEIGHT),
-        )
+        self.render(ui, label, enabled, true, dialog_button(label))
+            .1
     }
 
     pub(super) fn destructive_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
-        self.render(
-            ui,
-            label,
-            enabled,
-            Some(vec2(
-                metrics::DIALOG_BUTTON_WIDTH,
-                metrics::DIALOG_CONTROL_HEIGHT,
-            )),
-            true,
-        )
+        let button = if enabled && ui.is_enabled() {
+            Button::new(RichText::new(label).color(color(ISLAND_DARK.on_accent)))
+                .min_size(vec2(
+                    metrics::DIALOG_BUTTON_WIDTH,
+                    metrics::DIALOG_CONTROL_HEIGHT,
+                ))
+                .fill(color(ISLAND_DARK.danger))
+        } else {
+            dialog_button(label)
+        };
+        self.render(ui, label, enabled, true, button).1
     }
 
     pub(super) fn sized_button(
@@ -242,7 +336,30 @@ impl Primary {
         enabled: bool,
         size: eframe::egui::Vec2,
     ) -> bool {
-        self.render(ui, label, enabled, Some(size), false)
+        self.render(
+            ui,
+            label,
+            enabled,
+            true,
+            Button::new(label).min_size(size).truncate(),
+        )
+        .1
+    }
+
+    pub(super) fn secondary_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
+        self.secondary(ui, label, enabled, dialog_button(label)).1
+    }
+
+    /// Use the same focus/Enter routing for ordinary controls with their own
+    /// layout and tooltip. The caller still owns the typed action and size.
+    pub(super) fn secondary(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        enabled: bool,
+        button: Button<'_>,
+    ) -> (Response, bool) {
+        self.render(ui, label, enabled, false, button)
     }
 
     fn render(
@@ -250,39 +367,37 @@ impl Primary {
         ui: &mut Ui,
         label: &str,
         enabled: bool,
-        size: Option<eframe::egui::Vec2>,
-        destructive: bool,
-    ) -> bool {
+        default: bool,
+        button: Button<'_>,
+    ) -> (Response, bool) {
         let enabled = enabled && ui.is_enabled();
-        let mut button = if enabled {
-            Button::new(RichText::new(label).color(color(ISLAND_DARK.on_accent))).fill(color(
-                if destructive {
-                    ISLAND_DARK.danger
-                } else {
-                    ISLAND_DARK.dialog_primary
-                },
-            ))
-        } else {
-            Button::new(label)
-        };
-        if let Some(size) = size {
-            button = button.min_size(size);
-        }
         let response = ui.add_enabled(enabled, button);
         let available = enabled
             && !ui.is_sizing_pass()
             && ui.is_visible()
             && ui.is_rect_visible(response.rect)
             && response.enabled();
-        self.enabled = available;
-        self.id = Some(response.id);
-        // An actual pointer/accessibility/Space click is still supported.
-        // Never accept egui's keyboard-generated click for an unqualified
-        // Enter, including repeats or an Enter already owned by a text field.
+        let state = ButtonState {
+            id: response.id,
+            label: Id::unique(("modal-action-label", label)),
+            default,
+            available,
+        };
+        // A different label at a reused auto-id does not inherit last frame's
+        // keyboard target. Keep the whole current snapshot for focus selection.
+        self.painted.push(PaintedButton {
+            state,
+            painter: ui.painter().clone(),
+            rect: response.rect,
+        });
         let clicked = response.clicked_by(eframe::egui::PointerButton::Primary)
             || (!self.raw_enter && response.clicked());
-        let enter = std::mem::take(&mut self.enter);
-        available && (clicked || (enter && !Popup::is_any_open(ui.ctx())))
+        let enter = available && self.target == Some(state) && !Popup::is_any_open(ui.ctx());
+        if enter {
+            self.target = None;
+        }
+        let activated = available && (clicked || enter);
+        (response, activated)
     }
 }
 
@@ -467,6 +582,168 @@ mod tests {
         }
         assert_eq!(confirmed, 0, "focused Cancel must never invoke Delete");
         assert_eq!(cancelled, 1, "fresh Enter must activate the focused Cancel");
+    }
+
+    #[test]
+    fn review_focused_cancel_owns_enter_when_primary_disabled() {
+        let ctx = Context::default();
+        let id = Id::unique("cancel-focus-primary-disabled-modal");
+        let mut confirmed = 0;
+        let mut cancelled = 0;
+        let mut cancel_id = None;
+        for index in 0..5 {
+            let events = if index == 3 {
+                vec![event(false), release()]
+            } else {
+                vec![]
+            };
+            ctx.run_headless_ui(
+                RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let result = show(
+                        Modal::new(id),
+                        ui.ctx(),
+                        Some(id),
+                        Fields::Preserve,
+                        |ui, primary| {
+                            let cancel = ui.add(dialog_button("Cancel"));
+                            if index < 3 && !ui.is_sizing_pass() {
+                                cancel.request_focus();
+                                cancel_id = Some(cancel.id);
+                            }
+                            (
+                                cancel.clicked(),
+                                primary.destructive_button(ui, "Delete", false),
+                            )
+                        },
+                    );
+                    cancelled += usize::from(result.inner.0);
+                    confirmed += usize::from(result.inner.1);
+                },
+            )
+            .drop_without_applying_deltas();
+            if index == 2 {
+                assert_eq!(ctx.memory(|m| m.focused()), cancel_id);
+            }
+        }
+        assert_eq!(confirmed, 0, "focused Cancel must never invoke Delete");
+        assert_eq!(cancelled, 1, "fresh Enter must activate the focused Cancel");
+    }
+
+    #[test]
+    fn registered_enter_accent_follows_enabled_focused_button_without_changing_geometry() {
+        let ctx = Context::default();
+        // В приложении configure_theme отключает анимацию egui. Повторяем
+        // этот параметр, иначе Area::fade_in изменяет точный RGBA маркера
+        // в первые headless кадры, хотя геометрия и назначение уже верны.
+        ctx.global_style_mut(|style| style.animation_time = 0.);
+        let id = Id::unique("registered-enter-accent");
+        let run = |stage: Option<Id>,
+                   enabled: bool,
+                   requested: Option<usize>,
+                   events: Vec<Event>| {
+            let mut clicked = [false; 3];
+            let mut rects = [Rect::NOTHING; 3];
+            let output = ctx.run_headless_ui(
+                RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show(
+                        Modal::new(id),
+                        ui.ctx(),
+                        stage,
+                        Fields::Preserve,
+                        |ui, primary| {
+                            clicked[0] = primary.destructive_button(ui, "Delete", enabled);
+                            clicked[1] = primary.secondary_button(ui, "Cancel", true);
+                            clicked[2] = primary.secondary_button(ui, "Apply", enabled);
+                            if !ui.is_sizing_pass() {
+                                for (rect, button) in rects.iter_mut().zip(&primary.painted) {
+                                    *rect = button.rect;
+                                }
+                                if let Some(index) = requested {
+                                    ui.memory_mut(|m| {
+                                        m.request_focus(primary.painted[index].state.id)
+                                    });
+                                } else if let Some(focus) = ui.memory(|m| m.focused()) {
+                                    ui.memory_mut(|m| m.surrender_focus(focus));
+                                }
+                            }
+                        },
+                    );
+                },
+            );
+            let markers: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    eframe::egui::Shape::Rect(rect)
+                        if rect.fill == color(ISLAND_DARK.dialog_primary) =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let red = output.shapes.iter().any(|shape| matches!(&shape.shape, eframe::egui::Shape::Rect(rect) if rect.fill == color(ISLAND_DARK.danger)));
+            output.drop_without_applying_deltas();
+            (clicked, rects, markers, red)
+        };
+        let stage = Some(id.with("confirmation"));
+        for _ in 0..3 {
+            run(stage, true, None, vec![]);
+        }
+        let (_, initial, markers, red) = run(stage, true, None, vec![]);
+        assert_eq!(markers, vec![enter_accent_rect(initial[0])]);
+        assert!(
+            red,
+            "danger keeps its red fill independently of the green marker"
+        );
+        let (_, focused, markers, red) = run(stage, true, Some(1), vec![]);
+        assert_eq!(focused, initial, "accent never changes button geometry");
+        assert_eq!(markers, vec![enter_accent_rect(focused[1])]);
+        assert!(red, "unfocused destructive button stays red");
+        let (_, _, markers, _) = run(stage, false, Some(1), vec![]);
+        assert_eq!(
+            markers.len(),
+            1,
+            "Cancel must still own Enter when Delete is disabled"
+        );
+        let (clicked, rects, markers, _) =
+            run(stage, false, Some(1), vec![event(false), release()]);
+        assert_eq!(clicked, [false, true, false]);
+        assert_eq!(markers, vec![enter_accent_rect(rects[1])]);
+        let (_, _, markers, _) = run(stage, false, None, vec![]);
+        assert!(
+            markers.is_empty(),
+            "disabled default and no explicit focus have no marker"
+        );
+        run(stage, true, Some(2), vec![]);
+        let (clicked, rects, markers, _) = run(stage, true, Some(2), vec![event(false), release()]);
+        assert_eq!(clicked, [false, false, true]);
+        assert_eq!(markers, vec![enter_accent_rect(rects[2])]);
+        // A stage change rejects the previous target even with explicit focus.
+        let next = Some(id.with("another-confirmation"));
+        assert_eq!(
+            run(next, true, Some(2), vec![event(false), release()]).0,
+            [false; 3]
+        );
+        // Multi-choice stage allows only an explicitly focused action.
+        run(None, true, None, vec![]);
+        let (clicked, _, markers, _) = run(None, true, None, vec![event(false), release()]);
+        assert_eq!(clicked, [false; 3]);
+        assert!(markers.is_empty());
+        run(None, false, Some(1), vec![]);
+        let (clicked, rects, markers, _) = run(None, false, Some(1), vec![event(false), release()]);
+        assert_eq!(clicked, [false, true, false]);
+        assert_eq!(markers, vec![enter_accent_rect(rects[1])]);
     }
 
     #[test]

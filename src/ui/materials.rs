@@ -13,9 +13,13 @@ impl Studio {
         model: MaterialDialogModel<'_>,
     ) -> Vec<MaterialAction> {
         let mut actions = Vec::new();
-        let response = Modal::new(Id::unique("material-catalog"))
-            .frame(Frame::popup(ui.style()).inner_margin(16))
-            .show(ui.ctx(), |ui| {
+        let response = modal_action::show(
+            Modal::new(Id::unique("material-catalog"))
+                .frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            None,
+            modal_action::Fields::Preserve,
+            |ui, primary| {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
                 modal_action::dialog_style(ui);
                 let t = self.localization;
@@ -142,13 +146,8 @@ impl Studio {
                                                                         Align::Center,
                                                                     ),
                                                                     |ui| {
-                                                                        if ui
-                                                        .button(t.text(if copied == Some(index) {
-                                                            Key::MaterialsCopied
-                                                        } else {
-                                                            Key::MaterialsCopy
-                                                        }))
-                                                        .clicked()
+                                                                        let label = t.text(if copied == Some(index) { Key::MaterialsCopied } else { Key::MaterialsCopy });
+                                                    if ui.push_id(&catalog.names[index], |ui| primary.secondary(ui, label, true, eframe::egui::Button::new(label)).1).inner
                                                     {
                                                         actions.push(MaterialAction::Copy(index));
                                                     }
@@ -186,11 +185,11 @@ impl Studio {
                 let _ = body;
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    let button = ui.add(modal_action::dialog_button(t.text(Key::ProjectsClose)));
-                    close = button.clicked();
+                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
                 });
                 close
-            });
+            },
+        );
         if response.inner || response.should_close() {
             actions.clear();
             actions.push(MaterialAction::Close);
