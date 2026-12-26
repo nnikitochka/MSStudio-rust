@@ -33,6 +33,7 @@ keys! {
     LogsSearchPartial => "logs.search_partial",
     LogsContentHit => "logs.content_hit",
     LogsDurationHint => "logs.duration_hint",
+    LogsSeverityHint => "logs.severity_hint",
     LogsDurationDays => "logs.duration_days",
     LogsDurationHours => "logs.duration_hours",
     LogsDurationMinutes => "logs.duration_minutes",

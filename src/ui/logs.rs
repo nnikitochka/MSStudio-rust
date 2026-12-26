@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Align, Align2, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
     vec2,
 };
+use msstudio::projects::{LogSeverityCounts, Severity};
 
 use super::{
     Studio,
@@ -64,6 +65,80 @@ fn duration_badge_rect(
         pos2(right - width * 0.5, row.center().y),
         vec2(width, metrics::LOG_DURATION_HEIGHT),
     ))
+}
+
+/// Счётчики рядом, справа от номера и слева от длительности (если она есть).
+/// При тесной ширине сохраняем прежний номер и длительность.
+fn severity_rect(
+    row: Rect,
+    left: f32,
+    right: f32,
+    warning_width: f32,
+    error_width: f32,
+) -> Option<Rect> {
+    let width = 2. * (metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP)
+        + warning_width
+        + error_width
+        + metrics::LOG_SEVERITY_GROUP_GAP;
+    if left + metrics::LOG_DURATION_GAP + width > right {
+        return None;
+    }
+    Some(Rect::from_center_size(
+        pos2(right - width * 0.5, row.center().y),
+        vec2(width, metrics::LOG_SEVERITY_ICON),
+    ))
+}
+
+/// Минималистичный контур без отдельной фоновой плашки.
+fn severity_icon(painter: &egui::Painter, center: egui::Pos2, warning: bool, color: egui::Color32) {
+    let r = metrics::LOG_SEVERITY_ICON * 0.5;
+    let stroke = egui::Stroke::new(1.1, color);
+    if warning {
+        painter.add(egui::Shape::closed_line(
+            vec![
+                pos2(center.x, center.y - r),
+                pos2(center.x + r, center.y + r - 0.5),
+                pos2(center.x - r, center.y + r - 0.5),
+            ],
+            stroke,
+        ));
+    } else {
+        painter.circle_stroke(center, r - 0.3, stroke);
+    }
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - 2.),
+            pos2(center.x, center.y + 0.7),
+        ],
+        stroke,
+    );
+    painter.circle_filled(pos2(center.x, center.y + 2.8), 0.65, color);
+}
+
+fn paint_severity_count(
+    painter: &egui::Painter,
+    x: f32,
+    center_y: f32,
+    label: &str,
+    warning: bool,
+    tint: egui::Color32,
+) {
+    severity_icon(
+        painter,
+        pos2(x + metrics::LOG_SEVERITY_ICON * 0.5, center_y),
+        warning,
+        tint,
+    );
+    painter.text(
+        pos2(
+            x + metrics::LOG_SEVERITY_ICON + metrics::LOG_SEVERITY_ICON_GAP,
+            center_y,
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.),
+        tint,
+    );
 }
 
 impl Studio {
@@ -336,19 +411,19 @@ impl Studio {
                 }
                 let (row, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-                if model.selected == Some(i) {
-                    ui.painter().rect_filled(
-                        row,
-                        4.,
-                        color(if model.active {
-                            self.palette.selection
-                        } else {
-                            self.palette.inactive_selection
-                        }),
-                    );
+                let row_background = if model.selected == Some(i) {
+                    if model.active {
+                        self.palette.selection
+                    } else {
+                        self.palette.inactive_selection
+                    }
                 } else if response.hovered() {
-                    ui.painter()
-                        .rect_filled(row, 4., color(self.palette.row_hover));
+                    self.palette.row_hover
+                } else {
+                    self.palette.island
+                };
+                if row_background != self.palette.island {
+                    ui.painter().rect_filled(row, 4., color(row_background));
                 }
                 let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
                 glyph(
@@ -368,9 +443,11 @@ impl Studio {
                     row.right() - 4.
                 }
                 .max(left);
-                let duration = model
-                    .duration(i)
+                let analysis = model.analysis(i);
+                let duration = analysis
+                    .and_then(|analysis| analysis.duration)
                     .map(|d| duration_label(&self.localization, d));
+                let counts = analysis.and_then(|analysis| analysis.counts);
                 // Name + sequence stay together on the left. The outlined
                 // duration is aligned to the free right edge, only when it
                 // fits without clipping either label or the content-hit badge.
@@ -395,6 +472,24 @@ impl Studio {
                 });
                 let labels_right =
                     badge.map_or(right, |badge| badge.left() - metrics::LOG_DURATION_GAP);
+                let severity = counts.map(|LogSeverityCounts { warnings, errors }| {
+                    let warning = warnings.to_string();
+                    let error = errors.to_string();
+                    let warning_width = text_width(&painter, &warning, 12.);
+                    let error_width = text_width(&painter, &error, 12.);
+                    let rect = severity_rect(
+                        row,
+                        left + galley.size().x + seq_width,
+                        labels_right,
+                        warning_width,
+                        error_width,
+                    );
+                    (rect, warning, error, warning_width)
+                });
+                let labels_right = severity
+                    .as_ref()
+                    .and_then(|v| v.0)
+                    .map_or(labels_right, |rect| rect.left() - metrics::LOG_DURATION_GAP);
                 let name_right = (labels_right - seq_width).max(left);
                 let name_painter =
                     painter.with_clip_rect(row.with_min_x(left).with_max_x(name_right));
@@ -414,6 +509,40 @@ impl Studio {
                         seq,
                         14.,
                         self.palette.muted,
+                    );
+                }
+                if let Some((Some(rect), warning, error, warning_width)) = &severity {
+                    let warning_color = text::severity_indicator_color(
+                        self.palette,
+                        color(row_background),
+                        model.profile.as_deref(),
+                        Severity::Warn,
+                    );
+                    let error_color = text::severity_indicator_color(
+                        self.palette,
+                        color(row_background),
+                        model.profile.as_deref(),
+                        Severity::Error,
+                    );
+                    paint_severity_count(
+                        &painter,
+                        rect.left(),
+                        rect.center().y,
+                        warning,
+                        true,
+                        warning_color,
+                    );
+                    paint_severity_count(
+                        &painter,
+                        rect.left()
+                            + metrics::LOG_SEVERITY_ICON
+                            + metrics::LOG_SEVERITY_ICON_GAP
+                            + warning_width
+                            + metrics::LOG_SEVERITY_GROUP_GAP,
+                        rect.center().y,
+                        error,
+                        false,
+                        error_color,
                     );
                 }
                 if let (Some(badge), Some(duration)) = (badge, &duration) {
@@ -455,6 +584,16 @@ impl Studio {
                             hit.offset(),
                             self.localization.text(Key::LogsBytes)
                         ));
+                    }
+                    if let Some(counts) = counts {
+                        tooltip.push('\n');
+                        tooltip.push_str(
+                            &self
+                                .localization
+                                .text(Key::LogsSeverityHint)
+                                .replace("{warn}", &counts.warnings.to_string())
+                                .replace("{error}", &counts.errors.to_string()),
+                        );
                     }
                     if let Some(duration) = &duration {
                         tooltip.push_str(&format!(
@@ -691,6 +830,24 @@ impl ReadOnlyPage<'_> {
 #[cfg(test)]
 mod duration_badge_tests {
     use super::*;
+
+    #[test]
+    fn severity_pair_yields_before_duration_and_preserves_right_boundary() {
+        let row = Rect::from_min_size(pos2(0., 0.), vec2(300., metrics::TREE_ROW_HEIGHT));
+        let badge = duration_badge_rect(row, 22., 250., 74., 21., 45.).unwrap();
+        let right = badge.left() - metrics::LOG_DURATION_GAP;
+        let name_end = 22. + 74. + 21.;
+        let counters = severity_rect(row, name_end, right, 14., 7.).unwrap();
+        assert_eq!(counters.right(), right);
+        assert!(counters.left() >= name_end + metrics::LOG_DURATION_GAP);
+        assert!(counters.height() < row.height());
+        assert!(severity_rect(row, name_end, 150., 14., 7.).is_none());
+        // No duration is not a reason to discard known counts.
+        assert_eq!(
+            severity_rect(row, name_end, 250., 14., 7.).unwrap().right(),
+            250.
+        );
+    }
 
     #[test]
     fn duration_badge_is_right_aligned_after_sequence_and_yields_when_tight() {

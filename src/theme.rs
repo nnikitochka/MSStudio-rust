@@ -295,6 +295,9 @@ pub(crate) mod metrics {
     pub const LOG_DURATION_PADDING: f32 = 4.5;
     pub const LOG_DURATION_RADIUS: f32 = 4.;
     pub const LOG_DURATION_GAP: f32 = 5.;
+    pub const LOG_SEVERITY_ICON: f32 = 11.;
+    pub const LOG_SEVERITY_ICON_GAP: f32 = 3.;
+    pub const LOG_SEVERITY_GROUP_GAP: f32 = 7.;
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
     pub const PROJECT_MENU_OUTER_X: i8 = 7;
