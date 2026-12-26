@@ -73,11 +73,19 @@ impl Collector {
                 FoldLabel::Fixed("---"),
             ),
             "block_mapping_pair" | "flow_pair" | "block_sequence_item" => {
-                let (value, prefix) = if node.kind() == "block_sequence_item" {
-                    let value = node
-                        .named_children(&mut node.walk())
-                        .find(|node| matches!(node.kind(), "block_node" | "flow_node"));
-                    (value, Arc::from("- "))
+                let value = if node.kind() == "block_sequence_item" {
+                    node.named_children(&mut node.walk())
+                        .find(|node| matches!(node.kind(), "block_node" | "flow_node"))
+                } else {
+                    node.child_by_field_name("value")
+                };
+                let Some(value) = value.and_then(compound) else {
+                    return;
+                };
+                // Scalar key/value pairs are not fold regions. Do not allocate
+                // a prefix for every ordinary scalar in a large YAML config.
+                let prefix = if node.kind() == "block_sequence_item" {
+                    Arc::from("- ")
                 } else {
                     let Some(key) = node
                         .child_by_field_name("key")
@@ -93,13 +101,7 @@ impl Collector {
                                 .and_then(|key| key.strip_suffix('\''))
                         })
                         .unwrap_or(key);
-                    (
-                        node.child_by_field_name("value"),
-                        format!("{}: ", excerpt(key, 20, 9)).into(),
-                    )
-                };
-                let Some(value) = value.and_then(compound) else {
-                    return;
+                    format!("{}: ", excerpt(key, 20, 9)).into()
                 };
                 let (style, kind, count) = match value.kind() {
                     "block_mapping" => (

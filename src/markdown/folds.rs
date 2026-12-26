@@ -137,6 +137,9 @@ impl Collector<'_> {
                     });
                     if end > i + 1 {
                         self.add(i, end - 1, FoldKind::Table, Some(MarkdownLabel::Table), 30);
+                        for row in i..end {
+                            self.links(row);
+                        }
                         i = end;
                         continue;
                     }
@@ -144,6 +147,9 @@ impl Collector<'_> {
                 Block::Quote => {
                     let end = self.run(i + 1, |block| block == Block::Quote);
                     self.add(i, end - 1, FoldKind::Quote, Some(MarkdownLabel::Quote), 30);
+                    for row in i..end {
+                        self.links(row);
+                    }
                     i = end;
                     continue;
                 }
