@@ -11,6 +11,10 @@ use super::PropertiesHighlightKind::{self as Kind, *};
 use super::{
     PropertiesAnalysis, PropertiesDiagnostic, PropertiesDiagnosticKind, PropertiesHighlight,
 };
+use crate::folding::{
+    FoldBuilder,
+    regions::{CommentSyntax, CustomRegions},
+};
 use crate::syntax::MAX_HIGHLIGHTS;
 
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
@@ -47,6 +51,7 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis
             .filter(|span| matches!(span.kind, Escape | InvalidEscape))
             .map(|span| span.range.clone()),
     );
+    structure.set_folds(scanner.folds.finish(source));
     scanner.result.structure = structure;
     Ok(scanner.result)
 }
@@ -85,6 +90,8 @@ struct Scanner {
     result: PropertiesAnalysis,
     entry: Option<Entry>,
     ranges: Vec<(Range<usize>, bool)>,
+    folds: FoldBuilder,
+    custom: CustomRegions,
 }
 
 struct Entry {
@@ -120,6 +127,12 @@ impl Scanner {
             && content_start < line.end
             && matches!(source.as_bytes()[content_start], b'#' | b'!')
         {
+            self.custom.comment(
+                source,
+                content_start..line.end,
+                CommentSyntax::Property,
+                &mut self.folds,
+            );
             return self.span(content_start..line.end, Comment);
         }
 

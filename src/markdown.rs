@@ -2,7 +2,10 @@
 //! вычисления ссылок или преобразования текста. Неоднозначные конструкции
 //! остаются буквальными; диапазоны относятся к UTF-8 одной строки.
 
+use crate::folding::FoldIndex;
 use std::{ops::Range, path::Path, sync::Arc};
+
+mod folds;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 25_000;
@@ -122,6 +125,7 @@ struct Base {
     lines: Vec<Line>,
     spans: Vec<Span>,
     table_bytes: usize,
+    folds: FoldIndex,
 }
 
 impl Document {
@@ -133,6 +137,7 @@ impl Document {
             lines: Vec::new(),
             spans: Vec::new(),
             table_bytes: 0,
+            folds: FoldIndex::default(),
         };
         let has_frontmatter = source
             .lines()
@@ -142,12 +147,17 @@ impl Document {
         let mut opening = None;
         let mut frontmatter = false;
         let mut raw_html = false;
+        let mut frontmatter_end = None;
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
         // Markdown block state only flows forward. Do not mix syntax from
         // inside fences/frontmatter into normal prose.
         for (index, source) in source.split('\n').enumerate() {
             if index == MAX_LINES {
                 return None;
             }
+            starts.push(offset as u32);
+            offset += source.len() + 1;
             let source = source.strip_suffix('\r').unwrap_or(source);
             let start = result.spans.len();
             let block = if index == 0 && has_frontmatter && source.trim_end() == "---" {
@@ -156,6 +166,7 @@ impl Document {
             } else if frontmatter {
                 if matches!(source.trim_end(), "---" | "...") {
                     frontmatter = false;
+                    frontmatter_end = Some(index);
                 }
                 Block::Literal
             } else if fence.is_none() && (raw_html || source.trim_start().starts_with('<')) {
@@ -197,6 +208,7 @@ impl Document {
             result.lines[first].fence_lines = Some(first as u32..result.lines.len() as u32);
         }
         recognize_tables(source, &mut result);
+        result.folds = folds::collect(source, &result, &starts, frontmatter_end);
         result.table_bytes = result
             .lines
             .iter()
@@ -325,9 +337,16 @@ impl Document {
             .then_some((r.start + pos, ch))
     }
 
+    /// Line-local visual projection is not a new block analysis. Only the
+    /// exact, complete worker snapshot can publish semantic folding descriptors.
+    pub fn folds(&self) -> Option<&FoldIndex> {
+        self.edits.is_empty().then_some(&self.base.folds)
+    }
+
     pub fn bytes(&self) -> usize {
         self.base.lines.capacity() * size_of::<Line>()
             + self.base.table_bytes
+            + self.base.folds.bytes()
             + self.base.spans.capacity() * size_of::<Span>()
             + self.edits.capacity() * size_of::<(usize, Line, Vec<Span>)>()
             + self

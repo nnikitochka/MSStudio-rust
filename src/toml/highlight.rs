@@ -26,7 +26,13 @@ pub(super) fn highlight(
     deadline: Instant,
 ) -> Result<Highlighted, HighlightError> {
     let grammar = GRAMMAR
-        .get_or_init(|| Grammar::new(tree_sitter_toml_ng::LANGUAGE.into(), IDEA_HIGHLIGHTS_QUERY))
+        .get_or_init(|| {
+            Grammar::new(
+                tree_sitter_toml_ng::LANGUAGE.into(),
+                IDEA_HIGHLIGHTS_QUERY,
+                crate::syntax::FoldLanguage::Toml,
+            )
+        })
         .as_ref()
         .ok_or(HighlightError::Unavailable)?;
 

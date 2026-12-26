@@ -16,7 +16,13 @@ pub(super) fn highlight(
     deadline: Instant,
 ) -> Result<(Vec<JsonHighlight>, Structure), HighlightError> {
     let grammar = GRAMMAR
-        .get_or_init(|| Grammar::new(tree_sitter_json::LANGUAGE.into(), KEY_QUERY))
+        .get_or_init(|| {
+            Grammar::new(
+                tree_sitter_json::LANGUAGE.into(),
+                KEY_QUERY,
+                crate::syntax::FoldLanguage::Json,
+            )
+        })
         .as_ref()
         .ok_or(HighlightError::Unavailable)?;
     let (mut raw, mut structure) = grammar.captures(source, deadline, |_, node, _| {

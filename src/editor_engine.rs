@@ -40,6 +40,12 @@ pub struct Revision {
     sequence: u64,
 }
 
+impl Revision {
+    pub(crate) fn same_document(self, other: Self) -> bool {
+        self.document == other.document
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextLimit {
     encoded_bytes: usize,
