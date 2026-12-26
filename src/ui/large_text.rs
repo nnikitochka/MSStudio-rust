@@ -77,7 +77,7 @@ impl Studio {
         model: &EditorLargeText,
         active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let t = self.localization;
         let mut child = section(ui, "large-text-viewer", rect, Layout::top_down(Align::Min));
         child.horizontal_wrapped(|ui| {
@@ -114,7 +114,7 @@ impl Studio {
             {
                 actions.push(Action::PageLargeFile(model.id, LargePageAction::Resume));
             }
-            return;
+            return false;
         };
         let body = child.available_rect_before_wrap();
         super::continuous_text::show(
@@ -132,6 +132,6 @@ impl Studio {
                 seed: None,
             },
             actions,
-        );
+        )
     }
 }

@@ -248,13 +248,15 @@ impl Studio {
         if let Some(log) = &model.log
             && log.active
         {
-            header_divider(ui, header, self.palette);
-            self.log_viewer(ui, body, log, model.active, actions);
+            if !self.log_viewer(ui, body, log, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
             return None;
         }
         if let Some(large) = &model.large_text {
-            header_divider(ui, header, self.palette);
-            self.large_text_viewer(ui, body, model.epoch, large, model.active, actions);
+            if !self.large_text_viewer(ui, body, model.epoch, large, model.active, actions) {
+                header_divider(ui, header, self.palette);
+            }
             return None;
         }
         if let Some(image) = &model.image {
@@ -1473,6 +1475,148 @@ mod tests {
         );
         model.document = None;
         frame(&model, vec![], true);
+    }
+
+    #[test]
+    fn tab_divider_follows_rendered_log_and_large_file_search() {
+        use crate::{
+            localization::{Key, Localization},
+            presentation::{DisplayLogPage, EditorLargeText, LogViewerModel},
+            workspace::FileId,
+        };
+        use eframe::egui::{Context, Event, Key as KeyboardKey, Modifiers, RawInput, Shape};
+        use msstudio::projects::{LargeTextPage, LogWindow, LoggerProfile};
+        use std::sync::Arc;
+
+        let ctx = Context::default();
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let raw = b"first needle\nsecond\n";
+        let log = LogViewerModel {
+            id: 77,
+            name: Arc::from("latest.log"),
+            active: true,
+            page: Some(DisplayLogPage::from_window(
+                LogWindow {
+                    offset: 0,
+                    end: raw.len() as u64,
+                    total: raw.len() as u64,
+                    anchor: 0,
+                    seek: true,
+                    context_start: 0,
+                    context_starts_line: true,
+                    bytes: raw.to_vec(),
+                },
+                Arc::new(LoggerProfile::fallback()),
+            )),
+            busy: false,
+            notice: None,
+            seed_query: None,
+        };
+        let mut model = EditorModel {
+            log: Some(log),
+            epoch: 1,
+            tabs: vec![],
+            document: None,
+            image: None,
+            deferred: None,
+            large_text: None,
+            full_mode: None,
+            empty_prompt: Key::EditorEmpty,
+            empty_shortcut: Key::EditorEmptyShortcut,
+            active: true,
+            focus_action: Action::FocusEditor,
+        };
+        let frame = |model: &EditorModel, events, should_show| {
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = studio.editor(ui, rect, model, &mut Vec::new());
+                },
+            );
+            let found = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Rect(line)
+                if line.fill == color(ISLAND_DARK.header_divider)
+                    && line.rect.width() > rect.width() - 2.
+                    && line.rect.height() == 1.
+                    && line.rect.bottom() == metrics::TAB_HEADER_HEIGHT)
+            });
+            assert_eq!(found, should_show);
+            output.drop_without_applying_deltas();
+        };
+        let key = |key, modifiers, pressed| Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed,
+            repeat: false,
+        };
+        let find = |pressed| vec![key(KeyboardKey::F, Modifiers::COMMAND, pressed)];
+        let escape = |pressed| vec![key(KeyboardKey::Escape, Modifiers::NONE, pressed)];
+        frame(&model, vec![], true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        // Потеря фокуса не закрывает реально видимую полосу.
+        model.active = false;
+        frame(&model, vec![], false);
+        model.active = true;
+        // Сохранённое состояние открыто, но содержимое лога ещё не получено.
+        let page = model.log.as_mut().unwrap().page.take();
+        model.log.as_mut().unwrap().busy = true;
+        frame(&model, vec![], true);
+        model.log.as_mut().unwrap().page = page;
+        model.log.as_mut().unwrap().busy = false;
+        frame(&model, vec![], false);
+        // Поиск открытого лога не влияет на соседнюю вкладку конфигурации.
+        model.log.as_mut().unwrap().active = false;
+        let (_, document) = test_fixture::editor("a: needle\n", "a.yml", true);
+        model.document = Some(document);
+        frame(&model, vec![], true);
+        model.document = None;
+        model.log.as_mut().unwrap().active = true;
+        frame(&model, vec![], false);
+        frame(&model, escape(true), true);
+        frame(&model, escape(false), true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        model.log.as_mut().unwrap().id = 78;
+        frame(&model, vec![], true);
+        model.log = None;
+        frame(&model, vec![], true);
+
+        // Экономный просмотр использует ту же полосу Find и своё состояние.
+        let text: Arc<str> = Arc::from("large needle\n");
+        model.large_text = Some(EditorLargeText {
+            id: FileId::Live(9),
+            stream_generation: 1,
+            size: text.len() as u64,
+            page: Some(LargeTextPage {
+                offset: 0,
+                end: text.len() as u64,
+                total: text.len() as u64,
+                anchor: 0,
+                seek: true,
+                text,
+            }),
+            loading: false,
+            error: None,
+            full_error: None,
+        });
+        frame(&model, vec![], true);
+        frame(&model, find(true), false);
+        frame(&model, find(false), false);
+        let page = model.large_text.as_mut().unwrap().page.take();
+        model.large_text.as_mut().unwrap().loading = true;
+        frame(&model, vec![], true);
+        model.large_text.as_mut().unwrap().page = page;
+        model.large_text.as_mut().unwrap().loading = false;
+        frame(&model, vec![], false);
+        frame(&model, escape(true), true);
+        frame(&model, escape(false), true);
     }
 
     #[test]

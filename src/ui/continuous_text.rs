@@ -631,14 +631,15 @@ pub(super) fn show(
     body: Rect,
     view: View<'_>,
     actions: &mut Vec<Action>,
-) {
+) -> bool {
     let View { owner, active, .. } = view;
     let page = &view.page;
     if !body.is_positive() {
-        return;
+        return false;
     }
     let palette = studio.palette;
     let widget = owner;
+    let original_top = body.top();
     let (body, find) = find::render_log(
         ui,
         body,
@@ -653,8 +654,11 @@ pub(super) fn show(
         studio.localization,
         palette,
     );
+    // Find возвращает исходную геометрию при закрытии в этом же кадре.
+    // Учитываем реальную полосу текущего owner, а не сохранённое состояние.
+    let find_open = body.top() > original_top;
     if !body.is_positive() {
-        return;
+        return find_open;
     }
     let cache = Cache::build(
         ui,
@@ -676,7 +680,7 @@ pub(super) fn show(
         viewport.max.y = (viewport.bottom() - TRACK).max(viewport.top());
     }
     if !viewport.is_positive() {
-        return;
+        return find_open;
     }
     let margin = Margin {
         top: if page.offset == 0 { 4 } else { 0 },
@@ -1072,6 +1076,7 @@ pub(super) fn show(
     if ui.is_enabled() {
         ui.ctx().data_mut(|d| d.insert_temp(Id::unique(NAV), nav));
     }
+    find_open
 }
 
 #[cfg(test)]

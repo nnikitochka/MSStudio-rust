@@ -754,7 +754,7 @@ impl Studio {
         model: &LogViewerModel,
         editor_active: bool,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let mut child = section(ui, "log-viewer", rect, Layout::top_down(Align::Min));
         if let Some(key) = model.notice {
             child.colored_label(color(self.palette.danger), self.localization.text(key));
@@ -766,12 +766,12 @@ impl Studio {
             });
         }
         let Some(page) = &model.page else {
-            return;
+            return false;
         };
         // Exceptional notices only; normal scrolling never adds/removes a
         // header or spinner, so passive publication cannot change geometry.
         let body = child.available_rect_before_wrap();
-        super::continuous_text::show(
+        let find_open = super::continuous_text::show(
             self,
             &mut child,
             body,
@@ -820,6 +820,7 @@ impl Studio {
             );
             y = rect.top() - 3.;
         }
+        find_open
     }
 }
 
