@@ -238,8 +238,9 @@ impl Cache {
         let at = visible as usize;
         self.start + self.map.as_ref().map_or(at, |map| map.raw_at(at)) as u64
     }
-    fn cursor(&self, absolute: u64) -> CCursor {
-        CCursor::new(self.text[..self.local_byte(absolute)].chars().count())
+    /// Find results address the displayed text, not the underlying raw file.
+    fn visible_cursor(&self, visible: usize) -> CCursor {
+        CCursor::new(self.text[..visible].chars().count())
     }
     fn row(&self, y: f32) -> usize {
         self.galley
@@ -766,7 +767,7 @@ pub(super) fn show(
     {
         let point = cache
             .galley
-            .pos_from_cursor(cache.cursor(page.offset + range.start as u64))
+            .pos_from_cursor(cache.visible_cursor(range.start))
             .center();
         nav.offset = vec2(
             (point.x - viewport.width() / 3.).max(0.),
@@ -1116,7 +1117,13 @@ mod tests {
                 seed: None,
             };
             let byte = text.find('\n').unwrap() as u64 + 81;
-            assert!(cache.galley.pos_from_cursor(cache.cursor(byte)).left() > 0.);
+            assert!(
+                cache
+                    .galley
+                    .pos_from_cursor(cache.visible_cursor(cache.local_byte(byte)))
+                    .left()
+                    > 0.
+            );
             nav.offset.x = 0.;
             queue_seek(
                 &mut nav,
@@ -1287,7 +1294,15 @@ mod tests {
                 row,
                 100 + raw.windows(6).position(|w| w == b"SECOND").unwrap() as u64
             );
-            assert_eq!(cache.cursor(row).index.0, "FIRST\r\n".chars().count());
+            assert_eq!(
+                cache.visible_cursor(cache.local_byte(row)).index.0,
+                "FIRST\r\n".chars().count()
+            );
+            let find = page.visible.find("SECOND").unwrap();
+            let matched = cache.visible_cursor(find);
+            let mistaken = cache.visible_cursor(cache.local_byte(page.offset + find as u64));
+            assert_eq!(cache.galley.layout_from_cursor(matched).row, 1);
+            assert_eq!(cache.galley.layout_from_cursor(mistaken).row, 0);
             let retained = keep(&window, row..page.end, None, row, true).unwrap();
             assert_eq!(retained, row..page.end);
         })
