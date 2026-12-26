@@ -2,6 +2,7 @@
 
 use std::{ops::Range, time::Instant};
 
+use crate::folding::{FoldBuilder, FoldKind, FoldLabel};
 use crate::syntax::Structure;
 
 use super::{
@@ -19,11 +20,12 @@ pub(super) enum Failure {
 
 type Result<T = ()> = std::result::Result<T, Failure>;
 
-pub(super) fn check(
-    source: &str,
-    tokens: &mut [Token],
-    deadline: Instant,
-) -> Result<Vec<(Range<usize>, bool)>> {
+pub(super) struct Parsed {
+    pub(super) ranges: Vec<(Range<usize>, bool)>,
+    pub(super) folds: FoldBuilder,
+}
+
+pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Result<Parsed> {
     let mut parser = Parser {
         source,
         tokens,
@@ -31,6 +33,7 @@ pub(super) fn check(
         deadline,
         arrays: 0,
         ranges: Vec::new(),
+        folds: FoldBuilder::default(),
     };
     parser.newlines();
     let start = parser.range().start;
@@ -50,7 +53,10 @@ pub(super) fn check(
     if parser.kind().is_some() {
         return Err(parser.error());
     }
-    Ok(parser.ranges)
+    Ok(Parsed {
+        ranges: parser.ranges,
+        folds: parser.folds,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +74,7 @@ struct Parser<'a> {
     deadline: Instant,
     arrays: usize,
     ranges: Vec<(Range<usize>, bool)>,
+    folds: FoldBuilder,
 }
 
 impl Parser<'_> {
@@ -80,14 +87,31 @@ impl Parser<'_> {
         Structure::record(&mut self.ranges, start..end, false);
     }
 
+    fn fold_container(&mut self, start: usize, kind: FoldKind, label: &'static str) {
+        if let Some(end) = self
+            .position
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map(|token| token.end)
+            && self
+                .source
+                .get(start..end)
+                .is_some_and(|text| text.contains('\n'))
+        {
+            self.folds.push(start..end, kind, FoldLabel::Fixed(label));
+        }
+    }
+
     fn object(&mut self, braced: bool, depth: usize) -> Result {
         self.check_depth(depth)?;
+        let open = braced.then(|| self.tokens[self.position - 1].start);
         let end = braced.then_some(Kind::CloseObject);
         self.newlines();
         loop {
             if self.kind() == end {
-                if braced {
+                if let Some(open) = open {
                     self.advance()?;
+                    self.fold_container(open, FoldKind::Object, "{...}");
                 }
                 return Ok(());
             }
@@ -125,6 +149,7 @@ impl Parser<'_> {
 
     fn array(&mut self, depth: usize) -> Result {
         self.check_depth(depth)?;
+        let open = self.tokens[self.position - 1].start;
         self.arrays += 1;
         self.newlines();
         while self.kind() != Some(Kind::CloseArray) {
@@ -133,6 +158,7 @@ impl Parser<'_> {
         }
         self.advance()?;
         self.arrays -= 1;
+        self.fold_container(open, FoldKind::Array, "[...]");
         Ok(())
     }
 

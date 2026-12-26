@@ -6,6 +6,8 @@ mod numeric;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
 use projection::VisualEvidence;
+mod folds;
+pub(crate) use folds::FoldLanguage;
 mod selection;
 pub(crate) use selection::Structure;
 
@@ -46,6 +48,12 @@ impl<H, D> Default for Analysis<H, D> {
 }
 
 impl<H, D> Analysis<H, D> {
+    /// Точные fold ranges только полного семантического снимка. Проекция
+    /// подсветки создаётся с пустой структурой и не добавляет folding evidence.
+    pub fn folds(&self) -> &crate::folding::FoldIndex {
+        self.structure.folds()
+    }
+
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)
@@ -133,12 +141,17 @@ pub(crate) enum HighlightError {
 pub(crate) struct Grammar {
     language: Language,
     query: Query,
+    folding: FoldLanguage,
 }
 
 impl Grammar {
-    pub(crate) fn new(language: Language, query: &str) -> Option<Self> {
+    pub(crate) fn new(language: Language, query: &str, folding: FoldLanguage) -> Option<Self> {
         let query = Query::new(&language, query).ok()?;
-        Some(Self { language, query })
+        Some(Self {
+            language,
+            query,
+            folding,
+        })
     }
 
     pub(crate) fn captures<K>(
@@ -187,7 +200,10 @@ impl Grammar {
         if cursor.did_exceed_match_limit() || Instant::now() >= deadline {
             return Err(HighlightError::ResourceLimit);
         }
-        Ok((raw, Structure::from_tree(tree.root_node(), deadline)))
+        Ok((
+            raw,
+            Structure::from_tree(tree.root_node(), source, deadline, self.folding),
+        ))
     }
 }
 

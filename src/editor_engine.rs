@@ -40,6 +40,12 @@ pub struct Revision {
     sequence: u64,
 }
 
+impl Revision {
+    pub(crate) fn same_document(self, other: Self) -> bool {
+        self.document == other.document
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextLimit {
     encoded_bytes: usize,
@@ -101,6 +107,17 @@ pub struct EditImpact {
     pub after_retained_bytes: usize,
 }
 
+/// Conservative contiguous envelope of an accepted text transaction. Multi-
+/// range edits include intervening bytes, so consumers may drop choices inside
+/// the envelope without retaining a full old snapshot or guessing a diff.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceChange {
+    pub from: Revision,
+    pub to: Revision,
+    pub old: Range<usize>,
+    pub inserted_len: usize,
+}
+
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
 pub struct Replacement<'a> {
     pub range: Range<usize>,
@@ -132,6 +149,7 @@ pub struct EditorBuffer {
     read_only: bool,
     selections: SelectionSet,
     history: History,
+    last_change: Option<SourceChange>,
 }
 
 impl EditorBuffer {
@@ -185,6 +203,7 @@ impl EditorBuffer {
             read_only,
             selections: SelectionSet::one(Selection::caret(0)),
             history: History::default(),
+            last_change: None,
         })
     }
 
@@ -209,6 +228,33 @@ impl EditorBuffer {
             + size_of::<Content>()
             + self.selections.heap_bytes()
             + self.history.heap_bytes()
+    }
+
+    pub fn change_from(&self, revision: Revision) -> Option<&SourceChange> {
+        self.last_change
+            .as_ref()
+            .filter(|change| change.from == revision && change.to == self.revision())
+    }
+
+    fn record_change(&mut self, from: Revision, entry: &Entry, forward: bool) {
+        let first = entry.changes.first().expect("accepted transaction");
+        let last = entry.changes.last().expect("accepted transaction");
+        let old = if forward {
+            first.before..last.before + last.deleted.len()
+        } else {
+            first.after..last.after + last.inserted.len()
+        };
+        let new = if forward {
+            first.after..last.after + last.inserted.len()
+        } else {
+            first.before..last.before + last.deleted.len()
+        };
+        self.last_change = Some(SourceChange {
+            from,
+            to: self.revision(),
+            old,
+            inserted_len: new.len(),
+        });
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -398,6 +444,7 @@ impl EditorBuffer {
             full,
         );
         self.selections = next;
+        self.record_change(expected, &entry, true);
         self.history.push(entry);
         Ok(EditOutcome::TextChanged)
     }
@@ -587,6 +634,7 @@ impl EditorBuffer {
             return Err(EditError::BudgetRejected);
         }
         let sequence = self.next_sequence()?;
+        let before = self.revision();
         let full = self.text_limit_bytes() > MAX_TEXT_BYTES;
         if redo {
             let entry = self.history.redo.pop().expect("есть отменённая правка");
@@ -597,6 +645,7 @@ impl EditorBuffer {
                 full,
             );
             self.selections = entry.after.clone();
+            self.record_change(before, &entry, true);
             self.history.undo.push_back(entry);
         } else {
             let entry = self.history.undo.pop_back().expect("есть правка");
@@ -607,6 +656,7 @@ impl EditorBuffer {
                 full,
             );
             self.selections = entry.before.clone();
+            self.record_change(before, &entry, false);
             self.history.redo.push(entry);
         }
         Ok(EditOutcome::TextChanged)

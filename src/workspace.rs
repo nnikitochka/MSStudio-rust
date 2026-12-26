@@ -14,7 +14,9 @@ mod cache;
 mod demo;
 mod edit;
 pub(crate) mod editor_commands;
-pub(crate) use edit::buffer::{BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove};
+pub(crate) use edit::buffer::{
+    BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove, FoldView,
+};
 pub(crate) mod guides;
 mod image;
 mod large_text;
@@ -223,6 +225,16 @@ struct PreviewMetadata {
 }
 
 impl PreviewMetadata {
+    fn fold_index(&self) -> Option<&msstudio::folding::FoldIndex> {
+        if self.markdown_file {
+            return self.markdown.as_ref()?.folds();
+        }
+        match &self.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => Some(snapshot.analysis.folds()),
+            _ => None,
+        }
+    }
+
     fn bytes(&self) -> usize {
         let syntax = match &self.analysis {
             Some(
@@ -876,15 +888,16 @@ impl Workspace {
         let source = &preview.text[range.clone()];
         let width = source.chars().count();
         let target = (line, column.clamp(1, width + 1));
+        let mut folding_changed = false;
         if self.edits.has_editor_buffer(file) {
             let at = source
                 .char_indices()
                 .nth(target.1 - 1)
                 .map_or(range.end, |(pos, _)| range.start + pos);
-            self.edits.sync_buffer_caret(file, at);
+            folding_changed = self.edits.sync_buffer_caret(file, at);
         }
         if target == self.caret(file) {
-            return false;
+            return folding_changed;
         }
         self.carets.insert(file, target);
         true

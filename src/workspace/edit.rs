@@ -755,6 +755,7 @@ impl Workspace {
                         }
                     {
                         editor.metadata = preview.metadata;
+                        editor.refresh_folds();
                     }
                 } else {
                     self.previews.insert(job.file, preview);

@@ -10,6 +10,9 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 mod structure;
 use structure::Expansion;
+mod folding;
+use folding::BufferFolds;
+pub(crate) use folding::FoldView;
 
 #[cfg(test)]
 use super::MAX_EDIT_BYTES;
@@ -192,6 +195,7 @@ impl EditorFeedback {
 pub(super) struct BufferState {
     pub(super) buffer: EditorBuffer,
     pub(super) metadata: PreviewMetadata,
+    folding: BufferFolds,
     pairs: Pairs,
     expansion: Option<Expansion>,
     // Только запасная логическая колонка для смешанных пакетов.
@@ -214,9 +218,11 @@ impl BufferState {
         if !buffer.is_read_only() && buffer.text_limit_bytes() > super::MAX_EDIT_BYTES {
             metadata.full_edit_limit = Some(buffer.text_limit_bytes());
         }
+        let folding = BufferFolds::new(buffer.view(), metadata.fold_index());
         Some(Self {
             buffer,
             metadata,
+            folding,
             pairs: Pairs::default(),
             expansion: None,
             preferred_column: None,
@@ -232,7 +238,15 @@ impl BufferState {
     }
 
     pub(super) fn retained_with_metadata(&self, metadata: &PreviewMetadata) -> usize {
-        self.buffer.retained_bytes() + metadata.bytes() + self.pairs.heap_bytes()
+        self.buffer.retained_bytes()
+            + metadata.bytes()
+            + self.pairs.heap_bytes()
+            + self.folding.bytes()
+    }
+
+    pub(super) fn refresh_folds(&mut self) {
+        self.folding
+            .install(self.buffer.view(), self.metadata.fold_index());
     }
 
     fn analysis(&self) -> Option<&SyntaxAnalysis> {
@@ -571,6 +585,7 @@ impl BufferState {
             head: if select { range.end } else { range.start },
         })?;
         self.pairs.clear();
+        self.folding.reveal_range(self.buffer.view(), range);
         Ok(outcome)
     }
 
@@ -778,7 +793,7 @@ impl Documents {
         )
     }
 
-    pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) {
+    pub(in crate::workspace) fn sync_buffer_caret(&mut self, id: FileId, byte: usize) -> bool {
         if let Some(editor) = self
             .states
             .get_mut(&id)
@@ -790,7 +805,9 @@ impl Documents {
             if editor.buffer.selections().primary().head != byte {
                 let _ = editor.select(byte, false);
             }
+            return editor.folding.reveal_offsets(editor.buffer.view(), [byte]);
         }
+        false
     }
 
     pub(in crate::workspace) fn buffer_caret(&self, id: FileId) -> Option<(usize, usize)> {
@@ -823,6 +840,114 @@ impl Workspace {
             primary: editor.buffer.selections().primary(),
             displayed_caret: editor.displayed_caret(),
         })
+    }
+
+    pub(crate) fn editor_folding(&self, id: FileId) -> Option<FoldView> {
+        self.edits
+            .states
+            .get(&id)?
+            .editor_buffer
+            .as_ref()?
+            .folding
+            .view()
+            .cloned()
+    }
+
+    pub(crate) fn toggle_editor_fold(
+        &mut self,
+        id: FileId,
+        epoch: u64,
+        generation: u64,
+        revision: Revision,
+        token: u64,
+        region_id: usize,
+    ) -> bool {
+        if self.epoch != epoch
+            || self.active_file != Some(id)
+            || self.edit_generation(id) != generation
+        {
+            return false;
+        }
+        let Some(mut state) = self.edits.states.remove(&id) else {
+            return false;
+        };
+        let disk_bytes = state.disk_snapshot_bytes();
+        let full_weight = state.full_limit.map_or(0, super::full_weight);
+        let changed = (|| {
+            let editor = state.editor_buffer.as_mut()?;
+            if editor.buffer.revision() != revision {
+                return None;
+            }
+            let (region, collapse) = editor.folding.prepare_toggle(revision, token, region_id)?;
+            let range = region.range();
+            let selections = editor.buffer.selections();
+            let selection = selections.primary();
+            let interior = |at| range.start < at && at < range.end;
+            let needs_move = collapse
+                && (selections
+                    .ranges()
+                    .iter()
+                    .any(|selection| interior(selection.head) || interior(selection.anchor))
+                    || interior(editor.displayed_caret()));
+            // Do not silently change a selected canonical text range. An
+            // explicit collapse may relocate a lone caret to its visible start.
+            if needs_move && (selections.ranges().len() != 1 || selection.head != selection.anchor)
+            {
+                return None;
+            }
+            let budget = (editor.retained_bytes() + disk_bytes + editor.folding.toggle_headroom())
+                .max(full_weight);
+            if collapse && !self.reserve_preview(id, budget) {
+                return None;
+            }
+            if needs_move && editor.select(range.start, false).is_err() {
+                return None;
+            }
+            if editor.folding.toggle(editor.buffer.view(), region_id) {
+                editor.pairs.clear();
+                editor.preferred_column = None;
+                self.carets.insert(id, editor.line_column());
+                Some(())
+            } else {
+                None
+            }
+        })()
+        .is_some();
+        self.edits.states.insert(id, state);
+        changed
+    }
+
+    pub(crate) fn expand_editor_fold(
+        &mut self,
+        id: FileId,
+        epoch: u64,
+        generation: u64,
+        revision: Revision,
+        range: Range<usize>,
+    ) -> bool {
+        if self.epoch != epoch
+            || self.active_file != Some(id)
+            || self.edit_generation(id) != generation
+        {
+            return false;
+        }
+        let Some(mut state) = self.edits.states.remove(&id) else {
+            return false;
+        };
+        let changed = (|| {
+            let editor = state.editor_buffer.as_mut()?;
+            if editor.buffer.revision() != revision {
+                return None;
+            }
+            if editor.folding.expand(editor.buffer.view(), range) {
+                Some(())
+            } else {
+                None
+            }
+        })()
+        .is_some();
+        self.edits.states.insert(id, state);
+        changed
     }
 
     pub(crate) fn apply_editor_batch(
@@ -909,7 +1034,8 @@ impl Workspace {
                 let vertical = matches!(event, EditorInput::MoveVertical { .. });
                 let mut clipboard_on_change = None;
                 let mut max_columns = 0;
-                let metadata_bytes = editor.metadata.bytes() + editor.pairs.heap_bytes();
+                let metadata_bytes =
+                    editor.metadata.bytes() + editor.pairs.heap_bytes() + editor.folding.bytes();
                 let guard = |impact: msstudio::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
                     let bytes = full_weight.map_or(
@@ -1161,7 +1287,25 @@ impl Workspace {
                         outcome
                     }
                 };
+                if outcome == Ok(EditOutcome::TextChanged) {
+                    editor.folding.changed(&editor.buffer, revision);
+                }
                 if outcome.is_ok() {
+                    let displayed = editor.displayed_caret();
+                    let endpoints = editor
+                        .buffer
+                        .selections()
+                        .ranges()
+                        .iter()
+                        .flat_map(|selection| [selection.anchor, selection.head])
+                        .chain(std::iter::once(displayed));
+                    if editor
+                        .folding
+                        .reveal_offsets(editor.buffer.view(), endpoints)
+                    {
+                        feedback.changed = true;
+                        feedback.reveal_caret = true;
+                    }
                     if !vertical {
                         editor.preferred_column = None;
                     }

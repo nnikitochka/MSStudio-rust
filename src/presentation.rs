@@ -171,6 +171,22 @@ pub(crate) enum Action {
     ResizePanel(PanelId, u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    ToggleFold(
+        FileId,
+        u64,
+        u64,
+        msstudio::editor_engine::Revision,
+        u64,
+        usize,
+    ),
+    ExpandFold(
+        FileId,
+        u64,
+        u64,
+        msstudio::editor_engine::Revision,
+        usize,
+        usize,
+    ),
     NavigateDiagnostic(FileId, DiagnosticDirection),
     SetTreeScroll(ServerRootId, u32, u32),
     SelectRoot(ServerRootId),
@@ -878,6 +894,52 @@ impl Presentation {
             Action::SetCaret(file, line, column) => {
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::ToggleFold(file, epoch, generation, revision, token, region) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                {
+                    false
+                } else {
+                    let before = self.workspace.caret(file);
+                    let changed = self
+                        .workspace
+                        .toggle_editor_fold(file, epoch, generation, revision, token, region);
+                    if changed {
+                        self.set_focus(FocusTarget::Editor);
+                        if self.workspace.caret(file) != before {
+                            self.reveal_caret = Some(file);
+                        }
+                    }
+                    changed
+                }
+            }
+            Action::ExpandFold(file, epoch, generation, revision, start, end) => {
+                if self.project_busy()
+                    || self.project_is_modal()
+                    || self.show_menu
+                    || self.search.is_some()
+                    || self.switcher.is_some()
+                    || self.logs.active()
+                {
+                    false
+                } else {
+                    let changed = self.workspace.expand_editor_fold(
+                        file,
+                        epoch,
+                        generation,
+                        revision,
+                        start..end,
+                    );
+                    if changed {
+                        self.set_focus(FocusTarget::Editor);
+                    }
+                    changed
+                }
             }
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
