@@ -1,11 +1,16 @@
-//! Ограниченный просмотр именованного Java Edition NBT; никаких операций записи.
+//! Ограниченная модель именованного Java Edition NBT и подготовка проверенных изменений.
 use std::{
     borrow::Cow,
     io::{Cursor, Read},
     ops::Range,
 };
 
+mod json_edit;
 mod parser;
+pub use json_edit::{
+    MAX_JSON_BYTES, NbtChoices, NbtJsonAnalysis, NbtJsonError, NbtJsonHint, NbtJsonProjection,
+    NbtType, NbtTypeChoice, NbtTypeIssue, PreparedNbt,
+};
 
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECODED_BYTES: usize = 8 * 1024 * 1024;
@@ -141,6 +146,7 @@ pub struct NbtDocument {
     compression: Compression,
     bytes: Box<[u8]>,
     nodes: Box<[NbtNode]>,
+    json_basis: std::sync::OnceLock<[u8; 32]>,
 }
 
 #[derive(Debug, Default)]
@@ -367,6 +373,7 @@ pub fn decode(input: Vec<u8>) -> Result<NbtDocument, NbtError> {
         compression,
         bytes: bytes.into_boxed_slice(),
         nodes: nodes.into_boxed_slice(),
+        json_basis: std::sync::OnceLock::new(),
     })
 }
 
