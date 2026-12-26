@@ -73,6 +73,24 @@ impl RecoveryRepository {
         Err(ProjectError::SaveUnsupported)
     }
 
+    pub fn draft_lengths(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+    ) -> Result<Option<(usize, usize)>, ProjectError> {
+        Ok(None)
+    }
+
+    pub fn check_full_edit_capacity(
+        &self,
+        _: &Project,
+        _: &ProjectFileId,
+        _: usize,
+        _: usize,
+    ) -> Result<(), ProjectError> {
+        Err(ProjectError::SaveUnsupported)
+    }
+
     pub fn commit_draft(
         &self,
         _: &Project,
