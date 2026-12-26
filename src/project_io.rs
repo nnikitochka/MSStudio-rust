@@ -26,10 +26,13 @@ use crate::{
 };
 
 mod deletion;
+mod directory_picker;
 mod file_copy;
 mod movement;
 mod naming;
 mod undo;
+
+use directory_picker::choose_directory;
 
 pub(crate) struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
@@ -849,45 +852,6 @@ fn scan_project(project: &Project) -> Workspace {
         );
     }
     workspace
-}
-
-/// На Linux при наличии системного Zenity можно выбрать папку нативным
-/// диалогом. Без него всегда остаётся ручной ввод абсолютного пути.
-/// Запускается только в ответ на нажатие «Выбрать», без оболочки и команд
-/// из пользовательского текста.
-fn choose_directory(title: &str) -> Result<Option<PathBuf>, ()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
-        let output = Command::new("zenity")
-            .args(["--file-selection", "--directory"])
-            .arg("--title")
-            .arg(title)
-            .output()
-            .map_err(|_| ())?;
-        if !output.status.success() {
-            return if output.status.code() == Some(1) {
-                Ok(None)
-            } else {
-                Err(())
-            };
-        }
-        let mut bytes = output.stdout;
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-        }
-        let path = PathBuf::from(OsString::from_vec(bytes));
-        path.is_absolute().then_some(Some(path)).ok_or(())
-    }
-    #[cfg(windows)]
-    {
-        crate::platform_open::choose_directory(title)
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = title;
-        Err(())
-    }
 }
 
 #[cfg(test)]
