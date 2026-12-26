@@ -111,6 +111,7 @@ mod unix {
 }
 
 pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result<File> {
+    #[cfg(not(windows))]
     if !valid_relative_path(relative_path) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -145,24 +146,9 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
     }
     #[cfg(windows)]
     {
-        use windows::FileOptions;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-        let mut dir = windows::PinnedDir::open(root)?;
-        let mut parts = relative_path.iter().peekable();
-        while let Some(name) = parts.next() {
-            if parts.peek().is_some() {
-                dir = dir.child(name)?;
-            } else {
-                return dir.open_file(
-                    name,
-                    FileOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
-                );
-            }
-        }
-        Err(io::Error::from(io::ErrorKind::InvalidInput))
+        open_windows_regular_file(root, relative_path, FILE_SHARE_READ | FILE_SHARE_WRITE)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -193,4 +179,43 @@ pub(crate) fn open_regular_file(root: &Path, relative_path: &Path) -> io::Result
         }
         Err(io::Error::from(io::ErrorKind::InvalidInput))
     }
+}
+
+/// Чтение журнала не должно блокировать его ротацию. Вызывающий код
+/// сверяет штамп открытого дескриптора и вновь открытого имени после чтения.
+pub(crate) fn open_rotatable_file(root: &Path, relative_path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        open_windows_regular_file(
+            root,
+            relative_path,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+    #[cfg(not(windows))]
+    open_regular_file(root, relative_path)
+}
+
+#[cfg(windows)]
+fn open_windows_regular_file(root: &Path, relative_path: &Path, share: u32) -> io::Result<File> {
+    if !valid_relative_path(relative_path) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut dir = windows::PinnedDir::open(root)?;
+    let mut parts = relative_path.iter().peekable();
+    while let Some(name) = parts.next() {
+        if parts.peek().is_some() {
+            dir = dir.child(name)?;
+        } else {
+            return dir.open_file(
+                name,
+                windows::FileOptions::new().read(true).share_mode(share),
+            );
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::InvalidInput))
 }

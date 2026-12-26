@@ -361,8 +361,8 @@ impl LogsRepository<'_> {
         drop(cache);
         let revalidate = |entry: &LogEntry| -> Result<(), LogError> {
             let expected = &entry.identity.as_ref().ok_or(LogError::Invalid)?.0;
-            let source = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
-            let current = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+            let source = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
+            let current = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
             if FileStamp::for_file(&source)? != *expected
                 || FileStamp::for_file(&current)? != *expected
             {
@@ -421,7 +421,7 @@ impl LogsRepository<'_> {
             return Ok(None);
         };
         let archive = log_kind(&entry.relative).ok_or(LogError::Invalid)?;
-        let source = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+        let source = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
         let stamp = FileStamp::for_file(&source)?;
         if &stamp != expected {
             return Err(LogError::Changed);
@@ -447,7 +447,7 @@ impl LogsRepository<'_> {
             measure(&mut input, MAX_BYTES, cancel)
         };
         cancelled(cancel)?;
-        let current = safe_open::open_regular_file(scope.binding.path(), &entry.relative)?;
+        let current = safe_open::open_rotatable_file(scope.binding.path(), &entry.relative)?;
         if FileStamp::for_file(&source)? != stamp || FileStamp::for_file(&current)? != stamp {
             return Err(LogError::Changed);
         }

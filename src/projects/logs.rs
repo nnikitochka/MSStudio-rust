@@ -202,7 +202,7 @@ impl<'a> LogsRepository<'a> {
         self.check(&scope)?;
         cancelled(cancel)?;
         let compressed = log_kind(&relative).ok_or(LogError::Invalid)?;
-        let source = safe_open::open_regular_file(scope.binding.path(), &relative)?;
+        let source = safe_open::open_rotatable_file(scope.binding.path(), &relative)?;
         let stamp = FileStamp::for_file(&source)?;
         let offset = match hit {
             Some(hit) if hit.verified(&scope, &relative, &stamp) => hit.offset(),
@@ -287,7 +287,7 @@ impl<'a> LogsRepository<'a> {
         if offset > handle.length {
             return Err(LogError::Invalid);
         }
-        let source = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        let source = safe_open::open_rotatable_file(handle.scope.binding.path(), &handle.relative)?;
         if FileStamp::for_file(&source)? != handle.stamp {
             return Err(LogError::Changed);
         }
@@ -319,7 +319,8 @@ impl<'a> LogsRepository<'a> {
         let mut bytes = vec![0u8; count];
         read_exact_at(file, &mut bytes, offset)?;
         cancelled(cancel)?;
-        let current = safe_open::open_regular_file(handle.scope.binding.path(), &handle.relative)?;
+        let current =
+            safe_open::open_rotatable_file(handle.scope.binding.path(), &handle.relative)?;
         if FileStamp::for_file(&source)? != handle.stamp
             || FileStamp::for_file(&current)? != handle.stamp
         {
@@ -767,7 +768,7 @@ mod tests {
         assert_eq!(rows[2].sequence.as_deref(), Some("(2)"));
         #[cfg(windows)]
         for row in &rows {
-            let file = safe_open::open_regular_file(&root, &row.relative).unwrap();
+            let file = safe_open::open_rotatable_file(&root, &row.relative).unwrap();
             assert_eq!(
                 row.identity,
                 Some(LogIdentity(FileStamp::for_file(&file).unwrap()))
@@ -849,6 +850,58 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".log-cache-")
         }));
+    }
+
+    #[test]
+    fn log_reader_allows_rotation_but_rejects_replaced_snapshot() {
+        let area = TestArea::new();
+        let (repo, scope, root) = fixture(&area);
+        let dir = root.join("logs");
+        fs::create_dir(&dir).unwrap();
+        let relative = Path::new("logs/latest.log");
+        let current = root.join(relative);
+        let old = "[08:00:00 INFO]: previous\n";
+        let new = "[08:00:00 INFO]: replaced\n";
+        assert_eq!(old.len(), new.len());
+        fs::write(&current, old).unwrap();
+        let logs = LogsRepository::new(&repo);
+        let cancel = AtomicBool::new(false);
+        let listing = logs.list(&scope, &cancel).unwrap();
+        let (viewer, _) = logs
+            .open(scope.clone(), relative.into(), None, &cancel)
+            .unwrap();
+        let held = safe_open::open_rotatable_file(scope.binding.path(), relative).unwrap();
+        let mtime = held.metadata().unwrap().modified().unwrap();
+
+        // The logger can rotate while our read handle continues to stream the
+        // old file. The same length and mtime of the new file don't bless it.
+        fs::rename(&current, dir.join("rotated.log")).unwrap();
+        let mut replacement = File::create(&current).unwrap();
+        replacement.write_all(new.as_bytes()).unwrap();
+        replacement
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(replacement);
+        let mut read = String::new();
+        (&held).read_to_string(&mut read).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(
+            logs.page(&viewer, 0, &cancel).unwrap_err(),
+            LogError::Changed
+        );
+        assert_eq!(
+            logs.duration(&scope, &listing.rows[0], &cancel),
+            Err(LogError::Changed)
+        );
+        let search = logs
+            .search(&scope, &listing, "replaced".into(), &cancel)
+            .unwrap();
+        assert_eq!(search.failed, 1);
+        assert!(search.hits.is_empty());
+        let (_, updated) = logs
+            .open(scope, relative.into(), Some(viewer), &cancel)
+            .unwrap();
+        assert_eq!(updated.text.as_ref(), new);
     }
 
     #[cfg(windows)]

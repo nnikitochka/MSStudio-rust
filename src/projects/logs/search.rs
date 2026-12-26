@@ -174,7 +174,7 @@ impl LogsRepository<'_> {
                 result.failed += 1;
                 continue;
             };
-            let source = match safe_open::open_regular_file(scope.binding.path(), relative) {
+            let source = match safe_open::open_rotatable_file(scope.binding.path(), relative) {
                 Ok(file) => file,
                 Err(_) => {
                     result.failed += 1;
@@ -244,7 +244,7 @@ impl LogsRepository<'_> {
                     continue;
                 }
             };
-            let current = safe_open::open_regular_file(scope.binding.path(), relative);
+            let current = safe_open::open_rotatable_file(scope.binding.path(), relative);
             if FileStamp::for_file(&source).ok().as_ref() != Some(&stamp)
                 || current
                     .ok()
