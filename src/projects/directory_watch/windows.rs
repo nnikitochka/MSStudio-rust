@@ -1,6 +1,9 @@
 //! Windows: event-driven directory notifications, never a polling timer.
 use super::super::{BUILD_CACHE_DIR, PluginFileState, logs::log_kind, server_core::is_jar};
-use super::{WatchDirectory, WatchEvent, WatchScope};
+use super::{
+    WatchDirectory, WatchEvent, WatchScope,
+    timing::{Debounce, Recovery, wait_millis},
+};
 use crate::project_files::safe_open::windows::{PinnedDir, file_identity};
 use std::{
     ffi::{OsStr, OsString},
@@ -13,7 +16,7 @@ use std::{
     path::Path,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -31,8 +34,6 @@ use windows_sys::Win32::{
     },
 };
 
-const QUIET: Duration = Duration::from_millis(180);
-const MAX_DELAY: Duration = Duration::from_millis(800);
 // Win32 WaitForMultipleObjects supports at most 64 handles including control.
 const MAX_WATCHES: usize = 63;
 const WATCH_BUFFER: usize = 4096;
@@ -70,6 +71,13 @@ impl DirectoryWatcher {
         directory: WatchDirectory,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::with_arm(directory, wake, Watches::arm)
+    }
+    fn with_arm(
+        directory: WatchDirectory,
+        wake: impl Fn() + Send + Sync + 'static,
+        arm_once: impl FnMut(&Path, WatchDirectory) -> io::Result<Watches> + Send + 'static,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             control: event()?,
             state: Mutex::new(ControlState::default()),
@@ -85,7 +93,7 @@ impl DirectoryWatcher {
                 }
                 .into(),
             )
-            .spawn(move || run(&worker, directory))?;
+            .spawn(move || run(&worker, directory, arm_once))?;
         Ok(Self {
             shared,
             current: Desired::default(),
@@ -465,48 +473,94 @@ impl Watches {
         Ok(watches)
     }
 }
-fn arm(desired: &Desired, shared: &Shared, kind: WatchDirectory) -> Option<Watches> {
-    let scope = desired.scope.as_ref()?;
+fn arm(
+    desired: &Desired,
+    shared: &Shared,
+    kind: WatchDirectory,
+    watches: &mut Option<Watches>,
+    recovery: &mut Recovery,
+    arm_once: &mut impl FnMut(&Path, WatchDirectory) -> io::Result<Watches>,
+) {
+    let Some(scope) = &desired.scope else {
+        return;
+    };
+    let mut retryable = true;
     for _ in 0..4 {
-        match Watches::arm(scope.binding.path(), kind) {
-            Ok(watches) => {
-                publish(
-                    shared,
-                    desired,
-                    watches.available,
-                    kind == WatchDirectory::Build,
-                );
-                return Some(watches);
+        match arm_once(scope.binding.path(), kind) {
+            Ok(next) => {
+                let available = next.available;
+                // Сначала активируем новую подписку, затем отпускаем старую;
+                // полный снимок после arm закрывает интервал перекрытия.
+                *watches = Some(next);
+                if available {
+                    *recovery = Recovery::default();
+                    publish(shared, desired, true, kind == WatchDirectory::Build);
+                } else if recovery.failed(Instant::now(), true) {
+                    // Например, удалось подписаться на родителя, но ACL/блокировка
+                    // временно не дали открыть сам наблюдаемый каталог.
+                    publish(shared, desired, false, true);
+                }
+                return;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(_) => break,
-        }
-    }
-    publish(shared, desired, false, true);
-    None
-}
-fn run(shared: &Shared, kind: WatchDirectory) {
-    let mut desired = Desired::default();
-    let mut watches: Option<Watches> = None;
-    let mut dirty: Option<(Instant, Instant, bool, bool)> = None;
-    loop {
-        if let Some((first, last, rearm, artifacts)) = dirty
-            && Instant::now() >= (last + QUIET).min(first + MAX_DELAY)
-        {
-            dirty = None;
-            if rearm {
-                watches = arm(&desired, shared, kind);
-            } else if let Some(watches) = &watches {
-                publish(shared, &desired, watches.available, artifacts);
+            Err(error) => {
+                retryable = !matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                );
+                break;
             }
         }
-        let timeout = dirty.map_or(INFINITE, |(first, last, _, _)| {
-            let ms = (last + QUIET)
-                .min(first + MAX_DELAY)
-                .saturating_duration_since(Instant::now())
-                .as_millis();
-            ms.clamp(1, u32::MAX as u128 - 1) as u32
-        });
+    }
+    // В прежней подписке могут оставаться рабочие ancestor watches. Они
+    // продолжают реагировать на имена, но не доказывают полноту наблюдения.
+    if let Some(old) = watches {
+        old.available = false;
+    }
+    if recovery.failed(Instant::now(), retryable) {
+        publish(shared, desired, false, true);
+    }
+}
+
+fn run(
+    shared: &Shared,
+    kind: WatchDirectory,
+    mut arm_once: impl FnMut(&Path, WatchDirectory) -> io::Result<Watches>,
+) {
+    let mut desired = Desired::default();
+    let mut watches: Option<Watches> = None;
+    let mut dirty = Debounce::default();
+    let mut recovery = Recovery::default();
+    loop {
+        let now = Instant::now();
+        let batch = dirty.take_due(now);
+        let retry = recovery.deadline();
+        let retry_due = retry.is_some_and(|deadline| deadline <= now);
+        let rearm_due = retry.is_none() && batch.as_ref().is_some_and(|batch| batch.rearm);
+        if retry_due || rearm_due {
+            if rearm_due {
+                // Новое событие после исчерпания попыток открывает новый бюджет.
+                recovery = Recovery::default();
+            }
+            arm(
+                &desired,
+                shared,
+                kind,
+                &mut watches,
+                &mut recovery,
+                &mut arm_once,
+            );
+        } else if let (Some(batch), Some(watches)) = (batch, &watches) {
+            publish(shared, &desired, watches.available, batch.artifacts);
+        }
+        let timeout = dirty
+            .deadline()
+            .into_iter()
+            .chain(recovery.deadline())
+            .min()
+            .map_or(INFINITE, |deadline| {
+                wait_millis(deadline, Instant::now()).min((INFINITE - 1) as u128) as u32
+            });
         let mut handles: [HANDLE; MAX_WATCHES + 1] = [null_mut(); MAX_WATCHES + 1];
         let mut indices = [0usize; MAX_WATCHES];
         let mut count = 1;
@@ -520,7 +574,7 @@ fn run(shared: &Shared, kind: WatchDirectory) {
                 }
             }
         }
-        // Zero overhead during idle: INFINITE unless there is an actual pending debounce.
+        // Простой: INFINITE; конечный срок только для фактических событий/отказа.
         let result = unsafe { WaitForMultipleObjects(count as u32, handles.as_ptr(), 0, timeout) };
         if result == WAIT_TIMEOUT {
             continue;
@@ -540,8 +594,17 @@ fn run(shared: &Shared, kind: WatchDirectory) {
             drop(state);
             if next.serial != desired.serial {
                 desired = next;
-                dirty = None;
-                watches = arm(&desired, shared, kind);
+                dirty = Debounce::default();
+                recovery = Recovery::default();
+                watches = None;
+                arm(
+                    &desired,
+                    shared,
+                    kind,
+                    &mut watches,
+                    &mut recovery,
+                    &mut arm_once,
+                );
             }
             continue;
         }
@@ -552,13 +615,7 @@ fn run(shared: &Shared, kind: WatchDirectory) {
         if let Some(watches) = &mut watches {
             let (changed, rearm, artifacts) = watches.entries[indices[index - 1]].complete();
             if changed {
-                let now = Instant::now();
-                dirty = Some(dirty.map_or(
-                    (now, now, rearm, artifacts),
-                    |(first, _, old, old_artifacts)| {
-                        (first, now, old || rearm, old_artifacts || artifacts)
-                    },
-                ));
+                dirty.push(Instant::now(), rearm, artifacts);
             }
         }
     }
@@ -567,6 +624,58 @@ fn run(shared: &Shared, kind: WatchDirectory) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn windows_transient_arm_failure_recovers_without_switching_scope() {
+        let area = crate::projects::tests::TestArea::new();
+        let root = area.dir("server");
+        let repo = area.repo();
+        let project = repo.create("Logs").unwrap();
+        let project = repo.add_root(&project.id(), "A", &root).unwrap();
+        let scope = WatchScope {
+            project: project.id(),
+            binding: project.roots()[0].binding(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut attempt = 0;
+        let mut watcher = DirectoryWatcher::with_arm(
+            WatchDirectory::Logs,
+            move || {
+                let _ = tx.send(());
+            },
+            move |path, kind| {
+                attempt += 1;
+                if matches!(attempt, 1 | 3) {
+                    // Первый arm и переустановка после появления logs.
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Watches::arm(path, kind)
+                }
+            },
+        )
+        .unwrap();
+        let wait_until_available = |watcher: &DirectoryWatcher| {
+            // Wake coalesces the failure+success if the test thread was descheduled.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let result = watcher.take().unwrap();
+                assert_eq!(result.scope, scope);
+                if result.available {
+                    break;
+                }
+            }
+        };
+        watcher.sync(Some(scope.clone()));
+        wait_until_available(&watcher);
+        let logs = root.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        wait_until_available(&watcher);
+        std::fs::write(logs.join("latest.log"), b"observed after recovery").unwrap();
+        wait_until_available(&watcher);
+    }
 
     #[test]
     fn native_create_rotate_delete_missing_root_and_switch_scope() {

@@ -2,6 +2,9 @@
 //! Нет read/fs-операций в egui и нет фонового таймера в простое.
 use super::{ProjectId, RootBinding};
 
+#[cfg(any(target_os = "linux", windows))]
+mod timing;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchScope {
     pub project: ProjectId,
@@ -25,7 +28,10 @@ pub struct WatchEvent {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::{BUILD_CACHE_DIR, PluginFileState, logs::log_kind, server_core::is_jar};
-    use super::{WatchDirectory, WatchEvent, WatchScope};
+    use super::{
+        WatchDirectory, WatchEvent, WatchScope,
+        timing::{Debounce, wait_millis},
+    };
     use crate::project_files::safe_open;
     use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
     use std::{
@@ -39,11 +45,9 @@ mod linux {
         },
         path::Path,
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
+        time::Instant,
     };
 
-    const QUIET: Duration = Duration::from_millis(180);
-    const MAX_DELAY: Duration = Duration::from_millis(800);
     const NAMESPACE: u32 =
         libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
     const STRUCTURE_MASK: u32 =
@@ -504,24 +508,18 @@ mod linux {
     fn run(mut control: UnixStream, shared: &Shared, directory: WatchDirectory) {
         let mut desired = Desired::default();
         let mut watches: Option<Watches> = None;
-        let mut dirty: Option<(Instant, Instant, bool, bool)> = None;
+        let mut dirty = Debounce::default();
         loop {
-            if let Some((first, last, rearm, artifacts)) = dirty
-                && Instant::now() >= (last + QUIET).min(first + MAX_DELAY)
-            {
-                dirty = None;
-                if rearm {
-                    watches = arm(&desired, shared, directory, watches.take(), artifacts);
+            let now = Instant::now();
+            if let Some(batch) = dirty.take_due(now) {
+                if batch.rearm {
+                    watches = arm(&desired, shared, directory, watches.take(), batch.artifacts);
                 } else if let Some(watches) = &watches {
-                    publish(shared, &desired, watches.available, artifacts);
+                    publish(shared, &desired, watches.available, batch.artifacts);
                 }
             }
-            let timeout = dirty.map_or(-1, |(first, last, _, _)| {
-                let ms = (last + QUIET)
-                    .min(first + MAX_DELAY)
-                    .saturating_duration_since(Instant::now())
-                    .as_millis();
-                ms.clamp(1, i32::MAX as u128) as i32
+            let timeout = dirty.deadline().map_or(-1, |deadline| {
+                wait_millis(deadline, Instant::now()).min(i32::MAX as u128) as i32
             });
             let fd = watches.as_ref().map_or(-1, |w| w.file.as_raw_fd());
             let mut poll = [
@@ -556,7 +554,7 @@ mod linux {
                 let next = shared.desired.lock().unwrap().clone();
                 if next.serial != desired.serial {
                     desired = next;
-                    dirty = None;
+                    dirty = Debounce::default();
                     watches = arm(&desired, shared, directory, None, true);
                 }
                 // Priority to switching scope; the old descriptor is dropped.
@@ -564,7 +562,7 @@ mod linux {
             }
             if poll[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 watches = None;
-                dirty = None;
+                dirty = Debounce::default();
                 publish(shared, &desired, false, true);
                 continue;
             }
@@ -573,18 +571,12 @@ mod linux {
             {
                 match watches_now.events(directory) {
                     Ok(Some((true, rearm, artifacts))) => {
-                        let now = Instant::now();
-                        dirty = Some(dirty.map_or(
-                            (now, now, rearm, artifacts),
-                            |(first, _, old_rearm, old_artifacts)| {
-                                (first, now, old_rearm || rearm, old_artifacts || artifacts)
-                            },
-                        ));
+                        dirty.push(Instant::now(), rearm, artifacts);
                     }
                     Ok(_) => {}
                     Err(_) => {
                         watches = None;
-                        dirty = None;
+                        dirty = Debounce::default();
                         publish(shared, &desired, false, true);
                     }
                 }
@@ -595,6 +587,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Duration;
         #[test]
         fn build_watches_names_across_root_but_ordinary_writes_do_not_publish() {
             let area = crate::projects::tests::TestArea::new();
