@@ -213,11 +213,41 @@ impl Resolver<'_> {
         let mut pairs = HashMap::new();
         for (name, group) in new {
             let prior = old.get(name).map(Vec::as_slice).unwrap_or_default();
-            let matched = self.match_group(&group, prior);
+            let matched = self.match_group(&group, prior, true);
             let uncertain = matched.len() < prior.len();
             for id in group {
                 let source = matched.get(&id).copied();
                 pairs.insert(id, (source, source.is_none() && uncertain));
+            }
+        }
+        // Переименование ключа не является удалением типа. Между уже
+        // сопоставленными группами остаются только кандидаты на переименование
+        // или добавление/удаление. Наследуем исходник лишь при взаимно
+        // единственном эквивалентном значении, никогда по позиции ключа.
+        let remaining_new: Vec<_> = children
+            .iter()
+            .copied()
+            .filter(|id| pairs[id].0.is_none())
+            .collect();
+        if !remaining_new.is_empty() {
+            let used: HashSet<_> = pairs.values().filter_map(|(source, _)| *source).collect();
+            let remaining_old: Vec<_> = self
+                .doc
+                .children(source)
+                .filter(|id| !used.contains(id))
+                .collect();
+            let renamed = self.match_group(&remaining_new, &remaining_old, false);
+            let uncertain_rename = renamed.len() < remaining_old.len();
+            for id in remaining_new {
+                let pair = pairs.get_mut(&id).expect("registered JSON property");
+                if let Some(&source) = renamed.get(&id) {
+                    *pair = (Some(source), false);
+                } else {
+                    // В частности, строка "NaN" могла быть Float/Double в
+                    // удалённом ключе или поддереве. Не превращаем такой
+                    // потенциальный перенос в String без доказательства.
+                    pair.1 |= uncertain_rename;
+                }
             }
         }
         children
@@ -245,7 +275,7 @@ impl Resolver<'_> {
                 .collect();
         };
         let old: Vec<_> = self.doc.children(source).collect();
-        let matched = self.match_group(&children, &old);
+        let matched = self.match_group(&children, &old, true);
         let uncertain = matched.len() < old.len();
         children
             .into_iter()
@@ -259,8 +289,19 @@ impl Resolver<'_> {
     /// Уникальное эквивалентное видимое значение узнаётся даже при вставке,
     /// удалении и перестановке соседей. Хэш лишь сужает поиск; совпадение
     /// обязательно подтверждается сравнением, коллизия не даёт происхождение.
-    fn match_group(&self, new: &[JsonId], old: &[NodeId]) -> HashMap<JsonId, NodeId> {
-        if new.len() == old.len()
+    fn match_group(
+        &self,
+        new: &[JsonId],
+        old: &[NodeId],
+        positional: bool,
+    ) -> HashMap<JsonId, NodeId> {
+        // Один существующий ключ или позиция списка остаётся однозначной
+        // даже после правки: не вычисляем отпечаток всего документа.
+        if positional && new.len() == 1 && old.len() == 1 {
+            return HashMap::from([(new[0], old[0])]);
+        }
+        if positional
+            && new.len() == old.len()
             && new
                 .iter()
                 .zip(old)
@@ -297,7 +338,8 @@ impl Resolver<'_> {
             // Несколько неразличимых значений безопасно оставить только
             // в неизменённых позициях группы той же длины.
             let unique = group.len() == 1 && previous.len() == 1;
-            let stable = new.len() == old.len()
+            let stable = positional
+                && new.len() == old.len()
                 && group.len() == previous.len()
                 && group.iter().zip(previous).all(|((n, _), (o, _))| n == o);
             if (unique || stable)
@@ -314,7 +356,8 @@ impl Resolver<'_> {
         }
         // В группе той же длины только одна оставшаяся пара может быть
         // отредактированным существующим значением без выбора вслепую.
-        if new.len() == old.len()
+        if positional
+            && new.len() == old.len()
             && matched.len() + 1 == new.len()
             && let (Some(n), Some(o)) = (
                 new.iter().find(|id| !matched.contains_key(id)),

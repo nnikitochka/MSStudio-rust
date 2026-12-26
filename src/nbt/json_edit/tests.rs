@@ -372,3 +372,69 @@ fn typed_choices_are_bound_to_actual_baseline_and_projection_escapes_bidi() {
             .is_none()
     );
 }
+
+#[test]
+fn compound_key_rename_preserves_proven_type_and_nan_bits() {
+    let mut raw = vec![10, 0, 0];
+    tag(&mut raw, Float, "old", &0x7fc0_1234u32.to_be_bytes());
+    let mut nested = Vec::new();
+    tag(
+        &mut nested,
+        Double,
+        "f",
+        &0x7ff8_1234_5678_9abcu64.to_be_bytes(),
+    );
+    tag(&mut nested, Byte, "x", &[7]);
+    nested.push(0);
+    tag(&mut raw, Compound, "old_container", &nested);
+    raw.push(0);
+    let previous = doc(raw);
+    let edited = r#"{"new":"NaN","new_container":{"f":"NaN","x":7}}"#;
+    let analysis = previous.analyze_json(edited, None).unwrap();
+    assert!(analysis.unresolved.is_empty());
+    let next = previous.prepare_json(edited, None).unwrap().into_document();
+    let renamed = find(&next, "new")[0];
+    let node = next.node(renamed).unwrap();
+    assert_eq!(node.kind, Float);
+    assert_eq!(
+        &next.bytes[node.payload.range()],
+        0x7fc0_1234u32.to_be_bytes()
+    );
+    let renamed = find(&next, "new_container")[0];
+    let children: Vec<_> = next.children(renamed).collect();
+    let node = next.node(children[0]).unwrap();
+    assert_eq!(node.kind, Double);
+    assert_eq!(
+        &next.bytes[node.payload.range()],
+        0x7ff8_1234_5678_9abcu64.to_be_bytes()
+    );
+    assert_eq!(next.node(children[1]).unwrap().kind, Byte);
+    // Вложенное значение изменено вместе с именем контейнера: происхождение
+    // уже не доказано. Нельзя превратить его NaN в String при Save.
+    let uncertain = r#"{"old":"NaN","new_container":{"f":"NaN","x":8}}"#;
+    let a = previous.analyze_json(uncertain, None).unwrap();
+    assert!(a.unresolved.iter().any(|issue| issue.options.is_empty()));
+    assert!(previous.prepare_json(uncertain, None).is_err());
+}
+
+#[test]
+fn ambiguous_nan_renames_block_but_real_new_string_is_allowed() {
+    let mut raw = vec![10, 0, 0];
+    tag(&mut raw, Float, "first", &0x7fc0_1234u32.to_be_bytes());
+    tag(&mut raw, Float, "second", &0x7fc0_4321u32.to_be_bytes());
+    raw.push(0);
+    let previous = doc(raw);
+    let renamed = r#"{"one":"NaN","two":"NaN"}"#;
+    let a = previous.analyze_json(renamed, None).unwrap();
+    assert_eq!(a.unresolved.len(), 2);
+    assert!(a.unresolved.iter().all(|issue| issue.options.is_empty()));
+    assert!(matches!(
+        previous.prepare_json(renamed, None),
+        Err(NbtJsonError::Unsupported(_))
+    ));
+    let added = r#"{"first":"NaN","second":"NaN","notes":"NaN"}"#;
+    let next = previous.prepare_json(added, None).unwrap().into_document();
+    let id = find(&next, "notes")[0];
+    assert_eq!(next.node(id).unwrap().kind, String);
+    assert_eq!(next.value(id).as_deref(), Some("NaN"));
+}
