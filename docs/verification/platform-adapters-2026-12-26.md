@@ -14,3 +14,19 @@
 | [`dunce 1.0.5`](https://docs.rs/dunce/1.0.5/dunce/fn.simplified.html) | Не принят | Для безопасного запуска пришлось бы оставить собственную проверку всех компонентов: встроенный список reserved names не покрывает все случаи `COM¹`/`LPT¹`, `CONIN$`/`CONOUT$`; `file_stem` для многоточечных расширений не эквивалентен существующей строгой проверке. Кроме того, не-Unicode путь не преобразуется, а собственный UTF-16 код умеет это. Не заменяем закреплённые пути на упрощённые. |
 
 Уже используемые `windows-sys` Win32_System_Com, Win32_UI_Shell и глобализация позволяют заменить вручную объявленные FFI-функции штатными сигнатурами без добавления crate. Linux launcher и контролируемая повторная проверка перед отдельным выполнением сохраняются.
+
+## Терминал, процессы и оконные события
+
+| Кандидат | Дополнительные пакеты Linux / Windows / macOS | Итог |
+| --- | ---: | --- |
+| [`process-wrap` 11.1.0](https://docs.rs/process-wrap/11.1.0/process_wrap/) с необходимыми std/session/job/kill/creation | +2 / +13 / +2 | Не подходит для ConPTY: `std::process::Command` не предоставляет требуемый STARTUPINFOEXW/атрибут pseudoconsole. Unix fchdir/TIOCSCTTY всё равно нужны. |
+| [`command-group` 5.0.1](https://docs.rs/command-group/5.0.1/command_group/) | +2 / +2 / +2 | Создаёт группу, не controlling terminal/session; не заменяет точное владение ConPTY и запуск в закреплённом cwd. |
+| [`which` 8.0.7](https://docs.rs/which/8.0.7/which/) | +1 / +1 / +1 | Наш bounded absolute PATH + исключение root/pin и повторная проверка JAR должны остаться; стандартная семантика поиска отличается, код не упрощает. |
+| [`conpty` 0.7.0](https://docs.rs/conpty/0.7.0/conpty/) (только Windows) | 0 / +4 / 0 | Нет нужной последовательности explicit executable, suspended → Job → resume. |
+| [`winpty-rs` 1.0.8](https://docs.rs/winpty-rs/1.0.8/winpty_rs/) (только Windows, ConPTY) | 0 / +5 / 0 | Та же проблема владения процессом; Windows native build имеет дополнительные build prerequisites. |
+
+У текущего `rustix-openpty` уже включён `rustix/termios`, а `rustix/fs` — прямо. Можно заменить ручные `fcntl` и `TIOCSWINSZ` безопасными обёртками с прежними status flags и вычислением всех четырёх полей winsize. Не менять закреплённый cwd, создание session/controlling tty, завершение и reaping детей. В Windows ConPTY оставить текущий нативный запуск. `egui-winit` уже обеспечивает clipboard, но RequestPaste не связывает deferred result с владельцем PTY и не сообщает пустой буфер; текущий ограниченный терминальный ввод не заменяем. `winit 0.30.13` не выдаёт эквивалентные Wayland DnD events, а X11 DroppedFile не содержит нужной позиции. Не ломаем существующие native drop adapters.
+
+## Общий recovery-протокол (отложено до интеграции raw v2)
+
+Не смешивать сделанный независимо черновой рефакторинг v1 с отдельными ветками увеличения размера редактора/журнала. Новый raw v2 хранит потоковые данные, и общий протокол следует извлекать после объединения этих изменений: общий format/Identity/hash/лимиты и операции перечисления/валидации; платформенные pinned handles, ACL, CAS и гарантии commit/remove/sync оставить в backend. Не материализовать два больших текста, не менять формат на диске и отдельно проверить Windows-потоковое сравнение перед поддержкой больших черновиков.
