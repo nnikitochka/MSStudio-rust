@@ -1,4 +1,4 @@
-//! Сохранение существующего текстового файла без следования по ссылкам.
+//! Атомарное сохранение существующих обычных файлов без следования по ссылкам.
 
 use std::path::Path;
 
@@ -49,7 +49,8 @@ pub(super) mod linux {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 
     use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root};
-    use crate::projects::ProjectError;
+    use crate::projects::{ProjectError, artifact_stamp::FileStamp};
+    use sha2::{Digest, Sha256};
 
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
@@ -92,7 +93,7 @@ pub(super) mod linux {
         left.st_dev == right.st_dev && left.st_ino == right.st_ino
     }
 
-    fn same_revision(left: &Stat, right: &Stat) -> bool {
+    fn same_contents_and_attrs(left: &Stat, right: &Stat) -> bool {
         same_inode(left, right)
             && left.st_mode == right.st_mode
             && left.st_uid == right.st_uid
@@ -101,6 +102,10 @@ pub(super) mod linux {
             && left.st_size == right.st_size
             && left.st_mtime == right.st_mtime
             && left.st_mtime_nsec == right.st_mtime_nsec
+    }
+
+    fn same_revision(left: &Stat, right: &Stat) -> bool {
+        same_contents_and_attrs(left, right)
             && left.st_ctime == right.st_ctime
             && left.st_ctime_nsec == right.st_ctime_nsec
     }
@@ -117,25 +122,65 @@ pub(super) mod linux {
         }
     }
 
-    fn check_bytes(file: &File, expected: &str) -> Result<Stat, ProjectError> {
+    #[derive(Clone, Copy)]
+    enum Expected<'a> {
+        Text(&'a [u8]),
+        Binary {
+            stamp: &'a FileStamp,
+            digest: &'a [u8; 32],
+        },
+    }
+
+    fn check_bytes(file: &File, expected: Expected<'_>) -> Result<Stat, ProjectError> {
         let before = fs::fstat(file).map_err(io::Error::from)?;
-        if before.st_size as u64 != expected.len() as u64 {
+        let len = match expected {
+            Expected::Text(bytes) => bytes.len() as u64,
+            Expected::Binary { stamp, .. } => {
+                if FileStamp::for_stat(&before).as_ref() != Some(stamp) {
+                    return Err(ProjectError::SaveConflict);
+                }
+                stamp.len()
+            }
+        };
+        if u64::try_from(before.st_size).ok() != Some(len) {
             return Err(ProjectError::SaveConflict);
         }
-        // The editor already owns the exact expected bytes. Compare in place
-        // without allocating a second full-file snapshot (up to 20 MiB).
         let mut reader = file;
         let mut buffer = [0u8; 64 * 1024];
-        for chunk in expected.as_bytes().chunks(buffer.len()) {
-            if let Err(error) = reader.read_exact(&mut buffer[..chunk.len()]) {
-                return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
+        let read = |reader: &mut &File, buffer: &mut [u8]| {
+            reader.read_exact(buffer).map_err(|error| {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
                     ProjectError::SaveConflict
                 } else {
                     error.into()
-                });
+                }
+            })
+        };
+        match expected {
+            Expected::Text(bytes) => {
+                // Проверяем существующий текстовый буфер без копии файла.
+                for chunk in bytes.chunks(buffer.len()) {
+                    read(&mut reader, &mut buffer[..chunk.len()])?;
+                    if buffer[..chunk.len()] != *chunk {
+                        return Err(ProjectError::SaveConflict);
+                    }
+                }
             }
-            if buffer[..chunk.len()] != *chunk {
-                return Err(ProjectError::SaveConflict);
+            Expected::Binary { digest, .. } => {
+                // NBT хранит только хеш исходных физических байтов; сжатая копия
+                // файла в памяти не нужна. Чтение ограничено точным размером.
+                let mut hasher = Sha256::new();
+                let mut remaining = len;
+                while remaining > 0 {
+                    let count = remaining.min(buffer.len() as u64) as usize;
+                    read(&mut reader, &mut buffer[..count])?;
+                    hasher.update(&buffer[..count]);
+                    remaining -= count as u64;
+                }
+                let actual: [u8; 32] = hasher.finalize().into();
+                if &actual != digest {
+                    return Err(ProjectError::SaveConflict);
+                }
             }
         }
         if reader.read(&mut buffer[..1])? != 0 {
@@ -171,7 +216,7 @@ pub(super) mod linux {
         relative: &Path,
         dir: &OwnedFd,
         revision: &Stat,
-        expected: &str,
+        expected: Expected<'_>,
         replacing: bool,
     ) -> Result<(), ProjectError> {
         // Проверяем заново весь путь от зарегистрированного корня, затем inode,
@@ -208,6 +253,43 @@ pub(super) mod linux {
         expected: &str,
         updated: &str,
     ) -> Result<(), ProjectError> {
+        replace_checked(
+            root,
+            relative,
+            Expected::Text(expected.as_bytes()),
+            (expected != updated).then_some(updated.as_bytes()),
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Повторная сверка опубликованных байтов NBT и inode. Сохранение без
+    /// изменений всё равно проверяет внешний файл и не перекодирует архив.
+    pub(in crate::projects) fn replace_nbt(
+        root: &Path,
+        relative: &Path,
+        stamp: &FileStamp,
+        digest: &[u8; 32],
+        updated: Option<&[u8]>,
+        updated_digest: &[u8; 32],
+    ) -> Result<FileStamp, ProjectError> {
+        replace_checked(
+            root,
+            relative,
+            Expected::Binary { stamp, digest },
+            updated,
+            Some(updated_digest),
+        )?
+        .ok_or(ProjectError::SaveConflict)
+    }
+
+    fn replace_checked(
+        root: &Path,
+        relative: &Path,
+        expected: Expected<'_>,
+        updated: Option<&[u8]>,
+        published_digest: Option<&[u8; 32]>,
+    ) -> Result<Option<FileStamp>, ProjectError> {
         let (dir, name) = parent(root, relative).map_err(destination_error)?;
         let original = regular_at(&dir, name, OFlags::RDWR).map_err(destination_error)?;
         // Сериализует редакторы, открывшие один inode; не блокирует UI в ожидании
@@ -216,15 +298,16 @@ pub(super) mod linux {
             .try_lock()
             .map_err(|_| ProjectError::SaveConflict)?;
         let revision = check_bytes(&original, expected)?;
-        if expected == updated {
+        let Some(updated) = updated else {
             original.sync_all()?;
             fs::fsync(&dir).map_err(io::Error::from)?;
-            return verify_destination(root, relative, &dir, &revision, expected, false);
-        }
+            verify_destination(root, relative, &dir, &revision, expected, false)?;
+            return Ok(published_digest.and_then(|_| FileStamp::for_stat(&revision)));
+        };
         check_writable_shape(&original, &revision)?;
 
         let mut temporary = TemporaryFile::create(&dir)?;
-        temporary.file.write_all(updated.as_bytes())?;
+        temporary.file.write_all(updated)?;
         let info = fs::fstat(&temporary.file).map_err(io::Error::from)?;
         if info.st_uid != revision.st_uid || info.st_gid != revision.st_gid {
             fs::fchown(
@@ -240,11 +323,45 @@ pub(super) mod linux {
         )
         .map_err(io::Error::from)?;
         plain_attributes(&temporary.file)?;
+        if published_digest.is_some() {
+            // Продолжаем удерживать advisory lock и на новом inode до сверки.
+            temporary
+                .file
+                .try_lock()
+                .map_err(|_| ProjectError::SaveConflict)?;
+        }
         temporary.seal()?;
 
         verify_destination(root, relative, &dir, &revision, expected, true)?;
+        if let Some(digest) = published_digest {
+            // После rename имя уже может изменить другая программа. Не выдаём
+            // такой результат за актуальную базу и не повторяем замену.
+            temporary.publish(name)?;
+            let published = fs::fstat(&temporary.file).map_err(io::Error::from)?;
+            // Rename может обновить ctime, но не режим, владельца, содержимое
+            // и физическую идентичность запечатанного временного файла.
+            if !temporary
+                .sealed
+                .is_some_and(|sealed| same_contents_and_attrs(&sealed, &published))
+            {
+                return Err(ProjectError::SaveConflict);
+            }
+            let stamp = FileStamp::for_stat(&published).ok_or(ProjectError::SaveConflict)?;
+            verify_destination(
+                root,
+                relative,
+                &dir,
+                &published,
+                Expected::Binary {
+                    stamp: &stamp,
+                    digest,
+                },
+                true,
+            )?;
+            return Ok(Some(stamp));
+        }
         temporary.replace(name)?;
-        Ok(())
+        Ok(None)
     }
 
     /// Временный файл, который принадлежит операции и удаляется при отказе.
@@ -309,6 +426,10 @@ pub(super) mod linux {
         }
 
         pub(in crate::projects) fn replace(mut self, name: &OsStr) -> io::Result<()> {
+            self.publish(name)
+        }
+
+        fn publish(&mut self, name: &OsStr) -> io::Result<()> {
             if !self.owns_name()
                 || !self.sealed.is_some_and(|sealed| {
                     fs::statat(self.dir, &self.name, NOFOLLOW)

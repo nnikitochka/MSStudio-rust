@@ -25,7 +25,8 @@ use crate::{
         RootChange, RootUpdate,
     },
     workspace::{
-        LoadedDocument, LoadedFile, RestoredFile, SaveJob, SavePhase, SaveResult, Workspace,
+        LoadedDocument, LoadedFile, NbtJob, NbtJobId, NbtOutcome, RestoredFile, SaveJob, SavePhase,
+        SaveResult, Workspace,
     },
 };
 
@@ -33,6 +34,7 @@ mod deletion;
 mod file_copy;
 mod movement;
 mod naming;
+mod nbt;
 mod undo;
 
 pub(crate) struct ProjectIo {
@@ -50,6 +52,7 @@ pub(crate) struct ProjectIo {
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
     saving: Option<(SaveJob, Receiver<SaveResult>)>,
+    nbt_pending: Option<(NbtJobId, Receiver<NbtOutcome>)>,
     queued: Option<ProjectOperation>,
 }
 
@@ -111,6 +114,7 @@ impl ProjectIo {
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
             saving: None,
+            nbt_pending: None,
             queued: None,
         }
     }
@@ -443,10 +447,69 @@ impl ProjectIo {
 
     pub(crate) fn saving(&self) -> bool {
         self.saving.is_some()
+            || self
+                .nbt_pending
+                .as_ref()
+                .is_some_and(|(id, _)| id.is_save())
+    }
+
+    pub(crate) fn nbt_pending(&self) -> bool {
+        self.nbt_pending.is_some()
+    }
+
+    pub(crate) fn submit_nbt(&mut self, context: &Context, job: NbtJob) {
+        debug_assert!(self.nbt_pending.is_none());
+        debug_assert!(!job.id.is_save() || (!self.saving() && !self.project_pending()));
+        let (sender, receiver) = mpsc::channel();
+        self.nbt_pending = Some((job.id, receiver));
+        let repository = self.repository.clone();
+        let recovery = self.recovery.clone();
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-editor-nbt".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    nbt::execute(repository, recovery, job)
+                }))
+                .unwrap_or(NbtOutcome::Failed(crate::localization::Key::NbtSaveFailed));
+                if sender.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            context.request_repaint();
+        }
+    }
+
+    pub(crate) fn take_nbt(&mut self, context: &Context) -> Option<(NbtJobId, NbtOutcome)> {
+        let (id, receiver) = self.nbt_pending.as_ref()?;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => {
+                NbtOutcome::Failed(crate::localization::Key::NbtSaveFailed)
+            }
+            Err(TryRecvError::Empty) => return None,
+        };
+        let id = *id;
+        self.nbt_pending = None;
+        // Тот же барьер, что и у обычного сохранения: импорт и операции
+        // над файлами ждут конца бинарной записи, включая её ошибку.
+        // Анализ JSON — только чтение снимка и барьер не удерживает.
+        if id.is_save() {
+            self.resume_queued(context);
+        }
+        Some((id, result))
+    }
+
+    fn resume_queued(&mut self, context: &Context) {
+        if let Some(operation) = self.queued.take() {
+            self.submit(context, operation);
+        }
     }
 
     pub(crate) fn submit_save(&mut self, context: &Context, job: SaveJob) {
-        debug_assert!(self.saving.is_none());
+        debug_assert!(!self.saving() && !self.project_pending());
         let (sender, receiver) = mpsc::channel();
         self.saving = Some((job.clone(), receiver));
         let repository = self.repository.clone();
@@ -479,9 +542,7 @@ impl ProjectIo {
             Err(TryRecvError::Empty) => return None,
         };
         self.saving = None;
-        if let Some(operation) = self.queued.take() {
-            self.submit(context, operation);
-        }
+        self.resume_queued(context);
         Some(result)
     }
 }
@@ -866,7 +927,7 @@ fn classify_file(
         if explicit && let Some(protected) = protected_nontext(project, recovery, source)? {
             return Ok(protected);
         }
-        let parsed = match project.read_nbt(source) {
+        let parsed = match project.open_nbt(source) {
             Ok(parsed) => parsed,
             Err(error) => {
                 // Между пробой заголовка и открытием обычный .dat мог
@@ -884,7 +945,9 @@ fn classify_file(
                 return Ok(protected);
             }
             return Ok(RestoredFile::Nbt(match parsed {
-                Ok(document) => crate::workspace::NbtState::Ready(Arc::new(document)),
+                Ok(snapshot) => {
+                    crate::workspace::NbtState::from_snapshot(snapshot, recovery.is_ok())
+                }
                 Err(error) => crate::workspace::NbtState::Failed(error),
             }));
         }
@@ -5537,21 +5600,31 @@ mod tests {
         let explicit = file(&state, "broken.nbt");
         action(&mut state, &repo, Action::OpenFile(level));
         let model = state.model();
-        assert!(model.status.nbt_view && model.status.caret.is_none());
+        let is_nbt = |model: &crate::presentation::WorkbenchModel| {
+            model
+                .editor
+                .nbt
+                .as_ref()
+                .is_some_and(|view| view.data.is_some())
+                || model
+                    .editor
+                    .document
+                    .as_ref()
+                    .is_some_and(|doc| doc.nbt_edit.is_some())
+        };
+        assert!(is_nbt(&model));
         assert!(!model.editor.tabs.iter().any(|tab| tab.dirty));
-        assert!(model.editor.document.is_none());
-        let document = model.editor.nbt.unwrap().data.unwrap();
-        assert_eq!(
-            document
-                .value(document.children(document.root()).next().unwrap())
-                .as_deref(),
-            Some("42")
-        );
-        let weak = Arc::downgrade(&document);
-        drop(document);
+        if cfg!(target_os = "linux") {
+            assert!(model.editor.nbt.is_none());
+            let document = model.editor.document.unwrap();
+            assert!(document.editable);
+            assert!(document.document.text.contains("42"));
+        } else {
+            assert!(model.status.nbt_view && model.status.caret.is_none());
+            assert!(model.editor.document.is_none());
+        }
         assert!(state.next_save(std::time::Instant::now(), true).0.is_none());
         action(&mut state, &repo, Action::OpenFile(notes));
-        assert!(weak.upgrade().is_none());
         assert_eq!(
             state
                 .model()
@@ -5581,17 +5654,247 @@ mod tests {
         action(&mut state, &repo, Action::OpenFile(level));
         let request = state.request_active_deferred();
         complete(&mut state, &repo, request);
-        assert!(state.model().editor.nbt.unwrap().data.is_some());
+        assert!(is_nbt(&state.model()));
         let mut restored = Presentation::new(Localization::russian());
         let effect = restored.load_session(state.session_snapshot(Default::default()));
         complete(&mut restored, &repo, effect);
-        assert!(restored.model().editor.nbt.unwrap().data.is_some());
+        assert!(is_nbt(&restored.model()));
         assert_eq!(restored.model().editor.tabs.len(), 3);
         assert_eq!(fs::read(root.join("level.dat")).unwrap(), raw);
         assert_eq!(
             fs::read_to_string(root.join("notes.dat")).unwrap(),
             "\nordinary text\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nbt_json_save_never_uses_text_autosave_and_retains_conflicts() {
+        use crate::localization::Key;
+        use msstudio::nbt::TagKind;
+        use std::time::{Duration, Instant};
+
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("level.dat");
+        let raw = [10, 0, 0, 3, 0, 1, b'x', 0, 0, 0, 42, 0];
+        fs::write(&path, raw).unwrap();
+        fs::write(root.join("other.txt"), "Other").unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&project_id, "root", &root).unwrap();
+        let source = ProjectFileId::new(project.roots()[0].id(), "level.dat".into());
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        // Недоступный журнал не мешает безопасному двоичному просмотру.
+        assert!(matches!(
+            classify_file(
+                &project,
+                Err(ProjectError::StorageUnavailable),
+                &source,
+                false
+            ),
+            Ok(RestoredFile::Nbt(crate::workspace::NbtState::Ready(_)))
+        ));
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let model = state.model();
+        let file = |name| {
+            model
+                .project
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::File(id) if row.label.as_ref() == name => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let level = file("level.dat");
+        let other = file("other.txt");
+        let now = Instant::now();
+        let settle = |state: &mut Presentation| {
+            let job = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
+            let id = job.id;
+            assert!(state.finish_nbt_job(
+                id,
+                nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), job)
+            ));
+        };
+        action(&mut state, &repo, Action::OpenFile(level));
+        assert!(state.update_text(level, r#"{"x":43,"new":1}"#.into(), now));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(state.next_save(now, true).0.is_none());
+        action(&mut state, &repo, Action::OpenFile(other));
+        assert!(state.nbt_pending_exit(&[level]));
+        assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::None);
+        action(&mut state, &repo, Action::OpenFile(level));
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(matches!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .notice,
+            Some(Key::NbtMissingType)
+        ));
+        settle(&mut state);
+        let document = state.model().editor.document.unwrap();
+        let revision = document.editor_buffer.unwrap().revision;
+        let edit = document.nbt_edit.unwrap();
+        let analysis = edit.analysis.unwrap();
+        let issue = analysis.unresolved.first().unwrap();
+        let byte = issue.range.start as u32;
+        let choice = issue
+            .options
+            .iter()
+            .position(|option| option.kind == TagKind::Byte)
+            .unwrap() as u16;
+        let choose = Action::ChooseNbtType(level, edit.generation, revision, byte, choice);
+        assert_eq!(state.dispatch(choose), Effect::Changed);
+        settle(&mut state);
+        assert_eq!(state.dispatch(choose), Effect::None);
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        let saving = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
+        action(&mut state, &repo, Action::OpenFile(other));
+        assert!(state.nbt_pending_exit(&[level]));
+        // Удерживаем транспорт результата записи, а второй файловый
+        // writer действительно отправляем через очередь ProjectIo.
+        let mut io = ProjectIo::new(Ok(repo.clone()));
+        io.recovery = Ok(recovery.clone());
+        let context = Context::default();
+        let (release, recv) = mpsc::channel();
+        io.nbt_pending = Some((saving.id, recv));
+        assert!(io.saving()); // Блокирует также pump_autosave.
+        let queued = ProjectOperation::Create("queued-after-nbt".into());
+        io.submit(&context, queued);
+        assert!(io.pending.is_none());
+        assert!(io.queued.is_some());
+        assert!(io.project_pending());
+        assert!(io.take_nbt(&context).is_none());
+        let saved_id = saving.id;
+        assert!(
+            release
+                .send(nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), saving))
+                .is_ok()
+        );
+        let (id, result) = io.take_nbt(&context).unwrap();
+        assert!(!io.saving());
+        assert!(io.queued.is_none());
+        assert!(state.finish_nbt_job(id, result));
+        assert!(matches!(
+            io.pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            ProjectCompletion::Created(Ok(_))
+        ));
+        // Отключившийся writer тоже освобождает очередь, не выдавая успех.
+        let (disconnected, recv) = mpsc::channel();
+        io.nbt_pending = Some((saved_id, recv));
+        io.submit(&context, ProjectOperation::List);
+        drop(disconnected);
+        assert!(matches!(
+            io.take_nbt(&context),
+            Some((_, NbtOutcome::Failed(_)))
+        ));
+        assert!(io.queued.is_none());
+        assert!(matches!(
+            io.pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            ProjectCompletion::Listed(Ok(_))
+        ));
+        assert!(!state.nbt_pending_exit(&[level]));
+        let reopen = state.dispatch(Action::OpenFile(level));
+        assert!(matches!(
+            reopen,
+            Effect::Project(ProjectOperation::ReadFile { .. })
+        ));
+        complete(&mut state, &repo, reopen);
+        let reopened = state.model().editor.document.unwrap();
+        assert_ne!(reopened.nbt_edit.unwrap().generation, edit.generation);
+        let saved = project.read_nbt(&source).unwrap().unwrap();
+        let children: Vec<_> = saved.children(saved.root()).collect();
+        assert_eq!(saved.node(children[0]).unwrap().kind, TagKind::Int);
+        assert_eq!(saved.value(children[0]).as_deref(), Some("43"));
+        assert_eq!(saved.node(children[1]).unwrap().kind, TagKind::Byte);
+
+        assert!(state.update_text(level, r#"{"x":44,"new":1}"#.into(), now));
+        fs::write(&path, raw).unwrap();
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(state.nbt_pending_exit(&[level]));
+        assert!(state.next_save(now, true).0.is_none());
+        let document = state.model().editor.document.unwrap();
+        assert!(document.document.text.contains("44"));
+        assert!(matches!(
+            document.nbt_edit.unwrap().notice,
+            Some(Key::NbtSaveConflict)
+        ));
+        // Журнал мог измениться между открытием NBT и нажатием Ctrl+S.
+        recovery
+            .record_draft(&project, &source, "old", "late text draft", None)
+            .unwrap();
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert!(state.nbt_pending_exit(&[level]));
+        assert!(matches!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .notice,
+            Some(Key::NbtRecoveryBlocked)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(
+            recovery
+                .recover(&project, &source, None)
+                .unwrap()
+                .unwrap()
+                .text,
+            "late text draft"
+        );
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        let unavailable = state.next_nbt_job(Instant::now()).0.unwrap();
+        assert!(state.finish_nbt_job(
+            unavailable.id,
+            nbt::execute(
+                Ok(repo.clone()),
+                Err(ProjectError::StorageUnavailable),
+                unavailable
+            )
+        ));
+        assert!(matches!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .nbt_edit
+                .unwrap()
+                .notice,
+            Some(Key::NbtRecoveryBlocked)
+        ));
+        state.discard_nbt_edits(&[level]);
+        assert!(!state.nbt_pending_exit(&[level]));
+        assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::Changed);
     }
 
     #[cfg(target_os = "linux")]

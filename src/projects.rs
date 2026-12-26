@@ -61,6 +61,7 @@ pub use naming::{
     EntryKind, NameChange, NameEditing, NameFailure, NameInput, NameIntent, NameRequest,
     NamedEntry, PrefixChange, PreparedName, valid_entry_name,
 };
+pub use nbt::NbtSnapshot;
 pub use recovery::{RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;

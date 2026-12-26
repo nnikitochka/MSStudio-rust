@@ -22,7 +22,7 @@ mod image;
 mod large_text;
 mod nbt;
 pub(crate) use large_text::LargeTab;
-pub(crate) use nbt::NbtState;
+pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_json_notice, nbt_json_path};
 pub(crate) mod navigation;
 mod project;
 mod selection;
@@ -725,14 +725,19 @@ impl Workspace {
             .get(&id)
             .cloned()
             .or_else(|| self.edits.buffer_preview(id))
+            .or_else(|| self.nbt_edit(id).map(|edit| edit.editor.preview()))
     }
     pub(crate) fn has_preview(&self, id: FileId) -> bool {
-        self.previews.contains_key(&id) || self.edits.has_editor_buffer(id)
+        self.previews.contains_key(&id)
+            || self.edits.has_editor_buffer(id)
+            || self.nbt_edit(id).is_some()
     }
 
     pub(super) fn preview_storage_bytes(&self, id: FileId) -> Option<usize> {
         if let Some(preview) = self.previews.get(&id) {
             Some(preview.bytes() + self.document_extra_bytes(id, preview))
+        } else if let Some(edit) = self.nbt_edit(id) {
+            Some(edit.editor.retained_bytes() + edit.extra_bytes())
         } else {
             self.edits.buffer_bytes(id)
         }
@@ -743,6 +748,7 @@ impl Workspace {
             .keys()
             .copied()
             .chain(self.edits.buffer_files())
+            .chain(self.nbts.keys().copied())
             .filter(|&file| file != id)
             .filter_map(|file| self.preview_storage_bytes(file))
             .sum()
@@ -854,6 +860,9 @@ impl Workspace {
     }
 
     pub(crate) fn close(&mut self, file: FileId) -> bool {
+        if self.nbt_pending(file) {
+            return false;
+        }
         let Some(index) = self.open_files.iter().position(|&id| id == file) else {
             return false;
         };
@@ -871,6 +880,22 @@ impl Workspace {
         let Some(index) = self.open_files.iter().position(|&id| id == file) else {
             return false;
         };
+        let affected = match group {
+            TabGroup::Others => self
+                .open_files
+                .iter()
+                .any(|&id| id != file && self.nbt_pending(id)),
+            TabGroup::Left => self.open_files[..index]
+                .iter()
+                .any(|&id| self.nbt_pending(id)),
+            TabGroup::Right => self.open_files[index + 1..]
+                .iter()
+                .any(|&id| self.nbt_pending(id)),
+            TabGroup::All => self.open_files.iter().any(|&id| self.nbt_pending(id)),
+        };
+        if affected {
+            return false;
+        }
         let original_len = self.open_files.len();
         match group {
             TabGroup::Others => self.open_files.retain(|&id| id == file),
@@ -924,12 +949,13 @@ impl Workspace {
         let width = source.chars().count();
         let target = (line, column.clamp(1, width + 1));
         let mut folding_changed = false;
-        if self.edits.has_editor_buffer(file) {
+        if self.edits.has_editor_buffer(file) || self.nbt_edit(file).is_some() {
             let at = source
                 .char_indices()
                 .nth(target.1 - 1)
                 .map_or(range.end, |(pos, _)| range.start + pos);
-            folding_changed = self.edits.sync_buffer_caret(file, at);
+            folding_changed =
+                self.edits.sync_buffer_caret(file, at) || self.sync_nbt_buffer_caret(file, at);
         }
         if target == self.caret(file) {
             return folding_changed;

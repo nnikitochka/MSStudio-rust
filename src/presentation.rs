@@ -255,6 +255,8 @@ pub(crate) enum Action {
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
     RetrySave(FileId),
+    SaveNbt(FileId),
+    ChooseNbtType(FileId, u64, msstudio::editor_engine::Revision, u32, u16),
     ManageProjects,
     DismissProjectNotice,
     OpenSearch,
@@ -1086,6 +1088,16 @@ impl Presentation {
                     false
                 }
             }
+            Action::SaveNbt(file) if self.nbt_editor_actions_allowed() => {
+                self.workspace.request_nbt_save(file)
+            }
+            Action::ChooseNbtType(file, generation, revision, at, option)
+                if self.nbt_editor_actions_allowed() =>
+            {
+                self.workspace
+                    .select_nbt_type(file, generation, revision, at, option)
+            }
+            Action::SaveNbt(_) | Action::ChooseNbtType(..) => false,
             Action::RetrySave(file) => {
                 self.workspace.retry_save(file);
                 true

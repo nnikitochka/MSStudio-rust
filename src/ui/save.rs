@@ -103,6 +103,26 @@ impl Studio {
         context.request_repaint();
     }
 
+    pub(super) fn pump_nbt(&mut self, context: &Context) {
+        if let Some((id, outcome)) = self.project_io.take_nbt(context)
+            && self.presentation.finish_nbt_job(id, outcome)
+        {
+            context.request_repaint();
+        }
+        if !self.project_io.nbt_pending()
+            && !self.project_io.saving()
+            && !self.project_io.project_pending()
+        {
+            let now = Instant::now();
+            let (job, wake) = self.presentation.next_nbt_job(now);
+            if let Some(job) = job {
+                self.project_io.submit_nbt(context, job);
+            } else if let Some(wake) = wake {
+                context.request_repaint_after(wake.saturating_duration_since(now));
+            }
+        }
+    }
+
     pub(super) fn pump_autosave(&mut self, context: &Context) {
         // Logic вызывается и в свёрнутом окне, где рендер не работает.
         if let Some(saved) = self.project_io.take_saved(context)
@@ -151,6 +171,35 @@ impl Studio {
         let Some(pending) = &self.pending_edit_exit else {
             return;
         };
+        if self.presentation.nbt_pending_exit(&pending.files) {
+            let saving = self.presentation.nbt_busy_exit(&pending.files);
+            let mut discard = false;
+            let response = Modal::new(Id::unique("nbt-editor-exit"))
+                .frame(Frame::popup(ui.style()).inner_margin(16))
+                .show(ui.ctx(), |ui| {
+                    let t = self.localization;
+                    ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                    ui.heading(t.text(Key::NbtDirtyTitle));
+                    ui.label(t.text(if saving {
+                        Key::NbtSaving
+                    } else {
+                        Key::NbtDirtyDescription
+                    }));
+                    let cancel = ui.button(t.text(Key::EditorFlushCancel)).clicked();
+                    discard = ui
+                        .add_enabled(!saving, eframe::egui::Button::new(t.text(Key::NbtDiscard)))
+                        .clicked();
+                    cancel
+                });
+            if response.inner || response.should_close() {
+                self.pending_edit_exit = None;
+                ui.ctx().request_repaint();
+            } else if discard {
+                self.presentation.discard_nbt_edits(&pending.files);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let (failure, durable) = self.presentation.edit_blockers(&pending.files);
         let expired = Instant::now() >= pending.deadline;
         let stale = self

@@ -18,6 +18,7 @@ pub(super) fn editor(source: &str, path: &str, editable: bool) -> (Workspace, Ed
     ));
     let doc = EditorDocument {
         folding: workspace.editor_folding(id),
+        nbt_edit: None,
         epoch: workspace.epoch(),
         id,
         generation: workspace.edit_generation(id),

@@ -78,6 +78,66 @@ impl Presentation {
         feedback
     }
 
+    pub(super) fn nbt_editor_actions_allowed(&self) -> bool {
+        !self.project_busy()
+            && !self.project_is_modal()
+            && !self.show_menu
+            && self.search.is_none()
+            && self.switcher.is_none()
+            && !self.log_active()
+            && self.focus == FocusTarget::Editor
+    }
+
+    pub(crate) fn nbt_source_binding(
+        &self,
+        file: FileId,
+    ) -> Option<&msstudio::projects::RootBinding> {
+        self.workspace.nbt_source_binding(file)
+    }
+
+    pub(crate) fn nbt_saving_for(&self, binding: &msstudio::projects::RootBinding) -> bool {
+        self.workspace.nbt_saving_for(binding)
+    }
+
+    pub(crate) fn nbt_pending_exit(&self, files: &[FileId]) -> bool {
+        files.iter().any(|&file| self.workspace.nbt_pending(file))
+    }
+
+    pub(crate) fn nbt_busy_exit(&self, files: &[FileId]) -> bool {
+        files.iter().any(|&file| {
+            self.workspace
+                .nbt_edit(file)
+                .is_some_and(|edit| edit.saving)
+        })
+    }
+
+    pub(crate) fn discard_nbt_edits(&mut self, files: &[FileId]) {
+        self.workspace.discard_nbt_edits(files);
+    }
+
+    pub(crate) fn next_nbt_job(
+        &mut self,
+        now: Instant,
+    ) -> (Option<crate::workspace::NbtJob>, Option<Instant>) {
+        self.workspace.next_nbt_job(now)
+    }
+
+    pub(crate) fn finish_nbt_job(
+        &mut self,
+        job: crate::workspace::NbtJobId,
+        outcome: crate::workspace::NbtOutcome,
+    ) -> bool {
+        let notice = match &outcome {
+            crate::workspace::NbtOutcome::Failed(key) if job.is_save() => Some(*key),
+            _ => None,
+        };
+        let changed = self.workspace.finish_nbt_job(job, outcome);
+        if changed && let Some(key) = notice {
+            self.session_notice(key);
+        }
+        changed
+    }
+
     pub(crate) fn edit_action_files(&self, action: Action) -> Option<Vec<FileId>> {
         let open = self.workspace.open_files();
         let files = match action {

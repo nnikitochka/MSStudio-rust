@@ -208,6 +208,7 @@ mod tests {
                 .map_or(line.len(), |(byte, _)| byte);
         EditorDocument {
             folding: None,
+            nbt_edit: None,
             epoch: 1,
             id: FileId::Live(1),
             generation: 1,
@@ -248,6 +249,7 @@ mod tests {
             if preview {
                 let raw = EditorDocument {
                     folding: None,
+                    nbt_edit: None,
                     epoch: doc.epoch,
                     id: doc.id,
                     generation: doc.generation,

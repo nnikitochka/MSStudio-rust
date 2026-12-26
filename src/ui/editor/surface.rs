@@ -169,7 +169,8 @@ pub(in crate::ui) fn loses_input_owner(
         Action::CloseFile(closed)
         | Action::SetCaret(closed, ..)
         | Action::ToggleFold(closed, ..)
-        | Action::ExpandFold(closed, ..) => closed == file,
+        | Action::ExpandFold(closed, ..)
+        | Action::ChooseNbtType(closed, ..) => closed == file,
         Action::PageLargeFile(..)
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)
@@ -245,6 +246,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::MoveTreeSelection(_)
         | Action::CaretRevealHandled(_)
         | Action::RetrySave(_)
+        | Action::SaveNbt(_)
         | Action::DismissProjectNotice
         | Action::MoveSwitcher(_)
         | Action::Window(WindowAction::ToggleMaximize)
@@ -2318,6 +2320,7 @@ mod tests {
         let buffer = EditorBuffer::new("x = 'Ж'\n".into(), TextLimit::default()).unwrap();
         EditorDocument {
             folding: None,
+            nbt_edit: None,
             epoch: 1,
             id: FileId::Live(7),
             generation: 1,
