@@ -8,7 +8,7 @@ type Catalog = BTreeMap<&'static str, &'static str>;
 
 macro_rules! keys {
     ($($(#[$attr:meta])* $name:ident => $key:literal),+ $(,)?) => {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Eq, PartialEq)]
         pub(crate) enum Key { $($(#[$attr])* $name),+ }
 
         impl Key {
@@ -598,7 +598,25 @@ keys! {
     StatusEncoding => "status_bar.encoding.label",
     StatusLineColumn => "status_bar.line_column.label",
     StatusLineEnding => "status_bar.line_ending.label",
-    StatusNotifications => "status_bar.notifications.label",
+    NotificationsTitle => "notifications.title",
+    NotificationsEmpty => "notifications.empty",
+    NotificationsHide => "notifications.hide",
+    NotificationsActions => "notifications.actions",
+    NotificationsClear => "notifications.clear",
+    NotificationsReadAll => "notifications.read_all",
+    NotificationsRead => "notifications.read",
+    NotificationsDismiss => "notifications.dismiss",
+    NotificationsCopy => "notifications.copy",
+    NotificationsError => "notifications.error",
+    NotificationsWarning => "notifications.warning",
+    NotificationsInfo => "notifications.info",
+    NotificationsProjects => "notifications.projects",
+    NotificationsFiles => "notifications.files",
+    NotificationsAutosave => "notifications.autosave",
+    NotificationsSession => "notifications.session",
+    NotificationsTerminal => "notifications.terminal",
+    NotificationsWorker => "notifications.worker",
+    NotificationsRepeated => "notifications.repeated",
     Minimize => "window.controls.minimize",
     Maximize => "window.controls.maximize",
     CloseWindow => "window.controls.close",

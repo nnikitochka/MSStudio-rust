@@ -355,6 +355,7 @@ impl Presentation {
                 self.session_changed();
             }
             Err(UndoFailure::Refused(error)) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 let mut changed = self
                     .workspace
                     .apply_root_failure(update.task.receipt.binding().id(), error);
@@ -380,6 +381,7 @@ impl Presentation {
                 };
             }
             Err(UndoFailure::Uncertain { additional }) => {
+                self.notify_error(NotificationSource::Files, Key::ProjectUndoUncertainTitle);
                 for root in update.task.receipt.expected().roots() {
                     self.workspace.refresh_import_root(root.id());
                 }

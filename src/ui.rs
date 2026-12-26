@@ -1,7 +1,8 @@
 use crate::{
     localization::{Key, Localization},
     presentation::{
-        Action, Effect, FocusTarget, PanelId, Presentation, SwitchMovement, WorkbenchModel,
+        Action, Effect, FocusTarget, NotificationSource, PanelId, Presentation, SwitchMovement,
+        WorkbenchModel,
     },
     project_io::ProjectIo,
     session_io::{SessionEvent, SessionIo},
@@ -24,6 +25,7 @@ mod logs;
 mod materials;
 mod modal_action;
 mod naming;
+mod notifications;
 mod project;
 mod projects;
 mod run_settings;
@@ -1178,6 +1180,9 @@ impl Studio {
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, log_queries);
         }
+        if let (Some(rect), Some(panel)) = (layout.notifications, &model.notifications) {
+            self.notifications_panel(ui, rect, panel, actions);
+        }
         let update = if project::drag::captured(ui.ctx()) {
             ui.scope_builder(UiBuilder::new().disabled(), |ui| {
                 ui.set_opacity(1.);
@@ -1246,7 +1251,10 @@ fn scroll_offset(offset: eframe::egui::Vec2) -> [u32; 2] {
 
 impl eframe::App for Studio {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
-        match self.terminal.poll(context) {
+        let state = &mut self.presentation;
+        match self.terminal.poll(context, |key| {
+            state.notify_error(NotificationSource::Terminal, key)
+        }) {
             terminal::Poll::None => {}
             terminal::Poll::Hide => {
                 let effect = self
@@ -1990,6 +1998,63 @@ mod tests {
         assert_eq!(studio.presentation.model().focus, FocusTarget::Editor);
         press(&context, &mut studio, KeyboardKey::Escape, Modifiers::SHIFT);
         assert!(studio.presentation.model().project.is_none());
+    }
+
+    #[test]
+    fn egui_notifications_rail_opens_history_and_clears_unread_on_hide() {
+        let context = Context::default();
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        studio.presentation.session_notice(Key::SessionLoadError);
+        flush(&context, &mut studio);
+        let stripe = layout(&studio).right_rail;
+        let logs = pos2(
+            stripe.center().x,
+            stripe.top() + metrics::RAIL_BUTTON_HEIGHT * 0.5,
+        );
+        let bell = logs + eframe::egui::vec2(0., metrics::RAIL_BUTTON_HEIGHT);
+        click(&context, &mut studio, logs);
+        assert!(studio.presentation.model().logs.is_some());
+        click(&context, &mut studio, bell);
+        let state = studio.presentation.model();
+        assert!(state.logs.is_none());
+        assert_eq!(state.notifications.unwrap().entries().count(), 1);
+        assert!(layout(&studio).notifications.is_some());
+        assert!(
+            studio
+                .presentation
+                .model()
+                .rails
+                .notification_unread
+                .is_some()
+        );
+        press(&context, &mut studio, KeyboardKey::F4, Modifiers::CTRL);
+        assert!(studio.presentation.model().notifications.is_none());
+        assert!(
+            studio
+                .presentation
+                .model()
+                .rails
+                .notification_unread
+                .is_none()
+        );
+        click(&context, &mut studio, bell);
+        let panel = layout(&studio).notifications.unwrap();
+        click(
+            &context,
+            &mut studio,
+            pos2(
+                panel.right() - 49.,
+                panel.top() + metrics::PANE_HEADER_HEIGHT * 0.5,
+            ),
+        );
+        assert!(
+            studio
+                .presentation
+                .model()
+                .notifications
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use msstudio::projects::{LargeText, LargeTextPage, LargeWindowPosition, ProjectError};
 
 use crate::{
-    presentation::{Action, Effect, FocusTarget, Presentation, ProjectOperation},
+    presentation::{
+        Action, Effect, FocusTarget, NotificationSource, Presentation, ProjectOperation,
+    },
     workspace::FileId,
 };
 
@@ -365,6 +367,7 @@ impl Presentation {
                 tab.page = None;
                 self.workspace
                     .apply_file_root_failure(request.id, error.into());
+                self.notify_project_failure(NotificationSource::Files, error);
             }
         }
         true

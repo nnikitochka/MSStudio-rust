@@ -1,7 +1,9 @@
 //! Намерения закрытия, изменения документа и состояние автосохранения.
 use std::time::Instant;
 
-use super::{Action, Effect, FocusTarget, Presentation, ProjectAction, WindowAction};
+use super::{
+    Action, Effect, FocusTarget, NotificationSource, Presentation, ProjectAction, WindowAction,
+};
 use crate::{
     localization::Key,
     workspace::{EditStatus, FileId, SaveJob, SaveResult, TabGroup},
@@ -180,7 +182,20 @@ impl Presentation {
     }
 
     pub(crate) fn finish_save(&mut self, result: SaveResult) -> bool {
-        self.workspace.finish_save(result)
+        let file = result.job.file;
+        let can_fail = result.result.is_err() || result.encoded.is_none();
+        let before = can_fail.then(|| self.workspace.edit_status(file));
+        let accepted = self.workspace.finish_save(result);
+        // Поздний результат может обновить базу, но не публикует ошибку
+        // старой ревизии. Источник истины — принятый статус документа.
+        if accepted
+            && let Some(before) = before
+            && let after @ EditStatus::Failure { .. } = self.workspace.edit_status(file)
+            && before != after
+        {
+            self.notify_error(NotificationSource::Autosave, status_label(after));
+        }
+        accepted
     }
 }
 

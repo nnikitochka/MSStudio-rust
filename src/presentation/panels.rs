@@ -5,8 +5,8 @@ use msstudio::projects::{EntryKind, ServerRootId};
 use std::sync::Arc;
 
 use super::{
-    Action, ExternalOpenTarget, FocusTarget, PanelId, PanelSizes, Presentation, SwitchTarget,
-    WindowAction,
+    Action, ExternalOpenTarget, FocusTarget, NotificationSeverity, NotificationsModel, PanelId,
+    PanelSizes, Presentation, SwitchTarget, WindowAction,
 };
 pub(crate) use crate::workspace::{FileKind, FolderKind};
 use crate::{
@@ -46,6 +46,8 @@ pub(crate) enum Icon {
     Restore,
     Lock,
     Bell,
+    Check,
+    Trash,
     Copy,
     Paste,
 }
@@ -139,6 +141,8 @@ pub(crate) struct ToolbarModel {
 
 pub(crate) struct RailsModel {
     pub logs: Control,
+    pub notifications: Control,
+    pub notification_unread: Option<NotificationSeverity>,
     pub project: Control,
     pub plugins: Control,
     pub terminal: Control,
@@ -150,7 +154,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 5],
+    pub items: [MenuItem; 6],
 }
 
 #[derive(Clone, Copy)]
@@ -531,7 +535,6 @@ pub(crate) struct StatusModel {
     pub save_error: bool,
     pub retry_save: Option<Action>,
     pub encoding: Key,
-    pub notifications: Key,
 }
 
 #[derive(Clone)]
@@ -562,6 +565,7 @@ pub(crate) struct WorkbenchModel {
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
     pub logs: Option<super::LogsModel>,
+    pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
     pub status: StatusModel,
@@ -712,6 +716,13 @@ impl WorkbenchModel {
             },
             rails: RailsModel {
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
+                notifications: Control::panel(
+                    Key::NotificationsTitle,
+                    Icon::Bell,
+                    PanelId::Notifications,
+                    state,
+                ),
+                notification_unread: state.notifications.unread(),
                 project: Control::panel(Key::ProjectToggle, Icon::Folder, PanelId::Project, state),
                 plugins: Control::panel(Key::PluginsToggle, Icon::Plugin, PanelId::Plugins, state),
                 terminal: Control::panel(
@@ -729,6 +740,11 @@ impl WorkbenchModel {
                 state
                     .logs
                     .model(state.focus == FocusTarget::Panel(PanelId::Logs))
+            }),
+            notifications: state.panel_visible(PanelId::Notifications).then(|| {
+                state
+                    .notifications
+                    .model(state.focus == FocusTarget::Panel(PanelId::Notifications))
             }),
             project: show_project.then(|| {
                 let mut rows = Vec::new();
@@ -941,7 +957,6 @@ impl WorkbenchModel {
                     ) => Key::EditorUtf8Bom,
                     _ => Key::StatusEncoding,
                 },
-                notifications: Key::StatusNotifications,
             },
             focus: state.focus,
             sizes: state.sizes,
@@ -957,8 +972,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
     let show_project = state.panel_visible(PanelId::Project);
     let show_terminal = state.panel_visible(PanelId::Terminal);
     let show_plugins = state.panel_visible(PanelId::Plugins);
-    let any_visible =
-        show_project || show_terminal || show_plugins || state.panel_visible(PanelId::Logs);
+    let any_visible = PanelId::ALL.into_iter().any(|id| state.panel_visible(id));
     MenuModel {
         items: [
             MenuItem {
@@ -1006,6 +1020,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     },
                     Icon::Plugin,
                     Action::ActivatePanel(PanelId::Plugins),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
+                    Key::NotificationsTitle,
+                    Icon::Bell,
+                    Action::ActivatePanel(PanelId::Notifications),
                 ),
                 shortcut: "",
             },
@@ -1063,6 +1085,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Terminal, Key::TerminalTitle),
             (PanelId::Logs, Key::LogsTitle),
             (PanelId::Plugins, Key::PluginsTitle),
+            (PanelId::Notifications, Key::NotificationsTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

@@ -300,6 +300,7 @@ impl Presentation {
             }
             Ok(_) => self.projects.move_notice = Some((project, Key::ProjectMoveHasDraft)),
             Err(error) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self.workspace.apply_root_failure(task.seed.root, error) {
                     self.session_changed();
                 }
@@ -364,6 +365,7 @@ impl Presentation {
                 ))
             }
             Err(MoveFailure::Refused(error)) => {
+                self.notify_project_failure(NotificationSource::Files, error);
                 if self
                     .workspace
                     .apply_root_failure(update.task.seed.root, error)
@@ -372,7 +374,10 @@ impl Presentation {
                 }
                 self.projects.move_notice = Some((project, error_key(error)))
             }
-            Err(MoveFailure::Uncertain) => self.note_move_uncertain(&update.task),
+            Err(MoveFailure::Uncertain) => {
+                self.notify_error(NotificationSource::Files, Key::ProjectMoveUncertainTitle);
+                self.note_move_uncertain(&update.task);
+            }
         }
         Effect::Changed
     }

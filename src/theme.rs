@@ -291,6 +291,12 @@ pub(crate) mod metrics {
     pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
     pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    pub const NOTIFICATION_DOT_RADIUS: f32 = 3.;
+    pub const NOTIFICATION_DOT_OFFSET: f32 = 7.;
+    pub const NOTIFICATION_LIST_INSET: i8 = 8;
+    pub const NOTIFICATION_CARD_PADDING: i8 = 10;
+    pub const NOTIFICATION_CARD_GAP: f32 = 6.;
+    pub const NOTIFICATION_ACTION_SIZE: f32 = 22.;
     pub const LOG_DURATION_HEIGHT: f32 = 18.;
     pub const LOG_DURATION_PADDING: f32 = 4.5;
     pub const LOG_DURATION_RADIUS: f32 = 4.;

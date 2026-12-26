@@ -18,6 +18,7 @@ pub(super) struct WorkbenchLayout {
     pub right_rail: Rect,
     pub project: Option<Rect>,
     pub logs: Option<Rect>,
+    pub notifications: Option<Rect>,
     pub editor: Rect,
     pub terminal: Option<Rect>,
     pub status: Rect,
@@ -93,7 +94,7 @@ impl PanelDivider {
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
-            PanelId::Logs => -delta.x,
+            PanelId::Logs | PanelId::Notifications => -delta.x,
             PanelId::Terminal => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -181,7 +182,12 @@ impl WorkbenchLayout {
             PanelId::Project
         };
         let has_left = model.project.is_some() || model.plugins.is_some();
-        let has_right = model.logs.is_some();
+        let right_panel = if model.notifications.is_some() {
+            PanelId::Notifications
+        } else {
+            PanelId::Logs
+        };
+        let has_right = model.logs.is_some() || model.notifications.is_some();
         let side_count = u8::from(has_left) + u8::from(has_right);
         let side_gap = if side_count == 0 {
             0.
@@ -205,14 +211,19 @@ impl WorkbenchLayout {
             0.
         };
         let preferred_right = if has_right {
-            f32::from(model.sizes.logs_width).clamp(side_min, available.max(side_min))
+            f32::from(if right_panel == PanelId::Notifications {
+                model.sizes.notifications_width
+            } else {
+                model.sizes.logs_width
+            })
+            .clamp(side_min, available.max(side_min))
         } else {
             0.
         };
         let (left, right) = if has_left && has_right {
             if maxed == Some(left_panel) {
                 (available - side_min, side_min)
-            } else if maxed == Some(PanelId::Logs) {
+            } else if maxed == Some(right_panel) {
                 (side_min, available - side_min)
             } else if preferred_left + preferred_right > available {
                 let extras = ((preferred_left - side_min) + (preferred_right - side_min)).max(1.);
@@ -234,7 +245,7 @@ impl WorkbenchLayout {
         } else if has_right {
             (
                 0.,
-                if maxed == Some(PanelId::Logs) {
+                if maxed == Some(right_panel) {
                     available
                 } else {
                     preferred_right
@@ -259,11 +270,11 @@ impl WorkbenchLayout {
             ));
             panel
         });
-        let logs = has_right.then(|| {
+        let right_rect = has_right.then(|| {
             let panel = Rect::from_min_max(pos2(editor.right() - right, editor.top()), editor.max);
             editor.max.x = panel.left() - side_gap;
             dividers.push(PanelDivider::new(
-                PanelId::Logs,
+                right_panel,
                 Rect::from_min_max(
                     pos2(editor.right(), panel.top()),
                     pos2(panel.left(), panel.bottom()),
@@ -281,7 +292,8 @@ impl WorkbenchLayout {
             left_rail,
             right_rail,
             project,
-            logs,
+            logs: right_rect.filter(|_| right_panel == PanelId::Logs),
+            notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
             terminal,
             status,
@@ -304,8 +316,13 @@ impl WorkbenchLayout {
         };
         [
             self.project.map(|rect| between(rect, true)),
-            Some(between(self.editor, self.logs.is_some())),
-            self.logs.map(|rect| between(rect, false)),
+            Some(between(
+                self.editor,
+                self.logs.is_some() || self.notifications.is_some(),
+            )),
+            self.logs
+                .or(self.notifications)
+                .map(|rect| between(rect, false)),
             self.terminal,
         ]
         .into_iter()
