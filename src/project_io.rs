@@ -4577,6 +4577,91 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn sticky_headers_survive_incomplete_worker_roundtrip_without_reinstating_folds() {
+        for (name, initial, invalid, flat) in [
+            (
+                "sticky.json",
+                "{\n  \"root\": {\n    \"a\": 1,\n    \"b\": 2,\n    \"c\": 3,\n    \"d\": 4\n  }\n}\n",
+                "{\n  \"root\": {\n    \"a\": 1,\n    \"b\": ,\n    \"c\": 3,\n    \"d\": 4\n  }\n}\n",
+                "{\"root\": false}\n",
+            ),
+            (
+                "sticky.conf",
+                "root {\n  a = 1\n  b = 2\n  c = 3\n  d = 4\n}\n",
+                "root {\n  a = 1\n  b = \n  c = 3\n  d = 4\n}\n",
+                "root = false\n",
+            ),
+        ] {
+            let mut fixture = EditingFixture::for_file(name, initial);
+            let now = std::time::Instant::now();
+            let headers = |state: &Presentation| {
+                let doc = state.model().editor.document.unwrap().document;
+                doc.highlight_analysis()
+                    .unwrap()
+                    .sticky_scopes()
+                    .scopes()
+                    .iter()
+                    .map(|scope| {
+                        let range = scope.range();
+                        assert!(doc.text.get(range.clone()).is_some());
+                        doc.line(doc.line_index(range.start)).trim().to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let original = headers(&fixture.state);
+            assert_eq!(original.len(), 1, "{name}");
+            assert!(fixture.state.update_text(fixture.file, invalid.into(), now));
+            assert_eq!(headers(&fixture.state), original, "{name}: pending");
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            let model = fixture.state.model();
+            assert!(model.status.syntax.unwrap().errors > 0, "{name}");
+            let doc = model.editor.document.unwrap();
+            assert!(
+                doc.document.analysis().is_some(),
+                "{name}: worker result must be authoritative for diagnostics"
+            );
+            assert!(
+                doc.folding.is_none(),
+                "{name}: no semantic folding from projected header"
+            );
+            assert_eq!(
+                headers(&fixture.state),
+                original,
+                "{name}: worker returned an incomplete structure"
+            );
+
+            // Вторая ошибка в той же строке не сбрасывает сохранённый
+            // визуальный индекс: предыдущий результат уже authoritative
+            // по диагностике, но ещё не содержит доказанной структуры.
+            let edited = invalid.replace("b", "bb");
+            assert!(fixture.state.update_text(fixture.file, edited, now));
+            assert_eq!(headers(&fixture.state), original, "{name}: next revision");
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            assert_eq!(
+                headers(&fixture.state),
+                original,
+                "{name}: repeated incomplete result"
+            );
+
+            assert!(fixture.state.update_text(fixture.file, flat.into(), now));
+            let record = fixture.state.next_save(now, true).0.unwrap();
+            fixture.save(record).unwrap();
+            assert!(
+                headers(&fixture.state).is_empty(),
+                "{name}: exact empty index replaces old markers"
+            );
+            assert_eq!(
+                fixture.state.model().status.syntax.unwrap().errors,
+                0,
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn json_analysis_is_revision_bound_and_autosave_preserves_raw_text() {
         let initial = "\u{feff}{\r\n  \"motd\": \"Привет🚀\", \"enabled\": true\r\n}\r\n";
         let target_name = "server.JSON";

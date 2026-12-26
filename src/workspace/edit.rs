@@ -746,9 +746,25 @@ impl Workspace {
             // Подтверждённый пустой индекс, напротив, заменяет прежний.
             if let Some(editor) = state.editor_buffer.as_ref()
                 && matches!(&preview.text, super::TextSource::Buffer(snapshot) if snapshot.revision() == editor.buffer.revision())
-                && preview.metadata.indent_guides.is_none()
             {
-                preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
+                if preview.metadata.indent_guides.is_none() {
+                    preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
+                }
+                // SaveJob::analyze создаёт новый SyntaxSnapshot на worker;
+                // результат передаётся по владению, без опубликованных копий.
+                // Не модифицируем чужой Arc, если это когда-нибудь изменится.
+                if let Some(super::AnalysisSnapshot::Authoritative(snapshot)) =
+                    &mut preview.metadata.analysis
+                    && let Some(snapshot) = Arc::get_mut(snapshot)
+                    && let Some(
+                        super::AnalysisSnapshot::Projected(previous)
+                        | super::AnalysisSnapshot::Authoritative(previous),
+                    ) = &editor.metadata.analysis
+                {
+                    snapshot
+                        .analysis
+                        .retain_sticky_if_incomplete(&previous.analysis);
+                }
             }
             let bytes = state
                 .editor_buffer

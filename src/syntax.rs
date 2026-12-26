@@ -64,6 +64,16 @@ impl<H, D> Analysis<H, D> {
         }
     }
 
+    /// Публикация неполного анализа не должна стирать уже перенесённую
+    /// геометрию заголовков. Вызывающая сторона обязана подтвердить ту же
+    /// ревизию и отсутствие достоверного нового индекса; копируется только
+    /// визуальный снимок, не структура, складки или диагностика.
+    pub fn retain_visual_sticky(&mut self, markers: &crate::folding::StickyIndex) {
+        if self.structure.folds().sticky().scopes().is_empty() {
+            self.visual_evidence.sticky = markers.clone();
+        }
+    }
+
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)

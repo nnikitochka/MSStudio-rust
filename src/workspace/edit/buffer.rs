@@ -1127,6 +1127,7 @@ impl Workspace {
                                 AnalysisSnapshot::Authoritative(snapshot)
                                 | AnalysisSnapshot::Projected(snapshot) => {
                                     snapshot.analysis.has_highlight_spans()
+                                        || !snapshot.analysis.sticky_scopes().scopes().is_empty()
                                 }
                             },
                         )))
