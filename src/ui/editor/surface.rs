@@ -2,8 +2,8 @@
 //! владельцу документа, а не хранит текст, undo или рабочую копию.
 
 use eframe::egui::{
-    Context, Event, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect, Response,
-    Ui, Vec2, output::IMEOutput, pos2, vec2,
+    Context, CursorIcon, Event, IMEPurpose, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2,
+    Rect, Response, Ui, Vec2, output::IMEOutput, pos2, vec2,
 };
 
 use crate::{
@@ -427,6 +427,7 @@ pub(super) struct Surface<'a> {
     skip_reveal: bool,
     timer_reveal: bool,
     scroll_bounds: Option<SelectionBounds>,
+    hover_selected: bool,
     pointer: Vec<PointerHit>,
     primary_paste: Option<primary_paste::Paste>,
     fills: Vec<selection_rows::Fill>,
@@ -779,6 +780,7 @@ impl<'a> Surface<'a> {
             skip_reveal,
             timer_reveal,
             scroll_bounds: None,
+            hover_selected: false,
             pointer,
             primary_paste,
             fills: Vec::new(),
@@ -1099,6 +1101,16 @@ impl<'a> Surface<'a> {
                     || response.drag_started_by(PointerButton::Primary)
             };
             let text_area = row.rect.intersect(ui.clip_rect());
+            if self.active.editable
+                && row.hovered()
+                && let Some(pos) = row.hover_pos()
+                && ui.input(|input| !input.pointer.primary_down() && !input.pointer.middle_down())
+            {
+                let selected = self.active.editor_buffer.as_ref().unwrap().primary.range();
+                // IDEA uses the ordinary arrow on an already selected span;
+                // that pointer can begin the separate text-moving gesture.
+                self.hover_selected = selected.contains(&visual.hit(pos, origin).0);
+            }
             for hit in &mut self.pointer {
                 if hit.task {
                     continue;
@@ -1283,6 +1295,7 @@ impl<'a> Surface<'a> {
 
     pub(super) fn configure_scroll(
         &mut self,
+        ui: &Ui,
         scroll: &eframe::egui::scroll_area::ScrollAreaOutput<()>,
         cell_width: f32,
     ) {
@@ -1306,6 +1319,12 @@ impl<'a> Surface<'a> {
                 self.state.task_press = None;
             }
         }
+        text_cursor(
+            ui,
+            rect,
+            maximum,
+            self.enabled && self.active.editable && !self.hover_selected,
+        );
         self.state.gesture.set_viewport(rect);
         self.scroll_bounds = Some(SelectionBounds {
             viewport: rect,
@@ -2044,6 +2063,24 @@ impl<'a> Surface<'a> {
     }
 }
 
+/// Default editable text cursor. Preserve explicit row controls, links,
+/// resize or DnD cursors; only the real text viewport owns this default.
+fn text_cursor(ui: &Ui, mut rect: Rect, maximum: Vec2, enabled: bool) {
+    if !enabled || ui.ctx().output(|o| o.cursor_icon != CursorIcon::Default) {
+        return;
+    }
+    let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+    if maximum.y > 0. {
+        rect.max.x -= strip;
+    }
+    if maximum.x > 0. {
+        rect.max.y -= strip;
+    }
+    if rect.is_positive() && ui.rect_contains_pointer(rect) {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+    }
+}
+
 fn bounded_pointer(pos: Pos2, document: Rect, viewport: Rect) -> Pos2 {
     pos2(
         pos.x.clamp(
@@ -2269,6 +2306,50 @@ mod tests {
         )
         .drop_without_applying_deltas();
         batch
+    }
+
+    #[test]
+    fn editable_cursor_only_owns_text_and_never_overrides_an_explicit_cursor() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(40., 70.), vec2(400., 260.));
+        let frame = |pos, enabled, previous| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.ctx().set_cursor_icon(previous);
+                    text_cursor(ui, rect, vec2(500., 2000.), enabled);
+                },
+            )
+            .platform_output
+            .cursor_icon
+        };
+        assert_eq!(
+            frame(rect.center(), true, CursorIcon::Default),
+            CursorIcon::Text
+        );
+        for at in [
+            pos2(30., 80.),
+            rect.right_center() - vec2(1., 0.),
+            rect.center_bottom() - vec2(0., 1.),
+        ] {
+            assert_eq!(frame(at, true, CursorIcon::Default), CursorIcon::Default);
+        }
+        assert_eq!(
+            frame(rect.center(), false, CursorIcon::Default),
+            CursorIcon::Default
+        );
+        assert_eq!(
+            frame(rect.center(), true, CursorIcon::PointingHand),
+            CursorIcon::PointingHand
+        );
+        assert_eq!(
+            frame(rect.center(), true, CursorIcon::Move),
+            CursorIcon::Move
+        );
     }
 
     #[test]

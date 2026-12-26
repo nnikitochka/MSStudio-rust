@@ -1133,7 +1133,7 @@ impl Studio {
                     gutter.content().intersect(ui.clip_rect()),
                 ),
             );
-            surface.configure_scroll(&output, cell_width);
+            surface.configure_scroll(ui, &output, cell_width);
             let input = surface.finish(ui, &palette.editor);
             surface::find_input::merge(active, search, input)
         })
