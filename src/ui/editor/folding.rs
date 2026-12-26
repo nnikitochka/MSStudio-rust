@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(active.document.text.as_ref(), source);
         // Pending analysis may clear the whole FoldView at the same revision.
         ctx.run_ui(RawInput::default(), |ui| {
-            let owner = egui::Id::new("fold-scroll-regression");
+            let owner = egui::Id::unique("fold-scroll-regression");
             remember_scroll(ui, &active, owner, None, 12.);
             active.folding = None;
             assert!(restored_y(ui, &active, owner, None).is_some());
