@@ -604,3 +604,35 @@ fn raw_read_only_preserves_mixed_bytes_and_never_accepts_mutating_dispatch() {
         Err(EditError::InvalidText)
     ));
 }
+
+#[test]
+fn accepted_change_envelope_is_exact_for_batch_undo_redo_and_ignores_selection_only() {
+    let mut buffer = buffer("abc\n123\nxyz");
+    let old = buffer.revision();
+    buffer
+        .apply(
+            old,
+            &[edit(0..1, "A!"), edit(8..9, "Y")],
+            &[Selection::caret(10)],
+            0,
+        )
+        .unwrap();
+    let current = buffer.revision();
+    let change = buffer.change_from(old).unwrap();
+    assert_eq!(change.old, 0..9);
+    assert_eq!(change.inserted_len, 10);
+    assert_eq!(change.to, current);
+    assert!(buffer.change_from(current).is_none());
+    run(&mut buffer, Command::Undo);
+    let undo = buffer.revision();
+    let change = buffer.change_from(current).unwrap();
+    assert_eq!(change.old, 0..10);
+    assert_eq!(change.inserted_len, 9);
+    assert_eq!(buffer.text(), "abc\n123\nxyz");
+    run(&mut buffer, Command::Redo);
+    assert_eq!(buffer.change_from(undo).unwrap().old, 0..9);
+    assert_eq!(buffer.change_from(undo).unwrap().inserted_len, 10);
+    let redo = buffer.revision();
+    set(&mut buffer, &[Selection::caret(0)], 0);
+    assert!(buffer.change_from(redo).is_none());
+}

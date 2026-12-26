@@ -69,11 +69,14 @@ impl FoldProjection {
 
     pub fn bytes(&self) -> usize {
         self.hidden.capacity() * size_of::<Hidden>()
-            + self
-                .hidden
-                .iter()
-                .map(|fold| fold.region.label.heap_bytes())
-                .sum::<usize>()
+    }
+
+    pub(super) fn max_bytes(count: usize) -> usize {
+        if count == 0 {
+            0
+        } else {
+            (2 * count).max(4) * size_of::<Hidden>()
+        }
     }
 
     pub fn effective_regions(&self) -> impl Iterator<Item = &FoldRegion> {

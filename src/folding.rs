@@ -207,7 +207,7 @@ impl FoldBuilder {
         self.candidates
             .retain(|region| source.get(region.range()).is_some());
         self.candidates
-            .sort_unstable_by_key(|region| (region.key(), region.kind == FoldKind::Region));
+            .sort_by_key(|region| (region.key(), region.kind == FoldKind::Region));
         self.candidates
             .dedup_by(|left, right| left.start == right.start && left.end == right.end);
         let mut accepted: Vec<FoldRegion> = Vec::with_capacity(self.candidates.len());
@@ -310,11 +310,10 @@ impl FoldState {
 
     pub fn bytes(&self) -> usize {
         self.collapsed.capacity() * size_of::<FoldRegion>()
-            + self
-                .collapsed
-                .iter()
-                .map(|region| region.label.heap_bytes())
-                .sum::<usize>()
+    }
+
+    pub fn projection_reserve_bytes(&self) -> usize {
+        FoldProjection::max_bytes(self.collapsed.len())
     }
 
     pub fn expand_at(&mut self, revision: Revision, source_offset: usize) -> bool {
