@@ -768,7 +768,7 @@ mod tests {
         let new: Arc<str> = Arc::from("same page");
         fn page(visible: &Arc<str>) -> ReadOnlyPage<'_> {
             ReadOnlyPage {
-                widget: Id::new("page"),
+                widget: Id::unique("page"),
                 offset: 0,
                 visible,
                 styles: None,
@@ -787,7 +787,7 @@ mod tests {
         use eframe::egui::{Modifiers, PointerButton, RawInput, ScrollArea, Sense};
         use std::cell::{Cell, RefCell};
         let ctx = egui::Context::default();
-        let widget = Id::new("read-only-test");
+        let widget = Id::unique("read-only-test");
         let visible: Arc<str> = Arc::from("aβc\n".repeat(80));
         let press = Cell::new(Pos2::ZERO);
         let beyond = Cell::new(Pos2::ZERO);
