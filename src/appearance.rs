@@ -19,7 +19,7 @@ pub enum MonoFont {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InterfaceScale {
+pub enum AppearanceScale {
     Percent90,
     #[default]
     Percent100,
@@ -28,7 +28,7 @@ pub enum InterfaceScale {
     Percent150,
 }
 
-impl InterfaceScale {
+impl AppearanceScale {
     pub const ALL: [Self; 5] = [
         Self::Percent90,
         Self::Percent100,
@@ -52,11 +52,25 @@ impl InterfaceScale {
 pub struct AppearanceSettings {
     pub interface_font: InterfaceFont,
     pub mono_font: MonoFont,
-    pub scale: InterfaceScale,
+    pub scale: AppearanceScale,
+    pub editor_scale: AppearanceScale,
 }
 
 impl AppearanceSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_appearance_keeps_interface_scale_and_defaults_editor_scale() {
+        let old = serde_json::json!({"interface_font": InterfaceFont::Inter, "mono_font": MonoFont::JetBrainsMono, "scale": AppearanceScale::Percent125});
+        let appearance: AppearanceSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(appearance.scale, AppearanceScale::Percent125);
+        assert_eq!(appearance.editor_scale, AppearanceScale::Percent100);
     }
 }

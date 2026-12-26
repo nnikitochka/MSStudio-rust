@@ -138,6 +138,7 @@ impl Preview {
             return first.paint(ui, target, palette);
         }
         let painter = ui.painter_at(target.clip);
+        let typography = super::super::typography::Typography::from_context(ui.ctx());
         let row_layout = target.row.and_then(|row| {
             self.single_row(
                 target.document,
@@ -148,7 +149,7 @@ impl Preview {
             .map(|(job, start)| (row, job, start))
         });
         let (galley, origin, top, start) = if let Some((row, job, start)) = row_layout {
-            let galley = painter.layout_job(job);
+            let galley = painter.layout_job(typography.scale_job(job));
             let origin = pos2(row.origin.x, row.rect.center().y - galley.size().y * 0.5);
             painter.rect_filled(
                 row.rect.intersect(target.clip),
@@ -164,7 +165,7 @@ impl Preview {
             }
             let galley = painter.layout_no_wrap(
                 self.text.clone(),
-                FontId::monospace(metrics::BODY_SIZE),
+                FontId::monospace(typography.font_size()),
                 color(palette.text),
             );
             let origin = pos2(
@@ -199,7 +200,7 @@ impl Preview {
         let at = self.active.as_ref().map_or(columns, |range| range.end);
         let rect = Rect::from_min_size(
             pos2(x(at), top),
-            vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+            vec2(metrics::EDITOR_CARET_WIDTH, typography.line_height()),
         );
         if self.active.as_ref().is_some_and(Range::is_empty) {
             caret::paint_virtual(

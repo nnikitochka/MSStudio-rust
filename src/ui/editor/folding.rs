@@ -16,7 +16,7 @@ use super::{color, document_layout, markdown, viewport::VisualLine};
 use crate::{
     localization::{Key, Localization},
     presentation::{Action, EditorDocument},
-    theme::{EditorPalette, metrics},
+    theme::EditorPalette,
     workspace::TextSource,
 };
 
@@ -372,12 +372,13 @@ pub(super) fn layout(
         return ordinary();
     }
     let doc = &active.document;
+    let typography = super::typography::Typography::from_context(painter.ctx());
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
         last: projected.last,
         live: live.is_some(),
-        height: metrics::EDITOR_LINE_HEIGHT,
+        height: typography.line_height(),
         inset: 0.,
         source: doc.line_range(projected.first).start..doc.line_range(projected.last).end,
         parts: Vec::new(),
@@ -431,6 +432,7 @@ pub(super) fn layout(
                             palette,
                             false,
                         );
+                        let raw = typography.scale_job(raw);
                         append_fragment(&mut job, &raw, 0..raw.text.len());
                         (range, PartKind::Source { markdown: None })
                     }
@@ -438,7 +440,11 @@ pub(super) fn layout(
                     let physical = doc.line_index(range.start);
                     if let Some((_, spans)) = doc.markdown().and_then(|md| md.line(physical)) {
                         let base = doc.line_range(physical);
-                        let raw = markdown::source_job(&doc.text[base.clone()], spans, palette);
+                        let raw = typography.scale_job(markdown::source_job(
+                            &doc.text[base.clone()],
+                            spans,
+                            palette,
+                        ));
                         append_fragment(
                             &mut job,
                             &raw,
@@ -452,6 +458,7 @@ pub(super) fn layout(
                             palette,
                             false,
                         );
+                        let raw = typography.scale_job(raw);
                         append_fragment(&mut job, &raw, 0..raw.text.len());
                     }
                     (range, PartKind::Source { markdown: None })
@@ -462,7 +469,7 @@ pub(super) fn layout(
                     &label(language, &region.label),
                     0.,
                     TextFormat {
-                        font_id: FontId::monospace(metrics::BODY_SIZE),
+                        font_id: FontId::monospace(typography.font_size()),
                         color: color(palette.folded_text),
                         background: egui::Color32::TRANSPARENT,
                         ..Default::default()
@@ -485,7 +492,7 @@ pub(super) fn layout(
     }
     let galley = painter.layout_job(job);
     if live.is_some() {
-        map.height = (galley.size().y + vertical_padding).max(metrics::EDITOR_LINE_HEIGHT);
+        map.height = (galley.size().y + vertical_padding).max(typography.line_height());
     }
     VisualLine::folded(galley, map)
 }
@@ -688,9 +695,10 @@ pub(super) fn restored_y(
         return None;
     }
     let row = visual(active, anchor.physical).min(row_count(active).saturating_sub(1));
-    let top = geometry.map_or(row as f32 * metrics::EDITOR_LINE_HEIGHT, |g| {
-        g.lock().unwrap().top(row)
-    });
+    let top = geometry.map_or(
+        row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
+        |g| g.lock().unwrap().top(row),
+    );
     Some((top + anchor.within + f32::from(super::viewport::CONTENT_TOP)).max(0.))
 }
 
@@ -716,9 +724,13 @@ pub(super) fn remember_scroll(
         let row = g.row_at(y.max(0.));
         (row, y - g.top(row))
     } else {
-        let row = (y.max(0.) / metrics::EDITOR_LINE_HEIGHT).floor() as usize;
+        let row = (y.max(0.) / super::typography::Typography::from_context(ui.ctx()).line_height())
+            .floor() as usize;
         let row = row.min(row_count(active).saturating_sub(1));
-        (row, y - row as f32 * metrics::EDITOR_LINE_HEIGHT)
+        (
+            row,
+            y - row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
+        )
     };
     let anchor = ScrollAnchor {
         owner,

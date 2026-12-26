@@ -382,7 +382,7 @@ pub(in crate::ui) fn take_prepaint_input(
 }
 
 fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bool {
-    if vertical::Motion::from_event(event, 0.).is_some() {
+    if vertical::Motion::from_event(event, 0., metrics::EDITOR_LINE_HEIGHT).is_some() {
         return false;
     }
     match event {
@@ -426,6 +426,7 @@ pub(in crate::ui) fn takes_escape(ctx: &Context, model: &EditorModel) -> bool {
 /// раскладку или текст. События остаются в своём исходном порядке.
 pub(super) struct Surface<'a> {
     active: &'a EditorDocument,
+    typography: super::typography::Typography,
     state: Interaction,
     old_caret: usize,
     skip_reveal: bool,
@@ -792,6 +793,7 @@ impl<'a> Surface<'a> {
         state.frame = ui.ctx().cumulative_frame_nr();
         Some(Self {
             active,
+            typography: super::typography::Typography::from_context(ui.ctx()),
             state,
             old_caret,
             skip_reveal,
@@ -907,14 +909,15 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn reveal_offset(&self, x: f32, visual_row: usize, old: Vec2) -> Vec2 {
-        let y = f32::from(CONTENT_TOP) + visual_row as f32 * metrics::EDITOR_LINE_HEIGHT;
+        let y = f32::from(CONTENT_TOP) + visual_row as f32 * self.typography.line_height();
         vec2(
             ensure_visible(x, old.x, self.viewport_rect.width(), 8.),
             ensure_visible(
                 y,
                 old.y,
                 self.viewport_rect.height(),
-                metrics::EDITOR_LINE_HEIGHT + caret_bottom_clearance(self.viewport_rect.height()),
+                self.typography.line_height()
+                    + caret_bottom_clearance(self.viewport_rect.height(), self.typography),
             ),
         )
     }
@@ -935,11 +938,11 @@ impl<'a> Surface<'a> {
                 } else {
                     super::folding::row_count(self.active)
                 }) as f32
-                    * metrics::EDITOR_LINE_HEIGHT
+                    * self.typography.line_height()
             },
             |g| g.lock().unwrap().total(),
         );
-        max_scroll_y(rows_height, self.viewport_rect.height())
+        max_scroll_y(rows_height, self.viewport_rect.height(), self.typography)
     }
     pub(super) fn reveal_line_offset(
         &self,
@@ -954,7 +957,7 @@ impl<'a> Surface<'a> {
                 let mut g = geometry.lock().unwrap();
                 g.set(index, visual.height());
                 let local = visual.local_rect(self.state.caret);
-                let height = local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height());
+                let height = local.map_or(self.typography.line_height(), |r| r.height());
                 (
                     g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
                         - height * 0.5,
@@ -962,8 +965,8 @@ impl<'a> Surface<'a> {
                 )
             } else {
                 (
-                    f32::from(CONTENT_TOP) + index as f32 * metrics::EDITOR_LINE_HEIGHT,
-                    metrics::EDITOR_LINE_HEIGHT,
+                    f32::from(CONTENT_TOP) + index as f32 * self.typography.line_height(),
+                    self.typography.line_height(),
                 )
             };
             return vec2(
@@ -990,8 +993,8 @@ impl<'a> Surface<'a> {
                     y,
                     old.y,
                     self.viewport_rect.height(),
-                    local.map_or(metrics::EDITOR_LINE_HEIGHT, |r| r.height())
-                        + caret_bottom_clearance(self.viewport_rect.height()),
+                    local.map_or(self.typography.line_height(), |r| r.height())
+                        + caret_bottom_clearance(self.viewport_rect.height(), self.typography),
                 ),
             )
         } else {
@@ -1487,7 +1490,7 @@ impl<'a> Surface<'a> {
             let (y, height) = if visual.is_markdown() {
                 (origin.y + local.top(), local.height().max(13.))
             } else {
-                (row.top(), metrics::EDITOR_LINE_HEIGHT)
+                (row.top(), self.typography.line_height())
             };
             (
                 Rect::from_min_size(
@@ -1878,7 +1881,11 @@ impl<'a> Surface<'a> {
                         Event::Cut if self.state.preedit_active => None,
                         _ => {
                             let command =
-                                if let Some(motion) = vertical::Motion::from_event(event, height) {
+                                if let Some(motion) = vertical::Motion::from_event(
+                                    event,
+                                    height,
+                                    self.typography.line_height(),
+                                ) {
                                     let exact = plan.as_ref().filter(|plan| plan.motion == motion);
                                     self.state.vertical_goal = exact.map(|plan| plan.goal);
                                     Some(exact.map_or_else(

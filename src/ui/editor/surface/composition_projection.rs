@@ -223,7 +223,9 @@ impl Projection {
             })
         });
         Some(ProjectedLine {
-            galley: painter.layout_job(job),
+            galley: painter.layout_job(
+                super::super::typography::Typography::from_context(painter.ctx()).scale_job(job),
+            ),
             prefix,
             suffix,
             prefix_columns,
@@ -345,7 +347,10 @@ impl ProjectedLine {
         let column = self.caret?;
         let rect = Rect::from_min_size(
             pos2(origin.x + self.x(column), row.top()),
-            vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+            vec2(
+                metrics::EDITOR_CARET_WIDTH,
+                super::super::typography::Typography::from_context(ui.ctx()).line_height(),
+            ),
         );
         if self.caret_visible {
             caret::paint_virtual(

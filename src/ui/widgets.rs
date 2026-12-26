@@ -116,6 +116,10 @@ pub(super) fn apply_appearance(
         super::logs::selection::clear(context);
         super::continuous_text::clear_galley(context);
     }
+    if appearance.editor_scale != previous.editor_scale {
+        super::editor::typography::Typography::apply(context, appearance.editor_scale);
+        super::editor::clear_font_layout(context);
+    }
     let scale = f32::from(appearance.scale.percent()) / 100.;
     if context.zoom_factor() != scale {
         context.set_zoom_factor(scale);

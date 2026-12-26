@@ -156,6 +156,7 @@ keys! {
     SettingsInterfaceFont => "settings.appearance.font.interface",
     SettingsMonoFont => "settings.appearance.font.monospace",
     SettingsScale => "settings.appearance.scale",
+    SettingsEditorScale => "settings.appearance.editor_scale",
     SettingsNoResults => "settings.search.no_results",
     SettingsOnlyTheme => "settings.appearance.theme.only",
     SettingsOnlyLanguage => "settings.appearance.language.only",

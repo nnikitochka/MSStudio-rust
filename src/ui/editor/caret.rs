@@ -98,7 +98,12 @@ pub(super) fn paint_virtual(
         blink
     });
 
-    let bar = bar_rect(rect.min, left, ui.pixels_per_point());
+    let bar = bar_rect(
+        rect.min,
+        left,
+        ui.pixels_per_point(),
+        super::typography::Typography::from_context(ui.ctx()),
+    );
     let painter = ui.painter_at(clip);
     if painter.clip_rect().intersects(bar) {
         let (visible, delay) = blink.phase(now);
@@ -110,7 +115,12 @@ pub(super) fn paint_virtual(
     }
 }
 
-fn bar_rect(anchor: Pos2, left_margin: f32, pixels_per_point: f32) -> Rect {
+fn bar_rect(
+    anchor: Pos2,
+    left_margin: f32,
+    pixels_per_point: f32,
+    typography: super::typography::Typography,
+) -> Rect {
     let width = metrics::EDITOR_CARET_WIDTH;
     // IDEA-148843: закрываем один физический пиксель слева от границы
     // глифа, кроме начала строки.
@@ -119,10 +129,10 @@ fn bar_rect(anchor: Pos2, left_margin: f32, pixels_per_point: f32) -> Rect {
     } else {
         0.
     };
-    let inset = (metrics::EDITOR_LINE_HEIGHT - metrics::EDITOR_CARET_HEIGHT) * 0.5;
+    let inset = (typography.line_height() - typography.caret_height()) * 0.5;
     Rect::from_min_size(
         pos2(anchor.x - leading, anchor.y + inset),
-        vec2(width, metrics::EDITOR_CARET_HEIGHT),
+        vec2(width, typography.caret_height()),
     )
 }
 
@@ -178,8 +188,18 @@ mod tests {
 
     #[test]
     fn islands_caret_uses_font_height_and_physical_horizontal_shift() {
-        let start = bar_rect(pos2(40., 100.), 40., 1.25);
-        let in_line = bar_rect(pos2(50., 100.), 40., 1.25);
+        let start = bar_rect(
+            pos2(40., 100.),
+            40.,
+            1.25,
+            super::super::typography::Typography::from_context(&eframe::egui::Context::default()),
+        );
+        let in_line = bar_rect(
+            pos2(50., 100.),
+            40.,
+            1.25,
+            super::super::typography::Typography::from_context(&eframe::egui::Context::default()),
+        );
         assert_eq!(start.min, pos2(40., 102.));
         assert_eq!(in_line.min, pos2(49.2, 102.));
         assert_eq!(in_line.max, pos2(51.2, 120.));

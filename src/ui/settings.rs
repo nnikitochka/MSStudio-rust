@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Align, Align2, ComboBox, Frame, Id, Layout, Modal, ScrollArea, Sense, Stroke, TextEdit,
     Ui, UiBuilder, pos2, vec2,
 };
-use msstudio::appearance::{InterfaceFont, InterfaceScale, MonoFont};
+use msstudio::appearance::{AppearanceScale, InterfaceFont, MonoFont};
 
 fn interface_key(font: InterfaceFont) -> Key {
     match font {
@@ -233,7 +233,7 @@ impl Studio {
                                     .width(150.)
                                     .selected_text(format!("{}%", model.draft.scale.percent()))
                                     .show_ui(ui, |ui| {
-                                        for scale in InterfaceScale::ALL {
+                                        for scale in AppearanceScale::ALL {
                                             if ui
                                                 .selectable_label(
                                                     model.draft.scale == scale,
@@ -242,6 +242,27 @@ impl Studio {
                                                 .clicked()
                                             {
                                                 actions.push(SettingsAction::Scale(scale));
+                                            }
+                                        }
+                                    });
+                            });
+                            field(ui, t.text(Key::SettingsEditorScale), |ui| {
+                                ComboBox::from_id_salt("editor-scale")
+                                    .width(150.)
+                                    .selected_text(format!(
+                                        "{}%",
+                                        model.draft.editor_scale.percent()
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for scale in AppearanceScale::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    model.draft.editor_scale == scale,
+                                                    format!("{}%", scale.percent()),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(SettingsAction::EditorScale(scale));
                                             }
                                         }
                                     });

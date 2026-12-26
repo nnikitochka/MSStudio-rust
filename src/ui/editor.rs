@@ -39,6 +39,7 @@ pub(super) mod surface;
 mod syntax;
 #[cfg(test)]
 mod test_fixture;
+pub(super) mod typography;
 mod viewport;
 use viewport::{Viewport, VisualLine};
 
@@ -514,6 +515,7 @@ impl Studio {
             (rect, find::EditorFind::default())
         };
         let mut viewport = Viewport::new(ui, rect, active.document.line_count(), &palette.editor);
+        let typography = viewport.typography;
         let mut editor_surface = surface::Surface::new(
             ui,
             active,
@@ -715,7 +717,11 @@ impl Studio {
                         - viewport.gutter.content().height() * 0.4)
                         .clamp(
                             0.,
-                            viewport::max_scroll_y(g.total(), viewport.gutter.content().height()),
+                            viewport::max_scroll_y(
+                                g.total(),
+                                viewport.gutter.content().height(),
+                                typography,
+                            ),
                         ),
                 )
             } else {
@@ -815,7 +821,7 @@ impl Studio {
                         let (row, response) = viewport::document_row(
                             content,
                             visual.width(cell_width),
-                            metrics::EDITOR_LINE_HEIGHT,
+                            typography.line_height(),
                             sense,
                         );
                         if index + 1 == projection.row_count() {
@@ -866,7 +872,7 @@ impl Studio {
                         let (row, response) = viewport::document_row(
                             content,
                             visual.width(),
-                            metrics::EDITOR_LINE_HEIGHT,
+                            typography.line_height(),
                             sense,
                         );
                         if index + 1 == projection.row_count() {
@@ -1203,12 +1209,12 @@ impl Studio {
                 + vec2(
                     x - offset.x,
                     f32::from(viewport::CONTENT_TOP)
-                        + projection.caret_row() as f32 * metrics::EDITOR_LINE_HEIGHT
+                        + projection.caret_row() as f32 * typography.line_height()
                         - offset.y,
                 );
             surface.set_projection_cursor_if_missing(Rect::from_min_size(
                 at,
-                vec2(metrics::EDITOR_CARET_WIDTH, metrics::EDITOR_LINE_HEIGHT),
+                vec2(metrics::EDITOR_CARET_WIDTH, typography.line_height()),
             ));
         }
         if projection.is_none() && enabled {

@@ -238,6 +238,9 @@ fn search_reveal_paints_eof_inside_bounds_on_its_first_frame() {
             let max_offset = crate::ui::editor::viewport::max_scroll_y(
                 (middle + 2) as f32 * line_height,
                 viewport_height,
+                crate::ui::editor::typography::Typography::from_context(
+                    &eframe::egui::Context::default(),
+                ),
             );
             let expected =
                 ((middle + 1) as f32 * line_height - viewport_height * 0.4).clamp(0., max_offset);
