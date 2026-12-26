@@ -175,13 +175,20 @@ mod tests {
         presentation::{EditorBatch, EditorInput, Effect},
         workspace::LoadedDocument,
     };
-    use msstudio::projects::ProjectError;
     use std::{path::Path, time::Instant};
 
     #[test]
     fn current_file_row_targets_exact_error_and_rejects_reloaded_generation() {
-        let mut state = fixture_with_problem();
+        let mut state = Presentation::default();
         let file = FileId::ServerProperties;
+        let source = "name=valid\nключ=\\uXYZQ\n";
+        // Чистый диск можно перечитать; конфликт восстановления
+        // намеренно запрещает замену поколения и не подходит для теста.
+        assert!(state.workspace.insert_loaded(
+            file,
+            LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.properties"))
+        ));
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
         let old = state.workspace.document(file).unwrap();
         let model = state.model();
         assert!(model.terminal.is_none());
@@ -213,7 +220,7 @@ mod tests {
             file,
             LoadedDocument::new(
                 "name=valid\nключ=\\uXYZQ\n".to_owned(),
-                Err(ProjectError::RecoveryConflict),
+                Ok(None),
                 Path::new("probe.properties"),
             )
         ));

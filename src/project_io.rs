@@ -4615,7 +4615,7 @@ mod tests {
             let record = fixture.state.next_save(now, true).0.unwrap();
             fixture.save(record).unwrap();
             let model = fixture.state.model();
-            assert!(model.status.syntax.unwrap().errors > 0, "{name}");
+            assert!(model.editor.syntax().unwrap().errors > 0, "{name}");
             let doc = model.editor.document.unwrap();
             assert!(
                 doc.document.analysis().is_some(),
@@ -4653,7 +4653,7 @@ mod tests {
                 "{name}: exact empty index replaces old markers"
             );
             assert_eq!(
-                fixture.state.model().status.syntax.unwrap().errors,
+                fixture.state.model().editor.syntax().unwrap().errors,
                 0,
                 "{name}"
             );
