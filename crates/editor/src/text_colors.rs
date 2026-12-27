@@ -442,6 +442,14 @@ pub fn parse(source: &str, policy: FormatPolicy) -> StyledText<'_> {
     parse_impl(source, policy, None)
 }
 
+/// Граница синтаксического тега с учётом кавычек, без разбора его действия.
+pub fn minimessage_tag_len(source: &str) -> Option<usize> {
+    source
+        .starts_with('<')
+        .then(|| mini_message::tag_end(source))
+        .flatten()
+}
+
 /// The same parser, optionally recording only the actual removed/replaced
 /// spans. Normal parser consumers have no allocation for offset mapping.
 pub fn parse_with_map(source: &str, policy: FormatPolicy) -> (StyledText<'_>, ByteProjection) {

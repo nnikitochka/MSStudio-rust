@@ -2,6 +2,8 @@
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
 mod build_live;
+mod colors;
+pub use colors::ColorsModel;
 mod completion;
 pub use completion::{
     CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
@@ -103,10 +105,11 @@ pub enum PanelId {
     Problems,
     Server,
     Configuration,
+    Colors,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
@@ -115,10 +118,14 @@ impl PanelId {
         Self::Problems,
         Self::Server,
         Self::Configuration,
+        Self::Colors,
     ];
 
     pub const fn is_bottom(self) -> bool {
-        matches!(self, Self::Terminal | Self::Problems | Self::Server)
+        matches!(
+            self,
+            Self::Terminal | Self::Problems | Self::Server | Self::Colors
+        )
     }
 
     const fn index(self) -> usize {
@@ -131,6 +138,7 @@ impl PanelId {
             Self::Problems => 5,
             Self::Server => 6,
             Self::Configuration => 7,
+            Self::Colors => 8,
         }
     }
 }
@@ -153,6 +161,7 @@ pub struct PanelSizes {
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
     pub server_ratio: u16,
+    pub colors_ratio: u16,
 }
 
 impl Default for PanelSizes {
@@ -166,6 +175,7 @@ impl Default for PanelSizes {
             terminal_ratio: 3300,
             problems_ratio: 3300,
             server_ratio: 3300,
+            colors_ratio: crate::domain::session::default_colors_panel().ratio,
         }
     }
 }
@@ -181,6 +191,7 @@ impl PanelSizes {
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
             PanelId::Server => (&mut self.server_ratio, 10_000),
+            PanelId::Colors => (&mut self.colors_ratio, 10_000),
         };
         let target = value.min(limit);
         if *size == target {
@@ -438,6 +449,8 @@ pub struct Presentation {
     localization: Localization,
     pending_import: Option<PendingImport>,
     tree_path_picker: Option<projects::TreePathPicker>,
+    colors: Option<Box<crate::color_workbench::Workbench>>,
+    color_presets: crate::domain::session::ColorPresets,
 }
 
 struct PendingImport {
@@ -480,27 +493,37 @@ impl Presentation {
         self.workspace.waits_for_preview_analysis(id)
     }
 
-    /// Настройки относятся к выбранной сборке. Предпросмотр же относится
-    /// к корню фактически открытого файла, даже если пользователь переключил сборку.
-    pub fn color_preview_version(&self, for_settings: bool) -> Option<String> {
-        let root = if for_settings {
-            let id = self.workspace.active_root()?;
-            let project = self.projects.active_project()?;
-            project.roots().iter().find(|r| r.id() == id)?
-        } else {
-            self.registered_file(self.workspace.active_file()?)?.1
-        };
-        if self.workspace.root_binding(root.id()) != Some(&root.binding())
-            || self
-                .workspace
-                .root_health(root.id())
-                .is_none_or(|health| health.unavailable())
+    /// Предпросмотр всегда относится к сборке открытого файла,
+    /// даже если в дереве выбрана другая сборка.
+    pub fn editor_minecraft_version(&self) -> Option<&str> {
+        self.minecraft_font_version(self.registered_file(self.workspace.active_file()?)?.1)
+    }
+
+    /// Загрузки из настроек относятся к выбранной сборке, а не к открытой вкладке.
+    pub fn settings_minecraft_version(&self) -> Option<&str> {
+        let id = self.workspace.active_root()?;
+        let project = self.projects.active_project()?;
+        let root = project.roots().iter().find(|r| r.id() == id)?;
+        if !root.matches_binding(self.workspace.root_binding(id)?) {
+            return None;
+        }
+        self.minecraft_font_version(root)
+    }
+
+    fn minecraft_font_version<'a>(
+        &self,
+        root: &'a crate::domain::projects::ServerRoot,
+    ) -> Option<&'a str> {
+        if self
+            .workspace
+            .root_health(root.id())
+            .is_none_or(|health| health.unavailable())
         {
             return None;
         }
         match root.core()? {
             crate::domain::projects::CoreDetection::Detected { core } => {
-                core.minecraft_version.clone()
+                core.minecraft_version.as_deref()
             }
             _ => None,
         }
@@ -515,7 +538,9 @@ impl Presentation {
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
             configuration: configuration::ConfigurationState::default(),
-            visible: [true, true, false, false, false, false, false, false],
+            visible: [true, true, false, false, false, false, false, false, false],
+            colors: None,
+            color_presets: Default::default(),
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -840,8 +865,13 @@ third: value
                     }
                 }
             }
-            PanelId::Terminal | PanelId::Problems | PanelId::Server => {
-                for other in [PanelId::Terminal, PanelId::Problems, PanelId::Server] {
+            PanelId::Terminal | PanelId::Problems | PanelId::Server | PanelId::Colors => {
+                for other in [
+                    PanelId::Terminal,
+                    PanelId::Problems,
+                    PanelId::Server,
+                    PanelId::Colors,
+                ] {
                     if panel != other {
                         changed |= self.hide_panel(other);
                     }
@@ -849,6 +879,9 @@ third: value
             }
         }
         self.visible[panel.index()] = true;
+        if panel == PanelId::Colors {
+            self.refresh_colors();
+        }
         self.focus_panel(panel) || changed
     }
 
@@ -859,6 +892,9 @@ third: value
         self.visible[panel.index()] = false;
         if panel == PanelId::Configuration {
             self.dismiss_configuration_context();
+        }
+        if panel == PanelId::Colors {
+            self.refresh_colors();
         }
         if panel == PanelId::Notifications {
             self.notifications.mark_all_read();
@@ -880,11 +916,13 @@ third: value
             }
             self.visible = [false; PanelId::ALL.len()];
             self.dismiss_configuration_context();
+            self.refresh_colors();
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
         } else if let Some((restore, maximized)) = self.restore_panels.take() {
             self.visible = restore;
+            self.refresh_colors();
             self.maximized_panel = maximized;
             true
         } else {

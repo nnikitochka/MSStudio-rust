@@ -57,6 +57,45 @@ pub(super) fn resource_limit(name: &str) -> Option<u64> {
     }
 }
 
+pub(super) fn probe_cache_version(file: impl Read + Seek, version: &str) -> Result<(), FontError> {
+    let mut archive =
+        ZipIterable::try_new(file, Config::default()).map_err(|_| FontError::Format)?;
+    if archive.len() > MAX_FONT_ENTRIES + 1 {
+        return Err(FontError::Limit);
+    }
+    let entries = archive.files().map_err(|_| FontError::Format)?;
+    let mut found = false;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|_| FontError::Format)?;
+        if entry.name_raw() != VERSION_MARKER.as_bytes() {
+            continue;
+        }
+        let size = version.len() as u64;
+        if found || !entry.is_file() || entry.size() != size || entry.compressed_size() > 64 {
+            return Err(FontError::Integrity);
+        }
+        let mut bytes = Vec::new();
+        entry
+            .with_reader(
+                entries.reader_mut(),
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .map_err(|_| FontError::Format)?
+            .take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| FontError::Format)?;
+        if bytes != version.as_bytes() {
+            return Err(FontError::Integrity);
+        }
+        found = true;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(FontError::Integrity)
+    }
+}
+
 pub(super) fn read_archive(
     file: impl Read + Seek,
     cache: bool,

@@ -132,6 +132,13 @@ impl Presentation {
                     .restore_panels
                     .is_some_and(|(visible, _)| visible[PanelId::Server.index()]),
             },
+            colors: crate::domain::session::BottomPanelState {
+                visible: self.panel_visible(PanelId::Colors),
+                ratio: self.sizes.colors_ratio,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Colors.index()]),
+            },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.and_then(to_saved_panel),
             focus: match self.focus {
@@ -154,13 +161,17 @@ impl Presentation {
         }
         self.visible = [
             state.visible[0] && !state.plugins.visible,
-            state.visible[1] && !state.problems.visible && !state.server.visible,
+            state.visible[1]
+                && !state.problems.visible
+                && !state.server.visible
+                && !state.colors.visible,
             state.logs.visible && !state.configuration.visible,
             state.plugins.visible,
             false,
-            state.problems.visible && !state.server.visible,
-            state.server.visible,
+            state.problems.visible && !state.server.visible && !state.colors.visible,
+            state.server.visible && !state.colors.visible,
             state.configuration.visible,
+            state.colors.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -171,6 +182,8 @@ impl Presentation {
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
         self.sizes.resize(PanelId::Problems, state.problems.ratio);
         self.sizes.resize(PanelId::Server, state.server.ratio);
+        self.sizes.resize(PanelId::Colors, state.colors.ratio);
+        self.refresh_colors();
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.sizes
             .resize(PanelId::Configuration, state.configuration.width);
@@ -190,13 +203,19 @@ impl Presentation {
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
             let visible = [
                 visible[0] && !state.plugins.restore_visible,
-                visible[1] && !state.problems.restore_visible && !state.server.restore_visible,
+                visible[1]
+                    && !state.problems.restore_visible
+                    && !state.server.restore_visible
+                    && !state.colors.restore_visible,
                 state.logs.restore_visible && !state.configuration.restore_visible,
                 state.plugins.restore_visible,
                 false,
-                state.problems.restore_visible && !state.server.restore_visible,
-                state.server.restore_visible,
+                state.problems.restore_visible
+                    && !state.server.restore_visible
+                    && !state.colors.restore_visible,
+                state.server.restore_visible && !state.colors.restore_visible,
                 state.configuration.restore_visible,
+                state.colors.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -227,7 +246,9 @@ impl Presentation {
             .iter()
             .map(project_snapshot_cost)
             .sum();
-        while cost > HISTORY_BUDGET && self.session.projects.len() > 1 {
+        while cost + self.color_presets.stored_cost() > HISTORY_BUDGET
+            && self.session.projects.len() > 1
+        {
             cost = cost.saturating_sub(project_snapshot_cost(&self.session.projects.remove(0)));
         }
     }
@@ -268,6 +289,8 @@ impl Presentation {
         self.settings.disabled_extensions = state.disabled_extensions;
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
+        self.color_presets = state.color_presets;
+        self.colors = None;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
         self.apply_panel_session(&state.panels);
@@ -301,6 +324,7 @@ impl Presentation {
             color_preview: self.settings.color_preview.clone(),
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
+            color_presets: self.color_presets.clone(),
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),
@@ -349,6 +373,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Plugins => SessionPanel::Plugins,
         PanelId::Problems => SessionPanel::Problems,
         PanelId::Server => SessionPanel::Server,
+        PanelId::Colors => SessionPanel::Colors,
         PanelId::Notifications => return None,
     })
 }
@@ -361,6 +386,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Problems => Some(PanelId::Problems),
         SessionPanel::Server => Some(PanelId::Server),
+        SessionPanel::Colors => Some(PanelId::Colors),
         SessionPanel::Details => None,
     }
 }

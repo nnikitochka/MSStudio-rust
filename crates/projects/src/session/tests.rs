@@ -57,6 +57,7 @@ fn example(project: &Project) -> SessionState {
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
+        color_presets: Default::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
             project_id: project.id(),
@@ -107,6 +108,7 @@ fn example(project: &Project) -> SessionState {
             plugins: Default::default(),
             problems: Default::default(),
             server: Default::default(),
+            colors: default_colors_panel(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),

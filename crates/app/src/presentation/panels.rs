@@ -33,6 +33,7 @@ pub enum Icon {
     Plugin,
     Terminal,
     Server,
+    Colors,
     Problems,
     Panel,
     X,
@@ -153,6 +154,7 @@ pub struct RailsModel {
     pub terminal: Control,
     pub problems: Control,
     pub server: Control,
+    pub colors: Control,
 }
 
 pub struct MenuItem {
@@ -161,7 +163,7 @@ pub struct MenuItem {
 }
 
 pub struct MenuModel {
-    pub items: [MenuItem; 8],
+    pub items: [MenuItem; 9],
 }
 
 #[derive(Clone, Copy)]
@@ -670,6 +672,7 @@ pub struct WorkbenchModel {
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
     pub server: Option<TerminalModel>,
+    pub colors: Option<super::ColorsModel>,
     pub problems: Option<super::ProblemsModel>,
     pub status: StatusModel,
     pub focus: FocusTarget,
@@ -862,6 +865,7 @@ impl WorkbenchModel {
                     state,
                 ),
                 server: Control::panel(Key::ServerTitle, Icon::Server, PanelId::Server, state),
+                colors: Control::panel(Key::ColorWorkbench, Icon::Colors, PanelId::Colors, state),
                 problems: Control::panel(
                     Key::ProblemsTitle,
                     Icon::Problems,
@@ -1048,6 +1052,7 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),
+            colors: state.colors_model(),
             server: state
                 .panel_visible(PanelId::Server)
                 .then_some(TerminalModel {
@@ -1196,6 +1201,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
             },
             MenuItem {
                 control: Control::new(
+                    Key::ColorWorkbench,
+                    Icon::Colors,
+                    Action::ActivatePanel(PanelId::Colors),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
                     Key::ServerTitle,
                     Icon::Server,
                     Action::ActivatePanel(PanelId::Server),
@@ -1276,6 +1289,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Problems, Key::ProblemsTitle),
             (PanelId::Server, Key::ServerTitle),
             (PanelId::Configuration, Key::ConfigurationTitle),
+            (PanelId::Colors, Key::ColorWorkbench),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

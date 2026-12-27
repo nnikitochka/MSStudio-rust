@@ -15,13 +15,13 @@ msstudio-codecs.workspace = true
 sha2.workspace = true
 unicode-segmentation.workspace = true
 unicode-general-category.workspace = true
+serde_json.workspace = true
 
 [features]
 test-support = ["dep:flate2"]
 
 [dev-dependencies]
 flate2.workspace = true
-serde_json.workspace = true
 zip.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

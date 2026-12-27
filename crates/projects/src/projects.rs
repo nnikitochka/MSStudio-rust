@@ -202,6 +202,10 @@ impl ServerRoot {
             revision: self.revision,
         }
     }
+    pub fn matches_binding(&self, binding: &RootBinding) -> bool {
+        self.id == binding.id && self.revision == binding.revision && self.path == binding.path
+    }
+
     pub fn id(&self) -> ServerRootId {
         self.id
     }
