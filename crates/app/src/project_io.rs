@@ -1417,6 +1417,7 @@ pub mod fixtures {
     use std::{
         fs,
         path::PathBuf,
+        sync::atomic::AtomicU64,
         time::{SystemTime, UNIX_EPOCH},
     };
     pub(super) fn execute_fixture(
@@ -1432,13 +1433,15 @@ pub mod fixtures {
     pub(super) struct Sandbox(pub(super) PathBuf);
     impl Sandbox {
         pub fn new() -> Self {
+            static NEXT_SANDBOX: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "msstudio-project-ui-{}-{}",
+                "msstudio-project-ui-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_SANDBOX.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
