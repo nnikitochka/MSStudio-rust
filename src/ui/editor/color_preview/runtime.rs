@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
-    Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, PreviewMode, Row, Styled, Value,
-    accepts_batch, clear, publish, release_unseen, set_config, take_request,
+    Batch, BitmapView, CUSTOM_FONT, FrameConfig, PreviewMode, Row, Styled, Value, accepts_batch,
+    clear, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -248,6 +248,23 @@ impl Runtime {
             })
     }
 
+    fn resource_status(&self) -> Status {
+        let current = |job: &ResourceJob| self.target_version.as_ref() == Some(&job.version);
+        if self.download_resource.as_ref().is_some_and(current) {
+            Status::Loading
+        } else if let Some(bundle) = &self.bundle {
+            if bundle.partial {
+                Status::Partial
+            } else {
+                Status::Ready
+            }
+        } else if self.resource.as_ref().is_some_and(current) {
+            Status::Loading
+        } else {
+            self.status
+        }
+    }
+
     pub(in crate::ui) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
         if self.progress.take_cancel() {
             if self.queued_download.take().is_some() {
@@ -332,8 +349,10 @@ impl Runtime {
                             Status::Ready
                         };
                         if needs_bundle {
-                            self.bundle = Some(Arc::new(bundle));
-                            self.new_generation(ctx);
+                            if self.bundle.as_ref().is_none_or(|current| current.partial) {
+                                self.bundle = Some(Arc::new(bundle));
+                                self.new_generation(ctx);
+                            }
                         } else {
                             self.checked = false;
                         }
@@ -364,14 +383,7 @@ impl Runtime {
                 self.status = Status::Failed;
             }
         }
-        if self
-            .resource
-            .iter()
-            .chain(self.download_resource.iter())
-            .any(|job| self.target_version.as_ref() == Some(&job.version))
-        {
-            self.status = Status::Loading;
-        }
+        self.status = self.resource_status();
         if settings_open {
             if state.set_color_preview_resource(self.target_version.clone(), self.status) {
                 ctx.request_repaint();
@@ -549,7 +561,7 @@ impl Runtime {
                 .ok()
             });
             if let Some(glyphs) = glyphs {
-                let mut remaining = MAX_BITMAP_BYTES;
+                let mut remaining = work.bitmap_budget;
                 for value in rows.iter_mut().flat_map(|(_, r)| r.values.iter_mut()) {
                     if remaining == 0 {
                         break;
@@ -672,6 +684,76 @@ mod tests {
         // Проверка уже завершилась отсутствием архива. Ручная сеть не
         // удерживает текст, пока могла бы работать штатная раскладка.
         assert!(!runtime.awaiting_local_bundle(true));
+    }
+
+    #[test]
+    fn ready_bundle_status_survives_late_local_check() {
+        let (_tx, rx) = mpsc::channel();
+        let mut runtime = Runtime {
+            target_version: Some("26.2".into()),
+            bundle: Some(Arc::new(FontBundle {
+                version: "26.2".into(),
+                partial: false,
+                providers: Vec::new(),
+            })),
+            status: Status::Loading,
+            resource: Some(ResourceJob {
+                version: "26.2".into(),
+                cancel: Arc::default(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(runtime.resource_status(), Status::Ready);
+        runtime.resource = None;
+        assert_eq!(runtime.resource_status(), Status::Ready);
+    }
+
+    #[test]
+    fn same_tall_viewport_does_not_request_rows_outside_the_budget() {
+        use crate::ui::editor::test_fixture;
+        let cap = super::super::MAX_ROWS;
+        let source = (0..cap + 3)
+            .map(|row| format!("name{row}: '&aValue'\n"))
+            .collect::<String>();
+        let (_, document) = test_fixture::editor(&source, "tall.yml", true);
+        let ctx = Context::default();
+        set_config(
+            &ctx,
+            FrameConfig {
+                generation: 1,
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        super::super::begin(&ctx, &document, false);
+        let verify = |first| super::super::prepare_visible(&ctx, &document, first..cap + 3);
+        assert!(!verify(0));
+        let batch = take_request(&ctx).unwrap();
+        assert_eq!(batch.rows.len(), cap);
+        let rows = batch
+            .rows
+            .iter()
+            .map(|&line| {
+                (
+                    line,
+                    Row {
+                        raw: String::new(),
+                        values: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        publish(&ctx, &batch, rows);
+        assert!(verify(0));
+        assert!(take_request(&ctx).is_none());
+        // В следующий кадр обычная прокрутка добавляет лишь новую строку.
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert!(verify(1));
+        let batch = take_request(&ctx).unwrap();
+        assert_eq!(batch.rows.into_iter().collect::<Vec<_>>(), vec![cap]);
+        assert_eq!(batch.visible.len(), cap);
     }
 
     #[test]
@@ -1160,6 +1242,7 @@ mod tests {
                     if typing {
                         assert!(update.is_none(), "ввод в невидимый редактор");
                     }
+                    release_unseen(&ctx);
                 },
             );
             let shown: String = output
@@ -1168,7 +1251,6 @@ mod tests {
                 .map(|shape| text(&shape.shape))
                 .collect();
             output.drop_without_applying_deltas();
-            release_unseen(&ctx);
             (shown, take_request(&ctx))
         };
 
@@ -1192,7 +1274,10 @@ mod tests {
         assert_eq!(partial, "");
         assert_eq!(pending.unwrap().rows, work_a.rows);
         let (warm_a, pending) = frame(&a, Some((&work_a, false)), None);
-        assert!(warm_a.contains("Alpha") && !warm_a.contains("&aAlpha"));
+        assert!(
+            warm_a.contains("Alpha") && !warm_a.contains("&aAlpha"),
+            "{warm_a:?}"
+        );
         assert!(pending.is_none());
 
         let (cold_b, work_b) = frame(&b, None, None);

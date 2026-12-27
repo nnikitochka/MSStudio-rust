@@ -987,18 +987,6 @@ impl Studio {
         let mut stripe_layer = None;
         let mut opening = false;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
-            if projection.is_none()
-                && !color_preview::prepare_initial(
-                    content.ctx(),
-                    active,
-                    rows.clone().map(|visual| folding::physical(active, visual)),
-                )
-            {
-                // Viewport уже зарезервировал полный размер файла. Не рисуем
-                // исходник и не регистрируем ввод или hit-цели невидимых строк.
-                opening = true;
-                return;
-            }
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
             {
@@ -1124,9 +1112,8 @@ impl Studio {
                 return;
             }
             let original_clip = content.clip_rect();
-            let mut sticky_layout = sticky::Layout::default();
-            if geometry.is_none() && active.editor_buffer.is_some() {
-                sticky_layout = sticky::Layout::at_rows(
+            let sticky_layout = if geometry.is_none() && active.editor_buffer.is_some() {
+                sticky::Layout::at_rows(
                     active,
                     content,
                     rect,
@@ -1134,12 +1121,24 @@ impl Studio {
                     &rows,
                     typography.line_height(),
                     count,
-                );
-                if let Some(covered) = sticky_layout.covered() {
-                    content.set_clip_rect(sticky_layout.clip(original_clip));
-                    if let Some(surface) = &mut editor_surface {
-                        surface.sticky_occlusion(covered);
-                    }
+                )
+            } else {
+                sticky::Layout::default()
+            };
+            let visible = sticky_layout
+                .visible_rows()
+                .chain(rows.clone())
+                .map(|visual| folding::physical(active, visual));
+            if !color_preview::prepare_visible(content.ctx(), active, visible) {
+                // Полный размер уже зарезервирован. Не рисуем исходник и
+                // не регистрируем ввод или hit-цели невидимых строк.
+                opening = true;
+                return;
+            }
+            if let Some(covered) = sticky_layout.covered() {
+                content.set_clip_rect(sticky_layout.clip(original_clip));
+                if let Some(surface) = &mut editor_surface {
+                    surface.sticky_occlusion(covered);
                 }
             }
             let column = displayed_caret.1;
@@ -1151,9 +1150,6 @@ impl Studio {
             };
             for index in rows {
                 let physical = folding::physical(active, index);
-                if projection.is_none() {
-                    color_preview::request(content.ctx(), active, physical);
-                }
                 let visual = layout_line(
                     content.painter(),
                     index,

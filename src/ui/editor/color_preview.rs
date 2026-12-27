@@ -51,6 +51,8 @@ struct Batch {
     owner: Id,
     document: PreviewText,
     rows: BTreeSet<usize>,
+    visible: BTreeSet<usize>,
+    bitmap_budget: usize,
 }
 struct Styled {
     text: String,
@@ -175,33 +177,9 @@ fn candidate(c: FrameConfig, active: &EditorDocument, physical: usize) -> bool {
         && (c.include_plain || raw.contains(['&', '§', '<', '#', '\\']))
 }
 
-fn request_batch<'a>(
-    data: &'a mut egui::util::IdTypeMap,
-    c: FrameConfig,
-    active: &EditorDocument,
-    owner: Id,
-) -> &'a mut Batch {
-    let id = Id::unique(REQUEST);
-    let fresh = || Batch {
-        generation: c.generation,
-        owner,
-        document: active.document.clone(),
-        rows: BTreeSet::new(),
-    };
-    let batch = data.get_temp_mut_or_insert_with::<Batch>(id, fresh);
-    if batch.generation != c.generation
-        || batch.owner != owner
-        || !batch.document.text.same_identity(&active.document.text)
-        || batch.document.syntax_format() != active.document.syntax_format()
-    {
-        *batch = fresh();
-    }
-    batch
-}
-
-// Полностью готовим первый настоящий viewport либо оставляем область
-// редактора пустой. После первого показа набор и прокрутку не блокируем.
-pub(super) fn prepare_initial(
+// Один набор кандидатов на viewport: с включённым предпросмотром
+// первый показ получает их вместе, прокрутка готовит только новые строки.
+pub(super) fn prepare_visible(
     ctx: &Context,
     active: &EditorDocument,
     physical_rows: impl Iterator<Item = usize> + Clone,
@@ -217,57 +195,61 @@ pub(super) fn prepare_initial(
             return true;
         };
         let mut cache = cache.lock().unwrap();
-        if !cache.accepts(c.generation, owner, &active.document) || !cache.opening(frame) {
+        if !cache.accepts(c.generation, owner, &active.document) {
             return true;
         }
+        let opening = cache.opening(frame);
         let rows = physical_rows
             .filter(|&row| candidate(c, active, row))
             .take(MAX_ROWS);
         if rows.clone().next().is_some() {
-            if c.resources_pending
-                || (active.document.analysis().is_none() && c.analysis_pending == Some(owner))
-            {
-                return false;
+            let analyzed = active.document.analysis().is_some();
+            if c.resources_pending || (!analyzed && c.analysis_pending == Some(owner)) {
+                return !opening;
             }
-            if active.document.analysis().is_some() && rows.clone().any(|row| !cache.confirmed(row))
-            {
-                // Частично готовый viewport пересчитывается целиком: так
-                // растр и готовые отрицательные ответы помещаются в общий
-                // лимит по итогам одной атомарной публикации.
-                request_batch(data, c, active, owner).rows = rows.collect();
-                return false;
+            if analyzed && rows.clone().any(|row| !cache.confirmed(row)) {
+                let visible: BTreeSet<_> = rows.collect();
+                // Первый пакет атомарно заменяет частично готовый экран,
+                // следующие сохраняют готовый растр той же видимой области.
+                let (rows, bitmap_budget) = if opening {
+                    (visible.clone(), MAX_BITMAP_BYTES)
+                } else {
+                    let retained = visible
+                        .iter()
+                        .map(|&line| cache.confirmed_bitmap_bytes(line))
+                        .sum();
+                    let missing = visible
+                        .iter()
+                        .copied()
+                        .filter(|&line| !cache.confirmed(line))
+                        .collect();
+                    (missing, MAX_BITMAP_BYTES.saturating_sub(retained))
+                };
+                data.insert_temp(
+                    Id::unique(REQUEST),
+                    Batch {
+                        generation: c.generation,
+                        owner,
+                        document: active.document.clone(),
+                        rows,
+                        visible,
+                        bitmap_budget,
+                    },
+                );
+                return !opening;
             }
         }
-        cache.initial_ready(frame);
+        if opening {
+            cache.initial_ready(frame);
+        }
+        data.remove::<Batch>(Id::unique(REQUEST));
         true
     })
 }
 
-// Запросы только для реального viewport, не для измерения ширины.
-pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
-    let c = config(ctx);
-    if !c.enabled
-        || c.resources_pending
-        || !supported(active)
-        || active.document.analysis().is_none()
-        || !candidate(c, active, physical)
-    {
-        return;
-    }
-    let owner = owner(active);
-    ctx.data_mut(|d| {
-        let Some(cache) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
-            return;
-        };
-        let cache = cache.lock().unwrap();
-        if !cache.accepts(c.generation, owner, &active.document) || cache.confirmed(physical) {
-            return;
-        }
-        let batch = request_batch(d, c, active, owner);
-        if batch.rows.len() < MAX_ROWS {
-            batch.rows.insert(physical);
-        }
-    });
+#[cfg(test)]
+fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
+    prepare_visible(ctx, active, std::iter::once(physical));
 }
 
 fn take_request(ctx: &Context) -> Option<Batch> {

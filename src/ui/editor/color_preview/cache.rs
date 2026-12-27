@@ -238,6 +238,14 @@ impl Cache {
             .is_some_and(|entry| entry.confirmed)
     }
 
+    pub(super) fn confirmed_bitmap_bytes(&self, line: usize) -> usize {
+        self.active
+            .as_ref()
+            .and_then(|active| active.rows.get(&line))
+            .filter(|entry| entry.confirmed)
+            .map_or(0, |entry| entry.row.bitmap_bytes())
+    }
+
     pub(super) fn row(&self, line: usize, raw: &str) -> Option<(Arc<Row>, bool)> {
         let active = self.active.as_ref()?;
         let entry = active.rows.get(&line)?;
@@ -253,7 +261,7 @@ impl Cache {
             .active
             .as_mut()
             .expect("принимается только активный документ");
-        active.center = batch.rows.first().copied().unwrap_or(active.center);
+        active.center = batch.visible.first().copied().unwrap_or(active.center);
         active.rows.extend(rows.into_iter().map(|(line, row)| {
             (
                 line,
@@ -263,7 +271,7 @@ impl Cache {
                 },
             )
         }));
-        self.trim(Some(&batch.rows));
+        self.trim(Some(&batch.visible));
         true
     }
 
@@ -325,11 +333,14 @@ mod tests {
     use std::time::Instant;
 
     fn batch(doc: &EditorDocument, lines: impl IntoIterator<Item = usize>) -> Batch {
+        let rows: BTreeSet<_> = lines.into_iter().collect();
         Batch {
             generation: 1,
             owner: owner(doc),
             document: doc.document.clone(),
-            rows: lines.into_iter().collect(),
+            visible: rows.clone(),
+            rows,
+            bitmap_budget: MAX_BITMAP_BYTES,
         }
     }
 

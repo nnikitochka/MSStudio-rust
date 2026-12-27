@@ -227,6 +227,10 @@ impl Layout {
 
     /// Status overlay рисуется выше этого слоя. Во время интеграции передаём
     /// его актуальный прямоугольник; не создаём под ним навигационных целей.
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.slots.iter().map(|slot| slot.candidate.row)
+    }
+
     #[allow(clippy::too_many_arguments)] // Контекст уже созданного viewport, не новые модели.
     pub(super) fn paint(
         &self,
