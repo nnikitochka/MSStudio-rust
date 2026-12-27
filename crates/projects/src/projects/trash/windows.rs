@@ -5,6 +5,7 @@
 mod native;
 use super::{DeleteFailure, Project, ProjectError, TrashRepository};
 use crate::project_files::safe_open::windows::{FileOptions, PinnedDir, rename_file};
+use crate::projects::EntryKind;
 use crate::projects::file_entry::platform::{
     FileStamp, Source, SourceStamp, identity, metadata_handle, named, revision,
 };
@@ -79,18 +80,30 @@ fn new_entry(base: &PinnedDir) -> Result<PinnedDir, ProjectError> {
     }
     Err(ProjectError::DeleteTrashUnavailable)
 }
+#[cfg(test)]
 pub(super) fn prepare(
     repo: &TrashRepository,
     root: &Path,
     relative: &Path,
     project: &Project,
 ) -> Result<FileStamp, ProjectError> {
-    let source = Source::open(root, relative)?;
+    prepare_kind(repo, root, relative, project, EntryKind::File)
+}
+
+pub(super) fn prepare_kind(
+    repo: &TrashRepository,
+    root: &Path,
+    relative: &Path,
+    project: &Project,
+    kind: EntryKind,
+) -> Result<FileStamp, ProjectError> {
+    let source = Source::open_entry(root, relative, kind)?;
     if !repo.volume_trash {
         choose_base(repo, &source, root, project)?;
     }
     Ok(source.pin()?)
 }
+#[cfg(test)]
 pub(super) fn move_file(
     repo: &TrashRepository,
     root: &Path,
@@ -98,12 +111,24 @@ pub(super) fn move_file(
     expected: &FileStamp,
     project: &Project,
 ) -> Result<Option<TrashReceipt>, DeleteFailure> {
-    let source = Source::open(root, relative).map_err(|_| ProjectError::DeleteChanged)?;
+    move_kind(repo, root, relative, expected, project, EntryKind::File)
+}
+
+pub(super) fn move_kind(
+    repo: &TrashRepository,
+    root: &Path,
+    relative: &Path,
+    expected: &FileStamp,
+    project: &Project,
+    kind: EntryKind,
+) -> Result<Option<TrashReceipt>, DeleteFailure> {
+    let source =
+        Source::open_entry(root, relative, kind).map_err(|_| ProjectError::DeleteChanged)?;
     if source.stamp != expected.stamp || !expected.current() {
         return Err(ProjectError::DeleteChanged.into());
     }
     if repo.volume_trash {
-        return match native::recycle(&source) {
+        return match native::recycle(&source, kind) {
             native::Recycle::Verified(path) => {
                 let fail = || DeleteFailure::Uncertain {
                     trash_path: path.clone(),
@@ -117,6 +142,7 @@ pub(super) fn move_file(
                     return Err(fail());
                 }
                 Ok(Some(TrashReceipt {
+                    kind,
                     before: expected.stamp,
                     original_path: source.path.clone(),
                     trash_path: path.clone(),
@@ -179,6 +205,7 @@ pub(super) fn move_file(
     }
     let guard = metadata_handle(&trash_path).map_err(|_| uncertain())?;
     let receipt = TrashReceipt {
+        kind,
         before: expected.stamp,
         original_path: source.path.clone(),
         trash_path: trash_path.clone(),
@@ -191,6 +218,7 @@ pub(super) fn move_file(
 }
 #[derive(Debug)]
 pub(in crate::projects) struct TrashReceipt {
+    pub(in crate::projects) kind: EntryKind,
     pub before: SourceStamp,
     original_path: PathBuf,
     trash_path: PathBuf,
@@ -228,8 +256,8 @@ impl TrashReceipt {
             .trash_path
             .file_name()
             .ok_or(ProjectError::UndoChanged)?;
-        let source =
-            Source::open(directory, Path::new(name)).map_err(|_| ProjectError::UndoChanged)?;
+        let source = Source::open_entry(directory, Path::new(name), self.kind)
+            .map_err(|_| ProjectError::UndoChanged)?;
         if source.stamp.file != self.moved
             || identity(&self.trash_parent).ok() != Some(source.stamp.parent)
             || revision(&self.trash_guard).ok() != Some(self.moved)

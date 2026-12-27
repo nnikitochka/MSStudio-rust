@@ -7,8 +7,8 @@ use crate::projects::{
     file_entry::{
         PhysicalFile,
         platform::{
-            FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat,
-            physical_slot,
+            FileStamp, FolderStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity,
+            named_stat, physical_slot,
         },
     },
     import::platform::{StagedFile, Stamp},
@@ -146,26 +146,32 @@ fn parent_current(path: &Path, expected: Identity) -> bool {
         == Some(expected)
 }
 
-pub(super) fn paste(
+struct PastePlan<'a> {
+    source: Source<'a>,
+    target: OwnedFd,
+    destination_identity: Identity,
+    target_parent: PathBuf,
+    destination: ProjectFileId,
+    aliases: Vec<ProjectFileId>,
+}
+
+fn check_paste<'a>(
     recovery: &RecoveryRepository,
     project: &Project,
-    copied: &PreparedCopy,
+    source_request: &'a CopyRequest,
+    expected: &FileStamp,
     request: &PasteRequest,
-) -> Result<(CopiedFile, FileStamp), ProjectError> {
+    target_proof: Option<&FolderStamp>,
+) -> Result<PastePlan<'a>, ProjectError> {
     project.check_catalog_snapshot(&request.expected)?;
     project.check_binding(&request.binding)?;
     if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
         return Err(ProjectError::DeleteAliasLimit);
     }
-    let root = source_root(project, &copied.request)?;
-    let source = open_source(root, copied.request.source.relative_path())
+    let root = source_root(project, source_request)?;
+    let source = open_source(root, source_request.source.relative_path())
         .map_err(|_| ProjectError::CopyChanged)?;
-    let expected = &copied.stamp;
-    if source.stamp != expected.stamp
-        || identity(&expected.parent_guard).ok() != Some(expected.stamp.parent)
-        || fd_stat(&expected.file_guard).ok().map(|s| Revision::of(&s)) != Some(expected.stamp.file)
-        || !source.unchanged()
-    {
+    if source.stamp != expected.stamp || !expected.current() || !source.unchanged() {
         return Err(ProjectError::CopyChanged);
     }
     project
@@ -191,9 +197,14 @@ pub(super) fn paste(
     let target =
         open_registered_root(&target_parent).map_err(|_| ProjectError::ImportTargetInvalid)?;
     let destination_identity = identity(&target).map_err(|_| ProjectError::CopyUnavailable)?;
+    if target_proof.is_some_and(|proof| {
+        proof.identity != destination_identity || !proof.current(&target_parent)
+    }) {
+        return Err(ProjectError::ImportTargetInvalid);
+    }
     let destination = ProjectFileId::new(request.binding.id(), folder.join(source.name));
     absent(&target, source.name)?;
-    let source_slot = source_slot(&copied.request, root, expected);
+    let source_slot = source_slot(source_request, root, expected);
     let target_slot = Slot {
         file: &destination,
         root: target_root,
@@ -221,6 +232,58 @@ pub(super) fn paste(
             aliases.push(candidate.clone());
         }
     }
+    Ok(PastePlan {
+        source,
+        target,
+        destination_identity,
+        target_parent,
+        destination,
+        aliases,
+    })
+}
+
+pub(super) fn preflight(
+    recovery: &RecoveryRepository,
+    project: &Project,
+    source_request: &CopyRequest,
+    expected: &FileStamp,
+    request: &PasteRequest,
+    target_proof: Option<&FolderStamp>,
+) -> Result<FolderStamp, ProjectError> {
+    let plan = check_paste(
+        recovery,
+        project,
+        source_request,
+        expected,
+        request,
+        target_proof,
+    )?;
+    FolderStamp::from_open(plan.target)
+}
+
+pub(super) fn paste(
+    recovery: &RecoveryRepository,
+    project: &Project,
+    source_request: &CopyRequest,
+    expected: &FileStamp,
+    request: &PasteRequest,
+    target_proof: Option<&FolderStamp>,
+) -> Result<(CopiedFile, FileStamp), ProjectError> {
+    let PastePlan {
+        source,
+        target,
+        destination_identity,
+        target_parent,
+        destination,
+        aliases,
+    } = check_paste(
+        recovery,
+        project,
+        source_request,
+        expected,
+        request,
+        target_proof,
+    )?;
     // Read a descriptor obtained from the pinned parent; verify the exact
     // confirmed revision *before* reading and again after staging.
     let fd = fs::openat(

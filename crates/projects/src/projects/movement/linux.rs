@@ -1,8 +1,10 @@
 //! Linux: fd-relative NOREPLACE, pin обоих каталогов и исходника.
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::open_registered_root;
+use crate::projects::EntryKind;
 use crate::projects::file_entry::platform::{
-    FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
+    FileStamp, Identity, Revision, Source, SourceStamp, check_directory_mounts, fd_stat, identity,
+    named_stat, revision,
 };
 use rustix::{
     fd::OwnedFd,
@@ -12,13 +14,16 @@ use std::{ffi::OsStr, io, path::Path};
 
 #[derive(Debug)]
 pub(in crate::projects) struct MoveStamp {
+    pub(in crate::projects) kind: EntryKind,
     pub(in crate::projects) source: FileStamp,
     destination: Identity,
     destination_guard: OwnedFd,
 }
 impl PartialEq for MoveStamp {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.destination == other.destination
+        self.kind == other.kind
+            && self.source == other.source
+            && self.destination == other.destination
     }
 }
 impl Eq for MoveStamp {}
@@ -35,6 +40,7 @@ impl MoveStamp {
             source_parent: entry.parent,
             destination_parent: self.destination.physical(),
             source_file: entry.file,
+            kind: self.kind,
         }
     }
 }
@@ -50,16 +56,33 @@ fn absent(dir: &OwnedFd, name: &OsStr) -> Result<(), ProjectError> {
         Err(_) => Err(ProjectError::MoveUnavailable),
     }
 }
-fn source_open<'a>(root: &Path, relative: &'a Path) -> Result<Source<'a>, ProjectError> {
-    Source::open(root, relative).map_err(|e| match e {
+fn source_open<'a>(
+    root: &Path,
+    relative: &'a Path,
+    kind: EntryKind,
+) -> Result<Source<'a>, ProjectError> {
+    Source::open_entry(root, relative, kind).map_err(|e| match e {
         ProjectError::DeleteChanged => ProjectError::MoveChanged,
         ProjectError::DeleteInvalidFile => ProjectError::MoveInvalid,
         _ => ProjectError::MoveUnavailable,
     })
 }
 
+#[cfg(test)]
 pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, ProjectError> {
-    let source = source_open(root, from)?;
+    prepare_kind(root, from, to, EntryKind::File)
+}
+
+pub(super) fn prepare_kind(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    kind: EntryKind,
+) -> Result<MoveStamp, ProjectError> {
+    let source = source_open(root, from, kind)?;
+    if kind == EntryKind::Directory {
+        check_directory_mounts(&source.path, source.stamp.file.identity)?;
+    }
     let destination_guard = open_destination(root, to)?;
     let destination = identity(&destination_guard).map_err(|_| ProjectError::MoveUnavailable)?;
     let target_name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
@@ -78,6 +101,7 @@ pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, 
         return Err(ProjectError::MoveChanged);
     }
     Ok(MoveStamp {
+        kind,
         source: FileStamp {
             stamp: source.stamp,
             parent_guard: source.parent,
@@ -106,7 +130,7 @@ fn execute_checked(
     stamp: &MoveStamp,
     rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd, &OsStr) -> rustix::io::Result<()>,
 ) -> Result<MoveStamp, MoveFailure> {
-    let source = source_open(root, from).map_err(|_| ProjectError::MoveChanged)?;
+    let source = source_open(root, from, stamp.kind).map_err(|_| ProjectError::MoveChanged)?;
     let target_name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
     let destination = open_destination(root, to).map_err(|_| ProjectError::MoveChanged)?;
     let dest_current = || {
@@ -117,11 +141,7 @@ fn execute_checked(
             && identity(&destination).ok() == Some(stamp.destination)
     };
     if source.stamp != stamp.source.stamp
-        || identity(&stamp.source.parent_guard).ok() != Some(stamp.source.stamp.parent)
-        || fd_stat(&stamp.source.file_guard)
-            .ok()
-            .map(|s| Revision::of(&s))
-            != Some(stamp.source.stamp.file)
+        || !stamp.source.current()
         || identity(&stamp.destination_guard).ok() != Some(stamp.destination)
         || !source.unchanged()
         || !dest_current()
@@ -129,6 +149,9 @@ fn execute_checked(
         return Err(ProjectError::MoveChanged.into());
     }
     absent(&destination, target_name)?;
+    if stamp.kind == EntryKind::Directory {
+        check_directory_mounts(&source.path, source.stamp.file.identity)?;
+    }
     if let Err(e) = rename(&source.parent, source.name, &destination, target_name) {
         // Даже ошибочный syscall может уже изменить имена (NFS/FUSE).
         // Отказ только если подтверждённый исходник всё ещё на месте,
@@ -149,6 +172,11 @@ fn execute_checked(
         return Err(MoveFailure::Uncertain);
     }
     let moved = revision(&destination, target_name).ok();
+    if stamp.kind == EntryKind::Directory
+        && check_directory_mounts(&root.join(to), stamp.source.stamp.file.identity).is_err()
+    {
+        return Err(MoveFailure::Uncertain);
+    }
     let original_absent = || absent(&source.parent, source.name).is_ok();
     let verified = moved.is_some_and(|m| {
         stamp.source.stamp.file.matches_after_move(m)
@@ -187,6 +215,7 @@ fn execute_checked(
     let moved = moved.ok_or(MoveFailure::Uncertain)?;
     // Именно проверенный inode/версия после rename, а не новый open по имени.
     Ok(MoveStamp {
+        kind: stamp.kind,
         source: FileStamp {
             stamp: SourceStamp {
                 parent: stamp.destination,

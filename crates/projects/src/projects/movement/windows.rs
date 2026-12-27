@@ -1,6 +1,7 @@
 //! Windows: rename the verified file handle, with no destination replacement.
 use super::{MoveFailure, MoveGuard, ProjectError};
 use crate::project_files::safe_open::windows::{PinnedDir, rename_file};
+use crate::projects::EntryKind;
 use crate::projects::file_entry::platform::{
     FileStamp, Identity, Source, SourceStamp, actual_name, identity, identity_guard,
     metadata_handle, named, revision,
@@ -10,6 +11,7 @@ use std::{ffi::OsStr, fs::File, io, path::Path};
 
 #[derive(Debug)]
 pub(in crate::projects) struct MoveStamp {
+    pub(in crate::projects) kind: EntryKind,
     pub source: FileStamp,
     destination: Identity,
     destination_guard: File,
@@ -17,7 +19,8 @@ pub(in crate::projects) struct MoveStamp {
 }
 impl PartialEq for MoveStamp {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
+        self.kind == other.kind
+            && self.source == other.source
             && self.destination == other.destination
             && self.case_only == other.case_only
     }
@@ -36,6 +39,7 @@ impl MoveStamp {
             source_parent: entry.parent,
             destination_parent: self.destination.physical(),
             source_file: entry.file,
+            kind: self.kind,
         }
     }
 }
@@ -59,11 +63,25 @@ fn target_state(source: &Source<'_>, dir: &PinnedDir, name: &OsStr) -> Result<bo
         Err(_) => Err(ProjectError::MoveUnavailable),
     }
 }
-fn source_open<'a>(root: &Path, from: &'a Path) -> Result<Source<'a>, ProjectError> {
-    Source::open(root, from).map_err(|_| ProjectError::MoveInvalid)
+fn source_open<'a>(
+    root: &Path,
+    from: &'a Path,
+    kind: EntryKind,
+) -> Result<Source<'a>, ProjectError> {
+    Source::open_entry(root, from, kind).map_err(|_| ProjectError::MoveInvalid)
 }
+#[cfg(test)]
 pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, ProjectError> {
-    let source = source_open(root, from)?;
+    prepare_kind(root, from, to, EntryKind::File)
+}
+
+pub(super) fn prepare_kind(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    kind: EntryKind,
+) -> Result<MoveStamp, ProjectError> {
+    let source = source_open(root, from, kind)?;
     let dest = open_destination(root, to)?;
     let destination = identity(dest.handle())?;
     if source.stamp.parent.volume != destination.volume {
@@ -75,6 +93,7 @@ pub(super) fn prepare(root: &Path, from: &Path, to: &Path) -> Result<MoveStamp, 
         return Err(ProjectError::MoveChanged);
     }
     Ok(MoveStamp {
+        kind,
         source: source.pin()?,
         destination,
         destination_guard: metadata_handle(dest.path())?,
@@ -87,7 +106,7 @@ pub(super) fn execute(
     to: &Path,
     stamp: &MoveStamp,
 ) -> Result<MoveStamp, MoveFailure> {
-    let source = source_open(root, from).map_err(|_| ProjectError::MoveChanged)?;
+    let source = source_open(root, from, stamp.kind).map_err(|_| ProjectError::MoveChanged)?;
     let dest = open_destination(root, to).map_err(|_| ProjectError::MoveChanged)?;
     let name = to.file_name().ok_or(ProjectError::MoveInvalid)?;
     if source.stamp != stamp.source.stamp
@@ -144,6 +163,7 @@ pub(super) fn execute(
     let destination_guard =
         metadata_handle(source.parent.path()).map_err(|_| MoveFailure::Uncertain)?;
     Ok(MoveStamp {
+        kind: stamp.kind,
         source: FileStamp {
             stamp: SourceStamp {
                 parent: stamp.destination,

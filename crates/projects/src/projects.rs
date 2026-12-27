@@ -39,6 +39,7 @@ mod stored_path;
 #[cfg(test)]
 mod tests;
 mod trash;
+mod tree_batch;
 mod undo;
 
 pub use deletion::{
@@ -79,6 +80,11 @@ pub use server_plugins::{
     PluginPlatform,
 };
 pub use trash::TrashRepository;
+pub use tree_batch::{
+    BatchEntryOutcome, BatchError, BatchFailure, BatchItem, BatchOutcome, BatchTarget,
+    BatchUndoEntry, BatchUndoFailure, BatchUndoOutcome, EntryOperand, MAX_BATCH_ENTRIES,
+    PreparedEntries, PreparedTreeBatch, SelectionRequest, TreeBatch, TreeChange, TreeOperation,
+};
 pub use undo::{
     FileUndo, UndoChange, UndoFailure, UndoKind, UndoOutcome, UndoRebase, UndoReceipt, UndoRequest,
 };
@@ -492,6 +498,7 @@ pub enum ProjectError {
     DeleteHasDraft,
     DeleteDraftUnverifiable,
     DeleteAliasLimit,
+    BatchLimit,
     DeleteTrashUnavailable,
     DeleteUnsupported,
     MoveInvalid,

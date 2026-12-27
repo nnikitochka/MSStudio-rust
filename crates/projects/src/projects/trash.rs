@@ -2,7 +2,7 @@
 //! не копирует между файловыми системами. Платформенный адаптер off UI thread.
 use std::path::{Path, PathBuf};
 
-use super::{DeleteFailure, Project, ProjectError};
+use super::{DeleteFailure, EntryKind, Project, ProjectError};
 
 #[cfg(target_os = "linux")]
 #[path = "trash/linux.rs"]
@@ -48,37 +48,43 @@ impl TrashRepository {
         Err(ProjectError::DeleteUnsupported)
     }
 
-    pub(super) fn prepare(
+    pub(super) fn storage_path(&self) -> &Path {
+        &self.data_home
+    }
+
+    pub(super) fn prepare_kind(
         &self,
         root: &Path,
         relative: &Path,
         project: &Project,
+        kind: EntryKind,
     ) -> Result<FileStamp, ProjectError> {
         #[cfg(any(target_os = "linux", windows))]
         {
-            platform::prepare(self, root, relative, project)
+            platform::prepare_kind(self, root, relative, project, kind)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = (root, relative, project);
+            let _ = (root, relative, project, kind);
             Err(ProjectError::DeleteUnsupported)
         }
     }
 
-    pub(super) fn move_file(
+    pub(super) fn move_kind(
         &self,
         root: &Path,
         relative: &Path,
         stamp: &FileStamp,
         project: &Project,
+        kind: EntryKind,
     ) -> Result<Option<TrashReceipt>, DeleteFailure> {
         #[cfg(any(target_os = "linux", windows))]
         {
-            platform::move_file(self, root, relative, stamp, project)
+            platform::move_kind(self, root, relative, stamp, project, kind)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = (root, relative, stamp, project);
+            let _ = (root, relative, stamp, project, kind);
             Err(ProjectError::DeleteUnsupported.into())
         }
     }
