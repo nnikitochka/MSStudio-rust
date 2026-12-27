@@ -9,6 +9,7 @@ use crate::domain::{
     project_files::FileKind,
     properties::{self, PropertiesAnalysis, PropertiesDiagnosticKind},
     script::{self, ScriptAnalysis, ScriptDiagnosticKind, ScriptHighlightKind, ScriptKind},
+    snbt::{SnbtAnalysis, SnbtDiagnosticKind, SnbtTokenKind},
     toml::{self, TomlAnalysis, TomlDiagnosticKind},
     yaml::{self, YamlAnalysis, YamlDiagnosticKind},
 };
@@ -20,6 +21,7 @@ pub enum SyntaxFormat {
     Properties,
     Json,
     Hocon,
+    Snbt,
     Script(ScriptKind),
 }
 
@@ -31,6 +33,7 @@ impl SyntaxFormat {
             Self::Properties => "Properties",
             Self::Json => "JSON",
             Self::Hocon => "HOCON",
+            Self::Snbt => "SNBT",
             Self::Script(ScriptKind::Shell) => "SH",
             Self::Script(ScriptKind::Batch) => "BAT",
         }
@@ -51,6 +54,7 @@ pub enum SyntaxAnalysis {
     Properties(PropertiesAnalysis),
     Json(JsonAnalysis),
     Hocon(HoconAnalysis),
+    Snbt(SnbtAnalysis),
     Script(ScriptKind, ScriptAnalysis),
 }
 
@@ -62,6 +66,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.sticky_scopes(),
             Self::Json(a) => a.sticky_scopes(),
             Self::Hocon(a) => a.sticky_scopes(),
+            Self::Snbt(a) => a.sticky_scopes(),
             Self::Script(_, a) => a.sticky_scopes(),
         }
     }
@@ -83,7 +88,7 @@ impl SyntaxAnalysis {
             // HOCON публикует FoldIndex только при отсутствии ошибок
             // лексера и грамматики, даже если общий диапазон найден.
             Self::Hocon(a) => !a.has_structure() || !a.diagnostics.is_empty(),
-            Self::Properties(_) | Self::Script(..) => false,
+            Self::Properties(_) | Self::Snbt(_) | Self::Script(..) => false,
         };
         use SyntaxDiagnosticKind as D;
         if !incomplete
@@ -102,7 +107,7 @@ impl SyntaxAnalysis {
             Self::Json(a) => a.retain_visual_sticky(markers),
             Self::Toml(a) => a.retain_visual_sticky(markers),
             Self::Hocon(a) => a.retain_visual_sticky(markers),
-            Self::Properties(_) | Self::Script(..) => {}
+            Self::Properties(_) | Self::Snbt(_) | Self::Script(..) => {}
         }
     }
 
@@ -113,6 +118,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.folds(),
             Self::Json(a) => a.folds(),
             Self::Hocon(a) => a.folds(),
+            Self::Snbt(a) => a.folds(),
             Self::Script(_, a) => a.folds(),
         }
     }
@@ -198,6 +204,7 @@ impl SyntaxAnalysis {
             Self::Properties(_) => SyntaxFormat::Properties,
             Self::Json(_) => SyntaxFormat::Json,
             Self::Hocon(_) => SyntaxFormat::Hocon,
+            Self::Snbt(_) => SyntaxFormat::Snbt,
             Self::Script(kind, _) => SyntaxFormat::Script(*kind),
         }
     }
@@ -209,6 +216,7 @@ impl SyntaxAnalysis {
             Self::Properties(analysis) => !analysis.highlights.is_empty(),
             Self::Json(analysis) => !analysis.highlights.is_empty(),
             Self::Hocon(analysis) => !analysis.highlights.is_empty(),
+            Self::Snbt(analysis) => !analysis.highlights.is_empty(),
             Self::Script(_, analysis) => !analysis.highlights.is_empty(),
         }
     }
@@ -222,6 +230,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Json(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Hocon(a) => a.selection_ranges(offset).for_each(&mut visit),
+            Self::Snbt(a) => a.selection_ranges(offset).for_each(&mut visit),
             Self::Script(_, a) => a.selection_ranges(offset).for_each(&mut visit),
         }
     }
@@ -279,6 +288,17 @@ impl SyntaxAnalysis {
             Self::Properties(a) => lexeme!(a, P::Separator, P::Comment),
             Self::Json(a) => lexeme!(a, J::Punctuation, J::Comment),
             Self::Hocon(a) => lexeme!(a, H::Punctuation, H::Comment),
+            Self::Snbt(a) => {
+                let index = a
+                    .highlights
+                    .partition_point(|token| token.range.end <= offset);
+                a.highlights
+                    .get(index)
+                    .filter(|token| {
+                        token.kind == SnbtTokenKind::Punctuation && token.range.contains(&offset)
+                    })
+                    .map(|token| SelectionLexeme::Punctuation(token.range.clone()))
+            }
             Self::Script(_, a) => lexeme!(
                 a,
                 ScriptHighlightKind::Punctuation,
@@ -294,6 +314,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => a.selection_escapes(offset),
             Self::Json(a) => a.selection_escapes(offset),
             Self::Hocon(a) => a.selection_escapes(offset),
+            Self::Snbt(_) => [None, None],
             Self::Script(_, a) => a.selection_escapes(offset),
         }
     }
@@ -328,6 +349,7 @@ impl SyntaxAnalysis {
             Self::Properties(a) => find!(a, P::Number),
             Self::Json(a) => find!(a, J::Number),
             Self::Hocon(a) => find!(a, H::Number),
+            Self::Snbt(a) => find!(a, SnbtTokenKind::Number),
             Self::Script(_, a) => find!(a, ScriptHighlightKind::Number),
         }
     }
@@ -338,6 +360,7 @@ impl SyntaxAnalysis {
             Self::Json(a) => a.adjacent_brace(caret),
             Self::Toml(a) => a.adjacent_brace(caret),
             Self::Hocon(a) => a.adjacent_brace(caret),
+            Self::Snbt(a) => a.adjacent_brace(caret),
             Self::Script(_, a) => a.adjacent_brace(caret),
             Self::Properties(_) => None,
         }
@@ -350,6 +373,7 @@ impl SyntaxAnalysis {
             Self::Properties(analysis) => analysis.bytes(),
             Self::Json(analysis) => analysis.bytes(),
             Self::Hocon(analysis) => analysis.bytes(),
+            Self::Snbt(analysis) => analysis.bytes(),
             Self::Script(_, analysis) => analysis.bytes(),
         }
     }
@@ -442,6 +466,16 @@ impl SyntaxAnalysis {
                     |_| false,
                 )
                 .map(Self::Hocon),
+            Self::Snbt(a) => a
+                .project_highlights_with_visuals(
+                    before,
+                    after,
+                    |kind| kind != SnbtTokenKind::Punctuation,
+                    |kind| kind,
+                    SnbtTokenKind::Number,
+                    |_| false,
+                )
+                .map(Self::Snbt),
             Self::Script(kind, a) => a
                 .project_highlights(
                     before,
@@ -500,6 +534,7 @@ impl SyntaxAnalysis {
                     .filter(|token| token.kind == J::Comment)
                     .map(|token| token.range.clone()),
             ),
+            Self::Snbt(_) => Vec::new(),
             Self::Script(_, a) => crate::domain::links::detect_comments(
                 source,
                 a.highlights
@@ -528,9 +563,10 @@ impl SyntaxAnalysis {
     }
 
     fn diagnostic_ranges(&self, visual: bool) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
-        let (yaml, toml, properties, json, hocon, script) = match self {
+        let (yaml, toml, properties, json, hocon, script, snbt) = match self {
             Self::Yaml(analysis) => (
                 analysis.diagnostics.as_slice(),
+                &[][..],
                 &[][..],
                 &[][..],
                 &[][..],
@@ -548,11 +584,13 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
+                &[][..],
             ),
             Self::Properties(analysis) => (
                 &[][..],
                 &[][..],
                 analysis.diagnostics.as_slice(),
+                &[][..],
                 &[][..],
                 &[][..],
                 &[][..],
@@ -564,6 +602,7 @@ impl SyntaxAnalysis {
                 analysis.diagnostics.as_slice(),
                 &[][..],
                 &[][..],
+                &[][..],
             ),
             Self::Hocon(analysis) => (
                 &[][..],
@@ -571,6 +610,7 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 analysis.diagnostics.as_slice(),
+                &[][..],
                 &[][..],
             ),
             Self::Script(_, analysis) => (
@@ -580,6 +620,20 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 analysis.diagnostics.as_slice(),
+                &[][..],
+            ),
+            Self::Snbt(analysis) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                if visual {
+                    analysis.display_diagnostics()
+                } else {
+                    analysis.diagnostics.as_slice()
+                },
             ),
         };
         yaml.iter()
@@ -644,6 +698,14 @@ impl SyntaxAnalysis {
                     ScriptDiagnosticKind::Uncertain => SyntaxDiagnosticKind::Uncertain,
                     ScriptDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                     ScriptDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
+                },
+            }))
+            .chain(snbt.iter().map(|diagnostic| SyntaxDiagnostic {
+                range: &diagnostic.range,
+                reason: diagnostic.reason,
+                kind: match diagnostic.kind {
+                    SnbtDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
+                    SnbtDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                 },
             }))
     }

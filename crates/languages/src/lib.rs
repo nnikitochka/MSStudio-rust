@@ -6,6 +6,7 @@ pub mod json;
 pub mod markdown;
 pub mod properties;
 pub mod script;
+pub mod snbt;
 mod syntax;
 pub mod toml;
 pub mod yaml;

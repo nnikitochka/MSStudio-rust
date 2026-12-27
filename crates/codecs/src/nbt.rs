@@ -3,14 +3,13 @@ use std::{
     borrow::Cow,
     io::{Cursor, Read},
     ops::Range,
-    sync::Arc,
 };
 
-mod json_edit;
 mod parser;
-pub use json_edit::{
-    MAX_JSON_BYTES, NbtChoices, NbtJsonAnalysis, NbtJsonError, NbtJsonHint, NbtJsonProjection,
-    NbtType, NbtTypeAnchor, NbtTypeChoice, NbtTypeIssue, NbtTypeOptions, PreparedNbt,
+mod snbt;
+pub use snbt::{
+    MAX_SNBT_BYTES, MAX_SNBT_LINE_COLUMNS, MAX_SNBT_LINES, MAX_SNBT_NODES, NbtSnbtError,
+    NbtSnbtLimitation, PreparedNbt, SnbtAnalysis, SnbtToken, SnbtTokenKind, analyze_snbt,
 };
 
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -145,10 +144,9 @@ pub struct NbtNode {
 #[derive(Debug)]
 pub struct NbtDocument {
     compression: Compression,
-    lineage: Arc<()>,
     bytes: Box<[u8]>,
     nodes: Box<[NbtNode]>,
-    json_basis: std::sync::OnceLock<[u8; 32]>,
+    snbt_fit: std::sync::OnceLock<Result<(), NbtSnbtError>>,
 }
 
 #[derive(Debug, Default)]
@@ -373,10 +371,9 @@ pub fn decode(input: Vec<u8>) -> Result<NbtDocument, NbtError> {
     let nodes = parser::parse(&bytes)?;
     Ok(NbtDocument {
         compression,
-        lineage: Arc::new(()),
         bytes: bytes.into_boxed_slice(),
         nodes: nodes.into_boxed_slice(),
-        json_basis: std::sync::OnceLock::new(),
+        snbt_fit: std::sync::OnceLock::new(),
     })
 }
 

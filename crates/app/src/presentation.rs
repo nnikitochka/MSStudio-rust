@@ -367,13 +367,6 @@ pub enum Action {
     CaretRevealHandled(FileId),
     RetrySave(FileId),
     SaveNbt(FileId),
-    ChooseNbtType(
-        FileId,
-        u64,
-        crate::domain::editor_engine::Revision,
-        u32,
-        u16,
-    ),
     ManageProjects,
     DismissProjectNotice,
     OpenSearch,
@@ -1550,21 +1543,14 @@ third: value
             }
             Action::SaveNbt(file) if self.nbt_editor_actions_allowed() => {
                 if let Some(notice) = self.workspace.nbt_blocked_save_notice(file) {
-                    // Ctrl+S не теряется молча и не запускает запись из
-                    // предварительной визуальной проекции.
+                    // Результат невалидной ревизии повторно не записываем.
                     self.session_notice(notice);
                     true
                 } else {
                     self.workspace.request_nbt_save(file)
                 }
             }
-            Action::ChooseNbtType(file, generation, revision, at, option)
-                if self.nbt_editor_actions_allowed() =>
-            {
-                self.workspace
-                    .select_nbt_type(file, generation, revision, at, option)
-            }
-            Action::SaveNbt(_) | Action::ChooseNbtType(..) => false,
+            Action::SaveNbt(_) => false,
             Action::RetrySave(file) => {
                 self.workspace.retry_save(file);
                 true

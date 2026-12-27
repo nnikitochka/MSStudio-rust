@@ -628,7 +628,7 @@ impl ProjectIo {
         self.nbt_pending = None;
         // Тот же барьер, что и у обычного сохранения: импорт и операции
         // над файлами ждут конца бинарной записи, включая её ошибку.
-        // Анализ JSON — только чтение снимка и барьер не удерживает.
+        // Анализ SNBT — только чтение снимка и барьер не удерживает.
         if id.is_save() {
             self.resume_queued(context);
         }
@@ -6936,7 +6936,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn nbt_json_save_never_uses_text_autosave_and_retains_conflicts() {
+    fn nbt_snbt_save_never_uses_text_autosave_and_retains_conflicts() {
         use crate::domain::nbt::TagKind;
         use crate::localization::Key;
         use std::time::{Duration, Instant};
@@ -6961,8 +6961,40 @@ mod tests {
                 &source,
                 false
             ),
-            Ok(RestoredFile::Nbt(crate::workspace::NbtState::Ready(_)))
+            Ok(RestoredFile::Nbt(crate::workspace::NbtState::Ready(
+                _,
+                Key::NbtRecoveryBlocked
+            )))
         ));
+        let exceptions = [
+            (
+                "special.nbt",
+                vec![10, 0, 0, 5, 0, 1, b'f', 127, 128, 0, 1, 0],
+                Key::NbtSnbtNonFinite,
+            ),
+            (
+                "empty.nbt",
+                vec![10, 0, 0, 9, 0, 1, b'l', 8, 0, 0, 0, 0, 0],
+                Key::NbtSnbtTypedEmpty,
+            ),
+            (
+                "key.nbt",
+                vec![10, 0, 0, 1, 0, 0, 1, 0],
+                Key::NbtSnbtEmptyKey,
+            ),
+        ];
+        for (name, bytes, expected) in exceptions {
+            let path = root.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let id = ProjectFileId::new(project.roots()[0].id(), name.into());
+            let Ok(RestoredFile::Nbt(crate::workspace::NbtState::Ready(_, reason))) =
+                classify_file(&project, Ok(&recovery), &id, false)
+            else {
+                panic!("ограничение SNBT не должно скрывать NBT от просмотра");
+            };
+            assert!(reason == expected);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
         let mut state = Presentation::new(Localization::russian());
         action(&mut state, &repo, Action::ManageProjects);
         project_action(&mut state, &repo, ProjectAction::Open(project_id));
@@ -6992,96 +7024,45 @@ mod tests {
             ));
         };
         action(&mut state, &repo, Action::OpenFile(level));
-        assert!(state.update_text(level, r#"{"x":43,"new":1}"#.into(), now));
+        let malformed = "{ x: 43, new: [1b, 2s] }";
+        assert!(state.update_text(level, malformed.into(), now));
         assert_eq!(fs::read(&path).unwrap(), raw);
         assert!(state.next_save(now, true).0.is_none());
+
+        // Ctrl+S в той же ревизии до debounce запускает проверку текста,
+        // но не меняет байты при несовместимых типах элементов.
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        let invalid = state.next_nbt_job(now).0.unwrap();
+        assert!(invalid.id.is_save());
+        assert!(state.finish_nbt_job(
+            invalid.id,
+            nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), invalid)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        let draft = state.model().editor.document.unwrap();
+        assert_eq!(draft.document.text.as_ref(), malformed);
+        assert!(draft.document.first_error().is_some());
+        assert!(matches!(
+            draft.nbt_edit.unwrap().notice,
+            Some(Key::NbtSnbtMixedList)
+        ));
+
+        // Несохранённая вкладка остаётся при переключении и не уходит
+        // в текстовое автосохранение. Точный суффикс — часть текста.
+        assert!(state.update_text(level, "{ x: 43, new: 1b }".into(), now));
         action(&mut state, &repo, Action::OpenFile(other));
         assert!(state.nbt_pending_exit(&[level]));
         assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::None);
         action(&mut state, &repo, Action::OpenFile(level));
+        let generation = state.model().editor.document.unwrap().generation;
+        let analysis = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
+        assert!(!analysis.id.is_save());
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        assert!(
-            !state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .nbt_edit
-                .unwrap()
-                .saving
-        );
-        let first = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
-        let stale_id = first.id;
-        assert!(state.finish_nbt_job(
-            stale_id,
-            nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), first)
+        // Старый ответ подсветки не должен снять блокировку записи.
+        assert!(!state.finish_nbt_job(
+            analysis.id,
+            nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), analysis)
         ));
-        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        settle(&mut state);
-        assert_eq!(fs::read(&path).unwrap(), raw);
-        assert!(matches!(
-            state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .nbt_edit
-                .unwrap()
-                .notice,
-            Some(Key::NbtMissingType)
-        ));
-        let document = state.model().editor.document.unwrap();
-        let revision = document.editor_buffer.unwrap().revision;
-        let edit = document.nbt_edit.unwrap();
-        let analysis = edit.analysis.unwrap();
-        let issue = analysis.unresolved.first().unwrap();
-        let byte = issue.range.start as u32;
-        let choice = issue
-            .options
-            .iter()
-            .position(|option| option.kind == TagKind::Byte)
-            .unwrap() as u16;
-        let choose = Action::ChooseNbtType(level, edit.generation, revision, byte, choice);
-        assert_eq!(state.dispatch(choose), Effect::Changed);
-        // Старую семантику отвергаем сразу, прежняя полная раскладка
-        // остаётся доступной исключительно для отрисовки.
-        assert_eq!(state.dispatch(choose), Effect::None);
-        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        assert!(
-            !state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .nbt_edit
-                .unwrap()
-                .saving
-        );
-        assert!(!state.finish_nbt_job(stale_id, NbtOutcome::Failed(Key::NbtSaveFailed)));
-        action(&mut state, &repo, Action::OpenFile(other));
-        assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::None);
-        action(&mut state, &repo, Action::OpenFile(level));
-        for _ in 0..6 {
-            let frame = state.model().editor.document.unwrap().nbt_edit.unwrap();
-            assert!(frame.analysis.is_none());
-            assert!(Arc::ptr_eq(frame.paint.as_ref().unwrap(), &analysis));
-        }
-        settle(&mut state);
-        let new_frame = state.model().editor.document.unwrap().nbt_edit.unwrap();
-        assert!(new_frame.paint.is_none());
-        let published = new_frame.analysis.unwrap();
-        assert!(published.unresolved.is_empty());
-        assert_eq!(published.hints.len(), analysis.hints.len());
-        for (old, new) in analysis.hints.iter().zip(&published.hints) {
-            assert_eq!(old.range, new.range);
-            if old.range.start == byte as usize {
-                assert_eq!(new.ty.unwrap().kind, TagKind::Byte);
-            } else {
-                assert_eq!(old.ty, new.ty);
-            }
-        }
-        assert_eq!(state.dispatch(choose), Effect::None);
-        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         let saving = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
         action(&mut state, &repo, Action::OpenFile(other));
         assert!(state.nbt_pending_exit(&[level]));
@@ -7143,65 +7124,49 @@ mod tests {
         ));
         complete(&mut state, &repo, reopen);
         let reopened = state.model().editor.document.unwrap();
-        assert_ne!(reopened.nbt_edit.unwrap().generation, edit.generation);
+        assert_ne!(reopened.generation, generation);
         let saved = project.read_nbt(&source).unwrap().unwrap();
         let children: Vec<_> = saved.children(saved.root()).collect();
         assert_eq!(saved.node(children[0]).unwrap().kind, TagKind::Int);
         assert_eq!(saved.value(children[0]).as_deref(), Some("43"));
         assert_eq!(saved.node(children[1]).unwrap().kind, TagKind::Byte);
 
-        let prior = state.model().editor.document.unwrap();
-        let canonical = prior.document.text.as_ref().to_owned();
-        let malformed = canonical.replace(r#""new": 1"#, r#""new": }"#);
-        assert_ne!(canonical, malformed);
-        assert!(state.update_text(level, malformed, now));
+        let malformed = "{
+  x: 43,
+  new: }
+}";
+        assert!(state.update_text(level, malformed.into(), now));
         let waiting = state.model().editor.document.unwrap();
         assert!(waiting.document.analysis().is_none());
-        let proof = waiting.nbt_edit.unwrap().paint.unwrap();
+        let Some(crate::workspace::SyntaxAnalysis::Snbt(visual)) =
+            waiting.document.highlight_analysis()
+        else {
+            panic!("цвет неизменного соседа остаётся на экране до проверки");
+        };
         assert!(
-            proof
-                .hints
+            visual
+                .highlights
                 .iter()
-                .any(|hint| { waiting.document.text.get(hint.range.clone()) == Some("43") })
+                .any(|token| { waiting.document.text.get(token.range.clone()) == Some("43") })
         );
         settle(&mut state);
         let invalid = state.model().editor.document.unwrap();
         assert!(invalid.document.first_error().is_some());
         assert!(invalid.document.analysis().is_some());
-        assert!(invalid.nbt_edit.as_ref().unwrap().analysis.is_none());
+        assert!(!invalid.nbt_edit.unwrap().can_save);
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        assert!(
-            !state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .nbt_edit
-                .unwrap()
-                .saving
-        );
-        assert!(state.update_text(level, canonical.replace(r#""new": 1"#, r#""new": 1,"#), now));
+        assert!(state.next_nbt_job(now + Duration::from_secs(2)).0.is_none());
+        assert!(state.update_text(level, "{ x: 43 new: 1b }".into(), now));
         let outdated = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
-        assert!(state.update_text(level, r#"{"x":44,"new":1}"#.into(), now));
+        assert!(state.update_text(level, "{ x: 44, new: 1b }".into(), now));
         assert!(!state.finish_nbt_job(
             outdated.id,
             nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), outdated)
         ));
-        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
-        assert!(
-            !state
-                .model()
-                .editor
-                .document
-                .unwrap()
-                .nbt_edit
-                .unwrap()
-                .saving
-        );
         settle(&mut state);
         let repaired = state.model().editor.document.unwrap();
         assert!(repaired.document.first_error().is_none());
-        assert!(repaired.nbt_edit.unwrap().analysis.is_some());
+        assert!(repaired.nbt_edit.unwrap().can_save);
         fs::write(&path, raw).unwrap();
         assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
         settle(&mut state);
@@ -7350,29 +7315,13 @@ mod tests {
         };
         let document = state.model().editor.document.unwrap();
         let text = document.document.text.as_ref().to_owned();
-        let x = text.find(r#""x": 42"#).unwrap();
-        let edit = document.nbt_edit.unwrap();
-        let analysis = edit.analysis.unwrap();
-        let hint = analysis
-            .hints
-            .iter()
-            .find(|hint| hint.range.start == x + 5)
-            .unwrap();
-        assert_eq!(hint.ty.unwrap().kind, TagKind::Int);
-        let option = hint
-            .alternatives
-            .iter()
-            .position(|ty| ty.kind == TagKind::Long)
-            .unwrap();
-        assert_eq!(
-            state.dispatch(Action::ChooseNbtType(
-                level,
-                edit.generation,
-                document.editor_buffer.unwrap().revision,
-                hint.range.start as u32,
-                option as u16,
-            )),
-            Effect::Changed
+        let x = text.find("x: 42").unwrap();
+        dispatch(
+            &mut state,
+            vec![EditorInput::ReplaceRange {
+                range: x..x + "x: 42".len(),
+                text: "x: 42L".into(),
+            }],
         );
         settle(&mut state);
         assert!(state.nbt_pending_exit(&[level]));
@@ -7385,8 +7334,8 @@ mod tests {
         dispatch(
             &mut state,
             vec![EditorInput::ReplaceRange {
-                range: x..x + r#""x": 42"#.len(),
-                text: r#""x": 43"#.into(),
+                range: x..x + "x: 42L".len(),
+                text: "x: 43L".into(),
             }],
         );
         settle(&mut state);
@@ -7394,8 +7343,8 @@ mod tests {
         settle(&mut state);
         assert_disk(TagKind::Long, "43");
 
-        // Команды из одного пакета идут в исходном порядке: сначала текст,
-        // затем тип. Отмена после двух сохранений не меняет соседний Int.
+        // Отмена двух изменений текста (включая литерал типа) после
+        // двух сохранений не меняет соседний Int.
         dispatch(&mut state, vec![EditorInput::Undo, EditorInput::Undo]);
         settle(&mut state);
         assert_eq!(
@@ -7423,19 +7372,12 @@ mod tests {
         assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::Changed);
         action(&mut state, &repo, Action::OpenFile(level));
         let reopened = state.model().editor.document.unwrap();
-        let edit = reopened.nbt_edit.unwrap();
+        assert!(reopened.document.text.contains("x: 43L"));
         assert_eq!(
-            edit.analysis
-                .unwrap()
-                .hints
-                .iter()
-                .find(|h| h.range.start == x + 5)
-                .unwrap()
-                .ty
-                .unwrap()
-                .kind,
-            TagKind::Long
+            reopened.document.syntax_format(),
+            Some(crate::workspace::SyntaxFormat::Snbt)
         );
+        assert!(!reopened.nbt_edit.unwrap().can_save);
     }
 
     #[cfg(target_os = "linux")]

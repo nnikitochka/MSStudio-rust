@@ -1,4 +1,4 @@
-//! Виртуальный JSON-просмотр NBT с каноническими номерами и типами-инлеями.
+//! Экономный просмотр NBT: виртуальные строки SNBT и сведения о двоичных типах.
 mod projection;
 mod text;
 
@@ -280,11 +280,14 @@ pub(super) fn takes_escape(ctx: &egui::Context, model: &EditorNbt) -> bool {
 
 fn copy_text(doc: &NbtDocument, row: Row, column: Column) -> Option<String> {
     match (row, column) {
-        (Row::Tag(id), Column::Name) => doc.name(id).map(|name| name.into_owned()),
-        (Row::Tag(id), Column::Value) => doc.value(id).map(|value| value.into_owned()),
-        (Row::Element(id, index), Column::Value) => {
-            doc.array_value(id, index).map(|value| value.to_string())
-        }
+        (Row::Tag(id), Column::Name) => doc.snbt_name_preview(id, usize::MAX).map(|(name, _)| name),
+        (Row::Tag(id), Column::Value) => doc
+            .snbt_value_preview(id, usize::MAX)
+            .map(|(value, _)| value),
+        (Row::Element(id, index), Column::Value) => Some(text::array_literal(
+            doc.array_value(id, index)?,
+            doc.node(id)?.kind,
+        )),
         _ => None,
     }
 }
@@ -338,6 +341,12 @@ impl Studio {
         {
             state.search_open = true;
             child.ctx().memory_mut(|m| m.request_focus(search_id));
+        }
+        if model.notice != Key::NbtReadOnly {
+            child.horizontal(|ui| {
+                ui.add_space(6.);
+                ui.weak(t.text(model.notice));
+            });
         }
         let mut search_activated = false;
         if state.search_open {
@@ -660,7 +669,7 @@ impl Studio {
                         hint.push_str(&format!(
                             " · {} · {}",
                             doc.compression().label(),
-                            t.text(Key::NbtReadOnly)
+                            t.text(model.notice)
                         ));
                     }
                     response.clone().on_hover_text(hint);
@@ -860,7 +869,7 @@ mod tests {
                 .platform_output
                 .commands
                 .iter()
-                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == "abc"))
+                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#))
         );
         output.drop_without_applying_deltas();
         frame(

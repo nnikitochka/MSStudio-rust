@@ -9,6 +9,7 @@ pub use msstudio_languages::json;
 pub use msstudio_languages::markdown;
 pub use msstudio_languages::properties;
 pub use msstudio_languages::script;
+pub use msstudio_languages::snbt;
 pub use msstudio_languages::toml;
 pub use msstudio_languages::yaml;
 pub use msstudio_projects::appearance;

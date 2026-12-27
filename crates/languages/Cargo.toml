@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+msstudio-codecs.workspace = true
 msstudio-editor.workspace = true
 msstudio-extensions.workspace = true
 saphyr.workspace = true

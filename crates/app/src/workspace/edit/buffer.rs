@@ -3,8 +3,8 @@
 use std::{borrow::Cow, ops::Range, sync::Arc, time::Instant};
 
 use crate::domain::editor_engine::{
-    Command, DocumentSnapshot, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement,
-    Revision, Selection, TextLimit,
+    Command, EditError, EditImpact, EditOutcome, EditorBuffer, Replacement, Revision, Selection,
+    TextLimit,
 };
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -881,31 +881,10 @@ impl EditorSlot {
         }
     }
 
-    fn editor_and_types(
-        &mut self,
-    ) -> Option<(
-        &mut BufferState,
-        Option<&mut crate::workspace::nbt::TypeHistory>,
-    )> {
-        match self {
-            Self::Text(state) => Some((state.editor_buffer.as_deref_mut()?, None)),
-            Self::Nbt(edit) => Some((&mut edit.editor, Some(&mut edit.types))),
-        }
-    }
-
-    fn nbt_before(&self) -> Option<DocumentSnapshot> {
-        match self {
-            Self::Nbt(edit) if edit.analysis.is_some() || edit.paint.is_some() => {
-                Some(edit.editor.buffer.view().clone())
-            }
-            _ => None,
-        }
-    }
-
-    fn begin_revision(&mut self, now: Instant, nbt_before: Option<&DocumentSnapshot>) {
+    fn begin_revision(&mut self, now: Instant) {
         match self {
             Self::Text(state) => state.begin_revision(now),
-            Self::Nbt(edit) => edit.changed(now, nbt_before.map(DocumentSnapshot::text)),
+            Self::Nbt(edit) => edit.changed(now),
         }
     }
 }
@@ -1251,16 +1230,14 @@ impl Workspace {
         }
         let disk_bytes = state.disk_snapshot_bytes();
         let full_weight = state.full_weight();
-        let nbt_before = editable.then(|| state.nbt_before()).flatten();
         let mut text_changed = false;
-        let mut types_changed = false;
         if state
             .editor()
             .is_some_and(|editor| editor.buffer.revision() != input.revision)
         {
             feedback.error = Some(EditError::StaleRevision);
         }
-        if let Some((editor, mut types)) = state.editor_and_types()
+        if let Some(editor) = state.editor_mut()
             && editor.buffer.revision() == input.revision
         {
             // Прежний снимок нужен на пакет только для переноса реальных
@@ -1286,19 +1263,7 @@ impl Workspace {
                             },
                         )))
                 .then(|| editor.preview());
-            let initial_type_bytes = types.as_ref().map_or(0, |types| types.bytes());
             for event in input.commands {
-                let history_state = editor.buffer.history_state();
-                let history_command = matches!(event, EditorInput::Undo | EditorInput::Redo);
-                let choices_bytes = types.as_ref().map_or(0, |types| {
-                    let count = types.current(&editor.buffer).len();
-                    types.bytes().saturating_sub(initial_type_bytes)
-                        + if count != 0 && !history_command {
-                            crate::workspace::nbt::TypeHistory::additional_bytes(count)
-                        } else {
-                            0
-                        }
-                });
                 let displayed_before = editor.displayed_caret();
                 let revision = editor.buffer.revision();
                 let vertical = matches!(event, EditorInput::MoveVertical { .. });
@@ -1309,7 +1274,7 @@ impl Workspace {
                 let guard = |impact: crate::domain::editor_engine::EditImpact| {
                     max_columns = impact.max_edited_line_columns;
                     let bytes = full_weight.map_or(
-                        impact.upper_retained_bytes + disk_bytes + choices_bytes + metadata_bytes,
+                        impact.upper_retained_bytes + disk_bytes + metadata_bytes,
                         |reserved| {
                             reserved.max(impact.after_retained_bytes + disk_bytes + metadata_bytes)
                         },
@@ -1559,12 +1524,6 @@ impl Workspace {
                 };
                 if outcome == Ok(EditOutcome::TextChanged) {
                     editor.folding.changed(&editor.buffer, revision);
-                    if let Some(types) = types.as_deref_mut()
-                        && !history_command
-                    {
-                        types.edited(history_state, revision, &editor.buffer);
-                        types.prune(&editor.buffer);
-                    }
                 }
                 if outcome.is_ok() {
                     let displayed = editor.displayed_caret();
@@ -1593,10 +1552,6 @@ impl Workspace {
                 match outcome {
                     Ok(EditOutcome::Unchanged) => {}
                     Ok(EditOutcome::SelectionChanged) => feedback.changed = true,
-                    Ok(EditOutcome::MetadataChanged) => {
-                        feedback.changed = true;
-                        types_changed = true;
-                    }
                     Ok(EditOutcome::TextChanged) => {
                         feedback.changed = true;
                         text_changed = true;
@@ -1661,10 +1616,8 @@ impl Workspace {
             }
         }
         if text_changed {
-            state.begin_revision(now, nbt_before.as_ref());
+            state.begin_revision(now);
             feedback.text_changed = true;
-        } else if types_changed && let EditorSlot::Nbt(edit) = &mut state {
-            edit.metadata_changed(now);
         }
         self.put_editor_slot(input.id, state);
         feedback

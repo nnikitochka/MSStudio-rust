@@ -84,7 +84,9 @@ impl Operation {
         analysis: Option<&SyntaxAnalysis>,
     ) -> Option<Edit> {
         let width = match format {
-            Some(SyntaxFormat::Yaml | SyntaxFormat::Json | SyntaxFormat::Hocon) => 2,
+            Some(
+                SyntaxFormat::Yaml | SyntaxFormat::Json | SyntaxFormat::Hocon | SyntaxFormat::Snbt,
+            ) => 2,
             _ => 4,
         };
         let range = selection.range();

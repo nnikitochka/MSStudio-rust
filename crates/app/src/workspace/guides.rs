@@ -80,6 +80,18 @@ impl IndentGuides {
             SyntaxAnalysis::Json(a) => guides!(a, J::Comment, J::Punctuation),
             SyntaxAnalysis::Toml(a) => guides!(a, T::Comment, T::Punctuation),
             SyntaxAnalysis::Hocon(a) => guides!(a, H::Comment, H::Punctuation),
+            SyntaxAnalysis::Snbt(a) => Some(if a.has_structure() {
+                calculate(
+                    text,
+                    a.protected_scalar_ranges(),
+                    a.highlights.iter().filter_map(|token| {
+                        (token.kind == crate::domain::snbt::SnbtTokenKind::Punctuation)
+                            .then_some((token.range.clone(), true))
+                    }),
+                )
+            } else {
+                Self::default()
+            }),
             SyntaxAnalysis::Properties(_) | SyntaxAnalysis::Script(..) => Some(Self::default()),
         }
     }
