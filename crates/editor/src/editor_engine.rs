@@ -408,7 +408,7 @@ impl EditorBuffer {
         // A large replacement must fit the bounded undo history. Refuse it
         // before creating huge delta copies or silently losing the ability
         // to undo. Ordinary one-MiB documents already satisfy this bound.
-        if self.text_limit_bytes() > MAX_TEXT_BYTES && delta_bytes > history::MAX_HISTORY_BYTES {
+        if Entry::required_bytes(delta_bytes, &self.selections, &next) > MAX_UNDO_BYTES {
             return Err(EditError::BudgetRejected);
         }
         if !guard(self.impact(
