@@ -136,7 +136,7 @@ fn initial_pin(
             source.stamp.file.identity,
         )?;
     }
-    source.pin()
+    source.pin().map_err(|_| changed(operation))
 }
 
 /// Physical ancestor checks consult only selected paths, not the subtree.
