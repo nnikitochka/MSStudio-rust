@@ -1,0 +1,174 @@
+use std::{
+    borrow::Cow,
+    io::{Cursor, Write},
+};
+
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+use crate::minecraft_fonts::{FontProvider, GlyphSizeOverride};
+use msstudio_editor::text_colors::{FormatPolicy, Span, parse};
+
+use super::*;
+
+fn bitmap() -> FontProvider {
+    // Две ячейки 2×2: у A один окрашенный столбец, у Ж — два.
+    let mut px = vec![0u8; 4 * 2 * 4];
+    for (x, y) in [(0, 0), (0, 1), (2, 0), (3, 1)] {
+        let at = (y * 4 + x) * 4;
+        px[at..at + 4].copy_from_slice(&[255; 4]);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&px, 4, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    FontProvider::Bitmap {
+        png: png.into(),
+        height: 2,
+        ascent: 2,
+        chars: vec!["AЖ".into()],
+    }
+}
+
+fn unifont(hex: &str, overrides: Vec<GlyphSizeOverride>) -> FontProvider {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "字体.hex",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(hex.as_bytes()).unwrap();
+    FontProvider::Unihex {
+        zip: writer.finish().unwrap().into_inner().into(),
+        size_overrides: overrides,
+    }
+}
+
+fn bundle(providers: Vec<FontProvider>) -> FontBundle {
+    FontBundle {
+        version: "fixture".into(),
+        providers,
+        partial: false,
+    }
+}
+
+fn plain(text: &str) -> StyledText<'_> {
+    StyledText {
+        text: Cow::Borrowed(text),
+        spans: Vec::new(),
+        limited: false,
+    }
+}
+
+fn glyph_pixel(preview: &RasterPreview, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * preview.width + x) * 4) as usize;
+    preview.rgba[at..at + 4].try_into().unwrap()
+}
+
+#[test]
+fn bitmap_uses_ascent_advance_and_exact_colors_from_shared_parser() {
+    let parsed = parse("&cA<green>Ж</green>漢", FormatPolicy::LOGS);
+    let result = rasterize_preview(&bundle(vec![bitmap()]), &parsed, [190; 3]).unwrap();
+    assert_eq!(result.height, 18);
+    assert_eq!(glyph_pixel(&result, 0, 10), [255, 85, 85, 255]);
+    assert_eq!(glyph_pixel(&result, 2, 10), [0; 4]);
+    assert_eq!(glyph_pixel(&result, 4, 10), [85, 255, 85, 255]);
+    assert_eq!(result.fallbacks.len(), 1);
+    let fallback = &result.fallbacks[0];
+    assert_eq!(
+        (
+            fallback.character,
+            fallback.x,
+            fallback.baseline,
+            fallback.rgb
+        ),
+        ('漢', 10., 14., [255, 85, 85])
+    );
+    assert!(result.partial);
+    assert!(!result.truncated);
+}
+
+#[test]
+fn ordered_providers_and_unihex_crop_preserve_network_font_metrics() {
+    let encoded = format!("6F22:{}\r\n10000:{}\n", "8000".repeat(16), "80".repeat(16));
+    let fonts = bundle(vec![
+        FontProvider::Space {
+            advances: BTreeMap::from([(' ', 4.), ('A', 1.)]),
+        },
+        bitmap(),
+        unifont(
+            &encoded,
+            vec![GlyphSizeOverride {
+                from: '漢',
+                to: '漢',
+                left: 0,
+                right: 15,
+            }],
+        ),
+    ]);
+    let result = rasterize_preview(&fonts, &plain("A 漢\u{10000}!"), [255; 3]).unwrap();
+    assert_eq!(glyph_pixel(&result, 0, 0), [0; 4]); // A обслужен Space, не Bitmap.
+    assert_eq!(glyph_pixel(&result, 10, 0), [255; 4]);
+    assert_eq!(glyph_pixel(&result, 11, 0), [0; 4]);
+    assert_eq!(glyph_pixel(&result, 28, 0), [255; 4]);
+    assert_eq!(result.fallbacks[0].x, 30.);
+    assert_eq!(result.fallbacks[0].character, '!');
+}
+
+#[test]
+fn layout_bounds_and_decorations_apply_without_changing_original_text() {
+    let text = "Ж".repeat(1400);
+    let source = StyledText {
+        text: Cow::Borrowed(&text),
+        spans: vec![Span {
+            range: 0..text.len(),
+            style: Style {
+                underline: true,
+                strikethrough: true,
+                bold: true,
+                italic: true,
+                ..Style::default()
+            },
+        }],
+        limited: false,
+    };
+    let result = rasterize_preview(&bundle(vec![bitmap()]), &source, [100, 150, 200]).unwrap();
+    assert!(result.truncated);
+    assert!(result.width <= MAX_WIDTH as u32 && result.height <= MAX_HEIGHT as u32);
+    assert_eq!(
+        result.rgba.len(),
+        (result.width * result.height * 4) as usize
+    );
+    assert!(result.fallbacks.is_empty());
+    assert_eq!(glyph_pixel(&result, 0, 8), [100, 150, 200, 255]);
+    assert_eq!(glyph_pixel(&result, 0, 16), [100, 150, 200, 255]);
+    assert_eq!(source.text, text);
+}
+
+#[test]
+fn hostile_provider_metadata_and_archive_lines_fall_back_without_fake_glyphs() {
+    let mut invalid = bitmap();
+    if let FontProvider::Bitmap { chars, .. } = &mut invalid {
+        chars.push("extra".into());
+    }
+    let overlong = format!("0041:{}\n", "f".repeat(1024));
+    let result = rasterize_preview(
+        &bundle(vec![invalid, unifont(&overlong, Vec::new())]),
+        &plain("A"),
+        [99; 3],
+    )
+    .unwrap();
+    assert!(result.partial);
+    assert_eq!(result.fallbacks[0].character, 'A');
+    assert!(result.rgba.iter().all(|&b| b == 0));
+    let too_many = (0..100)
+        .map(|_| FontProvider::Space {
+            advances: BTreeMap::new(),
+        })
+        .collect();
+    assert!(matches!(
+        rasterize_preview(&bundle(too_many), &plain("A"), [99; 3]),
+        Err(PreviewError::ResourceLimit)
+    ));
+}

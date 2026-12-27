@@ -1,4 +1,6 @@
 //! Глобальные настройки внешнего вида. Не зависят от egui и проекта.
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,57 @@ pub struct AppearanceSettings {
 impl AppearanceSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Источник шрифта исключительно для цветового предпросмотра, не редактора.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorPreviewFont {
+    #[default]
+    Ide,
+    Minecraft,
+    Custom(PathBuf),
+}
+
+impl ColorPreviewFont {
+    /// Дешёвая проверка метаданных настройки. Файл читает и проверяет worker
+    /// после явного выбора пользователя, не десериализация и не рендер.
+    pub fn accepts_custom_path(path: &Path) -> bool {
+        path.is_absolute()
+            && path.as_os_str().len() <= 16 * 1024
+            && path.to_str().is_some_and(|text| !text.contains('\0'))
+            && !path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("ttf") || extension.eq_ignore_ascii_case("otf")
+                })
+    }
+}
+
+/// Глобальное предпочтение отображения; версия Minecraft определяется по
+/// открытой сборке, а не сохраняется вместе с настройкой интерфейса.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ColorPreviewSettings {
+    pub enabled: bool,
+    pub font: ColorPreviewFont,
+}
+
+impl ColorPreviewSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        match &self.font {
+            ColorPreviewFont::Ide | ColorPreviewFont::Minecraft => true,
+            ColorPreviewFont::Custom(path) => ColorPreviewFont::accepts_custom_path(path),
+        }
     }
 }
 

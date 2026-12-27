@@ -1,0 +1,74 @@
+//! Версионные шрифты Minecraft для предпросмотра, не тема редактора.
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+mod manifest;
+pub mod render;
+mod repository;
+mod resources;
+
+pub use repository::FontRepository;
+
+#[derive(Clone, Debug)]
+pub struct FontBundle {
+    pub version: String,
+    /// Порядок провайдеров оригинального default font после разрешения ссылок.
+    pub providers: Vec<FontProvider>,
+    /// Некоторые провайдеры не поддерживаются; недостающие глифы рисует IDE.
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum FontProvider {
+    Space {
+        advances: BTreeMap<char, f32>,
+    },
+    Bitmap {
+        png: Arc<[u8]>,
+        height: u16,
+        ascent: i16,
+        chars: Vec<String>,
+    },
+    Unihex {
+        zip: Arc<[u8]>,
+        size_overrides: Vec<GlyphSizeOverride>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GlyphSizeOverride {
+    pub from: char,
+    pub to: char,
+    pub left: u8,
+    pub right: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontError {
+    InvalidVersion,
+    VersionNotFound,
+    Unsupported,
+    Network,
+    Integrity,
+    Format,
+    Limit,
+    Storage,
+    Cancelled,
+}
+
+impl fmt::Display for FontError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::InvalidVersion => "Недопустимый идентификатор версии Minecraft",
+            Self::VersionNotFound => "Версия не найдена в каталоге Mojang",
+            Self::Unsupported => "Провайдеры шрифта этой версии не поддерживаются",
+            Self::Network => "Не удалось получить данные с серверов Mojang",
+            Self::Integrity => "Размер или контрольная сумма ресурса Mojang не совпали",
+            Self::Format => "Некорректный формат ресурсов шрифта",
+            Self::Limit => "Превышен лимит ресурсов шрифта или хранилища",
+            Self::Storage => "Хранилище шрифтов недоступно или занято",
+            Self::Cancelled => "Загрузка шрифта отменена",
+        })
+    }
+}
+
+impl std::error::Error for FontError {}

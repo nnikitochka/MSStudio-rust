@@ -7,15 +7,18 @@ use super::{
     widgets::{color, section, text},
 };
 use crate::{
-    localization::Key,
-    presentation::{SettingsAction, SettingsModel},
-    theme::metrics,
+    localization::{Key, Localization},
+    presentation::{
+        ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage,
+        display_native_path,
+    },
+    theme::{Palette, metrics},
 };
 use eframe::egui::{
     self, Align, Align2, ComboBox, Frame, Id, Layout, Modal, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use msstudio::appearance::{AppearanceScale, InterfaceFont, MonoFont};
+use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
 fn interface_key(font: InterfaceFont) -> Key {
     match font {
@@ -44,8 +47,7 @@ struct SettingsLayout {
 }
 
 fn settings_size(viewport: Vec2) -> Vec2 {
-    // Only one settings page exists today. Use a compact preferred size
-    // instead of filling the desktop; still adapt to the scaled viewport.
+    // Компактное окно настроек, с прокруткой страниц вместо расширения на весь экран.
     (viewport - vec2(32., 40.))
         .max(vec2(280., 240.))
         .min(vec2(700., 370.))
@@ -162,6 +164,127 @@ pub(super) fn take_interface_scale(
         });
     });
     consumed.then_some(scale)
+}
+
+fn preview_font_key(font: &ColorPreviewFont) -> Key {
+    match font {
+        ColorPreviewFont::Ide => Key::SettingsColorFontIde,
+        ColorPreviewFont::Minecraft => Key::SettingsColorFontMinecraft,
+        ColorPreviewFont::Custom(_) => Key::SettingsColorFontCustom,
+    }
+}
+
+fn color_preview_page(
+    ui: &mut Ui,
+    t: Localization,
+    palette: &Palette,
+    model: &SettingsModel<'_>,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let mut enabled = model.color_draft.enabled;
+    let toggle = ui.checkbox(&mut enabled, t.text(Key::SettingsColorPreviewEnable));
+    #[cfg(test)]
+    super::test_support::ui_lab::observe::scroll_response(
+        ui,
+        "settings.color-preview.toggle",
+        &toggle,
+    );
+    if toggle.changed() {
+        actions.push(SettingsAction::ColorPreviewEnabled(enabled));
+    }
+    ui.weak(t.text(Key::SettingsColorPreviewHint));
+    ui.add_space(5.);
+    field(ui, t.text(Key::SettingsColorPreviewFont), |ui, width| {
+        settings_combo("color-preview-font", width)
+            .selected_text(t.text(preview_font_key(&model.color_draft.font)))
+            .show_ui(ui, |ui| {
+                for font in [ColorPreviewFont::Ide, ColorPreviewFont::Minecraft] {
+                    if ui
+                        .selectable_label(
+                            model.color_draft.font == font,
+                            t.text(preview_font_key(&font)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(SettingsAction::ColorPreviewFont(font));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !model.choosing_custom_font,
+                        egui::Button::selectable(
+                            matches!(model.color_draft.font, ColorPreviewFont::Custom(_)),
+                            t.text(Key::SettingsColorFontCustom),
+                        ),
+                    )
+                    .clicked()
+                {
+                    actions.push(SettingsAction::ChooseColorPreviewFont);
+                }
+            });
+    });
+    match &model.color_draft.font {
+        ColorPreviewFont::Ide => {}
+        ColorPreviewFont::Minecraft => {
+            if let Some(version) = model.minecraft_version {
+                ui.label(
+                    t.text(Key::SettingsColorFontVersion)
+                        .replace("{version}", version),
+                );
+                let (status_key, can_download) = match model.minecraft_font_status {
+                    ColorPreviewResourceStatus::Missing => (Key::SettingsColorFontMissing, true),
+                    ColorPreviewResourceStatus::Loading => (Key::SettingsColorFontLoading, false),
+                    ColorPreviewResourceStatus::Ready => (Key::SettingsColorFontReady, false),
+                    ColorPreviewResourceStatus::Partial => {
+                        (Key::SettingsColorFontReadyPartial, false)
+                    }
+                    ColorPreviewResourceStatus::Failed => (Key::SettingsColorFontFailed, true),
+                };
+                ui.weak(t.text(status_key));
+                let download = ui.add_enabled(
+                    can_download,
+                    modal_action::dialog_button(t.text(Key::SettingsColorFontDownload)),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::scroll_response(
+                    ui,
+                    "settings.color-preview.download",
+                    &download,
+                );
+                if download.clicked() {
+                    actions.push(SettingsAction::DownloadMinecraftFonts);
+                }
+            } else {
+                ui.weak(t.text(Key::SettingsColorFontUnknownVersion));
+                ui.add_enabled(
+                    false,
+                    modal_action::dialog_button(t.text(Key::SettingsColorFontDownload)),
+                );
+            }
+        }
+        ColorPreviewFont::Custom(path) => {
+            if let Some(name) = path.file_name() {
+                let response = ui.add(egui::Label::new(name.to_string_lossy()).truncate());
+                if response.hovered() {
+                    response.on_hover_text(display_native_path(path));
+                }
+            }
+            if ui
+                .add_enabled(
+                    !model.choosing_custom_font,
+                    modal_action::dialog_button(t.text(Key::SettingsColorFontChoose)),
+                )
+                .clicked()
+            {
+                actions.push(SettingsAction::ChooseColorPreviewFont);
+            }
+        }
+    }
+    if model.choosing_custom_font {
+        ui.weak(t.text(Key::SettingsColorFontChoosing));
+    } else if model.custom_font_error {
+        ui.colored_label(color(palette.danger), t.text(Key::SettingsColorFontInvalid));
+    }
 }
 
 impl Studio {
@@ -294,24 +417,60 @@ impl Studio {
                         actions.push(SettingsAction::ResetSearch);
                     }
                 }
-                if model.matches_appearance {
+                let mut top = search.bottom() + 10.;
+                for (page, label, visible) in [
+                    (
+                        SettingsPage::Appearance,
+                        Key::SettingsAppearance,
+                        model.matches_appearance,
+                    ),
+                    (
+                        SettingsPage::ColorPreview,
+                        Key::SettingsColorPreview,
+                        model.matches_color_preview,
+                    ),
+                ] {
+                    if !visible {
+                        continue;
+                    }
                     let row = side
                         .shrink2(vec2(8., 0.))
-                        .with_min_y(search.bottom() + 10.)
-                        .with_max_y(search.bottom() + 10. + metrics::TREE_ROW_HEIGHT);
-                    ui.painter().rect_filled(
-                        row,
-                        metrics::CONTROL_RADIUS,
-                        color(palette.selection),
-                    );
+                        .with_min_y(top)
+                        .with_max_y(top + metrics::TREE_ROW_HEIGHT);
+                    top = row.bottom();
+                    let response = ui.interact(row, id.with(("page", page)), Sense::click());
+                    #[cfg(test)]
+                    if page == SettingsPage::ColorPreview {
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "settings.color-preview.page",
+                            &response,
+                        );
+                    }
+                    if model.page == Some(page) || response.hovered() {
+                        ui.painter().rect_filled(
+                            row,
+                            metrics::CONTROL_RADIUS,
+                            color(if model.page == Some(page) {
+                                palette.selection
+                            } else {
+                                palette.row_hover
+                            }),
+                        );
+                    }
                     text(
-                        &ui.painter().with_clip_rect(row),
+                        &ui.painter().with_clip_rect(row.shrink2(vec2(4., 0.))),
                         row.left_center() + vec2(8., 0.),
                         Align2::LEFT_CENTER,
-                        t.text(Key::SettingsAppearance),
+                        t.text(label),
                         metrics::BODY_SIZE,
                         palette.primary,
                     );
+                    if response.on_hover_text(t.text(label)).clicked() {
+                        actions.push(SettingsAction::Page(page));
+                    }
+                }
+                if model.page == Some(SettingsPage::Appearance) {
                     let mut page = section(
                         ui,
                         id.with("appearance"),
@@ -421,6 +580,23 @@ impl Studio {
                                         }
                                     });
                             });
+                        });
+                } else if model.page == Some(SettingsPage::ColorPreview) {
+                    let mut page = section(
+                        ui,
+                        id.with("color-preview"),
+                        main.shrink2(vec2(20., 16.)),
+                        Layout::top_down(Align::Min),
+                    );
+                    modal_action::dialog_style(&mut page);
+                    modal_action::title(&mut page, t.text(Key::SettingsColorPreview));
+                    page.separator();
+                    ScrollArea::vertical()
+                        .id_salt(id.with("color-preview-scroll"))
+                        .max_height(page.available_height())
+                        .auto_shrink([false, true])
+                        .show_island(&mut page, |ui| {
+                            color_preview_page(ui, t, palette, &model, &mut actions)
                         });
                 } else {
                     text(

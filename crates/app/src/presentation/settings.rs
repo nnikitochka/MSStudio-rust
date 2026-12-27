@@ -1,16 +1,51 @@
 //! Настройки приложения: черновик, поиск и подтверждение отделены от UI.
+use std::path::PathBuf;
+
 use super::{Effect, Presentation};
-use crate::domain::appearance::{AppearanceScale, AppearanceSettings, InterfaceFont, MonoFont};
+use crate::domain::appearance::{
+    AppearanceScale, AppearanceSettings, ColorPreviewFont, ColorPreviewSettings, InterfaceFont,
+    MonoFont,
+};
 use crate::localization::{Key, Localization};
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum SettingsPage {
+    #[default]
+    Appearance,
+    ColorPreview,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorPreviewResourceStatus {
+    #[default]
+    Missing,
+    Loading,
+    Ready,
+    Partial,
+    Failed,
+}
+
+#[derive(Default)]
+struct ColorPreviewResource {
+    version: Option<String>,
+    status: ColorPreviewResourceStatus,
+}
 
 #[derive(Default)]
 pub(super) struct SettingsState {
     pub(super) current: AppearanceSettings,
+    pub(super) color_preview: ColorPreviewSettings,
+    resource: ColorPreviewResource,
+    next_picker: u64,
     dialog: Option<Dialog>,
 }
 
 struct Dialog {
     draft: AppearanceSettings,
+    color_draft: ColorPreviewSettings,
+    page: SettingsPage,
+    pending_picker: Option<u64>,
+    custom_font_error: bool,
     query: String,
     focus_search: bool,
 }
@@ -18,8 +53,15 @@ struct Dialog {
 pub struct SettingsModel<'a> {
     pub query: &'a str,
     pub draft: AppearanceSettings,
+    pub color_draft: &'a ColorPreviewSettings,
     pub dirty: bool,
+    pub page: Option<SettingsPage>,
     pub matches_appearance: bool,
+    pub matches_color_preview: bool,
+    pub minecraft_version: Option<&'a str>,
+    pub minecraft_font_status: ColorPreviewResourceStatus,
+    pub choosing_custom_font: bool,
+    pub custom_font_error: bool,
     pub focus_search: bool,
 }
 
@@ -31,35 +73,102 @@ pub enum SettingsAction {
     MonoFont(MonoFont),
     Scale(AppearanceScale),
     EditorScale(AppearanceScale),
+    Page(SettingsPage),
+    ColorPreviewEnabled(bool),
+    ColorPreviewFont(ColorPreviewFont),
+    ChooseColorPreviewFont,
+    DownloadMinecraftFonts,
     Apply,
     Ok,
     Cancel,
 }
 
-fn matches(query: &str, localization: Localization) -> bool {
-    let query = query.trim().to_lowercase();
-    [
-        Key::SettingsAppearance,
-        Key::SettingsTheme,
-        Key::SettingsLanguage,
-        Key::SettingsInterfaceFont,
-        Key::SettingsMonoFont,
-        Key::SettingsScale,
-        Key::SettingsEditorScale,
-        Key::SettingsThemeValue,
-        Key::SettingsLanguageValue,
-        Key::SettingsInter,
-        Key::SettingsUbuntu,
-        Key::SettingsJetBrains,
-        Key::SettingsHack,
-    ]
-    .into_iter()
-    .any(|key| localization.text(key).to_lowercase().contains(&query))
+const APPEARANCE_KEYS: &[Key] = &[
+    Key::SettingsAppearance,
+    Key::SettingsTheme,
+    Key::SettingsLanguage,
+    Key::SettingsInterfaceFont,
+    Key::SettingsMonoFont,
+    Key::SettingsScale,
+    Key::SettingsEditorScale,
+    Key::SettingsThemeValue,
+    Key::SettingsLanguageValue,
+    Key::SettingsInter,
+    Key::SettingsUbuntu,
+    Key::SettingsJetBrains,
+    Key::SettingsHack,
+];
+
+const COLOR_PREVIEW_KEYS: &[Key] = &[
+    Key::SettingsColorPreview,
+    Key::SettingsColorPreviewEnable,
+    Key::SettingsColorPreviewFont,
+    Key::SettingsColorFontIde,
+    Key::SettingsColorFontMinecraft,
+    Key::SettingsColorFontCustom,
+    Key::SettingsColorFontDownload,
+    Key::SettingsColorFontChoose,
+];
+
+fn matches(query: &str, localization: Localization, keys: &[Key]) -> bool {
+    query.is_empty()
+        || keys
+            .iter()
+            .any(|key| localization.text(*key).to_lowercase().contains(query))
 }
 
 impl Presentation {
     pub fn appearance(&self) -> AppearanceSettings {
         self.settings.current
+    }
+
+    pub fn color_preview_settings(&self) -> &ColorPreviewSettings {
+        &self.settings.color_preview
+    }
+
+    /// Публикация состояния из источника ресурсов после выбора сборки или
+    /// ответа worker. При отсутствии версии результат прошлого корня не виден.
+    pub fn set_color_preview_resource(
+        &mut self,
+        version: Option<String>,
+        status: ColorPreviewResourceStatus,
+    ) -> bool {
+        let status = if version.is_some() {
+            status
+        } else {
+            ColorPreviewResourceStatus::Missing
+        };
+        let resource = &mut self.settings.resource;
+        if resource.version == version && resource.status == status {
+            return false;
+        }
+        *resource = ColorPreviewResource { version, status };
+        true
+    }
+
+    /// Worker уже проверил содержимое TTF/OTF. Сохраняем путь лишь в черновике
+    /// того диалога, где начат выбор; закрытие/отмена инвалидируют ответ.
+    pub fn complete_color_preview_font(
+        &mut self,
+        request: u64,
+        result: Result<Option<PathBuf>, ()>,
+    ) -> bool {
+        let Some(dialog) = &mut self.settings.dialog else {
+            return false;
+        };
+        if dialog.pending_picker != Some(request) {
+            return false;
+        }
+        dialog.pending_picker = None;
+        dialog.custom_font_error = false;
+        match result {
+            Ok(Some(path)) if ColorPreviewFont::accepts_custom_path(&path) => {
+                dialog.color_draft.font = ColorPreviewFont::Custom(path);
+            }
+            Ok(None) => {}
+            Ok(Some(_)) | Err(()) => dialog.custom_font_error = true,
+        }
+        true
     }
 
     pub(super) fn settings_open(&self) -> bool {
@@ -80,6 +189,10 @@ impl Presentation {
         self.show_menu = false;
         self.settings.dialog = Some(Dialog {
             draft: self.settings.current,
+            color_draft: self.settings.color_preview.clone(),
+            page: SettingsPage::Appearance,
+            pending_picker: None,
+            custom_font_error: false,
             query: String::new(),
             focus_search: true,
         });
@@ -88,11 +201,30 @@ impl Presentation {
 
     pub fn settings_model(&self) -> Option<SettingsModel<'_>> {
         let dialog = self.settings.dialog.as_ref()?;
+        let query = dialog.query.trim().to_lowercase();
+        let matches_appearance = matches(&query, self.localization, APPEARANCE_KEYS);
+        let matches_color_preview = matches(&query, self.localization, COLOR_PREVIEW_KEYS);
+        let page = match (dialog.page, matches_appearance, matches_color_preview) {
+            (SettingsPage::Appearance, true, _) | (SettingsPage::ColorPreview, _, true) => {
+                Some(dialog.page)
+            }
+            (_, true, _) => Some(SettingsPage::Appearance),
+            (_, _, true) => Some(SettingsPage::ColorPreview),
+            _ => None,
+        };
         Some(SettingsModel {
             query: &dialog.query,
             draft: dialog.draft,
-            dirty: dialog.draft != self.settings.current,
-            matches_appearance: matches(&dialog.query, self.localization),
+            color_draft: &dialog.color_draft,
+            dirty: dialog.draft != self.settings.current
+                || dialog.color_draft != self.settings.color_preview,
+            page,
+            matches_appearance,
+            matches_color_preview,
+            minecraft_version: self.settings.resource.version.as_deref(),
+            minecraft_font_status: self.settings.resource.status,
+            choosing_custom_font: dialog.pending_picker.is_some(),
+            custom_font_error: dialog.custom_font_error,
             focus_search: dialog.focus_search,
         })
     }
@@ -128,9 +260,11 @@ impl Presentation {
             }
             SettingsAction::Apply | SettingsAction::Ok => {
                 let close = matches!(action, SettingsAction::Ok);
-                let changed = self.settings.current != dialog.draft;
+                let changed = self.settings.current != dialog.draft
+                    || self.settings.color_preview != dialog.color_draft;
                 if changed {
                     self.settings.current = dialog.draft;
+                    self.settings.color_preview.clone_from(&dialog.color_draft);
                     self.session_changed();
                 }
                 if close {
@@ -180,6 +314,62 @@ impl Presentation {
                 }
                 dialog.draft.editor_scale = scale;
                 Effect::Changed
+            }
+            SettingsAction::Page(page) => {
+                if dialog.page == page {
+                    return Effect::None;
+                }
+                dialog.page = page;
+                Effect::Changed
+            }
+            SettingsAction::ColorPreviewEnabled(enabled) => {
+                if dialog.color_draft.enabled == enabled {
+                    return Effect::None;
+                }
+                dialog.color_draft.enabled = enabled;
+                Effect::Changed
+            }
+            SettingsAction::ColorPreviewFont(font) => {
+                // Свой файл появляется только после ответа worker на выбор.
+                if matches!(font, ColorPreviewFont::Custom(_))
+                    || (dialog.color_draft.font == font
+                        && dialog.pending_picker.is_none()
+                        && !dialog.custom_font_error)
+                {
+                    return Effect::None;
+                }
+                dialog.pending_picker = None;
+                dialog.custom_font_error = false;
+                dialog.color_draft.font = font;
+                Effect::Changed
+            }
+            SettingsAction::ChooseColorPreviewFont => {
+                if dialog.pending_picker.is_some() {
+                    return Effect::None;
+                }
+                let Some(request) = self.settings.next_picker.checked_add(1) else {
+                    return Effect::None;
+                };
+                self.settings.next_picker = request;
+                dialog.pending_picker = Some(request);
+                dialog.custom_font_error = false;
+                Effect::ChooseColorPreviewFont(request)
+            }
+            SettingsAction::DownloadMinecraftFonts => {
+                let resource = &mut self.settings.resource;
+                if dialog.color_draft.font != ColorPreviewFont::Minecraft
+                    || !matches!(
+                        resource.status,
+                        ColorPreviewResourceStatus::Missing | ColorPreviewResourceStatus::Failed
+                    )
+                {
+                    return Effect::None;
+                }
+                let Some(version) = resource.version.clone() else {
+                    return Effect::None;
+                };
+                resource.status = ColorPreviewResourceStatus::Loading;
+                Effect::DownloadMinecraftFonts(version)
             }
             SettingsAction::Scale(scale) => {
                 if dialog.draft.scale == scale {
@@ -239,5 +429,158 @@ mod tests {
         state.dispatch_settings(SettingsAction::Scale(AppearanceScale::Percent90));
         state.dispatch_settings(SettingsAction::Cancel);
         assert_eq!(state.appearance().scale, AppearanceScale::Percent125);
+    }
+
+    #[test]
+    fn color_page_is_searchable_and_only_applied_preference_is_persisted() {
+        let mut state = Presentation::demo(Localization::russian());
+        let revision = state.session_revision();
+        assert_eq!(
+            *state.color_preview_settings(),
+            ColorPreviewSettings::default()
+        );
+        assert_eq!(state.dispatch(Action::OpenSettings), Effect::Changed);
+        assert_eq!(
+            state.settings_model().unwrap().page,
+            Some(SettingsPage::Appearance)
+        );
+        state.dispatch_settings(SettingsAction::Search("ПАРСЕР цветов".into()));
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.page, Some(SettingsPage::ColorPreview));
+        assert!(model.matches_color_preview && !model.matches_appearance);
+        state.dispatch_settings(SettingsAction::ColorPreviewEnabled(true));
+        state.dispatch_settings(SettingsAction::ColorPreviewFont(
+            ColorPreviewFont::Minecraft,
+        ));
+        assert!(state.settings_model().unwrap().dirty);
+        assert_eq!(
+            *state.color_preview_settings(),
+            ColorPreviewSettings::default()
+        );
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Cancel),
+            Effect::Changed
+        );
+        assert_eq!(state.session_revision(), revision);
+
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::ColorPreview));
+        state.dispatch_settings(SettingsAction::ColorPreviewEnabled(true));
+        state.dispatch_settings(SettingsAction::ColorPreviewFont(
+            ColorPreviewFont::Minecraft,
+        ));
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Apply),
+            Effect::AppearanceChanged
+        );
+        assert_eq!(
+            state.settings_model().unwrap().page,
+            Some(SettingsPage::ColorPreview)
+        );
+        assert!(!state.settings_model().unwrap().dirty);
+        let expected = ColorPreviewSettings {
+            enabled: true,
+            font: ColorPreviewFont::Minecraft,
+        };
+        assert_eq!(state.color_preview_settings(), &expected);
+        let snapshot = state.session_snapshot(Default::default());
+        assert_eq!(snapshot.color_preview, expected);
+        let mut restored = Presentation::new(Localization::russian());
+        restored.load_session(snapshot);
+        assert_eq!(restored.color_preview_settings(), &expected);
+    }
+
+    #[test]
+    fn font_download_is_bound_to_current_version_and_only_explicitly_requested() {
+        let mut state = Presentation::demo(Localization::russian());
+        state.dispatch(Action::OpenSettings);
+        assert!(state.set_color_preview_resource(
+            Some("1.21.4".into()),
+            ColorPreviewResourceStatus::Missing
+        ));
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
+            Effect::None
+        );
+        state.dispatch_settings(SettingsAction::ColorPreviewFont(
+            ColorPreviewFont::Minecraft,
+        ));
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
+            Effect::DownloadMinecraftFonts("1.21.4".into())
+        );
+        assert_eq!(
+            state.settings_model().unwrap().minecraft_font_status,
+            ColorPreviewResourceStatus::Loading
+        );
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
+            Effect::None
+        );
+        state.set_color_preview_resource(Some("1.21.4".into()), ColorPreviewResourceStatus::Failed);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
+            Effect::DownloadMinecraftFonts("1.21.4".into())
+        );
+        state.set_color_preview_resource(None, ColorPreviewResourceStatus::Ready);
+        assert_eq!(state.settings_model().unwrap().minecraft_version, None);
+        assert_eq!(
+            state.settings_model().unwrap().minecraft_font_status,
+            ColorPreviewResourceStatus::Missing
+        );
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
+            Effect::None
+        );
+        assert!(!state.color_preview_settings().enabled);
+    }
+
+    #[test]
+    fn custom_file_result_is_bound_to_dialog_and_changes_only_the_draft() {
+        let mut state = Presentation::demo(Localization::russian());
+        state.dispatch(Action::OpenSettings);
+        let Effect::ChooseColorPreviewFont(first) =
+            state.dispatch_settings(SettingsAction::ChooseColorPreviewFont)
+        else {
+            panic!("не запрошен выбор файла");
+        };
+        assert!(state.settings_model().unwrap().choosing_custom_font);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ChooseColorPreviewFont),
+            Effect::None
+        );
+        state.dispatch_settings(SettingsAction::Cancel);
+        state.dispatch(Action::OpenSettings);
+        let Effect::ChooseColorPreviewFont(second) =
+            state.dispatch_settings(SettingsAction::ChooseColorPreviewFont)
+        else {
+            panic!("не запрошен выбор файла");
+        };
+        let font = std::env::temp_dir().join("Шрифт.OTF");
+        assert!(!state.complete_color_preview_font(first, Ok(Some(font.clone()))));
+        assert!(state.complete_color_preview_font(second, Ok(Some(PathBuf::from("relative.ttf")))));
+        assert!(state.settings_model().unwrap().custom_font_error);
+        assert!(!state.settings_model().unwrap().dirty);
+        let Effect::ChooseColorPreviewFont(third) =
+            state.dispatch_settings(SettingsAction::ChooseColorPreviewFont)
+        else {
+            panic!("не запрошен выбор файла");
+        };
+        assert!(state.complete_color_preview_font(third, Ok(Some(font.clone()))));
+        assert_eq!(
+            state.settings_model().unwrap().color_draft.font,
+            ColorPreviewFont::Custom(font.clone())
+        );
+        assert_eq!(state.color_preview_settings().font, ColorPreviewFont::Ide);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Ok),
+            Effect::AppearanceChanged
+        );
+        assert!(state.settings_model().is_none());
+        assert_eq!(
+            state.color_preview_settings().font,
+            ColorPreviewFont::Custom(font)
+        );
     }
 }

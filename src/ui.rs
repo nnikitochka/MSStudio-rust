@@ -21,6 +21,7 @@ mod continuous_text;
 mod double_shift;
 mod editor;
 mod file_drop;
+mod font_file;
 mod icons;
 mod large_text;
 mod layout;
@@ -78,6 +79,7 @@ pub(crate) struct Studio {
     close_permitted: bool,
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
+    color_preview: editor::color_preview::Runtime,
     file_drop_position: Option<eframe::egui::Pos2>,
     file_drops: file_drop::DropQueue,
     #[cfg(target_os = "linux")]
@@ -201,6 +203,7 @@ impl Studio {
             close_permitted: false,
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
+            color_preview: Default::default(),
             file_drop_position: None,
             file_drops: file_drop::DropQueue::default(),
             #[cfg(target_os = "linux")]
@@ -423,6 +426,18 @@ impl Studio {
                 if scale_changed {
                     self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
                     context.request_repaint_after(Duration::from_millis(450));
+                }
+            }
+            Effect::DownloadMinecraftFonts(version) => {
+                self.color_preview.download(context, version)
+            }
+            Effect::ChooseColorPreviewFont(request) => {
+                if !self
+                    .color_preview
+                    .choose_font(context, request, self.localization)
+                {
+                    self.presentation
+                        .complete_color_preview_font(request, Err(()));
                 }
             }
             Effect::Window(action) => window::apply_window_action(context, action),
@@ -1465,6 +1480,7 @@ impl eframe::App for Studio {
         }
         if !self.empty_window && self.session_loaded {
             self.poll_project(context);
+            self.color_preview.sync(context, &mut self.presentation);
             self.pump_nbt(context);
             self.pump_autosave(context);
             self.file_drops.retain_current(&self.presentation);
@@ -1498,6 +1514,7 @@ impl eframe::App for Studio {
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
+            self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {
                 let area = self

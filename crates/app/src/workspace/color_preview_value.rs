@@ -1,0 +1,448 @@
+//! Безопасный диапазон одного литерального значения, не меняющий исходник.
+use std::ops::Range;
+
+use crate::domain::{
+    hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+    properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+    yaml::YamlHighlightKind as Y,
+};
+
+use super::{PreviewText, SyntaxAnalysis};
+use msstudio_languages::color_preview::{
+    MAX_VALUE_BYTES, is_simple_quoted as quoted, may_contain_markup,
+};
+pub use msstudio_languages::color_preview::{ValueKind, decode};
+
+const MAX_CONTEXT_BYTES: usize = 512;
+const MAX_RANGES: usize = 32;
+const MAX_SPANS: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValueRange {
+    pub range: Range<usize>,
+    pub kind: ValueKind,
+}
+
+trait Span {
+    type Kind: Copy;
+    fn range(&self) -> &Range<usize>;
+    fn kind(&self) -> Self::Kind;
+}
+
+macro_rules! span {
+    ($type:path, $kind:ty) => {
+        impl Span for $type {
+            type Kind = $kind;
+            fn range(&self) -> &Range<usize> {
+                &self.range
+            }
+            fn kind(&self) -> Self::Kind {
+                self.kind
+            }
+        }
+    };
+}
+span!(crate::domain::json::JsonHighlight, J);
+span!(crate::domain::yaml::YamlHighlight, Y);
+span!(crate::domain::toml::TomlHighlight, T);
+span!(crate::domain::properties::PropertiesHighlight, P);
+span!(crate::domain::hocon::HoconHighlight, H);
+
+/// Бинарный поиск по существующим непересекающимся диапазонам; максимум
+/// короткий скаляр и его ограниченные соседи, без анализа документа в UI.
+fn covers<S: Span>(spans: &[S], range: &Range<usize>, valid: impl Fn(S::Kind) -> bool) -> bool {
+    let index = spans.partition_point(|span| span.range().end <= range.start);
+    let mut end = range.start;
+    for span in spans[index..].iter().take(MAX_SPANS) {
+        if span.range().start > end || !valid(span.kind()) {
+            return false;
+        }
+        end = span.range().end;
+        if end >= range.end {
+            return true;
+        }
+    }
+    false
+}
+
+fn role_at<S: Span>(spans: &[S], byte: usize) -> Option<S::Kind> {
+    spans
+        .get(spans.partition_point(|span| span.range().end <= byte))
+        .filter(|span| span.range().contains(&byte))
+        .map(Span::kind)
+}
+
+fn before(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
+    let start = position.saturating_sub(MAX_CONTEXT_BYTES);
+    source.as_bytes()[start..position]
+        .iter()
+        .rposition(|byte| {
+            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
+        })
+        .map(|offset| (start + offset, source.as_bytes()[start + offset]))
+}
+
+fn after(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
+    let end = position.saturating_add(MAX_CONTEXT_BYTES).min(source.len());
+    source.as_bytes()[position..end]
+        .iter()
+        .position(|byte| {
+            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
+        })
+        .map(|offset| (position + offset, source.as_bytes()[position + offset]))
+}
+
+fn single_line<'a>(source: &'a str, range: &Range<usize>) -> Option<&'a str> {
+    if range.is_empty() || range.len() > MAX_VALUE_BYTES {
+        return None;
+    }
+    let raw = source.get(range.clone())?;
+    (!raw.contains(['\n', '\r'])).then_some(raw)
+}
+
+/// TOML красит quoted_key как String. Разрешаем только доказуемое значение
+/// после '=' либо строку внутри массива, сам диапазон которого после '='.
+fn toml_value(
+    source: &str,
+    range: &Range<usize>,
+    spans: &[crate::domain::toml::TomlHighlight],
+    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
+) -> bool {
+    match after(source, range.end, false) {
+        Some((_, b'.' | b'=')) => return false,
+        None if source.len() - range.end > MAX_CONTEXT_BYTES => return false,
+        _ => {}
+    }
+    let assigned = |start| {
+        before(source, start, false).is_some_and(|(byte, symbol)| {
+            symbol == b'=' && role_at(spans, byte) == Some(T::Punctuation)
+        })
+    };
+    assigned(range.start)
+        || ancestors.take(MAX_RANGES).any(|(outer, _)| {
+            outer.start < range.start
+                && outer.end >= range.end
+                && source.as_bytes().get(outer.start) == Some(&b'[')
+                && source.as_bytes().get(outer.end.saturating_sub(1)) == Some(&b']')
+                && role_at(spans, outer.start) == Some(T::Punctuation)
+                && assigned(outer.start)
+        })
+}
+
+/// Явные/сложные YAML-ключи намеренно не входят в область preview даже
+/// тогда, когда референсный highlighter красит их как обычный scalar.
+fn yaml_value(
+    source: &str,
+    range: &Range<usize>,
+    spans: &[crate::domain::yaml::YamlHighlight],
+    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
+) -> bool {
+    let punctuation =
+        |(offset, ch): (usize, u8)| (role_at(spans, offset) == Some(Y::Punctuation)).then_some(ch);
+    if !before(source, range.start, false)
+        .and_then(punctuation)
+        .is_some_and(|ch| matches!(ch, b':' | b'-' | b'[' | b','))
+    {
+        return false;
+    }
+    for (index, (outer, _)) in ancestors.take(MAX_RANGES + 1).enumerate() {
+        // Нельзя подтвердить отсутствие сложного ключа, если оставшаяся
+        // цепочка предков или внешний контекст не поместились в бюджет.
+        if index == MAX_RANGES {
+            return false;
+        }
+        let left = before(source, outer.start, true);
+        let right = after(source, outer.end, true);
+        if left.is_none() && outer.start > MAX_CONTEXT_BYTES
+            || right.is_none() && source.len() - outer.end > MAX_CONTEXT_BYTES
+            || left.and_then(punctuation) == Some(b'?')
+            || right.and_then(punctuation) == Some(b':')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn hocon_value(
+    source: &str,
+    range: &Range<usize>,
+    spans: &[crate::domain::hocon::HoconHighlight],
+) -> bool {
+    let starts_value = before(source, range.start, false).is_some_and(|(offset, ch)| {
+        matches!(ch, b'=' | b':' | b'[' | b',') && role_at(spans, offset) == Some(H::Punctuation)
+    });
+    let ends_value = match after(source, range.end, false) {
+        None => source.len() - range.end <= MAX_CONTEXT_BYTES,
+        Some((_, b'\r' | b'\n' | b'}' | b']' | b',' | b'#')) => true,
+        Some((index, b'/')) => source.as_bytes().get(index + 1) == Some(&b'/'),
+        _ => false,
+    };
+    starts_value && ends_value
+}
+
+/// Только текущий полный структурный снимок без ошибок. В частности, визуальная
+/// проекция старой подсветки при незаконченной проверке не даёт разрешения на hover.
+pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
+    let source = &*document.text;
+    if !source.is_char_boundary(byte) || byte >= source.len() {
+        return None;
+    }
+    let analysis = document.analysis()?;
+    let make = |range: Range<usize>, kind| {
+        let raw = single_line(source, &range)?;
+        may_contain_markup(raw).then_some(ValueRange { range, kind })
+    };
+    match analysis {
+        SyntaxAnalysis::Json(a) if a.has_structure() && a.diagnostics.is_empty() => {
+            let (range, _) = a
+                .selection_ranges(byte)
+                .take(MAX_RANGES)
+                .find(|(_, quoted)| *quoted)?;
+            if !quoted(single_line(source, &range)?)
+                || !covers(&a.highlights, &range, |kind| {
+                    matches!(kind, J::String | J::Escape)
+                })
+            {
+                return None;
+            }
+            make(range, ValueKind::Json)
+        }
+        SyntaxAnalysis::Toml(a) if a.has_structure() && a.diagnostics.is_empty() => {
+            let (range, _) = a
+                .selection_ranges(byte)
+                .take(MAX_RANGES)
+                .find(|(_, quoted)| *quoted)?;
+            if !quoted(single_line(source, &range)?)
+                || !covers(&a.highlights, &range, |kind| {
+                    matches!(kind, T::String | T::Escape)
+                })
+                || !toml_value(source, &range, &a.highlights, a.selection_ranges(byte))
+            {
+                return None;
+            }
+            make(range, ValueKind::Toml)
+        }
+        SyntaxAnalysis::Yaml(a) if a.has_structure() && a.diagnostics.is_empty() => {
+            let spans = &a.highlights;
+            let span = spans.get(spans.partition_point(|span| span.range.end <= byte))?;
+            if !span.range.contains(&byte) || !matches!(span.kind, Y::Plain | Y::Quoted) {
+                return None;
+            }
+            let range = span.range.clone();
+            let raw = single_line(source, &range)?;
+            if (span.kind == Y::Quoted && !quoted(raw))
+                || (span.kind == Y::Plain && raw.starts_with(['|', '>', '%']))
+                || !a
+                    .selection_ranges(byte)
+                    .take(MAX_RANGES)
+                    .any(|(outer, is_quoted)| {
+                        outer == range && (span.kind != Y::Quoted || is_quoted)
+                    })
+                || !yaml_value(source, &range, spans, a.selection_ranges(byte))
+            {
+                return None;
+            }
+            make(range, ValueKind::Yaml)
+        }
+        SyntaxAnalysis::Properties(a) if a.has_structure() && a.diagnostics.is_empty() => {
+            let mut ancestors = a.selection_ranges(byte).take(MAX_RANGES);
+            let (range, _) = ancestors.next()?;
+            single_line(source, &range)?;
+            // У value независимый диапазон внутри записи; у ключа, даже
+            // целиком состоящего из escape, начало записи то же самое.
+            if !ancestors.any(|(outer, _)| outer.start < range.start)
+                || !covers(&a.highlights, &range, |kind| {
+                    matches!(kind, P::Value | P::Escape)
+                })
+            {
+                return None;
+            }
+            make(range, ValueKind::Properties)
+        }
+        SyntaxAnalysis::Hocon(a) if a.has_structure() && a.diagnostics.is_empty() => {
+            // Include-аргумент не имеет структурного quoted-value диапазона,
+            // подстановки и конкатенации не являются автономным литералом.
+            let (range, is_quoted) = a.selection_ranges(byte).take(MAX_RANGES).next()?;
+            let raw = single_line(source, &range)?;
+            if is_quoted != quoted(raw)
+                || !covers(&a.highlights, &range, |kind| {
+                    matches!(kind, H::String | H::Escape)
+                })
+                || !hocon_value(source, &range, &a.highlights)
+            {
+                return None;
+            }
+            make(range, ValueKind::Hocon)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, sync::Arc};
+
+    fn doc(name: &str, text: &str) -> PreviewText {
+        PreviewText::for_path(text.to_owned(), Path::new(name))
+    }
+
+    fn point(document: &PreviewText, needle: &str) -> usize {
+        document
+            .text
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?}"))
+    }
+
+    fn value(document: &PreviewText, needle: &str, raw: &str, decoded: &str) {
+        let at = at(document, point(document, needle))
+            .unwrap_or_else(|| panic!("missing value at {needle:?}"));
+        assert_eq!(&document.text[at.range.clone()], raw);
+        assert_eq!(
+            decode(at.kind, &document.text[at.range]).as_deref(),
+            Some(decoded)
+        );
+    }
+
+    fn rejected(document: &PreviewText, needle: &str) {
+        assert!(
+            at(document, point(document, needle)).is_none(),
+            "false candidate at {needle:?}"
+        );
+    }
+
+    #[test]
+    fn json_values_join_split_escapes_but_exclude_keys_urls_and_literals() {
+        let d = doc(
+            "x.json",
+            r#"{"&cKey":"literal","v":"\u0026aHi \u00a7e!","url":"https://host/path?x=3&abc=1#ff0000","plain":"<player>","literal":"\\u0026aNo","arr":["<#10aabb>ok", 42]}"#,
+        );
+        value(&d, "u00a7", r#""\u0026aHi \u00a7e!""#, "&aHi §e!");
+        value(&d, "<#10aabb>", r#""<#10aabb>ok""#, "<#10aabb>ok");
+        for needle in ["&cKey", "https://", "<player>", "u0026aNo", "42"] {
+            rejected(&d, needle);
+        }
+        assert!(decode(ValueKind::Json, r#""\\<red>literal""#).is_none());
+        assert!(decode(ValueKind::Json, r#""\u00ZZ&a""#).is_none());
+    }
+
+    #[test]
+    fn yaml_values_and_sequences_exclude_explicit_and_implicit_keys() {
+        let d = doc(
+            "x.yml",
+            "'&cKey': literal\nmsg: '&aHello'\nplain: hello <green>world\nlist:\n  - \"\\u00a7bColor\"\n# &8Comment\nurl: 'https://x/?a=b&abc=2#ff0000'\n? '&dExplicit'\n: literal\n? ['&eComplex']\n: literal\nanchor: &foo '&aAnchored'\n",
+        );
+        value(&d, "&aHello", "'&aHello'", "&aHello");
+        value(&d, "<green>", "hello <green>world", "hello <green>world");
+        value(&d, "u00a7", "\"\\u00a7bColor\"", "§bColor");
+        for needle in [
+            "&cKey",
+            "&8Comment",
+            "https://",
+            "&dExplicit",
+            "&eComplex",
+            "&aAnchored",
+        ] {
+            rejected(&d, needle);
+        }
+        assert_eq!(
+            decode(ValueKind::Yaml, "'&aIt''s ok'").as_deref(),
+            Some("&aIt's ok")
+        );
+        assert!(decode(ValueKind::Yaml, "&foo '&a' ").is_none());
+        assert!(decode(ValueKind::Yaml, "\"\\q&a\"").is_none());
+    }
+
+    #[test]
+    fn toml_quoted_keys_look_like_strings_but_only_values_are_candidates() {
+        let d = doc(
+            "x.toml",
+            "\"&cKey\" = 'literal'\nmsg = \"\\u0026aHello\"\narr = ['<red>one', ['&btwo']]\ninline = {\"&dInnerKey\" = '&aInnerValue'}\n# &fComment\nurl = 'https://host/?x=1&abc=2'\n[\"&eTable\"]\n'&6Dotted'.leaf = 'no'\n",
+        );
+        value(&d, "u0026", "\"\\u0026aHello\"", "&aHello");
+        value(&d, "<red>", "'<red>one'", "<red>one");
+        value(&d, "&btwo", "'&btwo'", "&btwo");
+        value(&d, "&aInnerValue", "'&aInnerValue'", "&aInnerValue");
+        for needle in [
+            "&cKey",
+            "&dInnerKey",
+            "&fComment",
+            "https://",
+            "&eTable",
+            "&6Dotted",
+        ] {
+            rejected(&d, needle);
+        }
+        assert!(decode(ValueKind::Toml, "\"\\q&a\"").is_none());
+    }
+
+    #[test]
+    fn properties_exact_value_range_and_utf16_escapes() {
+        let d = doc(
+            "x.properties",
+            "&cKey=plain\nmsg=\\u0026aHi \\uD83D\\uDE00\n# &bComment\nurl=https://host/?x=1&abc=2\n\\u0026\\u0064\\u004B=plain\nnumber=123\n",
+        );
+        value(&d, "uD83D", "\\u0026aHi \\uD83D\\uDE00", "&aHi 😀");
+        for needle in ["&cKey", "&bComment", "https://", "u0064", "123"] {
+            rejected(&d, needle);
+        }
+        assert!(decode(ValueKind::Properties, "&a\\uZZZZ").is_none());
+        assert!(decode(ValueKind::Properties, "&a\\uD800").is_none());
+    }
+
+    #[test]
+    fn hocon_rejects_key_include_and_concatenation() {
+        let d = doc(
+            "x.conf",
+            "\"&cKey\" = \"literal\"\nmsg = \"\\u0026aHi\"\ninclude \"&bfile\"\nconcat = \"&dStart\" ${thing}\narray = [\"&aItem\"]\n# &fComment\nurl = \"https://host/?x=1&abc=2\"\n",
+        );
+        value(&d, "u0026", "\"\\u0026aHi\"", "&aHi");
+        value(&d, "&aItem", "\"&aItem\"", "&aItem");
+        for needle in ["&cKey", "&bfile", "&dStart", "&fComment", "https://"] {
+            rejected(&d, needle);
+        }
+        assert!(decode(ValueKind::Hocon, "${&aOther}").is_none());
+    }
+
+    #[test]
+    fn lost_context_is_not_proof_of_value_role() {
+        let long_key = doc(
+            "x.toml",
+            &format!(
+                "arr = [{{\"&cKey\"{}= '&aValue'}}]",
+                " ".repeat(MAX_CONTEXT_BYTES + 1)
+            ),
+        );
+        rejected(&long_key, "&cKey");
+        let complex = doc(
+            "x.yml",
+            &format!("? {}'&eInner'{}\n: value\n", "[".repeat(18), "]".repeat(18)),
+        );
+        rejected(&complex, "&eInner");
+        let late_colon = doc(
+            "x.yml",
+            &format!(
+                "? ['&fKey']{}\n: value\n",
+                " ".repeat(MAX_CONTEXT_BYTES + 1)
+            ),
+        );
+        rejected(&late_colon, "&fKey");
+    }
+
+    #[test]
+    fn stale_invalid_scripts_and_over_budget_values_are_not_candidates() {
+        let d = doc("x.json", r#"{"v":"&aHi"}"#);
+        let stale = d.projected_for_test(Arc::from(r#"{"v":"&bHi"}"#));
+        rejected(&stale, "&bHi");
+        let invalid = doc("x.json", r#"{"v":"&aHi",}"#);
+        rejected(&invalid, "&aHi");
+        let script = doc("x.sh", "echo '&aHi'");
+        rejected(&script, "&aHi");
+        let long = doc(
+            "x.json",
+            &format!("{{\"v\":\"&a{}\"}}", "x".repeat(MAX_VALUE_BYTES)),
+        );
+        rejected(&long, "&a");
+    }
+}

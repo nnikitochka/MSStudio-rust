@@ -17,7 +17,7 @@ mod search;
 mod server_run;
 mod session;
 mod settings;
-pub use settings::{SettingsAction, SettingsModel};
+pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
 
 use crate::domain::{
     config_search::SearchWorker,
@@ -334,6 +334,8 @@ pub enum Effect {
     None,
     Changed,
     AppearanceChanged,
+    DownloadMinecraftFonts(String),
+    ChooseColorPreviewFont(u64),
     Window(WindowAction),
     Project(ProjectOperation),
     Clipboard(String),
@@ -392,6 +394,32 @@ impl Default for Presentation {
 }
 
 impl Presentation {
+    /// Настройки относятся к выбранной сборке. Предпросмотр же относится
+    /// к корню фактически открытого файла, даже если пользователь переключил сборку.
+    pub fn color_preview_version(&self, for_settings: bool) -> Option<String> {
+        let root = if for_settings {
+            let id = self.workspace.active_root()?;
+            let project = self.projects.active_project()?;
+            project.roots().iter().find(|r| r.id() == id)?
+        } else {
+            self.registered_file(self.workspace.active_file()?)?.1
+        };
+        if self.workspace.root_binding(root.id()) != Some(&root.binding())
+            || self
+                .workspace
+                .root_health(root.id())
+                .is_none_or(|health| health.unavailable())
+        {
+            return None;
+        }
+        match root.core()? {
+            crate::domain::projects::CoreDetection::Detected { core } => {
+                core.minecraft_version.clone()
+            }
+            _ => None,
+        }
+    }
+
     pub fn new(localization: Localization) -> Self {
         Self {
             workspace: Workspace::default(),

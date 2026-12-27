@@ -62,6 +62,11 @@ pub struct SessionState {
         skip_serializing_if = "crate::appearance::AppearanceSettings::is_default"
     )]
     pub appearance: crate::appearance::AppearanceSettings,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::appearance::ColorPreviewSettings::is_default"
+    )]
+    pub color_preview: crate::appearance::ColorPreviewSettings,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     pub last_project: Option<ProjectId>,
@@ -278,6 +283,7 @@ impl SessionState {
             return Err(SessionError::LimitExceeded);
         }
         if self.last_project.is_some_and(|id| !id.valid())
+            || !self.color_preview.valid()
             || !self.panels.valid_sizes()
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()

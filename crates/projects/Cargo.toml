@@ -19,6 +19,14 @@ saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+image.workspace = true
+# Только проверка точных контрольных сумм официальных ресурсов Mojang.
+sha1 = "=0.10.7"
+# Ресурсы шрифтов загружаются явным действием; TLS платформы, без встроенного
+# альтернативного стека, компрессии ответов и автоматических перенаправлений.
+ureq = { version = "=3.4.2", default-features = false, features = ["native-tls"] }
+# Ограниченное потоковое чтение временного JAR и атомарная публикация кэша.
+tempfile = "=3.27.0"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

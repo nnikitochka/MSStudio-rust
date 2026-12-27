@@ -476,8 +476,16 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                         },
                         ..Default::default()
                     },
+                    color_draft: &msstudio::appearance::ColorPreviewSettings::default(),
                     dirty: run.variant == "dirty",
+                    page: (run.variant != "no-results")
+                        .then_some(crate::presentation::SettingsPage::Appearance),
                     matches_appearance: run.variant != "no-results",
+                    matches_color_preview: run.variant != "no-results",
+                    minecraft_version: None,
+                    minecraft_font_status: crate::presentation::ColorPreviewResourceStatus::Missing,
+                    choosing_custom_font: false,
+                    custom_font_error: false,
                     focus_search: false,
                 },
             );

@@ -246,6 +246,7 @@ impl Presentation {
             self.session_changed();
         }
         self.settings.current = state.appearance;
+        self.settings.color_preview = state.color_preview;
         self.server_console_ratio = state.server_console_ratio;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
@@ -277,6 +278,7 @@ impl Presentation {
         self.remember_workspace_session();
         SessionState {
             appearance: self.settings.current,
+            color_preview: self.settings.color_preview.clone(),
             server_console_ratio: self.server_console_ratio,
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),

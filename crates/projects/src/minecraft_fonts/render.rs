@@ -1,0 +1,376 @@
+//! Растровый предпросмотр одного значения конфигурации, не редактор и не GPU-атлас.
+//! Декодирование вызывается файловым worker; результат содержит только пиксели
+//! текущего текста и позиции символов, которые должен показать шрифт IDE.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use msstudio_editor::text_colors::{Color, MAX_SPANS, Style, StyledText};
+
+use super::FontBundle;
+
+mod glyphs;
+mod unihex;
+
+use glyphs::Glyph;
+
+/// Две точки растра на игровую единицу: нативное разрешение glyph Unihex,
+/// целочисленная сетка для стандартного восьмипиксельного bitmap.
+pub const PIXELS_PER_UNIT: f32 = 2.;
+const MAX_SCALARS: usize = 512;
+const MAX_WIDTH: i32 = 640;
+const MAX_HEIGHT: i32 = 512;
+const MAX_LINES: usize = 24;
+const DEFAULT_ASCENT: i32 = 14;
+const DEFAULT_DESCENT: i32 = 2;
+const LINE_GAP: i32 = 2;
+const FALLBACK_ADVANCE: f32 = 17.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewError {
+    ResourceLimit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewFallback {
+    pub character: char,
+    /// Координаты и ширина ячейки в пикселях `RasterPreview`.
+    pub x: f32,
+    pub baseline: f32,
+    pub advance: f32,
+    pub rgb: [u8; 3],
+    pub italic: bool,
+    pub bold: bool,
+}
+
+#[derive(Debug)]
+pub struct RasterPreview {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 с непредумноженной альфой, сверху вниз.
+    pub rgba: Vec<u8>,
+    pub fallbacks: Vec<PreviewFallback>,
+    /// Не весь ввод поместился в заданные пределы предпросмотра.
+    pub truncated: bool,
+    /// Граф провайдеров неполон либо некоторые глифы доступны только в IDE.
+    pub partial: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Token {
+    character: char,
+    style: Style,
+}
+
+struct Placement {
+    token: Token,
+    x: f32,
+    advance: f32,
+}
+
+struct Line {
+    entries: Vec<Placement>,
+    x: f32,
+    left: f32,
+    right: f32,
+    ascent: i32,
+    descent: i32,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            x: 0.,
+            left: 0.,
+            right: 0.,
+            ascent: DEFAULT_ASCENT,
+            descent: DEFAULT_DESCENT,
+        }
+    }
+}
+
+impl Line {
+    fn geometry(&self, token: Token, glyph: Option<&Glyph>) -> (f32, f32, f32) {
+        let advance = match token.character {
+            '\t' => 32. - self.x.rem_euclid(32.),
+            _ => glyph.map_or_else(
+                || {
+                    if token.character.is_whitespace() {
+                        8.
+                    } else {
+                        FALLBACK_ADVANCE
+                    }
+                },
+                |glyph| glyph.advance(token.style.bold),
+            ),
+        };
+        let ink = glyph.map_or(advance, |glyph| {
+            glyph.width as f32
+                + glyph.shear(token.style.italic) as f32
+                + if token.style.bold {
+                    glyph.bold_offset as f32
+                } else {
+                    0.
+                }
+        });
+        (
+            advance,
+            self.left.min(self.x).min(self.x + advance),
+            self.right.max(self.x + advance.max(ink)),
+        )
+    }
+
+    fn width(&self) -> i32 {
+        (self.right.ceil() - self.left.floor()).max(1.) as i32
+    }
+
+    fn height(&self) -> i32 {
+        self.ascent + self.descent + LINE_GAP
+    }
+
+    fn push(&mut self, token: Token, glyph: Option<&Glyph>) {
+        let (advance, left, right) = self.geometry(token, glyph);
+        if let Some(glyph) = glyph
+            && glyph.height != 0
+        {
+            self.ascent = self.ascent.max(glyph.ascent);
+            self.descent = self.descent.max(glyph.height as i32 - glyph.ascent);
+        }
+        self.entries.push(Placement {
+            token,
+            x: self.x,
+            advance,
+        });
+        self.x += advance;
+        self.left = left;
+        self.right = right;
+    }
+}
+
+fn tokens(styled: &StyledText<'_>) -> (Vec<Token>, bool) {
+    let mut result = Vec::new();
+    let mut spans = styled.spans.iter().take(MAX_SPANS).peekable();
+    // Время ограничено первым префиксом, даже если вызывающий передал
+    // длинную строку. Не принимаем незримые управляющие байты как глифы.
+    for (count, (offset, character)) in styled.text.char_indices().enumerate() {
+        if count == MAX_SCALARS {
+            return (result, true);
+        }
+        if character.is_control() && !matches!(character, '\t' | '\n') {
+            continue;
+        }
+        while spans.peek().is_some_and(|span| span.range.end <= offset) {
+            spans.next();
+        }
+        let style = spans
+            .peek()
+            .filter(|span| span.range.contains(&offset))
+            .map_or_else(Style::default, |span| span.style);
+        result.push(Token { character, style });
+    }
+    (result, styled.spans.len() > MAX_SPANS)
+}
+
+fn layout(tokens: Vec<Token>, glyphs: &BTreeMap<char, Glyph>) -> (Vec<Line>, bool) {
+    let mut lines = Vec::new();
+    let mut line = Line::default();
+    let mut height = 0;
+    for token in tokens {
+        let glyph = glyphs.get(&token.character);
+        let (_, left, right) = line.geometry(token, glyph);
+        if token.character == '\n' || (right.ceil() - left.floor()) > MAX_WIDTH as f32 {
+            height += line.height();
+            lines.push(std::mem::take(&mut line));
+            if lines.len() == MAX_LINES || height + line.height() > MAX_HEIGHT {
+                return (lines, true);
+            }
+            if token.character == '\n' {
+                continue;
+            }
+        }
+        line.push(token, glyph);
+        if height + line.height() > MAX_HEIGHT {
+            // Сохраняем только целые строки: последний глиф не обрезается
+            // посередине и не попадает поверх соседней строки.
+            return (lines, true);
+        }
+    }
+    lines.push(line);
+    (lines, false)
+}
+
+struct Surface {
+    width: i32,
+    height: i32,
+    rgba: Vec<u8>,
+}
+
+impl Surface {
+    fn pixel(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height || rgba[3] == 0 {
+            return;
+        }
+        let at = ((y * self.width + x) * 4) as usize;
+        let dst = &mut self.rgba[at..at + 4];
+        if rgba[3] == 255 || dst[3] == 0 {
+            dst.copy_from_slice(&rgba);
+            return;
+        }
+        let sa = u32::from(rgba[3]);
+        let da = u32::from(dst[3]);
+        let alpha = sa * 255 + da * (255 - sa);
+        for (src, dst) in rgba[..3].iter().zip(&mut dst[..3]) {
+            let channel = u32::from(*src) * sa * 255 + u32::from(*dst) * da * (255 - sa);
+            *dst = ((channel + alpha / 2) / alpha) as u8;
+        }
+        dst[3] = ((alpha + 127) / 255) as u8;
+    }
+
+    fn rectangle(&mut self, left: i32, top: i32, right: i32, bottom: i32, rgb: [u8; 3]) {
+        for y in top.max(0)..bottom.min(self.height) {
+            for x in left.max(0)..right.min(self.width) {
+                self.pixel(x, y, [rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+    }
+
+    fn glyph(&mut self, glyph: &Glyph, x: i32, baseline: i32, style: Style, rgb: [u8; 3]) {
+        let top = baseline - glyph.ascent;
+        for row in 0..glyph.height {
+            let shear = if style.italic {
+                ((glyph.ascent - row as i32).max(0) + 2) / 4
+            } else {
+                0
+            };
+            for col in 0..glyph.width {
+                let at = (row * glyph.width + col) * 4;
+                let src = &glyph.rgba[at..at + 4];
+                let rgba = [
+                    multiply(src[0], rgb[0]),
+                    multiply(src[1], rgb[1]),
+                    multiply(src[2], rgb[2]),
+                    src[3],
+                ];
+                self.pixel(x + col as i32 + shear, top + row as i32, rgba);
+                if style.bold && glyph.bold_offset != 0 {
+                    self.pixel(
+                        x + col as i32 + shear + glyph.bold_offset,
+                        top + row as i32,
+                        rgba,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn multiply(a: u8, b: u8) -> u8 {
+    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
+}
+
+fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
+    match color {
+        Some(Color::Rgb(rgb)) => Some(rgb),
+        // В конфигурациях терминальный режим выключен; цвета ANSI требуют
+        // палитры потребителя, поэтому не выдаём их за Minecraft RGB.
+        _ => None,
+    }
+}
+
+/// Рисуем только выбранный, уже разобранный текст. Неподдерживаемые символы
+/// не заменяются нарисованной имитацией: их отдаём контролируемому fallback.
+pub fn rasterize_preview(
+    bundle: &FontBundle,
+    styled: &StyledText<'_>,
+    default_rgb: [u8; 3],
+) -> Result<RasterPreview, PreviewError> {
+    let (tokens, text_limited) = tokens(styled);
+    let mut wanted: BTreeSet<char> = tokens
+        .iter()
+        .map(|token| token.character)
+        .filter(|&ch| !matches!(ch, '\t' | '\n'))
+        .collect();
+    let glyphs = glyphs::resolve(bundle, &mut wanted)?;
+    let (lines, layout_limited) = layout(tokens, &glyphs);
+    let width = lines.iter().map(Line::width).max().unwrap_or(1);
+    let height = lines.iter().map(Line::height).sum::<i32>().max(1);
+    let mut surface = Surface {
+        width,
+        height,
+        rgba: vec![0; (width * height * 4) as usize],
+    };
+    let mut fallbacks = Vec::new();
+    let mut top = 0;
+    for line in lines {
+        let baseline = top + line.ascent;
+        let offset = -line.left.floor();
+        // Фоны всех ячеек идут раньше глифов, иначе соседний фон сотрёт
+        // наклонный, широкий либо перекрытый отрицательным пробелом глиф.
+        for entry in &line.entries {
+            let style = entry.token.style;
+            let fg = rgb(style.foreground).unwrap_or(default_rgb);
+            let bg = if style.inverse {
+                Some(fg)
+            } else {
+                rgb(style.background)
+            };
+            if let Some(bg) = bg {
+                let x = offset + entry.x;
+                surface.rectangle(
+                    x.round() as i32,
+                    top,
+                    (x + entry.advance).round() as i32,
+                    top + line.height(),
+                    bg,
+                );
+            }
+        }
+        for entry in &line.entries {
+            let Token { character, style } = entry.token;
+            let foreground = if style.inverse {
+                rgb(style.background).unwrap_or([0; 3])
+            } else {
+                rgb(style.foreground).unwrap_or(default_rgb)
+            };
+            let foreground = if style.dim {
+                foreground.map(|v| multiply(v, 170))
+            } else {
+                foreground
+            };
+            let x = offset + entry.x;
+            let at = x.round() as i32;
+            let end = (x + entry.advance).round() as i32;
+            if let Some(glyph) = glyphs.get(&character) {
+                surface.glyph(glyph, at, baseline, style, foreground);
+            } else if character != '\t' {
+                fallbacks.push(PreviewFallback {
+                    character,
+                    x,
+                    baseline: baseline as f32,
+                    advance: entry.advance,
+                    rgb: foreground,
+                    italic: style.italic,
+                    bold: style.bold,
+                });
+            }
+            if style.underline {
+                surface.rectangle(at, baseline + 2, end, baseline + 4, foreground);
+            }
+            if style.strikethrough {
+                surface.rectangle(at, baseline - 6, end, baseline - 4, foreground);
+            }
+        }
+        top += line.height();
+    }
+    Ok(RasterPreview {
+        width: width as u32,
+        height: height as u32,
+        rgba: surface.rgba,
+        partial: bundle.partial || !fallbacks.is_empty(),
+        fallbacks,
+        truncated: text_limited || layout_limited || styled.limited,
+    })
+}
+
+#[cfg(test)]
+mod tests;

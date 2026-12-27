@@ -10,6 +10,7 @@ use crate::domain::{
 
 mod analysis;
 mod cache;
+pub mod color_preview_value;
 #[cfg(any(test, feature = "test-support"))]
 mod demo;
 mod edit;

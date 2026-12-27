@@ -63,6 +63,17 @@ impl FormatPolicy {
         line_scoped: true,
     };
 
+    /// Только подтверждённое строковое значение конфигурации, не весь файл.
+    /// Маркеры не исполняются и стили не протекают в другие значения.
+    pub const CONFIG: Self = Self {
+        ansi: false,
+        legacy_section: true,
+        legacy_ampersand: true,
+        mini_message: true,
+        bare_hex: true,
+        line_scoped: false,
+    };
+
     pub const MINIMESSAGE: Self = Self {
         ansi: false,
         legacy_section: false,

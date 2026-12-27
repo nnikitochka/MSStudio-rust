@@ -54,6 +54,7 @@ fn example(project: &Project) -> SessionState {
     let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
     SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
+        color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
@@ -513,4 +514,27 @@ fn old_session_without_server_and_conflicting_bottom_panels_normalize() {
     assert_eq!(old, roundtrip);
     old.server.ratio = 10_001;
     assert!(!old.valid_sizes());
+}
+
+#[test]
+fn color_preview_settings_are_optional_in_old_sessions_and_roundtrip() {
+    use crate::appearance::{ColorPreviewFont, ColorPreviewSettings};
+
+    let area = TestArea::new();
+    let mut old = example(&area.project());
+    let old_json = serde_json::to_value(&old).unwrap();
+    assert!(old_json.get("color_preview").is_none());
+    let restored: SessionState = serde_json::from_value(old_json).unwrap();
+    assert_eq!(restored.color_preview, ColorPreviewSettings::default());
+
+    old.color_preview = ColorPreviewSettings {
+        enabled: true,
+        font: ColorPreviewFont::Custom(std::env::temp_dir().join("Шрифт.OTF")),
+    };
+    assert!(old.validate().is_ok());
+    let encoded = serde_json::to_vec(&old).unwrap();
+    let restored: SessionState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored.color_preview, old.color_preview);
+    old.color_preview.font = ColorPreviewFont::Custom(PathBuf::from("relative.ttf"));
+    assert!(matches!(old.validate(), Err(SessionError::InvalidState)));
 }
