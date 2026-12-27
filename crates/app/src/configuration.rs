@@ -635,9 +635,11 @@ impl<'a> SecretLiteral<'a> {
             }
             (content, content.len())
         } else {
-            // Некоторые YAML 1.1 загрузчики считают эти legacy-лексемы
-            // bool/null даже при распознавании plain string в CST.
-            if raw.is_empty()
+            // Tree-sitter использует core schema, а загрузчик сервера
+            // может использовать YAML 1.1. Дата, sexagesimal, числа с `_`,
+            // `=`/`<<` и другие неявные типы не считаем доказанной строкой.
+            // Сложные случаи однозначны с кавычками.
+            if !raw.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
                 || !Self::yaml_value(raw)
                 || [
                     "y", "n", "yes", "no", "on", "off", "true", "false", "null", "~",
@@ -939,6 +941,13 @@ mod tests {
             ),
             (
                 ConfigurationFile::PaperGlobal,
+                "proxies:\n  velocity:\n    secret: example-only # keep",
+                "example-only",
+                "1:23",
+                "proxies:\n  velocity:\n    secret: '1:23' # keep",
+            ),
+            (
+                ConfigurationFile::PaperGlobal,
                 "proxies:\n  velocity:\n    secret: \"\"",
                 "",
                 "false",
@@ -1008,6 +1017,11 @@ mod tests {
             "true",
             "ON",
             "123",
+            "2026-12-27",
+            "1:23",
+            "1_000",
+            "=",
+            "<<",
             "null",
             "&anchor text",
             "*alias",
