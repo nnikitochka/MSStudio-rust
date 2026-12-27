@@ -29,3 +29,5 @@ mod domain {
     pub(crate) use msstudio_projects::session;
     pub(crate) use msstudio_terminal::terminal;
 }
+
+pub mod color_workbench;

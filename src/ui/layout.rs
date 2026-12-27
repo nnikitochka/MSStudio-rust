@@ -22,6 +22,7 @@ pub(super) struct WorkbenchLayout {
     pub notifications: Option<Rect>,
     pub editor: Rect,
     pub terminal: Option<Rect>,
+    pub colors: Option<Rect>,
     pub server: Option<Rect>,
     pub problems: Option<Rect>,
     pub status: Rect,
@@ -83,7 +84,7 @@ impl PanelDivider {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
             PanelId::Configuration | PanelId::Logs | PanelId::Notifications => -delta.x,
-            PanelId::Terminal | PanelId::Problems | PanelId::Server => -delta.y,
+            PanelId::Terminal | PanelId::Problems | PanelId::Server | PanelId::Colors => -delta.y,
         };
         let maximum = self.max_size.max(0.);
         let minimum = if self.panel == PanelId::Server {
@@ -192,7 +193,9 @@ impl WorkbenchLayout {
         let maxed = model.maximized_panel;
 
         // Bottom stripe spans the whole workspace in the default (non-widescreen) layout.
-        let bottom_panel = if model.server.is_some() {
+        let bottom_panel = if model.colors.is_some() {
+            Some((PanelId::Colors, model.sizes.colors_ratio))
+        } else if model.server.is_some() {
             Some((PanelId::Server, model.sizes.server_ratio))
         } else if model.problems.is_some() {
             Some((PanelId::Problems, model.sizes.problems_ratio))
@@ -363,6 +366,7 @@ impl WorkbenchLayout {
             notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
             terminal: bottom.filter(|_| model.terminal.is_some()),
+            colors: bottom.filter(|_| model.colors.is_some()),
             server: bottom.filter(|_| model.server.is_some()),
             problems: bottom.filter(|_| model.problems.is_some()),
             status,
@@ -371,7 +375,11 @@ impl WorkbenchLayout {
     }
 
     pub(super) fn island_surfaces(&self) -> impl Iterator<Item = Rect> {
-        let bottom = self.terminal.or(self.problems).or(self.server);
+        let bottom = self
+            .terminal
+            .or(self.problems)
+            .or(self.server)
+            .or(self.colors);
         let between = |mut rect: Rect, right: bool| {
             // Закрашиваем только внутренние стыки, оставляя наружные отступы,
             // клип содержимого и зону перетаскивания на прежних местах.

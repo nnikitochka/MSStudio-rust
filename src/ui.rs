@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 mod action_popup;
 mod chrome;
 mod clipboard;
+mod color_workbench;
 mod configuration;
 mod continuous_text;
 mod double_shift;
@@ -87,6 +88,7 @@ pub(crate) struct Studio {
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
+    color_workbench_font: color_workbench::FontPreview,
     completion: editor::completion::CompletionUi,
     file_drop_position: Option<eframe::egui::Pos2>,
     file_drops: file_drop::DropQueue,
@@ -291,6 +293,7 @@ impl Studio {
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
             color_preview: Default::default(),
+            color_workbench_font: Default::default(),
             completion: Default::default(),
             file_drop_position: None,
             file_drops: file_drop::DropQueue::default(),
@@ -839,6 +842,9 @@ impl Studio {
     }
 
     fn workbench(&mut self, ui: &mut Ui) {
+        if !self.presentation.colors_visible() {
+            self.color_workbench_font.sync(ui.ctx(), None, None);
+        }
         // logic уже привязал входящие drop к последнему показанному дереву.
         // Следующий снимок записывает только доступная для ввода панель.
         file_drop::DropView::clear(ui.ctx());
@@ -1183,8 +1189,21 @@ impl Studio {
             self.apply_actions(ui.ctx(), actions);
             return;
         }
+        self.color_workbench_font.sync(
+            ui.ctx(),
+            model.colors.as_ref().map(|panel| &panel.content),
+            self.color_preview.loaded_bundle(),
+        );
         let mut log_queries = Vec::new();
-        let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut log_queries);
+        let mut color_actions = Vec::new();
+        let update = self.draw_workbench(
+            ui,
+            &layout,
+            &model,
+            &mut actions,
+            &mut log_queries,
+            &mut color_actions,
+        );
         let has_other_tabs = model.editor.tabs.len() > 1;
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
@@ -1316,6 +1335,10 @@ impl Studio {
             }
         }
         self.apply_actions(ui.ctx(), actions);
+        for action in color_actions {
+            let effect = self.presentation.dispatch_colors(action);
+            self.apply_effect(ui.ctx(), effect);
+        }
         self.draw_completion(ui.ctx());
     }
 
@@ -1379,7 +1402,14 @@ impl Studio {
     fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {
         ui.scope_builder(UiBuilder::new().disabled(), |ui| {
             ui.set_opacity(1.);
-            let _ = self.draw_workbench(ui, layout, model, &mut Vec::new(), &mut Vec::new());
+            let _ = self.draw_workbench(
+                ui,
+                layout,
+                model,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
         });
     }
 
@@ -1390,6 +1420,7 @@ impl Studio {
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
         log_queries: &mut Vec<crate::presentation::LogQueryEdit>,
+        color_actions: &mut Vec<msstudio_app::color_workbench::Action>,
     ) -> Option<editor::DocumentUpdate> {
         #[cfg(test)]
         {
@@ -1402,6 +1433,7 @@ impl Studio {
                 ("workbench.logs", layout.logs),
                 ("workbench.editor", Some(layout.editor)),
                 ("workbench.terminal", layout.terminal),
+                ("workbench.colors", layout.colors),
                 ("workbench.status", Some(layout.status)),
             ] {
                 if let Some(rect) = rect
@@ -1447,6 +1479,9 @@ impl Studio {
         } else {
             self.editor(ui, layout.editor, &model.editor, actions)
         };
+        if let (Some(rect), Some(panel)) = (layout.colors, &model.colors) {
+            self.colors_panel(ui, rect, panel, actions, color_actions);
+        }
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);
         }

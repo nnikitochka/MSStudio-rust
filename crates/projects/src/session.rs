@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::project_files::safe_open;
 use crate::projects::{MAX_FILE_BYTES, MAX_ROOTS, ProjectFileId, ProjectId, ServerRootId};
 
+mod color_presets;
 mod repository;
 #[cfg(test)]
 mod tests;
 
+pub use color_presets::{ColorPreset, ColorPresets};
 pub use repository::SessionRepository;
 
 pub const MAX_PROJECTS: usize = 64;
@@ -75,6 +77,8 @@ pub struct SessionState {
         skip_serializing_if = "msstudio_extensions::DisabledExtensions::is_empty"
     )]
     pub disabled_extensions: msstudio_extensions::DisabledExtensions,
+    #[serde(default, skip_serializing_if = "ColorPresets::is_empty")]
+    pub color_presets: ColorPresets,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -174,6 +178,7 @@ pub enum SessionPanel {
     Problems,
     Server,
     Configuration,
+    Colors,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
@@ -198,6 +203,11 @@ pub struct PanelState {
     pub problems: BottomPanelState,
     #[serde(default)]
     pub server: BottomPanelState,
+    #[serde(
+        default = "default_colors_panel",
+        skip_serializing_if = "colors_panel_is_default"
+    )]
+    pub colors: BottomPanelState,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
@@ -234,6 +244,17 @@ pub struct BottomPanelState {
     pub restore_visible: bool,
 }
 
+pub fn default_colors_panel() -> BottomPanelState {
+    BottomPanelState {
+        ratio: 4700,
+        ..BottomPanelState::default()
+    }
+}
+
+fn colors_panel_is_default(value: &BottomPanelState) -> bool {
+    value == &default_colors_panel()
+}
+
 impl Default for BottomPanelState {
     fn default() -> Self {
         Self {
@@ -256,6 +277,7 @@ impl Default for PanelState {
             plugins: SidePanelState::default(),
             problems: BottomPanelState::default(),
             server: BottomPanelState::default(),
+            colors: default_colors_panel(),
             side_sizes_are_widths: true,
             maximized: None,
             focus: None,
@@ -322,6 +344,7 @@ impl SessionState {
         if self.last_project.is_some_and(|id| !id.valid())
             || !self.color_preview.valid()
             || !self.disabled_extensions.valid()
+            || !self.color_presets.valid()
             || !self.panels.valid_sizes()
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()
@@ -480,32 +503,39 @@ impl PanelState {
         }
         // Старый формат хранит Terminal в массиве отдельно от Problems и Server.
         // Нормализуем конфликтующий снимок, сохраняя известного владельца фокуса.
-        let choose_bottom = |terminal, problems, server, preferred: Option<SessionPanel>| {
-            let visible = |p| match p {
-                SessionPanel::Terminal => terminal,
-                SessionPanel::Problems => problems,
-                SessionPanel::Server => server,
-                _ => false,
+        let choose_bottom =
+            |terminal, problems, server, colors, preferred: Option<SessionPanel>| {
+                let visible = |p| match p {
+                    SessionPanel::Terminal => terminal,
+                    SessionPanel::Problems => problems,
+                    SessionPanel::Server => server,
+                    SessionPanel::Colors => colors,
+                    _ => false,
+                };
+                preferred.filter(|&p| visible(p)).or_else(|| {
+                    [
+                        SessionPanel::Colors,
+                        SessionPanel::Server,
+                        SessionPanel::Problems,
+                        SessionPanel::Terminal,
+                    ]
+                    .into_iter()
+                    .find(|&p| visible(p))
+                })
             };
-            preferred.filter(|&p| visible(p)).or_else(|| {
-                [
-                    SessionPanel::Server,
-                    SessionPanel::Problems,
-                    SessionPanel::Terminal,
-                ]
-                .into_iter()
-                .find(|&p| visible(p))
-            })
-        };
         let bottom = choose_bottom(
             self.visible[1],
             self.problems.visible,
             self.server.visible,
+            self.colors.visible,
             self.focus
                 .filter(|p| {
                     matches!(
                         p,
-                        SessionPanel::Terminal | SessionPanel::Problems | SessionPanel::Server
+                        SessionPanel::Terminal
+                            | SessionPanel::Problems
+                            | SessionPanel::Server
+                            | SessionPanel::Colors
                     )
                 })
                 .or(self.maximized),
@@ -513,10 +543,14 @@ impl PanelState {
         self.visible[1] = bottom == Some(SessionPanel::Terminal);
         self.problems.visible = bottom == Some(SessionPanel::Problems);
         self.server.visible = bottom == Some(SessionPanel::Server);
+        self.colors.visible = bottom == Some(SessionPanel::Colors);
         let is_bottom = |p| {
             matches!(
                 p,
-                SessionPanel::Terminal | SessionPanel::Problems | SessionPanel::Server
+                SessionPanel::Terminal
+                    | SessionPanel::Problems
+                    | SessionPanel::Server
+                    | SessionPanel::Colors
             )
         };
         self.focus = self.focus.filter(|&p| !is_bottom(p) || bottom == Some(p));
@@ -553,6 +587,7 @@ impl PanelState {
                 visible[1],
                 self.problems.restore_visible,
                 self.server.restore_visible,
+                self.colors.restore_visible,
                 maximized,
             );
             visible[1] = bottom == Some(SessionPanel::Terminal);
@@ -565,12 +600,14 @@ impl PanelState {
             );
             self.logs.restore_visible = right == Some(SessionPanel::Logs);
             self.configuration.restore_visible = right == Some(SessionPanel::Configuration);
+            self.colors.restore_visible = bottom == Some(SessionPanel::Colors);
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
                 || self.configuration.restore_visible
                 || self.plugins.restore_visible
                 || self.problems.restore_visible
-                || self.server.restore_visible)
+                || self.server.restore_visible
+                || self.colors.restore_visible)
                 .then_some((
                     visible,
                     maximized.filter(|&panel| {
@@ -586,6 +623,7 @@ impl PanelState {
             self.plugins.restore_visible = false;
             self.problems.restore_visible = false;
             self.server.restore_visible = false;
+            self.colors.restore_visible = false;
         }
         *self != before
     }
@@ -619,6 +657,7 @@ impl PanelState {
             && self.terminal_size <= 10_000
             && self.problems.ratio <= 10_000
             && self.server.ratio <= 10_000
+            && self.colors.ratio <= 10_000
     }
 }
 

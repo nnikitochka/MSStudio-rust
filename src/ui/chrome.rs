@@ -492,6 +492,12 @@ impl Studio {
                 None,
             ),
             ("terminal-tool", terminal, model.terminal, None),
+            (
+                "colors-tool",
+                terminal.translate(vec2(0., -size.y)),
+                model.colors,
+                None,
+            ),
             ("problems-tool", problems, model.problems, None),
             ("server-tool", server, model.server, None),
             (

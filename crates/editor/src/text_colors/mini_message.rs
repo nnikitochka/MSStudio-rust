@@ -198,7 +198,7 @@ fn gradient<'a>(
 
 /// Scan one tag outside quotes. Unknown tags including their quoted arguments
 /// are returned as literal units; never interpret markup inside click/hover.
-fn tag_end(source: &str) -> Option<usize> {
+pub(super) fn tag_end(source: &str) -> Option<usize> {
     let mut quote = None;
     let mut escaped = false;
     for (offset, ch) in source[1..].char_indices() {

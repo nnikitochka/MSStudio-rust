@@ -128,6 +128,12 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 path(&[(9., y), (14., y)]);
             }
         }
+        Icon::Colors => {
+            rect(3., 4., 17., 16., 2.);
+            for i in [7., 10., 13.] {
+                path(&[(i, 7.), (i, 13.)]);
+            }
+        }
         Icon::Terminal => {
             rect(2.8, 4.4, 17.2, 15.6, 2.);
             path(&[(6.3, 7.7), (8.8, 10.), (6.3, 12.3)]);

@@ -265,6 +265,10 @@ impl Runtime {
         }
     }
 
+    pub(in crate::ui) fn loaded_bundle(&self) -> Option<&Arc<FontBundle>> {
+        self.bundle.as_ref()
+    }
+
     pub(in crate::ui) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
         if self.progress.take_cancel() {
             if self.queued_download.take().is_some() {

@@ -2,6 +2,8 @@
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
 mod build_live;
+mod colors;
+pub use colors::ColorsModel;
 mod completion;
 pub use completion::{
     CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
@@ -100,10 +102,11 @@ pub enum PanelId {
     Problems,
     Server,
     Configuration,
+    Colors,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
@@ -112,10 +115,14 @@ impl PanelId {
         Self::Problems,
         Self::Server,
         Self::Configuration,
+        Self::Colors,
     ];
 
     pub const fn is_bottom(self) -> bool {
-        matches!(self, Self::Terminal | Self::Problems | Self::Server)
+        matches!(
+            self,
+            Self::Terminal | Self::Problems | Self::Server | Self::Colors
+        )
     }
 
     const fn index(self) -> usize {
@@ -128,6 +135,7 @@ impl PanelId {
             Self::Problems => 5,
             Self::Server => 6,
             Self::Configuration => 7,
+            Self::Colors => 8,
         }
     }
 }
@@ -150,6 +158,7 @@ pub struct PanelSizes {
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
     pub server_ratio: u16,
+    pub colors_ratio: u16,
 }
 
 impl Default for PanelSizes {
@@ -163,6 +172,7 @@ impl Default for PanelSizes {
             terminal_ratio: 3300,
             problems_ratio: 3300,
             server_ratio: 3300,
+            colors_ratio: crate::domain::session::default_colors_panel().ratio,
         }
     }
 }
@@ -178,6 +188,7 @@ impl PanelSizes {
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
             PanelId::Server => (&mut self.server_ratio, 10_000),
+            PanelId::Colors => (&mut self.colors_ratio, 10_000),
         };
         let target = value.min(limit);
         if *size == target {
@@ -431,6 +442,8 @@ pub struct Presentation {
     localization: Localization,
     pending_import: Option<PendingImport>,
     tree_path_picker: Option<projects::TreePathPicker>,
+    colors: Option<Box<crate::color_workbench::Workbench>>,
+    color_presets: crate::domain::session::ColorPresets,
 }
 
 struct PendingImport {
@@ -507,7 +520,9 @@ impl Presentation {
             notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
-            visible: [true, true, false, false, false, false, false, false],
+            visible: [true, true, false, false, false, false, false, false, false],
+            colors: None,
+            color_presets: Default::default(),
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -832,8 +847,13 @@ third: value
                     }
                 }
             }
-            PanelId::Terminal | PanelId::Problems | PanelId::Server => {
-                for other in [PanelId::Terminal, PanelId::Problems, PanelId::Server] {
+            PanelId::Terminal | PanelId::Problems | PanelId::Server | PanelId::Colors => {
+                for other in [
+                    PanelId::Terminal,
+                    PanelId::Problems,
+                    PanelId::Server,
+                    PanelId::Colors,
+                ] {
                     if panel != other {
                         changed |= self.hide_panel(other);
                     }
@@ -841,6 +861,9 @@ third: value
             }
         }
         self.visible[panel.index()] = true;
+        if panel == PanelId::Colors {
+            self.refresh_colors();
+        }
         self.focus_panel(panel) || changed
     }
 
@@ -849,6 +872,9 @@ third: value
             return false;
         }
         self.visible[panel.index()] = false;
+        if panel == PanelId::Colors {
+            self.refresh_colors();
+        }
         if panel == PanelId::Notifications {
             self.notifications.mark_all_read();
         }
@@ -868,11 +894,13 @@ third: value
                 self.notifications.mark_all_read();
             }
             self.visible = [false; PanelId::ALL.len()];
+            self.refresh_colors();
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true
         } else if let Some((restore, maximized)) = self.restore_panels.take() {
             self.visible = restore;
+            self.refresh_colors();
             self.maximized_panel = maximized;
             true
         } else {
