@@ -1,19 +1,17 @@
 //! Контекст явного дополнения YAML. Не меняет документ, не проверяет
 //! схему и не запускает расширения. Синтаксические роли подтверждает CST.
 
-use std::{
-    collections::HashSet,
-    ops::{ControlFlow, Range},
-    time::Instant,
-};
+use std::{collections::HashSet, ops::Range, time::Instant};
 
-use tree_sitter::{Node, ParseOptions, Parser, Tree};
+use tree_sitter::{Node, Parser};
 
 use crate::syntax::{MAX_SOURCE_BYTES, PHASE_BUDGET};
 
-const MAX_KEY_BYTES: usize = 256;
+use super::cst::{
+    Input, MAX_KEY_BYTES, MAX_VISITED_NODES, only_structure, parse, plain_fragment,
+    simple_pair_key, visit,
+};
 const MAX_MAPPING_DEPTH: usize = 16;
-const MAX_VISITED_NODES: usize = 4096;
 const MAX_ANCESTRY_NODES: usize = 128;
 const PROBE_ENTRY: &str = "msstudio_completion_probe:";
 const PROBE_KEY_LEN: usize = PROBE_ENTRY.len() - 1;
@@ -221,47 +219,6 @@ fn material_range(
     .then_some(range)
 }
 
-/// Простой скалярный ключ пары. Кавычки допустимы только без escapes
-/// и иных преобразований, чтобы обнаруживать одинаковые ключи точно.
-fn simple_pair_key<'tree, 'source>(
-    pair: Node<'tree>,
-    input: &Input<'source>,
-    allow_quotes: bool,
-) -> Option<(Node<'tree>, &'source str)> {
-    if !matches!(pair.kind(), "block_mapping_pair" | "flow_pair") {
-        return None;
-    }
-    let key = pair.child_by_field_name("key")?;
-    if key.kind() != "flow_node"
-        || key.start_byte() != pair.start_byte()
-        || key.named_child_count() != 1
-        || key.start_position().row != key.end_position().row
-    {
-        return None;
-    }
-    let scalar = key.named_child(0)?;
-    let colon = key.next_sibling()?;
-    if scalar.byte_range() != key.byte_range()
-        || colon.kind() != ":"
-        || colon.start_position().row != key.end_position().row
-    {
-        return None;
-    }
-    let raw = input.token(key.byte_range())?;
-    let text = match scalar.kind() {
-        "plain_scalar"
-            if scalar.named_child_count() == 1
-                && scalar.named_child(0)?.kind() == "string_scalar" =>
-        {
-            raw
-        }
-        "double_quote_scalar" if allow_quotes => raw.strip_prefix('"')?.strip_suffix('"')?,
-        "single_quote_scalar" if allow_quotes => raw.strip_prefix('\'')?.strip_suffix('\'')?,
-        _ => return None,
-    };
-    plain_fragment(text).then_some((key, text))
-}
-
 fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant) -> bool {
     let mut remaining = MAX_VISITED_NODES;
     for _ in 0..MAX_ANCESTRY_NODES {
@@ -311,132 +268,6 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
     false
 }
 
-/// Подтверждённое CST простое значение. Диапазон включает кавычки,
-/// но не отступы, разделитель, пробелы или комментарий за значением.
-pub struct YamlScalarValue {
-    pub range: Range<usize>,
-    pub is_string: bool,
-}
-
-/// Однострочные скаляры конкретных путей блочных mapping. Один CST
-/// для всех полей, без сериализации YAML и разрешения alias или merge.
-pub fn scalar_values(source: &str, paths: &[&[&str]]) -> Option<Vec<Option<YamlScalarValue>>> {
-    if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
-        return None;
-    }
-    let deadline = Instant::now() + PHASE_BUDGET;
-    let input = Input::original(source);
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_yaml::LANGUAGE.into())
-        .ok()?;
-    let tree = parse(&mut parser, &input, deadline)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
-    }
-    let mut remaining = MAX_VISITED_NODES;
-    let mut cursor = root.walk();
-    let mut documents = root
-        .named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment");
-    let document = documents.next().filter(|n| n.kind() == "document")?;
-    if documents.next().is_some() {
-        return None;
-    }
-    let initial = child_mapping(document, &mut remaining, deadline)?;
-    Some(
-        paths
-            .iter()
-            .map(|path| {
-                let (last, parents) = path.split_last()?;
-                let mut mapping = initial;
-                for key in parents {
-                    let pair = scalar_pair(mapping, key, &input, &mut remaining, deadline)?;
-                    let value = pair.child_by_field_name("value")?;
-                    if value.kind() != "block_node" {
-                        return None;
-                    }
-                    mapping = value.named_child(0)?;
-                    if mapping.kind() != "block_mapping" {
-                        return None;
-                    }
-                    if !only_structure(value, mapping, &mut remaining, deadline) {
-                        return None;
-                    }
-                }
-                let pair = scalar_pair(mapping, last, &input, &mut remaining, deadline)?;
-                let value = pair.child_by_field_name("value")?;
-                if value.kind() != "flow_node"
-                    || value.named_child_count() != 1
-                    || value.start_position().row != pair.start_position().row
-                    || value.start_position().row != value.end_position().row
-                {
-                    return None;
-                }
-                let scalar = value.named_child(0)?;
-                if scalar.byte_range() != value.byte_range() {
-                    return None;
-                }
-                let is_string = match scalar.kind() {
-                    "plain_scalar" if scalar.named_child_count() == 1 => {
-                        scalar.named_child(0)?.kind() == "string_scalar"
-                    }
-                    "single_quote_scalar" | "double_quote_scalar" => true,
-                    _ => return None,
-                };
-                Some(YamlScalarValue {
-                    range: scalar.byte_range(),
-                    is_string,
-                })
-            })
-            .collect(),
-    )
-}
-
-fn child_mapping<'tree>(
-    document: Node<'tree>,
-    remaining: &mut usize,
-    deadline: Instant,
-) -> Option<Node<'tree>> {
-    let wrapper = document
-        .named_children(&mut document.walk())
-        .find(|n| n.kind() == "block_node")?;
-    let mapping = wrapper
-        .named_children(&mut wrapper.walk())
-        .find(|n| n.kind() == "block_mapping")?;
-    (only_structure(document, wrapper, remaining, deadline)
-        && only_structure(wrapper, mapping, remaining, deadline))
-    .then_some(mapping)
-}
-
-fn scalar_pair<'tree>(
-    mapping: Node<'tree>,
-    expected: &str,
-    input: &Input<'_>,
-    remaining: &mut usize,
-    deadline: Instant,
-) -> Option<Node<'tree>> {
-    let mut names = HashSet::new();
-    let mut pair = None;
-    for child in mapping.named_children(&mut mapping.walk()) {
-        if !visit(remaining, deadline) {
-            return None;
-        }
-        if child.kind() == "comment" {
-            continue;
-        }
-        let (_, key) = simple_pair_key(child, input, true)?;
-        if !names.insert(key) {
-            return None;
-        }
-        if key == expected {
-            pair = Some(child);
-        }
-    }
-    pair
-}
-
 struct Line {
     content: usize,
     end: usize,
@@ -477,106 +308,6 @@ impl Line {
             physical_end,
         })
     }
-}
-
-/// Представление входа Tree-sitter над двумя фрагментами исходной строки и
-/// небольшой вставкой. Полный текст не копируется и не переписывается.
-struct Input<'a> {
-    source: &'a str,
-    at: usize,
-    inserted: &'static str,
-}
-
-impl<'a> Input<'a> {
-    fn original(source: &'a str) -> Self {
-        Self {
-            source,
-            at: source.len(),
-            inserted: "",
-        }
-    }
-
-    fn with_insertion(source: &'a str, at: usize, inserted: &'static str) -> Option<Self> {
-        if !source.is_char_boundary(at) || source.len() + inserted.len() > MAX_SOURCE_BYTES {
-            return None;
-        }
-        Some(Self {
-            source,
-            at,
-            inserted,
-        })
-    }
-
-    fn bytes_at(&self, offset: usize) -> &[u8] {
-        let bytes = self.source.as_bytes();
-        if offset < self.at {
-            &bytes[offset..self.at]
-        } else if offset < self.at + self.inserted.len() {
-            &self.inserted.as_bytes()[offset - self.at..]
-        } else {
-            bytes
-                .get(offset - self.inserted.len()..)
-                .unwrap_or_default()
-        }
-    }
-
-    /// Позволено читать лишь настоящие токены либо саму малую вставку,
-    /// но не произвольное склеенное значение из разных сегментов.
-    fn token(&self, range: Range<usize>) -> Option<&'a str> {
-        let end = self.at + self.inserted.len();
-        if range.end <= self.at {
-            self.source.get(range)
-        } else if range.start >= end {
-            self.source
-                .get(range.start - self.inserted.len()..range.end - self.inserted.len())
-        } else if range.start >= self.at && range.end <= end {
-            self.inserted
-                .get(range.start - self.at..range.end - self.at)
-        } else {
-            None
-        }
-    }
-
-    fn first_char_width(&self, at: usize) -> Option<usize> {
-        let end = self.at + self.inserted.len();
-        let text = if at < self.at {
-            self.source.get(at..self.at)?
-        } else if at < end {
-            self.inserted.get(at - self.at..)?
-        } else {
-            self.source.get(at - self.inserted.len()..)?
-        };
-        text.chars().next().map(char::len_utf8)
-    }
-}
-
-fn parse(parser: &mut Parser, input: &Input<'_>, deadline: Instant) -> Option<Tree> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let mut progress = |_: &tree_sitter::ParseState| {
-        if Instant::now() < deadline {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    };
-    let options = ParseOptions::new().progress_callback(&mut progress);
-    let tree =
-        parser.parse_with_options(&mut |offset, _| input.bytes_at(offset), None, Some(options))?;
-    (Instant::now() < deadline).then_some(tree)
-}
-
-/// Обычный некавыченный идентификатор. Текст сложных ключей, кавычек,
-/// тегов, alias и явных пар не подставляется как plain key.
-fn plain_fragment(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= MAX_KEY_BYTES
-        && text.chars().all(|c| {
-            c.is_alphanumeric()
-                || matches!(c, '_' | '-' | '.')
-                || !c.is_ascii() && !c.is_whitespace() && !c.is_control()
-        })
 }
 
 fn plain_key<'tree, 'source>(
@@ -712,36 +443,6 @@ fn mapping_path(
             _ => return None,
         }
     }
-}
-
-fn visit(remaining: &mut usize, deadline: Instant) -> bool {
-    if *remaining == 0 || Instant::now() >= deadline {
-        return false;
-    }
-    *remaining -= 1;
-    true
-}
-
-fn only_structure(
-    owner: Node<'_>,
-    expected: Node<'_>,
-    remaining: &mut usize,
-    deadline: Instant,
-) -> bool {
-    let mut found = false;
-    for child in owner.named_children(&mut owner.walk()) {
-        if !visit(remaining, deadline) {
-            return false;
-        }
-        if child.kind() == "comment" {
-            continue;
-        }
-        if found || child != expected {
-            return false;
-        }
-        found = true;
-    }
-    found
 }
 
 fn unambiguous_mapping(
