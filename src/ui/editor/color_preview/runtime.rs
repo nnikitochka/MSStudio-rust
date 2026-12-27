@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
     Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, PreviewMode, Row, Styled, Value,
-    clear, publish, release_unseen, set_config, take_request,
+    accepts_batch, clear, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -10,6 +10,7 @@ use crate::{
     },
     theme::ISLAND_DARK,
     ui::widgets::color,
+    workspace::TextSource,
 };
 use eframe::egui::{self, Context, FontData, FontFamily, TextureOptions};
 use msstudio::{
@@ -401,6 +402,14 @@ impl Runtime {
             let job = self.preview.take().unwrap();
             if job.batch.generation == self.revision
                 && let Some(result) = result
+                && let TextSource::Buffer(source) = &job.batch.document.text
+                && state
+                    .color_preview_target()
+                    .is_some_and(|(epoch, id, generation, revision)| {
+                        super::super::surface::widget_id(epoch, id, generation) == job.batch.owner
+                            && source.revision() == revision
+                    })
+                && accepts_batch(ctx, &job.batch)
             {
                 let rows = result
                     .into_iter()
@@ -461,7 +470,7 @@ impl Runtime {
         let Some(batch) = take_request(ctx) else {
             return;
         };
-        if !self.enabled || batch.generation != self.revision || self.preview.is_some() {
+        if !self.enabled || self.preview.is_some() || !accepts_batch(ctx, &batch) {
             return;
         }
         let work = batch.clone();
@@ -969,6 +978,123 @@ mod tests {
             }
         })
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn warm_tab_switches_already_format_the_first_rendered_frame() {
+        use crate::ui::{
+            Studio,
+            editor::{folding, surface, test_fixture},
+            test_support::HeadlessContextExt,
+        };
+        use crate::{presentation::EditorDocument, workspace::FileId};
+        use eframe::egui::{RawInput, Rect, pos2, vec2};
+
+        let ctx = Context::default();
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let (_, a) = test_fixture::editor("first: '&aAlpha'", "alpha.yml", true);
+        let (_, mut b) = test_fixture::editor("second: '&bBeta'", "beta.yml", true);
+        let (_, mut plain) = test_fixture::editor("plain", "plain.txt", true);
+        b.id = FileId::ServerProperties;
+        plain.id = FileId::BuildScript;
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        set_config(
+            &ctx,
+            FrameConfig {
+                generation: 1,
+                enabled: true,
+                mode: PreviewMode::Ide,
+                include_plain: false,
+            },
+        );
+
+        let frame = |active: &EditorDocument, ready: Option<Batch>| {
+            let mut shown = None;
+            ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(batch) = &ready {
+                        let row = prepare_row(&batch.document, 0, false);
+                        publish(
+                            &ctx,
+                            batch,
+                            vec![(
+                                0,
+                                Row {
+                                    raw: row.raw,
+                                    values: row
+                                        .values
+                                        .into_iter()
+                                        .map(|value| Value {
+                                            range: value.range,
+                                            interior: value.interior,
+                                            styled: value.styled,
+                                            boundaries: value.boundaries,
+                                            bitmap: None,
+                                        })
+                                        .collect(),
+                                },
+                            )],
+                        );
+                    }
+                    let _ = studio.virtual_document(ui, rect, active, true, &mut Vec::new());
+                    shown = Some(
+                        folding::layout(
+                            ui.painter(),
+                            active,
+                            0,
+                            None,
+                            None,
+                            &ISLAND_DARK.editor,
+                            Localization::russian(),
+                        )
+                        .galley
+                        .text()
+                        .to_owned(),
+                    );
+                },
+            )
+            .drop_without_applying_deltas();
+            release_unseen(&ctx);
+            (shown.unwrap(), take_request(&ctx))
+        };
+
+        let (cold_a, work_a) = frame(&a, None);
+        assert_eq!(cold_a, "first: '&aAlpha'");
+        let work_a = work_a.unwrap();
+        let (warm_a, pending) = frame(&a, Some(work_a.clone()));
+        assert!(warm_a.contains("Alpha") && !warm_a.contains("&a"));
+        assert!(pending.is_none());
+
+        let (cold_b, work_b) = frame(&b, None);
+        assert_eq!(cold_b, "second: '&bBeta'");
+        // Поздний результат A во время показа B не может породить текстуры.
+        assert!(!accepts_batch(&ctx, &work_a));
+        let (warm_b, pending) = frame(&b, work_b);
+        assert!(warm_b.contains("Beta") && !warm_b.contains("&b"));
+        assert!(pending.is_none());
+
+        // Каждая проверка читает именно первый кадр после смены файла, а не
+        // кадр после очередного результата фоновой подготовки.
+        for (doc, expected) in [(&a, &warm_a), (&b, &warm_b), (&a, &warm_a)] {
+            let (shown, pending) = frame(doc, None);
+            assert_eq!(&shown, expected);
+            assert!(pending.is_none());
+        }
+        assert_eq!(frame(&plain, None).0, "plain");
+        let (shown, pending) = frame(&a, None);
+        assert_eq!(shown, warm_a);
+        assert!(pending.is_none());
+
+        // Закрытие владельца освобождает его строки даже пока открыт другой файл.
+        assert_eq!(frame(&b, None).0, warm_b);
+        ctx.data_mut(|data| surface::release_widget(data, super::super::owner(&a)));
+        let (shown, pending) = frame(&a, None);
+        assert_eq!(shown, cold_a);
+        assert!(pending.is_some());
     }
 
     #[test]

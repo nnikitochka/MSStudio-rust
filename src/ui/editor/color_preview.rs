@@ -1,23 +1,21 @@
 //! Встроенная визуальная проекция литералов. Исходный буфер принадлежит
 //! редактору; ограниченный кэш видимых строк заполняется вне рендера.
 use super::{BOLD_BRACE_FONT, typography::Typography};
-use crate::{
-    presentation::EditorDocument,
-    theme::ISLAND_DARK,
-    workspace::{PreviewText, TextSource},
-};
+use crate::{presentation::EditorDocument, theme::ISLAND_DARK, workspace::PreviewText};
 use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
 use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
 use msstudio_app::workspace::color_preview_value::SourceBoundary;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ops::Range,
     sync::{Arc, Mutex},
 };
 
+mod cache;
 mod runtime;
+use cache::Cache;
 pub(in crate::ui) use runtime::Runtime;
 const CONFIG: &str = "color-preview-config";
 const CACHE: &str = "color-preview-rows";
@@ -77,15 +75,6 @@ pub(super) struct Row {
     raw: String,
     values: Vec<Value>,
 }
-struct Cache {
-    generation: u64,
-    owner: Id,
-    source: TextSource,
-    rows: BTreeMap<usize, Arc<Row>>,
-    confirmed: BTreeSet<usize>,
-    seen_frame: u64,
-    focused: bool,
-}
 type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(CONFIG), config));
@@ -110,55 +99,43 @@ fn supported(active: &EditorDocument) -> bool {
         && !active.document.is_markdown()
 }
 
-// Один активный документ. Смена владельца и ревизии проверяется до
-// раскладки, даже если в новом файле вообще нет разметки.
+// Один активный владелец, недавние строки не держат снимки документов.
 pub(super) fn begin(ctx: &Context, active: &EditorDocument, focused: bool) {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
-        clear(ctx);
         return;
     }
-    let owner = owner(active);
+    let Some(format) = active.document.syntax_format() else {
+        return;
+    };
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
-        let id = Id::unique(CACHE);
-        let shared = d.get_temp_mut_or_insert_with::<SharedCache>(id, || {
-            Arc::new(Mutex::new(Cache {
-                generation: c.generation,
-                owner,
-                source: active.document.text.clone(),
-                rows: BTreeMap::new(),
-                confirmed: BTreeSet::new(),
-                seen_frame: 0,
-                focused,
-            }))
+        let shared = d.get_temp_mut_or_insert_with::<SharedCache>(Id::unique(CACHE), || {
+            Arc::new(Mutex::new(Cache::new(c.generation)))
         });
-        let mut cache = shared.lock().unwrap();
-        if cache.generation != c.generation || cache.owner != owner {
-            cache.generation = c.generation;
-            cache.owner = owner;
-            cache.source = active.document.text.clone();
-            cache.rows.clear();
-            cache.confirmed.clear();
-        }
-        if !cache.source.same_identity(&active.document.text) {
-            cache.source = active.document.text.clone();
-            cache.confirmed.clear();
-            // Неизменившаяся геометрия может оставаться до нового анализа.
-            cache.rows.retain(|&row, entry| {
-                row < active.document.line_count() && active.document.line(row) == entry.raw
-            });
-        }
-        cache.seen_frame = frame;
-        cache.focused = focused;
+        shared
+            .lock()
+            .unwrap()
+            .begin(c.generation, active, format, frame, focused);
     });
 }
+
 fn release_unseen(ctx: &Context) {
-    let seen = ctx
-        .data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
-        .is_some_and(|c| c.lock().unwrap().seen_frame == ctx.cumulative_frame_nr());
-    if !seen {
-        clear(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    if let Some(cache) = ctx.data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE))) {
+        cache.lock().unwrap().release_unseen(frame);
+    }
+}
+
+pub(super) fn release(data: &mut egui::util::IdTypeMap, owner: Id) {
+    if let Some(cache) = data.get_temp::<SharedCache>(Id::unique(CACHE)) {
+        cache.lock().unwrap().release(owner);
+    }
+    if data
+        .get_temp::<Batch>(Id::unique(REQUEST))
+        .is_some_and(|batch| batch.owner == owner)
+    {
+        data.remove::<Batch>(Id::unique(REQUEST));
     }
 }
 
@@ -183,15 +160,29 @@ pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
         let Some(cache) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
             return;
         };
-        if cache.lock().unwrap().confirmed.contains(&physical) {
+        let cache = cache.lock().unwrap();
+        if !cache.accepts(c.generation, owner, &active.document) || cache.confirmed(physical) {
             return;
         }
-        let batch = d.get_temp_mut_or_insert_with::<Batch>(Id::unique(REQUEST), || Batch {
+        let id = Id::unique(REQUEST);
+        let batch = d.get_temp_mut_or_insert_with::<Batch>(id, || Batch {
             generation: c.generation,
             owner,
             document: active.document.clone(),
             rows: BTreeSet::new(),
         });
+        if batch.generation != c.generation
+            || batch.owner != owner
+            || !batch.document.text.same_identity(&active.document.text)
+            || batch.document.syntax_format() != active.document.syntax_format()
+        {
+            *batch = Batch {
+                generation: c.generation,
+                owner,
+                document: active.document.clone(),
+                rows: BTreeSet::new(),
+            };
+        }
         if batch.rows.len() < MAX_ROWS {
             batch.rows.insert(physical);
         }
@@ -206,40 +197,23 @@ fn take_request(ctx: &Context) -> Option<Batch> {
         b
     })
 }
+fn accepts_batch(ctx: &Context, batch: &Batch) -> bool {
+    ctx.data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
+        .is_some_and(|cache| {
+            cache
+                .lock()
+                .unwrap()
+                .accepts(batch.generation, batch.owner, &batch.document)
+        })
+}
+
 fn publish(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
-    ctx.data_mut(|d| {
-        let Some(shared) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
-            return;
-        };
-        let mut cache = shared.lock().unwrap();
-        if cache.generation != batch.generation
-            || cache.owner != batch.owner
-            || !cache.source.same_identity(&batch.document.text)
-        {
-            return;
-        }
-        let center = batch.rows.first().copied().unwrap_or(0);
-        // Публикуем весь пакет атомарно. Старые offscreen-строки удаляем
-        // первыми; GPU-пиксели ограничены отдельно от числа строк.
-        let mut bytes: usize = cache.rows.values().map(|r| r.bitmap_bytes()).sum();
-        for (row, value) in rows {
-            bytes += value.bitmap_bytes();
-            cache.confirmed.insert(row);
-            if let Some(old) = cache.rows.insert(row, Arc::new(value)) {
-                bytes -= old.bitmap_bytes();
-            }
-        }
-        while cache.rows.len() > MAX_ROWS || bytes > MAX_BITMAP_BYTES {
-            let far = *cache
-                .rows
-                .keys()
-                .max_by_key(|row| (!batch.rows.contains(row), row.abs_diff(center)))
-                .unwrap();
-            bytes -= cache.rows.remove(&far).unwrap().bitmap_bytes();
-            cache.confirmed.remove(&far);
-        }
-    });
-    ctx.request_repaint();
+    let visible = ctx
+        .data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
+        .is_some_and(|cache| cache.lock().unwrap().publish(batch, rows));
+    if visible {
+        ctx.request_repaint();
+    }
 }
 
 pub(super) fn row(
@@ -254,12 +228,10 @@ pub(super) fn row(
     ctx.data(|d| {
         let cache = d.get_temp::<SharedCache>(Id::unique(CACHE))?;
         let cache = cache.lock().unwrap();
-        if cache.generation != c.generation || cache.owner != owner(active) {
+        if !cache.accepts(c.generation, owner(active), &active.document) {
             return None;
         }
-        let row = cache.rows.get(&physical)?;
-        (active.document.line(physical) == row.raw && !row.values.is_empty())
-            .then(|| (row.clone(), cache.focused))
+        cache.row(physical, active.document.line(physical))
     })
 }
 
@@ -270,6 +242,27 @@ impl Row {
             .filter_map(|v| v.bitmap.as_ref())
             .map(|b| b.width as usize * b.height as usize * 4)
             .sum()
+    }
+
+    fn retained_cpu_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.raw.capacity()
+            + self.values.capacity() * size_of::<Value>()
+            + self
+                .values
+                .iter()
+                .map(|value| {
+                    value.styled.text.capacity()
+                        + value.styled.spans.capacity() * size_of::<Span>()
+                        + value.boundaries.len() * size_of::<SourceBoundary>()
+                        + value.bitmap.as_ref().map_or(0, |bitmap| {
+                            size_of::<BitmapView>()
+                                + bitmap.fallbacks.capacity() * size_of::<PreviewFallback>()
+                                + bitmap.caret_x.capacity() * size_of::<f32>()
+                        })
+                })
+                .sum::<usize>()
     }
 
     pub(super) fn values(&self) -> &[Value] {
