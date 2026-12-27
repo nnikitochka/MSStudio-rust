@@ -18,6 +18,7 @@ fn decodes_png_transparency_and_opaque_jpeg() {
         &png.rgba[..12],
         &[255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0]
     );
+    assert!(png.has_transparency);
     assert_eq!(png.bytes(), 24);
 
     let jpeg = decode(JPEG).unwrap();
@@ -26,6 +27,7 @@ fn decodes_png_transparency_and_opaque_jpeg() {
         (16, 16, ImagePreviewFormat::Jpeg)
     );
     assert_eq!(jpeg.rgba.len(), 16 * 16 * 4);
+    assert!(!jpeg.has_transparency);
     for px in jpeg.rgba.as_chunks::<4>().0 {
         assert_eq!(px[3], 255);
         assert!(
@@ -48,7 +50,9 @@ fn decodes_bmp_and_lossless_and_lossy_webp() {
         &bmp.rgba[..12],
         &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
     );
+    assert!(!bmp.has_transparency);
     let webp = decode(WEBP).unwrap();
+    assert!(webp.has_transparency);
     assert_eq!(
         (webp.width, webp.height, webp.format),
         (3, 2, ImagePreviewFormat::WebP)
@@ -81,6 +85,7 @@ fn animated_images_have_only_first_static_frame() {
             (preview.width, preview.height, preview.format),
             (3, 2, format)
         );
+        assert!(!preview.has_transparency);
         assert_eq!(preview.rgba, [255, 0, 0, 255].repeat(6));
     }
 }

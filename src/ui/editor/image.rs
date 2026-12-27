@@ -46,7 +46,6 @@ struct ImageTexture {
     // Слабая ссылка не удерживает декодированный буфер после закрытия вкладки.
     source: Weak<ImagePreview>,
     handle: Option<TextureHandle>,
-    transparent: bool,
     restore_pan: Cell<bool>,
     rendered_image: Cell<Option<Rect>>,
 }
@@ -113,12 +112,6 @@ impl ImageTextureCache {
             owner,
             source,
             handle,
-            transparent: data
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[3] != 255),
             restore_pan: Cell::new(true),
             rendered_image: Cell::new(None),
         });
@@ -253,7 +246,7 @@ impl Studio {
                 if enabled {
                     texture.rendered_image.set(Some(image));
                 }
-                paint_image(ui.painter(), handle, image, texture.transparent);
+                paint_image(ui.painter(), handle, image, data.has_transparency);
             });
             if enabled {
                 // ScrollArea ограничивает ранее сохранённое смещение текущими
@@ -267,7 +260,7 @@ impl Studio {
                 texture.restore_pan.set(false);
             }
             let painter = ui.painter().with_clip_rect(body);
-            paint_image(&painter, handle, image, texture.transparent);
+            paint_image(&painter, handle, image, data.has_transparency);
         }
     }
 
@@ -414,6 +407,7 @@ mod tests {
                 height: 600,
                 rgba: vec![255; 800 * 600 * 4],
                 format: ImagePreviewFormat::Png,
+                has_transparency: false,
             })),
             notice: Key::ImageReadOnly,
         };
@@ -527,6 +521,7 @@ mod tests {
                 height: size,
                 rgba: vec![255; size as usize * size as usize * 4],
                 format: ImagePreviewFormat::Png,
+                has_transparency: false,
             })),
             notice: Key::ImageReadOnly,
         };
