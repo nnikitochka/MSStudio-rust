@@ -49,6 +49,8 @@ impl EffectRange {
     }
 
     pub fn ranges(&self) -> Vec<Range<usize>> {
+        // Исключения разделяют исходник на участки, но тоже занимают места
+        // в градиенте: цвет ручного выделения не сдвигает цвет соседних букв.
         let mut start = self.range.start;
         let mut result = Vec::new();
         for exception in &self.excluded {
@@ -57,12 +59,33 @@ impl EffectRange {
             if start < from {
                 result.push(start..from);
             }
+            if start.max(from) < to {
+                result.push(start.max(from)..to);
+            }
             start = start.max(to);
         }
         if start < self.range.end {
             result.push(start..self.range.end);
         }
         result
+    }
+
+    fn excludes(&self, range: &Range<usize>) -> bool {
+        self.excluded
+            .iter()
+            .any(|entry| entry.start <= range.start && range.end <= entry.end)
+    }
+
+    pub fn mapped(&self, mut offset: impl FnMut(usize) -> usize) -> Self {
+        let mut next = self.clone();
+        next.range = offset(self.range.start)..offset(self.range.end);
+        next.excluded = self
+            .excluded
+            .iter()
+            .map(|range| offset(range.start)..offset(range.end))
+            .filter(|range| !range.is_empty())
+            .collect();
+        next
     }
 
     pub fn exclude(&mut self, range: Range<usize>) -> bool {
@@ -189,7 +212,7 @@ fn valid_ranges<'a>(source: &str, ranges: impl Iterator<Item = &'a Range<usize>>
     while at < source.len() {
         let rest = &source[at..];
         let first = rest.chars().next().expect("непустая строка");
-        let len = if first == '\\' && rest[1..].starts_with(['\\', '<']) {
+        let len = if first == '\\' && rest[1..].starts_with(['\\', '<', 'n']) {
             2
         } else {
             text_colors::minimessage_tag_len(rest).unwrap_or(first.len_utf8())
@@ -342,6 +365,64 @@ fn append_color(
     push_bounded(output, escape)
 }
 
+struct GlyphPart {
+    range: Range<usize>,
+    escaped_break: bool,
+}
+
+fn literal_breaks(raw: &str, visible: &str) -> Option<Vec<Range<usize>>> {
+    let mut breaks = Vec::new();
+    if raw.contains("\\n") {
+        let mut rest = raw;
+        let mut position = 0;
+        while !rest.is_empty() {
+            let ch = rest.chars().next().expect("непустая строка");
+            if ch == '\\' && rest[1..].starts_with(['\\', '<']) {
+                position += 1;
+                rest = &rest[2..];
+            } else if rest.starts_with("\\n") {
+                let range = position..position + 2;
+                if visible.get(range.clone()) != Some("\\n") {
+                    return None;
+                }
+                breaks.push(range);
+                position += 2;
+                rest = &rest[2..];
+            } else {
+                position += ch.len_utf8();
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    Some(breaks)
+}
+
+fn glyph_parts<'a>(
+    visible: &'a str,
+    breaks: &'a [Range<usize>],
+) -> impl Iterator<Item = GlyphPart> + 'a {
+    let mut lines = breaks.iter().peekable();
+    let mut offset = 0;
+    let mut glyphs =
+        visible[..lines.peek().map_or(visible.len(), |range| range.start)].grapheme_indices(true);
+    std::iter::from_fn(move || {
+        if let Some((start, glyph)) = glyphs.next() {
+            return Some(GlyphPart {
+                range: offset + start..offset + start + glyph.len(),
+                escaped_break: false,
+            });
+        }
+        let line = lines.next()?;
+        offset = line.end;
+        glyphs = visible[offset..lines.peek().map_or(visible.len(), |range| range.start)]
+            .grapheme_indices(true);
+        Some(GlyphPart {
+            range: line.clone(),
+            escaped_break: true,
+        })
+    })
+}
+
 /// Цвет применяется только к статическим текстовым фрагментам. Исходные теги,
 /// включая аргументы событий/подстановок, копируются без преобразования.
 pub(super) fn project(
@@ -352,14 +433,23 @@ pub(super) fn project(
     settings: &GradientSettings,
     build_markup: bool,
 ) -> Option<Projected> {
-    let count = origins
+    let breaks = origins
         .iter()
         .map(|origin| {
-            input.text.get(origin.visible.clone()).map_or(0, |text| {
-                text.graphemes(true)
-                    .filter(|glyph| gradient_step(glyph))
-                    .count()
-            })
+            literal_breaks(
+                raw.get(origin.raw.clone())?,
+                input.text.get(origin.visible.clone())?,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let count = origins
+        .iter()
+        .zip(&breaks)
+        .map(|(origin, lines)| {
+            let fragment = &input.text[origin.visible.clone()];
+            glyph_parts(fragment, lines)
+                .filter(|part| !part.escaped_break && gradient_step(&fragment[part.range.clone()]))
+                .count()
         })
         .sum();
     let mut colors = settings
@@ -371,7 +461,7 @@ pub(super) fn project(
     let mut literal = String::new();
     let mut escaped = String::new();
     let mut compact_allowed = origins.len() == 1;
-    for origin in origins {
+    for (origin, lines) in origins.iter().zip(&breaks) {
         if raw_cursor > origin.raw.start || writer.cursor > origin.visible.start {
             return None;
         }
@@ -386,13 +476,27 @@ pub(super) fn project(
         let initial_offset = output.len();
         let fragment = input.text.get(origin.visible.clone())?;
         let mut active_color = None;
-        for (start, glyph) in fragment.grapheme_indices(true) {
-            let start = origin.visible.start + start;
+        let excluded = effect.excludes(&origin.raw);
+        if excluded {
+            compact_allowed = false;
+        }
+        for part in glyph_parts(fragment, lines) {
+            let start = origin.visible.start + part.range.start;
+            let end = origin.visible.start + part.range.end;
             writer.copy_until(start)?;
-            let end = start + glyph.len();
+            if part.escaped_break {
+                compact_allowed = false;
+                writer.copy_until(end)?;
+                if build_markup {
+                    append_color(&mut output, &mut active_color, None, "", &mut escaped)?;
+                    push_bounded(&mut output, "\\n")?;
+                }
+                continue;
+            }
+            let glyph = &fragment[part.range.clone()];
             let mut style = writer.style();
             let sampled = colors.next_color(glyph);
-            let rgb = if !effect.overwrite && style.style.foreground.is_some() {
+            let rgb = if excluded || !effect.overwrite && style.style.foreground.is_some() {
                 compact_allowed = false;
                 None
             } else {

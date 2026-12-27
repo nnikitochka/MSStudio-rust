@@ -375,9 +375,10 @@ impl Workbench {
     fn analyse(
         &mut self,
         source: &Arc<str>,
-        ranges: &[Range<usize>],
+        effect: Option<&EffectRange>,
         display_only: bool,
     ) -> (Analysis, Option<Arc<str>>) {
+        let ranges = effect.map_or_else(Vec::new, EffectRange::ranges);
         let slot = if display_only {
             &mut self.scene_parse
         } else {
@@ -388,12 +389,12 @@ impl Workbench {
             source,
             &self.document.placeholders,
             self.target,
-            ranges,
+            &ranges,
         );
         if !parsed.analysis.issues.is_empty() {
             return (parsed.analysis.clone(), None);
         }
-        if let Some(effect) = &self.document.effect
+        if let Some(effect) = effect
             && !parsed.origins.is_empty()
         {
             if let Some(projected) = gradient_edit::project(
@@ -424,12 +425,8 @@ impl Workbench {
             return;
         }
         let source = Arc::clone(&self.document.source);
-        let ranges = self
-            .document
-            .effect
-            .as_ref()
-            .map_or_else(Vec::new, EffectRange::ranges);
-        let (mut analysis, minimessage) = self.analyse(&source, &ranges, false);
+        let effect = self.document.effect.clone();
+        let (mut analysis, minimessage) = self.analyse(&source, effect.as_ref(), false);
         let json = analysis.json(self.target).map(Arc::from);
         let options = &self.document.gradient.options;
         let output = match options.format {
@@ -456,15 +453,13 @@ impl Workbench {
 
         // Lore и строки чата проецируются отдельно, не меняя экспорт документа.
         if let Cow::Owned(projected) = preview_source(&source, self.scene == Scene::Lore) {
-            let remapped = ranges
-                .iter()
-                .map(|range| {
-                    preview_source(&source[..range.start], self.scene == Scene::Lore).len()
-                        ..preview_source(&source[..range.end], self.scene == Scene::Lore).len()
+            let remapped = effect.as_ref().map(|effect| {
+                effect.mapped(|position| {
+                    preview_source(&source[..position], self.scene == Scene::Lore).len()
                 })
-                .collect::<Vec<_>>();
+            });
             let projected: Arc<str> = Arc::from(projected);
-            let (display, _) = self.analyse(&projected, &remapped, true);
+            let (display, _) = self.analyse(&projected, remapped.as_ref(), true);
             if !display.text.is_empty() || display.issues.is_empty() {
                 analysis.text = display.text;
                 analysis.runs = display.runs;
@@ -1280,6 +1275,16 @@ mod tests {
         let first = state.model().result.unwrap().analysis.runs[0]
             .style
             .foreground;
+        let last = state
+            .model()
+            .result
+            .unwrap()
+            .analysis
+            .runs
+            .last()
+            .unwrap()
+            .style
+            .foreground;
         state.dispatch(Action::Style {
             revision: state.revision,
             range: 0..1,
@@ -1290,6 +1295,19 @@ mod tests {
                 .style
                 .foreground,
             Some(Color::Rgb([255, 0, 0]))
+        );
+        assert_eq!(
+            state
+                .model()
+                .result
+                .unwrap()
+                .analysis
+                .runs
+                .last()
+                .unwrap()
+                .style
+                .foreground,
+            last
         );
         let selected = state.model().selected_range.unwrap();
         state.dispatch(Action::Style {
@@ -1329,5 +1347,40 @@ mod tests {
         assert_eq!(endpoints(&before.analysis), endpoints(&after.analysis));
         assert_eq!(before.minimessage, after.minimessage);
         assert_eq!(before.json, after.json);
+    }
+    #[test]
+    fn escaped_newline_uses_same_palette_as_exported_visible_characters() {
+        let mut state = Workbench::new();
+        source(&mut state, r"AB\nCD");
+        let preview = state.model().result.unwrap();
+        assert_eq!(preview.analysis.text, "AB\nCD");
+        let raw_output = preview.minimessage.as_ref().unwrap();
+        assert!(raw_output.contains("\\n"));
+        let canonical = mini::analyse(raw_output, &[], JsonTarget::Current);
+        let non_break_colors = |value: &Analysis, chars: &str| {
+            value
+                .text
+                .char_indices()
+                .filter(|(_, c)| chars.contains(*c))
+                .map(|(i, _)| {
+                    value
+                        .runs
+                        .iter()
+                        .find(|r| r.range.contains(&i))
+                        .unwrap()
+                        .style
+                        .foreground
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            non_break_colors(&canonical, "ABCD"),
+            non_break_colors(&preview.analysis, "ABCD")
+        );
+        state.dispatch(Action::Preview(Scene::Lore));
+        assert_eq!(
+            non_break_colors(&state.model().result.unwrap().analysis, "ABCD"),
+            non_break_colors(&preview.analysis, "ABCD")
+        );
     }
 }
