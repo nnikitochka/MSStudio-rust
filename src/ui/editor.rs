@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Align2, Button, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Role,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    Align, Button, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Role, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     emath::GuiRounding,
     pos2,
     text::{LayoutJob, TextFormat},
@@ -344,7 +344,7 @@ impl Studio {
         if dimmed {
             icon_painter.multiply_opacity(0.75);
         }
-        let text_right = close.left() - metrics::TAB_LABEL_CONTENT_RIGHT;
+        let text_right = close.rect.left() - metrics::TAB_LABEL_CONTENT_RIGHT;
         let has_icon = rect.left() + tabs::TEXT_X <= text_right;
         if has_icon {
             file_icon(
