@@ -625,6 +625,7 @@ impl Studio {
                 surface.update_projection_viewport(viewport.gutter.content());
             }
         }
+        color_preview::begin(ui.ctx(), active);
         let folding_active = projection.is_none() && folding::projection(active).is_some();
         let count = if folding_active {
             folding::row_count(active)
@@ -1068,6 +1069,9 @@ impl Studio {
             };
             for index in rows {
                 let physical = folding::physical(active, index);
+                if projection.is_none() {
+                    color_preview::request(content.ctx(), active, physical);
+                }
                 let visual = layout_line(
                     content.painter(),
                     index,
@@ -1091,7 +1095,6 @@ impl Studio {
                     eof_bottom = Some(row.bottom());
                 }
                 let painter = content.painter();
-                visual.decorate(painter, row);
                 let active_row = editor_focused && index == caret_row;
                 if active_row {
                     if !visual.is_markdown() {
@@ -1099,6 +1102,7 @@ impl Studio {
                     }
                     gutter.highlight(row);
                 }
+                visual.decorate(painter, row);
                 gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
                     sticky_layout.clip(gutter.hit_rect(row)),
@@ -1180,7 +1184,9 @@ impl Studio {
                 }
                 if let Some(guides) = &guide_paint
                     && visual.first_fragment()
-                    && visual.fold_map().is_none()
+                    && visual
+                        .fold_map()
+                        .is_none_or(|map| map.placeholders().next().is_none())
                 {
                     let mut shapes = Vec::new();
                     guides.row(

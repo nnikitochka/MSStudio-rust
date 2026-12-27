@@ -1,23 +1,31 @@
-//! Предпросмотр цветного значения по наведению. Исходный документ, выделение
-//! и история изменений остаются обычными; подготовка выполняется worker.
-use super::{BOLD_BRACE_FONT, viewport::VisualLine};
-use crate::{presentation::EditorDocument, theme::ISLAND_DARK};
+//! Встроенная визуальная проекция литералов. Исходный буфер принадлежит
+//! редактору; ограниченный кэш видимых строк заполняется вне рендера.
+use super::{BOLD_BRACE_FONT, typography::Typography};
+use crate::{
+    presentation::EditorDocument,
+    theme::ISLAND_DARK,
+    workspace::{PreviewText, TextSource},
+};
 use eframe::egui::{
-    self, Color32, Context, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, TextureHandle, Ui,
-    pos2, vec2,
+    self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
-use msstudio::{
-    editor_engine::Revision, minecraft_fonts::render::PreviewFallback, text_colors::Span,
+use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::{Arc, Mutex},
 };
-use msstudio_app::workspace::color_preview_value::{ValueKind, at};
-use std::{ops::Range, sync::Arc};
 
 mod runtime;
 pub(in crate::ui) use runtime::Runtime;
 const CONFIG: &str = "color-preview-config";
-const HOVER: &str = "color-preview-hover";
-const RESULT: &str = "color-preview-result";
+const CACHE: &str = "color-preview-rows";
+const REQUEST: &str = "color-preview-request";
 const CUSTOM_FONT: &str = "msstudio-color-preview-custom";
+const MAX_ROWS: usize = 128;
+const MAX_ROW_BYTES: usize = 8192;
+const MAX_VALUES: usize = 16;
+const MAX_BITMAP_BYTES: usize = 4_000_000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PreviewMode {
@@ -32,190 +40,311 @@ struct FrameConfig {
     enabled: bool,
     mode: PreviewMode,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HoverKey {
+#[derive(Clone)]
+struct Batch {
     generation: u64,
     owner: Id,
-    revision: Option<Revision>,
-    range: Range<usize>,
-    kind: ValueKind,
-    // Точный ограниченный исходный скаляр важен также для read-only reload,
-    // где generation/revision могут остаться прежними.
-    raw: Arc<str>,
-}
-#[derive(Clone)]
-struct HoverRequest {
-    key: HoverKey,
-    frame: u64,
+    document: PreviewText,
+    rows: BTreeSet<usize>,
 }
 struct Styled {
     text: String,
     spans: Vec<Span>,
-    truncated: bool,
 }
-struct BitmapView {
+pub(super) struct BitmapView {
     texture: TextureHandle,
     width: u32,
     height: u32,
     fallbacks: Vec<PreviewFallback>,
-    partial: bool,
-    truncated: bool,
 }
-enum PreviewView {
-    Empty,
-    Text {
-        styled: Styled,
-        bitmap: Option<BitmapView>,
-    },
+pub(super) struct Value {
+    // Относительно начала исходной строки; кавычки остаются в исходном оформлении.
+    pub range: Range<usize>,
+    pub interior: Range<usize>,
+    styled: Styled,
+    bitmap: Option<Arc<BitmapView>>,
 }
-#[derive(Clone)]
-struct Ready {
-    key: HoverKey,
-    view: Arc<PreviewView>,
+pub(super) struct Row {
+    raw: String,
+    values: Vec<Value>,
 }
-
+struct Cache {
+    generation: u64,
+    owner: Id,
+    source: TextSource,
+    rows: BTreeMap<usize, Arc<Row>>,
+    confirmed: BTreeSet<usize>,
+    seen_frame: u64,
+}
+type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(CONFIG), config));
 }
-fn clear_hover(ctx: &Context) {
+fn clear(ctx: &Context) {
     ctx.data_mut(|d| {
-        d.remove::<HoverRequest>(Id::unique(HOVER));
-        d.remove::<Ready>(Id::unique(RESULT));
+        d.remove::<Batch>(Id::unique(REQUEST));
+        d.remove::<SharedCache>(Id::unique(CACHE));
     });
 }
-fn stored_request(ctx: &Context) -> Option<HoverRequest> {
-    ctx.data(|d| d.get_temp::<HoverRequest>(Id::unique(HOVER)))
+fn owner(doc: &EditorDocument) -> Id {
+    super::surface::widget_id(doc.epoch, doc.id, doc.generation)
 }
-fn current_request(ctx: &Context) -> Option<HoverRequest> {
-    stored_request(ctx).filter(|request| request.frame == ctx.cumulative_frame_nr())
+fn config(ctx: &Context) -> FrameConfig {
+    ctx.data(|d| d.get_temp::<FrameConfig>(Id::unique(CONFIG)))
+        .unwrap_or_default()
 }
-fn has_ready(ctx: &Context, key: &HoverKey) -> bool {
-    ctx.data(|d| d.get_temp::<Ready>(Id::unique(RESULT)))
-        .is_some_and(|ready| &ready.key == key)
-}
-fn publish(ctx: &Context, ready: Ready) {
-    ctx.data_mut(|d| d.insert_temp(Id::unique(RESULT), ready));
-    ctx.request_repaint();
-}
-
-/// Ближайшая вставочная позиция галлеи не равна символу под курсором:
-/// учитываем правую половину глифа, исключаем пустое место после текста.
-fn glyph_at(visual: &VisualLine, doc: &EditorDocument, pos: Pos2, origin: Pos2) -> Option<usize> {
-    if visual.is_mapped() {
-        return None;
-    }
-    let source = &doc.document.text;
-    let raw = visual.hit(pos, origin).0;
-    if !source.is_char_boundary(raw) {
-        return None;
-    }
-    let caret_x = origin.x + visual.local_x(raw)?;
-    let byte = if pos.x < caret_x {
-        source.get(..raw)?.char_indices().next_back()?.0
-    } else {
-        raw
-    };
-    let next = byte + source.get(byte..)?.chars().next()?.len_utf8();
-    let left = origin.x + visual.local_x(byte)?;
-    let right = origin.x + visual.local_x(next)?;
-    (left <= pos.x && pos.x < right).then_some(byte)
+fn supported(active: &EditorDocument) -> bool {
+    active.editable
+        && active.nbt_edit.is_none()
+        && active.document.syntax_format().is_some()
+        && !active.document.is_markdown()
 }
 
-pub(super) fn observe(
-    ui: &Ui,
-    doc: &EditorDocument,
-    visual: &VisualLine,
-    origin: Pos2,
-    row: &Response,
-) {
-    let ctx = ui.ctx();
-    let config = ctx
-        .data(|d| d.get_temp::<FrameConfig>(Id::unique(CONFIG)))
-        .unwrap_or_default();
-    if !config.enabled
-        || !ui.is_enabled()
-        || doc.nbt_edit.is_some()
-        || !row.hovered()
-        || ui.input(|input| {
-            input.pointer.any_down() || input.modifiers.ctrl || input.modifiers.command
-        })
-    {
+// Один активный документ. Смена владельца и ревизии проверяется до
+// раскладки, даже если в новом файле вообще нет разметки.
+pub(super) fn begin(ctx: &Context, active: &EditorDocument) {
+    let c = config(ctx);
+    if !c.enabled || !supported(active) {
+        clear(ctx);
         return;
     }
-    let Some(pos) = row
-        .hover_pos()
-        .filter(|pos| row.rect.intersect(ui.clip_rect()).contains(*pos))
-    else {
-        return;
-    };
-    let Some(byte) = glyph_at(visual, doc, pos, origin) else {
-        return;
-    };
-    let Some(candidate) = at(&doc.document, byte) else {
-        return;
-    };
-    let Some(raw) = doc.document.text.get(candidate.range.clone()) else {
-        return;
-    };
-    // Штатный tooltip сам ждёт остановку мыши. Не создаём работу для каждого
-    // указателя во время прокрутки; готовим только реально раскрытую подсказку.
-    let _ = row.clone().on_hover_ui(|ui| {
-        let frame = ctx.cumulative_frame_nr();
-        let ready = ctx.data_mut(|data| {
-            let request = data.get_temp::<HoverRequest>(Id::unique(HOVER));
-            // Сравниваем только один уже ограниченный скаляр; повторное
-            // наведение не аллоцирует строку, изменённый текст — новый ключ.
-            let raw_arc = request
-                .as_ref()
-                .filter(|old| old.key.raw.as_ref() == raw)
-                .map_or_else(|| Arc::from(raw), |old| old.key.raw.clone());
-            let key = HoverKey {
-                generation: config.generation,
-                owner: super::surface::widget_id(doc.epoch, doc.id, doc.generation),
-                revision: doc.editor_buffer.as_ref().map(|b| b.revision),
-                range: candidate.range.clone(),
-                kind: candidate.kind,
-                raw: raw_arc,
-            };
-            if let Some(mut old) = request.filter(|old| old.key == key) {
-                old.frame = frame;
-                data.insert_temp(Id::unique(HOVER), old);
-            } else {
-                data.insert_temp(
-                    Id::unique(HOVER),
-                    HoverRequest {
-                        key: key.clone(),
-                        frame,
-                    },
-                );
-                data.remove::<Ready>(Id::unique(RESULT));
-            }
-            data.get_temp::<Ready>(Id::unique(RESULT))
-                .filter(|ready| ready.key == key)
+    let owner = owner(active);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let id = Id::unique(CACHE);
+        let shared = d.get_temp_mut_or_insert_with::<SharedCache>(id, || {
+            Arc::new(Mutex::new(Cache {
+                generation: c.generation,
+                owner,
+                source: active.document.text.clone(),
+                rows: BTreeMap::new(),
+                confirmed: BTreeSet::new(),
+                seen_frame: 0,
+            }))
         });
-        if let Some(ready) = ready {
-            show(ui, &ready.view, config.mode);
-        } else {
-            ui.label("…");
+        let mut cache = shared.lock().unwrap();
+        if cache.generation != c.generation || cache.owner != owner {
+            cache.generation = c.generation;
+            cache.owner = owner;
+            cache.source = active.document.text.clone();
+            cache.rows.clear();
+            cache.confirmed.clear();
+        }
+        if !cache.source.same_identity(&active.document.text) {
+            cache.source = active.document.text.clone();
+            cache.confirmed.clear();
+            // Неизменившаяся геометрия может оставаться до нового анализа.
+            cache.rows.retain(|&row, entry| {
+                row < active.document.line_count() && active.document.line(row) == entry.raw
+            });
+        }
+        cache.seen_frame = frame;
+    });
+}
+fn release_unseen(ctx: &Context) {
+    let seen = ctx
+        .data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
+        .is_some_and(|c| c.lock().unwrap().seen_frame == ctx.cumulative_frame_nr());
+    if !seen {
+        clear(ctx);
+    }
+}
+
+// Запросы только для реального viewport, не для измерения ширины.
+pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
+    if active.document.analysis().is_none() {
+        return;
+    }
+    let c = config(ctx);
+    if !c.enabled || !supported(active) {
+        return;
+    }
+    let raw = active.document.line(physical);
+    if raw.len() > MAX_ROW_BYTES || !raw.contains(['&', '§', '<', '#', '\\']) {
+        return;
+    }
+    let owner = owner(active);
+    ctx.data_mut(|d| {
+        let Some(cache) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
+            return;
+        };
+        if cache.lock().unwrap().confirmed.contains(&physical) {
+            return;
+        }
+        let batch = d.get_temp_mut_or_insert_with::<Batch>(Id::unique(REQUEST), || Batch {
+            generation: c.generation,
+            owner,
+            document: active.document.clone(),
+            rows: BTreeSet::new(),
+        });
+        if batch.rows.len() < MAX_ROWS {
+            batch.rows.insert(physical);
         }
     });
 }
 
-fn show(ui: &mut Ui, view: &PreviewView, mode: PreviewMode) {
-    let PreviewView::Text { styled, bitmap } = view else {
-        return;
-    };
-    if let Some(bitmap) = bitmap {
-        let size = vec2(bitmap.width as f32, bitmap.height as f32);
-        let scale = (ui.ctx().content_rect().width() * 0.8 / size.x.max(1.)).min(1.);
-        let (rect, _) = ui.allocate_exact_size(size * scale, Sense::hover());
-        ui.painter().image(
-            bitmap.texture.id(),
+fn take_request(ctx: &Context) -> Option<Batch> {
+    ctx.data_mut(|d| {
+        let id = Id::unique(REQUEST);
+        let b = d.get_temp::<Batch>(id);
+        d.remove::<Batch>(id);
+        b
+    })
+}
+fn publish(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
+    ctx.data_mut(|d| {
+        let Some(shared) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
+            return;
+        };
+        let mut cache = shared.lock().unwrap();
+        if cache.generation != batch.generation
+            || cache.owner != batch.owner
+            || !cache.source.same_identity(&batch.document.text)
+        {
+            return;
+        }
+        let center = batch.rows.first().copied().unwrap_or(0);
+        // Публикуем весь пакет атомарно. Старые offscreen-строки удаляем
+        // первыми; GPU-пиксели ограничены отдельно от числа строк.
+        let mut bytes: usize = cache.rows.values().map(|r| r.bitmap_bytes()).sum();
+        for (row, value) in rows {
+            bytes += value.bitmap_bytes();
+            cache.confirmed.insert(row);
+            if let Some(old) = cache.rows.insert(row, Arc::new(value)) {
+                bytes -= old.bitmap_bytes();
+            }
+        }
+        while cache.rows.len() > MAX_ROWS || bytes > MAX_BITMAP_BYTES {
+            let far = *cache
+                .rows
+                .keys()
+                .max_by_key(|row| (!batch.rows.contains(row), row.abs_diff(center)))
+                .unwrap();
+            bytes -= cache.rows.remove(&far).unwrap().bitmap_bytes();
+            cache.confirmed.remove(&far);
+        }
+    });
+    ctx.request_repaint();
+}
+
+pub(super) fn row(ctx: &Context, active: &EditorDocument, physical: usize) -> Option<Arc<Row>> {
+    let c = config(ctx);
+    if !c.enabled || !supported(active) {
+        return None;
+    }
+    ctx.data(|d| {
+        let cache = d.get_temp::<SharedCache>(Id::unique(CACHE))?;
+        let cache = cache.lock().unwrap();
+        if cache.generation != c.generation || cache.owner != owner(active) {
+            return None;
+        }
+        let row = cache.rows.get(&physical)?;
+        (active.document.line(physical) == row.raw && !row.values.is_empty()).then(|| row.clone())
+    })
+}
+
+impl Row {
+    fn bitmap_bytes(&self) -> usize {
+        self.values
+            .iter()
+            .filter_map(|v| v.bitmap.as_ref())
+            .map(|b| b.width as usize * b.height as usize * 4)
+            .sum()
+    }
+
+    pub(super) fn values(&self) -> &[Value] {
+        &self.values
+    }
+}
+impl Value {
+    pub(super) fn append(
+        &self,
+        painter: &Painter,
+        job: &mut egui::text::LayoutJob,
+        typography: Typography,
+    ) -> Option<Arc<BitmapView>> {
+        let font = FontId::monospace(typography.font_size());
+        let padding = 4. * typography.factor();
+        let cell = painter
+            .ctx()
+            .fonts_mut(|f| f.glyph_width(&font, ' '))
+            .max(1.);
+        if let Some(bitmap) = &self.bitmap {
+            // Штатная текстовая раскладка резервирует место для inlay.
+            // Прозрачные пробелы не попадают в исходник или буфер обмена.
+            let width = bitmap.width as f32 * bitmap.scale(typography) + 2. * padding;
+            let cells = (width / cell).ceil().max(1.) as usize;
+            job.append(
+                &" ".repeat(cells),
+                0.,
+                egui::TextFormat {
+                    font_id: font,
+                    color: Color32::TRANSPARENT,
+                    ..Default::default()
+                },
+            );
+            return Some(bitmap.clone());
+        }
+        let mut styled = crate::ui::logs::text::job(
+            &self.styled.text,
+            &self.styled.spans,
+            &[],
+            None,
+            &ISLAND_DARK,
+        );
+        let c = config(painter.ctx());
+        let family = FontFamily::Name(CUSTOM_FONT.into());
+        if c.mode == PreviewMode::Custom
+            && painter
+                .ctx()
+                .fonts(|fonts| fonts.definitions().families.contains_key(&family))
+        {
+            for section in &mut styled.sections {
+                section.format.font_id.family = family.clone();
+            }
+        }
+        for section in &mut styled.sections {
+            section.format.font_id.size = crate::theme::metrics::BODY_SIZE;
+        }
+        let styled = typography.scale_job(styled);
+        let space = egui::TextFormat {
+            font_id: FontId::monospace(font.size * padding / cell),
+            color: Color32::TRANSPARENT,
+            ..Default::default()
+        };
+        job.append(" ", 0., space.clone());
+        for section in &styled.sections {
+            job.append(
+                &styled.text[section.byte_range.start.0..section.byte_range.end.0],
+                0.,
+                section.format.clone(),
+            );
+        }
+        job.append(" ", 0., space);
+        None
+    }
+}
+impl BitmapView {
+    fn scale(&self, typography: Typography) -> f32 {
+        ((typography.line_height() - 4. * typography.factor()) / self.height.max(1) as f32)
+            .min(typography.factor())
+    }
+    pub(super) fn paint(&self, painter: &Painter, target: Rect) {
+        let typography = Typography::from_context(painter.ctx());
+        let scale = self.scale(typography);
+        let size = vec2(self.width as f32, self.height as f32) * scale;
+        let rect = Rect::from_min_size(
+            target.left_center() + vec2(4. * typography.factor(), -size.y * 0.5),
+            size,
+        );
+        let painter = painter.with_clip_rect(target.intersect(painter.clip_rect()));
+        painter.image(
+            self.texture.id(),
             rect,
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             Color32::WHITE,
         );
-        for glyph in &bitmap.fallbacks {
+        for glyph in &self.fallbacks {
             let p = pos2(
                 rect.left() + glyph.x * scale,
                 rect.top() + glyph.baseline * scale,
@@ -242,40 +371,9 @@ fn show(ui: &mut Ui, view: &PreviewView, mode: PreviewMode) {
                     ..Default::default()
                 },
             );
-            let painter = ui.painter().with_clip_rect(clip);
+            let painter = painter.with_clip_rect(clip);
             let galley = painter.layout_job(job);
             painter.galley(p - vec2(0., galley.size().y), galley, tint);
         }
-        // Неподдерживаемые символы не подменяем случайными глифами.
-        if bitmap.partial && !bitmap.fallbacks.is_empty() {
-            ui.weak(
-                crate::localization::Localization::russian()
-                    .text(crate::localization::Key::SettingsColorFontPartial),
-            );
-        }
-    } else {
-        let mut job =
-            crate::ui::logs::text::job(&styled.text, &styled.spans, &[], None, &ISLAND_DARK);
-        job.wrap.max_width = ui.ctx().content_rect().width().min(500.) * 0.8;
-        if mode == PreviewMode::Custom {
-            let family = FontFamily::Name(CUSTOM_FONT.into());
-            // set_fonts применяется со следующего кадра, не обращаемся
-            // к ещё не зарегистрированному семейству.
-            if ui
-                .ctx()
-                .fonts(|fonts| fonts.definitions().families.contains_key(&family))
-            {
-                for section in &mut job.sections {
-                    section.format.font_id.family = family.clone();
-                }
-            }
-        }
-        ui.label(job);
-    }
-    if styled.truncated || bitmap.as_ref().is_some_and(|image| image.truncated) {
-        ui.weak(
-            crate::localization::Localization::russian()
-                .text(crate::localization::Key::SettingsColorPreviewTruncated),
-        );
     }
 }

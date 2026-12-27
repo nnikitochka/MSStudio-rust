@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use msstudio_editor::text_colors::{Color, MAX_SPANS, Style, StyledText};
+use msstudio_editor::text_colors::{Color, MAX_SPANS, Span, Style, StyledText};
 
 use super::FontBundle;
 
@@ -147,12 +147,12 @@ impl Line {
     }
 }
 
-fn tokens(styled: &StyledText<'_>) -> (Vec<Token>, bool) {
+fn tokens(text: &str, styles: &[Span]) -> (Vec<Token>, bool) {
     let mut result = Vec::new();
-    let mut spans = styled.spans.iter().take(MAX_SPANS).peekable();
+    let mut spans = styles.iter().take(MAX_SPANS).peekable();
     // Время ограничено первым префиксом, даже если вызывающий передал
     // длинную строку. Не принимаем незримые управляющие байты как глифы.
-    for (count, (offset, character)) in styled.text.char_indices().enumerate() {
+    for (count, (offset, character)) in text.char_indices().enumerate() {
         if count == MAX_SCALARS {
             return (result, true);
         }
@@ -168,7 +168,7 @@ fn tokens(styled: &StyledText<'_>) -> (Vec<Token>, bool) {
             .map_or_else(Style::default, |span| span.style);
         result.push(Token { character, style });
     }
-    (result, styled.spans.len() > MAX_SPANS)
+    (result, styles.len() > MAX_SPANS)
 }
 
 fn layout(tokens: Vec<Token>, glyphs: &BTreeMap<char, Glyph>) -> (Vec<Line>, bool) {
@@ -277,6 +277,42 @@ fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
     }
 }
 
+/// Набор только нужных глифов одного пакета видимых сообщений. Не
+/// декодируем один и тот же atlas/Unihex заново для каждой строки.
+pub struct PreviewGlyphs {
+    glyphs: BTreeMap<char, Glyph>,
+    partial: bool,
+}
+impl PreviewGlyphs {
+    pub fn new(
+        bundle: &FontBundle,
+        chars: impl Iterator<Item = char>,
+    ) -> Result<Self, PreviewError> {
+        let mut wanted = BTreeSet::new();
+        for ch in chars.filter(|ch| !matches!(ch, '\t' | '\n')) {
+            wanted.insert(ch);
+            if wanted.len() == MAX_SCALARS {
+                break;
+            }
+        }
+        let glyphs = glyphs::resolve(bundle, &mut wanted)?;
+        Ok(Self {
+            glyphs,
+            partial: bundle.partial,
+        })
+    }
+    pub fn render(&self, text: &str, spans: &[Span], default_rgb: [u8; 3]) -> RasterPreview {
+        let (tokens, text_limited) = tokens(text, spans);
+        render(
+            tokens,
+            text_limited,
+            &self.glyphs,
+            self.partial,
+            default_rgb,
+        )
+    }
+}
+
 /// Рисуем только выбранный, уже разобранный текст. Неподдерживаемые символы
 /// не заменяются нарисованной имитацией: их отдаём контролируемому fallback.
 pub fn rasterize_preview(
@@ -284,14 +320,19 @@ pub fn rasterize_preview(
     styled: &StyledText<'_>,
     default_rgb: [u8; 3],
 ) -> Result<RasterPreview, PreviewError> {
-    let (tokens, text_limited) = tokens(styled);
-    let mut wanted: BTreeSet<char> = tokens
-        .iter()
-        .map(|token| token.character)
-        .filter(|&ch| !matches!(ch, '\t' | '\n'))
-        .collect();
-    let glyphs = glyphs::resolve(bundle, &mut wanted)?;
-    let (lines, layout_limited) = layout(tokens, &glyphs);
+    let glyphs = PreviewGlyphs::new(bundle, styled.text.chars().take(MAX_SCALARS))?;
+    let mut result = glyphs.render(&styled.text, &styled.spans, default_rgb);
+    result.truncated |= styled.limited;
+    Ok(result)
+}
+fn render(
+    tokens: Vec<Token>,
+    text_limited: bool,
+    glyphs: &BTreeMap<char, Glyph>,
+    partial: bool,
+    default_rgb: [u8; 3],
+) -> RasterPreview {
+    let (lines, layout_limited) = layout(tokens, glyphs);
     let width = lines.iter().map(Line::width).max().unwrap_or(1);
     let height = lines.iter().map(Line::height).sum::<i32>().max(1);
     let mut surface = Surface {
@@ -362,14 +403,14 @@ pub fn rasterize_preview(
         }
         top += line.height();
     }
-    Ok(RasterPreview {
+    RasterPreview {
         width: width as u32,
         height: height as u32,
         rgba: surface.rgba,
-        partial: bundle.partial || !fallbacks.is_empty(),
+        partial: partial || !fallbacks.is_empty(),
         fallbacks,
-        truncated: text_limited || layout_limited || styled.limited,
-    })
+        truncated: text_limited || layout_limited,
+    }
 }
 
 #[cfg(test)]

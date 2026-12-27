@@ -124,6 +124,9 @@ enum PartKind {
         markdown: Option<(Arc<markdown::SourceMap>, usize)>,
     },
     Placeholder,
+    Preview {
+        bitmap: Option<Arc<super::color_preview::BitmapView>>,
+    },
 }
 
 /// One row only. Keep sparse segments, not the hidden text or one entry per
@@ -144,7 +147,7 @@ impl RowMap {
     /// только сам открывающий токен, но не значения скрытых потомков.
     pub(super) fn visible_value_starts(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.parts.iter().map(|part| match &part.kind {
-            PartKind::Placeholder => {
+            PartKind::Placeholder | PartKind::Preview { .. } => {
                 part.source.start..(part.source.start + 1).min(part.source.end)
             }
             _ => part.source.clone(),
@@ -155,7 +158,7 @@ impl RowMap {
             return None;
         }
         match &part.kind {
-            PartKind::Placeholder => {
+            PartKind::Placeholder | PartKind::Preview { .. } => {
                 if byte == part.source.start {
                     Some(part.glyphs.start)
                 } else if byte == part.source.end {
@@ -196,7 +199,7 @@ impl RowMap {
         };
         let local = index.saturating_sub(p.glyphs.start).min(p.glyphs.len());
         match &p.kind {
-            PartKind::Placeholder => {
+            PartKind::Placeholder | PartKind::Preview { .. } => {
                 if local * 2 < p.glyphs.len() {
                     (p.source.start, p.start_col)
                 } else {
@@ -232,7 +235,7 @@ impl RowMap {
     pub(super) fn glyph(&self, index: usize, rendered: &str) -> Option<usize> {
         let p = self.parts.iter().find(|p| p.glyphs.contains(&index))?;
         match &p.kind {
-            PartKind::Placeholder => None,
+            PartKind::Placeholder | PartKind::Preview { .. } => None,
             PartKind::Source {
                 markdown: Some((map, base)),
             } => map
@@ -246,6 +249,49 @@ impl RowMap {
             .iter()
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
+    }
+    pub(super) fn decorate_previews(
+        &self,
+        painter: &Painter,
+        galley: &Galley,
+        origin: Pos2,
+        row: Rect,
+        palette: &EditorPalette,
+    ) {
+        let background = color(crate::theme::ISLAND_DARK.island);
+        let foreground = color(palette.text);
+        let mix = |a: u8, b: u8| (f32::from(a) * 0.92 + f32::from(b) * 0.08).round() as u8;
+        let tint = egui::Color32::from_rgb(
+            mix(background.r(), foreground.r()),
+            mix(background.g(), foreground.g()),
+            mix(background.b(), foreground.b()),
+        );
+        for part in self
+            .parts
+            .iter()
+            .filter(|p| matches!(p.kind, PartKind::Preview { .. }))
+        {
+            for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
+                painter.rect_filled(
+                    mark.with_min_y(row.top() + 2.)
+                        .with_max_y(row.bottom() - 2.),
+                    4.,
+                    tint,
+                );
+            }
+        }
+    }
+    pub(super) fn paint_previews(&self, painter: &Painter, galley: &Galley, origin: Pos2) {
+        for part in &self.parts {
+            if let PartKind::Preview {
+                bitmap: Some(bitmap),
+            } = &part.kind
+            {
+                for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
+                    bitmap.paint(painter, mark);
+                }
+            }
+        }
     }
     pub(super) fn match_rects(
         &self,
@@ -262,7 +308,7 @@ impl RowMap {
                 continue;
             }
             let glyphs = match &p.kind {
-                PartKind::Placeholder => p.glyphs.clone(),
+                PartKind::Placeholder | PartKind::Preview { .. } => p.glyphs.clone(),
                 _ => {
                     let Some(a) = Self::to_display(p, start, galley.text()) else {
                         continue;
@@ -345,6 +391,93 @@ fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize
     }
 }
 
+/// Разделяем только подтверждённые значения; остальной текст и подсветка
+/// сохраняются. Внутренность проекции недоступна для прямого редактирования:
+/// попадание на её границу раскрывает оригинал тем же путём, что и каретка.
+fn inline_row(
+    painter: &Painter,
+    active: &EditorDocument,
+    physical: usize,
+    palette: &EditorPalette,
+) -> Option<VisualLine> {
+    let cached = super::color_preview::row(painter.ctx(), active, physical)?;
+    let doc = &active.document;
+    let range = doc.line_range(physical);
+    let primary = active.editor_buffer.as_ref()?.primary;
+    let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
+    let values = cached.values().iter().filter(|value| {
+        let r = range.start + value.range.start..range.start + value.range.end;
+        !contains(&r, primary.head) && !contains(&r, primary.anchor)
+    });
+    let mut values = values.peekable();
+    values.peek()?;
+    let typography = super::typography::Typography::from_context(painter.ctx());
+    let original = typography.scale_job(document_layout(
+        doc,
+        &doc.text[range.clone()],
+        range.start,
+        palette,
+        false,
+    ));
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut map = RowMap {
+        last: physical,
+        live: false,
+        height: typography.line_height(),
+        inset: 0.,
+        source: range.clone(),
+        parts: Vec::new(),
+    };
+    let mut glyphs = 0;
+    let mut cursor = 0;
+    let mut push = |job: &LayoutJob, start_display: usize, local: Range<usize>, kind: PartKind| {
+        let source = range.start + local.start..range.start + local.end;
+        let count = job.text[start_display..].chars().count();
+        map.parts.push(Part {
+            start_col: doc.line_column(source.start).1,
+            end_col: doc.line_column(source.end).1,
+            source,
+            glyphs: glyphs..glyphs + count,
+            rendered: start_display..job.text.len(),
+            kind,
+        });
+        glyphs += count;
+    };
+    for value in values {
+        let start = job.text.len();
+        if cursor < value.interior.start {
+            append_fragment(&mut job, &original, cursor..value.interior.start);
+            push(
+                &job,
+                start,
+                cursor..value.interior.start,
+                PartKind::Source { markdown: None },
+            );
+        }
+        let start = job.text.len();
+        let bitmap = value.append(painter, &mut job, typography);
+        push(
+            &job,
+            start,
+            value.interior.clone(),
+            PartKind::Preview { bitmap },
+        );
+        cursor = value.interior.end;
+    }
+    if cursor < range.len() {
+        let start = job.text.len();
+        append_fragment(&mut job, &original, cursor..range.len());
+        push(
+            &job,
+            start,
+            cursor..range.len(),
+            PartKind::Source { markdown: None },
+        );
+    }
+    Some(VisualLine::folded(painter.layout_job(job), map))
+}
+
 /// Non-folded rows reuse the existing exact source or Markdown live path.
 /// Only an effective collapsed row composes a new row from visible fragments.
 pub(super) fn layout(
@@ -360,6 +493,9 @@ pub(super) fn layout(
     let ordinary = || {
         live.map_or_else(
             || {
+                if let Some(inline) = inline_row(painter, active, source_row, palette) {
+                    return inline;
+                }
                 VisualLine::layout(
                     painter,
                     &active.document,

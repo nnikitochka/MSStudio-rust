@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
-    CUSTOM_FONT, FrameConfig, HoverKey, HoverRequest, PreviewMode, PreviewView, Ready, Styled,
-    clear_hover, current_request, publish, set_config, stored_request,
+    Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, MAX_VALUES, PreviewMode, Row,
+    Styled, Value, clear, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -16,11 +16,11 @@ use msstudio::{
     appearance::{ColorPreviewFont, ColorPreviewSettings},
     minecraft_fonts::{
         FontBundle, FontError, FontRepository,
-        render::{RasterPreview, rasterize_preview},
+        render::{PreviewGlyphs, RasterPreview},
     },
-    text_colors::{FormatPolicy, Span, parse},
+    text_colors::{FormatPolicy, parse},
 };
-use msstudio_app::workspace::color_preview_value::decode;
+use msstudio_app::workspace::color_preview_value::{ValueKind, at, decode};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -81,10 +81,16 @@ struct CustomJob {
     rx: Receiver<Option<Vec<u8>>>,
 }
 struct PreviewJob {
-    key: HoverKey,
-    rx: Receiver<Option<Prepared>>,
+    batch: Batch,
+    rx: Receiver<Vec<(usize, PreparedRow)>>,
+}
+struct PreparedRow {
+    raw: String,
+    values: Vec<Prepared>,
 }
 struct Prepared {
+    range: std::ops::Range<usize>,
+    interior: std::ops::Range<usize>,
     styled: Styled,
     bitmap: Option<RasterPreview>,
 }
@@ -194,7 +200,7 @@ impl Runtime {
     }
     fn new_generation(&mut self, ctx: &Context) {
         self.revision = self.revision.wrapping_add(1);
-        clear_hover(ctx);
+        clear(ctx);
     }
     fn start_resource(&mut self, ctx: &Context, version: String, download: bool) -> bool {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -382,7 +388,7 @@ impl Runtime {
             ColorPreviewFont::Custom(_) if self.custom_registered => PreviewMode::Custom,
             _ => PreviewMode::Ide,
         };
-        let enabled = prefs.enabled && !settings_open;
+        let enabled = prefs.enabled;
         if self.mode != mode || self.enabled != enabled {
             self.mode = mode;
             self.enabled = enabled;
@@ -390,44 +396,48 @@ impl Runtime {
         }
         if let Some(result) = self.preview.as_ref().and_then(|job| poll(&job.rx)) {
             let job = self.preview.take().unwrap();
-            if job.key.generation == self.revision
-                && stored_request(ctx).is_some_and(|request| request.key == job.key)
+            if job.batch.generation == self.revision
+                && let Some(result) = result
             {
-                let view = match result.flatten() {
-                    Some(prepared) => {
-                        let bitmap = prepared.bitmap.map(|bitmap| {
-                            let image = egui::ColorImage::from_rgba_unmultiplied(
-                                [bitmap.width as usize, bitmap.height as usize],
-                                &bitmap.rgba,
-                            );
-                            let texture = ctx.load_texture(
-                                "minecraft-font-preview",
-                                image,
-                                TextureOptions::NEAREST,
-                            );
-                            super::BitmapView {
-                                texture,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                                fallbacks: bitmap.fallbacks,
-                                partial: bitmap.partial,
-                                truncated: bitmap.truncated,
-                            }
-                        });
-                        PreviewView::Text {
-                            styled: prepared.styled,
-                            bitmap,
-                        }
-                    }
-                    None => PreviewView::Empty,
-                };
-                publish(
-                    ctx,
-                    Ready {
-                        key: job.key,
-                        view: Arc::new(view),
-                    },
-                );
+                let rows = result
+                    .into_iter()
+                    .map(|(index, row)| {
+                        let values = row
+                            .values
+                            .into_iter()
+                            .map(|p| Value {
+                                range: p.range,
+                                interior: p.interior,
+                                styled: p.styled,
+                                bitmap: p.bitmap.map(|bitmap| {
+                                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                                        [bitmap.width as usize, bitmap.height as usize],
+                                        &bitmap.rgba,
+                                    );
+                                    let texture = ctx.load_texture(
+                                        "minecraft-font-inline",
+                                        image,
+                                        TextureOptions::NEAREST,
+                                    );
+                                    Arc::new(BitmapView {
+                                        texture,
+                                        width: bitmap.width,
+                                        height: bitmap.height,
+                                        fallbacks: bitmap.fallbacks,
+                                    })
+                                }),
+                            })
+                            .collect();
+                        (
+                            index,
+                            Row {
+                                raw: row.raw,
+                                values,
+                            },
+                        )
+                    })
+                    .collect();
+                publish(ctx, &job.batch, rows);
             }
         }
         set_config(
@@ -439,64 +449,246 @@ impl Runtime {
             },
         );
     }
+
     pub(in crate::ui) fn after_frame(&mut self, ctx: &Context) {
-        if !self.enabled {
-            return;
-        }
-        let Some(request) = current_request(ctx) else {
-            clear_hover(ctx);
+        release_unseen(ctx);
+        let Some(batch) = take_request(ctx) else {
             return;
         };
-        if request.key.generation != self.revision
-            || super::has_ready(ctx, &request.key)
-            || self.preview.is_some()
-        {
+        if !self.enabled || batch.generation != self.revision || self.preview.is_some() {
             return;
         }
-        let key = request.key.clone();
+        let work = batch.clone();
         let bundle = self
             .bundle
             .clone()
             .filter(|_| self.mode == PreviewMode::Minecraft);
         let tint = color(ISLAND_DARK.primary);
         if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
-            prepare(request, bundle, [tint.r(), tint.g(), tint.b()])
+            let mut rows: Vec<_> = work
+                .rows
+                .iter()
+                .map(|&row| (row, prepare_row(&work.document, row)))
+                .collect();
+            let glyphs = bundle.as_ref().and_then(|b| {
+                PreviewGlyphs::new(
+                    b,
+                    rows.iter()
+                        .flat_map(|(_, r)| r.values.iter())
+                        .flat_map(|v| v.styled.text.chars()),
+                )
+                .ok()
+            });
+            if let Some(glyphs) = glyphs {
+                let mut remaining = MAX_BITMAP_BYTES;
+                for value in rows.iter_mut().flat_map(|(_, r)| r.values.iter_mut()) {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let bitmap = glyphs.render(
+                        &value.styled.text,
+                        &value.styled.spans,
+                        [tint.r(), tint.g(), tint.b()],
+                    );
+                    if !bitmap.truncated && bitmap.height <= 32 && bitmap.rgba.len() <= remaining {
+                        remaining -= bitmap.rgba.len();
+                        value.bitmap = Some(bitmap);
+                    }
+                }
+            }
+            rows
         }) {
-            self.preview = Some(PreviewJob { key, rx });
+            self.preview = Some(PreviewJob { batch, rx });
         }
     }
 }
 
-fn prepare(
-    request: HoverRequest,
-    bundle: Option<Arc<FontBundle>>,
-    default_rgb: [u8; 3],
-) -> Option<Prepared> {
-    let value = decode(request.key.kind, &request.key.raw)?;
-    let parsed = parse(&value, FormatPolicy::CONFIG);
-    if parsed.spans.is_empty() || parsed.text.is_empty() {
-        return None;
+fn prepare_row(doc: &crate::workspace::PreviewText, row: usize) -> PreparedRow {
+    let line = doc.line_range(row);
+    let raw = &doc.text[line.clone()];
+    let mut values = Vec::new();
+    let mut end = 0;
+    let mut probes = 0;
+    for (offset, marker) in raw.char_indices() {
+        if offset < end || !matches!(marker, '&' | '§' | '<' | '#' | '\\') {
+            continue;
+        }
+        probes += 1;
+        if probes > 128 {
+            break;
+        }
+        let Some(candidate) = at(doc, line.start + offset) else {
+            continue;
+        };
+        if candidate.range.start < line.start || candidate.range.end > line.end {
+            continue;
+        }
+        let range = candidate.range.start - line.start..candidate.range.end - line.start;
+        end = range.end;
+        let literal = &raw[range.clone()];
+        let Some(decoded) = decode(candidate.kind, literal) else {
+            continue;
+        };
+        let parsed = parse(&decoded, FormatPolicy::CONFIG);
+        if parsed.spans.is_empty()
+            || parsed.text.is_empty()
+            || parsed.limited
+            || parsed.text.contains(['\n', '\r', '\t'])
+            || parsed.text.chars().count() > 512
+        {
+            continue;
+        }
+        // Кавычки отображаются обычной синтаксической подсветкой.
+        // В Properties кавычки — буквальная часть самого значения.
+        let interior = if candidate.kind != ValueKind::Properties
+            && literal.len() >= 2
+            && matches!(literal.as_bytes()[0], b'\'' | b'"')
+            && literal.as_bytes().last() == literal.as_bytes().first()
+        {
+            range.start + 1..range.end - 1
+        } else {
+            range.clone()
+        };
+        values.push(Prepared {
+            range,
+            interior,
+            styled: Styled {
+                text: parsed.text.into_owned(),
+                spans: parsed.spans,
+            },
+            bitmap: None,
+        });
+        if values.len() == MAX_VALUES {
+            break;
+        }
     }
-    let bitmap = bundle
-        .as_ref()
-        .and_then(|bundle| rasterize_preview(bundle, &parsed, default_rgb).ok());
-    let end = parsed
-        .text
-        .char_indices()
-        .nth(512)
-        .map_or(parsed.text.len(), |(i, _)| i);
-    let spans: Vec<Span> = parsed
-        .spans
-        .into_iter()
-        .filter_map(|mut span| {
-            span.range.end = span.range.end.min(end);
-            (span.range.start < span.range.end).then_some(span)
-        })
-        .collect();
-    let styled = Styled {
-        text: parsed.text[..end].to_owned(),
-        spans,
-        truncated: parsed.limited || end < parsed.text.len(),
-    };
-    Some(Prepared { styled, bitmap })
+    PreparedRow {
+        raw: raw.to_owned(),
+        values,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    #[test]
+    fn inline_values_use_verified_literals_and_preserve_quotes_and_neighbors() {
+        let source = r#"{"&aKey":"plain","msg":"&aHello &cПривет","next":"<red>World</red>"}"#;
+        let doc = crate::workspace::PreviewText::for_path(source.to_owned(), Path::new("x.json"));
+        let row = prepare_row(&doc, 0);
+        assert_eq!(row.values.len(), 2);
+        let first = &row.values[0];
+        assert_eq!(&source[first.range.clone()], r#""&aHello &cПривет""#);
+        assert_eq!(&source[first.interior.clone()], "&aHello &cПривет");
+        assert_eq!(first.styled.text, "Hello Привет");
+        assert_eq!(row.values[1].styled.text, "World");
+        assert_eq!(row.raw, source);
+    }
+    #[test]
+    fn unsupported_multiline_or_plain_values_stay_literal() {
+        let doc = crate::workspace::PreviewText::for_path(
+            "a: '&aHi'\nb: plain\nc: '<red>one<newline>two'\n# &ccomment\n".to_owned(),
+            Path::new("x.yaml"),
+        );
+        assert_eq!(prepare_row(&doc, 0).values.len(), 1);
+        for row in 1..4 {
+            assert!(prepare_row(&doc, row).values.is_empty());
+        }
+    }
+    #[test]
+    fn inline_layout_maps_clicks_and_restores_original_under_caret() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use crate::{
+            localization::Localization,
+            theme::ISLAND_DARK,
+            ui::{
+                Studio,
+                editor::{folding, test_fixture},
+            },
+        };
+        use eframe::egui::{Context, RawInput, pos2};
+        use msstudio::editor_engine::Selection;
+        let source = "motd: '&aHello &cПривет' # comment\nother: plain";
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
+        let _ = ctx.run_headless_ui(RawInput::default(), |ui| {
+            set_config(
+                &ctx,
+                FrameConfig {
+                    generation: 1,
+                    enabled: true,
+                    mode: PreviewMode::Ide,
+                },
+            );
+            super::super::begin(&ctx, &active);
+            super::super::request(&ctx, &active, 0);
+            let batch = take_request(&ctx).unwrap();
+            let prepared = prepare_row(&batch.document, 0);
+            assert_eq!(prepared.values.len(), 1);
+            let prepared = prepared.values.into_iter().next().unwrap();
+            let bounds = prepared.interior.clone();
+            publish(
+                &ctx,
+                &batch,
+                vec![(
+                    0,
+                    Row {
+                        raw: active.document.line(0).to_owned(),
+                        values: vec![Value {
+                            range: prepared.range,
+                            interior: prepared.interior,
+                            styled: prepared.styled,
+                            bitmap: None,
+                        }],
+                    },
+                )],
+            );
+            let layout = |doc: &crate::presentation::EditorDocument| {
+                folding::layout(
+                    ui.painter(),
+                    doc,
+                    0,
+                    None,
+                    None,
+                    &ISLAND_DARK.editor,
+                    Localization::russian(),
+                )
+            };
+            let shown = layout(&active);
+            assert!(shown.galley.text().contains("Hello Привет"));
+            assert!(!shown.galley.text().contains("&a"));
+            assert!(shown.galley.text().contains("# comment"));
+            let left = shown.local_x(bounds.start).unwrap();
+            let right = shown.local_x(bounds.end).unwrap();
+            assert!(right > left);
+            let caret = shown
+                .hit(pos2(left + (right - left) * 0.25, 8.), pos2(0., 0.))
+                .0;
+            assert_eq!(caret, bounds.start);
+            let marks = shown.range_rects(bounds.start + 1..bounds.end - 1, pos2(0., 0.), 0.);
+            assert_eq!(marks.len(), 1);
+            test_fixture::select(
+                &mut workspace,
+                &mut active,
+                Selection {
+                    anchor: caret,
+                    head: caret,
+                },
+            );
+            assert_eq!(layout(&active).galley.text(), active.document.line(0));
+            let outside = source.find("other").unwrap();
+            test_fixture::select(
+                &mut workspace,
+                &mut active,
+                Selection {
+                    anchor: outside,
+                    head: outside,
+                },
+            );
+            assert!(layout(&active).galley.text().contains("Hello Привет"));
+            assert_eq!(&*active.document.text, source);
+        });
+    }
 }

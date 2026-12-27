@@ -1201,9 +1201,6 @@ impl<'a> Surface<'a> {
                     || response.drag_started_by(PointerButton::Primary)
             };
             let text_area = row.rect.intersect(ui.clip_rect());
-            if !self.projecting && !self.state.owns_composition && self.state.text_drag.is_none() {
-                super::color_preview::observe(ui, self.active, visual, origin, row);
-            }
             if self.active.editable
                 && row.hovered()
                 && let Some(pos) = row.hover_pos()

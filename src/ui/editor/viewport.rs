@@ -576,6 +576,15 @@ impl VisualLine {
     }
 
     pub(super) fn decorate(&self, painter: &Painter, row: Rect) {
+        if let Some(map) = &self.folded {
+            map.decorate_previews(
+                painter,
+                &self.galley,
+                self.origin(row, 0.),
+                row,
+                &crate::theme::ISLAND_DARK.editor,
+            );
+        }
         if let Some(table) = &self.table {
             table.paint(painter, row, self.layout_inset());
             return;
@@ -681,6 +690,9 @@ impl VisualLine {
             ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
         }
         painter.galley(origin, self.galley.clone(), color(palette.text));
+        if let Some(map) = &self.folded {
+            map.paint_previews(painter, &self.galley, origin);
+        }
         if let Some((rect, _, ch)) = self.task_rect(origin) {
             markdown::paint_task(painter, rect, ch);
         }
