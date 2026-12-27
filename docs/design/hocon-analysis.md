@@ -39,7 +39,7 @@
 
 ## Проверка эталоном
 
-`src/hocon/fixtures/lightbend-1.4.9.json` содержит синтетические исходники и
+`crates/languages/src/hocon/fixtures/lightbend-1.4.9.json` содержит синтетические исходники и
 ожидаемый результат. Эталон получен из локального JAR com.typesafe:config
 1.4.9 вызовами ConfigDocumentFactory.parseString и ConfigFactory.parseString
 (корень-массив проверяется только первым API). Во всех четырёх видах

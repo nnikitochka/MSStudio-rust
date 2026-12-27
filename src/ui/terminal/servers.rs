@@ -1,27 +1,16 @@
 //! Сопоставление запуска с вкладкой PTY; shell-сеансы не меняют владельца.
 use super::*;
 
-pub(in crate::ui) enum RunSlot {
-    Ready,
-    Previous,
-    Unavailable,
-    Finishing,
-    Starting,
-    Running(TabId),
-    Stopping(TabId),
-    Restarting(TabId),
-}
-
-pub(super) struct PendingRestart {
-    previous: TabId,
-    target: ServerLaunch,
-}
+pub(in crate::ui) use msstudio_app::server_lifecycle::RunSlot;
 
 impl Pane {
-    fn server_tab(&self, binding: &RootBinding) -> Option<&Tab<TerminalTab>> {
+    fn server_tab<'a>(
+        sessions: &'a Sessions<TerminalTab>,
+        binding: &RootBinding,
+    ) -> Option<&'a Tab<TerminalTab>> {
         // Один и тот же канонический каталог может быть открыт в двух
         // проектах. Проверяем путь, а не только ID логической ссылки.
-        self.sessions.tabs_in(SessionGroup::Server).find(|tab| {
+        sessions.tabs_in(SessionGroup::Server).find(|tab| {
             !tab.retiring
                 && tab
                     .value
@@ -32,25 +21,8 @@ impl Pane {
     }
 
     pub(in crate::ui) fn run_slot(&self, binding: &RootBinding) -> RunSlot {
-        match self.server_tab(binding) {
-            Some(tab)
-                if self
-                    .restart
-                    .as_ref()
-                    .is_some_and(|pending| pending.previous == tab.id) =>
-            {
-                RunSlot::Restarting(tab.id)
-            }
-            Some(tab) => match tab.value.session.status() {
-                Status::Starting => RunSlot::Starting,
-                Status::Running { .. } => RunSlot::Running(tab.id),
-                Status::Stopping => RunSlot::Stopping(tab.id),
-                Status::Closing => RunSlot::Finishing,
-                Status::Exited(_) | Status::Failed(_) if tab.value.session.worker_done() => {
-                    RunSlot::Previous
-                }
-                Status::Exited(_) | Status::Failed(_) => RunSlot::Finishing,
-            },
+        match Self::server_tab(&self.sessions, binding) {
+            Some(tab) => self.restart.slot(tab.id, &tab.value.session),
             None if self.sessions.can_open() => RunSlot::Ready,
             None => RunSlot::Unavailable,
         }
@@ -64,7 +36,9 @@ impl Pane {
         palette: &Palette,
     ) -> bool {
         let replace = match self.run_slot(target.binding()) {
-            RunSlot::Previous => self.server_tab(target.binding()).map(|tab| tab.id),
+            RunSlot::Previous => {
+                Self::server_tab(&self.sessions, target.binding()).map(|tab| tab.id)
+            }
             RunSlot::Ready => None,
             _ => return false,
         };
@@ -78,75 +52,48 @@ impl Pane {
     }
 
     pub(in crate::ui) fn begin_restart(&mut self, target: ServerLaunch, id: TabId) -> bool {
-        if self.restart.is_some() || self.closing_window || self.confirm.is_some() {
+        if self.closing_window || self.confirm.is_some() {
             return false;
         }
-        if !matches!(self.run_slot(target.binding()), RunSlot::Running(current) if current == id) {
-            return false;
-        }
-        let Some(tab) = self.server_tab(target.binding()).filter(|tab| tab.id == id) else {
+        let Some(tab) =
+            Self::server_tab(&self.sessions, target.binding()).filter(|tab| tab.id == id)
+        else {
             return false;
         };
-        if !tab.value.session.terminate() {
-            return false;
-        }
-        self.restart = Some(PendingRestart {
-            previous: id,
-            target,
-        });
-        true
+        self.restart.begin(target, id, &tab.value.session)
     }
 
     pub(in crate::ui) fn restart_target(&self) -> Option<&ServerLaunch> {
-        self.restart.as_ref().map(|pending| &pending.target)
+        self.restart.target()
     }
 
     pub(in crate::ui) fn cancel_restart(&mut self) -> bool {
-        self.restart.take().is_some()
+        self.restart.cancel()
     }
 
     pub(super) fn cancel_restart_of(&mut self, id: TabId) -> bool {
-        self.restart
-            .as_ref()
-            .is_some_and(|pending| pending.previous == id)
-            && self.cancel_restart()
+        self.restart.cancel_of(id)
     }
 
-    /// Вызывается после обработки действий текущего кадра. Только успешный
-    /// reap и join разрешают ровно один последующий запуск; отказ SIGTERM
-    /// (снова Running), Failed и удаление старой вкладки отменяют намерение.
     pub(in crate::ui) fn take_ready_restart(
         &mut self,
         context: &Context,
     ) -> Result<Option<ServerLaunch>, Key> {
-        let Some(pending) = self.restart.as_ref() else {
-            return Ok(None);
-        };
-        let phase = self
-            .sessions
-            .get(pending.previous)
-            .filter(|tab| !tab.retiring)
-            .map(|tab| {
-                (
-                    tab.value.session.status(),
-                    tab.value.session.worker_joined(),
-                )
-            });
-        match phase {
-            Some((Status::Stopping, _)) => Ok(None),
-            Some((Status::Exited(_), false)) => {
-                // Штатный terminal.poll должен присоединить уже завершившийся worker.
-                context.request_repaint();
-                Ok(None)
-            }
-            Some((Status::Exited(_), true)) if !self.closing_window && self.confirm.is_none() => {
-                Ok(self.restart.take().map(|pending| pending.target))
-            }
-            _ => {
-                self.cancel_restart();
-                Err(Key::ToolbarRerunCancelled)
-            }
-        }
+        self.restart.poll(
+            |id| {
+                self.sessions
+                    .get(id)
+                    .filter(|tab| !tab.retiring)
+                    .map(|tab| {
+                        (
+                            tab.value.session.status(),
+                            tab.value.session.worker_joined(),
+                        )
+                    })
+            },
+            !self.closing_window && self.confirm.is_none(),
+            || context.request_repaint(),
+        )
     }
 
     pub(in crate::ui) fn nbt_server_busy(&self, binding: &RootBinding) -> bool {

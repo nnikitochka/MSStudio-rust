@@ -1,0 +1,465 @@
+//! Сохранение состояния презентации. Форматы данных принадлежат библиотеке
+//! session; здесь только перевод между моделями и сохраняемыми предпочтениями.
+
+use crate::domain::{
+    projects::ProjectId,
+    session::{
+        MAX_PROJECTS, PanelState, ProjectSessionState, SessionPanel, SessionState, TreeSelection,
+        WindowState,
+    },
+};
+
+use crate::{
+    localization::Key,
+    workspace::{ROOT_SCROLL_METADATA_COST, session_path_cost},
+};
+
+const HISTORY_BUDGET: usize = 1024 * 1024;
+
+use super::{
+    Action, Effect, FocusTarget, NotificationSource, PanelId, PanelSizes, Presentation,
+    ProjectOperation,
+};
+
+#[derive(Default)]
+pub(super) struct Session {
+    projects: Vec<ProjectSessionState>,
+    last_project: Option<ProjectId>,
+    startup_restore: bool,
+    pending_layout: Option<PanelState>,
+    revision: u64,
+}
+
+impl Action {
+    pub(super) fn affects_session(self) -> bool {
+        matches!(
+            self,
+            Self::TogglePanel(_)
+                | Self::ActivatePanel(_)
+                | Self::FocusPanel(_)
+                | Self::HidePanel(_)
+                | Self::HideActivePanel
+                | Self::ToggleAllPanels
+                | Self::TogglePanelMaximized(_)
+                | Self::ResizePanel(_, _)
+                | Self::ResizeServerConsole(_)
+                | Self::FocusEditor
+                | Self::SetCaret(_, _, _)
+                | Self::NavigateStickyScope(..)
+                | Self::NavigateDiagnostic(_, _)
+                | Self::NavigateDiagnosticAt(_, _, _, _)
+                | Self::SetTreeScroll(_, _, _)
+                | Self::SelectRoot(_)
+                | Self::SetEditorScroll(_, _, _)
+                | Self::Escape
+                | Self::SelectTreeRoot
+                | Self::SelectTreeNode(_)
+                | Self::ActivateTreeNode(_)
+                | Self::ActivateSelectedTreeNode
+                | Self::MoveTreeSelection(_)
+                | Self::ToggleFolder(_)
+                | Self::SelectPluginNode(_)
+                | Self::ActivatePluginNode(_)
+                | Self::TogglePluginFolder(_)
+                | Self::MovePluginSelection(_)
+                | Self::ActivateSelectedPluginNode
+                | Self::OpenFile(_)
+                | Self::OpenFileAt(_, _, _)
+                | Self::RevealFile(_)
+                | Self::CloseFile(_)
+                | Self::CloseFocusedContent
+                | Self::CloseFileGroup(_, _)
+                | Self::NextFile
+                | Self::PreviousFile
+                | Self::ConfirmSwitcher
+                | Self::ChooseSwitcher(_)
+        )
+    }
+}
+
+impl Presentation {
+    pub fn session_revision(&self) -> u64 {
+        self.session.revision
+    }
+    pub(super) fn session_changed(&mut self) {
+        self.session.revision = self.session.revision.wrapping_add(1);
+    }
+    pub fn restoring_session(&self) -> bool {
+        self.session.startup_restore
+    }
+
+    fn panel_session(&self) -> PanelState {
+        PanelState {
+            visible: [self.visible[0], self.visible[1], false],
+            project_size: self.sizes.project_width,
+            terminal_size: self.sizes.terminal_ratio,
+            details_size: crate::domain::session::DEFAULT_SIDE_WIDTH,
+            logs: crate::domain::session::SidePanelState {
+                visible: self.visible[2],
+                width: self.sizes.logs_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
+            },
+            plugins: crate::domain::session::SidePanelState {
+                visible: self.visible[3],
+                width: self.sizes.plugins_width,
+                restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
+            },
+            problems: crate::domain::session::BottomPanelState {
+                visible: self.panel_visible(PanelId::Problems),
+                ratio: self.sizes.problems_ratio,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Problems.index()]),
+            },
+            server: crate::domain::session::BottomPanelState {
+                visible: self.panel_visible(PanelId::Server),
+                ratio: self.sizes.server_ratio,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Server.index()]),
+            },
+            side_sizes_are_widths: true,
+            maximized: self.maximized_panel.and_then(to_saved_panel),
+            focus: match self.focus {
+                FocusTarget::Editor => None,
+                FocusTarget::Panel(panel) => to_saved_panel(panel),
+            },
+            restore: self.restore_panels.map(|(visible, maximized)| {
+                (
+                    [visible[0], visible[1], false],
+                    maximized.and_then(to_saved_panel),
+                )
+            }),
+        }
+    }
+
+    pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
+        debug_assert!(state.side_sizes_are_widths);
+        if self.panel_visible(PanelId::Notifications) {
+            self.notifications.mark_all_read();
+        }
+        self.visible = [
+            state.visible[0] && !state.plugins.visible,
+            state.visible[1] && !state.problems.visible && !state.server.visible,
+            state.logs.visible,
+            state.plugins.visible,
+            false,
+            state.problems.visible && !state.server.visible,
+            state.server.visible,
+        ];
+        self.sizes = PanelSizes {
+            notifications_width: self.sizes.notifications_width,
+            ..PanelSizes::default()
+        };
+        self.sizes.resize(PanelId::Project, state.project_size);
+        self.sizes.resize(PanelId::Plugins, state.plugins.width);
+        self.sizes.resize(PanelId::Terminal, state.terminal_size);
+        self.sizes.resize(PanelId::Problems, state.problems.ratio);
+        self.sizes.resize(PanelId::Server, state.server.ratio);
+        self.sizes.resize(PanelId::Logs, state.logs.width);
+        self.maximized_panel = state
+            .maximized
+            .and_then(from_saved_panel)
+            .filter(|&panel| self.panel_visible(panel));
+        self.focus = state
+            .focus
+            .and_then(from_saved_panel)
+            .filter(|&panel| self.panel_visible(panel))
+            .map_or(FocusTarget::Editor, FocusTarget::Panel);
+        self.panel_history.clear();
+        if let FocusTarget::Panel(panel) = self.focus {
+            self.panel_history.push(panel);
+        }
+        self.restore_panels = state.restore.and_then(|(visible, maximized)| {
+            let visible = [
+                visible[0] && !state.plugins.restore_visible,
+                visible[1] && !state.problems.restore_visible && !state.server.restore_visible,
+                state.logs.restore_visible,
+                state.plugins.restore_visible,
+                false,
+                state.problems.restore_visible && !state.server.restore_visible,
+                state.server.restore_visible,
+            ];
+            visible.iter().any(|&v| v).then_some((
+                visible,
+                maximized
+                    .and_then(from_saved_panel)
+                    .filter(|panel| visible[panel.index()]),
+            ))
+        });
+    }
+
+    pub(super) fn remember_workspace_session(&mut self) {
+        let Some(mut project) = self.workspace.session_state() else {
+            return;
+        };
+        project.panels = self.panel_session();
+        self.session.last_project = Some(project.project_id);
+        // Порядок — от старых к недавно использованным. При лимите сохраняем
+        // прежде всего текущий проект.
+        self.session
+            .projects
+            .retain(|entry| entry.project_id != project.project_id);
+        self.session.projects.push(project);
+        let excess = self.session.projects.len().saturating_sub(MAX_PROJECTS);
+        self.session.projects.drain(..excess);
+        let mut cost: usize = self
+            .session
+            .projects
+            .iter()
+            .map(project_snapshot_cost)
+            .sum();
+        while cost > HISTORY_BUDGET && self.session.projects.len() > 1 {
+            cost = cost.saturating_sub(project_snapshot_cost(&self.session.projects.remove(0)));
+        }
+    }
+
+    pub(super) fn saved_project_session(&self, id: ProjectId) -> Option<&ProjectSessionState> {
+        self.session
+            .projects
+            .iter()
+            .find(|state| state.project_id == id)
+    }
+
+    pub(super) fn set_pending_panel_layout(&mut self, layout: Option<PanelState>) {
+        self.session.pending_layout = layout;
+    }
+
+    pub(super) fn take_pending_panel_layout(&mut self) -> Option<PanelState> {
+        self.session.pending_layout.take()
+    }
+
+    pub(super) fn finish_startup_restore(&mut self) -> bool {
+        std::mem::take(&mut self.session.startup_restore)
+    }
+
+    pub(super) fn clear_startup_project(&mut self) {
+        self.session.last_project = None;
+    }
+
+    /// Автоматически откроет последний доступный проект; без сохранённого
+    /// проекта остаётся обычный диалог выбора.
+    pub fn load_session(&mut self, mut state: SessionState) -> Effect {
+        // Старые доли переводятся один раз до восстановления любого проекта.
+        let resolved = state.resolve_side_widths();
+        if state.retire_file_details() || resolved {
+            self.session_changed();
+        }
+        self.settings.current = state.appearance;
+        self.server_console_ratio = state.server_console_ratio;
+        self.session.projects = state.projects;
+        self.session.last_project = state.last_project;
+        self.apply_panel_session(&state.panels);
+        let Some(id) = state.last_project else {
+            return self.open_project_manager();
+        };
+        let restore = self.saved_project_session(id).cloned().map(Box::new);
+        self.set_pending_panel_layout(
+            restore
+                .as_ref()
+                .map(|state| state.panels.clone())
+                .or(Some(state.panels)),
+        );
+        self.session.startup_restore = true;
+        self.projects.visible = false;
+        self.projects
+            .request(ProjectOperation::Open { id, restore })
+    }
+
+    pub fn session_notice(&mut self, key: Key) {
+        self.projects.notice = Some(key);
+        if matches!(key, Key::SessionLoadError | Key::SessionSaveError) {
+            self.notify_error(NotificationSource::Session, key);
+        }
+    }
+
+    pub fn session_snapshot(&mut self, window: WindowState) -> SessionState {
+        self.remember_workspace_session();
+        SessionState {
+            appearance: self.settings.current,
+            server_console_ratio: self.server_console_ratio,
+            last_project: self.session.last_project,
+            projects: self.session.projects.clone(),
+            panels: self.panel_session(),
+            window,
+        }
+    }
+}
+
+fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
+    1024 + state.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
+        + state.expanded.iter().map(session_path_cost).sum::<usize>()
+        + state
+            .tabs
+            .iter()
+            .map(|tab| 128 + session_path_cost(&tab.file))
+            .sum::<usize>()
+        + state.active.as_ref().map_or(0, session_path_cost)
+        + state
+            .selected
+            .as_ref()
+            .map_or(0, |selected| match selected {
+                TreeSelection::ProjectRoot => 0,
+                TreeSelection::Directory(path) | TreeSelection::File(path) => {
+                    session_path_cost(path)
+                }
+            })
+}
+
+fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
+    Some(match panel {
+        PanelId::Project => SessionPanel::Project,
+        PanelId::Terminal => SessionPanel::Terminal,
+        PanelId::Logs => SessionPanel::Logs,
+        PanelId::Plugins => SessionPanel::Plugins,
+        PanelId::Problems => SessionPanel::Problems,
+        PanelId::Server => SessionPanel::Server,
+        PanelId::Notifications => return None,
+    })
+}
+fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
+    match panel {
+        SessionPanel::Project => Some(PanelId::Project),
+        SessionPanel::Terminal => Some(PanelId::Terminal),
+        SessionPanel::Logs => Some(PanelId::Logs),
+        SessionPanel::Plugins => Some(PanelId::Plugins),
+        SessionPanel::Problems => Some(PanelId::Problems),
+        SessionPanel::Server => Some(PanelId::Server),
+        SessionPanel::Details => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_bottom_panel_has_independent_height_focus_and_restore() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Terminal, 2700));
+        state.dispatch(Action::ResizePanel(PanelId::Problems, 3900));
+        state.dispatch(Action::ResizePanel(PanelId::Server, 5100));
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        let model = state.model();
+        assert!(model.server.is_some() && model.terminal.is_none() && model.problems.is_none());
+        assert_eq!(state.console_panel(), Some(PanelId::Server));
+        assert!(state.console_focus() && !state.terminal_focus());
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        assert!(state.model().problems.is_some() && state.model().server.is_none());
+        state.dispatch(Action::ActivatePanel(PanelId::Terminal));
+        assert!(state.terminal_focus());
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Server));
+        state.dispatch(Action::ToggleAllPanels);
+        let saved = state.panel_session();
+        assert!(saved.server.restore_visible && !saved.server.visible);
+        assert_eq!(saved.server.ratio, 5100);
+        let mut restored = Presentation::default();
+        restored.apply_panel_session(&saved);
+        restored.dispatch(Action::ToggleAllPanels);
+        let model = restored.model();
+        assert!(model.server.is_some() && model.terminal.is_none() && model.problems.is_none());
+        assert_eq!(model.maximized_panel, Some(PanelId::Server));
+        assert_eq!(
+            (
+                model.sizes.terminal_ratio,
+                model.sizes.problems_ratio,
+                model.sizes.server_ratio
+            ),
+            (2700, 3900, 5100)
+        );
+    }
+
+    #[test]
+    fn plugin_panel_has_independent_saved_width_and_restores_after_hide_all() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 310));
+        state.dispatch(Action::ActivatePanel(PanelId::Plugins));
+        state.dispatch(Action::ResizePanel(PanelId::Plugins, 420));
+        assert!(state.model().project.is_none());
+        assert!(state.model().plugins.is_some());
+        state.dispatch(Action::ToggleAllPanels);
+        let snapshot = state.session_snapshot(WindowState::default());
+        let serialized = serde_json::to_vec(&snapshot).unwrap();
+        let mut restored = Presentation::default();
+        let _ = restored.load_session(serde_json::from_slice(&serialized).unwrap());
+        restored.dispatch(Action::ToggleAllPanels);
+        assert!(restored.model().plugins.is_some());
+        assert!(restored.model().project.is_none());
+        restored.dispatch(Action::ActivatePanel(PanelId::Project));
+        assert_eq!(restored.model().sizes.project_width, 310);
+        assert_eq!(restored.model().sizes.plugins_width, 420);
+        assert!(restored.model().plugins.is_none());
+    }
+
+    #[test]
+    fn removed_details_is_ignored_in_active_and_dormant_profiles() {
+        let id: ProjectId = serde_json::from_value(serde_json::json!(42)).unwrap();
+        let mut dormant = ProjectSessionState::new(id);
+        dormant.panels.visible = [false, true, true];
+        dormant.panels.focus = Some(SessionPanel::Details);
+        dormant.panels.maximized = Some(SessionPanel::Details);
+        dormant.panels.restore = Some(([false, false, true], Some(SessionPanel::Details)));
+        dormant.panels.project_size = 321;
+        let mut saved = SessionState {
+            projects: vec![dormant],
+            ..Default::default()
+        };
+        saved.panels.visible = [true, false, true];
+        saved.panels.focus = Some(SessionPanel::Details);
+        saved.panels.maximized = Some(SessionPanel::Details);
+        saved.panels.restore = Some(([true, true, true], Some(SessionPanel::Details)));
+        saved.panels.project_size = 355;
+        saved.panels.terminal_size = 5700;
+        saved.panels.details_size = 640;
+        // Actual old JSON values remain decodable by the unchanged v1 DTO.
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut state = Presentation::default();
+        let _ = state.load_session(saved);
+        let model = state.model();
+        assert_eq!(model.focus, FocusTarget::Editor);
+        assert!(model.project.is_some() && model.terminal.is_none());
+        assert_eq!(model.maximized_panel, None);
+        assert_eq!(model.sizes.project_width, 355);
+        assert_eq!(model.sizes.terminal_ratio, 5700);
+        let snapshot = state.session_snapshot(WindowState::default());
+        assert_eq!(snapshot.panels.visible, [true, false, false]);
+        assert_eq!(snapshot.panels.restore, Some(([true, true, false], None)));
+        assert_eq!(snapshot.panels.focus, None);
+        assert_eq!(snapshot.panels.maximized, None);
+        let other = &snapshot.projects[0].panels;
+        assert_eq!(other.visible, [false, true, false]);
+        assert_eq!(other.restore, None);
+        assert_eq!(other.focus, None);
+        assert_eq!(other.maximized, None);
+        assert_eq!(other.project_size, 321);
+    }
+
+    #[test]
+    fn load_legacy_weights_records_preferred_side_widths_without_recomputing_after_resize() {
+        let mut presentation = Presentation::default();
+        let mut saved = SessionState::default();
+        saved.window.inner_size = [1440., 960.];
+        saved.panels.side_sizes_are_widths = false;
+        saved.panels.project_size = 2500;
+        saved.panels.details_size = 4000;
+        saved.panels.terminal_size = 5700;
+        let revision = presentation.session_revision();
+        let _ = presentation.load_session(saved);
+        assert!(presentation.session_revision() != revision);
+        let sizes = presentation.model().sizes;
+        assert_eq!((sizes.project_width, sizes.terminal_ratio), (340, 5700));
+        let narrowed = presentation.session_snapshot(WindowState {
+            inner_size: [680., 420.],
+            ..Default::default()
+        });
+        assert!(narrowed.panels.side_sizes_are_widths);
+        assert_eq!(
+            (narrowed.panels.project_size, narrowed.panels.details_size),
+            (340, crate::domain::session::DEFAULT_SIDE_WIDTH)
+        );
+        let mut restarted = Presentation::default();
+        let _ = restarted.load_session(narrowed);
+        assert_eq!(restarted.model().sizes, sizes);
+    }
+}

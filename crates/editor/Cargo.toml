@@ -1,0 +1,9 @@
+[package]
+name = "msstudio-editor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-segmentation.workspace = true
+url.workspace = true

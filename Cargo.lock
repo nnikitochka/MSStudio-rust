@@ -1869,32 +1869,84 @@ dependencies = [
 name = "msstudio"
 version = "0.1.0"
 dependencies = [
- "alacritty_terminal",
- "dirs",
  "eframe",
  "egui-winit",
- "flate2",
  "fontique",
  "image",
  "libc",
  "libloading",
- "notify",
+ "msstudio-app",
+ "msstudio-codecs",
+ "msstudio-editor",
+ "msstudio-languages",
+ "msstudio-projects",
+ "msstudio-terminal",
  "opener",
  "pollster",
  "raw-window-handle",
  "regex",
  "rfd",
- "roxmltree",
  "rustix 1.1.7",
- "rustix-openpty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "skrifa",
+ "unicode-general-category",
+ "unicode-segmentation",
+ "url",
+ "wayland-client",
+ "windows-sys 0.61.2",
+ "winit",
+ "x11-dl",
+ "zip",
+]
+
+[[package]]
+name = "msstudio-app"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "msstudio-codecs",
+ "msstudio-editor",
+ "msstudio-languages",
+ "msstudio-projects",
+ "msstudio-terminal",
+ "serde_json",
+ "unicode-general-category",
+ "unicode-segmentation",
+ "zip",
+]
+
+[[package]]
+name = "msstudio-codecs"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2",
+ "simd_cesu8",
+]
+
+[[package]]
+name = "msstudio-editor"
+version = "0.1.0"
+dependencies = [
+ "unicode-segmentation",
+ "url",
+]
+
+[[package]]
+name = "msstudio-languages"
+version = "0.1.0"
+dependencies = [
+ "msstudio-editor",
  "saphyr",
  "saphyr-parser",
  "serde",
  "serde_json",
- "sha2",
- "signal-hook",
- "simd_cesu8",
- "skrifa",
  "toml_edit",
  "toml_parser",
  "tree-sitter",
@@ -1903,15 +1955,45 @@ dependencies = [
  "tree-sitter-json",
  "tree-sitter-toml-ng",
  "tree-sitter-yaml",
- "unicode-general-category",
- "unicode-segmentation",
- "url",
- "wayland-client",
+]
+
+[[package]]
+name = "msstudio-projects"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "flate2",
+ "libc",
+ "msstudio-codecs",
+ "msstudio-editor",
+ "notify",
+ "regex",
+ "roxmltree",
+ "rustix 1.1.7",
+ "saphyr",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
- "winit",
- "x11-dl",
+ "zip",
+]
+
+[[package]]
+name = "msstudio-terminal"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "libc",
+ "libloading",
+ "msstudio-editor",
+ "msstudio-projects",
+ "rustix 1.1.7",
+ "rustix-openpty",
+ "signal-hook",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -184,6 +184,9 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
             }
             match variant {
                 "terminal" => required.push("workbench.terminal"),
+                "server-console" | "server-metrics" => {
+                    required.extend(["server.console", "server.divider", "server.metrics"])
+                }
                 "logs" | "server-many-logs" => required.extend(["workbench.logs", "logs.search"]),
                 "settings" => required.extend([
                     "workbench.settings",
@@ -491,6 +494,24 @@ pub(super) fn verify_with_history(
         }
         ("project.manager", "error") => {
             require_text(&mut out, texts, "project.manager", Key::ProjectStorageError)
+        }
+        ("workbench", "server-console" | "server-metrics") => {
+            for key in [
+                Key::ServerTitle,
+                Key::ServerMetricsTitle,
+                Key::ServerMetricsRam,
+                Key::ServerMetricsCpu,
+                Key::ServerMetricsUptime,
+            ] {
+                require_text(&mut out, texts, "server.metrics", key);
+            }
+            if run.variant == "server-metrics"
+                && !texts
+                    .iter()
+                    .any(|t| t.text == "01:02:03" && fully_visible_text(t))
+            {
+                failure(&mut out, "missing-text", "server.metrics", "01:02:03");
+            }
         }
         ("workbench", "terminal") => {
             require_text(&mut out, texts, "workbench.terminal", Key::TerminalTitle)

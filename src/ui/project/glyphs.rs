@@ -231,7 +231,18 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 palette.icon,
             );
         }
-        TreeItem::File(FileKind::Text | FileKind::Nbt | FileKind::Other) => {
+        TreeItem::File(FileKind::Markdown) => {
+            line(
+                &[(1.5, 11.5), (1.5, 4.5), (5., 9.), (8.5, 4.5), (8.5, 11.5)],
+                palette.tree.root_stroke,
+            );
+            line(&[(13., 4.5), (13., 11.5)], palette.tree.root_stroke);
+            line(
+                &[(10.5, 9.), (13., 11.5), (15.5, 9.)],
+                palette.tree.root_stroke,
+            );
+        }
+        TreeItem::File(_) => {
             line(
                 &[
                     (4., 1.5),
@@ -248,17 +259,6 @@ pub(super) fn tree_icon(painter: &Painter, item: TreeItem, canvas: Rect, palette
                 line(&[(6., 8.), (11., 8.)], palette.icon);
                 line(&[(6., 11.), (11., 11.)], palette.icon);
             }
-        }
-        TreeItem::File(FileKind::Markdown) => {
-            line(
-                &[(1.5, 11.5), (1.5, 4.5), (5., 9.), (8.5, 4.5), (8.5, 11.5)],
-                palette.tree.root_stroke,
-            );
-            line(&[(13., 4.5), (13., 11.5)], palette.tree.root_stroke);
-            line(
-                &[(10.5, 9.), (13., 11.5), (15.5, 9.)],
-                palette.tree.root_stroke,
-            );
         }
     }
 }

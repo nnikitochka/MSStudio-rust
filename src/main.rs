@@ -3,20 +3,18 @@
     windows_subsystem = "windows"
 )]
 
+mod directory_picker;
 #[cfg(target_os = "linux")]
 mod linux_file_drop;
 #[cfg(target_os = "linux")]
 mod linux_graphics;
-mod localization;
+use msstudio_app::{localization, presentation, project_io, session_io, workspace};
 mod platform_open;
-mod presentation;
-mod project_io;
-mod session_io;
+
 mod theme;
 mod ui;
 #[cfg(target_os = "linux")]
 mod wayland_file_drop;
-mod workspace;
 
 use eframe::egui;
 use localization::{Key, Localization};

@@ -68,6 +68,8 @@
       "menu",
       "switcher",
       "demo",
+      "server-console",
+      "server-metrics",
       "server-plugins",
       "server-minimal",
       "server-many",

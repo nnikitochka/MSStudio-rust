@@ -1,0 +1,10 @@
+use msstudio_editor::folding;
+pub use syntax::DiagnosticReason;
+pub mod hocon;
+pub mod json;
+pub mod markdown;
+pub mod properties;
+pub mod script;
+mod syntax;
+pub mod toml;
+pub mod yaml;

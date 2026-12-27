@@ -1,0 +1,36 @@
+[package]
+name = "msstudio-terminal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+msstudio-projects.workspace = true
+msstudio-editor.workspace = true
+# Эмуляция ANSI/VT: без отдельного окна Alacritty и без сериализации сетки.
+alacritty_terminal = { version = "=0.26.0", path = "../../vendor/alacritty_terminal", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+libc.workspace = true
+rustix-openpty = "=0.2.0"
+signal-hook = "=0.4.3"
+
+[target.'cfg(windows)'.dependencies]
+libloading.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_Globalization",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+zip.workspace = true

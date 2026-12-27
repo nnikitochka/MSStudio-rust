@@ -72,7 +72,7 @@
 
 ## Как проверять
 
-- Сборка `cargo build --release --locked`, `cargo fmt --check`, `cargo clippy --release --all-targets -- -D warnings`, целевые тесты.
+- Сборка `cargo build --release --locked`, `cargo fmt --all --check`, `cargo clippy --workspace --release --locked --offline --all-targets -- -D warnings`, целевые тесты.
 - Сравнение пустого окна и фактического экрана через `--empty-window`/обычный запуск. `--gpu-info` подтверждает графический адаптер.
 - На одинаковом разрешении, DPI, backend и профиле снять RSS/PSS/Private Dirty, CPU ticks и при возможности счётчики DRM GPU после прогрева. Сравнивать именно работающий процесс, не размер бинарника или только расход Rust heap.
 - Проверять визуальные и системные сценарии на реальной машине или изолированном нативном сеансе. Не объявлять тесты, которых не проводили.

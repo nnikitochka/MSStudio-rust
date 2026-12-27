@@ -87,7 +87,7 @@ impl DropView {
         let view = Self::visible(context)?;
         presentation
             .import_target(view.epoch, view.root, view.folder_at(position)?)
-            .filter(|target| target.revision == view.revision)
+            .filter(|target| target.revision() == view.revision)
     }
 }
 
@@ -236,16 +236,56 @@ mod tests {
 
     #[test]
     fn reversed_payload_completion_keeps_distinct_targets_and_order() {
-        let mut queue = DropQueue::default();
-        let target = |root, path: &str| ImportTarget {
-            project: serde_json::from_str("1").unwrap(),
-            root: serde_json::from_str(root).unwrap(),
-            epoch: 5,
-            revision: 0,
-            folder: Some(path.into()),
+        use crate::{
+            localization::Localization,
+            presentation::{Action, Effect, ProjectAction, ProjectCompletion},
+            project_io::fixtures::EditingFixture,
+            workspace::{TreeId, Workspace},
         };
-        let first = target("1", "plugins");
-        let second = target("2", "config");
+        use msstudio::{project_files::ProjectTree, projects::Project};
+
+        let mut queue = DropQueue::default();
+        let target = |fixture: &EditingFixture, root_id: u64, folder: &str| {
+            std::fs::create_dir(fixture.root.join(folder)).unwrap();
+            let project: Project = serde_json::from_value(serde_json::json!({
+                "id": 1,
+                "name": "Synthetic",
+                "roots": [{"id": root_id, "name": "Root", "path": fixture.root}]
+            }))
+            .unwrap();
+            let root = &project.roots()[0];
+            let tree = ProjectTree::scan(root.path()).unwrap();
+            let mut workspace = Workspace::for_project(&project);
+            workspace.append_root(root, Ok(Some(&tree)), true);
+            let epoch = workspace.epoch();
+            let root = root.id();
+            let mut state = Presentation::new(Localization::russian());
+            assert!(matches!(
+                state.dispatch(Action::ManageProjects),
+                Effect::Project(_)
+            ));
+            state.complete_project(ProjectCompletion::Listed(Ok(vec![project.clone()])));
+            assert!(matches!(
+                state.dispatch_project(ProjectAction::Open(project.id())),
+                Effect::Project(_)
+            ));
+            state.complete_project(ProjectCompletion::Opened(Ok((project, workspace))));
+            let model = state.model().project.unwrap();
+            let folder = model
+                .rows
+                .iter()
+                .find_map(|row| match row.id {
+                    TreeId::Folder(id) if row.label.as_ref() == folder => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            state.import_target(epoch, root, Some(folder)).unwrap()
+        };
+        let first_fixture = EditingFixture::config();
+        let second_fixture = EditingFixture::config();
+        let first = target(&first_fixture, 1, "plugins");
+        let second = target(&second_fixture, 2, "config");
+        assert_ne!(first, second);
         assert!(queue.started(first.clone(), 42));
         assert!(queue.started(second.clone(), 43));
         assert!(queue.finished(43, Ok(vec![PathBuf::from("/tmp/two")])).0);

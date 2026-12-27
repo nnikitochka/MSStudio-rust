@@ -9,8 +9,8 @@ use crate::{
     theme::{Palette, metrics},
 };
 use eframe::egui::{
-    self, Align2, Color32, Context, Event, FontId, Key as KeyboardKey, Modifiers, PointerButton,
-    Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
+    self, Color32, Context, Event, FontId, Key as KeyboardKey, Modifiers, PointerButton, Pos2,
+    Rect, Sense, Stroke, Ui, pos2, vec2,
 };
 use msstudio::{
     projects::{ProjectError, ProjectRepository, RootBinding, ServerLaunch},
@@ -101,9 +101,11 @@ struct MouseDrag {
 }
 #[derive(Default)]
 pub(super) struct Pane {
+    #[cfg(test)]
+    pub(super) lab_metrics: Option<ServerMetrics>,
     sessions: Sessions<TerminalTab>,
     group: SessionGroup,
-    restart: Option<servers::PendingRestart>,
+    restart: msstudio_app::server_lifecycle::ServerLifecycle,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
     nerd_font: nerd_font::NerdFont,
@@ -142,6 +144,10 @@ impl Pane {
     pub fn metrics(&self) -> Option<ServerMetrics> {
         if self.group != SessionGroup::Server || !self.panel_visible.get() {
             return None;
+        }
+        #[cfg(test)]
+        if self.lab_metrics.is_some() {
+            return self.lab_metrics;
         }
         let tab = self.sessions.active(SessionGroup::Server)?;
         (!tab.retiring && tab.value.session.status().live())
@@ -792,13 +798,15 @@ impl Pane {
         let Some(session) = self.session() else {
             self.cancel_local_drag();
             self.scrollbar.borrow_mut().cancel();
-            ui.painter().text(
-                body.left_top(),
-                Align2::LEFT_TOP,
+            let painter = ui.painter().with_clip_rect(body);
+            let foreground = color(palette.muted);
+            let galley = painter.layout(
                 self.status_text(localization),
                 font,
-                color(palette.muted),
+                foreground,
+                body.width(),
             );
+            painter.galley(body.left_top(), galley, foreground);
             return;
         };
         if ui.is_enabled() && self.active_live() {

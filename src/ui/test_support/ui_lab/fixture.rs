@@ -212,6 +212,7 @@ pub fn prepare(ctx: &egui::Context, run: &CaseRun, run_root: &Path) -> Studio {
     if run.case == "workbench" {
         let action = match run.variant.as_str() {
             "terminal" => Some(Action::ActivatePanel(PanelId::Terminal)),
+            "server-console" | "server-metrics" => Some(Action::ActivatePanel(PanelId::Server)),
             "plugins" | "server-plugins" | "server-many-plugins" => {
                 Some(Action::ActivatePanel(PanelId::Plugins))
             }
@@ -221,6 +222,15 @@ pub fn prepare(ctx: &egui::Context, run: &CaseRun, run_root: &Path) -> Studio {
             "switcher" => Some(Action::ShowSwitcher(true)),
             _ => None,
         };
+        if run.variant == "server-metrics" {
+            studio.terminal.lab_metrics = Some(msstudio::terminal::ServerMetrics {
+                cpu_percent: Some(37.5),
+                resident_bytes: Some(768 * 1024 * 1024),
+                heap_max_bytes: Some(1024 * 1024 * 1024),
+                port: Some(25571),
+                uptime: std::time::Duration::from_secs(3723),
+            });
+        }
         // Apply only synthetic in-memory state, never real Project/Server effects.
         if let Some(action) = action {
             let _ = studio.presentation.dispatch(action);

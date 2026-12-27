@@ -31,6 +31,8 @@ mod naming;
 mod notifications;
 mod problems;
 mod project;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod project_editor_tests;
 mod projects;
 mod run_settings;
 mod save;
@@ -57,6 +59,7 @@ pub(crate) struct Studio {
     localization: Localization,
     presentation: Presentation,
     project_io: ProjectIo,
+    io_host: crate::project_io::IoHost,
     session_io: Option<SessionIo>,
     session_loaded: bool,
     session_load_failed: bool,
@@ -149,7 +152,7 @@ impl Studio {
         if !smoke && !empty_window {
             studio.session_loaded = false;
             studio.session_io = Some(SessionIo::start(
-                context,
+                studio.io_host.wake.clone(),
                 SessionRepository::default_local(),
             ));
         }
@@ -172,6 +175,14 @@ impl Studio {
             localization,
             presentation,
             project_io,
+            io_host: crate::project_io::IoHost {
+                wake: {
+                    let ctx = context.clone();
+                    std::sync::Arc::new(move || ctx.request_repaint())
+                },
+                choose_directory: crate::directory_picker::choose_directory,
+                open_external: crate::platform_open::open,
+            },
             session_io: None,
             session_loaded: true,
             session_load_failed: false,
@@ -416,12 +427,12 @@ impl Studio {
             }
             Effect::Window(action) => window::apply_window_action(context, action),
             Effect::Project(operation) => {
-                self.project_io.submit(context, operation);
+                self.project_io.submit(&self.io_host, operation);
                 context.request_repaint();
             }
             Effect::Clipboard(text) => context.copy_text(text),
             Effect::OpenExternal(request) => {
-                self.project_io.submit_external(context, request);
+                self.project_io.submit_external(&self.io_host, request);
                 context.request_repaint();
             }
             Effect::StartServer(target) => {
@@ -618,7 +629,7 @@ impl Studio {
         if !self.project_io.large_pending()
             && let Some(request) = self.presentation.take_large_read_request()
         {
-            self.project_io.submit_large_read(context, request);
+            self.project_io.submit_large_read(&self.io_host, request);
         }
         // Scope must reflect a new project/relink completion in this same
         // frame before accepting a log result or painting the workspace.
@@ -626,7 +637,7 @@ impl Studio {
             context.request_repaint();
         }
         let build_scope = self.presentation.sync_build_watch();
-        if let Some(event) = self.project_io.poll_build_watch(context, build_scope)
+        if let Some(event) = self.project_io.poll_build_watch(&self.io_host, build_scope)
             && self.presentation.build_watch_event(event)
         {
             context.request_repaint();
@@ -642,11 +653,11 @@ impl Studio {
             if !self.project_io.build_pending()
                 && let Some(request) = self.presentation.take_build_request()
             {
-                self.project_io.submit_build(context, request);
+                self.project_io.submit_build(&self.io_host, request);
             }
         }
         let watch_scope = self.presentation.logs_watch_scope();
-        if let Some(event) = self.project_io.poll_log_watch(context, watch_scope)
+        if let Some(event) = self.project_io.poll_log_watch(&self.io_host, watch_scope)
             && self.presentation.logs_watch_event(event)
         {
             context.request_repaint();
@@ -659,7 +670,7 @@ impl Studio {
         if !self.project_io.logs_pending()
             && let Some(request) = self.presentation.take_log_request()
         {
-            self.project_io.submit_log(context, request);
+            self.project_io.submit_log(&self.io_host, request);
         }
         if let Some(delay) = self.presentation.logs_search_deadline() {
             context.request_repaint_after(delay);

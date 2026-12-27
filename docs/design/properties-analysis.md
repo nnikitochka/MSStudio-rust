@@ -71,7 +71,7 @@ form feed может отличаться от подсветки IDEA. Цвет
 синтаксиса; неполный набор диапазонов отбрасывается.
 
 В Rust тестах фиксируется 133 эталонных результата `Properties.load(Reader)`
-в `src/properties/fixtures/jdk25.tsv` (имя случая, `ok`/`invalid`, hex исходных
+в `crates/languages/src/properties/fixtures/jdk25.tsv` (имя случая, `ok`/`invalid`, hex исходных
 UTF-8 байтов). Они проверены фактическим OpenJDK 25.0.5.1 и охватывают
 CR/LF/CRLF, пустой файл, пробелы, комментарии, escaped-разделители, BOM,
 валидные и невалидные Unicode escape, продолжения и повторяющиеся ключи.
@@ -83,8 +83,8 @@ CR/LF/CRLF, пустой файл, пробелы, комментарии, escap
 Повторить проверку эталонного набора на установленном JDK:
 
 ```sh
-java src/properties/fixtures/VerifyJdk.java src/properties/fixtures/jdk25.tsv
-cargo test --lib --release --locked --offline properties::tests
+java crates/languages/src/properties/fixtures/VerifyJdk.java crates/languages/src/properties/fixtures/jdk25.tsv
+cargo test -p msstudio-languages --lib --release --locked --offline properties::tests
 ```
 
 ## Интерфейс и палитра

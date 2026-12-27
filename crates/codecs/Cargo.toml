@@ -1,0 +1,16 @@
+[package]
+name = "msstudio-codecs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2.workspace = true
+flate2.workspace = true
+image.workspace = true
+# Java NBT использует MUTF-8; эта версия уже присутствует в lock.
+simd_cesu8 = "=1.2.1"
+serde_json.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

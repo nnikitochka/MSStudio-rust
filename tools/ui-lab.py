@@ -71,7 +71,10 @@ def select(args: argparse.Namespace) -> list[dict]:
                 configs = [(100, "normal"), (110, "normal"), (150, "compact")]
             for dpi, viewport in configs:
                 result.append({"case": case, "variant": variant, "dpi": dpi, "viewport": viewport, "size_override": args.size})
-    if not result or len(result) > 64:
+    # Only split the built-in states matrix. Each Rust request stays bounded,
+    # and reference comparisons must still refer to one run directory.
+    can_split = args.matrix == "states" and not getattr(args, "against", None)
+    if not result or (len(result) > 64 and not can_split):
         raise SystemExit("Batch must contain 1–64 unique scenes; split larger suites")
     return result
 
@@ -120,12 +123,22 @@ def main() -> int:
     if region is not None and (not all(math.isfinite(n) for n in region) or region[2] <= 0 or region[3] <= 0):
         raise SystemExit("Invalid component region")
     executable = compile_runner(args.profile)
+    for start in range(0, len(cases), 64):
+        status = run_batch(executable, args.command, cases[start:start + 64],
+                           reference_id, element, region)
+        if status:
+            return status
+    return 0
+
+
+def run_batch(executable: Path, command: str, cases: list[dict], reference_id,
+              element, region) -> int:
     run = OUT / uuid.uuid4().hex
     run.mkdir(parents=True, exist_ok=False)
     run = run.resolve(strict=True)
     request = run / "request.json"
     with request.open("x", encoding="utf-8") as file:
-        json.dump({"schema":1,"render":args.command=="render","cases":cases,
+        json.dump({"schema":1,"render":command=="render","cases":cases,
                    "against":reference_id,"element":element,
                    "region":region}, file, allow_nan=False)
     env = os.environ.copy()

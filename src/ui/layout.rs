@@ -85,10 +85,16 @@ impl PanelDivider {
             PanelId::Terminal | PanelId::Problems | PanelId::Server => -delta.y,
         };
         let maximum = self.max_size.max(0.);
-        let minimum = metrics::SPLITTER_MIN.min(maximum);
+        let minimum = if self.panel == PanelId::Server {
+            super::server_panel::MIN_HEIGHT.min(maximum)
+        } else {
+            metrics::SPLITTER_MIN.min(maximum)
+        };
         let size = (start + change).clamp(minimum, maximum);
         if self.panel.is_bottom() {
-            if change == 0. {
+            if change == 0.
+                || (self.panel == PanelId::Server && size.round() == self.current_size.round())
+            {
                 return None;
             }
             let ratio = ((size / self.total_size) * 10_000.0)
@@ -199,7 +205,12 @@ impl WorkbenchLayout {
             let height = if maxed == Some(id) {
                 maximum
             } else {
-                fraction_size(workbench.height(), ratio, maximum)
+                let preferred = fraction_size(workbench.height(), ratio, maximum);
+                if id == PanelId::Server {
+                    preferred.max(super::server_panel::MIN_HEIGHT.min(maximum))
+                } else {
+                    preferred
+                }
             };
             let panel = Rect::from_min_max(
                 pos2(workbench.left(), workbench.bottom() - height),
@@ -432,6 +443,25 @@ mod tests {
         assert!((server.top() - layout.editor.bottom() - metrics::ISLAND_GAP).abs() < 0.01);
         assert!(layout.dividers.iter().any(|d| d.panel == PanelId::Server));
         assert!(layout.island_surfaces().any(|r| r == server));
+    }
+
+    #[test]
+    fn compact_server_panel_reserves_metrics_without_overwriting_preference() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        let ratio = state.model().sizes.server_ratio;
+        let window = Rect::from_min_size(pos2(0., 0.), vec2(640. / 1.5, 420. / 1.5));
+        let layout = WorkbenchLayout::new(window, &state.model());
+        let server = layout.server.unwrap();
+        assert!(server.height() >= super::super::server_panel::MIN_HEIGHT - 0.01);
+        assert!(layout.editor.height() > 0. && window.contains_rect(server));
+        let divider = layout
+            .dividers
+            .iter()
+            .find(|d| d.panel == PanelId::Server)
+            .unwrap();
+        assert!(divider.action(server.height(), vec2(0., 50.)).is_none());
+        assert_eq!(state.model().sizes.server_ratio, ratio);
     }
 
     #[test]

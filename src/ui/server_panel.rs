@@ -19,6 +19,13 @@ use super::{
     widgets::{color, header_divider, section, text, text_width},
 };
 
+const METRIC_ROW_HEIGHT: f32 = 28.;
+const METRIC_STACKED_ROW_HEIGHT: f32 = 33.;
+const METRIC_INSET_Y: f32 = 7.;
+// Минимум видимой области для первых трёх строк; четвёртая доступна прокруткой.
+pub(super) const MIN_HEIGHT: f32 =
+    metrics::PANE_HEADER_HEIGHT + 3. * METRIC_STACKED_ROW_HEIGHT + 2. * METRIC_INSET_Y;
+
 /// Полоса разделителя не входит в зоны ввода PTY или метрик. Доля
 /// относится к оставшейся полезной ширине, а не к фиксированному зазору.
 struct Split {
@@ -98,22 +105,11 @@ fn values(metrics: Option<ServerMetrics>, language: Localization) -> [String; 4]
         if values.iter().all(Option::is_none) {
             return missing();
         }
-        let mib = 1024. * 1024.;
-        let gib = 1024. * mib;
-        let (key, divisor) = if values
-            .into_iter()
-            .flatten()
-            .all(|bytes| bytes as f64 >= gib)
-        {
-            (Key::ServerMetricsRamGib, gib)
-        } else {
-            (Key::ServerMetricsRamValue, mib)
-        };
         let display = |bytes: Option<u64>| {
-            bytes.map_or_else(missing, |bytes| format!("{:.1}", bytes as f64 / divisor))
+            bytes.map_or_else(missing, |bytes| format!("{:.1}", bytes as f64 / 1_000_000.))
         };
         language
-            .text(key)
+            .text(Key::ServerMetricsRamValue)
             .replace("{used}", &display(sample.resident_bytes))
             .replace("{max}", &display(sample.heap_max_bytes))
     });
@@ -187,7 +183,14 @@ fn draw_metrics(
     let mut stacked = !fits(width);
     // Четыре строки не всегда помещаются в низкой панели. Используем общий
     // островной scrollbar, без фиктивных строк или обрезания последней метрики.
-    let overflow = labels.len() as f32 * if stacked { 43. } else { 28. } + 14. > rect.height();
+    let overflow = labels.len() as f32
+        * if stacked {
+            METRIC_STACKED_ROW_HEIGHT
+        } else {
+            METRIC_ROW_HEIGHT
+        }
+        + 2. * METRIC_INSET_Y
+        > rect.height();
     let right_inset = if overflow {
         inset + metrics::SCROLLBAR_WIDTH
     } else {
@@ -197,15 +200,19 @@ fn draw_metrics(
         width = (width - metrics::SCROLLBAR_WIDTH).max(0.);
         stacked = !fits(width);
     }
-    let row_height = if stacked { 43. } else { 28. };
+    let row_height = if stacked {
+        METRIC_STACKED_ROW_HEIGHT
+    } else {
+        METRIC_ROW_HEIGHT
+    };
     ScrollArea::vertical()
         .id_salt("metrics-scroll")
         .max_height(rect.height())
         .min_scrolled_height(rect.height().clamp(0., 64.))
         .auto_shrink([false, false])
         .content_margin(Margin {
-            top: 7,
-            bottom: 7,
+            top: METRIC_INSET_Y as i8,
+            bottom: METRIC_INSET_Y as i8,
             left: inset as i8,
             right: right_inset.round() as i8,
         })
@@ -230,7 +237,7 @@ fn draw_metrics(
                     );
                     text(
                         &painter,
-                        pos2(row.left(), row.top() + 25.),
+                        pos2(row.left(), row.top() + 23.),
                         Align2::LEFT_CENTER,
                         &value,
                         metrics::BODY_SIZE,
@@ -307,6 +314,13 @@ impl Studio {
         actions.extend(split.interact(&ui, ratio));
         let console = split.console;
         let metrics_rect = split.metrics;
+        #[cfg(test)]
+        {
+            use super::test_support::ui_lab::observe::region;
+            region(&ui, "server.console", console);
+            region(&ui, "server.divider", split.divider);
+            region(&ui, "server.metrics", metrics_rect);
+        }
         self.terminal.draw(
             &mut ui,
             console,
@@ -458,14 +472,14 @@ mod tests {
         assert_eq!(values(None, language), ["—", "—", "—", "—"]);
         let sample = ServerMetrics {
             cpu_percent: Some(215.5),
-            resident_bytes: Some(64 * 1024 * 1024),
-            heap_max_bytes: Some(512 * 1024 * 1024),
+            resident_bytes: Some(54_500_000),
+            heap_max_bytes: Some(234_881_024),
             port: Some(25571),
             uptime: std::time::Duration::from_secs(90_061),
         };
         assert_eq!(
             values(Some(sample), language),
-            ["64.0 / 512.0 МиБ", "215.5 %", "25:01:01", "25571"]
+            ["54.5 / 234.9 МБ", "215.5 %", "25:01:01", "25571"]
         );
         assert_eq!(
             values(
@@ -475,7 +489,7 @@ mod tests {
                 }),
                 language
             )[0],
-            "64.0 / — МиБ"
+            "54.5 / — МБ"
         );
         assert_eq!(
             values(
@@ -485,7 +499,7 @@ mod tests {
                 }),
                 language
             )[0],
-            "— / 512.0 МиБ"
+            "— / 234.9 МБ"
         );
         // RSS может быть больше Xmx: не урезаем реальное системное потребление.
         assert_eq!(
@@ -497,7 +511,7 @@ mod tests {
                 }),
                 language
             )[0],
-            "5.0 / 4.0 ГиБ"
+            "5368.7 / 4295.0 МБ"
         );
         assert_eq!(
             values(

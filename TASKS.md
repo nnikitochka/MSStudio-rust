@@ -95,8 +95,11 @@
   По профилированию наиболее заметный резерв — анализ больших YAML;
   проверить аллокации и время анализа, не ухудшая диагностику или плавность.
   [Измерения](docs/verification/runtime-profile-2026-12-27.md).
-- [ ] **ARCH-01 — Cargo Workspace** — предложено, не начато.
-  [Отдельное архитектурное предложение](docs/design/cargo-workspace-roadmap.md).
+- [x] **ARCH-01 — Cargo Workspace** — реализовано: семь пакетов, единый
+  исполняемый файл и lockfile. Linux и Windows проверены; нативная проверка
+  macOS остаётся отдельной задачей.
+  [Границы пакетов](docs/design/cargo-workspace-roadmap.md),
+  [проверки](docs/verification/cargo-workspace-2026-12-27.md).
 
 ## Критерии закрытия
 

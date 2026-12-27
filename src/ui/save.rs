@@ -115,7 +115,7 @@ impl Studio {
     }
 
     pub(super) fn pump_nbt(&mut self, context: &Context) {
-        if let Some((id, outcome)) = self.project_io.take_nbt(context)
+        if let Some((id, outcome)) = self.project_io.take_nbt(&self.io_host)
             && self.presentation.finish_nbt_job(id, outcome)
         {
             context.request_repaint();
@@ -127,7 +127,7 @@ impl Studio {
             let now = Instant::now();
             let (job, wake) = self.presentation.next_nbt_job(now);
             if let Some(job) = job {
-                self.project_io.submit_nbt(context, job);
+                self.project_io.submit_nbt(&self.io_host, job);
             } else if let Some(wake) = wake {
                 context.request_repaint_after(wake.saturating_duration_since(now));
             }
@@ -136,7 +136,7 @@ impl Studio {
 
     pub(super) fn pump_autosave(&mut self, context: &Context) {
         // Logic вызывается и в свёрнутом окне, где рендер не работает.
-        if let Some(saved) = self.project_io.take_saved(context)
+        if let Some(saved) = self.project_io.take_saved(&self.io_host)
             && self.presentation.finish_save(saved)
         {
             context.request_repaint();
@@ -163,7 +163,7 @@ impl Studio {
                 .presentation
                 .next_save(now, self.pending_edit_exit.is_some());
             if let Some(job) = job {
-                self.project_io.submit_save(context, job);
+                self.project_io.submit_save(&self.io_host, job);
             } else if let Some(wake) = wake {
                 context.request_repaint_after(wake.saturating_duration_since(now));
             }
