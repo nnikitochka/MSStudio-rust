@@ -869,7 +869,7 @@ mod tests {
                 .platform_output
                 .commands
                 .iter()
-                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == "abc"))
+                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#))
         );
         output.drop_without_applying_deltas();
         frame(
