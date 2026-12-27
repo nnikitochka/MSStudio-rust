@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, RichText, ScrollArea,
-    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, pos2, vec2,
 };
 
 use crate::{
@@ -664,35 +664,35 @@ impl Studio {
                                                 model.root_management_enabled,
                                                 |ui| {
                                                     ui.horizontal_wrapped(|ui| {
-                                                        if ui.push_id((root.id(), Key::ProjectRootRelink as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRelink), true, Button::new(localization.text(Key::ProjectRootRelink))).1).inner
-                                                        {
-                                                            actions.push(
-                                                                ProjectAction::ManageRoot(
-                                                                    root.id(),
-                                                                    false,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if ui.push_id((root.id(), Key::ProjectRootRetry as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRetry), true, Button::new(localization.text(Key::ProjectRootRetry))).1).inner
-                                                        {
-                                                            actions.push(ProjectAction::CheckRoot(
-                                                                root.id(),
-                                                            ));
-                                                        }
-                                                        if ui.push_id((root.id(), Key::MaterialsOpen as u32), |ui| primary.secondary(ui, localization.text(Key::MaterialsOpen), true, Button::new(localization.text(Key::MaterialsOpen))).1).inner
-                                                        {
-                                                            actions.push(ProjectAction::Materials(
-                                                                root.id(),
-                                                            ));
-                                                        }
-                                                        if ui.push_id((root.id(), Key::ProjectRootRemove as u32), |ui| primary.secondary(ui, localization.text(Key::ProjectRootRemove), true, Button::new(localization.text(Key::ProjectRootRemove))).1).inner
-                                                        {
-                                                            actions.push(
-                                                                ProjectAction::ManageRoot(
-                                                                    root.id(),
-                                                                    true,
-                                                                ),
-                                                            );
+                                                        let row_width = ui.available_width();
+                                                        for (key, action) in [
+                                                            (Key::ProjectRootRelink, ProjectAction::ManageRoot(root.id(), false)),
+                                                            (Key::ProjectRootRetry, ProjectAction::CheckRoot(root.id())),
+                                                            (Key::MaterialsOpen, ProjectAction::Materials(root.id())),
+                                                            (Key::ProjectRootRemove, ProjectAction::ManageRoot(root.id(), true)),
+                                                        ] {
+                                                            let label = localization.text(key);
+                                                            let clicked = ui.push_id((root.id(), key as u32), |ui| {
+                                                                let font = eframe::egui::TextStyle::Button.resolve(ui.style());
+                                                                let label_width = ui.fonts_mut(|fonts| {
+                                                                    fonts.layout_no_wrap(label.to_owned(), font, eframe::egui::Color32::WHITE).size().x
+                                                                });
+                                                                // Измеряем целый пункт перед переносом строки,
+                                                                // а не разрываем надпись в оставшихся пикселях.
+                                                                let mode = if label_width + 2. * ui.spacing().button_padding.x <= row_width {
+                                                                    TextWrapMode::Extend
+                                                                } else {
+                                                                    TextWrapMode::Truncate
+                                                                };
+                                                                let (response, clicked) = primary.secondary(ui, label, true, Button::new(label).wrap_mode(mode));
+                                                                if mode == TextWrapMode::Truncate {
+                                                                    response.on_hover_text(label);
+                                                                }
+                                                                clicked
+                                                            }).inner;
+                                                            if clicked {
+                                                                actions.push(action);
+                                                            }
                                                         }
                                                     });
                                                 },
