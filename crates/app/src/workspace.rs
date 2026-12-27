@@ -1005,12 +1005,16 @@ impl Workspace {
             return false;
         };
         let count = self.open_files.len();
-        let next = if forward {
-            (index + 1) % count
-        } else {
-            (index + count - 1) % count
-        };
-        self.open(self.open_files[next])
+        let next = (1..count).find_map(|step| {
+            let at = if forward {
+                (index + step) % count
+            } else {
+                (index + count - step) % count
+            };
+            let file = self.open_files[at];
+            (!self.background_files.contains(&file)).then_some(file)
+        });
+        next.is_some_and(|file| self.open(file))
     }
 
     pub fn caret(&self, file: FileId) -> (usize, usize) {

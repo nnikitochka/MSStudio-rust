@@ -8,10 +8,13 @@ pub use completion::{
     CompletionTarget,
 };
 mod configuration;
+pub(crate) use configuration::ConfigurationReadData;
 pub use configuration::{
-    ConfigurationChange, ConfigurationDocumentModel, ConfigurationFieldRow, ConfigurationFieldSpec,
-    ConfigurationFile, ConfigurationModel, ConfigurationTarget, ConfigurationValue,
-    ConfigurationValueKind,
+    ConfigurationChange, ConfigurationFieldRow, ConfigurationFieldSpec, ConfigurationFile,
+    ConfigurationGroup, ConfigurationGroupRow, ConfigurationModel, ConfigurationRead,
+    ConfigurationReadResult, ConfigurationSecretInput, ConfigurationSecretModel,
+    ConfigurationTarget, ConfigurationValue, ConfigurationValueKind,
+    MAX_CONFIGURATION_SECRET_BYTES,
 };
 pub mod diagnostic;
 mod diagnostic_reason;
@@ -343,8 +346,11 @@ pub enum Action {
     PrepareDelete(FileId),
     ResolveDelete(DeleteDecision),
     DismissDeleteUncertain,
-    OpenConfiguration(FileId, ServerRootId, u64),
+    SelectConfigurationGroup(ConfigurationGroup),
     SetConfiguration(configuration::ConfigurationChange),
+    ToggleConfigurationSecret(ConfigurationTarget, u8),
+    BeginConfigurationSecretEdit(ConfigurationTarget, u8),
+    CancelConfigurationSecret,
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
@@ -413,6 +419,7 @@ pub struct Presentation {
     notifications: notifications::Notifications,
     session: session::Session,
     settings: settings::SettingsState,
+    configuration: configuration::ConfigurationState,
     visible: [bool; PanelId::ALL.len()],
     restore_panels: Option<([bool; PanelId::ALL.len()], Option<PanelId>)>,
     focus: FocusTarget,
@@ -507,6 +514,7 @@ impl Presentation {
             notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
+            configuration: configuration::ConfigurationState::default(),
             visible: [true, true, false, false, false, false, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
@@ -1475,10 +1483,17 @@ third: value
             Action::PageLargeFile(file, page) => return self.request_large_page(file, page),
             Action::ResolveLargeFile(..) => return Effect::None,
             Action::OpenEconomicFile(id) => return self.open_economic_file(id),
-            Action::OpenConfiguration(file, root, epoch) => {
-                return self.open_configuration(file, root, epoch);
+            Action::SelectConfigurationGroup(group) => {
+                return self.select_configuration_group(group);
             }
             Action::SetConfiguration(change) => return self.change_configuration(change),
+            Action::ToggleConfigurationSecret(target, field) => {
+                return self.toggle_configuration_secret(target, field);
+            }
+            Action::BeginConfigurationSecretEdit(target, field) => {
+                return self.begin_configuration_secret_edit(target, field);
+            }
+            Action::CancelConfigurationSecret => return self.cancel_configuration_secret(),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {

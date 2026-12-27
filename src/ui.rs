@@ -912,6 +912,8 @@ impl Studio {
             self.apply_effect(ui.ctx(), effect);
             let effect = self.presentation.request_active_large_text();
             self.apply_effect(ui.ctx(), effect);
+            let effect = self.presentation.request_configuration();
+            self.apply_effect(ui.ctx(), effect);
         }
         // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
         if self.pending_edit_exit.is_none()
@@ -1009,6 +1011,14 @@ impl Studio {
         }
 
         let model = self.presentation.model();
+        let secret_owner = model.configuration.as_ref().and_then(|panel| {
+            panel.fields.iter().find_map(|field| {
+                field.secret.as_ref()?.draft.as_ref()?;
+                Some((field.target?, field.index))
+            })
+        });
+        configuration::cleanup_configuration_secret(ui.ctx(), secret_owner);
+
         let layout = WorkbenchLayout::new(ui.max_rect(), &model);
         self.release_editor_widgets(ui.ctx(), &model);
         project::release_tree_width(ui.ctx(), model.editor.epoch);
@@ -1184,7 +1194,15 @@ impl Studio {
             return;
         }
         let mut log_queries = Vec::new();
-        let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut log_queries);
+        let mut configuration_secrets = Vec::new();
+        let update = self.draw_workbench(
+            ui,
+            &layout,
+            &model,
+            &mut actions,
+            &mut log_queries,
+            &mut configuration_secrets,
+        );
         let has_other_tabs = model.editor.tabs.len() > 1;
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
@@ -1316,6 +1334,12 @@ impl Studio {
             }
         }
         self.apply_actions(ui.ctx(), actions);
+        if !project::drag::captured(ui.ctx()) {
+            for edit in configuration_secrets {
+                let effect = self.presentation.dispatch_configuration_secret(edit);
+                self.apply_effect(ui.ctx(), effect);
+            }
+        }
         self.draw_completion(ui.ctx());
     }
 
@@ -1379,7 +1403,15 @@ impl Studio {
     fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {
         ui.scope_builder(UiBuilder::new().disabled(), |ui| {
             ui.set_opacity(1.);
-            let _ = self.draw_workbench(ui, layout, model, &mut Vec::new(), &mut Vec::new());
+            configuration::cleanup_configuration_secret(ui.ctx(), None);
+            let _ = self.draw_workbench(
+                ui,
+                layout,
+                model,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
         });
     }
 
@@ -1390,6 +1422,7 @@ impl Studio {
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
         log_queries: &mut Vec<crate::presentation::LogQueryEdit>,
+        configuration_secrets: &mut Vec<crate::presentation::ConfigurationSecretInput>,
     ) -> Option<editor::DocumentUpdate> {
         #[cfg(test)]
         {
@@ -1430,7 +1463,7 @@ impl Studio {
             project::drag::cancel(ui.ctx());
         }
         if let (Some(rect), Some(panel)) = (layout.configuration, &model.configuration) {
-            self.configuration_panel(ui, rect, panel, actions);
+            self.configuration_panel(ui, rect, panel, actions, configuration_secrets);
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, log_queries);

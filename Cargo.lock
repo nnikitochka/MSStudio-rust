@@ -2031,6 +2031,7 @@ dependencies = [
  "msstudio-projects",
  "msstudio-terminal",
  "serde_json",
+ "sha2",
  "unicode-general-category",
  "unicode-segmentation",
  "zip",

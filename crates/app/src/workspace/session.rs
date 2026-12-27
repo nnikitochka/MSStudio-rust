@@ -795,6 +795,7 @@ impl Workspace {
             .open_files
             .iter()
             .rev()
+            .filter(|id| !self.background_files.contains(id))
             .take(super::MAX_RECENT_FILES)
             .copied()
             .collect();

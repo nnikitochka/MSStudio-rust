@@ -486,9 +486,6 @@ impl Workspace {
             let new = indexed.or_else(|| self.register_recovery_file(&source));
             match new {
                 Some(id) if self.open_files.contains(&id) || self.defer_tab(id, false) => {
-                    if old_background.contains(&old) {
-                        self.background_files.insert(id);
-                    }
                     remapped.insert(old, id);
                 }
                 Some(id) => {
@@ -499,6 +496,17 @@ impl Workspace {
                     }
                 }
                 None => complete = false,
+            }
+        }
+        for &new in remapped.values() {
+            if remapped
+                .iter()
+                .filter(|(_, mapped)| **mapped == new)
+                .all(|(old, _)| old_background.contains(old))
+            {
+                self.background_files.insert(new);
+            } else {
+                self.background_files.remove(&new);
             }
         }
         let mut order = Vec::new();

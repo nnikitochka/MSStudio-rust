@@ -149,6 +149,7 @@ pub enum ProjectOperation {
         root: ServerRootId,
         change: RootChange,
     },
+    ReadConfiguration(Box<super::ConfigurationRead>),
     ReadFile {
         binding: RootBinding,
         project: ProjectId,
@@ -260,6 +261,7 @@ pub enum ProjectCompletion {
         root: ServerRootId,
         result: Result<(), ProjectError>,
     },
+    ConfigurationRead(super::ConfigurationReadResult),
     ReadFile {
         project: ProjectId,
         id: FileId,
@@ -465,6 +467,7 @@ impl Projects {
             ProjectOperation::MaintainRoot { .. } | ProjectOperation::ProbeRoot { .. } => {
                 Key::ProjectRootChecking
             }
+            ProjectOperation::ReadConfiguration(_) => Key::ConfigurationUpdating,
             ProjectOperation::ReadFile { .. }
             | ProjectOperation::LoadImage { .. }
             | ProjectOperation::ReadFullFile { .. } => Key::ProjectReadingFile,
@@ -1169,6 +1172,14 @@ impl Presentation {
         }
 
         let completion = match completion {
+            ProjectCompletion::ConfigurationRead(result) => {
+                return self.complete_configuration_read(result);
+            }
+            ProjectCompletion::Failed
+                if busy == Key::ConfigurationUpdating && self.configuration_worker_failed() =>
+            {
+                return Effect::Changed;
+            }
             ProjectCompletion::NamePrepared { task, result } => {
                 return self.complete_name_prepare(*task, result);
             }
@@ -1283,6 +1294,7 @@ impl Presentation {
         let session = &mut self.projects;
         let pending_caret = self.pending_caret.take();
         match completion {
+            ProjectCompletion::ConfigurationRead(_) => unreachable!("configuration handled above"),
             ProjectCompletion::NamePrepared { .. } | ProjectCompletion::Named(_) => {
                 unreachable!("name completion handled above")
             }

@@ -12,6 +12,7 @@ msstudio-languages.workspace = true
 msstudio-extensions.workspace = true
 msstudio-projects.workspace = true
 msstudio-codecs.workspace = true
+sha2.workspace = true
 unicode-segmentation.workspace = true
 unicode-general-category.workspace = true
 

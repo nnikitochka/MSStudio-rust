@@ -720,6 +720,42 @@ impl<'a> SecretLiteral<'a> {
     }
 }
 
+/// Компактный снимок чтения ещё не открытого документа. Ни исходные
+/// байты, ни значение секрета не сохраняются в проекции.
+pub(crate) struct ConfigurationProjection {
+    pub snapshot: ConfigurationSnapshot,
+    pub digest: [u8; 32],
+    pub editable: bool,
+}
+
+pub(crate) fn configuration_field_supported(
+    document: &crate::workspace::PreviewText,
+    encoding: Option<crate::workspace::TextEncoding>,
+    snapshot: &ConfigurationSnapshot,
+    field: &ConfigurationField,
+) -> bool {
+    use crate::workspace::TextEncoding;
+    if snapshot.file != ConfigurationFile::ServerProperties
+        || !matches!(
+            encoding,
+            Some(TextEncoding::Lf { bom: true } | TextEncoding::Crlf { bom: true })
+        )
+    {
+        return true;
+    }
+    let first = document.line_range(0);
+    // BOM может быть частью первой строки Java Properties; не считаем
+    // первую лексему доказанной и не пропускаем скрытое продолжение.
+    let odd_slash = document.text[first.clone()]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count()
+        % 2
+        == 1;
+    !odd_slash && field.range.start > first.end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

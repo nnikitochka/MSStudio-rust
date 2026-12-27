@@ -442,6 +442,44 @@ pub(super) struct Documents {
 }
 
 impl LoadedDocument {
+    pub(crate) fn configuration_projection(
+        &self,
+    ) -> Option<crate::configuration::ConfigurationProjection> {
+        use sha2::{Digest, Sha256};
+        let raw = self.state.raw.as_deref()?;
+        let mut snapshot = self.preview.configuration()?.clone();
+        if raw.len() > crate::configuration::MAX_CONFIG_BYTES
+            || self.state.base.len() > crate::configuration::MAX_CONFIG_BYTES
+        {
+            return None;
+        }
+        let fields = snapshot
+            .fields
+            .iter()
+            .filter(|field| {
+                crate::configuration::configuration_field_supported(
+                    &self.preview,
+                    Some(self.state.encoding),
+                    &snapshot,
+                    field,
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        snapshot.fields = fields.into();
+        let mut hash = Sha256::new();
+        hash.update(self.state.base.len().to_le_bytes());
+        hash.update(self.state.base.as_bytes());
+        hash.update(raw.as_bytes());
+        Some(crate::configuration::ConfigurationProjection {
+            snapshot,
+            digest: hash.finalize().into(),
+            editable: self.state.failure.is_none()
+                && self.state.write_limit().is_some()
+                && !self.preview.pathological_editor_size(),
+        })
+    }
+
     pub(crate) fn prepare_buffer(&mut self) {
         if self.state.editor_buffer.is_none()
             && !self.preview.pathological_editor_size()
