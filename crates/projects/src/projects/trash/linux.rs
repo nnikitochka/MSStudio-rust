@@ -18,8 +18,10 @@ use rustix::{
 
 use super::{DeleteFailure, Project, ProjectError, TrashRepository};
 use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root, valid_relative_path};
+use crate::projects::EntryKind;
 use crate::projects::file_entry::platform::{
-    FileStamp, Identity, Revision, Source, SourceStamp, fd_stat, identity, named_stat, revision,
+    FileStamp, Identity, Revision, Source, SourceStamp, check_directory_mounts, fd_stat, identity,
+    named_stat, revision,
 };
 
 const PRIVATE_DIR: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
@@ -245,13 +247,28 @@ impl TrashDirs {
     }
 }
 
+#[cfg(test)]
 pub(super) fn prepare(
     repo: &TrashRepository,
     root: &Path,
     relative: &Path,
     project: &Project,
 ) -> Result<FileStamp, ProjectError> {
-    let source = Source::open(root, relative)?;
+    prepare_kind(repo, root, relative, project, EntryKind::File)
+}
+
+pub(super) fn prepare_kind(
+    repo: &TrashRepository,
+    root: &Path,
+    relative: &Path,
+    project: &Project,
+    kind: EntryKind,
+) -> Result<FileStamp, ProjectError> {
+    let source = Source::open_entry(root, relative, kind)?;
+    if kind == EntryKind::Directory {
+        check_directory_mounts(&source.path, source.stamp.file.identity)
+            .map_err(|_| ProjectError::DeleteTrashUnavailable)?;
+    }
     // Проверка без создания корзины и метаданных до согласия пользователя.
     locate(repo, &source, project)?.open(false)?;
     Ok(FileStamp {
@@ -435,6 +452,7 @@ fn reserve<'a>(
     Err(ProjectError::DeleteTrashUnavailable)
 }
 
+#[cfg(test)]
 pub(super) fn move_file(
     repo: &TrashRepository,
     root: &Path,
@@ -442,16 +460,29 @@ pub(super) fn move_file(
     expected: &FileStamp,
     project: &Project,
 ) -> Result<Option<TrashReceipt>, DeleteFailure> {
-    move_checked(
+    move_kind(repo, root, relative, expected, project, EntryKind::File)
+}
+
+pub(super) fn move_kind(
+    repo: &TrashRepository,
+    root: &Path,
+    relative: &Path,
+    expected: &FileStamp,
+    project: &Project,
+    kind: EntryKind,
+) -> Result<Option<TrashReceipt>, DeleteFailure> {
+    move_checked_kind(
         repo,
         root,
         relative,
         expected,
         project,
+        kind,
         |from, name, to, dest| fs::renameat_with(from, name, to, dest, RenameFlags::NOREPLACE),
     )
 }
 
+#[cfg(test)]
 fn move_checked(
     repo: &TrashRepository,
     root: &Path,
@@ -460,17 +491,34 @@ fn move_checked(
     project: &Project,
     rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd, &OsStr) -> rustix::io::Result<()>,
 ) -> Result<Option<TrashReceipt>, DeleteFailure> {
-    let source = Source::open(root, relative).map_err(|error| {
+    move_checked_kind(
+        repo,
+        root,
+        relative,
+        expected,
+        project,
+        EntryKind::File,
+        rename,
+    )
+}
+
+fn move_checked_kind(
+    repo: &TrashRepository,
+    root: &Path,
+    relative: &Path,
+    expected: &FileStamp,
+    project: &Project,
+    kind: EntryKind,
+    rename: impl FnOnce(&OwnedFd, &OsStr, &OwnedFd, &OsStr) -> rustix::io::Result<()>,
+) -> Result<Option<TrashReceipt>, DeleteFailure> {
+    let source = Source::open_entry(root, relative, kind).map_err(|error| {
         if error == ProjectError::DeleteInvalidFile {
             ProjectError::DeleteChanged
         } else {
             error
         }
     })?;
-    if source.stamp != expected.stamp
-        || identity(&expected.parent_guard).ok() != Some(expected.stamp.parent)
-        || fd_stat(&expected.file_guard).ok().map(|s| Revision::of(&s)) != Some(expected.stamp.file)
-    {
+    if source.stamp != expected.stamp || !expected.current() {
         return Err(ProjectError::DeleteChanged.into());
     }
     let location = locate(repo, &source, project)?;
@@ -485,6 +533,10 @@ fn move_checked(
     // Все последующие пути адресованы проверенными файловыми дескрипторами.
     // NOREPLACE не уничтожает ни одну уже существующую запись. Согласие не
     // включает новый inode, даже если его подставили в последнюю наносекунду.
+    if kind == EntryKind::Directory {
+        check_directory_mounts(&source.path, source.stamp.file.identity)
+            .map_err(|_| ProjectError::DeleteTrashUnavailable)?;
+    }
     reservation.keep = true;
     let destination = dirs.path.join("files").join(&name);
     if let Err(error) = rename(&source.parent, source.name, &dirs.files, &name) {
@@ -504,10 +556,19 @@ fn move_checked(
         });
     }
     let moved = revision(&dirs.files, &name).ok();
+    if kind == EntryKind::Directory
+        && check_directory_mounts(&destination, expected.stamp.file.identity).is_err()
+    {
+        return Err(DeleteFailure::Uncertain {
+            trash_path: destination,
+        });
+    }
     let verified = moved.is_some_and(|moved| {
         expected.stamp.file.matches_after_move(moved)
             && fd_stat(&source.file).is_ok_and(|s| Revision::of(&s) == moved)
     }) && source.parent_current()
+        && named_stat(&source.parent, source.name)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         && dirs.current(&location)
         && reservation.current();
     if !verified {
@@ -561,6 +622,7 @@ fn move_checked(
     let info_bytes = reservation.content.clone();
     drop(reservation); // keep=true; never clear info while the file remains in Trash
     Ok(Some(TrashReceipt {
+        kind,
         location,
         dirs,
         name,
@@ -581,6 +643,7 @@ fn move_checked(
 /// Дескриптор не используется для воскрешения записи, которую убрали извне.
 #[derive(Debug)]
 pub(in crate::projects) struct TrashReceipt {
+    pub(in crate::projects) kind: EntryKind,
     location: Location,
     dirs: TrashDirs,
     name: OsString,
@@ -597,7 +660,8 @@ pub(in crate::projects) struct TrashReceipt {
 }
 impl PartialEq for TrashReceipt {
     fn eq(&self, other: &Self) -> bool {
-        self.trash_path == other.trash_path
+        self.kind == other.kind
+            && self.trash_path == other.trash_path
             && self.original_path == other.original_path
             && self.before == other.before
             && self.file_revision == other.file_revision
@@ -652,6 +716,10 @@ impl TrashReceipt {
         {
             return Err(ProjectError::UndoChanged);
         }
+        if self.kind == EntryKind::Directory {
+            check_directory_mounts(&self.trash_path, self.file_revision.identity)
+                .map_err(|_| ProjectError::UndoChanged)?;
+        }
         let name = relative.file_name().ok_or(ProjectError::UndoChanged)?;
         match named_stat(&self.original_guard, name) {
             Ok(_) => Err(ProjectError::UndoDestinationExists),
@@ -690,6 +758,11 @@ impl TrashReceipt {
             return Err(uncertain());
         }
         let restored = revision(&self.original_guard, name).map_err(|_| uncertain())?;
+        if self.kind == EntryKind::Directory
+            && check_directory_mounts(&self.original_path, restored.identity).is_err()
+        {
+            return Err(uncertain());
+        }
         let verified = self.file_revision.matches_after_move(restored)
             && fd_stat(&self.file_guard).is_ok_and(|s| Revision::of(&s) == restored)
             && self.parent_current()

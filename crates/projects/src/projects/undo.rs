@@ -1,11 +1,11 @@
 //! Подтверждённая история файловых операций. Receipt не выполняет действие
 //! при Drop: он только удерживает ограниченный набор inode/родителей.
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use super::{
-    DeleteFailure, DeleteRequest, FileDeletion, FileMovement, MoveFailure, MoveRequest, MovedFile,
-    Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
-    RootBinding, TrashRepository,
+    DeleteFailure, DeleteRequest, EntryKind, FileDeletion, FileMovement, MoveFailure, MoveRequest,
+    MovedFile, PrefixChange, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
+    RecoveryRepository, RootBinding, TrashRepository,
 };
 #[cfg(any(target_os = "linux", windows))]
 use super::{
@@ -25,12 +25,13 @@ pub enum UndoKind {
 
 #[derive(Debug)]
 pub struct UndoReceipt {
-    expected: Project,
+    expected: Arc<Project>,
     binding: RootBinding,
     // Copy/Move: нынешнее имя; Delete: отсутствующее первоначальное имя.
     file: ProjectFileId,
     original: Option<ProjectFileId>,
     kind: UndoKind,
+    entry_kind: EntryKind,
     affected: Vec<ProjectFileId>,
     #[cfg(any(target_os = "linux", windows))]
     proof: Proof,
@@ -69,6 +70,13 @@ impl UndoReceipt {
     pub fn kind(&self) -> UndoKind {
         self.kind
     }
+    pub fn entry_kind(&self) -> EntryKind {
+        self.entry_kind
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn share_expected(&mut self, expected: Arc<Project>) {
+        self.expected = expected;
+    }
     pub fn diagnostic_paths(&self) -> Vec<PathBuf> {
         let Some(root) = self
             .expected
@@ -98,11 +106,12 @@ impl UndoReceipt {
         affected: Vec<ProjectFileId>,
     ) -> Self {
         Self {
-            expected,
+            expected: Arc::new(expected),
             binding,
             file,
             original: None,
             kind: UndoKind::Copy,
+            entry_kind: EntryKind::File,
             affected,
             proof: Proof::Copy(stamp),
         }
@@ -122,16 +131,18 @@ impl UndoReceipt {
     #[cfg(any(target_os = "linux", windows))]
     pub(super) fn moved(
         request: MoveRequest,
+        entry_kind: EntryKind,
         before: SourceStamp,
         reverse: MoveStamp,
         affected: Vec<ProjectFileId>,
     ) -> Self {
         Self {
-            expected: request.expected,
+            expected: Arc::new(request.expected),
             binding: request.binding,
             file: request.destination,
             original: Some(request.source),
             kind: UndoKind::Move,
+            entry_kind,
             affected,
             proof: Proof::Move { before, reverse },
         }
@@ -143,11 +154,12 @@ impl UndoReceipt {
         affected: Vec<ProjectFileId>,
     ) -> Self {
         Self {
-            expected: request.expected,
+            expected: Arc::new(request.expected),
             binding: request.binding,
             file: request.source,
             original: None,
             kind: UndoKind::Delete,
+            entry_kind: trash.kind,
             affected,
             proof: Proof::Delete(Box::new(trash)),
         }
@@ -208,6 +220,11 @@ pub enum UndoChange {
     Moved {
         destination: ProjectFileId,
         aliases: MovedFile,
+    },
+    MovedDirectory {
+        destination: ProjectFileId,
+        aliases: MovedFile,
+        prefixes: Vec<PrefixChange>,
     },
     Restored {
         file: ProjectFileId,
@@ -275,50 +292,10 @@ impl<'a> FileUndo<'a> {
     ) -> Result<UndoOutcome, UndoFailure> {
         #[cfg(any(target_os = "linux", windows))]
         {
-            match &receipt.proof {
-                Proof::Copy(stamp) => {
-                    let service = FileDeletion::new(self.projects, self.recovery, self.trash);
-                    let delete = DeleteRequest {
-                        expected: receipt.expected.clone(),
-                        binding: receipt.binding.clone(),
-                        source: receipt.file.clone(),
-                        protected: request.protected.clone(),
-                        alias_candidates: request.alias_candidates.clone(),
-                    };
-                    let (aliases, _) = service.commit_stamped(&delete, stamp)?;
-                    Ok(UndoOutcome {
-                        change: UndoChange::Removed(aliases),
-                        rebase: None,
-                    })
-                }
-                Proof::Move { before, reverse } => {
-                    let destination = receipt.original.clone().ok_or(ProjectError::UndoChanged)?;
-                    let movement = MoveRequest {
-                        expected: receipt.expected.clone(),
-                        binding: receipt.binding.clone(),
-                        source: receipt.file.clone(),
-                        destination: destination.clone(),
-                        protected: request.protected.clone(),
-                        alias_candidates: request.alias_candidates.clone(),
-                    };
-                    let service = FileMovement::new(self.projects, self.recovery);
-                    let (aliases, after) = service.commit_stamped(&movement, reverse)?;
-                    Ok(UndoOutcome {
-                        change: UndoChange::Moved {
-                            destination: destination.clone(),
-                            aliases,
-                        },
-                        rebase: Some(UndoRebase {
-                            project: receipt.project(),
-                            binding: receipt.binding.clone(),
-                            file: destination,
-                            before: *before,
-                            after: after.source.stamp,
-                        }),
-                    })
-                }
-                Proof::Delete(trash) => self.restore(receipt, request, trash),
-            }
+            self.projects
+                .with_catalog_project_exclusive(&receipt.project(), |project, all| {
+                    self.apply_locked(project, all, receipt, request)
+                })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -334,83 +311,126 @@ impl<'a> FileUndo<'a> {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn restore(
-        &self,
+    fn delete_request(receipt: &UndoReceipt, request: &UndoRequest) -> DeleteRequest {
+        DeleteRequest {
+            expected: receipt.expected().clone(),
+            binding: receipt.binding.clone(),
+            source: receipt.file.clone(),
+            protected: request.protected.clone(),
+            alias_candidates: request.alias_candidates.clone(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn move_request(
         receipt: &UndoReceipt,
         request: &UndoRequest,
-        trash: &TrashReceipt,
+    ) -> Result<MoveRequest, ProjectError> {
+        Ok(MoveRequest {
+            expected: receipt.expected().clone(),
+            binding: receipt.binding.clone(),
+            source: receipt.file.clone(),
+            destination: receipt.original.clone().ok_or(ProjectError::UndoChanged)?,
+            protected: request.protected.clone(),
+            alias_candidates: request.alias_candidates.clone(),
+        })
+    }
+
+    /// Check every reverse mutation before committing the first one in a group.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn preflight_locked(
+        &self,
+        project: &Project,
+        all: &[Project],
+        receipt: &UndoReceipt,
+        request: &UndoRequest,
+    ) -> Result<(), UndoFailure> {
+        match &receipt.proof {
+            Proof::Copy(stamp) => {
+                let prepared = FileDeletion::new(self.projects, self.recovery, self.trash)
+                    .prepare_locked(
+                        project,
+                        all,
+                        Self::delete_request(receipt, request),
+                        EntryKind::File,
+                    )?;
+                if &prepared.into_stamp() != stamp {
+                    return Err(ProjectError::UndoChanged.into());
+                }
+            }
+            Proof::Move { reverse, .. } => {
+                let prepared = FileMovement::new(self.projects, self.recovery).prepare_locked(
+                    project,
+                    all,
+                    Self::move_request(receipt, request)?,
+                    receipt.entry_kind,
+                )?;
+                if &prepared.into_stamp() != reverse {
+                    return Err(ProjectError::UndoChanged.into());
+                }
+            }
+            Proof::Delete(trash) => {
+                self.restore_preflight(project, all, receipt, request, trash)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn apply_locked(
+        &self,
+        project: &Project,
+        all: &[Project],
+        receipt: &UndoReceipt,
+        request: &UndoRequest,
     ) -> Result<UndoOutcome, UndoFailure> {
-        self.projects
-            .with_project_exclusive(&receipt.project(), |project| {
-                project.check_catalog_snapshot(&receipt.expected)?;
-                project.check_binding(&receipt.binding)?;
-                project
-                    .check_root(&receipt.binding.id())
-                    .map_err(|error| match error {
-                        ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
-                        _ => error,
-                    })?;
-                if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
-                    return Err(ProjectError::DeleteAliasLimit.into());
-                }
-                let root = project.edit_root(&receipt.file)?;
-                trash.validate_restore(root, receipt.file.relative_path())?;
-                let original = root.join(receipt.file.relative_path());
-                let parent = trash.before.parent.physical();
-                let inode = trash.before.file.identity.physical();
-                let protects = |candidate_root: &std::path::Path,
-                                candidate: &ProjectFileId|
-                 -> Result<bool, ProjectError> {
-                    if candidate_root.join(candidate.relative_path()) == original {
-                        return Ok(true);
+        match &receipt.proof {
+            Proof::Copy(stamp) => {
+                let service = FileDeletion::new(self.projects, self.recovery, self.trash);
+                let (aliases, _) = service.commit_locked(
+                    project,
+                    all,
+                    &Self::delete_request(receipt, request),
+                    stamp,
+                    EntryKind::File,
+                )?;
+                Ok(UndoOutcome {
+                    change: UndoChange::Removed(aliases),
+                    rebase: None,
+                })
+            }
+            Proof::Move { before, reverse } => {
+                let movement = Self::move_request(receipt, request)?;
+                let destination = movement.destination.clone();
+                let service = FileMovement::new(self.projects, self.recovery);
+                let (aliases, after, prefixes) =
+                    service.commit_locked(project, all, &movement, reverse)?;
+                let change = if receipt.entry_kind == EntryKind::Directory {
+                    UndoChange::MovedDirectory {
+                        destination: destination.clone(),
+                        aliases,
+                        prefixes,
                     }
-                    let (actual_parent, actual_file) =
-                        physical_slot(candidate_root, candidate.relative_path())
-                            .map_err(|_| ProjectError::UndoDraftUnverifiable)?;
-                    Ok(actual_file == Some(inode)
-                        || (actual_parent == parent
-                            && candidate
-                                .relative_path()
-                                .file_name()
-                                .zip(receipt.file.relative_path().file_name())
-                                .is_some_and(|(a, b)| super::file_entry::same_name(a, b))))
+                } else {
+                    UndoChange::Moved {
+                        destination: destination.clone(),
+                        aliases,
+                    }
                 };
-                let drafts = self.recovery.draft_locations(project)?;
-                for draft in &drafts {
-                    if (draft.project == project.id() && draft.file == receipt.file)
-                        || protects(&draft.root, &draft.file)?
-                    {
-                        return Err(ProjectError::UndoHasDraft.into());
-                    }
-                }
-                for file in &request.protected {
-                    if protects(
-                        project
-                            .edit_root(file)
-                            .map_err(|_| ProjectError::UndoDraftUnverifiable)?,
-                        file,
-                    )? {
-                        return Err(ProjectError::UndoHasDraft.into());
-                    }
-                }
-                let mut aliases = project.file_aliases(&receipt.file)?;
-                for candidate in &request.alias_candidates {
-                    if candidate
-                        .relative_path()
-                        .file_name()
-                        .zip(receipt.file.relative_path().file_name())
-                        .is_some_and(|(a, b)| super::file_entry::same_name(a, b))
-                        && !aliases.contains(candidate)
-                        && project
-                            .edit_root(candidate)
-                            .and_then(|r| physical_slot(r, candidate.relative_path()))
-                            .is_ok_and(|(actual_parent, file)| {
-                                actual_parent == parent && file.is_none()
-                            })
-                    {
-                        aliases.push(candidate.clone());
-                    }
-                }
+                Ok(UndoOutcome {
+                    change,
+                    rebase: Some(UndoRebase {
+                        project: receipt.project(),
+                        binding: receipt.binding.clone(),
+                        file: destination,
+                        before: *before,
+                        after: after.source.stamp,
+                    }),
+                })
+            }
+            Proof::Delete(trash) => {
+                let aliases = self.restore_preflight(project, all, receipt, request, trash)?;
+                let root = project.edit_root(&receipt.file)?;
                 let after = trash.restore(root, receipt.file.relative_path())?;
                 Ok(UndoOutcome {
                     change: UndoChange::Restored {
@@ -425,7 +445,145 @@ impl<'a> FileUndo<'a> {
                         after,
                     }),
                 })
-            })
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn restore_preflight(
+        &self,
+        project: &Project,
+        all: &[Project],
+        receipt: &UndoReceipt,
+        request: &UndoRequest,
+        trash: &TrashReceipt,
+    ) -> Result<Vec<ProjectFileId>, UndoFailure> {
+        project.check_catalog_snapshot(receipt.expected())?;
+        project.check_binding(&receipt.binding)?;
+        project
+            .check_root(&receipt.binding.id())
+            .map_err(|error| match error {
+                ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                _ => error,
+            })?;
+        if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
+            return Err(ProjectError::DeleteAliasLimit.into());
+        }
+        let root = project.edit_root(&receipt.file)?;
+        trash.validate_restore(root, receipt.file.relative_path())?;
+        let original = root.join(receipt.file.relative_path());
+        let parent = trash.before.parent.physical();
+        let inode = trash.before.file.identity.physical();
+        let directory = (receipt.entry_kind == EntryKind::Directory).then(|| {
+            super::naming::platform::NameGuard::directory(
+                &original, &original, parent, parent, inode,
+            )
+        });
+        if let Some(guard) = &directory {
+            guard.protect_roots(all)?;
+            guard.protect_storages(
+                [self.projects.storage_path(), self.recovery.storage_path()],
+                original.parent().ok_or(ProjectError::UndoChanged)?,
+            )?;
+        }
+        let protects = |candidate_root: &std::path::Path,
+                        candidate: &ProjectFileId|
+         -> Result<bool, ProjectError> {
+            if candidate_root.join(candidate.relative_path()) == original {
+                return Ok(true);
+            }
+            if let Some(guard) = &directory {
+                return guard
+                    .affects(&candidate_root.join(candidate.relative_path()), false)
+                    .map_err(|_| ProjectError::UndoDraftUnverifiable);
+            }
+            let (actual_parent, actual_file) =
+                physical_slot(candidate_root, candidate.relative_path())
+                    .map_err(|_| ProjectError::UndoDraftUnverifiable)?;
+            Ok(actual_file == Some(inode)
+                || (actual_parent == parent
+                    && candidate
+                        .relative_path()
+                        .file_name()
+                        .zip(receipt.file.relative_path().file_name())
+                        .is_some_and(|(a, b)| super::file_entry::same_name(a, b))))
+        };
+        for draft in self.recovery.draft_locations(project)? {
+            if (draft.project == project.id() && draft.file == receipt.file)
+                || protects(&draft.root, &draft.file)?
+            {
+                return Err(ProjectError::UndoHasDraft.into());
+            }
+        }
+        for file in &request.protected {
+            if protects(
+                project
+                    .edit_root(file)
+                    .map_err(|_| ProjectError::UndoDraftUnverifiable)?,
+                file,
+            )? {
+                return Err(ProjectError::UndoHasDraft.into());
+            }
+        }
+        let mut aliases = project.file_aliases(&receipt.file)?;
+        for candidate in &request.alias_candidates {
+            if !candidate
+                .relative_path()
+                .file_name()
+                .zip(receipt.file.relative_path().file_name())
+                .is_some_and(|(a, b)| super::file_entry::same_name(a, b))
+                || aliases.contains(candidate)
+            {
+                continue;
+            }
+            if receipt.entry_kind == EntryKind::Directory {
+                let root = project.edit_root(candidate)?;
+                let relative_parent = candidate
+                    .relative_path()
+                    .parent()
+                    .ok_or(ProjectError::UndoChanged)?;
+                let actual = match super::file_entry::platform::directory_identity(
+                    &root.join(relative_parent),
+                ) {
+                    Ok(id) => id.physical(),
+                    Err(ProjectError::Io(std::io::ErrorKind::NotFound)) => continue,
+                    Err(_) => return Err(ProjectError::UndoDraftUnverifiable.into()),
+                };
+                if actual != parent {
+                    continue;
+                }
+                let alias = ProjectFileId::new(
+                    candidate.root_id(),
+                    relative_parent.join(
+                        receipt
+                            .file
+                            .relative_path()
+                            .file_name()
+                            .ok_or(ProjectError::UndoChanged)?,
+                    ),
+                );
+                if super::file_entry::platform::physical_slot_kind(
+                    root,
+                    alias.relative_path(),
+                    EntryKind::Directory,
+                )
+                .ok()
+                    != Some((actual, None))
+                {
+                    return Err(ProjectError::UndoDestinationExists.into());
+                }
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            } else if project
+                .edit_root(candidate)
+                .and_then(|r| physical_slot(r, candidate.relative_path()))
+                .is_ok_and(|(actual_parent, file)| actual_parent == parent && file.is_none())
+            {
+                aliases.push(candidate.clone());
+            }
+        }
+        Ok(aliases)
     }
 }
 

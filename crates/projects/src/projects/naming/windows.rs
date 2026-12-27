@@ -83,7 +83,8 @@ impl NameProof {
 pub(in crate::projects) struct NameGuard {
     source: Option<PathBuf>,
     destination: PathBuf,
-    parent: PhysicalFile,
+    source_parent: PhysicalFile,
+    destination_parent: PhysicalFile,
     source_directory: Option<PhysicalFile>,
 }
 impl NameGuard {
@@ -98,7 +99,8 @@ impl NameGuard {
                 .source()
                 .map(|source| root.join(source.relative_path())),
             destination: root.join(destination),
-            parent: proof.parent.physical(),
+            source_parent: proof.parent.physical(),
+            destination_parent: proof.parent.physical(),
             source_directory: (intent.kind() == EntryKind::Directory)
                 .then(|| proof.source.as_ref().map(|stamp| stamp.physical().file))
                 .flatten(),
@@ -109,20 +111,42 @@ impl NameGuard {
         Self {
             source: Some(source.into()),
             destination: destination.into(),
-            parent,
+            source_parent: parent,
+            destination_parent: parent,
             source_directory: None,
         }
     }
 
-    fn name_matches(&self, name: &OsStr) -> bool {
-        self.source
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .is_some_and(|n| same_name(n, name))
-            || self
-                .destination
-                .file_name()
-                .is_some_and(|n| same_name(n, name))
+    /// Two separately pinned namespace slots and the directory object.
+    /// The same guard protects a move, delete (same slot twice), or restore.
+    pub(in crate::projects) fn directory(
+        source: &Path,
+        destination: &Path,
+        source_parent: PhysicalFile,
+        destination_parent: PhysicalFile,
+        directory: PhysicalFile,
+    ) -> Self {
+        Self {
+            source: Some(source.into()),
+            destination: destination.into(),
+            source_parent,
+            destination_parent,
+            source_directory: Some(directory),
+        }
+    }
+
+    fn slot_matches(&self, current: PhysicalFile, name: &OsStr) -> bool {
+        (current == self.source_parent
+            && self
+                .source
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .is_some_and(|n| same_name(n, name)))
+            || (current == self.destination_parent
+                && self
+                    .destination
+                    .file_name()
+                    .is_some_and(|n| same_name(n, name)))
     }
 
     /// Проверяем только известные имена из каталога/журнала/вкладок.
@@ -158,9 +182,7 @@ impl NameGuard {
             let current = identity(directory.handle())
                 .map_err(|_| ProjectError::NameUnverifiable)?
                 .physical();
-            if self.source_directory == Some(current)
-                || (current == self.parent && self.name_matches(name))
-            {
+            if self.source_directory == Some(current) || self.slot_matches(current, name) {
                 return Ok(true);
             }
             if components.peek().is_none() && !last_directory {
@@ -267,7 +289,7 @@ impl NameGuard {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(ProjectError::NameUnverifiable),
             };
-            if identity(parent.handle())?.physical() != self.parent {
+            if identity(parent.handle())?.physical() != self.source_parent {
                 continue;
             }
             // Не подменяем независимый mount над одноимённой записью.

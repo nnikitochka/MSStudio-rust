@@ -14,7 +14,7 @@ mod platform;
 #[path = "file_copy/windows.rs"]
 mod platform;
 #[cfg(any(target_os = "linux", windows))]
-use super::file_entry::FileStamp;
+use super::file_entry::{FileStamp, platform::FolderStamp};
 #[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug, PartialEq, Eq)]
 struct FileStamp;
@@ -37,6 +37,10 @@ impl PreparedCopy {
     }
     pub fn project(&self) -> ProjectId {
         self.request.expected.id()
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn into_stamp(self) -> FileStamp {
+        self.stamp
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,7 +71,7 @@ impl<'a> FileCopy<'a> {
         {
             self.projects
                 .with_project(&request.expected.id(), |project| {
-                    platform::prepare(self.recovery, project, request)
+                    self.prepare_locked(project, request)
                 })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -92,15 +96,7 @@ impl<'a> FileCopy<'a> {
         {
             self.projects
                 .with_project_exclusive(&source.project(), |project| {
-                    let (copied, stamp) = platform::paste(self.recovery, project, source, request)?;
-                    let receipt = super::UndoReceipt::copied(
-                        request.expected.clone(),
-                        request.binding.clone(),
-                        copied.destination.clone(),
-                        stamp,
-                        copied.aliases.clone(),
-                    );
-                    Ok((copied, receipt))
+                    self.paste_locked(project, &source.request, &source.stamp, request, None)
                 })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -108,6 +104,53 @@ impl<'a> FileCopy<'a> {
             let _ = (source, request);
             Err(ProjectError::CopyUnavailable)
         }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn prepare_locked(
+        &self,
+        project: &Project,
+        request: CopyRequest,
+    ) -> Result<PreparedCopy, ProjectError> {
+        platform::prepare(self.recovery, project, request)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn preflight_locked(
+        &self,
+        project: &Project,
+        source: &CopyRequest,
+        stamp: &FileStamp,
+        request: &PasteRequest,
+        target: Option<&FolderStamp>,
+    ) -> Result<FolderStamp, ProjectError> {
+        platform::preflight(self.recovery, project, source, stamp, request, target)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn paste_locked(
+        &self,
+        project: &Project,
+        source: &CopyRequest,
+        source_stamp: &FileStamp,
+        request: &PasteRequest,
+        target: Option<&FolderStamp>,
+    ) -> Result<(CopiedFile, super::UndoReceipt), ProjectError> {
+        let (copied, stamp) = platform::paste(
+            self.recovery,
+            project,
+            source,
+            source_stamp,
+            request,
+            target,
+        )?;
+        let receipt = super::UndoReceipt::copied(
+            request.expected.clone(),
+            request.binding.clone(),
+            copied.destination.clone(),
+            stamp,
+            copied.aliases.clone(),
+        );
+        Ok((copied, receipt))
     }
 }
 

@@ -4,6 +4,7 @@ use crate::project_files::safe_open::{
     valid_relative_path,
     windows::{FileOptions, PinnedDir, file_identity, valid_name},
 };
+use crate::projects::EntryKind;
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -228,6 +229,17 @@ impl<'a> Source<'a> {
     pub(in crate::projects) fn open(root: &Path, relative: &'a Path) -> Result<Self, ProjectError> {
         Self::open_kind(root, relative, false)
     }
+    pub(in crate::projects) fn open_entry(
+        root: &Path,
+        relative: &'a Path,
+        kind: EntryKind,
+    ) -> Result<Self, ProjectError> {
+        match kind {
+            EntryKind::File => Self::open(root, relative),
+            EntryKind::Directory => Self::open_directory(root, relative),
+        }
+    }
+
     pub(in crate::projects) fn open_directory(
         root: &Path,
         relative: &'a Path,
@@ -319,9 +331,44 @@ pub(in crate::projects) fn physical_entry(
         file: file.ok_or(ProjectError::DeleteInvalidFile)?,
     })
 }
+#[derive(Debug)]
+pub(in crate::projects) struct FolderStamp {
+    pub(in crate::projects) identity: Identity,
+    guard: File,
+}
+impl FolderStamp {
+    pub(in crate::projects) fn from_open(dir: &PinnedDir) -> Result<Self, ProjectError> {
+        let identity = identity(dir.handle())?;
+        let guard = identity_guard(dir.handle())?;
+        Ok(Self { identity, guard })
+    }
+    pub(in crate::projects) fn current(&self, path: &Path) -> bool {
+        identity(&self.guard).ok() == Some(self.identity)
+            && directory_identity(path).ok() == Some(self.identity)
+    }
+}
+impl PartialEq for FolderStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+impl Eq for FolderStamp {}
+
+pub(in crate::projects) fn directory_identity(path: &Path) -> Result<Identity, ProjectError> {
+    Ok(identity(PinnedDir::open(path)?.handle())?)
+}
+
 pub(in crate::projects) fn physical_slot(
     root: &Path,
     relative: &Path,
+) -> Result<(PhysicalFile, Option<PhysicalFile>), ProjectError> {
+    physical_slot_kind(root, relative, EntryKind::File)
+}
+
+pub(in crate::projects) fn physical_slot_kind(
+    root: &Path,
+    relative: &Path,
+    kind: EntryKind,
 ) -> Result<(PhysicalFile, Option<PhysicalFile>), ProjectError> {
     if !valid_relative_path(relative) {
         return Err(ProjectError::InvalidFilePath);
@@ -333,7 +380,11 @@ pub(in crate::projects) fn physical_slot(
         relative.file_name().ok_or(ProjectError::InvalidFilePath)?,
     )?
     .map(|f| {
-        if !f.metadata()?.is_file() {
+        let metadata = f.metadata()?;
+        if !match kind {
+            EntryKind::File => metadata.is_file(),
+            EntryKind::Directory => metadata.is_dir(),
+        } {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         PhysicalFile::from_file(&f)

@@ -9,8 +9,8 @@ use crate::projects::{
     file_entry::{
         PhysicalFile,
         platform::{
-            FileStamp, Source, SourceStamp, identity, metadata_handle, named, physical_slot,
-            revision,
+            FileStamp, FolderStamp, Identity, Source, SourceStamp, identity, metadata_handle,
+            named, physical_slot, revision,
         },
         same_name,
     },
@@ -139,21 +139,31 @@ fn absent(dir: &PinnedDir, name: &std::ffi::OsStr) -> Result<(), ProjectError> {
         Err(_) => Err(ProjectError::CopyUnavailable),
     }
 }
-pub(super) fn paste(
+struct PastePlan<'a> {
+    source: Source<'a>,
+    target: PinnedDir,
+    destination_identity: Identity,
+    target_parent: PathBuf,
+    destination: ProjectFileId,
+    aliases: Vec<ProjectFileId>,
+}
+
+fn check_paste<'a>(
     recovery: &RecoveryRepository,
     project: &Project,
-    copied: &PreparedCopy,
+    source_request: &'a CopyRequest,
+    expected: &FileStamp,
     request: &PasteRequest,
-) -> Result<(CopiedFile, FileStamp), ProjectError> {
+    target_proof: Option<&FolderStamp>,
+) -> Result<PastePlan<'a>, ProjectError> {
     project.check_catalog_snapshot(&request.expected)?;
     project.check_binding(&request.binding)?;
     if request.alias_candidates.len() > MAX_DELETE_ALIAS_CANDIDATES {
         return Err(ProjectError::DeleteAliasLimit);
     }
-    let root = source_root(project, &copied.request)?;
-    let source = open_source(root, copied.request.source.relative_path())
+    let root = source_root(project, source_request)?;
+    let source = open_source(root, source_request.source.relative_path())
         .map_err(|_| ProjectError::CopyChanged)?;
-    let expected = &copied.stamp;
     if source.stamp != expected.stamp || !expected.current() || !source.unchanged() {
         return Err(ProjectError::CopyChanged);
     }
@@ -180,9 +190,14 @@ pub(super) fn paste(
     let target = PinnedDir::open(&target_parent).map_err(|_| ProjectError::ImportTargetInvalid)?;
     let destination_identity =
         identity(target.handle()).map_err(|_| ProjectError::CopyUnavailable)?;
+    if target_proof.is_some_and(|proof| {
+        proof.identity != destination_identity || !proof.current(&target_parent)
+    }) {
+        return Err(ProjectError::ImportTargetInvalid);
+    }
     let destination = ProjectFileId::new(request.binding.id(), folder.join(source.name));
     absent(&target, source.name)?;
-    let source_slot = source_slot(&copied.request, root, expected);
+    let source_slot = source_slot(source_request, root, expected);
     let target_slot = Slot {
         file: &destination,
         root: target_root,
@@ -213,6 +228,61 @@ pub(super) fn paste(
         {
             aliases.push(candidate.clone());
         }
+    }
+    Ok(PastePlan {
+        source,
+        target,
+        destination_identity,
+        target_parent,
+        destination,
+        aliases,
+    })
+}
+
+pub(super) fn preflight(
+    recovery: &RecoveryRepository,
+    project: &Project,
+    source_request: &CopyRequest,
+    expected: &FileStamp,
+    request: &PasteRequest,
+    target_proof: Option<&FolderStamp>,
+) -> Result<FolderStamp, ProjectError> {
+    let plan = check_paste(
+        recovery,
+        project,
+        source_request,
+        expected,
+        request,
+        target_proof,
+    )?;
+    FolderStamp::from_open(&plan.target)
+}
+
+pub(super) fn paste(
+    recovery: &RecoveryRepository,
+    project: &Project,
+    source_request: &CopyRequest,
+    expected: &FileStamp,
+    request: &PasteRequest,
+    target_proof: Option<&FolderStamp>,
+) -> Result<(CopiedFile, FileStamp), ProjectError> {
+    let PastePlan {
+        source,
+        target,
+        destination_identity,
+        target_parent,
+        destination,
+        aliases,
+    } = check_paste(
+        recovery,
+        project,
+        source_request,
+        expected,
+        request,
+        target_proof,
+    )?;
+    if target_proof.is_some_and(|proof| !proof.current(&target_parent)) {
+        return Err(ProjectError::ImportTargetInvalid);
     }
     let mut input = source
         .parent

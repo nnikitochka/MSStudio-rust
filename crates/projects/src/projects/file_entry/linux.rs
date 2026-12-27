@@ -1,6 +1,7 @@
 //! Физический снимок имени и pinned inode для файловых мутаций.
 use super::{PhysicalEntry, PhysicalFile, ProjectError};
 use crate::project_files::safe_open::{open_registered_root, valid_relative_path};
+use crate::projects::EntryKind;
 use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{self, AtFlags, FileType, Mode, OFlags, Statx, StatxFlags},
@@ -88,6 +89,14 @@ impl PartialEq for FileStamp {
 impl Eq for FileStamp {}
 
 impl FileStamp {
+    pub(in crate::projects) fn current(&self) -> bool {
+        identity(&self.parent_guard).ok() == Some(self.stamp.parent)
+            && fd_stat(&self.file_guard)
+                .ok()
+                .map(|stat| Revision::of(&stat))
+                == Some(self.stamp.file)
+    }
+
     pub(in crate::projects) fn physical(&self) -> PhysicalEntry {
         PhysicalEntry {
             file: self.stamp.file.identity.physical(),
@@ -161,6 +170,17 @@ impl<'a> Source<'a> {
         Self::open_kind(root, relative, FileType::RegularFile)
     }
 
+    pub(in crate::projects) fn open_entry(
+        root: &Path,
+        relative: &'a Path,
+        kind: EntryKind,
+    ) -> Result<Self, ProjectError> {
+        match kind {
+            EntryKind::File => Self::open(root, relative),
+            EntryKind::Directory => Self::open_directory(root, relative),
+        }
+    }
+
     pub(in crate::projects) fn open_directory(
         root: &Path,
         relative: &'a Path,
@@ -214,6 +234,17 @@ impl<'a> Source<'a> {
         })
     }
 
+    pub(in crate::projects) fn pin(self) -> Result<FileStamp, ProjectError> {
+        if !self.unchanged() {
+            return Err(ProjectError::DeleteChanged);
+        }
+        Ok(FileStamp {
+            stamp: self.stamp,
+            parent_guard: self.parent,
+            file_guard: self.file,
+        })
+    }
+
     pub(in crate::projects) fn parent_current(&self) -> bool {
         self.path
             .parent()
@@ -231,9 +262,45 @@ impl<'a> Source<'a> {
 
 /// Родитель и обычный файл (или доказанное отсутствие имени). Симлинки и
 /// специальные объекты не считаем отсутствующими. Нативные имена сохраняются.
+#[derive(Debug)]
+pub(in crate::projects) struct FolderStamp {
+    pub(in crate::projects) identity: Identity,
+    guard: OwnedFd,
+}
+impl FolderStamp {
+    pub(in crate::projects) fn from_open(guard: OwnedFd) -> Result<Self, ProjectError> {
+        Ok(Self {
+            identity: identity(&guard)?,
+            guard,
+        })
+    }
+    pub(in crate::projects) fn current(&self, path: &Path) -> bool {
+        identity(&self.guard).ok() == Some(self.identity)
+            && directory_identity(path).ok() == Some(self.identity)
+    }
+}
+impl PartialEq for FolderStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+impl Eq for FolderStamp {}
+
+pub(in crate::projects) fn directory_identity(path: &Path) -> Result<Identity, ProjectError> {
+    Ok(identity(&open_registered_root(path)?)?)
+}
+
 pub(in crate::projects) fn physical_slot(
     root: &Path,
     relative: &Path,
+) -> Result<(PhysicalFile, Option<PhysicalFile>), ProjectError> {
+    physical_slot_kind(root, relative, EntryKind::File)
+}
+
+pub(in crate::projects) fn physical_slot_kind(
+    root: &Path,
+    relative: &Path,
+    kind: EntryKind,
 ) -> Result<(PhysicalFile, Option<PhysicalFile>), ProjectError> {
     if !valid_relative_path(relative) {
         return Err(ProjectError::InvalidFilePath);
@@ -250,7 +317,11 @@ pub(in crate::projects) fn physical_slot(
     ) {
         Ok(fd) => {
             let info = fd_stat(&fd)?;
-            if FileType::from_raw_mode(info.stx_mode.into()) != FileType::RegularFile
+            let expected = match kind {
+                EntryKind::File => FileType::RegularFile,
+                EntryKind::Directory => FileType::Directory,
+            };
+            if FileType::from_raw_mode(info.stx_mode.into()) != expected
                 || Identity::of(&info) != Identity::of(&named_stat(&parent, name)?)
             {
                 return Err(ProjectError::InvalidFilePath);
@@ -269,3 +340,7 @@ pub(in crate::projects) fn physical_slot(
     }
     Ok((parent_id.physical(), file))
 }
+
+#[path = "linux_mounts.rs"]
+mod mounts;
+pub(in crate::projects) use mounts::check_directory_mounts;

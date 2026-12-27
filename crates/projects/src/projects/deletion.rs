@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository, RecoveryRepository,
-    RootBinding, TrashRepository, file_entry::FileStamp,
+    EntryKind, Project, ProjectError, ProjectFileId, ProjectId, ProjectRepository,
+    RecoveryRepository, RootBinding, TrashRepository, file_entry::FileStamp,
 };
 
 pub const MAX_DELETE_ALIAS_CANDIDATES: usize = 4096;
@@ -29,6 +29,7 @@ pub struct PreparedDelete {
     request: DeleteRequest,
     absolute: PathBuf,
     stamp: FileStamp,
+    kind: EntryKind,
     aliases: Vec<ProjectFileId>,
 }
 
@@ -41,6 +42,10 @@ impl PreparedDelete {
     }
     pub fn path(&self) -> &Path {
         &self.absolute
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn into_stamp(self) -> FileStamp {
+        self.stamp
     }
 }
 
@@ -86,27 +91,33 @@ impl<'a> FileDeletion<'a> {
     }
 
     pub fn prepare(&self, request: DeleteRequest) -> Result<PreparedDelete, ProjectError> {
-        let project_id = request.project();
-        self.projects.with_project(&project_id, |project| {
-            let root = self.validate(project, &request)?;
-            project
-                .check_root(&request.binding.id())
-                .map_err(|error| match error {
-                    ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
-                    _ => error,
-                })?;
-            let stamp = self
-                .trash
-                .prepare(root, request.source.relative_path(), project)?;
-            self.ensure_no_drafts(project, &request, stamp.physical().file)?;
-            let aliases = self.aliases(project, &request, stamp.physical())?;
-            let absolute = root.join(request.source.relative_path());
-            Ok(PreparedDelete {
-                request,
-                absolute,
-                stamp,
-                aliases,
+        self.projects
+            .with_catalog_project_exclusive(&request.project(), |project, all| {
+                self.prepare_locked(project, all, request, EntryKind::File)
             })
+    }
+
+    pub(super) fn prepare_locked(
+        &self,
+        project: &Project,
+        all: &[Project],
+        request: DeleteRequest,
+        kind: EntryKind,
+    ) -> Result<PreparedDelete, ProjectError> {
+        let root = self.validate(project, &request)?;
+        self.check_root(project, &request)?;
+        let stamp = self
+            .trash
+            .prepare_kind(root, request.source.relative_path(), project, kind)?;
+        self.protect_namespace(project, all, &request, stamp.physical(), kind)?;
+        let aliases = self.aliases(project, &request, stamp.physical(), kind)?;
+        let absolute = root.join(request.source.relative_path());
+        Ok(PreparedDelete {
+            request,
+            absolute,
+            stamp,
+            kind,
+            aliases,
         })
     }
 
@@ -118,7 +129,8 @@ impl<'a> FileDeletion<'a> {
         &self,
         prepared: PreparedDelete,
     ) -> Result<(Vec<ProjectFileId>, Option<super::UndoReceipt>), DeleteFailure> {
-        let (aliases, receipt) = self.commit_stamped(&prepared.request, &prepared.stamp)?;
+        let (aliases, receipt) =
+            self.commit_stamped_kind(&prepared.request, &prepared.stamp, prepared.kind)?;
         #[cfg(any(target_os = "linux", windows))]
         let receipt = receipt
             .map(|trash| super::UndoReceipt::deleted(prepared.request, trash, aliases.clone()));
@@ -130,27 +142,103 @@ impl<'a> FileDeletion<'a> {
         Ok((aliases, receipt))
     }
 
-    pub(super) fn commit_stamped(
+    fn commit_stamped_kind(
         &self,
         request: &DeleteRequest,
         stamp: &FileStamp,
+        kind: EntryKind,
     ) -> Result<(Vec<ProjectFileId>, Option<super::trash::TrashReceipt>), DeleteFailure> {
         self.projects
-            .with_project_exclusive(&request.project(), |project| {
-                let root = self.validate(project, request)?;
-                project
-                    .check_root(&request.binding.id())
-                    .map_err(|error| match error {
-                        ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
-                        _ => error,
-                    })?;
-                self.ensure_no_drafts(project, request, stamp.physical().file)?;
-                let aliases = self.aliases(project, request, stamp.physical())?;
-                let receipt =
-                    self.trash
-                        .move_file(root, request.source.relative_path(), stamp, project)?;
-                Ok((aliases, receipt))
+            .with_catalog_project_exclusive(&request.project(), |project, all| {
+                self.commit_locked(project, all, request, stamp, kind)
             })
+    }
+
+    pub(super) fn commit_locked(
+        &self,
+        project: &Project,
+        all: &[Project],
+        request: &DeleteRequest,
+        stamp: &FileStamp,
+        kind: EntryKind,
+    ) -> Result<(Vec<ProjectFileId>, Option<super::trash::TrashReceipt>), DeleteFailure> {
+        let root = self.validate(project, request)?;
+        self.check_root(project, request)?;
+        self.protect_namespace(project, all, request, stamp.physical(), kind)?;
+        let aliases = self.aliases(project, request, stamp.physical(), kind)?;
+        let receipt =
+            self.trash
+                .move_kind(root, request.source.relative_path(), stamp, project, kind)?;
+        Ok((aliases, receipt))
+    }
+
+    fn check_root(&self, project: &Project, request: &DeleteRequest) -> Result<(), ProjectError> {
+        project
+            .check_root(&request.binding.id())
+            .map_err(|error| match error {
+                ProjectError::Io(kind) => ProjectError::RootUnavailable(kind),
+                _ => error,
+            })
+    }
+
+    fn protect_namespace(
+        &self,
+        project: &Project,
+        all: &[Project],
+        request: &DeleteRequest,
+        target: super::file_entry::PhysicalEntry,
+        kind: EntryKind,
+    ) -> Result<(), ProjectError> {
+        if kind == EntryKind::File {
+            return self.ensure_no_drafts(project, request, target.file);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let path = project
+                .edit_root(&request.source)?
+                .join(request.source.relative_path());
+            let parent = path.parent().ok_or(ProjectError::DeleteInvalidFile)?;
+            let guard = super::naming::platform::NameGuard::directory(
+                &path,
+                &path,
+                target.parent,
+                target.parent,
+                target.file,
+            );
+            guard.protect_roots(all)?;
+            guard.protect_storages(
+                [self.projects.storage_path(), self.recovery.storage_path()],
+                parent,
+            )?;
+            if guard.affects(self.trash.storage_path(), true)? {
+                return Err(ProjectError::DeleteTrashUnavailable);
+            }
+            for draft in self.recovery.draft_locations(project)? {
+                if guard
+                    .affects(&draft.root.join(draft.file.relative_path()), false)
+                    .map_err(|_| ProjectError::DeleteDraftUnverifiable)?
+                {
+                    return Err(ProjectError::DeleteHasDraft);
+                }
+            }
+            for file in &request.protected {
+                let root = project
+                    .edit_root(file)
+                    .map_err(|_| ProjectError::DeleteDraftUnverifiable)?;
+                if guard
+                    .affects(&root.join(file.relative_path()), false)
+                    .map_err(|_| ProjectError::DeleteDraftUnverifiable)?
+                {
+                    return Err(ProjectError::DeleteHasDraft);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = all;
+            Err(ProjectError::DeleteUnsupported)
+        }
     }
 
     fn validate<'p>(
@@ -220,8 +308,57 @@ impl<'a> FileDeletion<'a> {
         project: &Project,
         request: &DeleteRequest,
         target: super::file_entry::PhysicalEntry,
+        kind: EntryKind,
     ) -> Result<Vec<ProjectFileId>, ProjectError> {
         let mut aliases = project.file_aliases(&request.source)?;
+        #[cfg(any(target_os = "linux", windows))]
+        if kind == EntryKind::Directory {
+            let name = request
+                .source
+                .relative_path()
+                .file_name()
+                .ok_or(ProjectError::DeleteInvalidFile)?;
+            for candidate in &request.alias_candidates {
+                if !candidate
+                    .relative_path()
+                    .file_name()
+                    .is_some_and(|candidate| super::file_entry::same_name(candidate, name))
+                {
+                    continue;
+                }
+                let root = project.edit_root(candidate)?;
+                let parent = candidate
+                    .relative_path()
+                    .parent()
+                    .ok_or(ProjectError::DeleteInvalidFile)?;
+                let identity =
+                    match super::file_entry::platform::directory_identity(&root.join(parent)) {
+                        Ok(id) => id.physical(),
+                        Err(ProjectError::Io(std::io::ErrorKind::NotFound)) => continue,
+                        Err(_) => return Err(ProjectError::DeleteDraftUnverifiable),
+                    };
+                if identity != target.parent {
+                    continue;
+                }
+                let alias = ProjectFileId::new(candidate.root_id(), parent.join(name));
+                if super::file_entry::platform::physical_slot_kind(
+                    root,
+                    alias.relative_path(),
+                    kind,
+                )
+                .ok()
+                    != Some((identity, Some(target.file)))
+                {
+                    return Err(ProjectError::DeleteChanged);
+                }
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+            return Ok(aliases);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = kind;
         for candidate in &request.alias_candidates {
             if !candidate
                 .relative_path()
