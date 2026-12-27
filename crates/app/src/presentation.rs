@@ -10,6 +10,8 @@ pub use completion::{
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;
+mod editor_popup;
+pub use editor_popup::{EditorFoldGroup, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner};
 #[cfg(test)]
 mod folding_tests;
 mod logs;
@@ -249,6 +251,16 @@ pub enum Action {
         u32,
         u32,
     ),
+    SetFoldGroup(
+        FileId,
+        u64,
+        u64,
+        crate::domain::editor_engine::Revision,
+        u64,
+        EditorFoldGroup,
+    ),
+    CopyEditorReference(EditorPopupOwner),
+    FindEditorSelection(EditorPopupOwner),
     NavigateDiagnostic(FileId, DiagnosticDirection),
     NavigateDiagnosticAt(
         FileId,
@@ -1242,6 +1254,27 @@ third: value
                     changed
                 }
             }
+            Action::SetFoldGroup(id, epoch, generation, revision, token, command) => {
+                let owner = EditorPopupOwner::new(id, epoch, generation, revision);
+                let (group, collapse) = command.operation();
+                if self.editor_popup_allowed(owner) {
+                    let before = self.workspace.caret(owner.id);
+                    let changed = self
+                        .workspace
+                        .set_editor_fold_group(owner, token, group, collapse);
+                    if changed {
+                        self.set_focus(FocusTarget::Editor);
+                        if self.workspace.caret(owner.id) != before {
+                            self.reveal_caret = Some(owner.id);
+                        }
+                    }
+                    changed
+                } else {
+                    false
+                }
+            }
+            Action::CopyEditorReference(owner) => return self.copy_editor_reference(owner),
+            Action::FindEditorSelection(owner) => return self.find_editor_selection(owner),
             Action::NavigateDiagnostic(file, direction) => self.jump_diagnostic(file, direction),
             Action::NavigateDiagnosticAt(file, generation, revision, byte) => {
                 self.jump_diagnostic_at(file, generation, revision, byte)

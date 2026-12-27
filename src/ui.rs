@@ -16,7 +16,9 @@ use msstudio::{
 };
 use std::time::{Duration, Instant};
 
+mod action_popup;
 mod chrome;
+mod clipboard;
 mod continuous_text;
 mod double_shift;
 mod download_progress;
@@ -78,6 +80,7 @@ pub(crate) struct Studio {
     double_shift: double_shift::DoubleShift,
     pending_edit_exit: Option<save::PendingExit>,
     terminal: terminal::Pane,
+    clipboard: std::rc::Rc<clipboard::Reader>,
     server_preflight: server_preflight::Flow,
     close_permitted: bool,
     live_editor_widgets: Vec<eframe::egui::Id>,
@@ -253,6 +256,7 @@ impl Studio {
         configure_theme(context, &ISLAND_DARK);
         let wake = context.clone();
         presentation.configure_search_wake(project_io.repository(), move || wake.request_repaint());
+        let clipboard = std::rc::Rc::new(clipboard::Reader::default());
         Self {
             localization,
             presentation,
@@ -279,7 +283,8 @@ impl Studio {
             diagnostics,
             double_shift: double_shift::DoubleShift::default(),
             pending_edit_exit: None,
-            terminal: Default::default(),
+            terminal: terminal::Pane::with_clipboard(clipboard.clone()),
+            clipboard,
             close_permitted: false,
             server_preflight: Default::default(),
             live_editor_widgets: Vec::new(),
@@ -1293,7 +1298,9 @@ impl Studio {
                 terminal::Request::Copy(id) if self.terminal.owns(id) => {
                     self.terminal.copy(ui.ctx())
                 }
-                terminal::Request::Paste(id) if self.terminal.owns(id) => self.terminal.paste(),
+                terminal::Request::Paste(id) if self.terminal.owns(id) => {
+                    self.terminal.paste();
+                }
                 terminal::Request::OpenLink(id) if terminal_owner => {
                     self.terminal.open_link(ui.ctx(), id)
                 }
@@ -1626,8 +1633,8 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         use raw_window_handle::HasDisplayHandle;
-        self.terminal
-            .display(_frame.display_handle().ok().map(|h| h.as_raw()));
+        self.clipboard
+            .set_display(_frame.display_handle().ok().map(|h| h.as_raw()));
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {

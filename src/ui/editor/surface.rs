@@ -190,6 +190,9 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
         | Action::RetryRoot(_)
+        | Action::SetFoldGroup(..)
+        | Action::CopyEditorReference(_)
+        | Action::FindEditorSelection(_)
         | Action::OpenLog(..)
         | Action::ActivateLog(_)
         | Action::CloseLog(_)
@@ -1317,28 +1320,15 @@ impl<'a> Surface<'a> {
                                 .editor_buffer
                                 .as_ref()
                                 .expect("virtual document");
-                            hit.selected_text = if visual.is_mapped() {
-                                selection_rows::mapped_bounds(
-                                    &self.active.document,
-                                    &chosen.primary.range(),
-                                    visual,
-                                    origin,
-                                    index,
-                                    cell_width,
-                                )
-                                .iter()
-                                .any(|r| r.intersect(text_area).contains(hit.pos))
-                            } else {
-                                selection_rows::bounds(
-                                    &self.active.document,
-                                    &chosen.primary.range(),
-                                    visual,
-                                    (origin, row.rect),
-                                    index,
-                                    cell_width,
-                                )
-                                .is_some_and(|bounds| bounds.intersect(text_area).contains(hit.pos))
-                            };
+                            hit.selected_text = selection_rows::contains(
+                                &self.active.document,
+                                &chosen.primary.range(),
+                                visual,
+                                (origin, row.rect),
+                                index,
+                                cell_width,
+                                hit.pos,
+                            );
                         } else {
                             hit.record_drop(
                                 &target,
@@ -1450,10 +1440,9 @@ impl<'a> Surface<'a> {
     /// Новый primary press в видимой пустой текстовой области ниже EOF.
     /// Регистрируем отдельный hit target без выделения места в layout.
     /// Существующий drag/drop по строкам и его boundary fallback не меняем.
-    pub(super) fn collect_eof_press(&mut self, ui: &Ui, tail: Option<Rect>) {
-        let Some(tail) = tail.filter(|_| self.enabled) else {
-            return;
-        };
+    pub(super) fn collect_eof_press(&mut self, ui: &Ui, tail: Option<Rect>) -> Option<Pos2> {
+        let tail =
+            tail.filter(|_| self.enabled || super::context_menu::owns(ui.ctx(), self.state.owner))?;
         let response = ui.interact(
             tail,
             self.state.owner.with("editor-eof-tail"),
@@ -1462,21 +1451,61 @@ impl<'a> Surface<'a> {
         let owns_press = response.is_pointer_button_down_on()
             || response.clicked_by(PointerButton::Primary)
             || response.drag_started_by(PointerButton::Primary);
-        if !owns_press {
-            return;
-        }
-        for hit in &mut self.pointer {
-            // Полуоткрытая правая/нижняя граница не принадлежит полосам.
-            if hit.kind == PointerKind::Press
-                && hit.target.is_none()
-                && !hit.task
-                && tail.contains(hit.pos)
-                && hit.pos.x < tail.right()
-                && hit.pos.y < tail.bottom()
-            {
-                hit.target = Some(Hit::eof(&self.active.document));
+        if self.enabled && owns_press {
+            for hit in &mut self.pointer {
+                // Полуоткрытая правая/нижняя граница не принадлежит полосам.
+                if hit.kind == PointerKind::Press
+                    && hit.target.is_none()
+                    && !hit.task
+                    && tail.contains(hit.pos)
+                    && hit.pos.x < tail.right()
+                    && hit.pos.y < tail.bottom()
+                {
+                    hit.target = Some(Hit::eof(&self.active.document));
+                }
             }
         }
+        response
+            .secondary_clicked()
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+    }
+
+    pub(super) fn can_open_context_menu(&self, ui: &Ui) -> bool {
+        (self.enabled || super::context_menu::owns(ui.ctx(), self.state.owner))
+            && !self.composing()
+            && !self.state.gesture.dragging()
+            && self
+                .active
+                .editor_buffer
+                .as_ref()
+                .is_some_and(|buffer| !self.state.captures_pointer(buffer))
+    }
+
+    pub(super) fn context_point(
+        &self,
+        line: &VisualLine,
+        (origin, row): (Pos2, Rect),
+        position: Pos2,
+        logical_row: usize,
+        cell_width: f32,
+    ) -> (usize, bool) {
+        let document = &self.active.document;
+        let byte = Hit::from_visual(document, line, origin, row, position, logical_row, false).byte;
+        let selection = self.active.editor_buffer.as_ref().unwrap().primary.range();
+        let geometry = (origin, row);
+        // Положение вставки на правой половине последнего выбранного
+        // глифа уже равно концу диапазона. Проверяем видимую геометрию.
+        let inside = selection_rows::contains(
+            document,
+            &selection,
+            line,
+            geometry,
+            logical_row,
+            cell_width,
+            position,
+        );
+        (byte, inside)
     }
 
     pub(super) fn configure_scroll(
@@ -1545,11 +1574,13 @@ impl<'a> Surface<'a> {
             .primary
             .range();
         if visual.is_mapped() || super::folding::projection(self.active).is_some() {
-            let color = color(if self.focused {
-                crate::theme::ISLAND_DARK.editor.selection
-            } else {
-                crate::theme::ISLAND_DARK.editor.inactive_selection
-            });
+            let color = color(
+                if self.focused || super::context_menu::owns(ui.ctx(), self.state.owner) {
+                    crate::theme::ISLAND_DARK.editor.selection
+                } else {
+                    crate::theme::ISLAND_DARK.editor.inactive_selection
+                },
+            );
             if visual.is_mapped() {
                 for r in selection_rows::mapped_bounds(
                     &self.active.document,
@@ -1594,7 +1625,7 @@ impl<'a> Surface<'a> {
             .expect("virtual document")
             .primary
             .range();
-        let rgb = if self.focused {
+        let rgb = if self.focused || super::context_menu::owns(ui.ctx(), self.state.owner) {
             palette.selection
         } else {
             palette.inactive_selection
@@ -4147,7 +4178,7 @@ mod tests {
                     |ui| {
                         let mut surface =
                             Surface::new(ui, &doc, owner, document, viewport, true, false).unwrap();
-                        surface.collect_eof_press(ui, tail);
+                        let _ = surface.collect_eof_press(ui, tail);
                         result = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
                     },
                 )

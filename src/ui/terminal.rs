@@ -19,9 +19,9 @@ use msstudio::{
         Session, SessionGroup, Sessions, Shape, Size, Status, Tab, TabId,
     },
 };
-use raw_window_handle::RawDisplayHandle;
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     time::Duration,
 };
 mod input;
@@ -120,13 +120,16 @@ pub(super) struct Pane {
     scrollbar: RefCell<scrollbar::State>,
     pub confirm: Option<Close>,
     pub closing_window: bool,
-    clipboard: RefCell<Option<egui_winit::clipboard::Clipboard>>,
-    display: Cell<Option<RawDisplayHandle>>,
+    clipboard: Rc<super::clipboard::Reader>,
 }
 impl Pane {
-    pub fn display(&self, display: Option<RawDisplayHandle>) {
-        self.display.set(display);
+    pub fn with_clipboard(clipboard: Rc<super::clipboard::Reader>) -> Self {
+        Self {
+            clipboard,
+            ..Self::default()
+        }
     }
+
     pub fn group(&self) -> SessionGroup {
         self.group
     }
@@ -1088,22 +1091,12 @@ impl Pane {
         }
     }
     pub fn paste(&self) {
-        if !self.active_running() {
-            return;
-        }
-        let Some(display) = self.display.get() else {
-            self.set_notice(Key::TerminalNoPaste);
-            return;
-        };
-        let mut clipboard = self.clipboard.borrow_mut();
-        // SAFETY: the native display belongs to eframe throughout Studio's life;
-        // this instance is only used on the GUI thread until Studio is dropped.
-        let clipboard = clipboard
-            .get_or_insert_with(|| unsafe { egui_winit::clipboard::Clipboard::new(Some(display)) });
-        if let Some(text) = clipboard.get().filter(|s| !s.is_empty()) {
-            self.paste_text(text);
-        } else {
-            self.set_notice(Key::TerminalNoPaste);
+        if self.active_running() {
+            if let Some(text) = self.clipboard.text() {
+                self.paste_text(text);
+            } else {
+                self.set_notice(Key::TerminalNoPaste);
+            }
         }
     }
     /// Call after normal panel actions/hit test were collected, before dispatch.

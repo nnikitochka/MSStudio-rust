@@ -181,3 +181,50 @@ fn revision_and_installed_index_guard_remap_only_exact_untouched_regions() {
     );
     assert!(state.projection(other.view()).is_none());
 }
+
+#[test]
+fn popup_group_availability_and_updates_use_the_same_selected_regions() {
+    let source = "{\ninside [\narray\n]\n}\n{\noutside\n}\n";
+    let document = buffer(source);
+    let nested = range_of(source, "[\narray\n]");
+    let first = range_of(source, "{\ninside [\narray\n]\n}");
+    let other = range_of(source, "{\noutside\n}");
+    let index = index(source, [first.clone(), nested.clone(), other.clone()]);
+    let revision = document.revision();
+    let mut state = FoldState::default();
+    state.install(revision, &index);
+    assert!(state.toggle(revision, &index, 2));
+    // Скрыт другой блок, а внутри выбранного диапазона все ещё раскрыто.
+    assert!(!state.group_changes(
+        revision,
+        &index,
+        FoldGroup::All,
+        first.clone(),
+        false,
+        |_| true
+    ));
+    assert!(
+        state
+            .plan_group(revision, &index, FoldGroup::All, first.clone(), false)
+            .is_none()
+    );
+    let plan = state
+        .plan_group(revision, &index, FoldGroup::All, first.clone(), true)
+        .unwrap();
+    assert_eq!(plan.hidden_by(nested.start + 1), Some(first.start));
+    assert!(state.apply_group(plan));
+    assert!(
+        index
+            .regions()
+            .iter()
+            .all(|region| state.is_collapsed(region))
+    );
+    let plan = state
+        .plan_group(revision, &index, FoldGroup::Subtree(0), 0..0, false)
+        .unwrap();
+    assert!(state.apply_group(plan));
+    assert!(!state.is_collapsed(&index.regions()[0]));
+    assert!(!state.is_collapsed(&index.regions()[1]));
+    assert!(state.is_collapsed(&index.regions()[2]));
+    assert_eq!(document.text(), source);
+}

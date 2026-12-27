@@ -231,6 +231,12 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             path(&[(8.6, 8.5), (9., 13.8)]);
             path(&[(11.4, 8.5), (11., 13.8)]);
         }
+        Icon::Cut => {
+            circle(5.5, 5.3, 2.8);
+            circle(5.5, 14.7, 2.8);
+            path(&[(7.9, 6.8), (17., 17.)]);
+            path(&[(7.9, 13.2), (17., 3.)]);
+        }
         Icon::Copy => {
             path(&[(12., 3.5), (4.5, 3.5), (4.5, 13.)]);
             rect(7.5, 6.5, 15.5, 16.5, 1.);

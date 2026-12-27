@@ -28,6 +28,7 @@ pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
 pub(super) mod color_preview;
 pub(super) mod completion;
+mod context_menu;
 pub(super) mod find;
 mod folding;
 mod gutter;
@@ -71,6 +72,22 @@ impl Studio {
             .nbt
             .as_ref()
             .filter(|_| model.log.as_ref().is_none_or(|log| !log.active));
+        context_menu::retain(
+            ui.ctx(),
+            model
+                .document
+                .as_ref()
+                .filter(|document| {
+                    ui.is_enabled()
+                        && document.editor_buffer.is_some()
+                        && model.log.as_ref().is_none_or(|log| !log.active)
+                        && model.large_text.is_none()
+                        && model.image.is_none()
+                        && nbt_model.is_none()
+                        && model.deferred.is_none()
+                })
+                .map(|d| surface::widget_id(d.epoch, d.id, d.generation)),
+        );
         nbt::retain(ui.ctx(), nbt_model);
         nbt_edit::retain(
             ui.ctx(),
@@ -992,6 +1009,16 @@ impl Studio {
             .with_clip_rect(gutter.content().intersect(ui.clip_rect()));
         let mut stripe_layer = None;
         let mut opening = false;
+        let mut popup_hit = None;
+        let popup_ready = editor_surface
+            .as_ref()
+            .is_some_and(|surface| surface.can_open_context_menu(ui));
+        let mut keyboard_popup = popup_ready
+            && projection.is_none()
+            && editor_surface
+                .as_ref()
+                .is_some_and(surface::Surface::has_focus)
+            && context_menu::keyboard(ui);
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -1215,6 +1242,51 @@ impl Studio {
                 {
                     nbt_popup = Some(popup);
                 }
+                if popup_ready && let Some(surface) = &editor_surface {
+                    if keyboard_popup && index == caret_row {
+                        let x = visual
+                            .source_caret_x(caret_byte, column, cell_width)
+                            .unwrap_or(0.);
+                        popup_hit = Some(context_menu::Hit {
+                            position: pos2(row.left() + x, row.bottom()),
+                            byte: caret_byte,
+                            section: context_menu::section(
+                                active,
+                                caret_byte,
+                                physical,
+                                anchors.get(&index).map(|a| a.region),
+                            ),
+                            keyboard: true,
+                            preserves_selection: true,
+                        });
+                        keyboard_popup = false;
+                    }
+                    if response.secondary_clicked()
+                        && let Some(position) = response.interact_pointer_pos()
+                        && painter.clip_rect().contains(position)
+                    {
+                        let (byte, preserves_selection) = surface.context_point(
+                            &visual,
+                            (origin, row),
+                            position,
+                            physical,
+                            cell_width,
+                        );
+                        let source_row = active.document.line_index(byte);
+                        popup_hit = Some(context_menu::Hit {
+                            position,
+                            byte,
+                            section: context_menu::section(
+                                active,
+                                byte,
+                                source_row,
+                                anchors.get(&index).map(|a| a.region),
+                            ),
+                            keyboard: false,
+                            preserves_selection,
+                        });
+                    }
+                }
                 if let Some(anchor) = anchors.get(&index) {
                     let label = if matches!(anchor.marker, folding::Marker::Collapsed) {
                         crate::localization::Key::FoldExpand
@@ -1257,6 +1329,27 @@ impl Studio {
                                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                             if let Some(surface) = &mut editor_surface {
                                 surface.fold_control(&button);
+                            }
+                            if popup_ready
+                                && button.secondary_clicked()
+                                && let Some(position) = button.interact_pointer_pos()
+                            {
+                                popup_hit = Some(context_menu::Hit {
+                                    position,
+                                    byte: range.start,
+                                    section: Some(range.clone()),
+                                    keyboard: false,
+                                    preserves_selection: editor_surface.as_ref().is_some_and(|s| {
+                                        s.context_point(
+                                            &visual,
+                                            (origin, row),
+                                            position,
+                                            physical,
+                                            cell_width,
+                                        )
+                                        .1
+                                    }),
+                                });
                             }
                             if button.clicked()
                                 && let Some(action) = folding::expand_action(active, range.clone())
@@ -1544,7 +1637,7 @@ impl Studio {
             composing,
         );
         let update = editor_surface.and_then(|mut surface| {
-            surface.collect_eof_press(
+            let tail_click = surface.collect_eof_press(
                 ui,
                 viewport::eof_tail(
                     eof_bottom,
@@ -1553,6 +1646,44 @@ impl Studio {
                     gutter.content().intersect(ui.clip_rect()),
                 ),
             );
+            if popup_ready && let Some(position) = tail_click {
+                popup_hit = Some(context_menu::Hit {
+                    position,
+                    byte: active.document.text.len(),
+                    section: None,
+                    keyboard: false,
+                    preserves_selection: false,
+                });
+            }
+            if keyboard_popup && popup_hit.is_none() {
+                popup_hit = Some(context_menu::Hit {
+                    position: gutter.content().left_top(),
+                    byte: caret_byte,
+                    section: context_menu::section(active, caret_byte, displayed_caret.0 - 1, None),
+                    keyboard: true,
+                    preserves_selection: true,
+                });
+            }
+            let popup_hit = popup_hit.filter(|hit| {
+                hit.keyboard
+                    || (gutter.content().contains(hit.position)
+                        && !candidate_inspection_bounds
+                            .is_some_and(|bounds| bounds.contains(hit.position))
+                        && !self
+                            .completion
+                            .bounds(owner)
+                            .into_iter()
+                            .flatten()
+                            .any(|r| r.contains(hit.position))
+                        && !overlay_hit::Layer::Sticky
+                            .previous(ui.ctx(), owner)
+                            .is_some_and(|r| r.contains(hit.position)))
+            });
+            if let context_menu::Outcome::Captured(update) =
+                context_menu::show(self, ui, active, owner, popup_hit, actions)
+            {
+                return update;
+            }
             surface.configure_scroll(ui, &output, cell_width);
             // Пресекаем попадание в реальный widget текущего кадра после
             // определения его геометрии, но до обработки text/PRIMARY.

@@ -31,6 +31,10 @@ use crate::workspace::{
 
 const MAX_COMMANDS: usize = 4096;
 
+fn strict_fold_interior(range: &Range<usize>, byte: usize) -> bool {
+    range.start < byte && byte < range.end
+}
+
 pub struct BufferView {
     pub revision: Revision,
     pub primary: Selection,
@@ -271,6 +275,17 @@ impl BufferState {
         self.expansion
             .and_then(|trace| trace.origin(current))
             .unwrap_or(current.head)
+    }
+
+    fn selection_remains_visible(&self, hides: impl Fn(usize) -> bool) -> bool {
+        let selections = self.buffer.selections();
+        let selection = selections.primary();
+        (selections.ranges().len() == 1 && selection.head == selection.anchor)
+            || !(hides(self.displayed_caret())
+                || selections
+                    .ranges()
+                    .iter()
+                    .any(|selection| hides(selection.head) || hides(selection.anchor)))
     }
 
     fn set_selection(&mut self, selection: Selection) -> Result<EditOutcome, EditError> {
@@ -997,21 +1012,14 @@ impl Workspace {
             }
             let (region, collapse) = editor.folding.prepare_toggle(revision, token, region_id)?;
             let range = region.range();
-            let selections = editor.buffer.selections();
-            let selection = selections.primary();
-            let interior = |at| range.start < at && at < range.end;
-            let needs_move = collapse
-                && (selections
-                    .ranges()
-                    .iter()
-                    .any(|selection| interior(selection.head) || interior(selection.anchor))
-                    || interior(editor.displayed_caret()));
-            // Do not silently change a selected canonical text range. An
-            // explicit collapse may relocate a lone caret to its visible start.
-            if needs_move && (selections.ranges().len() != 1 || selection.head != selection.anchor)
-            {
+            let interior = |at| strict_fold_interior(&range, at);
+            // Одиночная каретка переезжает, каноническое выделение — нет.
+            if collapse && !editor.selection_remains_visible(interior) {
                 return None;
             }
+            let needs_move = collapse
+                && (interior(editor.displayed_caret())
+                    || interior(editor.buffer.selections().primary().head));
             let budget = (editor.retained_bytes() + disk_bytes + editor.folding.toggle_headroom())
                 .max(full_weight);
             if collapse && !self.reserve_preview(id, budget) {
@@ -1032,6 +1040,106 @@ impl Workspace {
         .is_some();
         self.put_editor_slot(id, state);
         changed
+    }
+
+    pub(crate) fn set_editor_fold_group(
+        &mut self,
+        owner: crate::presentation::EditorPopupOwner,
+        token: u64,
+        group: crate::domain::folding::FoldGroup,
+        collapse: bool,
+    ) -> bool {
+        let id = owner.id;
+        if !owner.matches_workspace(self) {
+            return false;
+        }
+        let Some(mut slot) = self.take_editor_slot(id) else {
+            return false;
+        };
+        let disk_bytes = slot.disk_snapshot_bytes();
+        let full_weight = slot.full_weight().unwrap_or(0);
+        let changed = (|| {
+            let editor = slot.editor_mut()?;
+            let plan = editor.folding.plan_group(
+                owner.revision,
+                token,
+                group,
+                editor.buffer.selections().primary().range(),
+                collapse,
+            )?;
+            let moved = plan.hidden_by(editor.displayed_caret());
+            if collapse && !editor.selection_remains_visible(|byte| plan.hidden_by(byte).is_some())
+            {
+                return None;
+            }
+            // Новая структура складок и её проекция публикуются вместе.
+            let weight =
+                (editor.retained_bytes() + disk_bytes + plan.reserve_bytes()).max(full_weight);
+            if collapse && !self.reserve_preview(id, weight) {
+                return None;
+            }
+            if collapse
+                && let Some(byte) = moved
+                && editor.select(byte, false).is_err()
+            {
+                return None;
+            }
+            if editor.folding.apply_group(editor.buffer.view(), plan) {
+                editor.pairs.clear();
+                editor.preferred_column = None;
+                self.carets.insert(id, editor.line_column());
+                Some(())
+            } else {
+                None
+            }
+        })()
+        .is_some();
+        self.put_editor_slot(id, slot);
+        changed
+    }
+
+    pub(crate) fn editor_fold_group_changes(
+        &self,
+        owner: crate::presentation::EditorPopupOwner,
+        token: u64,
+        group: crate::domain::folding::FoldGroup,
+        after_caret_move: bool,
+        collapse: bool,
+    ) -> bool {
+        self.editor_for(owner.id).is_some_and(|editor| {
+            editor.folding.group_changes(
+                owner.revision,
+                token,
+                group,
+                if after_caret_move {
+                    0..0
+                } else {
+                    editor.buffer.selections().primary().range()
+                },
+                collapse,
+                |range| {
+                    after_caret_move
+                        || editor
+                            .selection_remains_visible(|byte| strict_fold_interior(&range, byte))
+                },
+            )
+        })
+    }
+
+    pub(crate) fn editor_popup_can_collapse(&self, id: FileId, range: &Range<usize>) -> bool {
+        self.editor_for(id).is_some_and(|editor| {
+            editor.selection_remains_visible(|byte| strict_fold_interior(range, byte))
+        })
+    }
+
+    pub(crate) fn editor_popup_selected_text(&self, id: FileId) -> Option<&str> {
+        let editor = self.editor_for(id)?;
+        let range = editor.buffer.selections().primary().range();
+        editor
+            .buffer
+            .text()
+            .get(range)
+            .filter(|text| !text.is_empty())
     }
 
     pub(crate) fn expand_editor_fold(

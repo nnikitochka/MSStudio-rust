@@ -50,6 +50,7 @@ pub enum Icon {
     Bell,
     Check,
     Trash,
+    Cut,
     Copy,
     Paste,
 }

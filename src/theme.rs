@@ -367,6 +367,14 @@ pub(crate) mod metrics {
     pub const LOG_SEVERITY_ICON_GAP: f32 = 3.;
     pub const LOG_SEVERITY_GROUP_GAP: f32 = 7.;
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
+    pub const EDITOR_MENU_OUTER_X: i8 = 7;
+    pub const EDITOR_MENU_OUTER_Y: i8 = 5;
+    pub const EDITOR_MENU_TEXT_INSET: f32 = 10.;
+    pub const EDITOR_MENU_END_INSET: f32 = 6.;
+    pub const EDITOR_MENU_SEPARATOR_HEIGHT: f32 = 9.;
+    pub const EDITOR_MENU_SEPARATOR_INSET: f32 = 3.;
+    pub const EDITOR_MENU_CURSOR_TOP: f32 = 7.;
+    pub const EDITOR_MENU_SUBMENU_OVERLAP: f32 = -5.;
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
     pub const PROJECT_MENU_OUTER_X: i8 = 7;
     pub const PROJECT_MENU_OUTER_Y: i8 = 1;

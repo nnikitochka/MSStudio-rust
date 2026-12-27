@@ -68,6 +68,28 @@ pub(super) fn mapped_bounds(
     visual.range_rects(start..end, origin, if newline { cell_width } else { 0. })
 }
 
+pub(super) fn contains(
+    document: &PreviewText,
+    selected: &Range<usize>,
+    visual: &VisualLine,
+    (origin, row): (Pos2, Rect),
+    index: usize,
+    cell_width: f32,
+    position: Pos2,
+) -> bool {
+    if !row.contains(position) {
+        return false;
+    }
+    if visual.is_mapped() {
+        mapped_bounds(document, selected, visual, origin, index, cell_width)
+            .iter()
+            .any(|rect| rect.contains(position))
+    } else {
+        bounds(document, selected, visual, (origin, row), index, cell_width)
+            .is_some_and(|rect| rect.contains(position))
+    }
+}
+
 impl Fill {
     pub(super) fn reserve(
         ui: &Ui,

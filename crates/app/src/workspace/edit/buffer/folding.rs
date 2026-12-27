@@ -2,7 +2,7 @@
 //! or allocation proportional to source rows in the UI/presentation snapshot.
 use crate::domain::{
     editor_engine::{DocumentSnapshot, EditorBuffer, Revision},
-    folding::{FoldIndex, FoldProjection, FoldRegion, FoldState},
+    folding::{FoldGroup, FoldIndex, FoldPlan, FoldProjection, FoldRegion, FoldState},
 };
 use std::{ops::Range, sync::Arc};
 
@@ -140,6 +140,59 @@ impl BufferFolds {
         }
         changed
     }
+    fn current_group_view(
+        &self,
+        revision: Revision,
+        token: u64,
+        group: FoldGroup,
+    ) -> Option<&FoldView> {
+        let view = self.view.as_ref().filter(|view| {
+            view.current && view.revision == revision && view.index.token() == token
+        })?;
+        if let FoldGroup::Subtree(region) = group {
+            self.prepare_toggle(revision, token, region as usize)?;
+        }
+        Some(view)
+    }
+
+    pub(super) fn group_changes(
+        &self,
+        revision: Revision,
+        token: u64,
+        group: FoldGroup,
+        selection: Range<usize>,
+        collapse: bool,
+        permits: impl Fn(Range<usize>) -> bool,
+    ) -> bool {
+        self.current_group_view(revision, token, group)
+            .is_some_and(|view| {
+                self.state
+                    .group_changes(revision, &view.index, group, selection, collapse, permits)
+            })
+    }
+
+    pub(super) fn plan_group(
+        &self,
+        revision: Revision,
+        token: u64,
+        group: FoldGroup,
+        selection: Range<usize>,
+        collapse: bool,
+    ) -> Option<FoldPlan> {
+        let view = self.current_group_view(revision, token, group)?;
+        self.state
+            .plan_group(revision, &view.index, group, selection, collapse)
+    }
+
+    pub(super) fn apply_group(&mut self, snapshot: &DocumentSnapshot, plan: FoldPlan) -> bool {
+        if self.state.apply_group(plan) {
+            self.refresh(snapshot);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn expand(&mut self, snapshot: &DocumentSnapshot, range: Range<usize>) -> bool {
         let Some(view) = &self.view else {
             return false;

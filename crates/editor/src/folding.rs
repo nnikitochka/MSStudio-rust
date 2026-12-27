@@ -249,6 +249,33 @@ impl FoldBuilder {
     }
 }
 
+/// Группа складок, адресованная проверенным индексом активного буфера.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FoldGroup {
+    Subtree(u32),
+    All,
+}
+
+pub struct FoldPlan {
+    revision: Revision,
+    token: u64,
+    collapsed: Vec<FoldRegion>,
+}
+
+impl FoldPlan {
+    pub fn hidden_by(&self, byte: usize) -> Option<usize> {
+        self.collapsed.iter().find_map(|region| {
+            let range = region.range();
+            (range.start < byte && byte < range.end).then_some(range.start)
+        })
+    }
+
+    pub fn reserve_bytes(&self) -> usize {
+        self.collapsed.capacity() * size_of::<FoldRegion>()
+            + FoldProjection::max_bytes(self.collapsed.len())
+    }
+}
+
 /// Per opened document (not per global panel) user expansion choices.
 /// A child stays collapsed when its parent is collapsed then expanded.
 #[derive(Debug, Default)]
@@ -314,6 +341,103 @@ impl FoldState {
                 self.collapsed.insert(position, region.clone());
             }
         }
+        true
+    }
+
+    fn group_range(
+        &self,
+        revision: Revision,
+        index: &FoldIndex,
+        group: FoldGroup,
+        selection: Range<usize>,
+    ) -> Option<Range<usize>> {
+        if !self.is_current(revision) || self.index_serial != index.serial {
+            return None;
+        }
+        let contains = |region: &FoldRegion| {
+            let range = region.range();
+            selection.start <= range.start && range.end <= selection.end
+        };
+        match group {
+            FoldGroup::Subtree(id) => Some(index.regions.get(id as usize)?.range()),
+            FoldGroup::All if !selection.is_empty() && index.regions.iter().any(contains) => {
+                Some(selection)
+            }
+            FoldGroup::All => Some(0..usize::MAX),
+        }
+    }
+
+    fn group_outcomes<'a>(
+        &self,
+        index: &'a FoldIndex,
+        scope: Range<usize>,
+        collapse: bool,
+    ) -> impl Iterator<Item = (&'a FoldRegion, bool, bool)> {
+        index.regions.iter().map(move |region| {
+            let range = region.range();
+            let previous = self.is_collapsed(region);
+            let targeted = scope.start <= range.start && range.end <= scope.end;
+            let next = if targeted { collapse } else { previous };
+            (region, previous, next)
+        })
+    }
+
+    pub fn group_changes(
+        &self,
+        revision: Revision,
+        index: &FoldIndex,
+        group: FoldGroup,
+        selection: Range<usize>,
+        collapse: bool,
+        permits: impl Fn(Range<usize>) -> bool,
+    ) -> bool {
+        let Some(scope) = self.group_range(revision, index, group, selection) else {
+            return false;
+        };
+        let mut outcomes = self.group_outcomes(index, scope, collapse);
+        if !collapse {
+            return outcomes.any(|(_, previous, next)| previous != next);
+        }
+        let mut changed = false;
+        for (region, previous, next) in outcomes {
+            if next && !permits(region.range()) {
+                return false;
+            }
+            changed |= previous != next;
+        }
+        changed
+    }
+
+    pub fn plan_group(
+        &self,
+        revision: Revision,
+        index: &FoldIndex,
+        group: FoldGroup,
+        selection: Range<usize>,
+        collapse: bool,
+    ) -> Option<FoldPlan> {
+        let scope = self.group_range(revision, index, group, selection)?;
+        let mut changed = false;
+        let collapsed = self
+            .group_outcomes(index, scope, collapse)
+            .filter(|(_, previous, next)| {
+                changed |= previous != next;
+                *next
+            })
+            .map(|(region, _, _)| region.clone())
+            .collect();
+        changed.then_some(FoldPlan {
+            revision,
+            token: index.serial,
+            collapsed,
+        })
+    }
+
+    pub fn apply_group(&mut self, plan: FoldPlan) -> bool {
+        if !self.is_current(plan.revision) || self.index_serial != plan.token {
+            return false;
+        }
+        self.collapsed = plan.collapsed;
         true
     }
 
