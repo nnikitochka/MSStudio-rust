@@ -1077,6 +1077,7 @@ keys! {
     TerminalToggle => "workspace.terminal.toggle",
     TerminalHide => "workspace.terminal.hide",
     TerminalNewTab => "workspace.terminal.new_tab",
+    TerminalSessionList => "workspace.terminal.session_list",
     TerminalTab => "workspace.terminal.tab",
     TerminalCloseTab => "workspace.terminal.close_tab",
     TerminalSessionLimit => "workspace.terminal.session_limit",

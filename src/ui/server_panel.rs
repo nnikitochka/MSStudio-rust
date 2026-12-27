@@ -284,7 +284,10 @@ impl Studio {
                 focus: model.focus_action,
                 maximize: model.maximize_action,
                 active: model.active,
-                title_width: Some(metrics::TERMINAL_CAPTION_WIDTH),
+                title_width: Some(
+                    self.terminal
+                        .header_caption_width(split(rect, ratio).console.width()),
+                ),
             },
             actions,
         );

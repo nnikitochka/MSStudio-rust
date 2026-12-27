@@ -699,20 +699,23 @@ impl Pane {
     }
 
     fn header_status(&self, l: Localization) -> Option<String> {
-        if let Some(tab) = self.sessions.active(self.group) {
-            if let Some(notice) = tab.value.notice.get() {
-                return Some(l.text(notice).to_owned());
-            }
-            // Use one state snapshot so a concurrent Starting → Running
-            // transition cannot briefly reintroduce the ancillary path.
-            let status = tab.value.session.status();
-            return if matches!(status, Status::Running { .. }) {
-                None
-            } else {
-                Some(Self::tab_status_with(tab, status, l))
-            };
+        // Без активной вкладки и обычная подсказка, и уведомление уже
+        // отображаются целиком в теле: в заголовке их не дублируем.
+        let tab = self.sessions.active(self.group)?;
+        if let Some(notice) = tab.value.notice.get() {
+            return Some(l.text(notice).to_owned());
         }
-        Some(self.status_text(l))
+        // Один снимок: при Starting → Running не возвращаем путь оболочки.
+        let status = tab.value.session.status();
+        if matches!(status, Status::Running { .. }) {
+            None
+        } else {
+            Some(Self::tab_status_with(tab, status, l))
+        }
+    }
+
+    pub(super) fn header_caption_width(&self, width: f32) -> f32 {
+        tabs::caption_width(width, self.group)
     }
 
     fn status_text(&self, l: Localization) -> String {
