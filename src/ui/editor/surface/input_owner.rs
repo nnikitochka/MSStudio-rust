@@ -2,8 +2,8 @@
 
 use super::{
     Action, Context, EditorBatch, EditorDocument, EditorInput, EditorModel, Event, FileId, Id,
-    Interaction, Key, MAX_PLATFORM_EVENTS, WindowAction, comment_link, key_command, keyboard_event,
-    markdown, metrics, pointer, publishes_keyboard_selection, text_drag, vertical,
+    Interaction, Key, MAX_PLATFORM_EVENTS, WindowAction, key_command, keyboard_event, markdown,
+    metrics, publishes_keyboard_selection, vertical,
 };
 
 pub(in crate::ui) fn widget_id(epoch: u64, file: FileId, generation: u64) -> Id {

@@ -1,10 +1,9 @@
 //! Hit testing, выделение и геометрия взаимодействия в отрисованных строках.
 
 use super::{
-    CursorIcon, EditorPalette, Event, Hit, Key, PointerButton, PointerKind, Pos2, Rect, Response,
-    SelectionBounds, Surface, TaskPress, Ui, Vec2, VisualLine, caret, color, composition,
-    composition_projection, markdown, max_scroll_y, metrics, pointer, pos2, primary_paste,
-    selection_rows, text_cursor, text_drag, vec2,
+    EditorPalette, Event, Hit, PointerButton, PointerKind, Pos2, Rect, Response, SelectionBounds,
+    Surface, TaskPress, Ui, Vec2, VisualLine, color, composition, composition_projection, markdown,
+    metrics, pointer, pos2, selection_rows, text_cursor, text_drag, vec2,
 };
 
 impl Surface<'_> {

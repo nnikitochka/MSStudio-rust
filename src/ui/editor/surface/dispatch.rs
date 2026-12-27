@@ -3,9 +3,9 @@
 use super::{
     Action, EditorBatch, EditorInput, EditorMove, EditorPalette, Event, IMEOutput, IMEPurpose,
     ImeEvent, Key, Label, MAX_PLATFORM_EVENTS, PointerButton, PointerKind, Surface, Ui, caret,
-    color, comment_link, composition, keyboard_event, markdown, pointer, primary_paste,
-    publishes_keyboard_selection, request_editor_focus, selection_event_is_ambiguous, text_drag,
-    timed_selection, vertical, wakes_caret,
+    color, comment_link, composition, keyboard_event, publishes_keyboard_selection,
+    request_editor_focus, selection_event_is_ambiguous, text_drag, timed_selection, vertical,
+    wakes_caret,
 };
 
 impl Surface<'_> {
