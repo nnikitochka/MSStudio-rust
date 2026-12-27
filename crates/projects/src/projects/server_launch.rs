@@ -60,6 +60,10 @@ impl ServerLaunch {
         self.core.kind
     }
 
+    pub(super) fn minecraft_version(&self) -> Option<&str> {
+        self.core.minecraft_version.as_deref()
+    }
+
     pub fn no_gui(&self) -> bool {
         !matches!(
             self.core.kind,
