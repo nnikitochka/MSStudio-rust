@@ -1384,6 +1384,8 @@ third: value
                 } else if self.show_menu {
                     self.show_menu = false;
                     true
+                } else if self.cancel_configuration_secret() == Effect::Changed {
+                    true
                 } else {
                     self.set_focus(FocusTarget::Editor)
                 }

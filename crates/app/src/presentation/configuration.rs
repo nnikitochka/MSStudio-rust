@@ -625,7 +625,17 @@ impl Presentation {
     }
 
     pub(super) fn cancel_configuration_secret(&mut self) -> Effect {
-        if self.configuration.secret.take().is_some() {
+        let pending = matches!(
+            self.configuration.pending,
+            Some(ConfigurationPending::Load {
+                intent: ConfigurationIntent::Reveal | ConfigurationIntent::Secret(_),
+                ..
+            })
+        );
+        if pending {
+            self.configuration.pending = None;
+        }
+        if self.configuration.secret.take().is_some() || pending {
             Effect::Changed
         } else {
             Effect::None
