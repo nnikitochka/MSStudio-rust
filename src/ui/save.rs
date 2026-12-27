@@ -379,3 +379,64 @@ impl Studio {
         }
     }
 }
+
+/// Быстрое отпускание Ctrl может попасть в тот же кадр, что и нажатие S.
+/// Проверяем модификаторы самого события, а не итоговое состояние клавиатуры.
+pub(super) fn consume_nbt_save_key(events: &mut Vec<eframe::egui::Event>) -> bool {
+    use eframe::egui::{Event, Key};
+    let mut consumed = false;
+    events.retain(|event| {
+        let save = matches!(
+            event,
+            Event::Key {
+                key: Key::S,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
+        );
+        consumed |= save;
+        !save
+    });
+    consumed
+}
+
+#[cfg(test)]
+mod nbt_shortcut_tests {
+    use super::*;
+    use eframe::egui::{Event, Key, Modifiers};
+
+    fn s(pressed: bool, modifiers: Modifiers, repeat: bool) -> Event {
+        Event::Key {
+            key: Key::S,
+            physical_key: Some(Key::S),
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn nbt_save_uses_modifier_at_press_even_if_ctrl_was_released_in_this_frame() {
+        let release = s(false, Modifiers::NONE, false);
+        let paste = Event::Paste("42L".into());
+        let alternatives = [
+            s(true, Modifiers::SHIFT | Modifiers::CTRL, false),
+            s(true, Modifiers::ALT | Modifiers::CTRL, false),
+            s(true, Modifiers::NONE, false),
+            s(true, Modifiers::CTRL, true),
+        ];
+        let mut events = vec![
+            paste.clone(),
+            s(true, Modifiers::CTRL, false),
+            release.clone(),
+        ];
+        events.extend(alternatives.clone());
+        assert!(consume_nbt_save_key(&mut events));
+        let mut remaining = vec![paste, release];
+        remaining.extend(alternatives);
+        assert_eq!(events, remaining);
+        assert!(!consume_nbt_save_key(&mut events));
+    }
+}

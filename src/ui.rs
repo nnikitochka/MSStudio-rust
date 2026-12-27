@@ -403,11 +403,7 @@ impl Studio {
                 && model.menu.is_none()
                 && let Some(document) = &model.editor.document
                 && document.nbt_edit.is_some()
-                && mods.ctrl
-                && !mods.shift
-                && !mods.alt
-                && !mods.mac_cmd
-                && input.consume_key(Modifiers::CTRL, KeyboardKey::S)
+                && save::consume_nbt_save_key(&mut input.events)
             {
                 actions.push(Action::SaveNbt(document.id));
             }
