@@ -431,9 +431,9 @@ mod tests {
         let find = find::EditorFind::default();
         assert!(prepare(&context, &document, owner, true, &find).is_none());
         assert!(cancel.load(Relaxed));
-        send.send(Some(vec![6..11])).unwrap();
+        send.send(Some(std::iter::once(6..11).collect())).unwrap();
         let fresh = prepare(&context, &document, owner, true, &find).unwrap();
-        assert_eq!(fresh.ranges.as_ref(), &[17..21]);
+        assert_eq!(fresh.ranges.as_ref(), std::slice::from_ref(&(17..21)));
         document.editor_buffer.as_mut().unwrap().caret_count = 2;
         assert!(prepare(&context, &document, owner, true, &find).is_none());
     }

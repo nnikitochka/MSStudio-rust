@@ -373,14 +373,20 @@ mod tests {
         let text = format!("{query}\n{alternate}");
         let got =
             Matches::selection_occurrences(&text, 0..query.len(), Options::default(), || false);
-        assert_eq!(got.unwrap(), [query.len() + 1..text.len()]);
+        assert_eq!(
+            got.unwrap().as_slice(),
+            std::slice::from_ref(&(query.len() + 1..text.len()))
+        );
     }
 
     #[test]
     fn selection_scan_cancels_between_blocks_and_preserves_cross_boundary_matches() {
         let text = format!("Kabc {}KAbc", " ".repeat(SCAN_BLOCK - 7));
         let got = Matches::selection_occurrences(&text, 0..4, Options::default(), || false);
-        assert_eq!(got.unwrap(), [text.find('K').unwrap()..text.len()]);
+        assert_eq!(
+            got.unwrap().as_slice(),
+            std::slice::from_ref(&(text.find('K').unwrap()..text.len()))
+        );
         let no_match = format!("key {}", " ".repeat(4 * SCAN_BLOCK));
         let mut calls = 0;
         let stopped = Matches::selection_occurrences(&no_match, 0..3, Options::default(), || {
