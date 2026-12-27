@@ -121,7 +121,7 @@ fn collect_tree_selection_keys(
     input: &mut eframe::egui::InputState,
     scope: (
         crate::workspace::TreePanel,
-        msstudio::projects::ServerRootId,
+        Option<msstudio::projects::ServerRootId>,
         u64,
     ),
     actions: &mut Vec<Action>,
@@ -144,7 +144,7 @@ fn collect_tree_selection_keys(
             return true;
         }
         if *key == KeyboardKey::A && modifiers.command && !modifiers.shift {
-            if !repeat {
+            if !repeat && let Some(root) = root {
                 actions.push(Action::SelectAllTree(panel, root, epoch));
             }
             return false;
@@ -176,7 +176,16 @@ fn collect_tree_selection_keys(
             KeyboardKey::ArrowRight if mode == TreeSelectionMode::Replace => TreeMovement::Right,
             _ => return true,
         };
-        actions.push(Action::MoveTreeRange(panel, root, epoch, movement, mode));
+        if let Some(root) = root {
+            actions.push(Action::MoveTreeRange(panel, root, epoch, movement, mode));
+        } else if mode == TreeSelectionMode::Replace {
+            // Дерево без физической сборки сохраняет обычную навигацию,
+            // но не создаёт scoped групповые операции.
+            actions.push(match panel {
+                crate::workspace::TreePanel::Files => Action::MoveTreeSelection(movement),
+                crate::workspace::TreePanel::Plugins => Action::MovePluginSelection(movement),
+            });
+        }
         false
     });
 }
@@ -448,12 +457,12 @@ impl Studio {
                     model
                         .plugins
                         .as_ref()
-                        .and_then(|panel| Some((TreePanel::Plugins, panel.root?, panel.epoch)))
+                        .map(|panel| (TreePanel::Plugins, panel.root, panel.epoch))
                 } else {
                     model
                         .project
                         .as_ref()
-                        .and_then(|panel| Some((TreePanel::Files, panel.root?, panel.epoch)))
+                        .map(|panel| (TreePanel::Files, panel.root, panel.epoch))
                 };
                 if let Some(scope) = scope {
                     collect_tree_selection_keys(input, scope, actions);
@@ -2322,7 +2331,11 @@ mod tests {
             |ui| {
                 ui.input_mut(|input| {
                     let mut actions = Vec::new();
-                    collect_tree_selection_keys(input, (TreePanel::Plugins, root, 3), &mut actions);
+                    collect_tree_selection_keys(
+                        input,
+                        (TreePanel::Plugins, Some(root), 3),
+                        &mut actions,
+                    );
                     assert_eq!(
                         actions,
                         [
