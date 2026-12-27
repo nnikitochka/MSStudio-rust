@@ -1,7 +1,7 @@
 //! Меню контекстных подсказок. Редактор остаётся владельцем ввода и документа.
 use eframe::egui::{
-    self, Context, Event, FontId, Frame, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, pos2,
-    vec2,
+    self, Align2, Context, Event, FontId, Frame, Id, Key, Modifiers, Rect, ScrollArea, Sense,
+    Stroke, pos2, vec2,
 };
 
 use crate::{
@@ -11,7 +11,12 @@ use crate::{
         NotificationSource,
     },
     theme::metrics,
-    ui::{Studio, scroll::IslandScrollArea, widgets::color},
+    ui::{
+        Studio,
+        icons::{Icon, glyph},
+        scroll::IslandScrollArea,
+        widgets::color,
+    },
     workspace::TextSource,
 };
 
@@ -19,6 +24,7 @@ use crate::{
 pub(in crate::ui) struct CompletionUi {
     requested: Option<CompletionTarget>,
     popup: Option<Popup>,
+    sort_by_name: bool,
 }
 
 struct Popup {
@@ -26,13 +32,19 @@ struct Popup {
     matches: Vec<usize>,
     selected: usize,
     last_clicked: Option<usize>,
+    selection_touched: bool,
     offset: f32,
     visible_rows: usize,
+    viewport_height: Option<f32>,
     row_height: f32,
     scroll_to: Option<f32>,
     width: f32,
     above: bool,
     rect: Option<Rect>,
+    options_open: bool,
+    options_rect: Option<Rect>,
+    sort_by_name: bool,
+    empty_hint: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -46,18 +58,25 @@ enum Navigation {
 impl Popup {
     fn new(items: CompletionItems) -> Self {
         let matches = items.matching_indices();
+        let empty_hint = matches.is_empty();
         Self {
             items,
             matches,
             selected: 0,
             last_clicked: None,
+            selection_touched: false,
             offset: 0.,
             visible_rows: metrics::COMPLETION_VISIBLE_ROWS,
+            viewport_height: None,
             row_height: metrics::COMPLETION_ROW_HEIGHT,
             scroll_to: Some(0.),
             width: 0.,
             above: false,
             rect: None,
+            options_open: false,
+            options_rect: None,
+            sort_by_name: false,
+            empty_hint,
         }
     }
 
@@ -72,27 +91,44 @@ impl Popup {
         if count == 0 {
             return;
         }
-        let page = self.visible_rows.saturating_sub(1).max(1);
+        self.selection_touched = true;
         let mut offset = self.scroll_to.unwrap_or(self.offset);
         let last = count - 1;
-        let down = matches!(movement, Navigation::Down | Navigation::PageDown);
-        self.selected = match movement {
-            Navigation::Up => self.selected.checked_sub(1).unwrap_or(last),
-            Navigation::Down => (self.selected + 1) % count,
-            Navigation::PageUp => self.selected.saturating_sub(page),
-            Navigation::PageDown => self.selected.saturating_add(page).min(last),
-        };
         let row = self.row_height;
-        let height = self.visible_rows as f32 * row;
-        if matches!(movement, Navigation::PageUp | Navigation::PageDown) {
-            offset += if down {
-                page as f32 * row
+        let height = self
+            .viewport_height
+            .unwrap_or(self.visible_rows as f32 * row);
+        let down = matches!(movement, Navigation::Down | Navigation::PageDown);
+        let paging = matches!(movement, Navigation::PageUp | Navigation::PageDown);
+        if paging {
+            // Swing JList считает и частично видимые строки на обеих
+            // границах. PageUp/Down оставляет одну общую строку страницы.
+            let first = (offset / row).floor() as usize;
+            let last_exclusive = (((offset + height) / row).ceil() as usize).min(count);
+            let page = last_exclusive.saturating_sub(first + 1);
+            self.selected = if down {
+                self.selected.saturating_add(page).min(last)
             } else {
-                -(page as f32 * row)
+                self.selected.saturating_sub(page)
+            };
+            offset = if down {
+                first.saturating_add(page).min(last)
+            } else {
+                first.saturating_sub(page)
+            } as f32
+                * row;
+        } else {
+            self.selected = if down {
+                (self.selected + 1) % count
+            } else {
+                self.selected.checked_sub(1).unwrap_or(last)
             };
         }
-        let top = self.selected.saturating_sub(if down { 0 } else { 2 }) as f32 * row;
-        let bottom = (self.selected + if down { 3 } else { 1 }).min(count) as f32 * row;
+        let top = self
+            .selected
+            .saturating_sub(if paging || down { 0 } else { 2 }) as f32
+            * row;
+        let bottom = (self.selected + if !paging && down { 3 } else { 1 }).min(count) as f32 * row;
         if top < offset {
             offset = top;
         } else if bottom > offset + height {
@@ -101,12 +137,36 @@ impl Popup {
         self.scroll_to = Some(offset.clamp(0., (count as f32 * row - height).max(0.)));
     }
 
+    fn close_options(&mut self) {
+        self.options_open = false;
+        self.options_rect = None;
+    }
+
+    fn toggle_sort(&mut self) -> bool {
+        self.sort_by_name = !self.sort_by_name;
+        self.refilter();
+        self.close_options();
+        self.sort_by_name
+    }
+
     fn refilter(&mut self) {
         self.last_clicked = None;
-        let previous = self.selected_index();
+        let previous = self
+            .selection_touched
+            .then(|| self.selected_index())
+            .flatten();
         self.matches = self.items.matching_indices();
+        // Алфавитный режим меняет порядок строк, но не лучший результат
+        // по префиксу, от которого зависит Enter без ручного выбора.
+        let best = self.matches.first().copied();
+        if self.sort_by_name {
+            self.matches
+                .sort_unstable_by(|&a, &b| self.items.names[a].cmp(&self.items.names[b]));
+        }
+        let position = |index| self.matches.iter().position(|&i| i == index);
         self.selected = previous
-            .and_then(|index| self.matches.iter().position(|&i| i == index))
+            .and_then(position)
+            .or_else(|| best.and_then(position))
             .unwrap_or(0);
         self.offset = 0.;
         self.scroll_to = Some(self.selected.saturating_sub(1) as f32 * self.row_height);
@@ -124,12 +184,17 @@ impl CompletionUi {
         if super::surface::widget_id(target.epoch, target.id, target.generation) != owner {
             return None;
         }
-        Some(self.popup.as_ref()?.items.range.start)
+        let popup = self.popup.as_ref()?;
+        (!popup.empty_hint).then_some(popup.items.range.start)
     }
 
-    pub(super) fn bounds(&self, owner: Id) -> Option<Rect> {
-        self.anchor_start(owner)?;
-        self.popup.as_ref()?.rect
+    pub(super) fn bounds(&self, owner: Id) -> [Option<Rect>; 2] {
+        if self.anchor_start(owner).is_none() {
+            return [None, None];
+        }
+        self.popup
+            .as_ref()
+            .map_or([None, None], |popup| [popup.rect, popup.options_rect])
     }
 }
 
@@ -200,11 +265,11 @@ impl Studio {
             return;
         };
         if popup.items.prefix != old_prefix {
-            popup.refilter();
-            if popup.matches.is_empty() {
+            if popup.empty_hint {
                 self.completion.close();
                 return;
             }
+            popup.refilter();
         }
         self.completion.requested = Some(target);
     }
@@ -225,7 +290,14 @@ impl Studio {
                 self.presentation
                     .notify_error(NotificationSource::Extensions, detail);
             }
-            CompletionOutcome::Ready(items) => self.completion.popup = Some(Popup::new(items)),
+            CompletionOutcome::Ready(items) => {
+                let mut popup = Popup::new(items);
+                popup.sort_by_name = self.completion.sort_by_name;
+                if popup.sort_by_name {
+                    popup.refilter();
+                }
+                self.completion.popup = Some(popup);
+            }
         }
         ctx.request_repaint();
     }
@@ -258,14 +330,33 @@ impl Studio {
         if !owned {
             return;
         }
+        if self
+            .completion
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.empty_hint)
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key { pressed: true, .. }
+                            | Event::Text(_)
+                            | Event::MouseWheel { .. }
+                            | Event::PointerButton { pressed: true, .. }
+                    )
+                })
+            })
+        {
+            self.completion.close();
+        }
         if self.completion.requested.is_some() {
             if self.completion.popup.as_ref().is_some_and(|popup| {
                 ctx.input(|input| {
                     input.pointer.any_pressed()
-                        && input
-                            .pointer
-                            .interact_pos()
-                            .is_some_and(|pos| !popup.rect.is_some_and(|rect| rect.contains(pos)))
+                        && input.pointer.interact_pos().is_some_and(|pos| {
+                            !popup.rect.is_some_and(|rect| rect.contains(pos))
+                                && !popup.options_rect.is_some_and(|rect| rect.contains(pos))
+                        })
                 })
             }) {
                 self.completion.close();
@@ -297,11 +388,16 @@ impl Studio {
 
     fn handle_lookup_keys(&mut self, ctx: &Context) {
         while self.completion.requested.is_some() {
-            let has_items = self
+            let list_open = self
                 .completion
                 .popup
                 .as_ref()
-                .is_some_and(|popup| !popup.matches.is_empty());
+                .is_some_and(|popup| !popup.empty_hint);
+            let options_open = self
+                .completion
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.options_open);
             let next = ctx.input(|input| {
                 input.events.iter().enumerate().find_map(|(index, event)| {
                     let Event::Key {
@@ -317,7 +413,12 @@ impl Studio {
                         return None;
                     }
                     (matches!(key, Key::Escape)
-                        || has_items
+                        || options_open
+                            && matches!(
+                                key,
+                                Key::Space | Key::Enter | Key::Tab | Key::ArrowUp | Key::ArrowDown
+                            )
+                        || list_open
                             && matches!(
                                 key,
                                 Key::ArrowUp
@@ -354,21 +455,51 @@ impl Studio {
                 self.completion.close();
                 return;
             }
+            // Tab остаётся обычным вводом при пустом списке. Решение
+            // принимается после предыдущих событий, например Backspace.
+            if key == Key::Tab
+                && !options_open
+                && self
+                    .completion
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.matches.is_empty())
+            {
+                return;
+            }
             ctx.input_mut(|input| {
                 input.events.remove(index);
-                if key == Key::Tab
-                    && matches!(input.events.get(index), Some(Event::Text(text)) if text == "\t")
+                if (key == Key::Tab && matches!(input.events.get(index), Some(Event::Text(text)) if text == "\t"))
+                    || (options_open && key == Key::Space && matches!(input.events.get(index), Some(Event::Text(text)) if text == " "))
                 {
                     input.events.remove(index);
                 }
             });
             if key == Key::Escape {
+                if let Some(popup) = &mut self.completion.popup
+                    && popup.options_open
+                {
+                    popup.close_options();
+                    return;
+                }
                 self.completion.close();
                 return;
             }
             let Some(popup) = &mut self.completion.popup else {
                 return;
             };
+            if popup.options_open {
+                match key {
+                    Key::Enter | Key::Space => {
+                        self.completion.sort_by_name = popup.toggle_sort();
+                    }
+                    Key::Tab => {
+                        popup.close_options();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match key {
                 Key::ArrowUp => popup.navigate(Navigation::Up),
                 Key::ArrowDown => popup.navigate(Navigation::Down),
@@ -376,7 +507,7 @@ impl Studio {
                 Key::PageDown => popup.navigate(Navigation::PageDown),
                 Key::Enter | Key::Tab => {
                     let selected = popup.selected;
-                    self.accept_completion(ctx, selected);
+                    self.accept_completion(ctx, selected, key == Key::Tab);
                     return;
                 }
                 _ => unreachable!(),
@@ -384,7 +515,7 @@ impl Studio {
         }
     }
 
-    fn accept_completion(&mut self, ctx: &Context, index: usize) {
+    fn accept_completion(&mut self, ctx: &Context, index: usize, replace_suffix: bool) {
         let target = self.completion.requested.take();
         let popup = self.completion.popup.take();
         if let (Some(target), Some(popup)) = (target, popup)
@@ -396,10 +527,18 @@ impl Studio {
         {
             let mut text = name.clone();
             if popup.items.needs_colon {
-                text.push(':');
+                text.push_str(": ");
             }
+            // IDEA: Enter вставляет вместо набранного префикса, Tab
+            // заменяет и остаток ключа. Разделитель добавляем только если
+            // его нет в исходнике, независимо от способа принятия.
+            let range = if replace_suffix {
+                popup.items.range
+            } else {
+                popup.items.range.start..target.caret
+            };
             let owner = super::surface::widget_id(target.epoch, target.id, target.generation);
-            self.apply_editor_batch(ctx, target.edit(popup.items.range, text));
+            self.apply_editor_batch(ctx, target.edit(range, text));
             ctx.memory_mut(|memory| memory.request_focus(owner));
         }
     }
@@ -429,45 +568,96 @@ impl Studio {
 
         let palette = self.palette;
         let font = FontId::monospace(super::typography::Typography::from_context(ctx).font_size());
-        let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
-        let row = metrics::COMPLETION_ROW_HEIGHT.max(font.size + 4.);
-        popup.row_height = row;
+        let ui_font = FontId::proportional(metrics::BODY_SIZE);
         let screen = ctx.content_rect();
         let inset = metrics::COMPLETION_BODY_INSET;
         let indent = metrics::COMPLETION_TEXT_INSET;
+        let hint = self.localization.text(Label::CompletionHint);
+        let material = self.localization.text(Label::CompletionMaterial);
+        let row = metrics::COMPLETION_ROW_HEIGHT.max(font.size + 4.);
+        popup.row_height = row;
+
+        // Явный Ctrl+Space без результатов: в IDEA это небольшая подсказка
+        // над кареткой, а не пустой список с фиктивной выбранной строкой.
+        if popup.empty_hint {
+            let empty = self.localization.text(Label::CompletionEmpty);
+            let galley = ctx.fonts_mut(|fonts| {
+                fonts.layout_no_wrap(empty.into(), ui_font, color(palette.primary))
+            });
+            let width = galley.size().x + 24.;
+            let x = anchor
+                .left()
+                .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+            let result = egui::Area::new(Id::unique("editor-completion-empty"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(pos2(x, (anchor.top() - 42.).max(screen.top())))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(color(palette.popup))
+                        .stroke(Stroke::new(1., color(palette.completion_border)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 12))
+                        .show(ui, |ui| {
+                            ui.label(empty);
+                        });
+                });
+            popup.rect = Some(result.response.rect);
+            return;
+        }
+
+        // AWT использует целые advance (8 физических px при 13 px/100%).
+        // Подравниваем только расстояние между знаками, не меняя размер букв
+        // и не затрагивая типографику самого документа.
+        let pixels_per_point = ctx.pixels_per_point();
+        let natural_cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
+        let cell = (natural_cell * pixels_per_point).round() / pixels_per_point;
+        let text_format = |ink| egui::TextFormat {
+            extra_letter_spacing: cell - natural_cell,
+            ..egui::TextFormat::simple(font.clone(), ink)
+        };
+        let mut type_job = egui::text::LayoutJob::default();
+        type_job.append(material, 0., text_format(color(palette.secondary)));
+        let type_galley = ctx.fonts_mut(|fonts| fonts.layout_job(type_job));
+        let type_width = type_galley.size().x;
+        let text_offset = vec2(-1., 1.) / pixels_per_point;
+        let hint_width = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(hint.into(), ui_font.clone(), color(palette.secondary))
+                .size()
+                .x
+        });
+        // Как LookupCellRenderer: ширина растёт по видимым элементам,
+        // а не по произвольно длинному имени в конце каталога.
+        let first = (popup.scroll_to.unwrap_or(popup.offset) / row).floor() as usize;
         let longest = popup
             .matches
             .iter()
+            .skip(first.min(popup.matches.len().saturating_sub(1)))
+            .take(metrics::COMPLETION_VISIBLE_ROWS + 2)
             .map(|&i| popup.items.names[i].len())
             .max()
             .unwrap_or(0);
-        let empty = self.localization.text(Label::MaterialsEmpty);
-        let preferred = if longest == 0 {
-            ctx.fonts_mut(|fonts| {
-                fonts
-                    .layout_no_wrap(empty.into(), font.clone(), color(palette.completion_text))
-                    .size()
-                    .x
-            })
-        } else {
-            longest as f32 * cell
-        };
-        popup.width = popup
-            .width
-            .max(preferred + indent * 2. + metrics::SCROLLBAR_WIDTH + 2.);
+        let preferred = (longest as f32 * cell
+            + indent
+            + type_width
+            + 24.
+            + metrics::COMPLETION_TYPE_INSET
+            + 2.)
+            .max(hint_width + 2. * metrics::COMPLETION_FOOTER_INSET + 24.)
+            .max(metrics::COMPLETION_MIN_WIDTH);
+        popup.width = popup.width.max(preferred);
         let width = popup
             .width
             .min(metrics::COMPLETION_MAX_WIDTH)
             .min(screen.width());
-        let desired_rows = popup
-            .matches
-            .len()
-            .clamp(1, metrics::COMPLETION_VISIBLE_ROWS);
-        let desired_height = desired_rows as f32 * row + 2. * inset + 2.;
+        let rows = (popup.matches.len().max(1) as f32)
+            .min(metrics::COMPLETION_VISIBLE_ROWS as f32 + metrics::COMPLETION_PARTIAL_ROW);
+        let chrome =
+            inset + metrics::COMPLETION_BOTTOM_INSET + metrics::COMPLETION_FOOTER_HEIGHT + 2.;
+        let desired_height = rows * row + chrome;
         let space_above = (anchor.top() - screen.top()).max(0.);
         let space_below = (screen.bottom() - anchor.bottom()).max(0.);
-        // Как LookupUi: после выбора верхней стороны не прыгаем обратно
-        // при уменьшении количества совпадений.
         if !popup.above && desired_height > space_below && space_above > space_below {
             popup.above = true;
         }
@@ -476,9 +666,10 @@ impl Studio {
         } else {
             space_below
         };
-        let available_rows = ((space - 2. * inset - 2.) / row).floor().max(1.) as usize;
-        popup.visible_rows = available_rows.min(desired_rows);
-        let height = popup.visible_rows as f32 * row + 2. * inset + 2.;
+        let list_height = (rows * row).min((space - chrome).max(row));
+        popup.visible_rows = (list_height / row).floor().max(1.) as usize;
+        popup.viewport_height = Some(list_height);
+        let height = list_height + chrome;
         let x = (anchor.left() - indent - 1.)
             .clamp(screen.left(), (screen.right() - width).max(screen.left()));
         let y = if popup.above {
@@ -487,6 +678,7 @@ impl Studio {
             anchor.bottom()
         };
         let mut accepted = None;
+        let mut options_button = None;
         let result = egui::Area::new(Id::unique("editor-key-completion"))
             .order(egui::Order::Foreground)
             .movable(false)
@@ -494,111 +686,274 @@ impl Studio {
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(color(palette.completion_background))
-                    .stroke(Stroke::new(1., color(palette.outline)))
-                    .corner_radius(8)
+                    .stroke(Stroke::new(1., color(palette.completion_border)))
+                    .corner_radius(0)
                     .shadow(ui.style().visuals.popup_shadow)
-                    .inner_margin(egui::Margin::symmetric(0, inset as i8))
                     .show(ui, |ui| {
                         ui.set_width((width - 2.).max(1.));
                         ui.spacing_mut().item_spacing.y = 0.;
-                        let list_height = row * popup.visible_rows as f32;
+                        ui.add_space(inset);
                         let mut scroll = ScrollArea::vertical()
                             .max_height(list_height)
-                            .min_scrolled_height(list_height.min(64.))
-                            .auto_shrink([false, true])
+                            .min_scrolled_height(list_height)
+                            .auto_shrink([false, false])
                             .animated(false);
                         if let Some(offset) = popup.scroll_to.take() {
                             scroll = scroll.vertical_scroll_offset(offset);
                         }
-                        let count = popup.matches.len().max(1);
-                        let output = scroll.show_island_rows(ui, row, count, |ui, rows| {
-                            for index in rows {
-                                let (rect, response) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), row),
-                                    Sense::CLICK,
-                                );
-                                if !popup.matches.is_empty()
-                                    && (response.clicked()
-                                        || response.is_pointer_button_down_on()
-                                            && ctx.input(|input| input.pointer.primary_down()))
-                                {
-                                    popup.selected = index;
-                                    ctx.memory_mut(|memory| memory.request_focus(owner));
-                                    if response.clicked() {
-                                        // egui считает серии кликов всего окна, а lookup —
-                                        // только клики по своей строке текущего сеанса.
-                                        let same_row = popup.last_clicked == Some(index);
-                                        if same_row
-                                            && (response.double_clicked()
-                                                || response.triple_clicked())
-                                        {
-                                            accepted = Some(index);
+                        let output = scroll.show_island_rows(
+                            ui,
+                            row,
+                            popup.matches.len().max(1),
+                            |ui, rows| {
+                                for index in rows {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), row),
+                                        Sense::CLICK,
+                                    );
+                                    if !popup.matches.is_empty()
+                                        && (response.clicked()
+                                            || response.is_pointer_button_down_on()
+                                                && ctx.input(|input| input.pointer.primary_down()))
+                                    {
+                                        popup.selected = index;
+                                        popup.selection_touched = true;
+                                        popup.close_options();
+                                        ctx.memory_mut(|memory| memory.request_focus(owner));
+                                        if response.clicked() {
+                                            let same_row = popup.last_clicked == Some(index);
+                                            if same_row
+                                                && (response.double_clicked()
+                                                    || response.triple_clicked())
+                                            {
+                                                accepted = Some(index);
+                                            }
+                                            popup.last_clicked = Some(index);
                                         }
-                                        popup.last_clicked = Some(index);
                                     }
-                                }
-                                let selected = index == popup.selected && !popup.matches.is_empty();
-                                if selected || response.hovered() && !popup.matches.is_empty() {
-                                    let highlight = rect.shrink2(vec2(inset, 0.));
-                                    let fill = if selected {
-                                        color(palette.completion_selection)
-                                    } else {
-                                        color(palette.completion_hover)
-                                    };
-                                    ui.painter().rect_filled(
-                                        highlight,
-                                        metrics::COMPLETION_SELECTION_RADIUS,
-                                        fill,
+                                    // JList IDEA не меняет ни фон, ни выбор при простом hover.
+                                    if index == popup.selected {
+                                        ui.painter().rect_filled(
+                                            rect.shrink2(vec2(inset, 0.)),
+                                            metrics::COMPLETION_SELECTION_RADIUS,
+                                            color(palette.completion_selection),
+                                        );
+                                    }
+                                    if response.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Default);
+                                    }
+                                    if popup.matches.is_empty() {
+                                        ui.painter().text(
+                                            pos2(rect.left() + indent, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            self.localization.text(Label::CompletionEmpty),
+                                            font.clone(),
+                                            color(palette.completion_text),
+                                        );
+                                        continue;
+                                    }
+                                    let model_index = popup.matches[index];
+                                    let text = &popup.items.names[model_index];
+                                    let label = color(palette.completion_text);
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let mut previous = 0;
+                                    for matched in popup.items.matching_fragments(model_index) {
+                                        job.append(
+                                            &text[previous..matched.start],
+                                            0.,
+                                            text_format(label),
+                                        );
+                                        job.append(
+                                            &text[matched.clone()],
+                                            0.,
+                                            text_format(color(palette.completion_match)),
+                                        );
+                                        previous = matched.end;
+                                    }
+                                    job.append(&text[previous..], 0., text_format(label));
+                                    let galley = ui.painter().layout_job(job);
+                                    let painter =
+                                        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                                    property_icon(
+                                        &painter,
+                                        pos2(
+                                            rect.left() + metrics::COMPLETION_ICON_CENTER,
+                                            rect.center().y - 0.5 / pixels_per_point,
+                                        ),
+                                        palette,
+                                    );
+                                    let right = rect.right() - metrics::COMPLETION_TYPE_INSET;
+                                    let text_clip = Rect::from_min_max(
+                                        pos2(rect.left() + indent, rect.top()),
+                                        pos2(
+                                            (right - type_width - 12.).max(rect.left() + indent),
+                                            rect.bottom(),
+                                        ),
+                                    );
+                                    let text_pos = pos2(
+                                        rect.left() + indent,
+                                        rect.center().y - galley.size().y / 2.,
+                                    ) + text_offset;
+                                    painter
+                                        .with_clip_rect(text_clip.intersect(painter.clip_rect()))
+                                        .galley(text_pos, galley, label);
+                                    painter.galley(
+                                        Align2::RIGHT_CENTER
+                                            .anchor_size(
+                                                pos2(right, rect.center().y + text_offset.y),
+                                                type_galley.size(),
+                                            )
+                                            .min,
+                                        type_galley.clone(),
+                                        color(palette.secondary),
                                     );
                                 }
-                                if response.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Default);
-                                }
-                                let text = popup
-                                    .matches
-                                    .get(index)
-                                    .map(|&i| popup.items.names[i].as_str())
-                                    .unwrap_or(empty);
-                                let label = if popup.matches.is_empty() {
-                                    color(palette.muted)
-                                } else {
-                                    color(palette.completion_text)
-                                };
-                                let mut job = egui::text::LayoutJob::default();
-                                let matched = if popup.matches.is_empty() {
-                                    0
-                                } else {
-                                    popup.items.prefix.len()
-                                };
-                                let (prefix, rest) = text.split_at(matched);
-                                job.append(
-                                    prefix,
-                                    0.,
-                                    egui::TextFormat::simple(
-                                        font.clone(),
-                                        color(palette.completion_match),
-                                    ),
-                                );
-                                job.append(rest, 0., egui::TextFormat::simple(font.clone(), label));
-                                let galley = ui.painter().layout_job(job);
-                                let text_pos = pos2(
-                                    rect.left() + indent,
-                                    rect.center().y - galley.size().y / 2.,
-                                );
-                                ui.painter()
-                                    .with_clip_rect(rect.intersect(ui.clip_rect()))
-                                    .galley(text_pos, galley, label);
-                            }
-                        });
+                            },
+                        );
                         popup.offset = output.state.clamped_offset().y;
+                        ui.add_space(metrics::COMPLETION_BOTTOM_INSET);
+                        let (footer, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), metrics::COMPLETION_FOOTER_HEIGHT),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(footer, 0, color(palette.popup));
+                        let button = Rect::from_center_size(
+                            pos2(footer.right() - 21., footer.center().y),
+                            vec2(20., 20.),
+                        );
+                        let label_rect =
+                            Rect::from_min_max(footer.min, pos2(button.left(), footer.bottom()));
+                        ui.painter().with_clip_rect(label_rect).text(
+                            pos2(
+                                footer.left() + metrics::COMPLETION_FOOTER_INSET,
+                                footer.center().y,
+                            ) + text_offset,
+                            Align2::LEFT_CENTER,
+                            hint,
+                            ui_font.clone(),
+                            color(palette.secondary),
+                        );
+                        let response = ui.interact(
+                            button,
+                            ui.make_persistent_id("lookup-options"),
+                            Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                self.localization.text(Label::CompletionOptions),
+                            )
+                        });
+                        if response.hovered() || popup.options_open {
+                            ui.painter()
+                                .rect_filled(button, 4, color(palette.toolbar_hover));
+                        }
+                        lookup_more_icon(ui.painter(), button.center(), palette);
+                        if response.clicked() {
+                            popup.options_open = !popup.options_open;
+                            ctx.memory_mut(|memory| memory.request_focus(owner));
+                        }
+                        options_button = Some(button);
                     });
             });
         popup.rect = Some(result.response.rect);
+        popup.options_rect = None;
+        if popup.options_open
+            && let Some(button) = options_button
+        {
+            let option_width = 249.0_f32.min(screen.width());
+            let option_height = 30.;
+            let menu_x = button.left().clamp(
+                screen.left(),
+                (screen.right() - option_width).max(screen.left()),
+            );
+            let menu_y = if button.bottom() + option_height + 2. <= screen.bottom() {
+                button.bottom() + 2.
+            } else {
+                button.top() - option_height - 2.
+            };
+            let menu = egui::Area::new(Id::unique("editor-completion-options"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(pos2(menu_x, menu_y.max(screen.top())))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(color(palette.popup))
+                        .stroke(Stroke::new(1., color(palette.completion_border)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(3))
+                        .show(ui, |ui| {
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2((option_width - 8.).max(1.), 24.),
+                                Sense::click(),
+                            );
+                            ui.painter().rect_filled(rect, 4, color(palette.selection));
+                            if popup.sort_by_name {
+                                glyph(
+                                    ui.painter(),
+                                    Icon::Check,
+                                    pos2(rect.left() + 12., rect.center().y),
+                                    14.,
+                                    palette.icon,
+                                );
+                            }
+                            ui.painter().text(
+                                pos2(rect.left() + 26., rect.center().y),
+                                Align2::LEFT_CENTER,
+                                self.localization.text(Label::CompletionSortByName),
+                                ui_font,
+                                color(palette.primary),
+                            );
+                            if response.clicked() {
+                                self.completion.sort_by_name = popup.toggle_sort();
+                                ctx.memory_mut(|memory| memory.request_focus(owner));
+                            }
+                        });
+                });
+            if popup.options_open {
+                popup.options_rect = Some(menu.response.rect);
+            }
+        }
+
         if let Some(index) = accepted {
-            self.accept_completion(ctx, index);
+            self.accept_completion(ctx, index, false);
         }
     }
 }
+/// Символ свойства: ключ mapping, не Java-метод и не тип значения YAML.
+fn property_icon(painter: &egui::Painter, center: egui::Pos2, palette: &crate::theme::Palette) {
+    let ink = color(palette.completion_property);
+    let stroke = Stroke::new(1., ink);
+    painter.circle(
+        center,
+        6.5,
+        color(palette.completion_property_background),
+        stroke,
+    );
+    let p = |x, y| center + vec2(x, y);
+    painter.line_segment([p(-1.75, -2.75), p(-1.75, 4.)], stroke);
+    painter.add(egui::Shape::closed_line(
+        (0..12)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * i as f32 / 12.;
+                p(0.5 + 2.25 * angle.cos(), -0.25 + 2.4 * angle.sin())
+            })
+            .collect(),
+        stroke,
+    ));
+}
+
+fn lookup_more_icon(painter: &egui::Painter, center: egui::Pos2, palette: &crate::theme::Palette) {
+    for y in [-5., 0., 5.] {
+        painter.rect_filled(
+            Rect::from_center_size(center + vec2(-1., y), vec2(2., 2.)),
+            0,
+            color(palette.completion_more),
+        );
+    }
+}
+
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
@@ -671,6 +1026,21 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let initial_rect = studio.completion.popup.as_ref().unwrap().rect;
+        frame(&mut studio, vec![Event::Text("z".into())]);
+        let empty_popup = studio
+            .completion
+            .popup
+            .as_ref()
+            .expect("IDEA keeps empty lookup after typing");
+        assert!(empty_popup.matches.is_empty());
+        assert!(!empty_popup.empty_hint);
+        assert_eq!(
+            empty_popup.rect.unwrap().width(),
+            initial_rect.unwrap().width()
+        );
+        frame(&mut studio, vec![key(Key::Backspace)]);
+        assert_eq!(studio.completion.popup.as_ref().unwrap().matches, [0, 1]);
+        assert_eq!(studio.completion.popup.as_ref().unwrap().rect, initial_rect);
         frame(&mut studio, vec![key(Key::ArrowUp)]);
         assert_eq!(studio.completion.popup.as_ref().unwrap().selected, 1);
         assert_eq!(studio.completion.popup.as_ref().unwrap().rect, initial_rect);
@@ -741,7 +1111,13 @@ mod tests {
             "diamond"
         );
         // Ввод и принятие в одном кадре: сначала фильтрация, затем Enter.
-        frame(&mut studio, vec![Event::Text("_".into()), key(Key::Enter)]);
+        frame(&mut studio, vec![Event::Text("_z".into())]);
+        assert!(studio.completion.popup.as_ref().unwrap().matches.is_empty());
+        let empty_target = studio.presentation.completion_target_for_test().unwrap();
+        frame(&mut studio, vec![key(Key::ArrowDown), key(Key::PageUp)]);
+        assert!(studio.presentation.completion_current(&empty_target));
+        // В одном кадре с Enter пустой список сначала восстанавливается.
+        frame(&mut studio, vec![key(Key::Backspace), key(Key::Enter)]);
         assert!(studio.completion.popup.is_none());
         assert_eq!(
             studio
@@ -753,7 +1129,7 @@ mod tests {
                 .document
                 .text
                 .as_ref(),
-            "items:\n  diamond_block:\n"
+            "items:\n  diamond_block: \n"
         );
 
         // Новый сеанс: длинный список и колесо не меняют каретку или выбор.
@@ -791,9 +1167,14 @@ mod tests {
         assert!(studio.presentation.completion_current(&target));
 
         // Двойной клик принимает, одиночный выбор и Escape не меняют файл.
+        studio
+            .presentation
+            .dispatch(Action::SetCaret(fixture.file, 2, 16));
+        frame(&mut studio, vec![]);
+        let target = studio.presentation.completion_target_for_test().unwrap();
         studio.completion.requested = Some(target.clone());
         studio.completion.popup = Some(Popup::new(CompletionItems {
-            range: target.caret..target.caret + "diamond_block".len(),
+            range: target.caret - "diamond_block".len()..target.caret,
             needs_colon: false,
             names: vec!["stone".into(), "stone_bricks".into()],
             prefix: String::new(),
@@ -827,9 +1208,46 @@ mod tests {
                 .document
                 .text
                 .as_ref(),
-            "items:\n  stone:\n"
+            "items:\n  stone: \n"
         );
     }
+    #[test]
+    fn lookup_refilter_reselects_best_only_until_the_user_moves_selection() {
+        let mut popup = Popup::new(CompletionItems {
+            range: 0..0,
+            needs_colon: true,
+            prefix: String::new(),
+            names: vec!["blackstone".into(), "stone".into()],
+        });
+        assert_eq!(popup.selected_index(), Some(0));
+        popup.items.prefix = "stone".into();
+        popup.refilter();
+        assert_eq!(popup.selected_index(), Some(1));
+        assert!(popup.toggle_sort());
+        assert_eq!(popup.matches, [0, 1]);
+        assert_eq!(popup.selected_index(), Some(1));
+        popup.navigate(Navigation::Down);
+        assert_eq!(popup.selected_index(), Some(0));
+        popup.items.prefix = "ston".into();
+        popup.refilter();
+        assert_eq!(popup.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn lookup_page_counts_a_partially_visible_row() {
+        let mut popup = Popup::new(CompletionItems {
+            range: 0..0,
+            needs_colon: true,
+            prefix: String::new(),
+            names: (0..30).map(|i| format!("item_{i:02}")).collect(),
+        });
+        popup.viewport_height = Some(276.);
+        popup.navigate(Navigation::PageDown);
+        assert_eq!((popup.selected, popup.scroll_to), (11, Some(264.)));
+        popup.navigate(Navigation::PageUp);
+        assert_eq!((popup.selected, popup.scroll_to), (0, Some(0.)));
+    }
+
     #[test]
     fn lookup_navigation_preserves_viewport_and_wraps_with_two_row_padding() {
         let mut popup = Popup::new(CompletionItems {

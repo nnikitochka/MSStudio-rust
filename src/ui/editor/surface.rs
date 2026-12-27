@@ -485,7 +485,7 @@ pub(super) struct Surface<'a> {
     markdown_geometry: Option<std::sync::Arc<std::sync::Mutex<markdown::Geometry>>>,
     caret_rect: Option<(Rect, f32)>,
     completion_anchor: Option<Rect>,
-    focused_overlay: Option<Rect>,
+    focused_overlays: [Option<Rect>; 2],
     composition_row: Option<composition::Row>,
     projection: Option<composition_projection::Projection>,
     preview_rendered: Option<composition::Preview>,
@@ -855,7 +855,7 @@ impl<'a> Surface<'a> {
             markdown_geometry: None,
             caret_rect: None,
             completion_anchor: None,
-            focused_overlay: None,
+            focused_overlays: [None, None],
             composition_row: None,
             projection,
             preview_rendered,
@@ -913,7 +913,9 @@ impl<'a> Surface<'a> {
     /// кликом по документу или уходом фокуса. События остаются для списка.
     pub(super) fn preserve_focus_for_overlay(&mut self, bounds: Rect) {
         self.exclude_control_presses(bounds);
-        self.focused_overlay = Some(bounds);
+        if let Some(slot) = self.focused_overlays.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(bounds);
+        }
     }
 
     pub(super) fn composing(&self) -> bool {
@@ -1803,8 +1805,10 @@ impl<'a> Surface<'a> {
                     let command = match event {
                         Event::PointerButton { pos, .. }
                             if self
-                                .focused_overlay
-                                .is_some_and(|bounds| bounds.contains(*pos)) =>
+                                .focused_overlays
+                                .iter()
+                                .flatten()
+                                .any(|bounds| bounds.contains(*pos)) =>
                         {
                             return true;
                         }

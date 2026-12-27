@@ -110,17 +110,133 @@ fn catalog_names(mut names: Vec<String>, lowercase: bool) -> Vec<String> {
 
 impl CompletionItems {
     /// Каталог получен от ядра ровно один раз за сеанс подсказки.
+    /// Сначала непосредственные префиксы, затем подстроки и совпадения
+    /// по частям имён (в том числе d_b → diamond_block).
     pub fn matching_indices(&self) -> Vec<usize> {
-        self.names
+        let mut matches: Vec<_> = self
+            .names
             .iter()
             .enumerate()
             .filter_map(|(index, name)| {
-                name.get(..self.prefix.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(&self.prefix))
-                    .then_some(index)
+                match_text(name, &self.prefix, None).map(|rank| (rank, index))
             })
-            .collect()
+            .collect();
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, index)| index).collect()
     }
+
+    pub fn matching_fragments(&self, index: usize) -> Vec<Range<usize>> {
+        let mut parts = Vec::new();
+        if let Some(name) = self.names.get(index) {
+            match_text(name, &self.prefix, Some(&mut parts));
+        }
+        parts
+    }
+}
+
+/// Границы слов для ASCII-имён материалов. Допускаются непрерывные
+/// совпадения внутри слова, но пропуск внутри одного слова запрещён:
+/// `db` находит diamond_block, а `dmd` не находит diamond.
+fn is_hump_start(name: &[u8], index: usize) -> bool {
+    index == 0
+        || name[index] == b'_'
+        || name[index - 1] == b'_'
+        || (name[index].is_ascii_digit() && !name[index - 1].is_ascii_digit())
+}
+
+fn match_text(
+    name: &str,
+    prefix: &str,
+    mut fragments: Option<&mut Vec<Range<usize>>>,
+) -> Option<(u8, usize)> {
+    if prefix.is_empty() {
+        return Some((0, 0));
+    }
+    let (name, prefix) = (name.as_bytes(), prefix.as_bytes());
+    if name.len() < prefix.len() {
+        return None;
+    }
+    if let Some(start) = name
+        .windows(prefix.len())
+        .position(|part| part.eq_ignore_ascii_case(prefix))
+    {
+        let rank = if start == 0 {
+            0
+        } else if is_hump_start(name, start) {
+            1
+        } else {
+            2
+        };
+        if let Some(parts) = fragments {
+            parts.push(start..start + prefix.len());
+        }
+        return Some((rank, start));
+    }
+    let mut chars = name.iter();
+    if !prefix
+        .iter()
+        .all(|b| chars.any(|c| c.eq_ignore_ascii_case(b)))
+    {
+        return None;
+    }
+
+    // Имена enum ограничены 160 байтами. Считаем достижимые суффиксы
+    // справа налево за O(m*n), без backtracking и аллокаций при ранжировании.
+    // Для подсветки только видимой строки сохраняем переходы между знаками.
+    const NONE: u8 = u8::MAX;
+    const WIDTH: usize = NONE as usize;
+    if name.len() > WIDTH {
+        return None;
+    }
+    let mut suffix = [NONE; WIDTH];
+    let mut current = [NONE; WIDTH];
+    let mut steps = fragments
+        .as_ref()
+        .map(|_| vec![NONE; prefix.len().saturating_sub(1) * name.len()]);
+    for (i, &letter) in prefix.iter().enumerate().rev() {
+        let mut next_hump = None;
+        for (j, &ch) in name.iter().enumerate().rev() {
+            current[j] = NONE;
+            if ch.eq_ignore_ascii_case(&letter) {
+                if i + 1 == prefix.len() {
+                    current[j] = j as u8;
+                } else if let Some(next) = (j + 1 < name.len() && suffix[j + 1] != NONE)
+                    .then_some(j + 1)
+                    .or(next_hump)
+                {
+                    current[j] = suffix[next];
+                    if let Some(steps) = &mut steps {
+                        steps[i * name.len() + j] = next as u8;
+                    }
+                }
+            }
+            if suffix[j] != NONE && is_hump_start(name, j) {
+                next_hump = Some(j);
+            }
+        }
+        std::mem::swap(&mut suffix, &mut current);
+    }
+    let (start, gap) = suffix[..name.len()]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &end)| end != NONE)
+        .map(|(start, &end)| (start, end as usize + 1 - start - prefix.len()))
+        .min_by_key(|&(start, gap)| (!is_hump_start(name, start), gap, start))?;
+    if let (Some(parts), Some(steps)) = (fragments.take(), steps) {
+        let mut index = start;
+        let mut part = index..index + 1;
+        for i in 0..prefix.len() - 1 {
+            index = steps[i * name.len() + index] as usize;
+            if index == part.end {
+                part.end += 1;
+            } else {
+                parts.push(part);
+                part = index..index + 1;
+            }
+        }
+        parts.push(part);
+    }
+    Some((3, gap))
 }
 
 fn updated_key(
@@ -244,6 +360,41 @@ mod tests {
         assert_eq!(items.matching_indices(), [0, 1]);
         assert_eq!(catalog_names(values, false), ["BRICK", "BRICKS", "STONE"]);
     }
+    #[test]
+    fn completion_ranks_prefixes_before_parts_and_highlights_separate_fragments() {
+        let mut items = CompletionItems {
+            names: [
+                "dark_oak",
+                "diamond_block",
+                "block_diamond",
+                "diamond_boots",
+                "stone",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            range: 0..3,
+            needs_colon: true,
+            prefix: "DIA".into(),
+        };
+        assert_eq!(items.matching_indices(), [1, 3, 2]);
+        assert_eq!(
+            items.matching_fragments(2),
+            std::iter::once(6..9).collect::<Vec<_>>()
+        );
+        items.prefix = "di_b".into();
+        assert_eq!(items.matching_indices(), [1, 3]);
+        assert_eq!(items.matching_fragments(1), [0..2, 7..9]);
+        assert!(items.matching_fragments(4).is_empty());
+        items.prefix = "db".into();
+        assert_eq!(items.matching_fragments(1), [0..1, 8..9]);
+        items.prefix = "dmd".into();
+        assert!(items.matching_indices().is_empty());
+
+        let mut parts = Vec::new();
+        assert_eq!(match_text("a_bx_bc", "abc", Some(&mut parts)), Some((3, 4)));
+        assert_eq!(parts, [0..1, 5..7]);
+    }
+
     #[test]
     fn only_key_edit_and_horizontal_caret_changes_keep_the_session() {
         let before = "items:\n  dia:\n    value: 1\n";

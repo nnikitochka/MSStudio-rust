@@ -610,7 +610,7 @@ impl Studio {
         );
         if let Some(surface) = &mut editor_surface {
             inspection::exclude_presses(ui.ctx(), owner, surface);
-            if let Some(bounds) = self.completion.bounds(owner) {
+            for bounds in self.completion.bounds(owner).into_iter().flatten() {
                 surface.preserve_focus_for_overlay(bounds);
             }
             if let Some(bounds) = overlay_hit::Layer::Sticky.previous(ui.ctx(), owner) {

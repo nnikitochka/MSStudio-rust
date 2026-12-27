@@ -26,9 +26,12 @@ pub(crate) struct Palette {
     pub popup: u32,
     pub completion_background: u32,
     pub completion_selection: u32,
-    pub completion_hover: u32,
     pub completion_match: u32,
     pub completion_text: u32,
+    pub completion_property: u32,
+    pub completion_property_background: u32,
+    pub completion_border: u32,
+    pub completion_more: u32,
     pub menu_disabled: u32,
     pub inactive_selection: u32,
     pub inactive_tab: u32,
@@ -180,11 +183,14 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     popup: 0x26282c,
     // IslandSchemeDark LOOKUP_COLOR overrides the general popup background.
     completion_background: 0x27282b,
-    // CompletionPopup: Islands Dark foreground/match, inherited Darcula selection.
-    completion_selection: 0x113a5c,
-    completion_hover: 0x353639,
+    // Фактический Islands Dark IU-262 (кадр lookup), List.activeSelection.
+    completion_selection: 0x2a4371,
     completion_match: 0x538af9,
     completion_text: 0xbcbec4,
+    completion_property: 0xb589ec,
+    completion_property_background: 0x2f2936,
+    completion_border: 0x33353b,
+    completion_more: 0x9fa0a6,
     menu_disabled: 0x4c4f56,
     inactive_selection: 0x33353b,
     inactive_tab: 0x26282c,
@@ -330,7 +336,14 @@ pub(crate) mod metrics {
     pub const COMPLETION_ROW_HEIGHT: f32 = 24.;
     pub const COMPLETION_VISIBLE_ROWS: usize = 11;
     pub const COMPLETION_BODY_INSET: f32 = 4.;
-    pub const COMPLETION_TEXT_INSET: f32 = 8.;
+    pub const COMPLETION_TEXT_INSET: f32 = 32.;
+    pub const COMPLETION_ICON_CENTER: f32 = 19.5;
+    pub const COMPLETION_TYPE_INSET: f32 = 17.;
+    pub const COMPLETION_FOOTER_HEIGHT: f32 = 32.;
+    pub const COMPLETION_FOOTER_INSET: f32 = 12.;
+    pub const COMPLETION_BOTTOM_INSET: f32 = 3.;
+    pub const COMPLETION_MIN_WIDTH: f32 = 317.;
+    pub const COMPLETION_PARTIAL_ROW: f32 = 0.5;
     pub const COMPLETION_SELECTION_RADIUS: f32 = 4.;
     pub const COMPLETION_MAX_WIDTH: f32 = 500.;
 
