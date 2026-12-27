@@ -53,6 +53,8 @@ pub(super) struct Shared {
     state: Mutex<State>,
     signal: SyncSender<()>,
     wake: Box<dyn Fn() + Send + Sync>,
+    #[cfg(test)]
+    idle: Mutex<Option<mpsc::Sender<u64>>>,
 }
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -180,6 +182,8 @@ impl DirectoryWatcher {
             state: Mutex::new(State::default()),
             signal,
             wake: Box::new(wake),
+            #[cfg(test)]
+            idle: Mutex::new(None),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -193,6 +197,13 @@ impl DirectoryWatcher {
             .spawn(move || run(&worker, receiver, directory, arm_once))?;
         Ok(Self { shared })
     }
+    #[cfg(test)]
+    pub(super) fn observe_idle(&self) -> Receiver<u64> {
+        let (sender, receiver) = mpsc::channel();
+        *self.shared.idle.lock().unwrap() = Some(sender);
+        receiver
+    }
+
     pub fn sync(&mut self, scope: Option<WatchScope>) {
         let mut state = self.shared.state.lock().unwrap();
         if state.desired.scope == scope {
@@ -434,8 +445,16 @@ fn run(
             .min();
         if let Some(deadline) = deadline {
             let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        } else if receiver.recv().is_err() {
-            break;
+        } else {
+            // Tests can observe the real indefinite wait, rather than sleep
+            // longer than every possible recovery delay. No observer in release.
+            #[cfg(test)]
+            if let Some(observer) = &*shared.idle.lock().unwrap() {
+                let _ = observer.send(desired.serial);
+            }
+            if receiver.recv().is_err() {
+                break;
+            }
         }
     }
 }
