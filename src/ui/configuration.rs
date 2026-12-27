@@ -28,7 +28,7 @@ const CONTROL_WIDTH: f32 = 136.;
 const SECRET_MASK: &str = "••••••••";
 
 fn secret_input_id(target: ConfigurationTarget, field: u8) -> Id {
-    Id::new(("configuration-secret-input", target, field))
+    Id::unique(("configuration-secret-input", target, field))
 }
 
 /// Уничтожаем сохранённое состояние именно прежнего редактора секрета.
@@ -44,7 +44,7 @@ pub(super) fn cleanup_configuration_secret(
 }
 
 fn cleanup_secret_input(context: &Context, owner: Option<Id>) {
-    let slot = Id::new("configuration-secret-input-owner");
+    let slot = Id::unique("configuration-secret-input-owner");
     let previous = context.data_mut(|data| {
         let previous = data.get_temp::<Id>(slot);
         if let Some(owner) = owner {
@@ -600,8 +600,8 @@ mod tests {
     #[test]
     fn secret_input_cleanup_retires_only_the_previous_widget() {
         let context = Context::default();
-        let previous = Id::new("previous-secret-test-input");
-        let current = Id::new("current-secret-test-input");
+        let previous = Id::unique("previous-secret-test-input");
+        let current = Id::unique("current-secret-test-input");
         cleanup_secret_input(&context, Some(previous));
         TextEditState::default().store(&context, previous);
         cleanup_secret_input(&context, Some(previous));
