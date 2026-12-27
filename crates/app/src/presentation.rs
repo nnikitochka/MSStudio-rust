@@ -857,6 +857,9 @@ third: value
             return false;
         }
         self.visible[panel.index()] = false;
+        if panel == PanelId::Configuration {
+            self.dismiss_configuration_context();
+        }
         if panel == PanelId::Notifications {
             self.notifications.mark_all_read();
         }
@@ -876,6 +879,7 @@ third: value
                 self.notifications.mark_all_read();
             }
             self.visible = [false; PanelId::ALL.len()];
+            self.dismiss_configuration_context();
             self.focus = FocusTarget::Editor;
             self.maximized_panel = None;
             true

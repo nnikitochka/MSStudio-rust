@@ -851,6 +851,9 @@ impl Presentation {
     }
 
     pub(super) fn select_server_root(&mut self, root: ServerRootId) -> Effect {
+        if self.workspace.active_root() != Some(root) {
+            self.dismiss_configuration_context();
+        }
         if self.project_busy() || self.project_is_modal() {
             return Effect::None;
         }

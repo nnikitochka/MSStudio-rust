@@ -843,6 +843,14 @@ impl Studio {
         // Следующий снимок записывает только доступная для ввода панель.
         file_drop::DropView::clear(ui.ctx());
         self.poll_session(ui.ctx());
+        if !self.session_loaded
+            || self.pending_edit_exit.is_some()
+            || self.terminal.confirm.is_some()
+            || self.terminal.closing_window
+            || self.color_preview.progress.opened()
+        {
+            self.presentation.dismiss_configuration_context();
+        }
         if !self.session_loaded {
             let model = self.presentation.model();
             let layout = WorkbenchLayout::new(ui.max_rect(), &model);
@@ -853,6 +861,7 @@ impl Studio {
         }
         self.reconcile_server_preflight(ui.ctx());
         if self.server_preflight.has_conflict() {
+            self.presentation.dismiss_configuration_context();
             self.terminal.keyboard(ui.ctx(), false, true);
             self.presentation.end_editor_typing();
             let model = self.presentation.model();
@@ -912,8 +921,13 @@ impl Studio {
             self.apply_effect(ui.ctx(), effect);
             let effect = self.presentation.request_active_large_text();
             self.apply_effect(ui.ctx(), effect);
-            let effect = self.presentation.request_configuration();
-            self.apply_effect(ui.ctx(), effect);
+            if self.pending_edit_exit.is_none()
+                && self.terminal.confirm.is_none()
+                && !self.terminal.closing_window
+            {
+                let effect = self.presentation.request_configuration();
+                self.apply_effect(ui.ctx(), effect);
+            }
         }
         // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
         if self.pending_edit_exit.is_none()
@@ -1334,11 +1348,19 @@ impl Studio {
             }
         }
         self.apply_actions(ui.ctx(), actions);
-        if !project::drag::captured(ui.ctx()) {
+        if !project::drag::captured(ui.ctx())
+            && self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && !self.server_preflight.has_conflict()
+            && !self.color_preview.progress.opened()
+        {
             for edit in configuration_secrets {
                 let effect = self.presentation.dispatch_configuration_secret(edit);
                 self.apply_effect(ui.ctx(), effect);
             }
+        } else {
+            self.presentation.dismiss_configuration_context();
         }
         self.draw_completion(ui.ctx());
     }

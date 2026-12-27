@@ -203,6 +203,17 @@ impl ConfigurationState {
 }
 
 impl Presentation {
+    pub fn dismiss_configuration_context(&mut self) {
+        self.configuration.secret = None;
+        // A pending read is harmless, but no longer owns an edit/reveal.
+        if matches!(
+            self.configuration.pending,
+            Some(ConfigurationPending::Load { .. })
+        ) {
+            self.configuration.pending = None;
+        }
+    }
+
     fn active_configuration_scope(&self) -> Option<ConfigurationScope> {
         if !self.panel_visible(PanelId::Configuration) {
             return None;
@@ -231,6 +242,13 @@ impl Presentation {
     /// Вызывается до построения модели. Проверяем только пять слотов
     /// известной схемы; чтение происходит однократно на существующем IO.
     pub fn request_configuration(&mut self) -> Effect {
+        if self.project_is_modal()
+            || self.show_menu
+            || self.search.is_some()
+            || self.switcher.is_some()
+        {
+            self.dismiss_configuration_context();
+        }
         let Some(scope) = self.active_configuration_scope() else {
             self.configuration.clear();
             return Effect::None;
@@ -544,13 +562,7 @@ impl Presentation {
             return Effect::None;
         }
         self.configuration.selected = Some(group);
-        self.configuration.secret = None;
-        if matches!(
-            self.configuration.pending,
-            Some(ConfigurationPending::Load { .. })
-        ) {
-            self.configuration.pending = None;
-        }
+        self.dismiss_configuration_context();
         self.focus_panel(PanelId::Configuration);
         Effect::Changed
     }
