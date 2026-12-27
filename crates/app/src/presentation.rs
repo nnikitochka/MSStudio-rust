@@ -17,6 +17,8 @@ mod search;
 mod server_run;
 mod session;
 mod settings;
+pub use crate::extensions::InstalledExtension;
+pub use msstudio_extensions::DisabledExtensions;
 pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
 
 use crate::domain::{

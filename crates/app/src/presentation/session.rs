@@ -247,6 +247,8 @@ impl Presentation {
         }
         self.settings.current = state.appearance;
         self.settings.color_preview = state.color_preview;
+        self.settings.disabled_extensions = state.disabled_extensions;
+        self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
@@ -279,6 +281,7 @@ impl Presentation {
         SessionState {
             appearance: self.settings.current,
             color_preview: self.settings.color_preview.clone(),
+            disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),

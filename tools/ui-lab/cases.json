@@ -1,12 +1,15 @@
 [
   {
     "id": "settings",
-    "description": "Настройки внешнего вида",
+    "description": "Настройки приложения и расширений",
     "variants": [
       "normal",
       "dirty",
       "no-results",
-      "hover-search"
+      "hover-search",
+      "extensions",
+      "extensions-disabled",
+      "extensions-inactive"
     ]
   },
   {

@@ -174,6 +174,51 @@ fn preview_font_key(font: &ColorPreviewFont) -> Key {
     }
 }
 
+fn extensions_page(
+    ui: &mut Ui,
+    t: Localization,
+    model: &SettingsModel<'_>,
+    actions: &mut Vec<SettingsAction>,
+) {
+    // Постоянная геометрия: переключение не сдвигает сам флажок.
+    let restart = t.text(Key::SettingsExtensionsRestart);
+    if model.extensions_restart_required {
+        ui.label(restart);
+    } else {
+        ui.weak(restart);
+    }
+    ui.add_space(8.);
+    if model.extensions.is_empty() {
+        ui.weak(t.text(Key::SettingsExtensionsEmpty));
+        return;
+    }
+    for extension in model.extensions {
+        ui.push_id(&extension.id, |ui| {
+            let mut enabled = model.extension_draft.is_enabled(&extension.id);
+            let response = ui.checkbox(&mut enabled, &extension.id);
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::scroll_response(
+                ui,
+                "settings.extensions.toggle",
+                &response,
+            );
+            if response.changed() {
+                actions.push(SettingsAction::ExtensionEnabled {
+                    id: extension.id.clone(),
+                    enabled,
+                });
+            }
+            ui.weak(&extension.target);
+            ui.weak(t.text(if extension.active {
+                Key::SettingsExtensionsEnabled
+            } else {
+                Key::SettingsExtensionsDisabled
+            }));
+            ui.separator();
+        });
+    }
+}
+
 fn color_preview_page(
     ui: &mut Ui,
     t: Localization,
@@ -440,6 +485,11 @@ impl Studio {
                         Key::SettingsColorPreview,
                         model.matches_color_preview,
                     ),
+                    (
+                        SettingsPage::Extensions,
+                        Key::SettingsExtensions,
+                        model.matches_extensions,
+                    ),
                 ] {
                     if !visible {
                         continue;
@@ -455,6 +505,14 @@ impl Studio {
                         super::test_support::ui_lab::observe::response(
                             ui,
                             "settings.color-preview.page",
+                            &response,
+                        );
+                    }
+                    #[cfg(test)]
+                    if page == SettingsPage::Extensions {
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "settings.extensions.page",
                             &response,
                         );
                     }
@@ -616,6 +674,21 @@ impl Studio {
                                 &self.color_preview.progress,
                             )
                         });
+                } else if model.page == Some(SettingsPage::Extensions) {
+                    let mut page = section(
+                        ui,
+                        id.with("extensions"),
+                        main.shrink2(vec2(20., 16.)),
+                        Layout::top_down(Align::Min),
+                    );
+                    modal_action::dialog_style(&mut page);
+                    modal_action::title(&mut page, t.text(Key::SettingsExtensions));
+                    page.separator();
+                    ScrollArea::vertical()
+                        .id_salt(id.with("extensions-scroll"))
+                        .max_height(page.available_height())
+                        .auto_shrink([false, true])
+                        .show_island(&mut page, |ui| extensions_page(ui, t, &model, &mut actions));
                 } else {
                     text(
                         ui.painter(),

@@ -54,13 +54,7 @@ impl Manifest {
         if manifest.api_version != 1 {
             return Err("unsupported_api");
         }
-        if manifest.id.is_empty()
-            || manifest.id.len() > 128
-            || !manifest
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-        {
+        if !crate::preferences::valid_id(&manifest.id) {
             return Err("invalid_id");
         }
         if manifest.file.is_empty()
@@ -113,6 +107,9 @@ impl Manifest {
     pub fn id(&self) -> &str {
         &self.id
     }
+    pub fn file_components(&self) -> &[String] {
+        &self.file
+    }
     pub fn rules(&self) -> &[Rule] {
         &self.rules
     }
@@ -136,30 +133,53 @@ fn valid_component(part: &str) -> bool {
 }
 
 #[derive(Default)]
-pub struct Registry(Vec<Manifest>);
+pub struct Registry {
+    manifests: Vec<Manifest>,
+    disabled: crate::DisabledExtensions,
+    suspended: bool,
+}
 
 impl Registry {
+    /// Если прежние настройки не удалось прочитать, расширения не активируем.
+    pub fn for_startup(preferences: Option<&crate::DisabledExtensions>) -> Self {
+        Self {
+            disabled: preferences.cloned().unwrap_or_default(),
+            suspended: preferences.is_none(),
+            ..Self::default()
+        }
+    }
+
+    pub fn manifests(&self) -> &[Manifest] {
+        &self.manifests
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        !self.suspended && self.disabled.is_enabled(id)
+    }
+
     /// Два описания одного файла не объединяются неявно. Первый явно
     /// установленный контракт остаётся активным, конфликт публикуется вызывающим кодом.
     pub fn conflicts(&self, manifest: &Manifest) -> bool {
-        self.0
+        self.manifests
             .iter()
             .any(|old| old.id == manifest.id || old.file == manifest.file)
     }
 
     pub fn register(&mut self, manifest: Manifest) -> Result<(), &'static str> {
-        if self.0.len() >= MAX_EXTENSIONS {
+        if self.manifests.len() >= MAX_EXTENSIONS {
             return Err("extension_limit");
         }
         if self.conflicts(&manifest) {
             return Err("extension_conflict");
         }
-        self.0.push(manifest);
+        self.manifests.push(manifest);
         Ok(())
     }
 
     pub fn matching(&self, relative: &Path) -> Option<&Manifest> {
-        self.0.iter().find(|manifest| manifest.matches(relative))
+        self.manifests
+            .iter()
+            .find(|manifest| manifest.matches(relative) && self.is_active(manifest.id()))
     }
 }
 
@@ -184,6 +204,32 @@ mod tests {
             assert!(Manifest::parse(invalid.as_bytes()).is_err());
         }
         assert!(Manifest::parse(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn disabled_manifest_is_listed_but_not_matched_until_next_startup() {
+        let mut preferences = crate::DisabledExtensions::default();
+        preferences.set_enabled("dev.example", false).unwrap();
+        let mut registry = Registry::for_startup(Some(&preferences));
+        registry
+            .register(Manifest::parse(VALID.as_bytes()).unwrap())
+            .unwrap();
+        let target = Path::new("plugins/Example/config.yml");
+        assert_eq!(registry.manifests().len(), 1);
+        assert!(!registry.is_active("dev.example"));
+        assert!(registry.matching(target).is_none());
+        preferences.set_enabled("dev.example", true).unwrap();
+        assert!(registry.matching(target).is_none()); // runtime snapshot unchanged
+        let mut restarted = Registry::for_startup(Some(&preferences));
+        restarted
+            .register(Manifest::parse(VALID.as_bytes()).unwrap())
+            .unwrap();
+        assert!(restarted.matching(target).is_some());
+        let mut suspended = Registry::for_startup(None);
+        suspended
+            .register(Manifest::parse(VALID.as_bytes()).unwrap())
+            .unwrap();
+        assert!(suspended.matching(target).is_none());
     }
 
     #[test]

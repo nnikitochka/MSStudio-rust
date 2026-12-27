@@ -458,6 +458,24 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
         "dialog.save" => studio.edit_exit_modal(ui),
         "dialog.terminal" => studio.terminal.modal(ui, Localization::russian()),
         "settings" => {
+            let extension_page = matches!(
+                run.variant.as_str(),
+                "extensions" | "extensions-disabled" | "extensions-inactive"
+            );
+            let extensions = [crate::presentation::InstalledExtension {
+                id: "org.example.demo".to_owned(),
+                target: "plugins/ExamplePlugin/config.yml".to_owned(),
+                active: run.variant != "extensions-inactive",
+            }];
+            let mut extension_draft = crate::presentation::DisabledExtensions::default();
+            if matches!(
+                run.variant.as_str(),
+                "extensions-disabled" | "extensions-inactive"
+            ) {
+                extension_draft
+                    .set_enabled("org.example.demo", false)
+                    .unwrap();
+            }
             let _ = studio.settings_modal(
                 ui,
                 SettingsModel {
@@ -477,11 +495,18 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                         ..Default::default()
                     },
                     color_draft: &msstudio::appearance::ColorPreviewSettings::default(),
-                    dirty: run.variant == "dirty",
-                    page: (run.variant != "no-results")
-                        .then_some(crate::presentation::SettingsPage::Appearance),
+                    dirty: matches!(run.variant.as_str(), "dirty" | "extensions-disabled"),
+                    page: (run.variant != "no-results").then_some(if extension_page {
+                        crate::presentation::SettingsPage::Extensions
+                    } else {
+                        crate::presentation::SettingsPage::Appearance
+                    }),
                     matches_appearance: run.variant != "no-results",
                     matches_color_preview: run.variant != "no-results",
+                    matches_extensions: run.variant != "no-results",
+                    extensions: if extension_page { &extensions } else { &[] },
+                    extension_draft: &extension_draft,
+                    extensions_restart_required: run.variant == "extensions-disabled",
                     minecraft_version: None,
                     minecraft_font_status: crate::presentation::ColorPreviewResourceStatus::Missing,
                     choosing_custom_font: false,

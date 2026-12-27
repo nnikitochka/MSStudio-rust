@@ -1,7 +1,7 @@
 //! Реестр явно установленных декларативных расширений на время одного запуска IDE.
 use std::sync::OnceLock;
 
-use msstudio_extensions::{Manifest, Registry};
+use msstudio_extensions::{DisabledExtensions, Manifest, Registry};
 
 static INSTALLED: OnceLock<Registry> = OnceLock::new();
 
@@ -11,15 +11,21 @@ pub(crate) fn installed() -> Option<&'static Registry> {
 
 /// Читаем профиль IDE, а не содержимое серверной сборки. Вызывается одним
 /// существующим session worker до восстановления проектов.
-pub(crate) fn initialize(repository: &msstudio_projects::session::SessionRepository) -> bool {
-    let (registry, failed) = load(repository);
+pub(crate) fn initialize(
+    repository: &msstudio_projects::session::SessionRepository,
+    preferences: Option<&DisabledExtensions>,
+) -> bool {
+    let (registry, failed) = load(repository, preferences);
     let _ = INSTALLED.set(registry);
     failed
 }
 
-fn load(repository: &msstudio_projects::session::SessionRepository) -> (Registry, bool) {
+fn load(
+    repository: &msstudio_projects::session::SessionRepository,
+    preferences: Option<&DisabledExtensions>,
+) -> (Registry, bool) {
     let (descriptions, mut failed) = repository.extension_descriptions();
-    let mut registry = Registry::default();
+    let mut registry = Registry::for_startup(preferences);
     for data in descriptions {
         match Manifest::parse(&data) {
             Ok(manifest) => failed |= registry.register(manifest).is_err(),
@@ -27,6 +33,31 @@ fn load(repository: &msstudio_projects::session::SessionRepository) -> (Registry
         }
     }
     (registry, failed)
+}
+
+/// Снимок для настроек: строки готовятся один раз после загрузки профиля.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledExtension {
+    pub id: String,
+    pub target: String,
+    pub active: bool,
+}
+
+pub(crate) fn catalog() -> Vec<InstalledExtension> {
+    let Some(registry) = installed() else {
+        return Vec::new();
+    };
+    let mut catalog: Vec<_> = registry
+        .manifests()
+        .iter()
+        .map(|manifest| InstalledExtension {
+            id: manifest.id().to_owned(),
+            target: manifest.file_components().join("/"),
+            active: registry.is_active(manifest.id()),
+        })
+        .collect();
+    catalog.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    catalog
 }
 
 #[cfg(test)]

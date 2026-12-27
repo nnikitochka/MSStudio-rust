@@ -157,6 +157,9 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
     }
     let mut required = base.to_vec();
     match (run.case.as_str(), run.variant.as_str()) {
+        ("settings", "extensions" | "extensions-disabled" | "extensions-inactive") => {
+            required.extend(["settings.extensions.page", "settings.extensions.toggle"])
+        }
         ("materials", "scrolled") => required.push("materials.list"),
         ("project.manager", "add" | "filled" | "relink" | "remove")
         | ("dialog.save", "timeout") => required.push("dialog.primary"),

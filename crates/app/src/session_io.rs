@@ -56,10 +56,13 @@ impl SessionIo {
                     let _ = done_tx.send(false);
                     return;
                 };
-                let extensions_failed = crate::extensions::initialize(&repository);
                 let loaded =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repository.load()))
                         .unwrap_or(Err(SessionError::StorageUnavailable));
+                let extensions_failed = crate::extensions::initialize(
+                    &repository,
+                    loaded.as_ref().ok().map(|state| &state.disabled_extensions),
+                );
                 publish(SessionEvent::Loaded(loaded));
                 if extensions_failed {
                     publish(SessionEvent::ExtensionsFailed);

@@ -1,18 +1,21 @@
 //! Настройки приложения: черновик, поиск и подтверждение отделены от UI.
 use std::path::PathBuf;
 
-use super::{Effect, Presentation};
+use super::{Effect, NotificationSource, Presentation};
 use crate::domain::appearance::{
     AppearanceScale, AppearanceSettings, ColorPreviewFont, ColorPreviewSettings, InterfaceFont,
     MonoFont,
 };
+use crate::extensions::InstalledExtension;
 use crate::localization::{Key, Localization};
+use msstudio_extensions::DisabledExtensions;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum SettingsPage {
     #[default]
     Appearance,
     ColorPreview,
+    Extensions,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,6 +38,8 @@ struct ColorPreviewResource {
 pub(super) struct SettingsState {
     pub(super) current: AppearanceSettings,
     pub(super) color_preview: ColorPreviewSettings,
+    pub(super) extensions: Vec<InstalledExtension>,
+    pub(super) disabled_extensions: DisabledExtensions,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -43,6 +48,7 @@ pub(super) struct SettingsState {
 struct Dialog {
     draft: AppearanceSettings,
     color_draft: ColorPreviewSettings,
+    extension_draft: DisabledExtensions,
     page: SettingsPage,
     pending_picker: Option<u64>,
     custom_font_error: bool,
@@ -58,6 +64,10 @@ pub struct SettingsModel<'a> {
     pub page: Option<SettingsPage>,
     pub matches_appearance: bool,
     pub matches_color_preview: bool,
+    pub matches_extensions: bool,
+    pub extensions: &'a [InstalledExtension],
+    pub extension_draft: &'a DisabledExtensions,
+    pub extensions_restart_required: bool,
     pub minecraft_version: Option<&'a str>,
     pub minecraft_font_status: ColorPreviewResourceStatus,
     pub choosing_custom_font: bool,
@@ -75,6 +85,7 @@ pub enum SettingsAction {
     EditorScale(AppearanceScale),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
+    ExtensionEnabled { id: String, enabled: bool },
     ColorPreviewFont(ColorPreviewFont),
     ChooseColorPreviewFont,
     DownloadMinecraftFonts,
@@ -108,6 +119,13 @@ const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorFontCustom,
     Key::SettingsColorFontDownload,
     Key::SettingsColorFontChoose,
+];
+
+const EXTENSION_KEYS: &[Key] = &[
+    Key::SettingsExtensions,
+    Key::SettingsExtensionsEnabled,
+    Key::SettingsExtensionsDisabled,
+    Key::SettingsExtensionsRestart,
 ];
 
 fn matches(query: &str, localization: Localization, keys: &[Key]) -> bool {
@@ -190,6 +208,7 @@ impl Presentation {
         self.settings.dialog = Some(Dialog {
             draft: self.settings.current,
             color_draft: self.settings.color_preview.clone(),
+            extension_draft: self.settings.disabled_extensions.clone(),
             page: SettingsPage::Appearance,
             pending_picker: None,
             custom_font_error: false,
@@ -204,23 +223,39 @@ impl Presentation {
         let query = dialog.query.trim().to_lowercase();
         let matches_appearance = matches(&query, self.localization, APPEARANCE_KEYS);
         let matches_color_preview = matches(&query, self.localization, COLOR_PREVIEW_KEYS);
-        let page = match (dialog.page, matches_appearance, matches_color_preview) {
-            (SettingsPage::Appearance, true, _) | (SettingsPage::ColorPreview, _, true) => {
-                Some(dialog.page)
-            }
-            (_, true, _) => Some(SettingsPage::Appearance),
-            (_, _, true) => Some(SettingsPage::ColorPreview),
-            _ => None,
-        };
+        let matches_extensions = matches(&query, self.localization, EXTENSION_KEYS)
+            || self.settings.extensions.iter().any(|entry| {
+                entry.id.to_lowercase().contains(&query)
+                    || entry.target.to_lowercase().contains(&query)
+            });
+        let pages = [
+            (SettingsPage::Appearance, matches_appearance),
+            (SettingsPage::ColorPreview, matches_color_preview),
+            (SettingsPage::Extensions, matches_extensions),
+        ];
+        let page = pages
+            .iter()
+            .find(|(page, visible)| *visible && *page == dialog.page)
+            .or_else(|| pages.iter().find(|(_, visible)| *visible))
+            .map(|(page, _)| *page);
         Some(SettingsModel {
             query: &dialog.query,
             draft: dialog.draft,
             color_draft: &dialog.color_draft,
             dirty: dialog.draft != self.settings.current
-                || dialog.color_draft != self.settings.color_preview,
+                || dialog.color_draft != self.settings.color_preview
+                || dialog.extension_draft != self.settings.disabled_extensions,
             page,
             matches_appearance,
             matches_color_preview,
+            matches_extensions,
+            extensions: &self.settings.extensions,
+            extension_draft: &dialog.extension_draft,
+            extensions_restart_required: self
+                .settings
+                .extensions
+                .iter()
+                .any(|entry| entry.active != dialog.extension_draft.is_enabled(&entry.id)),
             minecraft_version: self.settings.resource.version.as_deref(),
             minecraft_font_status: self.settings.resource.status,
             choosing_custom_font: dialog.pending_picker.is_some(),
@@ -260,19 +295,25 @@ impl Presentation {
             }
             SettingsAction::Apply | SettingsAction::Ok => {
                 let close = matches!(action, SettingsAction::Ok);
-                let changed = self.settings.current != dialog.draft
+                let appearance_changed = self.settings.current != dialog.draft
                     || self.settings.color_preview != dialog.color_draft;
+                let extensions_changed =
+                    self.settings.disabled_extensions != dialog.extension_draft;
+                let changed = appearance_changed || extensions_changed;
                 if changed {
                     self.settings.current = dialog.draft;
                     self.settings.color_preview.clone_from(&dialog.color_draft);
+                    self.settings
+                        .disabled_extensions
+                        .clone_from(&dialog.extension_draft);
                     self.session_changed();
                 }
                 if close {
                     self.settings.dialog = None;
                 }
-                if changed {
+                if appearance_changed {
                     Effect::AppearanceChanged
-                } else if close {
+                } else if changed || close {
                     Effect::Changed
                 } else {
                     Effect::None
@@ -321,6 +362,22 @@ impl Presentation {
                 }
                 dialog.page = page;
                 Effect::Changed
+            }
+            SettingsAction::ExtensionEnabled { id, enabled } => {
+                if !self.settings.extensions.iter().any(|entry| entry.id == id) {
+                    return Effect::None;
+                }
+                match dialog.extension_draft.set_enabled(&id, enabled) {
+                    Ok(true) => Effect::Changed,
+                    Ok(false) => Effect::None,
+                    Err(_) => {
+                        self.notify_error(
+                            NotificationSource::Extensions,
+                            Key::SettingsExtensionsLimit,
+                        );
+                        Effect::Changed
+                    }
+                }
             }
             SettingsAction::ColorPreviewEnabled(enabled) => {
                 if dialog.color_draft.enabled == enabled {
@@ -386,6 +443,68 @@ impl Presentation {
 mod tests {
     use super::*;
     use crate::presentation::Action;
+
+    #[test]
+    fn extension_settings_cancel_apply_and_show_pending_restart() {
+        let mut state = Presentation::default();
+        state.settings.extensions = vec![InstalledExtension {
+            id: "org.example.demo".to_owned(),
+            target: "plugins/ExamplePlugin/config.yml".to_owned(),
+            active: true,
+        }];
+        state.open_settings();
+        state.dispatch_settings(SettingsAction::Search("exampleplugin".to_owned()));
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.page, Some(SettingsPage::Extensions));
+        assert!(model.extensions[0].active);
+        assert!(model.extension_draft.is_enabled("org.example.demo"));
+        state.dispatch_settings(SettingsAction::ExtensionEnabled {
+            id: "org.example.demo".to_owned(),
+            enabled: false,
+        });
+        assert!(state.settings_model().unwrap().dirty);
+        assert!(state.settings_model().unwrap().extensions_restart_required);
+        assert!(
+            state
+                .settings
+                .disabled_extensions
+                .is_enabled("org.example.demo")
+        );
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert!(
+            state
+                .settings
+                .disabled_extensions
+                .is_enabled("org.example.demo")
+        );
+        state.open_settings();
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Extensions));
+        state.dispatch_settings(SettingsAction::ExtensionEnabled {
+            id: "org.example.demo".to_owned(),
+            enabled: false,
+        });
+        assert!(matches!(
+            state.dispatch_settings(SettingsAction::Apply),
+            Effect::Changed
+        ));
+        let model = state.settings_model().unwrap();
+        assert!(!model.dirty);
+        assert!(model.extensions[0].active);
+        assert!(model.extensions_restart_required);
+        let snapshot = state.session_snapshot(Default::default());
+        assert!(!snapshot.disabled_extensions.is_enabled("org.example.demo"));
+        state.dispatch_settings(SettingsAction::ExtensionEnabled {
+            id: "org.example.demo".to_owned(),
+            enabled: true,
+        });
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert!(
+            !state
+                .settings
+                .disabled_extensions
+                .is_enabled("org.example.demo")
+        );
+    }
 
     #[test]
     fn settings_draft_search_apply_cancel_and_session_roundtrip() {

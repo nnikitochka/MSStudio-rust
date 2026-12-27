@@ -56,6 +56,7 @@ fn example(project: &Project) -> SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
+        disabled_extensions: Default::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
             project_id: project.id(),
@@ -537,4 +538,31 @@ fn color_preview_settings_are_optional_in_old_sessions_and_roundtrip() {
     assert_eq!(restored.color_preview, old.color_preview);
     old.color_preview.font = ColorPreviewFont::Custom(PathBuf::from("relative.ttf"));
     assert!(matches!(old.validate(), Err(SessionError::InvalidState)));
+}
+
+#[test]
+fn extension_choices_are_persisted_by_id_and_old_profiles_default_enabled() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    assert!(
+        repo.load()
+            .unwrap()
+            .disabled_extensions
+            .is_enabled("org.example.demo")
+    );
+    state
+        .disabled_extensions
+        .set_enabled("org.example.demo", false)
+        .unwrap();
+    repo.save(&state).unwrap();
+    let mut read = repo.load().unwrap();
+    assert!(!read.disabled_extensions.is_enabled("org.example.demo"));
+    assert!(read.disabled_extensions.is_enabled("org.example.other"));
+    read.disabled_extensions
+        .set_enabled("org.example.demo", true)
+        .unwrap();
+    repo.save(&read).unwrap();
+    assert!(repo.load().unwrap().disabled_extensions.is_empty());
 }

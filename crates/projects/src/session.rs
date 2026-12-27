@@ -69,6 +69,11 @@ pub struct SessionState {
     pub color_preview: crate::appearance::ColorPreviewSettings,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
+    #[serde(
+        default,
+        skip_serializing_if = "msstudio_extensions::DisabledExtensions::is_empty"
+    )]
+    pub disabled_extensions: msstudio_extensions::DisabledExtensions,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -284,6 +289,7 @@ impl SessionState {
         }
         if self.last_project.is_some_and(|id| !id.valid())
             || !self.color_preview.valid()
+            || !self.disabled_extensions.valid()
             || !self.panels.valid_sizes()
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()
