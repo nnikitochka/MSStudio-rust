@@ -6,7 +6,8 @@ use eframe::egui::{
 use crate::{
     localization::Key,
     presentation::{
-        Action, Control, MenuModel, RailsModel, StatusModel, ToolbarModel, WindowAction,
+        Action, Control, MenuModel, NotificationSeverity, RailsModel, StatusModel, ToolbarModel,
+        WindowAction,
     },
     theme::{Palette, metrics},
 };
@@ -473,78 +474,146 @@ impl Studio {
         model: &RailsModel,
         actions: &mut Vec<Action>,
     ) {
-        let size = vec2(metrics::RAIL_BUTTON_WIDTH, metrics::RAIL_BUTTON_HEIGHT);
-        let project =
-            Rect::from_center_size(pos2(left.center().x, left.top() + size.y * 0.5), size);
-        let server =
-            Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
-        let problems = server.translate(vec2(0., -size.y));
-        let terminal = problems.translate(vec2(0., -size.y));
-        let configuration =
-            Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
-        let logs = configuration.translate(vec2(0., size.y));
-        for (id, rect, control, unread) in [
-            ("project-tool", project, model.project, None),
-            (
-                "plugins-tool",
-                project.translate(vec2(0., size.y)),
-                model.plugins,
-                None,
-            ),
-            ("terminal-tool", terminal, model.terminal, None),
-            (
-                "colors-tool",
-                terminal.translate(vec2(0., -size.y)),
-                model.colors,
-                None,
-            ),
-            ("problems-tool", problems, model.problems, None),
-            ("server-tool", server, model.server, None),
-            (
-                "configuration-tool",
-                configuration,
-                model.configuration,
-                None,
-            ),
-            ("logs-tool", logs, model.logs, None),
-            (
-                "notifications-tool",
-                logs.translate(vec2(0., size.y)),
-                model.notifications,
-                model.notification_unread,
-            ),
-        ] {
-            actions.extend(self.rail_button(
-                ui,
-                id,
-                rect,
-                control,
-                matches!(
-                    id,
-                    "configuration-tool" | "logs-tool" | "notifications-tool"
+        self.rail(
+            ui,
+            left,
+            false,
+            2,
+            &[
+                ("project-tool", model.project, None),
+                ("plugins-tool", model.plugins, None),
+                ("colors-tool", model.colors, None),
+                ("terminal-tool", model.terminal, None),
+                ("problems-tool", model.problems, None),
+                ("server-tool", model.server, None),
+            ],
+            actions,
+        );
+        self.rail(
+            ui,
+            right,
+            true,
+            3,
+            &[
+                ("configuration-tool", model.configuration, None),
+                ("logs-tool", model.logs, None),
+                (
+                    "notifications-tool",
+                    model.notifications,
+                    model.notification_unread,
                 ),
-                unread,
-            ));
+            ],
+            actions,
+        );
+    }
+
+    fn rail(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        right: bool,
+        top_count: usize,
+        tools: &[(&str, Control, Option<NotificationSeverity>)],
+        actions: &mut Vec<Action>,
+    ) {
+        let slots = RailSlots::new(rect, top_count, tools.len());
+        let safe_window = ui
+            .max_rect()
+            .shrink(resize_inset(ui.ctx()))
+            .intersect(ui.clip_rect());
+        for (index, &(id, control, unread)) in tools[..slots.visible].iter().enumerate() {
+            let hit = slots.rect(index);
+            let label = self.localization.text(control.label);
+            let target = hit.intersect(safe_window);
+            if !target.is_positive() {
+                continue;
+            }
+            let response = control_response(ui, id, target, label, control.enabled);
+            self.draw_rail_button(
+                ui,
+                &response,
+                hit,
+                right,
+                RailStyle {
+                    icon: control.icon,
+                    active: control.active,
+                    selected: control.selected,
+                    unread,
+                },
+            );
+            if response.clicked() && control.enabled {
+                actions.push(control.action);
+            }
+            rail_tooltip(&response, right, label);
+        }
+        if slots.overflow() {
+            let hit = slots.rect(slots.visible);
+            let target = hit.intersect(safe_window);
+            if !target.is_positive() {
+                return;
+            }
+            let hidden = &tools[slots.visible..];
+            let label = self.localization.text(Key::SwitcherToolWindows);
+            let id = if right {
+                "right-tools-overflow"
+            } else {
+                "left-tools-overflow"
+            };
+            let response = control_response(ui, id, target, label, true);
+            self.draw_rail_button(
+                ui,
+                &response,
+                hit,
+                right,
+                RailStyle {
+                    icon: Icon::More,
+                    active: hidden.iter().any(|(_, control, _)| control.active),
+                    selected: hidden.iter().any(|(_, control, _)| control.selected),
+                    unread: hidden.iter().filter_map(|&(_, _, unread)| unread).max(),
+                },
+            );
+            rail_tooltip(&response, right, label);
+            Popup::menu(&response)
+                .align(rail_popup_alignment(right))
+                .show(|ui| {
+                    ui.set_min_width(160.);
+                    ScrollArea::vertical()
+                        .max_height((safe_window.height() - 12.).max(0.))
+                        .min_scrolled_height(0.)
+                        .show_island(ui, |ui| {
+                            for &(_, control, _) in hidden {
+                                if ui
+                                    .add_enabled(
+                                        control.enabled,
+                                        eframe::egui::Button::selectable(
+                                            control.active || control.selected,
+                                            self.localization.text(control.label),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(control.action);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
         }
     }
 
-    fn rail_button(
+    fn draw_rail_button(
         &self,
-        ui: &mut Ui,
-        id: &str,
+        ui: &Ui,
+        response: &Response,
         hit: Rect,
-        control: Control,
         right: bool,
-        unread: Option<crate::presentation::NotificationSeverity>,
-    ) -> Option<Action> {
-        // SquareStripeButtonLook paints a 30×30 background inside a 37×40 hit target.
+        style: RailStyle,
+    ) {
         let painted = stripe_button_rect(hit, right);
-        let safe_window = ui.max_rect().shrink(resize_inset(ui.ctx()));
-        let label = self.localization.text(control.label);
-        let response = control_response(ui, id, hit.intersect(safe_window), label, control.enabled);
-        let fill = if control.active {
+        let painter = ui.painter().with_clip_rect(hit);
+        let fill = if style.active {
             Some(self.palette.accent)
-        } else if control.selected {
+        } else if style.selected {
             Some(self.palette.toolbar_pressed)
         } else if response.hovered() {
             Some(self.palette.toolbar_hover)
@@ -552,38 +621,28 @@ impl Studio {
             None
         };
         if let Some(rgb) = fill {
-            ui.painter()
-                .rect_filled(painted, metrics::CONTROL_RADIUS, color(rgb));
+            painter.rect_filled(painted, metrics::CONTROL_RADIUS, color(rgb));
         }
-        let rgb = if control.active {
+        let rgb = if style.active {
             self.palette.on_accent
         } else {
             self.palette.icon
         };
-        glyph(ui.painter(), control.icon, painted.center(), 20., rgb);
-        if let Some(severity) = unread {
+        glyph(&painter, style.icon, painted.center(), 20., rgb);
+        if let Some(severity) = style.unread {
             let at = painted.center()
                 + vec2(
                     metrics::NOTIFICATION_DOT_OFFSET,
                     -metrics::NOTIFICATION_DOT_OFFSET,
                 );
             let back = fill.unwrap_or(self.palette.window);
-            ui.painter()
-                .circle_filled(at, metrics::NOTIFICATION_DOT_RADIUS + 1., color(back));
-            ui.painter().circle_filled(
+            painter.circle_filled(at, metrics::NOTIFICATION_DOT_RADIUS + 1., color(back));
+            painter.circle_filled(
                 at,
                 metrics::NOTIFICATION_DOT_RADIUS,
                 color(super::notifications::severity_color(self.palette, severity)),
             );
         }
-        let mut tooltip = eframe::egui::Tooltip::for_enabled(&response);
-        tooltip.popup = tooltip.popup.align(if right {
-            eframe::egui::RectAlign::LEFT
-        } else {
-            eframe::egui::RectAlign::RIGHT
-        });
-        tooltip.show(|ui| ui.label(label));
-        (control.enabled && response.clicked()).then_some(control.action)
     }
 
     pub(super) fn status_bar(
@@ -893,10 +952,94 @@ fn menu_item(
     response
 }
 
-// The right stripe mirrors the left with the same outer margin.
+struct RailStyle {
+    icon: Icon,
+    active: bool,
+    selected: bool,
+    unread: Option<NotificationSeverity>,
+}
+
+struct RailSlots {
+    rail: Rect,
+    height: f32,
+    count: usize,
+    top_count: usize,
+    visible: usize,
+}
+
+impl RailSlots {
+    const MIN_HEIGHT: f32 = 24.;
+
+    fn new(rail: Rect, top_count: usize, tool_count: usize) -> Self {
+        // У обеих групп один бюджет высоты. При переполнении последний
+        // доступный слот открывает меню, а скрытые кнопки не занимают hit-зоны.
+        let count = if rail.is_positive() {
+            ((rail.height() / Self::MIN_HEIGHT) as usize).min(tool_count)
+        } else {
+            0
+        };
+        let visible = if count < tool_count {
+            count.saturating_sub(1)
+        } else {
+            count
+        };
+        let top_count = if count < tool_count {
+            visible
+        } else {
+            top_count
+        };
+        let height = (rail.height() / count.max(1) as f32)
+            .floor()
+            .min(metrics::RAIL_BUTTON_HEIGHT);
+        Self {
+            rail,
+            height,
+            count,
+            top_count,
+            visible,
+        }
+    }
+
+    fn overflow(&self) -> bool {
+        self.visible < self.count
+    }
+
+    fn rect(&self, index: usize) -> Rect {
+        let width = self.rail.width().min(metrics::RAIL_BUTTON_WIDTH);
+        let x = self.rail.center().x - width * 0.5;
+        let edge = |i| {
+            if index < self.top_count {
+                self.rail.top() + i as f32 * self.height
+            } else {
+                self.rail.bottom() - (self.count - i) as f32 * self.height
+            }
+        };
+        Rect::from_min_max(pos2(x, edge(index)), pos2(x + width, edge(index + 1)))
+    }
+}
+
+fn rail_popup_alignment(right: bool) -> eframe::egui::RectAlign {
+    if right {
+        eframe::egui::RectAlign::LEFT
+    } else {
+        eframe::egui::RectAlign::RIGHT
+    }
+}
+
+fn rail_tooltip(response: &Response, right: bool, label: &str) {
+    let mut tooltip = eframe::egui::Tooltip::for_enabled(response);
+    tooltip.popup = tooltip.popup.align(rail_popup_alignment(right));
+    tooltip.show(|ui| ui.label(label));
+}
+
 fn stripe_button_rect(hit: Rect, right: bool) -> Rect {
+    // Сохраняем площадку 30×30 в обычном режиме и зеркальные боковые поля.
     let (left, right) = if right { (2., 5.) } else { (5., 2.) };
-    Rect::from_min_max(hit.min + vec2(left, 5.), hit.max - vec2(right, 5.))
+    let vertical_inset = ((hit.height() - 30.) * 0.5).clamp(2., 5.);
+    Rect::from_min_max(
+        hit.min + vec2(left, vertical_inset),
+        hit.max - vec2(right, vertical_inset),
+    )
 }
 
 #[cfg(test)]
@@ -912,6 +1055,74 @@ mod tests {
         assert_eq!(right.size(), left.size());
         assert_eq!(left.left(), hit.right() - right.right());
         assert_eq!(right.left(), hit.right() - left.right());
+    }
+
+    fn rail_rect(height: f32) -> Rect {
+        Rect::from_min_size(pos2(3.5, 40.75), vec2(metrics::RAIL_WIDTH, height))
+    }
+
+    fn assert_rail_fits(slots: &RailSlots) {
+        for index in 0..slots.count {
+            let rect = slots.rect(index);
+            assert!(slots.rail.contains_rect(rect));
+            assert!(rect.height() >= RailSlots::MIN_HEIGHT);
+            assert!(stripe_button_rect(rect, false).height() >= 20.);
+            if index > 0 {
+                assert!(slots.rect(index - 1).bottom() <= rect.top());
+            }
+        }
+    }
+
+    #[test]
+    fn roomy_rails_keep_default_geometry_and_anchors() {
+        let rect = rail_rect(353.);
+        let left = RailSlots::new(rect, 2, 6);
+        assert_eq!(left.visible, 6);
+        assert_eq!(left.rect(0).top(), rect.top());
+        assert_eq!(left.rect(1).bottom(), rect.top() + 80.);
+        assert_eq!(left.rect(2).top(), rect.bottom() - 160.);
+        assert_eq!(left.rect(5).bottom(), rect.bottom());
+        assert_eq!(left.height, metrics::RAIL_BUTTON_HEIGHT);
+        assert_rail_fits(&left);
+
+        let right = RailSlots::new(rect, 3, 3);
+        assert_eq!(right.visible, 3);
+        assert_eq!(right.rect(0).top(), rect.top());
+        assert_eq!(right.rect(2).bottom(), rect.top() + 120.);
+        assert_eq!(right.height, metrics::RAIL_BUTTON_HEIGHT);
+        assert_rail_fits(&right);
+    }
+
+    #[test]
+    fn left_rail_fits_at_minimum_window_and_interface_scales() {
+        for scale in [0.9, 1., 1.1, 1.25, 1.5] {
+            let height = 420. / scale - metrics::HEADER_HEIGHT - metrics::STATUS_HEIGHT;
+            let left = RailSlots::new(rail_rect(height), 2, 6);
+            assert_eq!(left.visible, 6);
+            assert!(!left.overflow());
+            assert_rail_fits(&left);
+        }
+        let exactly_minimum = RailSlots::new(rail_rect(144.), 2, 6);
+        assert_eq!(exactly_minimum.height, RailSlots::MIN_HEIGHT);
+        assert!(!exactly_minimum.overflow());
+        assert_rail_fits(&exactly_minimum);
+    }
+
+    #[test]
+    fn short_rails_allocate_only_visible_targets_and_overflow_button() {
+        for (top_count, tool_count) in [(2, 6), (3, 3)] {
+            for height in [0., 23.99, 24., 47.99, 48., 71.9, 73., 143.9, 213.] {
+                let slots = RailSlots::new(rail_rect(height), top_count, tool_count);
+                let capacity = ((height / RailSlots::MIN_HEIGHT) as usize).min(tool_count);
+                assert_eq!(slots.count, capacity);
+                assert_eq!(slots.overflow(), capacity > 0 && capacity < tool_count);
+                if slots.overflow() {
+                    assert_eq!(slots.visible + 1, capacity);
+                    assert_eq!(slots.rect(slots.visible).bottom(), slots.rail.bottom());
+                }
+                assert_rail_fits(&slots);
+            }
+        }
     }
 
     #[test]
