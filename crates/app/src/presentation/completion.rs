@@ -35,7 +35,7 @@ pub struct CompletionRequest {
 pub enum CompletionCase {
     #[default]
     Preserve,
-    FollowFirstAsciiLetter {
+    FollowLastAsciiLetter {
         default_lowercase: bool,
     },
 }
@@ -115,7 +115,7 @@ impl CompletionRequest {
                         &self.target.binding,
                     )
                 }),
-                CompletionCase::FollowFirstAsciiLetter {
+                CompletionCase::FollowLastAsciiLetter {
                     default_lowercase: rule.lowercase(),
                 },
             ),
@@ -154,16 +154,17 @@ fn catalog_candidates(names: Vec<String>) -> Vec<CompletionCandidate> {
 impl CompletionItems {
     /// Одно представление имени для показа и принятия. Материалы ядра
     /// канонически UPPERCASE; нижний регистр создаём только для отображаемого
-    /// элемента или при вставке. Первая ASCII-буква текущего префикса
+    /// элемента или при вставке. Последняя ASCII-буква текущего префикса
     /// определяет регистр, а до появления букв действует default SDK.
     pub fn display_name(&self, index: usize) -> Option<Cow<'_, str>> {
         let name = &self.candidates.get(index)?.name;
-        let CompletionCase::FollowFirstAsciiLetter { default_lowercase } = self.case else {
+        let CompletionCase::FollowLastAsciiLetter { default_lowercase } = self.case else {
             return Some(Cow::Borrowed(name));
         };
         let lowercase = self
             .prefix
             .bytes()
+            .rev()
             .find(u8::is_ascii_alphabetic)
             .map_or(default_lowercase, |letter| letter.is_ascii_lowercase());
         Some(
@@ -414,7 +415,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn material_names_keep_canonical_catalog_and_use_first_letter_or_sdk_default() {
+    fn material_names_keep_canonical_catalog_and_use_last_letter_or_sdk_default() {
         let values = ["BRICK", "BRICKS", "LEGACY_BRICK", "STONE"]
             .map(str::to_owned)
             .to_vec();
@@ -423,20 +424,22 @@ mod tests {
             range: 0..2,
             needs_colon: true,
             prefix: String::new(),
-            case: CompletionCase::FollowFirstAsciiLetter {
+            case: CompletionCase::FollowLastAsciiLetter {
                 default_lowercase: true,
             },
         };
         for default_lowercase in [false, true] {
-            items.case = CompletionCase::FollowFirstAsciiLetter { default_lowercase };
+            items.case = CompletionCase::FollowLastAsciiLetter { default_lowercase };
             let default = if default_lowercase { "brick" } else { "BRICK" };
             for (prefix, expected) in [
                 ("", default),
                 ("_2", default),
                 ("br", "brick"),
                 ("BR", "BRICK"),
-                ("bR", "brick"),
-                ("Br", "BRICK"),
+                ("bR", "BRICK"),
+                ("Br", "brick"),
+                ("bR_2", "BRICK"),
+                ("Br_2", "brick"),
                 ("_2B", "BRICK"),
                 ("_2b", "brick"),
             ] {

@@ -1472,7 +1472,7 @@ mod tests {
             needs_colon: true,
             candidates: vec!["DIAMOND".into(), "DIAMOND_BLOCK".into()],
             prefix: "dia".into(),
-            case: CompletionCase::FollowFirstAsciiLetter {
+            case: CompletionCase::FollowLastAsciiLetter {
                 default_lowercase: true,
             },
         }
@@ -1486,18 +1486,28 @@ mod tests {
         let output = lookup_frame(
             &ctx,
             &mut studio,
-            vec![
-                lookup_key(Key::Backspace),
-                lookup_key(Key::Backspace),
-                lookup_key(Key::Backspace),
-                Event::Text("D".into()),
-            ],
+            vec![lookup_key(Key::Backspace), Event::Text("A".into())],
         );
         assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "DIAMOND_BLOCK")));
         output.drop_without_applying_deltas();
         let popup = studio.completion.popup.as_ref().unwrap();
         assert_eq!(popup.selected, 1);
-        assert_eq!(popup.items.prefix, "D");
+        assert_eq!(popup.items.prefix, "diA");
+
+        // Регистр определяется префиксом у каретки, а ручной выбор
+        // сохраняется при переходе через последнюю заглавную букву.
+        let output = lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::ArrowLeft)]);
+        assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "diamond_block")));
+        output.drop_without_applying_deltas();
+        let popup = studio.completion.popup.as_ref().unwrap();
+        assert_eq!(popup.items.prefix, "di");
+        assert_eq!(popup.selected, 1);
+        let output = lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::ArrowRight)]);
+        assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "DIAMOND_BLOCK")));
+        output.drop_without_applying_deltas();
+        let popup = studio.completion.popup.as_ref().unwrap();
+        assert_eq!(popup.items.prefix, "diA");
+        assert_eq!(popup.selected, 1);
         lookup_frame(
             &ctx,
             &mut studio,
@@ -1605,7 +1615,7 @@ mod tests {
                 needs_colon: true,
                 candidates: vec!["DIAMOND".into(), "DIAMOND_BLOCK".into(), "DIRT".into()],
                 prefix: "di".into(),
-                case: CompletionCase::FollowFirstAsciiLetter {
+                case: CompletionCase::FollowLastAsciiLetter {
                     default_lowercase: true,
                 },
             },
