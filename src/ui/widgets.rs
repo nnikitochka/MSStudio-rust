@@ -30,6 +30,11 @@ fn font_definitions() -> egui::FontDefinitions {
             include_bytes!("../../assets/fonts/Inter-Bold.ttf").as_slice(),
         ),
         (
+            super::action_popup::EDITOR_MENU_FONT,
+            egui::FontFamily::Name(super::action_popup::EDITOR_MENU_FONT.into()),
+            include_bytes!("../../assets/fonts/Inter-EditorPopup-Regular.otf").as_slice(),
+        ),
+        (
             "jetbrains-mono-reference",
             egui::FontFamily::Monospace,
             include_bytes!("../../assets/fonts/JetBrainsMonoNL-Regular.ttf").as_slice(),
@@ -567,6 +572,11 @@ mod tests {
             definitions.families[&egui::FontFamily::Monospace][0],
             "jetbrains-mono-reference"
         );
+        let popup = egui::FontFamily::Name(super::super::action_popup::EDITOR_MENU_FONT.into());
+        assert_eq!(
+            definitions.families[&popup],
+            [super::super::action_popup::EDITOR_MENU_FONT]
+        );
         #[cfg(windows)]
         for name in [
             "inter-reference",
@@ -593,6 +603,12 @@ mod tests {
                     ui.ctx()
                         .fonts_mut(|fonts| fonts.has_glyphs(&FontId::monospace(13.), alphabet))
                 );
+                assert!(ui.ctx().fonts_mut(|fonts| {
+                    fonts.has_glyphs(&FontId::new(13., popup.clone()), alphabet)
+                }));
+                assert!(ui.ctx().fonts_mut(|fonts| {
+                    fonts.has_glyphs(&FontId::new(13., popup.clone()), "Ctrl+X Ctrl+C Ctrl+V ⌘⇧…")
+                }));
             })
             .drop_without_applying_deltas();
     }

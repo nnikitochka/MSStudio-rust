@@ -133,6 +133,9 @@ pub(crate) struct EditorPalette {
     pub error: u32,
 }
 
+// Исходный цвет chevronRight_dark.svg в меню редактора IDEA.
+pub(crate) const EDITOR_MENU_ARROW_COLOR: u32 = 0xb4b8bf;
+
 pub(crate) const ISLAND_DARK: Palette = Palette {
     markdown: MarkdownPalette {
         text: 0xbcbec4,
@@ -369,7 +372,11 @@ pub(crate) mod metrics {
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const EDITOR_MENU_OUTER_X: i8 = 7;
     pub const EDITOR_MENU_OUTER_Y: i8 = 5;
-    pub const EDITOR_MENU_TEXT_INSET: f32 = 10.;
+    // DarculaMenuItemBorder и BegMenuItemUI: innerInsets 6, textIconGap 4.
+    pub const EDITOR_MENU_ITEM_INNER_X: f32 = 6.;
+    pub const EDITOR_MENU_ITEM_GAP: f32 = 4.;
+    pub const EDITOR_MENU_ICON_X: f32 = 7.;
+    pub const EDITOR_MENU_TEXT_INSET: f32 = EDITOR_MENU_ITEM_INNER_X + EDITOR_MENU_ITEM_GAP;
     pub const EDITOR_MENU_END_INSET: f32 = 6.;
     pub const EDITOR_MENU_SEPARATOR_HEIGHT: f32 = 9.;
     pub const EDITOR_MENU_SEPARATOR_INSET: f32 = 3.;

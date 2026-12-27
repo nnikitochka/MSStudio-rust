@@ -1,14 +1,19 @@
 //! Общие метрики и строка меню действий Islands Dark.
 use eframe::egui::{
-    Align2, CursorIcon, FontId, Margin, Rect, Response, Role, Sense, Stroke, Style, Ui, WidgetInfo,
+    Align2, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Stroke, Style, Ui,
+    WidgetInfo,
     containers::menu::{MenuState, SubMenu},
     pos2, vec2,
 };
 
 use super::{icons::glyph, widgets::color};
+
+mod editor_icons;
+
+pub(super) const EDITOR_MENU_FONT: &str = "inter-reference-editor-popup";
 use crate::{
     presentation::Icon,
-    theme::{ISLAND_DARK, Palette, metrics},
+    theme::{EDITOR_MENU_ARROW_COLOR, ISLAND_DARK, Palette, metrics},
 };
 
 pub(super) fn idea_menu_style(style: &mut Style) {
@@ -33,6 +38,7 @@ pub(super) struct RowStyle {
     start: f32,
     end: f32,
     icon_gutter: f32,
+    editor: bool,
 }
 
 impl RowStyle {
@@ -40,12 +46,14 @@ impl RowStyle {
         start: metrics::PROJECT_MENU_INNER_X,
         end: metrics::PROJECT_MENU_INNER_X,
         icon_gutter: metrics::PROJECT_MENU_ICON_GUTTER,
+        editor: false,
     };
 
     pub const fn editor(icons: bool) -> Self {
         Self {
             start: metrics::EDITOR_MENU_TEXT_INSET,
             end: metrics::EDITOR_MENU_END_INSET,
+            editor: true,
             icon_gutter: if icons {
                 metrics::PROJECT_MENU_ICON_GUTTER
             } else {
@@ -54,16 +62,55 @@ impl RowStyle {
         }
     }
 
+    fn font_id(self) -> FontId {
+        if self.editor {
+            FontId::new(
+                metrics::BODY_SIZE,
+                FontFamily::Name(EDITOR_MENU_FONT.into()),
+            )
+        } else {
+            FontId::proportional(metrics::BODY_SIZE)
+        }
+    }
+
+    fn text_width(self, ui: &Ui, value: &str) -> f32 {
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), self.font_id(), color(ISLAND_DARK.primary))
+            .size()
+            .x
+    }
+
     pub fn width(self, ui: &Ui, label: &str, shortcut: Option<&str>, submenu: bool) -> f32 {
+        if self.editor {
+            // В IDEA preferredSize — по самому широкому реальному пункту,
+            // с отдельными правилами для accelerator и стрелки каскада.
+            let gap = metrics::EDITOR_MENU_ITEM_GAP;
+            let label = self.text_width(ui, label).ceil();
+            let base = label + self.icon_gutter + 2. * metrics::EDITOR_MENU_ITEM_INNER_X + 4. * gap;
+            let width = base
+                + if submenu {
+                    16.
+                } else {
+                    shortcut.map_or(0., |text| self.text_width(ui, text).ceil() + 7. * gap)
+                };
+            // Внешние поля симметричны и чётны в сумме. Swing округляет
+            // preferred width каждого пункта до нечётного числа.
+            return width
+                + if (width as u32).is_multiple_of(2) {
+                    1.
+                } else {
+                    0.
+                };
+        }
         let trailing = if submenu {
             16.
         } else {
-            shortcut.map_or(0., |text| text_width(ui, text))
+            shortcut.map_or(0., |text| self.text_width(ui, text))
         };
         self.start
             + self.end
             + self.icon_gutter
-            + text_width(ui, label)
+            + self.text_width(ui, label)
             + if trailing > 0. {
                 metrics::PROJECT_MENU_COLUMN_GAP + trailing
             } else {
@@ -74,17 +121,6 @@ impl RowStyle {
     pub fn row(self, ui: &mut Ui, palette: &Palette, width: f32, row: MenuRow<'_>) -> Response {
         menu_row(ui, palette, width, row, self)
     }
-}
-
-pub(super) fn text_width(ui: &Ui, value: &str) -> f32 {
-    ui.painter()
-        .layout_no_wrap(
-            value.to_owned(),
-            FontId::proportional(metrics::BODY_SIZE),
-            color(ISLAND_DARK.primary),
-        )
-        .size()
-        .x
 }
 
 pub(super) fn limit_width(ui: &Ui, width: f32) -> f32 {
@@ -188,22 +224,22 @@ fn menu_row(
         );
     }
     if let Some(icon) = row.icon {
-        glyph(
-            &painter,
-            icon,
-            pos2(
-                rect.left() + metrics::PROJECT_MENU_INNER_X + 8.,
-                rect.center().y,
-            ),
-            16.,
-            if row.enabled {
-                palette.icon
-            } else {
-                palette.menu_disabled
-            },
-        );
+        let offset = if style.editor {
+            metrics::EDITOR_MENU_ICON_X
+        } else {
+            metrics::PROJECT_MENU_INNER_X
+        };
+        let center = pos2(rect.left() + offset + 8., rect.center().y);
+        let rgb = if row.enabled {
+            palette.icon
+        } else {
+            palette.menu_disabled
+        };
+        if !style.editor || !editor_icons::paint(&painter, icon, center, color(rgb)) {
+            glyph(&painter, icon, center, 16., rgb);
+        }
     }
-    let font = FontId::proportional(metrics::BODY_SIZE);
+    let font = style.font_id();
     let fg = color(if row.enabled {
         palette.primary
     } else {
@@ -234,23 +270,25 @@ fn menu_row(
         }
         Trailing::Arrow => {
             label_right = right - 16. - gap;
-            glyph(
-                &painter,
-                Icon::ChevronRight,
-                pos2(right - 8., y),
-                16.,
-                if row.enabled {
-                    palette.icon
-                } else {
-                    palette.menu_disabled
-                },
-            );
+            let center = pos2(right - 8., y);
+            let rgb = if !row.enabled {
+                palette.menu_disabled
+            } else if style.editor {
+                EDITOR_MENU_ARROW_COLOR
+            } else {
+                palette.icon
+            };
+            if !style.editor
+                || !editor_icons::paint(&painter, Icon::ChevronRight, center, color(rgb))
+            {
+                glyph(&painter, Icon::ChevronRight, center, 16., rgb);
+            }
         }
         Trailing::Preview { text, shortcut } => {
-            let label_w = text_width(ui, row.label);
+            let label_w = style.text_width(ui, row.label);
             let mut preview_left = left + label_w + gap;
             if let Some(shortcut) = shortcut {
-                let shortcut_w = text_width(ui, shortcut);
+                let shortcut_w = style.text_width(ui, shortcut);
                 painter.text(
                     pos2(preview_left, y),
                     Align2::LEFT_CENTER,
@@ -300,4 +338,36 @@ fn menu_row(
         .with_clip_rect(clip)
         .text(pos2(left, y), Align2::LEFT_CENTER, row.label, font, fg);
     response.on_hover_cursor(CursorIcon::Default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
+
+    #[test]
+    fn editor_popup_width_reserves_reference_columns_without_changing_tree_style() {
+        let context = eframe::egui::Context::default();
+        super::super::widgets::configure_theme(&context, &ISLAND_DARK);
+        context
+            .run_headless_ui(eframe::egui::RawInput::default(), |ui| {
+                let editor = RowStyle::editor(true);
+                let label = "Вставить";
+                let base = editor.width(ui, label, None, false);
+                assert_eq!(
+                    base - RowStyle::editor(false).width(ui, label, None, false),
+                    18.
+                );
+                assert_eq!(editor.width(ui, label, None, true) - base, 16.);
+                let shortcut = "Ctrl+V";
+                let accelerator = editor.width(ui, label, Some(shortcut), false)
+                    - base
+                    - editor.text_width(ui, shortcut).ceil();
+                // Суммарный зазор accelerator — 28px (7×4); нечётная ширина
+                // Swing может добавить или убрать в сравнении один пиксель.
+                assert!((27. ..=29.).contains(&accelerator));
+                assert!(editor.font_id().family != RowStyle::PROJECT.font_id().family);
+            })
+            .drop_without_applying_deltas();
+    }
 }
