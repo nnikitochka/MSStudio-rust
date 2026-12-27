@@ -176,6 +176,8 @@ pub(in crate::ui) fn loses_input_owner(
         Action::PageLargeFile(..)
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)
+        | Action::OpenConfiguration(..)
+        | Action::SetConfiguration(_)
         | Action::OpenFileAt(..)
         | Action::NavigateDiagnostic(..)
         | Action::NavigateDiagnosticAt(..)

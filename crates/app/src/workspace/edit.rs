@@ -763,6 +763,13 @@ impl Workspace {
                 if preview.metadata.indent_guides.is_none() {
                     preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
                 }
+                if preview.metadata.configuration.is_none()
+                    && let Some(previous) = &editor.metadata.configuration
+                {
+                    let mut visual = previous.clone();
+                    visual.confirmed = false;
+                    preview.metadata.configuration = Some(visual);
+                }
                 // SaveJob::analyze создаёт новый SyntaxSnapshot на worker;
                 // результат передаётся по владению, без опубликованных копий.
                 // Не модифицируем чужой Arc, если это когда-нибудь изменится.

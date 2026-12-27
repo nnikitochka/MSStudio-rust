@@ -1,3 +1,4 @@
+mod configuration;
 mod extensions;
 pub mod localization;
 pub mod presentation;

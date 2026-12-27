@@ -233,6 +233,7 @@ struct PreviewMetadata {
     syntax_format: Option<SyntaxFormat>,
     markdown_file: bool,
     markdown: Option<Arc<crate::domain::markdown::Document>>,
+    configuration: Option<crate::configuration::ConfigurationSnapshot>,
 }
 
 impl PreviewMetadata {
@@ -259,6 +260,10 @@ impl PreviewMetadata {
                 .as_ref()
                 .map_or(0, |guides| guides.bytes())
             + self.markdown.as_ref().map_or(0, |doc| doc.bytes())
+            + self
+                .configuration
+                .as_ref()
+                .map_or(0, crate::configuration::ConfigurationSnapshot::bytes)
     }
 }
 
@@ -377,11 +382,39 @@ impl PreviewText {
             self.metadata.syntax_format = Some(analysis.format());
             self.metadata.indent_guides =
                 guides::IndentGuides::build(&analysis, &self.text).map(Arc::new);
+            // Никакого разбора при показе формы: точные диапазоны
+            // вычисляются в том же worker анализа подтверждённого текста.
+            if !analysis.diagnostics().any(|d| {
+                d.kind.is_error()
+                    || matches!(
+                        d.kind,
+                        SyntaxDiagnosticKind::ResourceLimit
+                            | SyntaxDiagnosticKind::Unavailable
+                            | SyntaxDiagnosticKind::Uncertain
+                    )
+            }) {
+                self.metadata.configuration =
+                    crate::configuration::ConfigurationSnapshot::analyze(path, &self.text);
+            }
             self.metadata.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
                 analysis, &self.text,
             )));
         }
         self
+    }
+
+    pub(crate) fn configuration(&self) -> Option<&crate::configuration::ConfigurationSnapshot> {
+        self.metadata.configuration.as_ref()
+    }
+
+    fn projected_configuration(
+        &self,
+        text: &str,
+    ) -> Option<crate::configuration::ConfigurationSnapshot> {
+        self.metadata
+            .configuration
+            .as_ref()
+            .map(|snapshot| snapshot.project(&self.text, text))
     }
 
     pub fn is_markdown(&self) -> bool {
@@ -468,6 +501,7 @@ impl PreviewText {
         document.metadata.syntax_format = self.metadata.syntax_format;
         document.metadata.analysis = self.projected_analysis(&document.text);
         document.metadata.indent_guides = self.projected_guides(&document);
+        document.metadata.configuration = self.projected_configuration(&document.text);
         document
     }
 
@@ -611,6 +645,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    configuration_files: [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()],
     health: RootHealth,
     binding: crate::domain::projects::RootBinding,
 }

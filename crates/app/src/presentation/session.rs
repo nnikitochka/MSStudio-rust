@@ -70,6 +70,7 @@ impl Action {
                 | Self::TogglePluginFolder(_)
                 | Self::MovePluginSelection(_)
                 | Self::ActivateSelectedPluginNode
+                | Self::OpenConfiguration(..)
                 | Self::OpenFile(_)
                 | Self::OpenFileAt(_, _, _)
                 | Self::RevealFile(_)

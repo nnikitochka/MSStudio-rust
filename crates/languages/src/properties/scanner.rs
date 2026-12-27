@@ -20,6 +20,26 @@ use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
     let mut scanner = Scanner::default();
+    scan_source(source, deadline, &mut scanner)?;
+    let mut structure = crate::syntax::Structure::from_ranges(scanner.ranges);
+    structure.set_escapes(
+        scanner
+            .result
+            .highlights
+            .iter()
+            .filter(|span| matches!(span.kind, Escape | InvalidEscape))
+            .map(|span| span.range.clone()),
+    );
+    structure.set_folds(scanner.folds.finish(source));
+    scanner.result.structure = structure;
+    Ok(scanner.result)
+}
+
+fn scan_source(
+    source: &str,
+    deadline: Instant,
+    scanner: &mut Scanner<'_>,
+) -> Result<(), ResourceLimit> {
     let mut offset = 0;
     let bytes = source.as_bytes();
     while offset < bytes.len() {
@@ -43,18 +63,68 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis
     if Instant::now() >= deadline {
         return Err(ResourceLimit);
     }
-    let mut structure = crate::syntax::Structure::from_ranges(scanner.ranges);
-    structure.set_escapes(
-        scanner
-            .result
-            .highlights
-            .iter()
-            .filter(|span| matches!(span.kind, Escape | InvalidEscape))
-            .map(|span| span.range.clone()),
-    );
-    structure.set_folds(scanner.folds.finish(source));
-    scanner.result.structure = structure;
-    Ok(scanner.result)
+    Ok(())
+}
+
+/// Собираем только запрошенные реальные ключи, тем же лексером логических
+/// строк. Без построения подсветки/свёрток во втором проходе.
+pub(super) fn scalar_ranges<'a>(
+    source: &'a str,
+    keys: &'a [&'a str],
+    deadline: Instant,
+) -> Result<Vec<Option<Range<usize>>>, ResourceLimit> {
+    let mut scanner = Scanner {
+        requested: Some(Requested {
+            source,
+            keys,
+            seen: vec![false; keys.len()],
+            values: vec![None; keys.len()],
+            unknown_key: false,
+        }),
+        ..Scanner::default()
+    };
+    scan_source(source, deadline, &mut scanner)?;
+    let requested = scanner.requested.take().ok_or(ResourceLimit)?;
+    if requested.unknown_key || !scanner.result.diagnostics.is_empty() {
+        return Ok(vec![None; keys.len()]);
+    }
+    Ok(requested.values)
+}
+
+struct Requested<'a> {
+    source: &'a str,
+    keys: &'a [&'a str],
+    seen: Vec<bool>,
+    values: Vec<Option<Range<usize>>>,
+    unknown_key: bool,
+}
+
+impl Requested<'_> {
+    fn entry(&mut self, entry: &Entry, end: usize) {
+        let key_end = entry.key_end.unwrap_or(end);
+        let Some(key) = self.source.get(entry.start..key_end) else {
+            self.unknown_key = true;
+            return;
+        };
+        // Не угадываем эффективный ключ при escape/continuation: он
+        // может перекрывать любой из запрошенных обычных ключей.
+        if key.contains(['\\', '\r', '\n']) {
+            self.unknown_key = true;
+            return;
+        }
+        let Some(index) = self.keys.iter().position(|&expected| expected == key) else {
+            return;
+        };
+        if std::mem::replace(&mut self.seen[index], true) {
+            self.values[index] = None;
+            return;
+        }
+        self.values[index] = entry.value_start.map(|start| start..end).filter(|range| {
+            self.source
+                .get(range.clone())
+                .is_some_and(|text| !text.is_empty() && !text.contains(['\\', '\r', '\n']))
+        });
+    }
 }
 
 pub(super) struct ResourceLimit;
@@ -83,7 +153,8 @@ enum PendingEscape {
 }
 
 #[derive(Default)]
-struct Scanner {
+struct Scanner<'a> {
+    requested: Option<Requested<'a>>,
     field: Field,
     // В ключе экранирован именно следующий символ, а не вся Unicode-последовательность.
     key_slash: bool,
@@ -101,10 +172,14 @@ struct Entry {
     value_start: Option<usize>,
 }
 
-impl Scanner {
+impl Scanner<'_> {
     fn finish_entry(&mut self, end: usize) {
         use crate::syntax::Structure;
         if let Some(entry) = self.entry.take() {
+            if let Some(requested) = &mut self.requested {
+                requested.entry(&entry, end);
+                return;
+            }
             Structure::record(&mut self.ranges, entry.start..end, false);
             Structure::record(
                 &mut self.ranges,
@@ -128,12 +203,14 @@ impl Scanner {
             && content_start < line.end
             && matches!(source.as_bytes()[content_start], b'#' | b'!')
         {
-            self.custom.comment(
-                source,
-                content_start..line.end,
-                CommentSyntax::Property,
-                &mut self.folds,
-            );
+            if self.requested.is_none() {
+                self.custom.comment(
+                    source,
+                    content_start..line.end,
+                    CommentSyntax::Property,
+                    &mut self.folds,
+                );
+            }
             return self.span(content_start..line.end, Comment);
         }
 
@@ -304,7 +381,7 @@ impl Scanner {
 
     /// Диапазоны сразу формируются по порядку, без сортировки или наложений.
     fn span(&mut self, range: Range<usize>, kind: Kind) -> Result<(), ResourceLimit> {
-        if range.is_empty() {
+        if range.is_empty() || self.requested.is_some() {
             return Ok(());
         }
         if let Some(last) = self.result.highlights.last_mut()

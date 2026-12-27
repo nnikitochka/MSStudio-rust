@@ -311,6 +311,113 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
     false
 }
 
+/// Диапазоны простых однострочных plain-скаляров конкретных путей
+/// блочных mapping. Один CST для всех полей, без сериализации YAML.
+pub fn scalar_value_ranges(source: &str, paths: &[&[&str]]) -> Option<Vec<Option<Range<usize>>>> {
+    if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
+        return None;
+    }
+    let deadline = Instant::now() + PHASE_BUDGET;
+    let input = Input::original(source);
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_yaml::LANGUAGE.into())
+        .ok()?;
+    let tree = parse(&mut parser, &input, deadline)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut remaining = MAX_VISITED_NODES;
+    let mut cursor = root.walk();
+    let mut documents = root
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let document = documents.next().filter(|n| n.kind() == "document")?;
+    if documents.next().is_some() {
+        return None;
+    }
+    let initial = child_mapping(document, &mut remaining, deadline)?;
+    Some(
+        paths
+            .iter()
+            .map(|path| {
+                let (last, parents) = path.split_last()?;
+                let mut mapping = initial;
+                for key in parents {
+                    let pair = scalar_pair(mapping, key, &input, &mut remaining, deadline)?;
+                    let value = pair.child_by_field_name("value")?;
+                    if value.kind() != "block_node" {
+                        return None;
+                    }
+                    mapping = value.named_child(0)?;
+                    if mapping.kind() != "block_mapping" {
+                        return None;
+                    }
+                    if !only_structure(value, mapping, &mut remaining, deadline) {
+                        return None;
+                    }
+                }
+                let pair = scalar_pair(mapping, last, &input, &mut remaining, deadline)?;
+                let value = pair.child_by_field_name("value")?;
+                if value.kind() != "flow_node"
+                    || value.named_child_count() != 1
+                    || value.start_position().row != pair.start_position().row
+                    || value.start_position().row != value.end_position().row
+                {
+                    return None;
+                }
+                let scalar = value.named_child(0)?;
+                (scalar.kind() == "plain_scalar" && scalar.byte_range() == value.byte_range())
+                    .then_some(scalar.byte_range())
+            })
+            .collect(),
+    )
+}
+
+fn child_mapping<'tree>(
+    document: Node<'tree>,
+    remaining: &mut usize,
+    deadline: Instant,
+) -> Option<Node<'tree>> {
+    let wrapper = document
+        .named_children(&mut document.walk())
+        .find(|n| n.kind() == "block_node")?;
+    let mapping = wrapper
+        .named_children(&mut wrapper.walk())
+        .find(|n| n.kind() == "block_mapping")?;
+    (only_structure(document, wrapper, remaining, deadline)
+        && only_structure(wrapper, mapping, remaining, deadline))
+    .then_some(mapping)
+}
+
+fn scalar_pair<'tree>(
+    mapping: Node<'tree>,
+    expected: &str,
+    input: &Input<'_>,
+    remaining: &mut usize,
+    deadline: Instant,
+) -> Option<Node<'tree>> {
+    let mut names = HashSet::new();
+    let mut pair = None;
+    for child in mapping.named_children(&mut mapping.walk()) {
+        if !visit(remaining, deadline) {
+            return None;
+        }
+        if child.kind() == "comment" {
+            continue;
+        }
+        let (_, key) = simple_pair_key(child, input, true)?;
+        if !names.insert(key) {
+            return None;
+        }
+        if key == expected {
+            pair = Some(child);
+        }
+    }
+    pair
+}
+
 struct Line {
     content: usize,
     end: usize,

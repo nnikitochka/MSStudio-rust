@@ -1236,11 +1236,12 @@ impl Workspace {
                 (editable && editor.metadata.markdown.is_some()).then(|| editor.preview());
             let before =
                 (editable
-                    && (editor
-                        .metadata
-                        .indent_guides
-                        .as_ref()
-                        .is_some_and(|guides| guides.has_rows())
+                    && (editor.metadata.configuration.is_some()
+                        || editor
+                            .metadata
+                            .indent_guides
+                            .as_ref()
+                            .is_some_and(|guides| guides.has_rows())
                         || editor.metadata.analysis.as_ref().is_some_and(
                             |snapshot| match snapshot {
                                 AnalysisSnapshot::Authoritative(snapshot)
@@ -1573,6 +1574,9 @@ impl Workspace {
                         editor.metadata.analysis = None;
                         editor.metadata.indent_guides = None;
                         editor.metadata.markdown = None;
+                        if let Some(configuration) = &mut editor.metadata.configuration {
+                            configuration.confirmed = false;
+                        }
                         if let Some(value) = clipboard_on_change {
                             feedback.clipboard = Some(value);
                         }
@@ -1590,6 +1594,7 @@ impl Workspace {
                 let mut metadata = editor.metadata.clone();
                 metadata.analysis = before.projected_analysis(&current.text);
                 metadata.indent_guides = before.projected_guides(&current);
+                metadata.configuration = before.projected_configuration(&current.text);
                 if self.reserve_preview(
                     input.id,
                     editor.retained_with_metadata(&metadata) + disk_bytes,

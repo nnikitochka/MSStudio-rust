@@ -60,7 +60,6 @@ impl Studio {
     ) -> Rect {
         let header = rect.with_max_y((rect.top() + metrics::PANE_HEADER_HEIGHT).min(rect.bottom()));
         let painter = ui.painter().clone();
-        pane_heading(&painter, rect, heading.title, self.palette);
         let middle = rect.top() + metrics::PANE_HEADER_HEIGHT * 0.5;
         let hide_rect = toolbar_cell(rect.right() - 34., middle).intersect(header);
         let title_end = heading.title_width.map_or(hide_rect.left(), |width| {
@@ -68,6 +67,12 @@ impl Studio {
         });
         let title_rect = header.with_max_x(title_end.max(header.left()));
         if title_rect.is_positive() {
+            pane_heading(
+                &painter.with_clip_rect(title_rect),
+                rect,
+                heading.title,
+                self.palette,
+            );
             let response = ui.interact(
                 title_rect,
                 ui.make_persistent_id("pane-header"),

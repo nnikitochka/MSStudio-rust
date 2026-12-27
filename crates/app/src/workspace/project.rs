@@ -74,6 +74,21 @@ impl Workspace {
         Some(candidates.into_iter().collect())
     }
 
+    /// Малый индекс известных конфигов из настоящего дерева, не
+    /// из retained/recovery ID. Чтение формы не обходит весь проект.
+    pub(crate) fn configuration_files(
+        &self,
+        root: ServerRootId,
+    ) -> [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()] {
+        self.server_trees
+            .iter()
+            .find(|tree| tree.id == root && !tree.health.unavailable())
+            .map_or(
+                [None; crate::configuration::ConfigurationFile::ALL.len()],
+                |tree| tree.configuration_files,
+            )
+    }
+
     pub(crate) fn tree_entry(
         &self,
         node: TreeId,
@@ -226,6 +241,11 @@ impl Workspace {
             set.retain(|node| !matches!(node, TreeId::File(id) if ids.contains(&id)));
         }
         for root in &mut self.server_trees {
+            for file in &mut root.configuration_files {
+                if file.is_some_and(|id| ids.contains(&id)) {
+                    *file = None;
+                }
+            }
             self.indexed_nodes = self
                 .indexed_nodes
                 .saturating_sub(prune_files(&mut root.nodes, &ids));
@@ -760,6 +780,7 @@ impl Workspace {
             id: root.id(),
             name: root.name().into(),
             nodes: Vec::new(),
+            configuration_files: [None; crate::configuration::ConfigurationFile::ALL.len()],
             health: RootHealth::Pending,
             binding: root.binding(),
         });
@@ -813,10 +834,12 @@ impl Workspace {
             self.partial_roots += 1;
         }
         collect_files(&children, &mut self.file_order);
+        let configuration_files = configuration_index(&children, &self.files, &self.folders);
         self.server_trees.push(ServerTree {
             id: root.id(),
             name: root.name().into(),
             nodes: children,
+            configuration_files,
             health: if partial && health == RootHealth::Ready {
                 RootHealth::Partial
             } else {
@@ -1070,8 +1093,9 @@ impl Workspace {
 
     fn reindex_files(&mut self) {
         self.file_order.clear();
-        for root in &self.server_trees {
+        for root in &mut self.server_trees {
             collect_files(&root.nodes, &mut self.file_order);
+            root.configuration_files = configuration_index(&root.nodes, &self.files, &self.folders);
         }
     }
 
@@ -1273,6 +1297,42 @@ fn prune_folders(nodes: &mut Vec<Node>, ids: &HashSet<FolderId>) -> usize {
         _ => true,
     });
     removed
+}
+
+fn configuration_index(
+    nodes: &[Node],
+    files: &HashMap<FileId, FileMetadata>,
+    folders: &HashMap<FolderId, ProjectFileId>,
+) -> [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()] {
+    use crate::configuration::ConfigurationFile;
+    let mut result = [None; ConfigurationFile::ALL.len()];
+    let mut register = |id: FileId| {
+        if let Some(kind) = files
+            .get(&id)
+            .and_then(|meta| meta.source.as_ref())
+            .and_then(|source| ConfigurationFile::for_path(source.relative_path()))
+        {
+            result[kind as usize] = Some(id);
+        }
+    };
+    for node in nodes {
+        match node {
+            Node::File(id) => register(*id),
+            Node::Folder { id, children, .. }
+                if folders
+                    .get(id)
+                    .is_some_and(|source| source.relative_path() == Path::new("config")) =>
+            {
+                for child in children {
+                    if let Node::File(id) = child {
+                        register(*id);
+                    }
+                }
+            }
+            Node::Folder { .. } => {}
+        }
+    }
+    result
 }
 
 fn collect_files(nodes: &[Node], files: &mut Vec<FileId>) {

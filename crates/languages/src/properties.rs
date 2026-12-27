@@ -54,6 +54,17 @@ pub fn analyze(source: &str) -> PropertiesAnalysis {
     }
 }
 
+/// Точные диапазоны неповторяющихся простых значений запрошенных ключей.
+pub fn scalar_value_ranges(
+    source: &str,
+    keys: &[&str],
+) -> Option<Vec<Option<std::ops::Range<usize>>>> {
+    if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
+        return None;
+    }
+    scanner::scalar_ranges(source, keys, Instant::now() + PHASE_BUDGET).ok()
+}
+
 /// У Java Properties все значения строки. Цвет числа — только визуальное
 /// правило проекта для целого простого значения; фрагменты рядом с escape
 /// или продолжением логической строки не переклассифицируются.

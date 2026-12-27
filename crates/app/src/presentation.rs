@@ -331,6 +331,8 @@ pub enum Action {
     PrepareDelete(FileId),
     ResolveDelete(DeleteDecision),
     DismissDeleteUncertain,
+    OpenConfiguration(FileId, ServerRootId, u64),
+    SetConfiguration(configuration::ConfigurationChange),
     OpenFile(FileId),
     OpenFileAt(FileId, usize, usize),
     CaretRevealHandled(FileId),
@@ -1452,6 +1454,10 @@ third: value
             Action::PageLargeFile(file, page) => return self.request_large_page(file, page),
             Action::ResolveLargeFile(..) => return Effect::None,
             Action::OpenEconomicFile(id) => return self.open_economic_file(id),
+            Action::OpenConfiguration(file, root, epoch) => {
+                return self.open_configuration(file, root, epoch);
+            }
+            Action::SetConfiguration(change) => return self.change_configuration(change),
             Action::OpenFile(file) => return self.open_file(file),
             Action::OpenFileAt(file, line, column) => return self.open_file_at(file, line, column),
             Action::CaretRevealHandled(file) => {
