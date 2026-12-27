@@ -435,11 +435,22 @@ mod tests {
                     change = studio.virtual_document(ui, region, active, true, &mut Vec::new());
                 },
             );
-            let has_popup = evidence.shapes.iter().any(|clip| {
-                matches!(&clip.shape, eframe::egui::Shape::Rect(rect)
-                    if rect.fill == crate::ui::widgets::color(ISLAND_DARK.popup)
-                    && rect.rect.width() > 60. && rect.rect.height() > 25.)
-            });
+            fn popup_background(shape: &eframe::egui::Shape) -> bool {
+                match shape {
+                    eframe::egui::Shape::Rect(rect) => {
+                        rect.fill == crate::ui::widgets::color(ISLAND_DARK.popup)
+                            && rect.corner_radius == eframe::egui::CornerRadius::same(8)
+                            && rect.rect.width() > 60.
+                            && rect.rect.height() > 25.
+                    }
+                    eframe::egui::Shape::Vec(parts) => parts.iter().any(popup_background),
+                    _ => false,
+                }
+            }
+            let has_popup = evidence
+                .shapes
+                .iter()
+                .any(|clip| popup_background(&clip.shape));
             evidence.drop_without_applying_deltas();
             (change, has_popup)
         };

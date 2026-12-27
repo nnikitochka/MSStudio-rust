@@ -372,6 +372,10 @@ pub(crate) mod metrics {
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const EDITOR_MENU_OUTER_X: i8 = 7;
     pub const EDITOR_MENU_OUTER_Y: i8 = 5;
+    // Native WLToolkit старой MS Studio: R8 и слабая тень до 5px вокруг.
+    pub const EDITOR_MENU_CORNER_RADIUS: u8 = 8;
+    pub const EDITOR_MENU_SHADOW_BLUR: u8 = 10;
+    pub const EDITOR_MENU_SHADOW_ALPHA: u8 = 64;
     // DarculaMenuItemBorder и BegMenuItemUI: innerInsets 6, textIconGap 4.
     pub const EDITOR_MENU_ITEM_INNER_X: f32 = 6.;
     pub const EDITOR_MENU_ITEM_GAP: f32 = 4.;
@@ -381,7 +385,8 @@ pub(crate) mod metrics {
     pub const EDITOR_MENU_SEPARATOR_HEIGHT: f32 = 9.;
     pub const EDITOR_MENU_SEPARATOR_INSET: f32 = 3.;
     pub const EDITOR_MENU_CURSOR_TOP: f32 = 7.;
-    pub const EDITOR_MENU_SUBMENU_OVERLAP: f32 = -5.;
+    // В native Wayland дочерняя и родительская рамки перекрывают 1px.
+    pub const EDITOR_MENU_SUBMENU_OVERLAP: f32 = -1.;
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
     pub const PROJECT_MENU_OUTER_X: i8 = 7;
     pub const PROJECT_MENU_OUTER_Y: i8 = 1;

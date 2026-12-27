@@ -73,7 +73,8 @@
     заглушки для неподдерживаемых возможностей.
   - [Правила меню](docs/design/editor-context-menu.md),
     [проверки и измерения](docs/verification/editor-context-menu-2026-12-27.md),
-    [повторная визуальная сверка](docs/verification/editor-context-menu-visual-parity-2026-12-27.md).
+    [повторная визуальная сверка](docs/verification/editor-context-menu-visual-parity-2026-12-27.md),
+    [геометрия Wayland](docs/verification/editor-context-menu-rounded-wayland-2026-12-27.md).
   - По ПКМ на сворачиваемой секции редактора открывать контекстное меню
     действий над этой секцией. Для раскрытой секции показывать «Свернуть»,
     для свёрнутой — «Развернуть»; не показывать взаимоисключающее действие.

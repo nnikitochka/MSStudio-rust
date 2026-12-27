@@ -1,7 +1,7 @@
 //! Общие метрики и строка меню действий Islands Dark.
 use eframe::egui::{
-    Align2, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Stroke, Style, Ui,
-    WidgetInfo,
+    Align2, Color32, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Shadow,
+    Stroke, Style, Ui, WidgetInfo,
     containers::menu::{MenuState, SubMenu},
     pos2, vec2,
 };
@@ -29,8 +29,13 @@ pub(super) fn editor_menu_style(style: &mut Style) {
     idea_menu_style(style);
     style.spacing.menu_margin =
         Margin::symmetric(metrics::EDITOR_MENU_OUTER_X, metrics::EDITOR_MENU_OUTER_Y);
-    style.visuals.menu_corner_radius = 0.into();
-    style.visuals.popup_shadow = eframe::egui::Shadow::NONE;
+    style.visuals.menu_corner_radius = metrics::EDITOR_MENU_CORNER_RADIUS.into();
+    style.visuals.popup_shadow = Shadow {
+        offset: [0, 0],
+        blur: metrics::EDITOR_MENU_SHADOW_BLUR,
+        spread: 0,
+        color: Color32::from_black_alpha(metrics::EDITOR_MENU_SHADOW_ALPHA),
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +349,37 @@ fn menu_row(
 mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
+
+    #[test]
+    fn editor_popup_native_round_frame_preserves_row_geometry() {
+        use eframe::egui::{CornerRadius, Frame, Shape, StrokeKind};
+
+        let mut style = Style::default();
+        editor_menu_style(&mut style);
+        let frame = Frame::popup(&style);
+        let content = Rect::from_min_size(pos2(20., 30.), vec2(200., 100.));
+        let outer = content.expand2(vec2(8., 6.));
+        assert_eq!(frame.outer_rect(content), outer);
+        let Shape::Vec(parts) = frame.paint(content) else {
+            panic!("ожидалась отдельная тень и закруглённая рамка меню");
+        };
+        let [Shape::Rect(shadow), Shape::Rect(body)] = parts.as_slice() else {
+            panic!("неверные слои рамки меню редактора");
+        };
+        assert_eq!(body.rect, outer);
+        assert_eq!(body.corner_radius, CornerRadius::same(8));
+        assert_eq!(body.fill, color(ISLAND_DARK.popup));
+        assert_eq!(body.stroke, Stroke::new(1., color(ISLAND_DARK.outline)));
+        assert_eq!(body.stroke_kind, StrokeKind::Inside);
+        assert_eq!(shadow.rect, outer);
+        assert_eq!(shadow.blur_width, 10.);
+        let margin = frame.shadow.margin();
+        assert_eq!(
+            [margin.left, margin.top, margin.right, margin.bottom],
+            [5.; 4]
+        );
+        assert_eq!(metrics::EDITOR_MENU_SUBMENU_OVERLAP, -1.);
+    }
 
     #[test]
     fn editor_popup_width_reserves_reference_columns_without_changing_tree_style() {
