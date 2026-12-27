@@ -480,7 +480,9 @@ impl Studio {
             Rect::from_center_size(pos2(left.center().x, left.bottom() - size.y * 0.5), size);
         let problems = server.translate(vec2(0., -size.y));
         let terminal = problems.translate(vec2(0., -size.y));
-        let logs = Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
+        let configuration =
+            Rect::from_center_size(pos2(right.center().x, right.top() + size.y * 0.5), size);
+        let logs = configuration.translate(vec2(0., size.y));
         for (id, rect, control, unread) in [
             ("project-tool", project, model.project, None),
             (
@@ -492,6 +494,12 @@ impl Studio {
             ("terminal-tool", terminal, model.terminal, None),
             ("problems-tool", problems, model.problems, None),
             ("server-tool", server, model.server, None),
+            (
+                "configuration-tool",
+                configuration,
+                model.configuration,
+                None,
+            ),
             ("logs-tool", logs, model.logs, None),
             (
                 "notifications-tool",
@@ -505,7 +513,10 @@ impl Studio {
                 id,
                 rect,
                 control,
-                matches!(id, "logs-tool" | "notifications-tool"),
+                matches!(
+                    id,
+                    "configuration-tool" | "logs-tool" | "notifications-tool"
+                ),
                 unread,
             ));
         }

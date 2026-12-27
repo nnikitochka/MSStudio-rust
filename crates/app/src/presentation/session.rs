@@ -107,6 +107,13 @@ impl Presentation {
                 width: self.sizes.logs_width,
                 restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[2]),
             },
+            configuration: crate::domain::session::SidePanelState {
+                visible: self.panel_visible(PanelId::Configuration),
+                width: self.sizes.configuration_width,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Configuration.index()]),
+            },
             plugins: crate::domain::session::SidePanelState {
                 visible: self.visible[3],
                 width: self.sizes.plugins_width,
@@ -149,11 +156,12 @@ impl Presentation {
         self.visible = [
             state.visible[0] && !state.plugins.visible,
             state.visible[1] && !state.problems.visible && !state.server.visible,
-            state.logs.visible,
+            state.logs.visible && !state.configuration.visible,
             state.plugins.visible,
             false,
             state.problems.visible && !state.server.visible,
             state.server.visible,
+            state.configuration.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -165,6 +173,8 @@ impl Presentation {
         self.sizes.resize(PanelId::Problems, state.problems.ratio);
         self.sizes.resize(PanelId::Server, state.server.ratio);
         self.sizes.resize(PanelId::Logs, state.logs.width);
+        self.sizes
+            .resize(PanelId::Configuration, state.configuration.width);
         self.maximized_panel = state
             .maximized
             .and_then(from_saved_panel)
@@ -182,11 +192,12 @@ impl Presentation {
             let visible = [
                 visible[0] && !state.plugins.restore_visible,
                 visible[1] && !state.problems.restore_visible && !state.server.restore_visible,
-                state.logs.restore_visible,
+                state.logs.restore_visible && !state.configuration.restore_visible,
                 state.plugins.restore_visible,
                 false,
                 state.problems.restore_visible && !state.server.restore_visible,
                 state.server.restore_visible,
+                state.configuration.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -335,6 +346,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Project => SessionPanel::Project,
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
+        PanelId::Configuration => SessionPanel::Configuration,
         PanelId::Plugins => SessionPanel::Plugins,
         PanelId::Problems => SessionPanel::Problems,
         PanelId::Server => SessionPanel::Server,
@@ -346,6 +358,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Project => Some(PanelId::Project),
         SessionPanel::Terminal => Some(PanelId::Terminal),
         SessionPanel::Logs => Some(PanelId::Logs),
+        SessionPanel::Configuration => Some(PanelId::Configuration),
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Problems => Some(PanelId::Problems),
         SessionPanel::Server => Some(PanelId::Server),
@@ -392,6 +405,48 @@ mod tests {
             ),
             (2700, 3900, 5100)
         );
+    }
+
+    #[test]
+    fn configuration_right_panel_has_independent_width_and_restores_focus_and_visibility() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Logs, 311));
+        state.dispatch(Action::ResizePanel(PanelId::Notifications, 376));
+        state.dispatch(Action::ActivatePanel(PanelId::Logs));
+        state.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        state.dispatch(Action::ResizePanel(PanelId::Configuration, 422));
+        let model = state.model();
+        assert!(model.configuration.is_some());
+        assert!(model.logs.is_none() && model.notifications.is_none());
+        assert_eq!(model.focus, FocusTarget::Panel(PanelId::Configuration));
+        state.dispatch(Action::ActivatePanel(PanelId::Notifications));
+        assert!(state.model().configuration.is_none());
+        state.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Configuration));
+        let mut restored = Presentation::default();
+        restored.apply_panel_session(&state.panel_session());
+        let model = restored.model();
+        assert!(model.configuration.is_some());
+        assert_eq!(model.focus, FocusTarget::Panel(PanelId::Configuration));
+        assert_eq!(model.maximized_panel, Some(PanelId::Configuration));
+        assert_eq!(model.sizes.configuration_width, 422);
+        assert_eq!(model.sizes.logs_width, 311);
+        assert_eq!(state.model().sizes.notifications_width, 376);
+        state.dispatch(Action::ToggleAllPanels);
+        let saved = state.panel_session();
+        assert!(saved.configuration.restore_visible && !saved.configuration.visible);
+        restored.apply_panel_session(&saved);
+        restored.dispatch(Action::ToggleAllPanels);
+        assert!(restored.model().configuration.is_some());
+        assert_eq!(
+            restored.model().maximized_panel,
+            Some(PanelId::Configuration)
+        );
+        restored.dispatch(Action::ActivatePanel(PanelId::Logs));
+        assert!(restored.model().configuration.is_none());
+        assert_eq!(restored.model().sizes.logs_width, 311);
+        restored.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        assert_eq!(restored.model().sizes.configuration_width, 422);
     }
 
     #[test]

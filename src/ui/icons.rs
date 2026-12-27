@@ -179,6 +179,13 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             circle(8.5, 8.5, 4.7);
             path(&[(12., 12.), (16., 16.)]);
         }
+        Icon::Configuration => {
+            for (y, x) in [(5., 8.), (10., 12.), (15., 7.)] {
+                path(&[(3.5, y), (x - 1.8, y)]);
+                path(&[(x + 1.8, y), (16.5, y)]);
+                rect(x - 1.8, y - 2., x + 1.8, y + 2., 0.6);
+            }
+        }
         Icon::Settings => {
             circle(10., 10., 5.6);
             circle(10., 10., 2.2);

@@ -92,11 +92,17 @@ impl BuildLive {
 }
 
 impl Presentation {
+    fn needs_build_watch(&self) -> bool {
+        [PanelId::Project, PanelId::Plugins, PanelId::Configuration]
+            .into_iter()
+            .any(|panel| self.panel_visible(panel))
+    }
+
     /// Scope подписки учитывает и логическую привязку, и конкретное
     /// открытие workspace (даже при переоткрытии того же проекта).
     pub fn sync_build_watch(&mut self) -> Option<(u64, WatchScope)> {
         let scope = (|| {
-            if !self.panel_visible(PanelId::Plugins) && !self.panel_visible(PanelId::Project) {
+            if !self.needs_build_watch() {
                 return None;
             }
             let project = self.workspace.project_id()?;
@@ -196,7 +202,7 @@ impl Presentation {
         // Сразу после публикации ленивого дерева scope ещё не пересчитан.
         // Видимая панель на следующем пробуждении установит подписку;
         // проверка JAR до её первого события была бы лишней.
-        if (self.panel_visible(PanelId::Project) || self.panel_visible(PanelId::Plugins))
+        if self.needs_build_watch()
             && !self
                 .build_live
                 .scope

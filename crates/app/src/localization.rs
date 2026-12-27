@@ -23,6 +23,7 @@ macro_rules! keys {
 }
 
 keys! {
+    ConfigurationTitle => "configuration.title",
     LogsTitle => "logs.title",
     LogsHide => "logs.hide",
     LogsFilter => "logs.filter",

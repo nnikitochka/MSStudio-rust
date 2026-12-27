@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 mod action_popup;
 mod chrome;
 mod clipboard;
+mod configuration;
 mod continuous_text;
 mod double_shift;
 mod download_progress;
@@ -1397,6 +1398,7 @@ impl Studio {
                 ("workbench.left-rail", Some(layout.left_rail)),
                 ("workbench.right-rail", Some(layout.right_rail)),
                 ("workbench.project", layout.project),
+                ("workbench.configuration", layout.configuration),
                 ("workbench.logs", layout.logs),
                 ("workbench.editor", Some(layout.editor)),
                 ("workbench.terminal", layout.terminal),
@@ -1426,6 +1428,9 @@ impl Studio {
             self.plugins_panel(ui, rect, panel, actions);
         } else {
             project::drag::cancel(ui.ctx());
+        }
+        if let (Some(rect), Some(panel)) = (layout.configuration, &model.configuration) {
+            self.configuration_panel(ui, rect, panel, actions);
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, log_queries);
@@ -2702,12 +2707,17 @@ mod tests {
         studio.presentation.session_notice(Key::SessionLoadError);
         flush(&context, &mut studio);
         let stripe = layout(&studio).right_rail;
-        let logs = pos2(
+        let configuration = pos2(
             stripe.center().x,
             stripe.top() + metrics::RAIL_BUTTON_HEIGHT * 0.5,
         );
+        let logs = configuration + eframe::egui::vec2(0., metrics::RAIL_BUTTON_HEIGHT);
         let bell = logs + eframe::egui::vec2(0., metrics::RAIL_BUTTON_HEIGHT);
+        click(&context, &mut studio, configuration);
+        assert!(studio.presentation.model().configuration.is_some());
+        assert!(layout(&studio).configuration.is_some());
         click(&context, &mut studio, logs);
+        assert!(studio.presentation.model().configuration.is_none());
         assert!(studio.presentation.model().logs.is_some());
         click(&context, &mut studio, bell);
         let state = studio.presentation.model();
