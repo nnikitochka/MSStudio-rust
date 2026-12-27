@@ -2026,6 +2026,7 @@ dependencies = [
  "libc",
  "msstudio-codecs",
  "msstudio-editor",
+ "msstudio-extensions",
  "msstudio-languages",
  "msstudio-projects",
  "msstudio-terminal",
@@ -2056,10 +2057,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "msstudio-extensions"
+version = "0.1.0"
+dependencies = [
+ "saphyr",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "msstudio-languages"
 version = "0.1.0"
 dependencies = [
  "msstudio-editor",
+ "msstudio-extensions",
  "saphyr",
  "saphyr-parser",
  "serde",
@@ -2084,6 +2095,7 @@ dependencies = [
  "libc",
  "msstudio-codecs",
  "msstudio-editor",
+ "msstudio-extensions",
  "notify",
  "regex",
  "roxmltree",

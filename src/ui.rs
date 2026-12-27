@@ -721,6 +721,9 @@ impl Studio {
                     self.presentation.session_notice(Key::SessionSaveError);
                 }
                 SessionEvent::Limited => self.presentation.session_notice(Key::SessionLimited),
+                SessionEvent::ExtensionsFailed => self
+                    .presentation
+                    .notify_error(NotificationSource::Extensions, Key::ExtensionLoadFailed),
             }
         }
     }

@@ -126,6 +126,8 @@ pub enum SyntaxDiagnosticKind {
     InvalidUnicodeEscape,
     InvalidEscape,
     Uncertain,
+    Extension,
+    ExtensionPartial,
     ResourceLimit,
     Unavailable,
 }
@@ -139,6 +141,7 @@ impl SyntaxDiagnosticKind {
                 | Self::UnknownAlias
                 | Self::InvalidUnicodeEscape
                 | Self::InvalidEscape
+                | Self::Extension
         )
     }
 }
@@ -159,8 +162,19 @@ pub struct SyntaxErrorPosition {
 
 impl SyntaxAnalysis {
     pub fn for_path(source: &str, path: &Path) -> Option<Self> {
+        Self::for_path_with_registry(source, path, crate::extensions::installed())
+    }
+
+    pub(crate) fn for_path_with_registry(
+        source: &str,
+        path: &Path,
+        registry: Option<&msstudio_extensions::Registry>,
+    ) -> Option<Self> {
         match FileKind::from_path(path) {
-            FileKind::Yaml => Some(Self::Yaml(yaml::analyze(source))),
+            FileKind::Yaml => Some(Self::Yaml(yaml::analyze_with_extension(
+                source,
+                registry.and_then(|registry| registry.matching(path)),
+            ))),
             FileKind::Toml => Some(Self::Toml(toml::analyze(source))),
             FileKind::Properties => Some(Self::Properties(properties::analyze(source))),
             FileKind::Json => Some(Self::Json(json::analyze(source))),
@@ -576,6 +590,8 @@ impl SyntaxAnalysis {
                     YamlDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     YamlDiagnosticKind::DuplicateKey => SyntaxDiagnosticKind::DuplicateKey,
                     YamlDiagnosticKind::UnknownAlias => SyntaxDiagnosticKind::UnknownAlias,
+                    YamlDiagnosticKind::Extension => SyntaxDiagnosticKind::Extension,
+                    YamlDiagnosticKind::ExtensionPartial => SyntaxDiagnosticKind::ExtensionPartial,
                     YamlDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                     YamlDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },

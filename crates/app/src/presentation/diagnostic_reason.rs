@@ -8,6 +8,16 @@ use crate::localization::Key;
 
 pub(super) fn reason_key(reason: DiagnosticReason) -> Key {
     match reason {
+        DiagnosticReason::Extension(reason) => match reason {
+            msstudio_extensions::Reason::Integer => Key::ExtensionInteger,
+            msstudio_extensions::Reason::Number => Key::ExtensionNumber,
+            msstudio_extensions::Reason::Boolean => Key::ExtensionBoolean,
+            msstudio_extensions::Reason::String => Key::ExtensionString,
+            msstudio_extensions::Reason::OneOf => Key::ExtensionOneOf,
+            msstudio_extensions::Reason::Mapping => Key::ExtensionMapping,
+            msstudio_extensions::Reason::Sequence => Key::ExtensionSequence,
+            msstudio_extensions::Reason::OutOfRange => Key::ExtensionRange,
+        },
         DiagnosticReason::Yaml(reason) => match reason {
             Yaml::NullCharacter => Key::YamlReasonNullCharacter,
             Yaml::UnprintableCharacter => Key::YamlReasonUnprintableCharacter,

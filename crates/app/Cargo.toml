@@ -9,6 +9,7 @@ flate2 = { workspace = true, optional = true }
 msstudio-editor.workspace = true
 msstudio-terminal.workspace = true
 msstudio-languages.workspace = true
+msstudio-extensions.workspace = true
 msstudio-projects.workspace = true
 msstudio-codecs.workspace = true
 unicode-segmentation.workspace = true

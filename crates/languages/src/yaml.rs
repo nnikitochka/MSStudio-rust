@@ -34,6 +34,8 @@ pub enum YamlDiagnosticKind {
     Syntax,
     DuplicateKey,
     UnknownAlias,
+    Extension,
+    ExtensionPartial,
     /// Достигнут лимит анализа, а не обязательно обнаружена ошибка YAML.
     ResourceLimit,
     /// Движок не удалось инициализировать.
@@ -52,6 +54,13 @@ impl From<HighlightError> for YamlDiagnosticKind {
 /// Запускает две независимые фазы: подсветку и проверку структуры.
 /// Вызывать в рабочем потоке, не из функции отрисовки.
 pub fn analyze(source: &str) -> YamlAnalysis {
+    analyze_with_extension(source, None)
+}
+
+pub fn analyze_with_extension(
+    source: &str,
+    manifest: Option<&msstudio_extensions::Manifest>,
+) -> YamlAnalysis {
     let mut result = YamlAnalysis::default();
     if source.len() > MAX_SOURCE_BYTES {
         result
@@ -60,7 +69,10 @@ pub fn analyze(source: &str) -> YamlAnalysis {
         return result;
     }
 
-    if let Some(diagnostic) = validate::validate(source, Instant::now() + PHASE_BUDGET) {
+    let deadline = Instant::now() + PHASE_BUDGET;
+    if let Some(manifest) = manifest {
+        result.diagnostics = validate::validate_extension(source, deadline, manifest);
+    } else if let Some(diagnostic) = validate::validate(source, deadline) {
         result.diagnostics.push(diagnostic);
     }
 

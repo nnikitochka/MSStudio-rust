@@ -521,10 +521,13 @@ impl SyntaxStatus {
                 | SyntaxDiagnosticKind::DuplicateKey
                 | SyntaxDiagnosticKind::UnknownAlias
                 | SyntaxDiagnosticKind::InvalidUnicodeEscape
-                | SyntaxDiagnosticKind::InvalidEscape => status.errors += 1,
+                | SyntaxDiagnosticKind::InvalidEscape
+                | SyntaxDiagnosticKind::Extension => status.errors += 1,
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
-                SyntaxDiagnosticKind::Uncertain => status.uncertain = true,
+                SyntaxDiagnosticKind::Uncertain | SyntaxDiagnosticKind::ExtensionPartial => {
+                    status.uncertain = true
+                }
             }
         }
         status

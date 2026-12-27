@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use saphyr::{Yaml, YamlLoader};
+use saphyr::{LoadableYamlNode, MarkedYaml, Yaml, YamlLoader};
 use saphyr_parser::{Event, Marker, Parser, ScanError, SpannedEventReceiver};
 
 use super::{YamlDiagnostic, YamlDiagnosticKind, YamlDiagnosticReason};
@@ -17,21 +17,58 @@ const MAX_CONSTRUCTION_COST: usize = 8 * 1024 * 1024;
 const NODE_COST: usize = 128;
 
 pub(super) fn validate(source: &str, deadline: Instant) -> Option<YamlDiagnostic> {
+    load::<Yaml, false>(source, deadline).err()
+}
+
+pub(super) fn validate_extension(
+    source: &str,
+    deadline: Instant,
+    manifest: &msstudio_extensions::Manifest,
+) -> Vec<YamlDiagnostic> {
+    match load::<MarkedYaml, true>(source, deadline) {
+        Err(diagnostic) => vec![diagnostic],
+        Ok(None) => vec![super::global_diagnostic(
+            YamlDiagnosticKind::ExtensionPartial,
+        )],
+        Ok(Some(documents)) if documents.len() > 1 => vec![super::global_diagnostic(
+            YamlDiagnosticKind::ExtensionPartial,
+        )],
+        Ok(Some(documents)) => {
+            match msstudio_extensions::validate(manifest, source, &documents, deadline) {
+                Some(findings) => findings
+                    .into_iter()
+                    .map(|finding| YamlDiagnostic {
+                        range: finding.range,
+                        kind: YamlDiagnosticKind::Extension,
+                        reason: Some(DiagnosticReason::Extension(finding.reason)),
+                    })
+                    .collect(),
+                None => vec![super::global_diagnostic(YamlDiagnosticKind::ResourceLimit)],
+            }
+        }
+    }
+}
+
+fn load<'a, N: LoadableYamlNode<'a>, const SCHEMA: bool>(
+    source: &'a str,
+    deadline: Instant,
+) -> Result<Option<Vec<N>>, YamlDiagnostic> {
     if let Some(offset) = source.find('\0') {
-        return Some(YamlDiagnostic {
+        return Err(YamlDiagnostic {
             range: offset..offset + 1,
             kind: YamlDiagnosticKind::Syntax,
             reason: Some(DiagnosticReason::Yaml(YamlDiagnosticReason::NullCharacter)),
         });
     }
 
-    let mut loader = YamlLoader::<Yaml>::default();
+    let mut loader = YamlLoader::<N>::default();
+    let mut schema_supported = true;
     loader.alias_limit(MAX_ALIAS_NODES);
     let mut budget = ConstructionBudget::default();
     for (index, event) in Parser::new_from_str(source).enumerate() {
         let (event, span) = match event {
             Ok(event) => event,
-            Err(error) => return Some(scan_diagnostic(source, &error)),
+            Err(error) => return Err(scan_diagnostic(source, &error)),
         };
         // Итератор Saphyr сохраняет ID старых якорей между документами;
         // в YAML ссылка может указывать только на якорь текущего документа.
@@ -39,18 +76,31 @@ pub(super) fn validate(source: &str, deadline: Instant) -> Option<YamlDiagnostic
             && !budget.anchors.contains_key(anchor)
             && !budget.collections.iter().any(|(id, _)| id == anchor)
         {
-            return Some(diagnostic(
+            return Err(diagnostic(
                 source,
                 span.start,
                 YamlDiagnosticKind::UnknownAlias,
             ));
         }
         if index == MAX_EVENTS || Instant::now() >= deadline || !budget.accept(&event) {
-            return Some(diagnostic(
+            return Err(diagnostic(
                 source,
                 span.start,
                 YamlDiagnosticKind::ResourceLimit,
             ));
+        }
+        // Алиасы могут указывать на другой участок источника; явные теги
+        // требуют отдельной семантики. Не публикуем догадки о типах.
+        if SCHEMA
+            && matches!(
+                &event,
+                Event::Alias(_)
+                    | Event::Scalar(_, _, _, Some(_))
+                    | Event::MappingStart(_, Some(_))
+                    | Event::SequenceStart(_, Some(_))
+            )
+        {
+            schema_supported = false;
         }
         if let Event::Scalar(_, _, _, tag) = &event {
             // Явные теги считаются частью представления. Не используем
@@ -59,10 +109,10 @@ pub(super) fn validate(source: &str, deadline: Instant) -> Option<YamlDiagnostic
         }
         loader.on_event(event, span);
         if let Some(error) = loader.error() {
-            return Some(scan_diagnostic(source, error));
+            return Err(scan_diagnostic(source, error));
         }
     }
-    None
+    Ok(schema_supported.then(|| loader.into_documents()))
 }
 
 fn scan_diagnostic(source: &str, error: &ScanError) -> YamlDiagnostic {

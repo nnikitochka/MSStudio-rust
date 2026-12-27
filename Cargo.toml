@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/editor",
     "crates/languages",
+    "crates/extensions",
     "crates/codecs",
     "crates/projects",
     "crates/terminal",
@@ -27,6 +28,7 @@ msstudio-app = { path = "crates/app" }
 msstudio-codecs = { path = "crates/codecs" }
 msstudio-editor = { path = "crates/editor" }
 msstudio-languages = { path = "crates/languages" }
+msstudio-extensions = { path = "crates/extensions" }
 msstudio-projects = { path = "crates/projects" }
 msstudio-terminal = { path = "crates/terminal" }
 

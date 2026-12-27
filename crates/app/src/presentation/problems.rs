@@ -163,6 +163,8 @@ pub fn diagnostic_error_key(
         (SyntaxFormat::Script(_), ResourceLimit) => Key::ScriptResourceLimit,
         (SyntaxFormat::Script(_), Unavailable) => Key::ScriptUnavailable,
         (_, Uncertain) => Key::ScriptUncertain,
+        (_, Extension) => Key::ExtensionError,
+        (_, ExtensionPartial) => Key::ExtensionPartial,
     }
 }
 
@@ -220,6 +222,30 @@ mod tests {
         assert_eq!(problem.rows.len(), 1);
         assert_eq!(problem.rows[0].line, 11);
         assert!(problem.rows[0].message == Key::YamlReasonBlockSequenceEntryNotAllowed);
+    }
+
+    #[test]
+    fn extension_violation_uses_existing_problem_navigation_not_syntax_error() {
+        let mut state = Presentation::default();
+        let file = FileId::ServerProperties;
+        let source = "groups:\n  primary:\n    max_connections: 51\n";
+        let path = Path::new("plugins/ExamplePlugin/config.yml");
+        let mut document = LoadedDocument::new(source.to_owned(), Ok(None), path);
+        document.preview = crate::workspace::PreviewText::for_path_with_registry(
+            source.to_owned(),
+            path,
+            &crate::extensions::example_fixture(),
+        );
+        assert!(state.workspace.insert_loaded(file, document));
+        let problem = state.problems_model(Some(file)).file.unwrap();
+        assert_eq!(problem.rows.len(), 1);
+        assert_eq!(problem.rows[0].line, 3);
+        assert!(problem.rows[0].message == Key::ExtensionRange);
+        let preview = state.workspace.document(file).unwrap();
+        assert_eq!(
+            preview.first_error().unwrap().kind,
+            SyntaxDiagnosticKind::Extension
+        );
     }
 
     #[test]

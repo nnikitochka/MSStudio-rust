@@ -20,6 +20,7 @@ pub enum SessionEvent {
     Loaded(Result<SessionState, SessionError>),
     SaveFailed,
     Limited,
+    ExtensionsFailed,
 }
 
 pub struct SessionIo {
@@ -55,10 +56,14 @@ impl SessionIo {
                     let _ = done_tx.send(false);
                     return;
                 };
+                let extensions_failed = crate::extensions::initialize(&repository);
                 let loaded =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repository.load()))
                         .unwrap_or(Err(SessionError::StorageUnavailable));
                 publish(SessionEvent::Loaded(loaded));
+                if extensions_failed {
+                    publish(SessionEvent::ExtensionsFailed);
+                }
                 let mut saved = true;
                 loop {
                     // Без запроса никакого таймера и обращения к диску.

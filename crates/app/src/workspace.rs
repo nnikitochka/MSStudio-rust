@@ -330,13 +330,30 @@ impl PreviewText {
         .analyze(path)
     }
 
-    fn analyze(mut self, path: &std::path::Path) -> Self {
+    fn analyze(self, path: &std::path::Path) -> Self {
+        self.analyze_with_registry(path, crate::extensions::installed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_path_with_registry(
+        text: String,
+        path: &std::path::Path,
+        registry: &msstudio_extensions::Registry,
+    ) -> Self {
+        Self::new_arc(text.into()).analyze_with_registry(path, Some(registry))
+    }
+
+    fn analyze_with_registry(
+        mut self,
+        path: &std::path::Path,
+        registry: Option<&msstudio_extensions::Registry>,
+    ) -> Self {
         self.metadata.markdown_file = crate::domain::markdown::is_markdown(path);
         if self.metadata.markdown_file {
             self.metadata.markdown =
                 crate::domain::markdown::Document::parse(&self.text).map(Arc::new);
         }
-        if let Some(analysis) = SyntaxAnalysis::for_path(&self.text, path) {
+        if let Some(analysis) = SyntaxAnalysis::for_path_with_registry(&self.text, path, registry) {
             // Координаты первой ошибки считаются на worker даже у длинной
             // строки, а не при каждом кадре строки состояния.
             self.metadata.first_error = analysis

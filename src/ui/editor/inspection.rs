@@ -436,7 +436,14 @@ impl Studio {
         for (show, key) in [
             (status.limited, limit),
             (status.unavailable, unavailable),
-            (status.uncertain, Key::ScriptUncertain),
+            (
+                status.uncertain,
+                if status.format == SyntaxFormat::Yaml {
+                    Key::ExtensionPartial
+                } else {
+                    Key::ScriptUncertain
+                },
+            ),
         ] {
             if show {
                 ui.label(self.localization.text(key));

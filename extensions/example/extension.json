@@ -1,0 +1,116 @@
+{
+  "api_version": 1,
+  "id": "org.example.demo",
+  "file": [
+    "plugins",
+    "ExamplePlugin",
+    "config.yml"
+  ],
+  "rules": [
+    {
+      "path": [
+        "groups"
+      ],
+      "constraint": {
+        "type": "mapping"
+      }
+    },
+    {
+      "path": [
+        "defaults"
+      ],
+      "constraint": {
+        "type": "mapping"
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*"
+      ],
+      "constraint": {
+        "type": "mapping"
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "max_connections"
+      ],
+      "constraint": {
+        "type": "integer",
+        "min": 1,
+        "max": 50
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "ratio"
+      ],
+      "constraint": {
+        "type": "number",
+        "min": 0.0,
+        "max": 100.0
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "enabled"
+      ],
+      "constraint": {
+        "type": "boolean"
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "mode"
+      ],
+      "constraint": {
+        "type": "one_of",
+        "values": [
+          "fast",
+          "careful"
+        ],
+        "ignore_case": true
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "labels"
+      ],
+      "constraint": {
+        "type": "sequence"
+      }
+    },
+    {
+      "path": [
+        "groups",
+        "*",
+        "description"
+      ],
+      "constraint": {
+        "type": "string"
+      }
+    },
+    {
+      "path": [
+        "defaults",
+        "max_connections"
+      ],
+      "constraint": {
+        "type": "integer",
+        "min": 1,
+        "max": 50
+      }
+    }
+  ]
+}

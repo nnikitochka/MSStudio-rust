@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 msstudio-editor.workspace = true
+msstudio-extensions.workspace = true
 saphyr.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true

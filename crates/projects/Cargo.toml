@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+msstudio-extensions.workspace = true
 # Стандартные каталоги; явные overrides и отказ для изоляции проверяет приложение.
 dirs = { version = "=7.0.0", default-features = false }
 # Только буквальные JAR-конфиги логгеров; DTD запрещён.

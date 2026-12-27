@@ -148,6 +148,7 @@ pub struct Highlight<K> {
 /// строки входного текста или произвольные сообщения сторонних парсеров.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticReason {
+    Extension(msstudio_extensions::Reason),
     Yaml(crate::yaml::YamlDiagnosticReason),
     Toml(crate::toml::TomlDiagnosticReason),
     Json(crate::json::JsonDiagnosticReason),

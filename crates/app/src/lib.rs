@@ -1,3 +1,4 @@
+mod extensions;
 pub mod localization;
 pub mod presentation;
 pub mod project_io;

@@ -41,6 +41,7 @@ pub enum NotificationSource {
     Session,
     Terminal,
     Worker,
+    Extensions,
 }
 
 impl NotificationSource {
@@ -52,6 +53,7 @@ impl NotificationSource {
             Self::Session => Key::NotificationsSession,
             Self::Terminal => Key::NotificationsTerminal,
             Self::Worker => Key::NotificationsWorker,
+            Self::Extensions => Key::NotificationsExtensions,
         }
     }
 }
