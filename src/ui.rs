@@ -332,8 +332,8 @@ impl Studio {
     }
 
     fn shortcuts(&self, context: &Context, model: &WorkbenchModel, actions: &mut Vec<Action>) {
-        // Контекстные popup egui обрабатывают свой Escape и навигацию самостоятельно.
-        if eframe::egui::Popup::is_any_open(context) {
+        // Контекстные и главное меню обрабатывают Escape и навигацию сами.
+        if model.menu.is_some() || eframe::egui::Popup::is_any_open(context) {
             return;
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
@@ -1304,7 +1304,7 @@ impl Studio {
         });
         self.terminal.keyboard(
             ui.ctx(),
-            terminal_owner,
+            terminal_owner && !main_menu_open,
             terminal_ambiguity || self.terminal.changes_owner(),
         );
         // A tab click can coexist with the pointer batch, but not a competing

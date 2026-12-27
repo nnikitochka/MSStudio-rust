@@ -280,6 +280,8 @@ keys! {
     ToolbarProject => "toolbar.project.button",
     ToolbarAddRoot => "toolbar.project.add_root",
     ToolbarRootOverflow => "toolbar.project.root_overflow",
+    ToolbarRoots => "toolbar.project.roots",
+    ToolbarOverflow => "toolbar.overflow",
     ProjectAddRootTitle => "projects.root.add_title",
     ToolbarBranch => "toolbar.branch.button",
     ToolbarRunConfiguration => "toolbar.run.configuration",

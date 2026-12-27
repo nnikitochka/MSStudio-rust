@@ -1,6 +1,6 @@
 use eframe::egui::{
-    Align2, Area, Id, Order, Popup, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui,
-    ViewportCommand, pos2, vec2,
+    Align, Align2, Frame, Id, Layout, Popup, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind,
+    Ui, ViewportCommand, pos2, vec2,
 };
 
 use crate::{
@@ -16,7 +16,9 @@ use super::{
     Studio,
     icons::{Icon, glyph},
     scroll::IslandScrollArea,
-    widgets::{color, control_response, text, text_width, toolbar_cell},
+    widgets::{
+        action_focus, color, control_response, text, text_width, toolbar_cell, toolbar_feedback,
+    },
     window::resize_inset,
 };
 
@@ -44,44 +46,53 @@ impl Studio {
             "chrome.window-controls",
             rect.with_min_x(window_left),
         );
-        let root_min = if model.add_root.is_some() {
-            2. * metrics::ROOT_CHIP_BUTTON_SIZE + metrics::ROOT_CHIP_GAP
-        } else {
-            0.
-        };
-        let project_max = (right - left - 2. * gap - root_min - metrics::TOOLBAR_DRAG_MIN).max(60.);
-        left = self.project_widget(ui, left, middle, project_max, model, actions);
-        left += gap;
         let run_slot = model
             .server_run
             .as_ref()
             .map(|run| self.terminal.run_slot(&run.binding));
-        if model.add_root.is_some() {
-            // Оставляем место настоящим Run/Stop, поиску и нативному drag
-            // прежде, чем раздать оставшуюся ширину плашкам сборок.
-            let run_width = if run_slot.is_some() {
-                super::server_run::minimum_width()
-            } else {
-                0.
-            };
-            let hard_limit = (right - left - metrics::TOOLBAR_DRAG_MIN - gap).max(0.);
-            let available = (hard_limit - 2. * button - run_width)
-                .max(root_min.min(hard_limit))
-                .min(hard_limit);
-            let start = left;
-            left = self.roots_widget(ui, left, middle, available, model, actions);
-            #[cfg(test)]
-            if left > start {
-                super::test_support::ui_lab::observe::region(
-                    ui,
-                    "chrome.roots",
-                    rect.with_min_x(start).with_max_x(left),
-                );
+        let project_width = (PROJECT_LABEL_INSET
+            + text_width(ui.painter(), &model.project, metrics::BODY_SIZE)
+            + 28.)
+            .min(240.);
+        let branch_width = if model.branch.is_empty() {
+            0.
+        } else {
+            44. + text_width(ui.painter(), model.branch, metrics::BODY_SIZE)
+        };
+        let plan = ToolbarPlan::new(
+            right - left,
+            project_width,
+            branch_width,
+            model.add_root.is_some(),
+            !model.roots.is_empty(),
+            run_slot.is_some(),
+        );
+
+        if plan.project > 0. {
+            left = self.project_widget(ui, left, middle, plan.project, model, actions) + gap;
+        }
+        let start = left;
+        match plan.roots {
+            RootToolbar::Chips => {
+                left = self.roots_widget(ui, left, middle, plan.root_budget, model, actions);
             }
-            let _ = start;
+            RootToolbar::Menu => {
+                let box_rect = root_button(left, middle);
+                self.root_picker(ui, box_rect, model, &[], true, actions);
+                left = box_rect.right();
+            }
+            RootToolbar::Hidden => {}
+        }
+        if left > start {
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::region(
+                ui,
+                "chrome.roots",
+                rect.with_min_x(start).with_max_x(left),
+            );
             left += gap;
         }
-        if !model.branch.is_empty() {
+        if plan.branch {
             ui.painter().line_segment(
                 [
                     pos2(left - gap * 0.5, middle - 8.),
@@ -92,19 +103,26 @@ impl Studio {
             left = self.branch_widget(ui, left, middle, model, actions) + gap;
         }
 
-        for (id, control) in [("settings", model.settings), ("search", model.search)] {
-            let next_right = right - button;
-            if next_right < left + metrics::TOOLBAR_DRAG_MIN {
-                break;
+        match plan.tools {
+            TitleTools::Inline => {
+                for (id, control) in [("settings", model.settings), ("search", model.search)] {
+                    right -= button;
+                    actions.extend(self.chrome_icon(ui, id, toolbar_cell(right, middle), control));
+                }
             }
-            right = next_right;
-            actions.extend(self.chrome_icon(ui, id, toolbar_cell(right, middle), control));
+            TitleTools::Menu => {
+                right -= button;
+                self.toolbar_more(ui, toolbar_cell(right, middle), model, &plan, actions);
+            }
+            TitleTools::Hidden => {}
         }
-        if let (Some(run), Some(slot)) = (&model.server_run, run_slot) {
+        if plan.run
+            && let (Some(run), Some(slot)) = (&model.server_run, run_slot)
+        {
             right = self.server_run_widget(
                 ui,
                 toolbar_cell(right, middle)
-                    .with_min_x(left + metrics::TOOLBAR_DRAG_MIN)
+                    .with_min_x(left + plan.drag)
                     .with_max_x(right),
                 run,
                 slot,
@@ -207,43 +225,7 @@ impl Studio {
         }
         if slots.len() < model.roots.len() && left + metrics::ROOT_CHIP_BUTTON_SIZE <= limit {
             let rect = root_button(left, middle);
-            let label = self.localization.text(Key::ToolbarRootOverflow);
-            let response =
-                control_response(ui, "server-root-overflow", rect, label, model.roots_enabled);
-            if response.hovered() && model.roots_enabled {
-                ui.painter().rect_filled(
-                    rect,
-                    metrics::CONTROL_RADIUS,
-                    color(self.palette.toolbar_hover),
-                );
-            }
-            glyph(
-                ui.painter(),
-                Icon::ChevronDown,
-                rect.center(),
-                16.,
-                self.palette.icon,
-            );
-            let response = response.on_hover_text(label);
-            if model.roots_enabled {
-                Popup::menu(&response).show(|ui| {
-                    ui.set_min_width(160.);
-                    ui.set_max_width(260.);
-                    let area = ScrollArea::vertical().max_height(280.);
-                    area.show_island(ui, |ui| {
-                        for (index, root) in model.roots.iter().enumerate() {
-                            if !slots.iter().any(|(visible, _)| *visible == index)
-                                && ui
-                                    .selectable_label(root.selected, root.name.as_ref())
-                                    .clicked()
-                            {
-                                actions.push(root.action);
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-            }
+            self.root_picker(ui, rect, model, &slots, false, actions);
             left = rect.right() + metrics::ROOT_CHIP_GAP;
         }
         if let Some(control) = model.add_root
@@ -256,16 +238,145 @@ impl Studio {
         left
     }
 
+    fn root_picker(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        model: &ToolbarModel,
+        visible: &[(usize, f32)],
+        compact: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let label = self.localization.text(if compact {
+            Key::ToolbarRoots
+        } else {
+            Key::ToolbarRootOverflow
+        });
+        let response =
+            control_response(ui, "server-root-overflow", rect, label, model.roots_enabled);
+        toolbar_feedback(ui, rect, &response, model.roots_enabled, self.palette);
+        glyph(
+            ui.painter(),
+            if compact {
+                Icon::Cube
+            } else {
+                Icon::ChevronDown
+            },
+            rect.center(),
+            16.,
+            if model.roots_enabled {
+                self.palette.icon
+            } else {
+                self.palette.secondary
+            },
+        );
+        let response = response.on_hover_ui(|ui| {
+            ui.label(label);
+            if compact && let Some(root) = model.roots.iter().find(|root| root.selected) {
+                ui.label(root.name.as_ref());
+            }
+        });
+        if model.roots_enabled {
+            Popup::menu(&response).show(|ui| {
+                ui.set_min_width(160.);
+                ui.set_max_width(260.);
+                ScrollArea::vertical()
+                    .max_height(280.)
+                    .show_island(ui, |ui| {
+                        self.root_picker_items(ui, model, visible, compact, actions);
+                    });
+            });
+        }
+    }
+
+    fn root_picker_items(
+        &self,
+        ui: &mut Ui,
+        model: &ToolbarModel,
+        visible: &[(usize, f32)],
+        with_add: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        for (index, root) in model.roots.iter().enumerate() {
+            if !visible.iter().any(|(visible, _)| *visible == index)
+                && ui
+                    .add_enabled(
+                        model.roots_enabled,
+                        eframe::egui::Button::selectable(root.selected, root.name.as_ref())
+                            .truncate(),
+                    )
+                    .on_hover_text(root.name.as_ref())
+                    .clicked()
+            {
+                actions.push(root.action);
+                ui.close();
+            }
+        }
+        if with_add
+            && let Some(control) = model.add_root
+            && ui
+                .add_enabled(
+                    control.enabled,
+                    eframe::egui::Button::new(self.localization.text(control.label)).truncate(),
+                )
+                .clicked()
+        {
+            actions.push(control.action);
+            ui.close();
+        }
+    }
+
+    fn toolbar_more(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        model: &ToolbarModel,
+        plan: &ToolbarPlan,
+        actions: &mut Vec<Action>,
+    ) {
+        let label = self.localization.text(Key::ToolbarOverflow);
+        let response = control_response(ui, "toolbar-overflow", rect, label, true);
+        toolbar_feedback(ui, rect, &response, true, self.palette);
+        glyph(
+            ui.painter(),
+            Icon::More,
+            rect.center(),
+            20.,
+            self.palette.icon,
+        );
+        let response = response.on_hover_text(label);
+        Popup::menu(&response).show(|ui| {
+            ui.set_min_width(190.);
+            ui.set_max_width(280.);
+            let project = (plan.project == 0.).then_some(model.project_button);
+            for control in [Some(model.search), Some(model.settings), project]
+                .into_iter()
+                .flatten()
+            {
+                let label = self.localization.text(control.label);
+                if ui
+                    .add_enabled(control.enabled, eframe::egui::Button::new(label).truncate())
+                    .clicked()
+                {
+                    actions.push(control.action);
+                    ui.close();
+                }
+            }
+            if plan.roots == RootToolbar::Hidden && model.add_root.is_some() {
+                ui.separator();
+                ScrollArea::vertical()
+                    .max_height(220.)
+                    .show_island(ui, |ui| {
+                        self.root_picker_items(ui, model, &[], true, actions);
+                    });
+            }
+        });
+    }
+
     fn chrome_icon(&self, ui: &mut Ui, id: &str, rect: Rect, control: Control) -> Option<Action> {
         let label = self.localization.text(control.label);
         let response = control_response(ui, id, rect, label, control.enabled);
-        if response.hovered() && control.enabled {
-            ui.painter().rect_filled(
-                rect,
-                metrics::CONTROL_RADIUS,
-                color(self.palette.toolbar_hover),
-            );
-        }
+        toolbar_feedback(ui, rect, &response, control.enabled, self.palette);
         let rgb = if control.enabled {
             self.palette.icon
         } else {
@@ -281,28 +392,18 @@ impl Studio {
         ui: &mut Ui,
         left: f32,
         middle: f32,
-        max_width: f32,
+        width: f32,
         model: &ToolbarModel,
         actions: &mut Vec<Action>,
     ) -> f32 {
         const CONTROL: f32 = 30.;
         const LOGO: f32 = 23.;
         const INSET: f32 = (CONTROL - LOGO) * 0.5;
-        const LABEL: f32 = INSET + LOGO + 7.;
-        let width = (LABEL + text_width(ui.painter(), &model.project, metrics::BODY_SIZE) + 28.)
-            .min(240.)
-            .min(max_width);
         let rect = Rect::from_min_size(pos2(left, middle - CONTROL * 0.5), vec2(width, CONTROL));
         let control = model.project_button;
         let label = self.localization.text(control.label);
         let response = control_response(ui, "project-selector", rect, label, control.enabled);
-        if response.hovered() && control.enabled {
-            ui.painter().rect_filled(
-                rect,
-                metrics::CONTROL_RADIUS,
-                color(self.palette.toolbar_hover),
-            );
-        }
+        toolbar_feedback(ui, rect, &response, control.enabled, self.palette);
         let logo = Rect::from_center_size(
             rect.left_center() + vec2(INSET + LOGO * 0.5, 0.),
             vec2(LOGO, LOGO),
@@ -321,26 +422,14 @@ impl Studio {
             16.,
             self.palette.on_accent,
         );
-        let label_rect = rect
-            .with_min_x(rect.left() + LABEL)
-            .with_max_x(rect.right() - 26.);
-        if label_rect.width() > 0. {
-            let painter = ui.painter().with_clip_rect(label_rect);
-            let mut job = eframe::egui::text::LayoutJob::simple(
-                model.project.to_string(),
-                eframe::egui::FontId::proportional(metrics::BODY_SIZE),
-                color(self.palette.primary),
-                label_rect.width(),
-            );
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            let galley = painter.layout_job(job);
-            painter.galley(
-                label_rect.left_center() - vec2(0., galley.size().y / 2.),
-                galley,
-                color(self.palette.primary),
-            );
-        }
+        single_line(
+            ui.painter(),
+            rect.with_min_x(rect.left() + PROJECT_LABEL_INSET)
+                .with_max_x(rect.right() - 26.),
+            &model.project,
+            metrics::BODY_SIZE,
+            self.palette.primary,
+        );
         glyph(
             ui.painter(),
             control.icon,
@@ -348,7 +437,11 @@ impl Studio {
             14.,
             self.palette.secondary,
         );
-        if response.on_hover_text(label).clicked() && control.enabled {
+        let response = response.on_hover_ui(|ui| {
+            ui.label(label);
+            ui.label(model.project.as_ref());
+        });
+        if response.clicked() && control.enabled {
             actions.push(control.action);
         }
         rect.right()
@@ -367,13 +460,7 @@ impl Studio {
         let control = model.branch_button;
         let label = self.localization.text(control.label);
         let response = control_response(ui, "branch-selector", rect, label, control.enabled);
-        if response.hovered() && control.enabled {
-            ui.painter().rect_filled(
-                rect,
-                metrics::CONTROL_RADIUS,
-                color(self.palette.toolbar_hover),
-            );
-        }
+        toolbar_feedback(ui, rect, &response, control.enabled, self.palette);
         glyph(
             ui.painter(),
             Icon::Branch,
@@ -409,11 +496,20 @@ impl Studio {
         model: &MenuModel,
         actions: &mut Vec<Action>,
     ) {
+        let Some(button) = ui.ctx().read_response(ui.make_persistent_id("main-menu")) else {
+            return;
+        };
         let palette = self.palette;
-        let popup = Area::new(Id::unique("main-menu-popup"))
-            .order(Order::Foreground)
-            .fixed_pos(anchor + vec2(6., -2.))
-            .show(ui.ctx(), |ui| {
+        let mut open = true;
+        let escaped = ui.input(|input| input.key_pressed(eframe::egui::Key::Escape));
+        let menu_anchor = Rect::from_min_size(anchor + vec2(6., -2.), vec2(0., 0.));
+        Popup::menu(&button)
+            .anchor(menu_anchor)
+            .open_bool(&mut open)
+            .close_behavior(eframe::egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(Frame::NONE)
+            .accessible_name(self.localization.text(Key::MainMenu))
+            .show(|ui| {
                 let width = model
                     .items
                     .iter()
@@ -426,7 +522,11 @@ impl Studio {
                             + 58.
                     })
                     .fold(225., f32::max);
-                let height = 8. + model.items.len() as f32 * 27.;
+                let screen = ui.ctx().content_rect();
+                let width = width.min((screen.width() - 12.).max(60.));
+                let wanted_height = 8. + model.items.len() as f32 * 27.;
+                let height =
+                    wanted_height.min((screen.bottom() - menu_anchor.bottom() - 4.).max(38.));
                 let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                 #[cfg(test)]
                 crate::ui::test_support::ui_lab::observe::region(ui, "workbench.menu", rect);
@@ -438,30 +538,52 @@ impl Studio {
                     Stroke::new(1., color(palette.outline)),
                     StrokeKind::Inside,
                 );
-                let mut row = rect.shrink(4.).with_max_y(rect.top() + 31.);
-                for item in &model.items {
-                    let control = item.control;
-                    let response = menu_item(
-                        ui,
-                        row,
-                        self.localization.text(control.label),
-                        item.shortcut,
-                        control,
-                        palette,
-                    );
-                    if response.clicked() && control.enabled {
-                        actions.push(control.action);
+                let list_bounds = rect.shrink(4.);
+                let mut list = super::widgets::section(
+                    ui,
+                    "main-menu-rows",
+                    list_bounds,
+                    Layout::top_down(Align::Min),
+                );
+                list.spacing_mut().item_spacing = eframe::egui::Vec2::ZERO;
+                let mut draw_rows = |ui: &mut Ui| {
+                    let width = ui.available_width();
+                    for item in &model.items {
+                        let control = item.control;
+                        let (row, _) = ui.allocate_exact_size(vec2(width, 27.), Sense::hover());
+                        let response = menu_item(
+                            ui,
+                            row,
+                            self.localization.text(control.label),
+                            item.shortcut,
+                            control,
+                            palette,
+                        );
+                        if response.gained_focus() && !response.hovered() && height < wanted_height
+                        {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() && control.enabled {
+                            actions.push(Action::CloseMenu);
+                            actions.push(control.action);
+                            ui.close();
+                        }
                     }
-                    row = row.translate(vec2(0., 27.));
+                };
+                if height < wanted_height {
+                    ScrollArea::vertical()
+                        .max_height(list_bounds.height())
+                        .auto_shrink([false, false])
+                        .show_island(&mut list, draw_rows);
+                } else {
+                    draw_rows(&mut list);
                 }
             });
-        let menu_button = toolbar_cell(anchor.x + 6., anchor.y - metrics::HEADER_HEIGHT * 0.5);
-        if ui.input(|input| {
-            input.pointer.any_pressed()
-                && input.pointer.interact_pos().is_some_and(|position| {
-                    !popup.response.rect.contains(position) && !menu_button.contains(position)
-                })
-        }) {
+        if !open && !button.clicked() {
+            if escaped {
+                button.request_focus();
+                ui.ctx().request_repaint();
+            }
             actions.push(Action::CloseMenu);
         }
     }
@@ -797,76 +919,329 @@ impl Studio {
             rect.with_min_x(rect.left() + metrics::RAIL_WIDTH + 56.)
                 .with_max_x(right),
         );
-        let painter = painter.with_clip_rect(rect.with_max_x(right));
-        let mut left = rect.left() + metrics::RAIL_WIDTH + metrics::ISLAND_INSET;
-        text(
-            &painter,
-            pos2(left, y),
-            Align2::LEFT_CENTER,
-            &model.project,
-            metrics::SMALL_SIZE,
-            palette.muted,
-        );
-        left += text_width(&painter, &model.project, metrics::SMALL_SIZE);
-        if let Some(name) = model.file_name.as_ref() {
-            for part in model.directory.iter().chain(std::iter::once(name)) {
-                glyph(
-                    &painter,
-                    Icon::ChevronRight,
-                    pos2(left + 9.5, y),
-                    11.,
-                    palette.secondary,
-                );
-                left += 19.;
-                let width = text_width(&painter, part, metrics::SMALL_SIZE);
-                if part == name
-                    && let Some(action) = model.file_action
-                {
-                    let hit = Rect::from_min_size(pos2(left - 2., y - 10.), vec2(width + 4., 20.))
-                        .intersect(painter.clip_rect());
-                    if hit.is_positive() {
-                        let response = control_response(ui, "breadcrumb-file", hit, name, true);
-                        if response.hovered() {
-                            painter.rect_filled(
-                                hit,
-                                metrics::CONTROL_RADIUS,
-                                color(palette.toolbar_hover),
-                            );
-                        }
-                        if response.clicked() {
-                            actions.push(action);
-                        }
-                    }
-                }
-                text(
-                    &painter,
-                    pos2(left, y),
-                    Align2::LEFT_CENTER,
-                    part,
-                    metrics::SMALL_SIZE,
-                    palette.muted,
-                );
-                left += width;
+        self.breadcrumbs(ui, rect.with_max_x(right), model, actions);
+    }
+
+    fn breadcrumbs(
+        &self,
+        ui: &mut Ui,
+        bounds: Rect,
+        model: &StatusModel,
+        actions: &mut Vec<Action>,
+    ) {
+        const SEPARATOR: f32 = 19.;
+        const HIT_PADDING: f32 = 2.;
+        let y = bounds.center().y;
+        let left = bounds.left() + metrics::RAIL_WIDTH + metrics::ISLAND_INSET;
+        let bounds = bounds.with_min_x(left + HIT_PADDING);
+        if !bounds.is_positive() {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(bounds);
+        let size = metrics::SMALL_SIZE;
+        let file_width = |name| text_width(&painter, name, size) + 2. * HIT_PADDING;
+        let filename = model.file_name.as_deref();
+        let wanted = filename.map_or(0., file_width);
+        // Левый путь расходует только остаток: конечный файл сохраняет свою
+        // площадку и команду при длинном проекте или вложенных каталогах.
+        let mut prefix_right = bounds.right() - (wanted + SEPARATOR).min(bounds.width());
+        if filename.is_none() {
+            prefix_right = bounds.right();
+        }
+        let mut left = bounds.left();
+        for (index, part) in std::iter::once(&model.project)
+            .chain(filename.into_iter().flat_map(|_| model.directory.iter()))
+            .enumerate()
+        {
+            let separator = if index == 0 { 0. } else { SEPARATOR };
+            let room = prefix_right - left - separator;
+            if room < 8. {
+                break;
             }
+            if separator > 0. {
+                breadcrumb_separator(&painter, left, y, self.palette);
+                left += separator;
+            }
+            let width = text_width(&painter, part, size).min(room);
+            single_line(
+                &painter,
+                bounds.with_min_x(left).with_max_x(left + width),
+                part,
+                size,
+                self.palette.muted,
+            );
+            left += width;
+        }
+        let Some(name) = filename else { return };
+        if left > bounds.left() && left + SEPARATOR < bounds.right() {
+            breadcrumb_separator(&painter, left, y, self.palette);
+            left += SEPARATOR;
+        }
+        let hit = Rect::from_min_max(
+            pos2(left - HIT_PADDING, y - 10.),
+            pos2((left - HIT_PADDING + wanted).min(bounds.right()), y + 10.),
+        )
+        .intersect(bounds);
+        if !hit.is_positive() {
+            return;
+        }
+        let response = control_response(
+            ui,
+            "breadcrumb-file",
+            hit,
+            name,
+            model.file_action.is_some(),
+        );
+        if response.hovered() && model.file_action.is_some() {
+            painter.rect_filled(
+                hit,
+                metrics::CONTROL_RADIUS,
+                color(self.palette.toolbar_hover),
+            );
+        }
+        action_focus(
+            &painter,
+            hit,
+            &response,
+            model.file_action.is_some(),
+            self.palette,
+        );
+        let response = response.on_hover_ui(|ui| {
+            let full = std::iter::once(model.project.as_ref())
+                .chain(model.directory.iter().map(|directory| directory.as_ref()))
+                .chain(std::iter::once(name))
+                .collect::<Vec<_>>()
+                .join(" › ");
+            ui.label(full);
+        });
+        if response.clicked()
+            && let Some(action) = model.file_action
+        {
+            actions.push(action);
+        }
+        single_line(
+            &painter,
+            hit.with_min_x(left).with_max_x(hit.right() - HIT_PADDING),
+            name,
+            size,
+            self.palette.muted,
+        );
+    }
+}
+
+const PROJECT_LABEL_INSET: f32 = (30. - 23.) * 0.5 + 23. + 7.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootToolbar {
+    Chips,
+    Menu,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TitleTools {
+    Inline,
+    Menu,
+    Hidden,
+}
+
+struct ToolbarPlan {
+    project: f32,
+    roots: RootToolbar,
+    root_budget: f32,
+    branch: bool,
+    tools: TitleTools,
+    run: bool,
+    drag: f32,
+}
+
+impl ToolbarPlan {
+    fn new(
+        available: f32,
+        project_wanted: f32,
+        branch_width: f32,
+        build_controls: bool,
+        has_builds: bool,
+        run: bool,
+    ) -> Self {
+        const PROJECT_MIN: f32 = 50.;
+        let button = metrics::TOOLBAR_BUTTON_SIZE;
+        let gap = metrics::TOOLBAR_GROUP_GAP;
+        let root_button = metrics::ROOT_CHIP_BUTTON_SIZE;
+        let roots_min = if !build_controls {
+            0.
+        } else if has_builds {
+            2. * root_button + metrics::ROOT_CHIP_GAP
+        } else {
+            root_button
+        };
+
+        // Сначала вписываем неделимые команды и зону перемещения окна.
+        // Названия проекта/сборки получают только оставшуюся ширину.
+        for (inline, roots, project, full, drag) in [
+            (
+                true,
+                RootToolbar::Chips,
+                true,
+                true,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (
+                false,
+                RootToolbar::Chips,
+                true,
+                true,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (
+                false,
+                RootToolbar::Menu,
+                true,
+                true,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (
+                false,
+                RootToolbar::Hidden,
+                true,
+                true,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (
+                false,
+                RootToolbar::Hidden,
+                false,
+                true,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (
+                false,
+                RootToolbar::Hidden,
+                false,
+                false,
+                metrics::TOOLBAR_DRAG_MIN,
+            ),
+            (false, RootToolbar::Hidden, false, false, 0.),
+        ] {
+            let roots = if build_controls {
+                roots
+            } else {
+                RootToolbar::Hidden
+            };
+            let root_floor = match roots {
+                RootToolbar::Chips => roots_min,
+                RootToolbar::Menu => root_button,
+                RootToolbar::Hidden => 0.,
+            };
+            let tools = if inline {
+                TitleTools::Inline
+            } else {
+                TitleTools::Menu
+            };
+            let tools_width = if inline { 2. * button } else { button };
+            let run_width = if run {
+                super::server_run::actions_width()
+                    + if full {
+                        metrics::RUN_WIDGET_TRAILING
+                    } else {
+                        0.
+                    }
+            } else {
+                0.
+            };
+            let left_groups = u8::from(project) + u8::from(root_floor > 0.);
+            let occupied = (if project { PROJECT_MIN } else { 0. })
+                + root_floor
+                + f32::from(left_groups) * gap
+                + run_width
+                + tools_width
+                + drag;
+            if occupied <= available {
+                let mut extra = available - occupied;
+                let project_width = if project {
+                    project_wanted.min(PROJECT_MIN + extra).max(PROJECT_MIN)
+                } else {
+                    0.
+                };
+                if project {
+                    extra -= project_width - PROJECT_MIN;
+                }
+                let branch = branch_width > 0. && branch_width + gap <= extra;
+                if branch {
+                    extra -= branch_width + gap;
+                }
+                let root_budget = root_floor
+                    + if roots == RootToolbar::Chips {
+                        extra
+                    } else {
+                        0.
+                    };
+                return Self {
+                    project: project_width,
+                    roots,
+                    root_budget,
+                    branch,
+                    tools,
+                    run,
+                    drag,
+                };
+            }
+        }
+
+        // Размер меньше минимального при системном масштабировании:
+        // не перекрываем системные кнопки, даже если доступен лишь один блок.
+        Self {
+            project: 0.,
+            roots: RootToolbar::Hidden,
+            root_budget: 0.,
+            branch: false,
+            tools: if !run && available >= button {
+                TitleTools::Menu
+            } else {
+                TitleTools::Hidden
+            },
+            run: run && available >= super::server_run::actions_width(),
+            drag: 0.,
         }
     }
 }
 
-fn root_chip_text(ui: &Ui, rect: Rect, value: &str, rgb: u32) {
-    // Полное имя доступно в tooltip; длинная плашка не обрезает глиф посередине.
-    let text_rect = rect.shrink2(vec2(metrics::ROOT_CHIP_PADDING, 0.));
+fn breadcrumb_separator(painter: &eframe::egui::Painter, left: f32, y: f32, palette: &Palette) {
+    glyph(
+        painter,
+        Icon::ChevronRight,
+        pos2(left + 9.5, y),
+        11.,
+        palette.secondary,
+    );
+}
+
+fn single_line(painter: &eframe::egui::Painter, rect: Rect, value: &str, size: f32, rgb: u32) {
+    if !rect.is_positive() {
+        return;
+    }
     let mut job = eframe::egui::text::LayoutJob::simple(
         value.to_owned(),
-        eframe::egui::FontId::proportional(metrics::BODY_SIZE),
+        eframe::egui::FontId::proportional(size),
         color(rgb),
-        text_rect.width(),
+        rect.width(),
     );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
-    let painter = ui.painter().with_clip_rect(text_rect);
+    let painter = painter.with_clip_rect(rect);
     let galley = painter.layout_job(job);
-    let origin = text_rect.left_center() - vec2(0., galley.size().y / 2.);
+    let origin = rect.left_center() - vec2(0., galley.size().y / 2.);
     painter.galley(origin, galley, color(rgb));
+}
+
+fn root_chip_text(ui: &Ui, rect: Rect, value: &str, rgb: u32) {
+    single_line(
+        ui.painter(),
+        rect.shrink2(vec2(metrics::ROOT_CHIP_PADDING, 0.)),
+        value,
+        metrics::BODY_SIZE,
+        rgb,
+    );
 }
 
 fn root_button(left: f32, middle: f32) -> Rect {
@@ -917,7 +1292,12 @@ fn menu_item(
         label,
         control.enabled,
     );
-    if response.hovered() && control.enabled {
+    let pointer_moved =
+        response.hovered() && ui.input(|input| input.pointer.delta() != eframe::egui::Vec2::ZERO);
+    if control.enabled && pointer_moved {
+        response.request_focus();
+    }
+    if control.enabled && (response.has_focus() || pointer_moved) {
         ui.painter()
             .rect_filled(rect, metrics::CONTROL_RADIUS, color(palette.toolbar_hover));
     }
@@ -926,30 +1306,38 @@ fn menu_item(
     } else {
         palette.secondary
     };
+    let painter = ui.painter().with_clip_rect(rect);
     glyph(
-        ui.painter(),
+        &painter,
         control.icon,
         rect.left_center() + vec2(14., 0.),
         17.,
         rgb,
     );
-    text(
-        ui.painter(),
-        rect.left_center() + vec2(28., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        metrics::BODY_SIZE,
-        rgb,
-    );
-    text(
-        ui.painter(),
-        rect.right_center() - vec2(6., 0.),
-        Align2::RIGHT_CENTER,
-        shortcut,
-        metrics::SMALL_SIZE,
-        palette.secondary,
-    );
-    response
+    let left = rect.left() + 28.;
+    let right = rect.right() - 6.;
+    let shortcut_width = text_width(&painter, shortcut, metrics::SMALL_SIZE);
+    let show_shortcut = !shortcut.is_empty() && right - left >= shortcut_width + 44.;
+    let label_right = if show_shortcut {
+        text(
+            &painter,
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            shortcut,
+            metrics::SMALL_SIZE,
+            palette.secondary,
+        );
+        right - shortcut_width - 8.
+    } else {
+        right
+    };
+    let label_rect = rect.with_min_x(left).with_max_x(label_right);
+    single_line(&painter, label_rect, label, metrics::BODY_SIZE, rgb);
+    if text_width(&painter, label, metrics::BODY_SIZE) > label_rect.width() {
+        response.on_hover_text(label)
+    } else {
+        response
+    }
 }
 
 struct RailStyle {
@@ -1045,6 +1433,117 @@ fn stripe_button_rect(hit: Rect, right: bool) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titlebar_reserves_server_buttons_and_drag_at_every_supported_scale() {
+        let title_width = 3. * metrics::TITLE_BUTTON_SIZE;
+        let width_used = |plan: &ToolbarPlan| {
+            let tools = match plan.tools {
+                TitleTools::Inline => 2.,
+                TitleTools::Menu => 1.,
+                TitleTools::Hidden => 0.,
+            };
+            plan.project
+                + if plan.project > 0. {
+                    metrics::TOOLBAR_GROUP_GAP
+                } else {
+                    0.
+                }
+                + plan.root_budget
+                + if plan.roots != RootToolbar::Hidden {
+                    metrics::TOOLBAR_GROUP_GAP
+                } else {
+                    0.
+                }
+                + tools * metrics::TOOLBAR_BUTTON_SIZE
+                + plan.drag
+                + super::super::server_run::actions_width()
+                + metrics::RUN_WIDGET_TRAILING
+        };
+        for scale in [0.9, 1., 1.1, 1.25, 1.5] {
+            let available = 680. / scale - title_width - 43. - metrics::TOOLBAR_GROUP_GAP;
+            let plan = ToolbarPlan::new(available, 240., 0., true, true, true);
+            assert!(plan.run && plan.project >= 50. && plan.drag >= metrics::TOOLBAR_DRAG_MIN);
+            assert_ne!(plan.tools, TitleTools::Hidden);
+            assert_ne!(plan.roots, RootToolbar::Hidden);
+            assert!(width_used(&plan) <= available + f32::EPSILON * 1024.);
+        }
+        let compact = ToolbarPlan::new(280., 240., 0., true, true, true);
+        assert_eq!(compact.roots, RootToolbar::Menu);
+        assert_eq!(compact.tools, TitleTools::Menu);
+        let wide = ToolbarPlan::new(1000., 240., 0., true, true, true);
+        assert_eq!(wide.project, 240.);
+        assert_eq!(wide.roots, RootToolbar::Chips);
+        assert_eq!(wide.tools, TitleTools::Inline);
+    }
+
+    #[test]
+    fn main_menu_arrows_enter_and_escape_use_popup_focus() {
+        use crate::localization::Localization;
+        use crate::presentation::PanelId;
+        use crate::ui::test_support::HeadlessContextExt;
+        use eframe::egui::{Context, Event, Key, Modifiers, RawInput};
+
+        let context = Context::default();
+        let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(1024., metrics::HEADER_HEIGHT));
+        let frame = |studio: &Studio, key: Option<Key>| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let mut out = (Id::NULL, Vec::new());
+            context
+                .run_headless_ui(
+                    RawInput {
+                        events,
+                        focused: true,
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1024., 680.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        out.0 = ui.make_persistent_id("main-menu");
+                        out.1.clear();
+                        let model = studio.presentation.model();
+                        studio.toolbar(ui, rect, &model.toolbar, &mut out.1);
+                        if let Some(menu) = &model.menu {
+                            studio.main_menu(ui, rect.left_bottom(), menu, &mut out.1);
+                        }
+                    },
+                )
+                .drop_without_applying_deltas();
+            out
+        };
+        let (button, _) = frame(&studio, None);
+        frame(&studio, Some(Key::Tab));
+        assert_eq!(context.memory(|mem| mem.focused()), Some(button));
+        assert!(
+            frame(&studio, Some(Key::Enter))
+                .1
+                .contains(&Action::ToggleMenu)
+        );
+        studio.presentation.dispatch(Action::ToggleMenu);
+        for _ in 0..3 {
+            frame(&studio, None);
+        }
+        frame(&studio, Some(Key::ArrowDown));
+        frame(&studio, None);
+        assert_ne!(context.memory(|mem| mem.focused()), Some(button));
+        let (_, actions) = frame(&studio, Some(Key::Enter));
+        assert!(actions.contains(&Action::ActivatePanel(PanelId::Project)));
+        assert!(actions.contains(&Action::CloseMenu));
+        let (_, actions) = frame(&studio, Some(Key::Escape));
+        assert!(actions.contains(&Action::CloseMenu));
+        assert_eq!(context.memory(|mem| mem.focused()), Some(button));
+    }
 
     #[test]
     fn side_stripe_buttons_have_mirrored_outer_margins() {
