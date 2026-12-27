@@ -1,6 +1,8 @@
 //! Отдельная нижняя панель сервера. Консоль использует существующую VT-сетку;
 //! справа только опубликованный снимок метрик выбранного процесса Java.
-use eframe::egui::{Align, Align2, CursorIcon, Layout, Rect, Sense, Ui, pos2};
+use eframe::egui::{
+    Align, Align2, CursorIcon, Layout, Margin, Rect, ScrollArea, Sense, Ui, pos2, vec2,
+};
 use msstudio::{session::ServerConsoleRatio, terminal::ServerMetrics};
 
 use crate::{
@@ -12,6 +14,7 @@ use crate::{
 use super::{
     Studio,
     layout::horizontal_drag,
+    scroll::IslandScrollArea,
     tool_windows::Heading,
     widgets::{color, header_divider, section, text, text_width},
 };
@@ -88,15 +91,32 @@ impl Split {
     }
 }
 
-fn values(metrics: Option<ServerMetrics>, language: Localization) -> [String; 3] {
+fn values(metrics: Option<ServerMetrics>, language: Localization) -> [String; 4] {
     let missing = || language.text(Key::ServerMetricsUnavailable).to_owned();
-    let ram = metrics
-        .and_then(|sample| sample.resident_bytes)
-        .map_or_else(missing, |bytes| {
-            language
-                .text(Key::ServerMetricsRamValue)
-                .replace("{value}", &format!("{:.1}", bytes as f64 / (1024. * 1024.)))
-        });
+    let ram = metrics.map_or_else(missing, |sample| {
+        let values = [sample.resident_bytes, sample.heap_max_bytes];
+        if values.iter().all(Option::is_none) {
+            return missing();
+        }
+        let mib = 1024. * 1024.;
+        let gib = 1024. * mib;
+        let (key, divisor) = if values
+            .into_iter()
+            .flatten()
+            .all(|bytes| bytes as f64 >= gib)
+        {
+            (Key::ServerMetricsRamGib, gib)
+        } else {
+            (Key::ServerMetricsRamValue, mib)
+        };
+        let display = |bytes: Option<u64>| {
+            bytes.map_or_else(missing, |bytes| format!("{:.1}", bytes as f64 / divisor))
+        };
+        language
+            .text(key)
+            .replace("{used}", &display(sample.resident_bytes))
+            .replace("{max}", &display(sample.heap_max_bytes))
+    });
     let cpu = metrics
         .and_then(|sample| sample.cpu_percent)
         .filter(|value| value.is_finite() && *value >= 0.)
@@ -114,7 +134,10 @@ fn values(metrics: Option<ServerMetrics>, language: Localization) -> [String; 3]
             seconds % 60
         )
     });
-    [ram, cpu, uptime]
+    let port = metrics
+        .and_then(|sample| sample.port)
+        .map_or_else(missing, |port| port.to_string());
+    [ram, cpu, uptime, port]
 }
 
 fn draw_metrics(
@@ -129,7 +152,7 @@ fn draw_metrics(
     if !rect.is_positive() {
         return;
     }
-    let child = section(ui, "server-metrics", rect, Layout::top_down(Align::Min));
+    let mut child = section(ui, "server-metrics", rect, Layout::top_down(Align::Min));
     let response = child.interact(
         rect,
         child.make_persistent_id("metrics-focus"),
@@ -142,78 +165,97 @@ fn draw_metrics(
         Key::ServerMetricsRam,
         Key::ServerMetricsCpu,
         Key::ServerMetricsUptime,
+        Key::ServerMetricsPort,
     ];
     let hints = [
         Key::ServerMetricsRamHint,
         Key::ServerMetricsCpuHint,
         Key::ServerMetricsUptimeHint,
+        Key::ServerMetricsPortHint,
     ];
     let values = values(sample, language);
-    let inset = (rect.width() * 0.12).min(12.);
-    let content = rect.shrink2(eframe::egui::vec2(inset, 7.));
-    let painter = child.painter().with_clip_rect(rect);
-    // В узкой полосе значения под названиями, не перекрывают соседнюю
-    // консоль. Высота ограничивается фактическим pane, скролл не нужен.
-    let stacked = labels.iter().zip(values.iter()).any(|(label, value)| {
-        text_width(&painter, language.text(*label), metrics::BODY_SIZE)
-            + text_width(&painter, value, metrics::BODY_SIZE)
-            + 12.
-            > content.width()
-    });
-    let row_height = if stacked { 43. } else { 28. };
-    for (index, ((label, hint), value)) in labels.into_iter().zip(hints).zip(values).enumerate() {
-        let top = content.top() + index as f32 * row_height;
-        let row = Rect::from_min_max(
-            pos2(content.left(), top),
-            pos2(content.right(), top + row_height),
-        )
-        .intersect(content);
-        if !row.is_positive() {
-            break;
-        }
-        child
-            .interact(
-                row,
-                child.make_persistent_id(("metric", index)),
-                Sense::hover(),
-            )
-            .on_hover_text(language.text(hint));
-        if stacked {
-            text(
-                &painter,
-                pos2(row.left(), top + 8.),
-                Align2::LEFT_CENTER,
-                language.text(label),
-                metrics::BODY_SIZE - 1.,
-                palette.muted,
-            );
-            text(
-                &painter,
-                pos2(row.left(), top + 25.),
-                Align2::LEFT_CENTER,
-                &value,
-                metrics::BODY_SIZE,
-                palette.primary,
-            );
-        } else {
-            text(
-                &painter,
-                row.left_center(),
-                Align2::LEFT_CENTER,
-                language.text(label),
-                metrics::BODY_SIZE,
-                palette.muted,
-            );
-            text(
-                &painter,
-                row.right_center(),
-                Align2::RIGHT_CENTER,
-                &value,
-                metrics::BODY_SIZE,
-                palette.primary,
-            );
-        }
+    let inset = (rect.width() * 0.12).min(12.).round();
+    let mut width = (rect.width() - 2. * inset).max(0.);
+    let fits = |width: f32| {
+        labels.iter().zip(values.iter()).all(|(label, value)| {
+            text_width(child.painter(), language.text(*label), metrics::BODY_SIZE)
+                + text_width(child.painter(), value, metrics::BODY_SIZE)
+                + 12.
+                <= width
+        })
+    };
+    let mut stacked = !fits(width);
+    // Четыре строки не всегда помещаются в низкой панели. Используем общий
+    // островной scrollbar, без фиктивных строк или обрезания последней метрики.
+    let overflow = labels.len() as f32 * if stacked { 43. } else { 28. } + 14. > rect.height();
+    let right_inset = if overflow {
+        inset + metrics::SCROLLBAR_WIDTH
+    } else {
+        inset
+    };
+    if overflow {
+        width = (width - metrics::SCROLLBAR_WIDTH).max(0.);
+        stacked = !fits(width);
     }
+    let row_height = if stacked { 43. } else { 28. };
+    ScrollArea::vertical()
+        .id_salt("metrics-scroll")
+        .max_height(rect.height())
+        .min_scrolled_height(rect.height().clamp(0., 64.))
+        .auto_shrink([false, false])
+        .content_margin(Margin {
+            top: 7,
+            bottom: 7,
+            left: inset as i8,
+            right: right_inset.round() as i8,
+        })
+        .show_island(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            for ((label, hint), value) in labels.into_iter().zip(hints).zip(values) {
+                let (row, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+                response.on_hover_ui(|ui| {
+                    ui.label(&value);
+                    ui.label(language.text(hint));
+                });
+                let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
+                if stacked {
+                    text(
+                        &painter,
+                        pos2(row.left(), row.top() + 8.),
+                        Align2::LEFT_CENTER,
+                        language.text(label),
+                        metrics::BODY_SIZE - 1.,
+                        palette.muted,
+                    );
+                    text(
+                        &painter,
+                        pos2(row.left(), row.top() + 25.),
+                        Align2::LEFT_CENTER,
+                        &value,
+                        metrics::BODY_SIZE,
+                        palette.primary,
+                    );
+                } else {
+                    text(
+                        &painter,
+                        row.left_center(),
+                        Align2::LEFT_CENTER,
+                        language.text(label),
+                        metrics::BODY_SIZE,
+                        palette.muted,
+                    );
+                    text(
+                        &painter,
+                        row.right_center(),
+                        Align2::RIGHT_CENTER,
+                        &value,
+                        metrics::BODY_SIZE,
+                        palette.primary,
+                    );
+                }
+            }
+        });
 }
 
 impl Studio {
@@ -413,24 +455,62 @@ mod tests {
     #[test]
     fn server_metrics_do_not_invent_zero_or_cap_cpu_at_one_core() {
         let language = Localization::russian();
-        assert_eq!(values(None, language), ["—", "—", "—"]);
+        assert_eq!(values(None, language), ["—", "—", "—", "—"]);
         let sample = ServerMetrics {
             cpu_percent: Some(215.5),
             resident_bytes: Some(64 * 1024 * 1024),
+            heap_max_bytes: Some(512 * 1024 * 1024),
+            port: Some(25571),
             uptime: std::time::Duration::from_secs(90_061),
         };
-        let result = values(Some(sample), language);
-        assert_eq!(result, ["64.0 МиБ", "215.5 %", "25:01:01"]);
+        assert_eq!(
+            values(Some(sample), language),
+            ["64.0 / 512.0 МиБ", "215.5 %", "25:01:01", "25571"]
+        );
+        assert_eq!(
+            values(
+                Some(ServerMetrics {
+                    heap_max_bytes: None,
+                    ..sample
+                }),
+                language
+            )[0],
+            "64.0 / — МиБ"
+        );
+        assert_eq!(
+            values(
+                Some(ServerMetrics {
+                    resident_bytes: None,
+                    ..sample
+                }),
+                language
+            )[0],
+            "— / 512.0 МиБ"
+        );
+        // RSS может быть больше Xmx: не урезаем реальное системное потребление.
+        assert_eq!(
+            values(
+                Some(ServerMetrics {
+                    resident_bytes: Some(5 * 1024 * 1024 * 1024),
+                    heap_max_bytes: Some(4 * 1024 * 1024 * 1024),
+                    ..sample
+                }),
+                language
+            )[0],
+            "5.0 / 4.0 ГиБ"
+        );
         assert_eq!(
             values(
                 Some(ServerMetrics {
                     cpu_percent: None,
                     resident_bytes: None,
+                    heap_max_bytes: None,
+                    port: None,
                     ..sample
                 }),
                 language
             ),
-            ["—", "—", "25:01:01"]
+            ["—", "—", "25:01:01", "—"]
         );
     }
 }

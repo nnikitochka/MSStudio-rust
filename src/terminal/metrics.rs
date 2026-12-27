@@ -13,14 +13,22 @@ pub(super) use linux::ProcessProbe;
 #[cfg(target_os = "macos")]
 pub(super) use macos::ProcessProbe;
 
+mod heap;
+mod port;
+pub(super) use heap::HeapProbe;
+pub(super) use port::Observer as PortObserver;
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Снимок ресурсов непосредственного дочернего процесса. 100% CPU —
-/// одно полностью занятое логическое ядро; память — RSS/working set, не heap.
+/// Снимок принадлежащего JVM-процесса. 100% CPU — одно логическое ядро,
+/// резидентная память — фактический RSS/working set, предел — heap JVM,
+/// порт — сообщение запуска ядра. Это не отношение heap used к heap max.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServerMetrics {
     pub cpu_percent: Option<f32>,
     pub resident_bytes: Option<u64>,
+    pub heap_max_bytes: Option<u64>,
+    pub port: Option<u16>,
     pub uptime: Duration,
 }
 
@@ -29,6 +37,7 @@ struct State {
     enabled: bool,
     generation: u64,
     snapshot: Option<ServerMetrics>,
+    port: Option<u16>,
 }
 
 /// Подписка и единственный короткий снимок. Системные вызовы никогда
@@ -52,18 +61,49 @@ impl Slot {
         self.0.lock().unwrap().snapshot
     }
 
+    /// Одна запись запуска учтена даже в скрытой панели; скрытая панель
+    /// не просит лишний кадр. Порт относится только к этому сеансу.
+    pub(super) fn set_port(&self, port: Option<u16>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.port == port {
+            return false;
+        }
+        state.port = port;
+        if let Some(snapshot) = &mut state.snapshot {
+            snapshot.port = port;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Вызывать только после успешной обработки новых байтов ingress.
+    pub(super) fn observe_port(&self, observer: &mut Option<PortObserver>, bytes: &[u8]) -> bool {
+        let Some(active) = observer.as_mut() else {
+            return false;
+        };
+        let changed = active
+            .observe(bytes)
+            .is_some_and(|port| self.set_port(port));
+        if active.finished() {
+            *observer = None;
+        }
+        changed
+    }
+
     fn generation(&self) -> Option<u64> {
         let state = self.0.lock().unwrap();
         state.enabled.then_some(state.generation)
     }
 
-    fn publish(&self, generation: u64, snapshot: ServerMetrics) -> bool {
+    fn publish(&self, generation: u64, mut snapshot: ServerMetrics) -> bool {
         let mut state = self.0.lock().unwrap();
         // Вкладка могла скрыться и снова открыться во время системного
         // чтения. Старый снимок новой подписке не принадлежит.
         if !state.enabled || state.generation != generation {
             return false;
         }
+        snapshot.port = state.port;
         state.snapshot = Some(snapshot);
         true
     }
@@ -73,6 +113,7 @@ impl Slot {
 pub(super) struct RawMetrics {
     pub(super) cpu_nanos: Option<u128>,
     pub(super) resident_bytes: Option<u64>,
+    pub(super) heap_max_bytes: Option<u64>,
 }
 
 /// Один таймер в уже работающем PTY worker. В отсутствие подписки
@@ -133,6 +174,8 @@ impl Sampler {
             ServerMetrics {
                 cpu_percent,
                 resident_bytes: raw.resident_bytes,
+                heap_max_bytes: raw.heap_max_bytes,
+                port: None,
                 uptime: now.saturating_duration_since(self.started),
             },
         )
@@ -177,6 +220,7 @@ mod tests {
         RawMetrics {
             cpu_nanos: Some(cpu_nanos),
             resident_bytes: Some(resident_bytes),
+            heap_max_bytes: Some(8192),
         }
     }
 
@@ -212,6 +256,7 @@ mod tests {
         assert!(sampler.sample(&slot, start, || sample(100)));
         assert_eq!(slot.snapshot().unwrap().cpu_percent, None);
         assert_eq!(slot.snapshot().unwrap().resident_bytes, Some(4096));
+        assert_eq!(slot.snapshot().unwrap().heap_max_bytes, Some(8192));
         assert_eq!(slot.snapshot().unwrap().uptime, Duration::ZERO);
         assert_eq!(sampler.deadline(), Some(start + second));
         assert!(!sampler.sample(&slot, start + Duration::from_millis(500), || sample(100)));
@@ -246,12 +291,34 @@ mod tests {
         let snapshot = slot.snapshot().unwrap();
         assert_eq!(snapshot.cpu_percent, None);
         assert_eq!(snapshot.resident_bytes, None);
+        assert_eq!(snapshot.heap_max_bytes, None);
         assert!(sampler.sample(&slot, start + second * 2, || raw(100, 3)));
         assert_eq!(slot.snapshot().unwrap().cpu_percent, None);
         assert!(sampler.sample(&slot, start + second * 3, || raw(1, 4)));
         assert_eq!(slot.snapshot().unwrap().cpu_percent, None);
         assert!(sampler.sample(&slot, start + second * 4, || raw(500_000_001, 4)));
         assert_eq!(slot.snapshot().unwrap().cpu_percent, Some(50.));
+    }
+
+    #[test]
+    fn port_is_bound_to_session_and_survives_hidden_subscription() {
+        let slot = Slot::default();
+        let now = Instant::now();
+        let mut sampler = Sampler::new(now);
+        assert!(!slot.set_port(Some(25570)));
+        assert_eq!(slot.snapshot(), None);
+        slot.set_enabled(true);
+        assert!(sampler.sample(&slot, now, RawMetrics::default));
+        assert_eq!(slot.snapshot().unwrap().port, Some(25570));
+        assert!(slot.set_port(Some(25571)));
+        assert_eq!(slot.snapshot().unwrap().port, Some(25571));
+        slot.set_enabled(false);
+        assert_eq!(slot.snapshot(), None);
+        assert!(!slot.set_port(None));
+        slot.set_enabled(true);
+        assert!(sampler.sample(&slot, now, RawMetrics::default));
+        assert_eq!(slot.snapshot().unwrap().port, None);
+        assert_eq!(Slot::default().snapshot(), None);
     }
 
     #[test]

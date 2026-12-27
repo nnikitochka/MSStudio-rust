@@ -51,9 +51,9 @@ pub(super) fn start(
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let prepared = launch::Prepared::new(program, repository)?;
-                let (label, path, server) =
-                    (prepared.label(), prepared.path(), prepared.is_server());
-                run_command(shared.clone(), control, label, path, server, |console| {
+                let (label, path, core_kind) =
+                    (prepared.label(), prepared.path(), prepared.core_kind());
+                run_command(shared.clone(), control, label, path, core_kind, |console| {
                     prepared.spawn(console)
                 })
             }));
@@ -128,7 +128,14 @@ fn unavailable(shared: &Shared) {
 // synchronous pipes can block in either direction, especially while closing.
 // Direct bounded chunks avoid a second transcript queue and backpressure the
 // producer rather than allocate unbounded history while the UI is hidden.
-fn read_output(shared: Arc<Shared>, port: Arc<Port>, mut pipe: File, server: bool) {
+fn read_output(
+    shared: Arc<Shared>,
+    port: Arc<Port>,
+    mut pipe: File,
+    core_kind: Option<ServerCoreKind>,
+) {
+    let server = core_kind.is_some();
+    let mut observer = core_kind.map(metrics::PortObserver::new);
     let mut buffer = [0; 16 * 1024];
     let mut render = true;
     loop {
@@ -153,6 +160,14 @@ fn read_output(shared: Arc<Shared>, port: Arc<Port>, mut pipe: File, server: boo
                     // sequence, to allow a server to shut down normally.
                     render = false;
                     unavailable(&shared);
+                }
+                if render
+                    && shared
+                        .mail
+                        .metrics
+                        .observe_port(&mut observer, &buffer[..n])
+                {
+                    (shared.mail.wake)();
                 }
                 port.control.notify();
             }
@@ -248,7 +263,7 @@ impl Pty {
         shared: Arc<Shared>,
         control: Arc<Signal>,
         size: Size,
-        server: bool,
+        core_kind: Option<ServerCoreKind>,
     ) -> Result<Self, Failure> {
         let port = Arc::new(Port {
             control,
@@ -272,7 +287,7 @@ impl Pty {
         pty.reader = Some(
             std::thread::Builder::new()
                 .name("msstudio-conpty-read".into())
-                .spawn(move || read_output(reader_shared, reader_port, output, server))
+                .spawn(move || read_output(reader_shared, reader_port, output, core_kind))
                 .map_err(|_| Failure::Worker)?,
         );
         let writer_port = pty.port.clone();
@@ -325,19 +340,25 @@ fn run_command(
     control: Arc<Signal>,
     label: Arc<str>,
     path: Arc<PathBuf>,
-    server: bool,
+    core_kind: Option<ServerCoreKind>,
     spawn: impl FnOnce(&Console) -> Result<Process, Failure>,
 ) -> Result<Option<i32>, Failure> {
     if shared.mail.queue.lock().unwrap().stop {
         return Ok(None);
     }
     let size = *shared.mail.size.lock().unwrap();
-    let mut pty = Pty::open(shared.clone(), control, size, server)?;
+    let server = core_kind.is_some();
+    let mut pty = Pty::open(shared.clone(), control, size, core_kind)?;
     if shared.mail.queue.lock().unwrap().stop {
         return Ok(None);
     }
     pty.process = Some(spawn(pty.console())?);
-    let mut server_metrics = server.then(|| metrics::Sampler::new(Instant::now()));
+    let mut server_metrics = server.then(|| {
+        (
+            metrics::Sampler::new(Instant::now()),
+            metrics::HeapProbe::new(pty.process().id()),
+        )
+    });
     {
         let mut status = shared.mail.status.lock().unwrap();
         if *status == Status::Starting {
@@ -406,14 +427,18 @@ fn run_command(
             drop(queue);
             shared.mail.changed();
         }
-        if let Some(sampler) = &mut server_metrics
+        if let Some((sampler, heap)) = &mut server_metrics
             && sampler.sample(&shared.mail.metrics, Instant::now(), || {
-                pty.process().read_metrics()
+                let mut raw = pty.process().read_metrics();
+                raw.heap_max_bytes = heap.read_max(pty.process().id());
+                raw
             })
         {
             (shared.mail.wake)();
         }
-        let deadline = server_metrics.as_ref().and_then(metrics::Sampler::deadline);
+        let deadline = server_metrics
+            .as_ref()
+            .and_then(|(sampler, _)| sampler.deadline());
         let result = unsafe {
             WaitForMultipleObjects(
                 handles.len() as u32,

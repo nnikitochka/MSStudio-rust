@@ -10,7 +10,9 @@ use std::{
     thread::JoinHandle,
 };
 
-use crate::projects::{ProjectError, ProjectId, ProjectRepository, RootBinding, ServerLaunch};
+use crate::projects::{
+    ProjectError, ProjectId, ProjectRepository, RootBinding, ServerCoreKind, ServerLaunch,
+};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},

@@ -184,6 +184,7 @@ impl Console {
             return Err(error);
         }
         let process = Process {
+            id: proc.dwProcessId,
             handle: process,
             job,
         };
@@ -242,10 +243,14 @@ fn job() -> io::Result<OwnedHandle> {
     Ok(handle)
 }
 pub(super) struct Process {
+    id: u32,
     handle: OwnedHandle,
     job: OwnedHandle,
 }
 impl Process {
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
     pub(super) fn handle(&self) -> HANDLE {
         raw(&self.handle)
     }
@@ -287,6 +292,7 @@ impl Process {
         RawMetrics {
             cpu_nanos,
             resident_bytes,
+            heap_max_bytes: None,
         }
     }
     pub(super) fn exit_code(&self) -> Option<i32> {

@@ -55,6 +55,10 @@ impl ServerLaunch {
         &self.core.jar
     }
 
+    pub(crate) fn core_kind(&self) -> ServerCoreKind {
+        self.core.kind
+    }
+
     pub fn no_gui(&self) -> bool {
         !matches!(
             self.core.kind,

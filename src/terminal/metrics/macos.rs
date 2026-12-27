@@ -66,6 +66,7 @@ impl ProcessProbe {
         RawMetrics {
             cpu_nanos,
             resident_bytes: Some(info.pti_resident_size),
+            heap_max_bytes: None,
         }
     }
 }

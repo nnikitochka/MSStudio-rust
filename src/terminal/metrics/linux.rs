@@ -117,6 +117,7 @@ fn parse_stat(bytes: &[u8], pid: u32, units: Units) -> Option<RawMetrics> {
     Some(RawMetrics {
         cpu_nanos,
         resident_bytes,
+        heap_max_bytes: None,
     })
 }
 
@@ -147,6 +148,7 @@ mod tests {
             Some(RawMetrics {
                 cpu_nanos: Some(2_500_000_000),
                 resident_bytes: Some(12_288),
+                heap_max_bytes: None,
             })
         );
         assert_eq!(parse_stat(&bytes, 43, UNITS), None);
@@ -173,7 +175,8 @@ mod tests {
             parse_stat(&stat(42, "-1", "1", "0"), 42, UNITS).unwrap(),
             RawMetrics {
                 cpu_nanos: None,
-                resident_bytes: Some(0)
+                resident_bytes: Some(0),
+                heap_max_bytes: None,
             }
         );
         assert_eq!(

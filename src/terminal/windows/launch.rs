@@ -282,8 +282,8 @@ impl Prepared {
             }
         }
     }
-    pub(super) fn is_server(&self) -> bool {
-        self.server.is_some()
+    pub(super) fn core_kind(&self) -> Option<crate::projects::ServerCoreKind> {
+        self.server.as_ref().map(|server| server.target.core_kind())
     }
     pub(super) fn label(&self) -> Arc<str> {
         self.executable

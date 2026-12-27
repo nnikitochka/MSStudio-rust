@@ -285,7 +285,7 @@ fn run(
             let mut command = Command::new(&shell);
             // Обычная интерактивная оболочка без внедрённых команд.
             command.env("SHELL", &shell);
-            run_command(shared, control, command, cwd, path, false, spawn_pty)
+            run_command(shared, control, command, cwd, path, None, spawn_pty)
         }
         Program::Server(target) => {
             let repository = repository.map_err(|_| Failure::Directory)?;
@@ -303,7 +303,7 @@ fn run(
                 command,
                 cwd,
                 path,
-                true,
+                Some(target.core_kind()),
                 |command, cwd, size| {
                     // Проверка ZIP не удерживает каталог. При коротком spawn
                     // снова проверяем сохранённую привязку и закреплённый inode.
@@ -347,12 +347,14 @@ fn run_command(
     command: Command,
     cwd: OwnedFd,
     path: PathBuf,
-    server: bool,
+    core_kind: Option<ServerCoreKind>,
     spawn: impl FnOnce(Command, OwnedFd, Size) -> Result<Pty, Failure>,
 ) -> Result<Option<i32>, Failure> {
     if shared.mail.queue.lock().unwrap().stop {
         return Ok(None);
     }
+    let server = core_kind.is_some();
+    let mut port_observer = core_kind.map(metrics::PortObserver::new);
     let label: Arc<str> = command.get_program().to_string_lossy().into_owned().into();
     let path = Arc::new(path);
     let size = *shared.mail.size.lock().unwrap();
@@ -368,6 +370,7 @@ fn run_command(
         (
             metrics::Sampler::new(Instant::now()),
             metrics::ProcessProbe::new(pty.child.id()),
+            metrics::HeapProbe::new(pty.child.id()),
         )
     });
     {
@@ -463,9 +466,11 @@ fn run_command(
                 pending = input.encode(mode);
             }
         }
-        if let Some((sampler, probe)) = &mut server_metrics
+        if let Some((sampler, probe, heap)) = &mut server_metrics
             && sampler.sample(&shared.mail.metrics, Instant::now(), || {
-                pty.read_metrics(probe)
+                let mut raw = pty.read_metrics(probe);
+                raw.heap_max_bytes = heap.read_max(pty.child.id());
+                raw
             })
         {
             (shared.mail.wake)();
@@ -502,7 +507,7 @@ fn run_command(
             parser.sync_timeout().sync_timeout(),
             server_metrics
                 .as_ref()
-                .and_then(|(sampler, _)| sampler.deadline()),
+                .and_then(|(sampler, _, _)| sampler.deadline()),
         );
         let timeout = metrics::timeout_millis(deadline, Instant::now(), i32::MAX as u32)
             .map_or(-1, |timeout| timeout as i32);
@@ -554,6 +559,14 @@ fn run_command(
                             .mail
                             .output_unavailable
                             .store(true, Ordering::Release);
+                        (shared.mail.wake)();
+                    }
+                    if render_output
+                        && shared
+                            .mail
+                            .metrics
+                            .observe_port(&mut port_observer, &buffer[..n])
+                    {
                         (shared.mail.wake)();
                     }
                 }
@@ -694,16 +707,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.env_clear().env("PATH","/usr/bin:/bin").env("HOME",&path).args(["-c","test -t 0 && test -t 1 || exit 4; test \"$(pwd)\" = \"$HOME\" || exit 5; test \"$(stty size)\" = '10 80' || exit 6; i=0; while [ $i -lt 1600 ]; do printf '%064d\\n' $i; i=$((i+1)); done; printf 'FINAL_TAIL_987\\n'"]);
         assert_eq!(
-            run_command(
-                &shared,
-                reader,
-                command,
-                cwd,
-                path.clone(),
-                false,
-                spawn_pty
-            )
-            .unwrap(),
+            run_command(&shared, reader, command, cwd, path.clone(), None, spawn_pty).unwrap(),
             Some(0)
         );
         let term = shared.term.lock().unwrap();
@@ -747,7 +751,7 @@ mod tests {
                 command,
                 cwd,
                 worker_path,
-                true,
+                Some(ServerCoreKind::Vanilla),
                 spawn_pty,
             )
             .unwrap();
@@ -777,6 +781,7 @@ mod tests {
         session.set_metrics_enabled(true);
         let first = sample(&session);
         assert!(first.resident_bytes.is_some());
+        assert_eq!(first.heap_max_bytes, None);
         // Здесь отображается время собственного сеанса, а не процесса,
         // запущенного сторонним приложением.
         assert_eq!(first.cpu_percent, None);
@@ -833,7 +838,7 @@ mod tests {
                 command,
                 cwd,
                 worker_path,
-                true,
+                Some(ServerCoreKind::Vanilla),
                 spawn_pty,
             )
             .unwrap();
@@ -919,7 +924,7 @@ mod tests {
                 command,
                 cwd,
                 worker_path,
-                true,
+                Some(ServerCoreKind::Vanilla),
                 spawn_pty,
             )
             .unwrap();

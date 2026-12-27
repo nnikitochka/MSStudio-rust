@@ -52,7 +52,7 @@ fn start_process(executable: &Path, args: &[&str], path: &Path, server: bool) ->
             worker_signal,
             "fixture".into(),
             path.clone(),
-            server,
+            server.then_some(ServerCoreKind::Vanilla),
             |console| {
                 console
                     .spawn(&executable, &args, &path)
