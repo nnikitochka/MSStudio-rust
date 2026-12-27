@@ -1,5 +1,5 @@
 //! Типы NBT поверх обычного канонического JSON-редактора. Подсказки не
-//! входят в текст, глифы редактора, буфер обмена, выделение или undo.
+//! входят в текст, глифы редактора, буфер обмена или выделение.
 use std::ops::Range;
 
 use eframe::egui::{
@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use msstudio::{
     editor_engine::Revision,
-    nbt::{NbtJsonAnalysis, NbtJsonHint, NbtTypeIssue},
+    nbt::{NbtJsonAnalysis, NbtJsonHint},
 };
 
 use crate::{
@@ -70,16 +70,6 @@ fn hint_slice(hints: &[NbtJsonHint], range: Range<usize>) -> &[NbtJsonHint] {
     let start = hints.partition_point(|hint| hint.range.start < range.start);
     let end = hints.partition_point(|hint| hint.range.start < range.end);
     &hints[start..end]
-}
-
-fn issue<'a>(analysis: &'a NbtJsonAnalysis, hint: &NbtJsonHint) -> Option<&'a NbtTypeIssue> {
-    // Не выводим тип из JSON-литерала: варианты принадлежат только анализу
-    // домена, offset — начало этого значения в проверенной ревизии.
-    let n = analysis
-        .unresolved
-        .binary_search_by_key(&hint.range.start, |i| i.range.start)
-        .ok()?;
-    analysis.unresolved.get(n)
 }
 
 struct Hints<'a> {
@@ -149,18 +139,18 @@ fn choices(
     ui: &mut Ui,
     active: &EditorDocument,
     owner: Owner,
-    issue: &NbtTypeIssue,
+    hint: &NbtJsonHint,
     language: Localization,
     popup: Id,
     actions: &mut Vec<Action>,
 ) {
-    if issue.options.is_empty() {
+    if hint.alternatives.is_empty() {
         ui.weak(language.text(Key::NbtTypeIssue));
         return;
     }
-    for (index, ty) in issue.options.iter().enumerate() {
+    for (index, ty) in hint.alternatives.iter().enumerate() {
         if ui.button(ty.label()).clicked()
-            && let (Ok(at), Ok(index)) = (u32::try_from(issue.range.start), u16::try_from(index))
+            && let (Ok(at), Ok(index)) = (u32::try_from(hint.range.start), u16::try_from(index))
         {
             actions.push(Action::FocusEditor);
             actions.push(Action::ChooseNbtType(
@@ -247,7 +237,6 @@ pub(super) fn paint(
     let hints = Hints::row(analysis, visual);
     let first = hints.get(0)?;
     let unknown = first.ty.is_none();
-    let problem = current.and_then(|verified| unknown.then(|| issue(verified, first)).flatten());
     let enabled = current.is_some() && ui.is_enabled() && active.editable && !edit.saving;
     let label = kind_label(first, language);
     let id = owner.widget.with((
@@ -257,7 +246,7 @@ pub(super) fn paint(
         first.range.start,
     ));
     let at = pos2(origin.x + visual.galley.size().x + 9., row.center().y);
-    let clickable = enabled && problem.is_some_and(|p| !p.options.is_empty());
+    let clickable = enabled && !first.alternatives.is_empty();
     let tint = color(if unknown {
         palette.warning
     } else {
@@ -278,7 +267,7 @@ pub(super) fn paint(
         value_preview(active, first)
     });
     let mut drawn = None;
-    if let Some(p) = problem.filter(|_| clickable) {
+    if clickable {
         if first_chip.clicked() {
             actions.push(Action::FocusEditor);
         }
@@ -287,7 +276,7 @@ pub(super) fn paint(
         }
         let popup = Popup::default_response_id(&first_chip);
         if Popup::menu(&first_chip)
-            .show(|ui| choices(ui, active, owner, p, language, popup, actions))
+            .show(|ui| choices(ui, active, owner, first, language, popup, actions))
             .is_some()
         {
             drawn = Some(popup);
@@ -329,11 +318,11 @@ pub(super) fn paint(
                                 let Some(hint) = hints.get(n) else { continue };
                                 ui.horizontal(|ui| {
                                     let label = kind_label(hint, language);
-                                    if let Some(p) =
-                                        issue(analysis, hint).filter(|p| !p.options.is_empty())
-                                    {
+                                    if !hint.alternatives.is_empty() {
                                         ui.menu_button(label, |ui| {
-                                            choices(ui, active, owner, p, language, popup, actions)
+                                            choices(
+                                                ui, active, owner, hint, language, popup, actions,
+                                            )
                                         });
                                     } else {
                                         ui.weak(label);
@@ -360,6 +349,7 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use msstudio::nbt::{NbtTypeIssue, NbtTypeOptions};
 
     #[test]
     fn type_menu_is_owned_by_current_json_revision() {
@@ -381,22 +371,18 @@ mod tests {
                 revision: [0; 32],
                 hints: vec![NbtJsonHint {
                     range: at..at + 1,
-                    ty: None,
+                    ty: Some(NbtType {
+                        kind: TagKind::Int,
+                        list_element: None,
+                    }),
                     origin: None,
+                    alternatives: NbtTypeOptions::from_types([NbtType {
+                        kind: TagKind::Byte,
+                        list_element: None,
+                    }]),
                 }],
-                unresolved: vec![NbtTypeIssue {
-                    range: at..at + 1,
-                    options: vec![
-                        NbtType {
-                            kind: TagKind::Byte,
-                            list_element: None,
-                        },
-                        NbtType {
-                            kind: TagKind::Int,
-                            list_element: None,
-                        },
-                    ],
-                }],
+                unresolved: Vec::new(),
+                anchors: Vec::new(),
                 limited: false,
             })),
             paint: None,
@@ -428,7 +414,7 @@ mod tests {
                     _ => None,
                 })
             };
-            let target = text_center(Localization::russian().text(Key::NbtUnknownType));
+            let target = text_center("Int");
             let choice = text_center("Byte");
             let popup = ctx
                 .data(|d| d.get_temp::<(Owner, Id)>(Id::unique(POPUP_STATE)))
@@ -500,6 +486,7 @@ mod tests {
             range: 0..source.len(),
             ty: Some(type_for(TagKind::Compound)),
             origin: None,
+            alternatives: Default::default(),
         }];
         for (literal, kind) in known {
             let start = source.find(literal).unwrap();
@@ -507,6 +494,7 @@ mod tests {
                 range: start..start + literal.len() - 1,
                 ty: Some(type_for(kind)),
                 origin: None,
+                alternatives: Default::default(),
             });
         }
         let new_start = source.rfind('4').unwrap();
@@ -514,6 +502,7 @@ mod tests {
             range: new_start..new_start + 1,
             ty: None,
             origin: None,
+            alternatives: NbtTypeOptions::from_types([type_for(TagKind::Long)]),
         });
         let old = Arc::new(NbtJsonAnalysis {
             revision: [0; 32],
@@ -522,6 +511,7 @@ mod tests {
                 range: new_start..new_start + 1,
                 options: vec![type_for(TagKind::Long)],
             }],
+            anchors: Vec::new(),
             limited: false,
         });
         active.nbt_edit = Some(EditorNbtEdit {
@@ -607,6 +597,7 @@ mod tests {
             revision: [0; 32],
             hints,
             unresolved: Vec::new(),
+            anchors: Vec::new(),
             limited: false,
         });
         let edit = active.nbt_edit.as_mut().unwrap();
@@ -626,6 +617,7 @@ mod tests {
             range: start..start + 2,
             ty: None,
             origin: None,
+            alternatives: Default::default(),
         });
         assert_eq!(hint_slice(&hints, 3..10).len(), 1);
         assert_eq!(hint_slice(&hints, 4..21)[0].range.start, 10);

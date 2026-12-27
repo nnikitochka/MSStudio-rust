@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, ops::Range};
 
-use super::SelectionSet;
+use super::{HistoryState, SelectionSet};
 
 pub(super) const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 256;
@@ -29,6 +29,8 @@ impl Delta {
 
 pub(super) struct Entry {
     pub(super) changes: Box<[Delta]>,
+    pub(super) before_state: HistoryState,
+    pub(super) after_state: HistoryState,
     pub(super) before: SelectionSet,
     pub(super) after: SelectionSet,
     pub(super) before_len: usize,

@@ -636,3 +636,48 @@ fn accepted_change_envelope_is_exact_for_batch_undo_redo_and_ignores_selection_o
     set(&mut buffer, &[Selection::caret(0)], 0);
     assert!(buffer.change_from(redo).is_none());
 }
+
+#[test]
+fn metadata_history_interleaves_undo_redo_and_discards_redo_on_a_new_choice() {
+    let mut buffer = EditorBuffer::new("x".into(), TextLimit::new(1024, false, false)).unwrap();
+    let original = buffer.history_state();
+    let original_revision = buffer.revision();
+    let metadata = buffer.record_metadata_change(original_revision).unwrap();
+    assert_eq!(buffer.revision(), original_revision);
+    assert_eq!(buffer.text(), "x");
+    assert_eq!(
+        run(&mut buffer, Command::Insert("y")),
+        EditOutcome::TextChanged
+    );
+    let text = buffer.history_state();
+    assert_eq!(buffer.text(), "yx");
+
+    assert_eq!(run(&mut buffer, Command::Undo), EditOutcome::TextChanged);
+    assert_eq!(buffer.history_state(), metadata);
+    let before_type_undo = buffer.revision();
+    assert_eq!(
+        run(&mut buffer, Command::Undo),
+        EditOutcome::MetadataChanged
+    );
+    assert_eq!(buffer.history_state(), original);
+    assert_eq!(buffer.revision(), before_type_undo);
+    assert_eq!(
+        run(&mut buffer, Command::Redo),
+        EditOutcome::MetadataChanged
+    );
+    assert_eq!(buffer.history_state(), metadata);
+    assert_eq!(run(&mut buffer, Command::Redo), EditOutcome::TextChanged);
+    assert_eq!(buffer.history_state(), text);
+    assert_eq!(buffer.text(), "yx");
+
+    assert_eq!(run(&mut buffer, Command::Undo), EditOutcome::TextChanged);
+    let fork = buffer.record_metadata_change(buffer.revision()).unwrap();
+    assert_ne!(fork, text);
+    assert_eq!(run(&mut buffer, Command::Redo), EditOutcome::Unchanged);
+    assert!(
+        !buffer
+            .retained_history_states()
+            .any(|marker| marker == text)
+    );
+    assert_eq!(buffer.text(), "x");
+}

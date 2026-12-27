@@ -6888,6 +6888,177 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn nbt_known_type_survives_whole_line_edit_save_and_undo_across_saves() {
+        use crate::domain::nbt::{Compression, TagKind};
+        use crate::presentation::EditorInput;
+        use std::{io::Write, time::Instant};
+
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("level.dat_old");
+        let raw = [
+            10, 0, 4, b'T', b'e', b's', b't', 3, 0, 1, b'x', 0, 0, 0, 42, 3, 0, 1, b'y', 0, 0, 0,
+            42, 0,
+        ];
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(&raw).unwrap();
+        let initial = writer.finish().unwrap();
+        fs::write(&path, &initial).unwrap();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let project_id = repo.create("test").unwrap().id();
+        let project = repo.add_root(&project_id, "root", &root).unwrap();
+        let source = ProjectFileId::new(project.roots()[0].id(), "level.dat_old".into());
+        let recovery = RecoveryRepository::new(repo.storage_path().join("recovery-tests"));
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project_id));
+        let level = state
+            .model()
+            .project
+            .unwrap()
+            .rows
+            .iter()
+            .find_map(|row| match row.id {
+                TreeId::File(id) if row.label.as_ref() == "level.dat_old" => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        action(&mut state, &repo, Action::OpenFile(level));
+        action(&mut state, &repo, Action::FocusEditor);
+        let settle = |state: &mut Presentation| {
+            let job = state
+                .next_nbt_job(Instant::now() + std::time::Duration::from_secs(2))
+                .0
+                .unwrap();
+            let id = job.id;
+            assert!(state.finish_nbt_job(
+                id,
+                nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), job)
+            ));
+        };
+        let dispatch = |state: &mut Presentation, commands: Vec<EditorInput>| {
+            let (mut batch, enabled) = state.editor_input_target().unwrap();
+            assert!(enabled);
+            batch.commands = commands;
+            let response = state.apply_editor_batch(batch, Instant::now());
+            assert!(response.changed && response.error.is_none());
+        };
+        let disk = || {
+            let doc = project.read_nbt(&source).unwrap().unwrap();
+            assert_eq!(doc.compression(), Compression::Gzip);
+            assert_eq!(doc.name(doc.root()).as_deref(), Some("Test"));
+            doc.children(doc.root())
+                .map(|id| {
+                    (
+                        doc.name(id).unwrap().into_owned(),
+                        doc.node(id).unwrap().kind,
+                        doc.value(id).unwrap().into_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let assert_disk = |kind, value: &str| {
+            assert_eq!(
+                disk(),
+                vec![
+                    ("x".into(), kind, value.into()),
+                    ("y".into(), TagKind::Int, "42".into())
+                ]
+            );
+        };
+        let document = state.model().editor.document.unwrap();
+        let text = document.document.text.as_ref().to_owned();
+        let x = text.find(r#""x": 42"#).unwrap();
+        let edit = document.nbt_edit.unwrap();
+        let analysis = edit.analysis.unwrap();
+        let hint = analysis
+            .hints
+            .iter()
+            .find(|hint| hint.range.start == x + 5)
+            .unwrap();
+        assert_eq!(hint.ty.unwrap().kind, TagKind::Int);
+        let option = hint
+            .alternatives
+            .iter()
+            .position(|ty| ty.kind == TagKind::Long)
+            .unwrap();
+        assert_eq!(
+            state.dispatch(Action::ChooseNbtType(
+                level,
+                edit.generation,
+                document.editor_buffer.unwrap().revision,
+                hint.range.start as u32,
+                option as u16,
+            )),
+            Effect::Changed
+        );
+        settle(&mut state);
+        assert!(state.nbt_pending_exit(&[level]));
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_disk(TagKind::Long, "42");
+        assert!(!state.nbt_pending_exit(&[level]));
+
+        dispatch(
+            &mut state,
+            vec![EditorInput::ReplaceRange {
+                range: x..x + r#""x": 42"#.len(),
+                text: r#""x": 43"#.into(),
+            }],
+        );
+        settle(&mut state);
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_disk(TagKind::Long, "43");
+
+        // Команды из одного пакета идут в исходном порядке: сначала текст,
+        // затем тип. Отмена после двух сохранений не меняет соседний Int.
+        dispatch(&mut state, vec![EditorInput::Undo, EditorInput::Undo]);
+        settle(&mut state);
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            text
+        );
+        assert!(state.nbt_pending_exit(&[level]));
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_disk(TagKind::Int, "42");
+
+        dispatch(&mut state, vec![EditorInput::Redo, EditorInput::Redo]);
+        settle(&mut state);
+        assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+        settle(&mut state);
+        assert_disk(TagKind::Long, "43");
+        assert!(!state.nbt_pending_exit(&[level]));
+        assert_eq!(state.dispatch(Action::CloseFile(level)), Effect::Changed);
+        action(&mut state, &repo, Action::OpenFile(level));
+        let reopened = state.model().editor.document.unwrap();
+        let edit = reopened.nbt_edit.unwrap();
+        assert_eq!(
+            edit.analysis
+                .unwrap()
+                .hints
+                .iter()
+                .find(|h| h.range.start == x + 5)
+                .unwrap()
+                .ty
+                .unwrap()
+                .kind,
+            TagKind::Long
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn nbt_classification_preserves_durable_text_conflict() {
         let sandbox = Sandbox::new();
         let root = sandbox.0.join("root");

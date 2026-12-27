@@ -1,7 +1,7 @@
 //! Файловая часть сеанса NBT: проверка проекции и запись подтверждённого снимка.
 use crate::domain::{
     editor_engine::DocumentSnapshot,
-    nbt::{NbtChoices, NbtDocument},
+    nbt::{NbtDocument, NbtTypeAnchor},
     projects::{ProjectError, ProjectRepository, RecoveryRepository},
 };
 
@@ -18,9 +18,8 @@ pub(super) fn execute(
     let text = job.text.text();
     if job.id.is_save() {
         let result = job
-            .source
-            .document()
-            .prepare_json(text, job.choices.as_ref());
+            .origin
+            .prepare_anchored_json(job.source.document(), text, &job.choices);
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => return NbtOutcome::Failed(nbt_json_notice(error)),
@@ -54,7 +53,7 @@ pub(super) fn execute(
             Err(_) => NbtOutcome::Failed(Key::NbtSaveFailed),
         }
     } else {
-        analyze(job.source.document(), job.text, job.choices.as_ref())
+        analyze(&job.origin, job.text, &job.choices)
     }
 }
 
@@ -64,9 +63,9 @@ pub(super) fn execute(
 fn analyze(
     document: &NbtDocument,
     text: DocumentSnapshot,
-    choices: Option<&NbtChoices>,
+    choices: &[NbtTypeAnchor],
 ) -> NbtOutcome {
-    let analysis = document.analyze_json(text.text(), choices);
+    let analysis = document.analyze_anchored_json(text.text(), choices);
     let preview = PreviewText::for_engine_snapshot(text, nbt_json_path());
     NbtOutcome::Analyzed(analysis, preview)
 }
@@ -83,7 +82,7 @@ mod tests {
     fn preview(source: &str, document: &NbtDocument) -> NbtOutcome {
         let buffer =
             EditorBuffer::new(source.into(), TextLimit::new(MAX_JSON_BYTES, false, false)).unwrap();
-        analyze(document, buffer.view().clone(), None)
+        analyze(document, buffer.view().clone(), &[])
     }
 
     #[test]

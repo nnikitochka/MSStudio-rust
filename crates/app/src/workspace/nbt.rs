@@ -10,10 +10,7 @@ use std::{
 
 use crate::domain::{
     editor_engine::{DocumentSnapshot, Revision, TextLimit},
-    nbt::{
-        MAX_JSON_BYTES, NbtChoices, NbtDocument, NbtError, NbtJsonAnalysis, NbtJsonError,
-        NbtTypeChoice,
-    },
+    nbt::{MAX_JSON_BYTES, NbtDocument, NbtError, NbtJsonAnalysis, NbtJsonError, NbtTypeAnchor},
     projects::NbtSnapshot,
 };
 
@@ -22,7 +19,9 @@ use crate::localization::Key;
 use super::{FileId, FileKind, PreviewText, Workspace, edit::buffer::BufferState};
 
 mod paint;
+mod types;
 use paint::project_paint;
+pub(in crate::workspace) use types::TypeHistory;
 
 const ANALYSIS_DELAY: Duration = Duration::from_millis(150);
 static NBT_CHOICE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -41,35 +40,38 @@ impl NbtState {
     pub(crate) fn from_snapshot(source: NbtSnapshot, recovery_verified: bool) -> Self {
         if recovery_verified
             && cfg!(target_os = "linux")
-            && let Ok(projected) = source.document().project_json()
+            && let Ok(text) = source
+                .document()
+                .project_json()
+                .map(|projection| projection.text)
         {
-            let view = PreviewText::for_path_arc(projected.text.into(), nbt_json_path());
+            let view = PreviewText::for_path_arc(text.into(), nbt_json_path());
             if !view.pathological_editor_size()
                 && let Some(editor) =
                     BufferState::new(&view, Some(TextLimit::new(MAX_JSON_BYTES, false, false)))
             {
                 let saved = editor.buffer.view().clone();
-                let mut hints = projected.hints;
-                hints.sort_by_key(|hint| hint.range.start);
-                let analysis = Arc::new(NbtJsonAnalysis {
-                    revision: projected.revision,
-                    hints,
-                    unresolved: Vec::new(),
-                    limited: false,
-                });
+                let Ok(analysis) = source.document().analyze_anchored_json(saved.text(), &[])
+                else {
+                    return Self::Ready(source.document().clone());
+                };
+                let origin = source.document().clone();
                 return Self::Editable(Box::new(NbtEditSession {
                     source,
+                    origin,
                     editor,
                     saved,
+                    saved_types: Arc::default(),
+                    types: TypeHistory::default(),
                     generation: 0,
                     serial: next_choice_generation(),
                     dirty: false,
                     due: None,
-                    choices: None,
-                    analysis: Some(analysis),
+                    analysis: Some(Arc::new(analysis)),
                     paint: None,
                     paint_anchor: None,
                     saving: false,
+                    save_reserve: 0,
                     notice: None,
                 }));
             }
@@ -81,12 +83,14 @@ impl NbtState {
 pub struct NbtEditSession {
     pub(super) editor: BufferState,
     source: NbtSnapshot,
+    origin: Arc<NbtDocument>,
     saved: DocumentSnapshot,
+    saved_types: Arc<[NbtTypeAnchor]>,
+    pub(super) types: TypeHistory,
     pub(crate) generation: u64,
     serial: u64,
     dirty: bool,
     due: Option<Instant>,
-    choices: Option<NbtChoices>,
     pub(crate) analysis: Option<Arc<NbtJsonAnalysis>>,
     // Только визуальные диапазоны. Любое действие использует свежий analysis.
     pub(crate) paint: Option<Arc<NbtJsonAnalysis>>,
@@ -94,6 +98,7 @@ pub struct NbtEditSession {
     // значения сохраняет доказательство стабильности соседних подсказок.
     paint_anchor: Option<std::ops::Range<usize>>,
     pub(crate) saving: bool,
+    save_reserve: usize,
     pub(crate) notice: Option<Key>,
 }
 
@@ -107,8 +112,7 @@ impl NbtEditSession {
     }
 
     pub(super) fn changed(&mut self, now: Instant, previous: Option<&str>) {
-        self.dirty = self.editor.buffer.text() != self.saved.text();
-        self.choices = None;
+        self.refresh_dirty();
         self.invalidate(now + ANALYSIS_DELAY);
         self.paint = self.paint.take().and_then(|paint| {
             project_paint(
@@ -121,6 +125,16 @@ impl NbtEditSession {
         if self.paint.is_none() {
             self.paint_anchor = None;
         }
+    }
+
+    pub(super) fn metadata_changed(&mut self, now: Instant) {
+        self.refresh_dirty();
+        self.invalidate(now);
+    }
+
+    fn refresh_dirty(&mut self) {
+        self.dirty = self.editor.buffer.text() != self.saved.text()
+            || self.types.current(&self.editor.buffer) != self.saved_types.as_ref();
     }
 
     fn invalidate(&mut self, due: Instant) {
@@ -136,18 +150,25 @@ impl NbtEditSession {
 
     pub(super) fn extra_bytes(&self) -> usize {
         let doc = self.source.document();
-        doc.decoded_len()
-            + doc.node_count() * 128
+        fn document_bytes(doc: &NbtDocument) -> usize {
+            doc.decoded_len() + doc.node_count() * 128
+        }
+
+        document_bytes(doc)
+            + if Arc::ptr_eq(doc, &self.origin) {
+                0
+            } else {
+                document_bytes(&self.origin)
+            }
             + self.saved.text().len() * 2
+            + std::mem::size_of_val(self.saved_types.as_ref())
+            + self.types.bytes()
+            + self.save_reserve
             + self
                 .analysis
                 .as_ref()
                 .or(self.paint.as_ref())
                 .map_or(0, |analysis| analysis_bytes(analysis))
-            + self
-                .choices
-                .as_ref()
-                .map_or(0, |choices| choices.selections.capacity() * 24)
     }
 }
 
@@ -171,7 +192,8 @@ pub struct NbtJob {
     pub(crate) id: NbtJobId,
     pub(crate) source: NbtSnapshot,
     pub(crate) text: DocumentSnapshot,
-    pub(crate) choices: Option<NbtChoices>,
+    pub(crate) origin: Arc<NbtDocument>,
+    pub(crate) choices: Arc<[NbtTypeAnchor]>,
 }
 
 pub enum NbtOutcome {
@@ -187,6 +209,7 @@ pub(crate) fn nbt_json_path() -> &'static Path {
 fn analysis_bytes(analysis: &NbtJsonAnalysis) -> usize {
     analysis.hints.capacity() * 64
         + analysis.unresolved.capacity() * 64
+        + analysis.anchors.capacity() * size_of::<NbtTypeAnchor>()
         + analysis
             .unresolved
             .iter()
@@ -268,7 +291,7 @@ impl Workspace {
         if self.active_file != Some(file) {
             return false;
         }
-        let Some(edit) = self.nbt_edit_mut(file).filter(|edit| {
+        let Some(edit) = self.nbt_edit(file).filter(|edit| {
             edit.choice_generation() == generation
                 && edit.editor.buffer.revision() == revision
                 && !edit.saving
@@ -279,26 +302,49 @@ impl Workspace {
             return false;
         };
         let at = at as usize;
-        let Some(ty) = analysis
-            .unresolved
-            .iter()
-            .find(|issue| issue.range.start == at)
-            .and_then(|issue| issue.options.get(usize::from(option)))
-            .copied()
+        let Ok(index) = analysis
+            .hints
+            .binary_search_by_key(&at, |hint| hint.range.start)
         else {
             return false;
         };
-        let choices = edit.choices.get_or_insert_with(|| NbtChoices {
-            revision: analysis.revision,
-            selections: Vec::new(),
-        });
-        if choices.revision != analysis.revision {
+        let hint = &analysis.hints[index];
+        let Some(ty) = hint.alternatives.iter().nth(usize::from(option)) else {
+            return false;
+        };
+        let current = edit.types.current(&edit.editor.buffer);
+        let needed = edit.editor.retained_bytes()
+            + edit.extra_bytes()
+            + TypeHistory::additional_bytes(current.len() + 1);
+        let choice = NbtTypeAnchor {
+            range: hint.range.clone(),
+            exact: true,
+            origin: hint.origin,
+            ty,
+        };
+        if !self.reserve_preview(file, needed) {
+            if let Some(edit) = self.nbt_edit_mut(file) {
+                edit.notice = Some(Key::EditorDocumentLimit);
+            }
             return false;
         }
-        choices.selections.retain(|choice| choice.at != at);
-        choices.selections.push(NbtTypeChoice { at, ty });
-        edit.dirty = true;
-        edit.invalidate(Instant::now());
+        let edit = self
+            .nbt_edit_mut(file)
+            .expect("активное состояние защищено");
+        let mut choices = edit.types.current(&edit.editor.buffer).to_vec();
+        choices.retain(|old| {
+            !(old.exact && old.range.start == at
+                || choice
+                    .origin
+                    .is_some_and(|origin| old.origin == Some(origin)))
+        });
+        choices.push(choice);
+        let Ok(state) = edit.editor.buffer.record_metadata_change(revision) else {
+            return false;
+        };
+        edit.types.record(state, choices.into());
+        edit.types.prune(&edit.editor.buffer);
+        edit.metadata_changed(Instant::now());
         true
     }
 
@@ -314,12 +360,39 @@ impl Workspace {
             return false;
         }
         let Some(edit) = self
-            .nbt_edit_mut(file)
-            .filter(|edit| !edit.saving && edit.dirty && edit.analysis.is_some())
+            .nbt_edit(file)
+            .filter(|edit| !edit.saving && edit.dirty)
         else {
             return false;
         };
+        let Some(analysis) = edit.analysis.as_ref() else {
+            return false;
+        };
+        // Резервируем готовый дисковый снимок до запуска записи. Два байта
+        // на исходный байт покрывают MUTF-8; скрытое имя корня ограничено
+        // u16, на тег закладываем заголовок, числовое значение и арену.
+        let reserve = if analysis.unresolved.is_empty() {
+            let text_len = edit.editor.buffer.text().len();
+            text_len * 2
+                + text_len.saturating_sub(edit.saved.text().len()) * 2
+                + analysis.hints.len() * 144
+                + 65_538
+        } else {
+            0
+        };
+        let can_save = self.reserve_preview(
+            file,
+            edit.editor.retained_bytes() + edit.extra_bytes() + reserve,
+        );
+        let edit = self
+            .nbt_edit_mut(file)
+            .expect("активное состояние защищено");
+        if !can_save {
+            edit.notice = Some(Key::EditorDocumentLimit);
+            return true;
+        }
         edit.saving = true;
+        edit.save_reserve = reserve;
         edit.notice = None;
         true
     }
@@ -361,7 +434,8 @@ impl Workspace {
                 },
                 source: edit.source.clone(),
                 text: edit.editor.buffer.view().clone(),
-                choices: edit.choices.clone(),
+                origin: edit.origin.clone(),
+                choices: edit.types.snapshot(&edit.editor.buffer),
             }),
             None,
         )
@@ -399,6 +473,7 @@ impl Workspace {
             .expect("активное состояние защищено от вытеснения");
         if job.save {
             edit.saving = false;
+            edit.save_reserve = 0;
         }
         match outcome {
             NbtOutcome::Analyzed(analysis, preview) if !edit.saving => {
@@ -408,6 +483,14 @@ impl Workspace {
                 edit.editor.refresh_folds();
                 match analysis {
                     Ok(mut analysis) => {
+                        let anchors = std::mem::take(&mut analysis.anchors);
+                        if analysis.unresolved.is_empty()
+                            && anchors != edit.types.current(&edit.editor.buffer)
+                        {
+                            edit.types
+                                .record(edit.editor.buffer.history_state(), anchors.into());
+                            edit.refresh_dirty();
+                        }
                         analysis.hints.sort_by_key(|hint| hint.range.start);
                         edit.analysis = Some(Arc::new(analysis));
                         edit.paint = None;
@@ -422,9 +505,9 @@ impl Workspace {
             NbtOutcome::Saved(source) => {
                 edit.source = source;
                 edit.saved = edit.editor.buffer.view().clone();
+                edit.saved_types = edit.types.snapshot(&edit.editor.buffer);
                 edit.dirty = false;
-                edit.choices = None;
-                edit.invalidate(Instant::now());
+                edit.notice = None;
             }
             NbtOutcome::Failed(notice) if job.save => {
                 // Запись никогда не повторяем. Синтаксис и варианты

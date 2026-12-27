@@ -66,7 +66,13 @@ fn projection_is_valid_json_typed_ordered_and_noop_is_exact() {
     assert!(p.text.contains("\"nan\": \"NaN\""));
     let analysis = doc.analyze_json(&p.text, None).unwrap();
     assert!(analysis.unresolved.is_empty());
-    assert_eq!(p.hints, analysis.hints);
+    let source_geometry = |hints: &[NbtJsonHint]| {
+        hints
+            .iter()
+            .map(|hint| (hint.range.clone(), hint.ty, hint.origin))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(source_geometry(&p.hints), source_geometry(&analysis.hints));
     assert_eq!(p.revision, analysis.revision);
     let none = doc.prepare_json(&format!("\n{}\n", p.text), None).unwrap();
     assert!(none.bytes().is_none());
@@ -437,4 +443,115 @@ fn ambiguous_nan_renames_block_but_real_new_string_is_allowed() {
     let id = find(&next, "notes")[0];
     assert_eq!(next.node(id).unwrap().kind, String);
     assert_eq!(next.value(id).as_deref(), Some("NaN"));
+}
+
+#[test]
+fn anchored_changes_preserve_every_other_tag_and_can_undo_through_save() {
+    let original = example();
+    for compression in [Compression::Raw, Compression::Gzip, Compression::Zlib] {
+        let input = match compression {
+            Compression::Raw => original.clone(),
+            kind => compress(kind, &original).unwrap(),
+        };
+        let baseline = doc(input);
+        let projection = baseline.project_json().unwrap();
+        let types = baseline
+            .analyze_anchored_json(&projection.text, &[])
+            .unwrap();
+        let index = projection.text.find("\"x\": 1").unwrap() + 5;
+        let hint = types.hints.iter().find(|h| h.range.start == index).unwrap();
+        assert_eq!(hint.ty.unwrap().kind, Int);
+        assert!(hint.alternatives.iter().any(|ty| ty.kind == Long));
+        assert!(!hint.alternatives.iter().any(|ty| ty.kind == Int));
+        let anchors = [NbtTypeAnchor {
+            range: hint.range.clone(),
+            exact: true,
+            origin: hint.origin,
+            ty: NbtType::simple(Long),
+        }];
+        let change = baseline
+            .prepare_anchored_json(&baseline, &projection.text, &anchors)
+            .unwrap();
+        let saved = change.into_document();
+        assert_eq!(saved.compression(), compression);
+        assert_eq!(saved.node(find(&saved, "x")[0]).unwrap().kind, Long);
+        assert_eq!(saved.name(saved.root()), baseline.name(baseline.root()));
+        assert!(
+            baseline
+                .prepare_anchored_json(&saved, &projection.text, &anchors)
+                .unwrap()
+                .bytes()
+                .is_none()
+        );
+        let reverted = baseline
+            .prepare_anchored_json(&saved, &projection.text, &[])
+            .unwrap();
+        assert!(Arc::ptr_eq(reverted.baseline(), &saved));
+        let decoded = decode(reverted.bytes().unwrap().to_vec()).unwrap();
+        assert_eq!(decoded.compression(), compression);
+        assert_eq!(&*decoded.bytes, original.as_slice());
+    }
+}
+
+#[test]
+fn ambiguous_new_nonfinite_tag_requires_a_choice_and_foreign_disk_is_rejected() {
+    let source = doc(vec![10, 0, 0, 0]);
+    let foreign = doc(vec![10, 0, 0, 0]);
+    assert!(matches!(
+        source.prepare_anchored_json(&foreign, "{}", &[]),
+        Err(NbtJsonError::StaleChoices)
+    ));
+    let text = r#"{"x":"NaN"}"#;
+    let changed = [NbtTypeAnchor {
+        range: 1..text.len() - 1,
+        exact: false,
+        origin: None,
+        ty: NbtType::simple(Float),
+    }];
+    let analysis = source.analyze_anchored_json(text, &changed).unwrap();
+    let issue = analysis.unresolved.first().unwrap();
+    assert!(issue.options.contains(&NbtType::simple(Float)));
+    assert!(matches!(
+        source.prepare_anchored_json(&source, text, &changed),
+        Err(NbtJsonError::MissingType(_))
+    ));
+}
+
+#[test]
+fn type_menu_does_not_offer_lossy_integer_conversion_for_scalars_or_arrays() {
+    let mut raw = vec![10, 0, 0];
+    let long = (1_i64 << 53) + 1;
+    tag(&mut raw, Long, "single", &long.to_be_bytes());
+    let mut array = vec![0, 0, 0, 1];
+    array.extend_from_slice(&long.to_be_bytes());
+    tag(&mut raw, LongArray, "array", &array);
+    let mut list = vec![Long as u8];
+    list.extend_from_slice(&array);
+    tag(&mut raw, List, "list", &list);
+    raw.push(0);
+    let source = doc(raw);
+    let text = source.project_json().unwrap().text;
+    let analysis = source.analyze_anchored_json(&text, &[]).unwrap();
+    let choices = |name| {
+        let id = find(&source, name)[0];
+        analysis
+            .hints
+            .iter()
+            .find(|hint| hint.origin == Some(id))
+            .unwrap()
+            .alternatives
+    };
+    assert!(
+        !choices("single")
+            .iter()
+            .any(|ty| matches!(ty.kind, Float | Double))
+    );
+    for name in ["array", "list"] {
+        assert!(
+            !choices(name)
+                .iter()
+                .any(|ty| matches!(ty.list_element, Some(Float | Double)))
+        );
+    }
+    assert!(choices("array").iter().any(|ty| ty == NbtType::list(Long)));
 }

@@ -162,6 +162,7 @@ pub(super) fn project_paint(
             // Даже если смещение совпадает, варианты выбора принадлежат только
             // точной семантической ревизии, а не перенесённой геометрии.
             unresolved: Vec::new(),
+            anchors: Vec::new(),
             limited: false,
         })
     })
@@ -180,6 +181,7 @@ mod tests {
                 list_element: None,
             }),
             origin: None,
+            alternatives: Default::default(),
         }];
         hints.extend(values.iter().map(|value| {
             let at = text.find(value).unwrap();
@@ -194,12 +196,14 @@ mod tests {
                     list_element: None,
                 }),
                 origin: None,
+                alternatives: Default::default(),
             }
         }));
         Arc::new(NbtJsonAnalysis {
             revision: [0; 32],
             hints,
             unresolved: Vec::new(),
+            anchors: Vec::new(),
             limited: false,
         })
     }

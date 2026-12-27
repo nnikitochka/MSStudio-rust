@@ -3,13 +3,14 @@ use std::{
     borrow::Cow,
     io::{Cursor, Read},
     ops::Range,
+    sync::Arc,
 };
 
 mod json_edit;
 mod parser;
 pub use json_edit::{
     MAX_JSON_BYTES, NbtChoices, NbtJsonAnalysis, NbtJsonError, NbtJsonHint, NbtJsonProjection,
-    NbtType, NbtTypeChoice, NbtTypeIssue, PreparedNbt,
+    NbtType, NbtTypeAnchor, NbtTypeChoice, NbtTypeIssue, NbtTypeOptions, PreparedNbt,
 };
 
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -144,6 +145,7 @@ pub struct NbtNode {
 #[derive(Debug)]
 pub struct NbtDocument {
     compression: Compression,
+    lineage: Arc<()>,
     bytes: Box<[u8]>,
     nodes: Box<[NbtNode]>,
     json_basis: std::sync::OnceLock<[u8; 32]>,
@@ -371,6 +373,7 @@ pub fn decode(input: Vec<u8>) -> Result<NbtDocument, NbtError> {
     let nodes = parser::parse(&bytes)?;
     Ok(NbtDocument {
         compression,
+        lineage: Arc::new(()),
         bytes: bytes.into_boxed_slice(),
         nodes: nodes.into_boxed_slice(),
         json_basis: std::sync::OnceLock::new(),

@@ -26,13 +26,13 @@ impl NbtType {
             |kind| format!("List<{}>", kind.label()),
         )
     }
-    fn simple(kind: TagKind) -> Self {
+    const fn simple(kind: TagKind) -> Self {
         Self {
             kind,
             list_element: None,
         }
     }
-    fn list(kind: TagKind) -> Self {
+    const fn list(kind: TagKind) -> Self {
         Self {
             kind: TagKind::List,
             list_element: Some(kind),
@@ -46,11 +46,89 @@ impl NbtType {
         }
     }
 }
+/// Варианты типа занимают одно слово, даже если на экране тысячи тегов.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NbtTypeOptions(u32);
+
+impl NbtTypeOptions {
+    const TYPES: [NbtType; 24] = {
+        use TagKind::*;
+        [
+            NbtType::simple(Byte),
+            NbtType::simple(Short),
+            NbtType::simple(Int),
+            NbtType::simple(Long),
+            NbtType::simple(Float),
+            NbtType::simple(Double),
+            NbtType::simple(String),
+            NbtType::simple(Compound),
+            NbtType::simple(ByteArray),
+            NbtType::simple(IntArray),
+            NbtType::simple(LongArray),
+            NbtType::list(Byte),
+            NbtType::list(Short),
+            NbtType::list(Int),
+            NbtType::list(Long),
+            NbtType::list(Float),
+            NbtType::list(Double),
+            NbtType::list(ByteArray),
+            NbtType::list(String),
+            NbtType::list(List),
+            NbtType::list(Compound),
+            NbtType::list(IntArray),
+            NbtType::list(LongArray),
+            NbtType::list(End),
+        ]
+    };
+
+    pub fn from_types(types: impl IntoIterator<Item = NbtType>) -> Self {
+        let mut options = Self::default();
+        for ty in types {
+            if let Some(index) = Self::TYPES.iter().position(|&candidate| candidate == ty) {
+                options.0 |= 1 << index;
+            }
+        }
+        options
+    }
+
+    fn matching(candidates: Range<usize>, mut predicate: impl FnMut(NbtType) -> bool) -> Self {
+        let mut bits = 0;
+        for index in candidates {
+            if predicate(Self::TYPES[index]) {
+                bits |= 1 << index;
+            }
+        }
+        Self(bits)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = NbtType> {
+        Self::TYPES
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(index, ty)| (self.0 & (1 << index) != 0).then_some(ty))
+    }
+}
+
+/// Выбор принадлежит полному диапазону значения в текущем буфере, а не
+/// похожему числу или прежнему смещению. Кодек проверяет границы после разбора.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NbtTypeAnchor {
+    pub range: Range<usize>,
+    pub exact: bool,
+    pub origin: Option<NodeId>,
+    pub ty: NbtType,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NbtJsonHint {
     pub range: Range<usize>,
     pub ty: Option<NbtType>,
     pub origin: Option<NodeId>,
+    pub alternatives: NbtTypeOptions,
 }
 #[derive(Debug)]
 pub struct NbtJsonProjection {
@@ -78,6 +156,7 @@ pub struct NbtJsonAnalysis {
     pub revision: [u8; 32],
     pub hints: Vec<NbtJsonHint>,
     pub unresolved: Vec<NbtTypeIssue>,
+    pub anchors: Vec<NbtTypeAnchor>,
     pub limited: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,18 +231,52 @@ impl NbtDocument {
     ) -> Result<NbtJsonAnalysis, NbtJsonError> {
         self.editable_count()?;
         let tree = parse::parse(text)?;
-        Ok(resolve::resolve(self, text, &tree, choices)?.analysis)
+        Ok(resolve::resolve(self, text, &tree, choices, &[])?.analysis)
     }
     pub fn prepare_json(
         self: &Arc<Self>,
         text: &str,
         choices: Option<&NbtChoices>,
     ) -> Result<PreparedNbt, NbtJsonError> {
-        // Даже прямой вызов сохранения не может затереть содержимое
-        // исходника, для которого полная редактируемая проекция невозможна.
-        self.project_json()?;
+        self.prepare(self, text, choices, &[])
+    }
+
+    pub fn analyze_anchored_json(
+        &self,
+        text: &str,
+        anchors: &[NbtTypeAnchor],
+    ) -> Result<NbtJsonAnalysis, NbtJsonError> {
+        self.editable_count()?;
         let tree = parse::parse(text)?;
-        let plan = resolve::resolve(self, text, &tree, choices)?;
+        Ok(resolve::resolve(self, text, &tree, None, anchors)?.analysis)
+    }
+
+    /// Исходник типизации переживает локальные сохранения и Undo. Проверка
+    /// перед публикацией по-прежнему привязана к последнему снимку файла.
+    pub fn prepare_anchored_json(
+        self: &Arc<Self>,
+        disk: &Arc<Self>,
+        text: &str,
+        anchors: &[NbtTypeAnchor],
+    ) -> Result<PreparedNbt, NbtJsonError> {
+        self.prepare(disk, text, None, anchors)
+    }
+
+    fn prepare(
+        self: &Arc<Self>,
+        disk: &Arc<Self>,
+        text: &str,
+        choices: Option<&NbtChoices>,
+        anchors: &[NbtTypeAnchor],
+    ) -> Result<PreparedNbt, NbtJsonError> {
+        // Даже прямой вызов не редактирует исходник, не имеющий полной
+        // проекции, и не подменяет имя корня/сжатие другим документом.
+        self.project_json()?;
+        if !Arc::ptr_eq(&self.lineage, &disk.lineage) {
+            return Err(NbtJsonError::StaleChoices);
+        }
+        let tree = parse::parse(text)?;
+        let plan = resolve::resolve(self, text, &tree, choices, anchors)?;
         if let Some(issue) = plan.analysis.unresolved.first() {
             return Err(if issue.options.is_empty() {
                 NbtJsonError::Unsupported(issue.range.start)
@@ -172,9 +285,9 @@ impl NbtDocument {
             });
         }
         let raw = writer::encode(self, text, &tree, &plan)?;
-        if raw.as_slice() == self.bytes.as_ref() {
+        if raw.as_slice() == disk.bytes.as_ref() {
             return Ok(PreparedNbt {
-                baseline: self.clone(),
+                baseline: disk.clone(),
                 updated: None,
                 compressed: None,
             });
@@ -186,12 +299,13 @@ impl NbtDocument {
         };
         let doc = NbtDocument {
             compression: self.compression(),
+            lineage: self.lineage.clone(),
             bytes: raw.into_boxed_slice(),
             nodes: nodes.into_boxed_slice(),
             json_basis: std::sync::OnceLock::new(),
         };
         Ok(PreparedNbt {
-            baseline: self.clone(),
+            baseline: disk.clone(),
             updated: Some(Arc::new(doc)),
             compressed,
         })
@@ -256,6 +370,7 @@ impl Projection<'_> {
             range: start..start,
             ty: Some(NbtType::original(doc, id)),
             origin: Some(id),
+            alternatives: NbtTypeOptions::default(),
         });
         if matches!(kind, TagKind::Compound | TagKind::List) || kind.is_array() {
             let object = kind == TagKind::Compound;
@@ -275,6 +390,7 @@ impl Projection<'_> {
                             range: start..self.text.len(),
                             ty: Some(NbtType::simple(resolve::element_kind(kind))),
                             origin: None,
+                            alternatives: NbtTypeOptions::default(),
                         });
                         if i + 1 < node.child_count {
                             self.push(",")?;

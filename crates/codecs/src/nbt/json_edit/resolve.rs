@@ -3,7 +3,7 @@
 use super::parse::{JsonId, Tree, Value};
 use super::{
     MAX_TYPE_ISSUES, NbtChoices, NbtDocument, NbtJsonAnalysis, NbtJsonError, NbtJsonHint, NbtType,
-    NbtTypeIssue, NodeId, TagKind, nonfinite, revision,
+    NbtTypeAnchor, NbtTypeIssue, NbtTypeOptions, NodeId, TagKind, nonfinite, revision,
 };
 use std::{
     cell::OnceCell,
@@ -26,6 +26,7 @@ pub(super) fn resolve(
     text: &str,
     tree: &Tree,
     choices: Option<&NbtChoices>,
+    anchors: &[NbtTypeAnchor],
 ) -> Result<Plan, NbtJsonError> {
     let rev = revision(doc, text);
     let mut selected = HashMap::new();
@@ -39,11 +40,50 @@ pub(super) fn resolve(
             }
         }
     }
+    if anchors.len() > super::MAX_JSON_NODES {
+        return Err(NbtJsonError::StaleChoices);
+    }
+    let mut ranged = HashMap::new();
+    let mut displaced = HashMap::new();
+    let mut uncertain_ranges = Vec::new();
+    for anchor in anchors {
+        let exact = anchor.exact
+            && tree
+                .nodes
+                .binary_search_by_key(&anchor.range.start, |node| node.range.start)
+                .is_ok_and(|index| tree.nodes[index].range == anchor.range);
+        if exact {
+            if ranged.insert(anchor.range.start, anchor).is_some() {
+                return Err(NbtJsonError::StaleChoices);
+            }
+        } else if let Some(origin) = anchor.origin {
+            if displaced.insert(origin, anchor.ty).is_some() {
+                return Err(NbtJsonError::StaleChoices);
+            }
+        } else if !anchor.range.is_empty() {
+            uncertain_ranges.push(anchor.range.clone());
+        }
+    }
+    uncertain_ranges.sort_unstable_by_key(|range| range.start);
+    let mut ambiguous_areas: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in uncertain_ranges {
+        if let Some(last) = ambiguous_areas
+            .last_mut()
+            .filter(|last| range.start <= last.end)
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            ambiguous_areas.push(range);
+        }
+    }
     let mut r = Resolver {
         doc,
         text,
         tree,
         selected,
+        ranged,
+        displaced,
+        ambiguous_areas,
         used: HashSet::new(),
         old_fingerprints: OnceCell::new(),
         new_fingerprints: OnceCell::new(),
@@ -52,6 +92,7 @@ pub(super) fn resolve(
                 revision: rev,
                 hints: Vec::new(),
                 unresolved: Vec::new(),
+                anchors: Vec::new(),
                 limited: false,
             },
             nodes: vec![None; tree.nodes.len()],
@@ -68,6 +109,9 @@ struct Resolver<'a> {
     text: &'a str,
     tree: &'a Tree,
     selected: HashMap<usize, NbtType>,
+    ranged: HashMap<usize, &'a NbtTypeAnchor>,
+    displaced: HashMap<NodeId, NbtType>,
+    ambiguous_areas: Vec<std::ops::Range<usize>>,
     used: HashSet<usize>,
     old_fingerprints: OnceCell<Vec<u64>>,
     new_fingerprints: OnceCell<Vec<u64>>,
@@ -87,10 +131,30 @@ impl Resolver<'_> {
             return Err(NbtJsonError::Unsupported(at));
         }
         let prior = original.map(|id| NbtType::original(self.doc, id));
-        let explicit = self.selected.get(&at).copied();
-        if explicit.is_some() {
+        let strict = self.selected.get(&at).copied();
+        if strict.is_some() {
             self.used.insert(at);
         }
+        let anchored = self
+            .ranged
+            .get(&at)
+            .map(|anchor| anchor.ty)
+            .or_else(|| original.and_then(|id| self.displaced.get(&id).copied()));
+        let explicit = strict.or(anchored);
+        if let Some(ty) = anchored.filter(|&ty| Some(ty) != prior) {
+            self.plan.analysis.anchors.push(NbtTypeAnchor {
+                range: node.range.clone(),
+                exact: true,
+                origin: original,
+                ty,
+            });
+        }
+        let uncertain_override = explicit.is_none() && original.is_none()
+            && self.ambiguous_areas
+                .get(self.ambiguous_areas.partition_point(|range| range.end <= at))
+                .is_some_and(|range| range.contains(&at))
+            // Для обычных строк существует только один возможный тип.
+            && matches!(&node.value, Value::String(value) if nonfinite(value));
         let inferred = if let Some(kind) = required {
             // Тип однородного списка доказывает тип элемента, но не
             // внутренний тип вложенного List. Не переосмысляем неизвестный
@@ -101,6 +165,8 @@ impl Resolver<'_> {
                     && matches!(kind, TagKind::Float | TagKind::Double)
                     && matches!(node.value, Value::String(_))))
             .then_some(NbtType::simple(kind))
+        } else if uncertain_override {
+            None
         } else if !ambiguous {
             match node.value {
                 Value::Object => Some(NbtType::simple(TagKind::Compound)),
@@ -126,21 +192,42 @@ impl Resolver<'_> {
                 && fits(self.text, self.tree, id, *ty)
         });
         let origin = original.filter(|_| chosen == prior);
+        let alternatives = if ambiguous_nonfinite
+            || chosen.is_some() && required.is_some_and(|kind| kind != TagKind::List)
+        {
+            NbtTypeOptions::default()
+        } else {
+            // Рассматриваем только форму JSON-значения: обычная строка
+            // не требует проверки числовых типов и списков.
+            let shapes = match &node.value {
+                Value::Number => 0..6,
+                Value::String(value) if nonfinite(value) => 4..7,
+                Value::String(_) => 6..7,
+                Value::Object => 7..8,
+                Value::Array if required == Some(TagKind::List) => 11..24,
+                Value::Array => 8..24,
+            };
+            NbtTypeOptions::matching(shapes, |candidate| {
+                Some(candidate) != chosen
+                    && required.is_none_or(|kind| candidate.kind == kind)
+                    && fits(self.text, self.tree, id, candidate)
+                    && exact_integer_conversion(self.text, self.tree, id, chosen, candidate)
+            })
+        };
         self.plan.analysis.hints.push(NbtJsonHint {
             range: node.range.clone(),
             ty: chosen,
-            origin,
+            // Происхождение адреса нужно для восстановления выбора при
+            // замене всей строки. Писатель использует отдельное доказательство
+            // происхождения байтов, только если нет изменения типа.
+            origin: original,
+            alternatives,
         });
         let Some(ty) = chosen else {
-            let options = if ambiguous_nonfinite {
-                Vec::new()
-            } else {
-                options(self.text, self.tree, id, required)
-            };
             if self.plan.analysis.unresolved.len() < MAX_TYPE_ISSUES {
                 self.plan.analysis.unresolved.push(NbtTypeIssue {
                     range: node.range.clone(),
-                    options,
+                    options: alternatives.iter().collect(),
                 });
             } else {
                 self.plan.analysis.limited = true;
@@ -168,6 +255,7 @@ impl Resolver<'_> {
                         range: self.tree.nodes[child].range.clone(),
                         ty: Some(NbtType::simple(element_kind(kind))),
                         origin: None,
+                        alternatives: NbtTypeOptions::default(),
                     });
                 }
             }
@@ -463,29 +551,6 @@ fn new_fingerprints(text: &str, tree: &Tree) -> Vec<u64> {
 pub(super) fn valid_mutf(value: &str) -> bool {
     value.len() <= u16::MAX as usize && simd_cesu8::mutf8::encode(value).len() <= u16::MAX as usize
 }
-const NUMERIC: [TagKind; 6] = [
-    TagKind::Byte,
-    TagKind::Short,
-    TagKind::Int,
-    TagKind::Long,
-    TagKind::Float,
-    TagKind::Double,
-];
-const ARRAYS: [TagKind; 3] = [TagKind::ByteArray, TagKind::IntArray, TagKind::LongArray];
-const LIST_TYPES: [TagKind; 12] = [
-    TagKind::Byte,
-    TagKind::Short,
-    TagKind::Int,
-    TagKind::Long,
-    TagKind::Float,
-    TagKind::Double,
-    TagKind::ByteArray,
-    TagKind::String,
-    TagKind::List,
-    TagKind::Compound,
-    TagKind::IntArray,
-    TagKind::LongArray,
-];
 fn numeric_value(text: &str, tree: &Tree, id: JsonId, kind: TagKind) -> bool {
     let node = &tree.nodes[id];
     if let Value::String(value) = &node.value {
@@ -509,6 +574,48 @@ fn numeric_value(text: &str, tree: &Tree, id: JsonId, kind: TagKind) -> bool {
         _ => false,
     }
 }
+/// Не предлагаем изменение известного целого на тип, который уже при
+/// выборе потеряет точность значения. Ввод дробей в Float/Double по-прежнему
+/// использует обычное округление IEEE 754.
+fn exact_integer_conversion(
+    text: &str,
+    tree: &Tree,
+    id: JsonId,
+    chosen: Option<NbtType>,
+    candidate: NbtType,
+) -> bool {
+    let Some(chosen) = chosen else {
+        return true;
+    };
+    let integral = |kind| {
+        matches!(
+            kind,
+            TagKind::Byte | TagKind::Short | TagKind::Int | TagKind::Long
+        )
+    };
+    let exact = |id: JsonId, kind| {
+        let raw = &text[tree.nodes[id].range.clone()];
+        raw.parse::<i64>().is_ok_and(|value| {
+            let rounded = if kind == TagKind::Float {
+                value as f32 as i128
+            } else {
+                value as f64 as i128
+            };
+            rounded == i128::from(value)
+        })
+    };
+    if let Some(kind @ (TagKind::Float | TagKind::Double)) = candidate.list_element {
+        let old_element = chosen
+            .list_element
+            .or_else(|| chosen.kind.is_array().then(|| element_kind(chosen.kind)));
+        !old_element.is_some_and(integral) || tree.children(id).all(|child| exact(child, kind))
+    } else if integral(chosen.kind) && matches!(candidate.kind, TagKind::Float | TagKind::Double) {
+        exact(id, candidate.kind)
+    } else {
+        true
+    }
+}
+
 fn nonzero_significand(raw: &str) -> bool {
     raw.bytes()
         .take_while(|&b| b != b'e' && b != b'E')
@@ -554,31 +661,6 @@ fn fits(text: &str, tree: &Tree, id: JsonId, ty: NbtType) -> bool {
         ty.list_element.is_none() && potential(text, tree, id, ty.kind)
     }
 }
-fn options(text: &str, tree: &Tree, id: JsonId, required: Option<TagKind>) -> Vec<NbtType> {
-    let mut candidates = Vec::new();
-    match tree.nodes[id].value {
-        Value::Object => candidates.push(NbtType::simple(TagKind::Compound)),
-        Value::String(_) => candidates.extend(
-            [TagKind::String, TagKind::Float, TagKind::Double]
-                .into_iter()
-                .map(NbtType::simple),
-        ),
-        Value::Number => candidates.extend(NUMERIC.into_iter().map(NbtType::simple)),
-        Value::Array => {
-            candidates.extend(ARRAYS.into_iter().map(NbtType::simple));
-            candidates.extend(
-                LIST_TYPES
-                    .into_iter()
-                    .chain([TagKind::End])
-                    .map(NbtType::list),
-            );
-        }
-    }
-    candidates
-        .retain(|ty| required.is_none_or(|kind| ty.kind == kind) && fits(text, tree, id, *ty));
-    candidates
-}
-
 /// Сравнение точного видимого значения: не округляет числа и не использует
 /// таблицу JSON-ключей, поэтому пригодно для доказательства происхождения.
 pub(super) fn equivalent(
