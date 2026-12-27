@@ -314,14 +314,29 @@ pub(super) fn paste(
         }
     })?;
     let copied_revision = staged.published_stamp();
-    let file_guard = staged.published_guard(source.name)?;
+    let file_guard = staged
+        .published_guard(source.name)
+        .map_err(|_| ProjectError::ImportRollbackFailed)?;
+    let parent_guard =
+        metadata_handle(target.path()).map_err(|_| ProjectError::ImportRollbackFailed)?;
+    if identity(target.handle()).ok() != Some(destination_identity)
+        || identity(&parent_guard).ok() != Some(destination_identity)
+        || revision(&file_guard).ok() != Some(copied_revision)
+        || named(&target, source.name)
+            .ok()
+            .flatten()
+            .and_then(|file| revision(&file).ok())
+            != Some(copied_revision)
+    {
+        return Err(ProjectError::ImportRollbackFailed);
+    }
     drop(staged);
     let stamp = FileStamp {
         stamp: SourceStamp {
             parent: destination_identity,
             file: copied_revision,
         },
-        parent_guard: metadata_handle(target.path())?,
+        parent_guard,
         file_guard,
     };
     Ok((

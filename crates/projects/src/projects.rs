@@ -48,6 +48,7 @@ pub use deletion::{
 };
 pub use directory_watch::{DirectoryWatcher, WatchDirectory, WatchEvent, WatchScope};
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
+pub use file_entry::same_name as same_entry_name;
 pub use import::{ImportConflicts, ImportMode};
 pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,

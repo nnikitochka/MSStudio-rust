@@ -136,7 +136,7 @@ fn initial_pin(
             source.stamp.file.identity,
         )?;
     }
-    Ok(source.pin()?)
+    source.pin().map_err(|_| changed(operation))
 }
 
 /// Physical ancestor checks consult only selected paths, not the subtree.
@@ -237,6 +237,10 @@ fn refused(item: &BatchItem, error: ProjectError) -> BatchOutcome {
 }
 
 impl TreeBatch<'_> {
+    fn trash_repository(&self) -> Result<&TrashRepository, ProjectError> {
+        self.trash.ok_or(ProjectError::DeleteTrashUnavailable)
+    }
+
     pub(super) fn prepare_entries_supported(
         &self,
         request: SelectionRequest,
@@ -285,21 +289,23 @@ impl TreeBatch<'_> {
                             )?;
                             stamp
                         }
-                        TreeOperation::Trash => {
-                            FileDeletion::new(self.projects, self.recovery, self.trash)
-                                .prepare_locked(
-                                    project,
-                                    all,
-                                    delete_request(
-                                        project,
-                                        operand,
-                                        &request.protected,
-                                        &request.alias_candidates,
-                                    ),
-                                    operand.kind,
-                                )?
-                                .into_stamp()
-                        }
+                        TreeOperation::Trash => FileDeletion::new(
+                            self.projects,
+                            self.recovery,
+                            self.trash_repository()?,
+                        )
+                        .prepare_locked(
+                            project,
+                            all,
+                            delete_request(
+                                project,
+                                operand,
+                                &request.protected,
+                                &request.alias_candidates,
+                            ),
+                            operand.kind,
+                        )?
+                        .into_stamp(),
                     };
                     for (other, other_stamp) in request.sources[..index].iter().zip(&stamps) {
                         if !independent(project, operand, &stamp, other, other_stamp)? {
@@ -387,14 +393,18 @@ impl TreeBatch<'_> {
                             Proof::Move(prepared.into_stamp())
                         }
                         TreeOperation::Trash => {
-                            let stamp = FileDeletion::new(self.projects, self.recovery, self.trash)
-                                .prepare_locked(
-                                    project,
-                                    all,
-                                    delete_request(project, operand, &protected, &alias_candidates),
-                                    operand.kind,
-                                )?
-                                .into_stamp();
+                            let stamp = FileDeletion::new(
+                                self.projects,
+                                self.recovery,
+                                self.trash_repository()?,
+                            )
+                            .prepare_locked(
+                                project,
+                                all,
+                                delete_request(project, operand, &protected, &alias_candidates),
+                                operand.kind,
+                            )?
+                            .into_stamp();
                             if &stamp != source_stamp.as_ref() {
                                 return Err(changed(operation));
                             }
@@ -451,14 +461,15 @@ impl TreeBatch<'_> {
                 }
             }
             Proof::Trash(stamp) => {
-                let candidate = FileDeletion::new(self.projects, self.recovery, self.trash)
-                    .prepare_locked(
-                        project,
-                        all,
-                        delete_request(project, &item.source, protected, aliases),
-                        item.source.kind,
-                    )?
-                    .into_stamp();
+                let candidate =
+                    FileDeletion::new(self.projects, self.recovery, self.trash_repository()?)
+                        .prepare_locked(
+                            project,
+                            all,
+                            delete_request(project, &item.source, protected, aliases),
+                            item.source.kind,
+                        )?
+                        .into_stamp();
                 if &candidate != stamp {
                     return Err(ProjectError::DeleteChanged);
                 }
@@ -540,10 +551,13 @@ impl TreeBatch<'_> {
             }
             Proof::Trash(stamp) => {
                 let request = delete_request(project, &item.source, protected, aliases);
-                let (removed, receipt) =
-                    FileDeletion::new(self.projects, self.recovery, self.trash)
-                        .commit_locked(project, all, &request, stamp, item.source.kind)
-                        .map_err(|err| delete_failure(err, paths))?;
+                let (removed, receipt) = FileDeletion::new(
+                    self.projects,
+                    self.recovery,
+                    self.trash_repository().map_err(BatchError::Refused)?,
+                )
+                .commit_locked(project, all, &request, stamp, item.source.kind)
+                .map_err(|err| delete_failure(err, paths))?;
                 let receipt =
                     receipt.map(|trash| UndoReceipt::deleted(request, trash, removed.clone()));
                 (TreeChange::Removed(removed), receipt)
@@ -563,6 +577,15 @@ impl TreeBatch<'_> {
         &self,
         batch: PreparedTreeBatch,
         protected: Vec<ProjectFileId>,
+    ) -> BatchOutcome {
+        self.commit_checked(batch, protected, |_| {})
+    }
+
+    pub(super) fn commit_checked(
+        &self,
+        batch: PreparedTreeBatch,
+        protected: Vec<ProjectFileId>,
+        mut before_apply: impl FnMut(usize),
     ) -> BatchOutcome {
         let first = &batch.items[0];
         if let Err(error) = check_limits(
@@ -588,7 +611,9 @@ impl TreeBatch<'_> {
                         }
                     }
                     let mut outcome = BatchOutcome::default();
-                    for (item, proof) in batch.items.iter().zip(&batch.proofs) {
+                    for (index, (item, proof)) in batch.items.iter().zip(&batch.proofs).enumerate()
+                    {
+                        before_apply(index);
                         match self.apply_one(project, all, &batch, item, proof, &protected) {
                             Ok(completed) => outcome.completed.push(completed),
                             Err(error) => {
@@ -626,7 +651,7 @@ impl TreeBatch<'_> {
         ) {
             return failed(receipts.len() - 1, error.into());
         }
-        let service = FileUndo::new(self.projects, self.recovery, self.trash);
+        let service = FileUndo::with_optional_trash(self.projects, self.recovery, self.trash);
         self.projects
             .with_catalog_project_exclusive(
                 &last.project(),

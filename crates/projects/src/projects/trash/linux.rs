@@ -537,6 +537,13 @@ fn move_checked_kind(
         check_directory_mounts(&source.path, source.stamp.file.identity)
             .map_err(|_| ProjectError::DeleteTrashUnavailable)?;
     }
+    let info_revision = reservation
+        .sealed
+        .ok_or(ProjectError::DeleteTrashUnavailable)?;
+    let info_guard = reservation
+        .file
+        .try_clone()
+        .map_err(|_| ProjectError::DeleteTrashUnavailable)?;
     reservation.keep = true;
     let destination = dirs.path.join("files").join(&name);
     if let Err(error) = rename(&source.parent, source.name, &dirs.files, &name) {
@@ -605,18 +612,11 @@ fn move_checked_kind(
             trash_path: destination,
         });
     }
-    // Receipt is optional if only retaining an extra descriptor fails.
-    // The successful trash mutation remains a success, but not undoable.
+    // The .trashinfo descriptor was acquired before the mutation.
     let Some(file_revision) = moved else {
         return Err(DeleteFailure::Uncertain {
             trash_path: destination,
         });
-    };
-    let Some(info_revision) = reservation.sealed else {
-        return Ok(None);
-    };
-    let Ok(info_guard) = reservation.file.try_clone() else {
-        return Ok(None);
     };
     let info_name = reservation.name.clone();
     let info_bytes = reservation.content.clone();
