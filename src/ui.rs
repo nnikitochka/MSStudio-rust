@@ -78,7 +78,7 @@ pub(crate) struct Studio {
     session_io: Option<SessionIo>,
     session_loaded: bool,
     session_load_failed: bool,
-    last_saved_session: Option<SessionState>,
+    last_saved_session: Option<std::sync::Arc<SessionState>>,
     observed_revision: u64,
     window_state: WindowState,
     window_restore_until: Option<Instant>,
@@ -763,7 +763,7 @@ impl Studio {
                     self.session_loaded = true;
                     self.session_load_failed = failed;
                     self.window_state = state.window.clone();
-                    self.last_saved_session = Some(state.clone());
+                    self.last_saved_session = Some(std::sync::Arc::new(state.clone()));
                     self.observed_revision = self.presentation.session_revision();
                     window::restore_session_window(context, &self.window_state);
                     self.window_restore_until = Some(Instant::now() + Duration::from_millis(450));
@@ -836,8 +836,9 @@ impl Studio {
         let state = self
             .presentation
             .session_snapshot(self.window_state.clone());
-        if self.last_saved_session.as_ref() != Some(&state) {
-            if io.save_latest(state.clone()) {
+        if self.last_saved_session.as_deref() != Some(&state) {
+            let state = std::sync::Arc::new(state);
+            if io.save_latest(std::sync::Arc::clone(&state)) {
                 self.last_saved_session = Some(state);
             } else {
                 self.presentation.session_notice(Key::SessionSaveError);
