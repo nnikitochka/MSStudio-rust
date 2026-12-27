@@ -322,9 +322,13 @@ impl ProjectRepository {
             }
             let tree = match tree_mode {
                 super::BuildTreeInspection::Skip => None,
-                super::BuildTreeInspection::Scan => {
-                    Some(project.scan_root(&scope.binding.id()).map(Some))
-                }
+                super::BuildTreeInspection::Scan => Some(
+                    project
+                        .scan_root_cancellable(&scope.binding.id(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        })
+                        .map(Some),
+                ),
                 super::BuildTreeInspection::Probe => {
                     Some(project.check_root(&scope.binding.id()).map(|()| None))
                 }
