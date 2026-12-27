@@ -67,6 +67,11 @@ public final class ExtensionBuilder {
     }
 
     public void write(Path destination) throws IOException {
+        Path parent = destination.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+
         String json = new GsonBuilder().setPrettyPrinting().create().toJson(manifest) + "\n";
         Files.write(destination, json.getBytes(StandardCharsets.UTF_8));
     }

@@ -8,55 +8,62 @@ SDK, его публичный пример и runtime-зависимости с
 В Rust ничего писать не нужно. Декларативное расширение — JSON-описание,
 генерируемое SDK; установленная IDE не запускает JVM и не выполняет Java-код.
 
-## Подключение локального SDK
+## Подключение к существующему проекту Minecraft-плагина
 
-В `settings.gradle.kts` собственного проекта:
+Не создавайте отдельный Gradle-проект или подмодуль. Один раз установите
+публичный SDK в локальный Maven-кэш из `sdk/java`:
 
-```kotlin
-includeBuild("/path/to/MSStudio-rust/sdk/java")
+```sh
+gradle publishToMavenLocal
 ```
 
-В `build.gradle.kts`:
+В существующем `build.gradle.kts` добавьте:
 
 ```kotlin
-plugins { application }
-repositories { mavenCentral() }
-dependencies { implementation("su.nnedition.msstudio:msstudio-extension-sdk:0.1.0") }
-application { mainClass.set("MyExtension") }
-java {
-    sourceCompatibility = JavaVersion.VERSION_1_8
-    targetCompatibility = JavaVersion.VERSION_1_8
-}
-tasks.withType<JavaCompile>().configureEach {
-    options.release.set(javaCompiler
-        .filter { it.metadata.languageVersion.asInt() >= 9 }
-        .map { 8 })
-}
+apply(from = "/path/to/MSStudio-rust/sdk/java/extension.gradle.kts")
 ```
 
-Пример Java-класса:
+Сценарий добавляет source set `msstudioExtension`, зависимость от SDK и задачи
+Gradle группы `msstudio`. Основной `main`, серверные JAR и их зависимости
+не меняются. Maven Central используется для обычных зависимостей SDK;
+локальный Maven-репозиторий ограничен координатами самого SDK.
 
-```java
-import su.nnedition.msstudio.extensions.ExtensionBuilder;
-import java.nio.file.Paths;
+В Kotlin-проекте создайте файл `src/msstudioExtension/kotlin/MsStudioExtension.kt`:
 
-public class MyExtension {
-    public static void main(String[] args) throws Exception {
-        new ExtensionBuilder("org.example.myplugin", "plugins", "MyPlugin", "config.yml")
+```kotlin
+import su.nnedition.msstudio.extensions.ExtensionBuilder
+import java.nio.file.Paths
+
+object MsStudioExtension {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        ExtensionBuilder("org.example.myplugin", "plugins", "MyPlugin", "config.yml")
             .integer(1, 50, "groups", "*", "max_connections")
             .bool("enabled")
-            .write(Paths.get(args[0]));
+            .write(Paths.get(args[0]))
     }
 }
 ```
 
-`gradle run --args=extension.json` создаёт декларативный файл. Скопируйте
-его в `extensions` внутри каталога настроек MS Studio (Linux:
-`~/.config/msstudio/extensions/`, при XDG override — соответствующий каталог).
-Перезапустите MS Studio. Поддерживаются `.json` и обычные JAR, в которых описание лежит по фиксированному пути `META-INF/msstudio-extension.json`. Для упаковки JAR добавьте задачу `Jar` в Gradle, копирующую сгенерированный JSON под этим именем. Лимит декларативного JAR — 1 МБ, описания — 64 КБ. Директория создаётся
-пользователем. Префикс пути задаётся относительно корня сборки, регистр точный.
-Конфликт идентификатора или пути с другим описанием запрещён. Ошибки загрузки
-появляются в уведомлениях. Сторонний код и JAR сервера не выполняются.
+В Java-проекте тот же класс с `public static void main(String[] args)`
+размещается в `src/msstudioExtension/java/`. При необходимости точку входа
+можно указать свойством Gradle `msstudioExtensionMainClass`.
+
+В обычном проекте выполните `gradle packageMsStudioExtension`. Готовый JAR
+лежит в `build/msstudio-extension/`, отдельно от серверных JAR `build/libs/`.
+Чтобы установить его, используйте задачу `installMsStudioExtension` с явно
+указанным каталогом настроек MS Studio, например на Linux:
+
+```sh
+gradle installMsStudioExtension -PmsstudioExtensionsDir="$HOME/.config/msstudio/extensions"
+```
+
+При XDG override укажите соответствующий каталог. Для установки или
+перечитывания расширения перезапустите MS Studio. Поддерживаются `.json` и
+JAR с `META-INF/msstudio-extension.json`; JAR до 1 МБ, описание до 64 КБ.
+Регистр точного относительного пути конфига учитывается. Конфликт ID или пути
+запрещён, ошибки загрузки отображаются в уведомлениях. Код сервера и JAR
+расширения внутри IDE не исполняются.
 
 Синтетический [пример](examples/ExampleExtension.java) генерирует проверенный манифест,
 который распространяется отдельно от ядра MS Studio. Из каталога SDK: `gradle generateExample`.
@@ -65,8 +72,9 @@ public class MyExtension {
 `../../extensions/example/extension.json`. Gson используется только автором
 при сборке описания. `gradle check` проверяет в том числе совместимость
 обычных classfile SDK и всех разрешённых runtime-зависимостей с Java 8.
-Динамический Java API, подсказки и UI менеджера расширений
-не входят в этот первый этап; см. [проектирование](../../docs/design/extensions.md).
+Динамический Java API и контекстные подсказки
+пока не реализованы; см. [проектирование](../../docs/design/extensions.md).
 
-Частные расширения разрабатываются в отдельных локальных проектах через `includeBuild`,
-не добавляются в дерево и историю публичного репозитория MS Studio.
+Частные исходники хранятся вне публичных Git-репозиториев и могут быть
+подключены к source set локальными игнорируемыми путями. Не добавлять
+их в историю Git или публичные артефакты.
