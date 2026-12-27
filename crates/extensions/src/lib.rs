@@ -3,6 +3,9 @@ mod manifest;
 mod preferences;
 mod validation;
 
-pub use manifest::{Constraint, MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest, Registry, Rule};
+pub use manifest::{
+    Constraint, KeyCompletion, KeyCompletionSource, MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest,
+    Registry, Rule,
+};
 pub use preferences::DisabledExtensions;
 pub use validation::{Finding, Reason, validate};

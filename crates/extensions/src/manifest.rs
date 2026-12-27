@@ -13,7 +13,36 @@ pub struct Manifest {
     api_version: u32,
     id: String,
     file: Vec<String>,
+    #[serde(default)]
     rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    key_completions: Vec<KeyCompletion>,
+}
+
+/// Декларативный источник подсказок имён ключей YAML mapping.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyCompletionSource {
+    BukkitMaterials,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyCompletion {
+    path: Vec<String>,
+    source: KeyCompletionSource,
+    #[serde(default)]
+    lowercase: bool,
+}
+
+impl KeyCompletion {
+    pub fn lowercase(&self) -> bool {
+        self.lowercase
+    }
+
+    pub fn source(&self) -> KeyCompletionSource {
+        self.source
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -67,15 +96,14 @@ impl Manifest {
         {
             return Err("invalid_file");
         }
-        if manifest.rules.is_empty() || manifest.rules.len() > MAX_RULES {
+        if (manifest.rules.is_empty() && manifest.key_completions.is_empty())
+            || manifest.rules.len() > MAX_RULES
+        {
             return Err("invalid_rules");
         }
         for (index, rule) in manifest.rules.iter().enumerate() {
             if rule.path.is_empty()
-                || rule.path.len() > MAX_DEPTH
-                || rule.path.iter().any(|part| {
-                    part.is_empty() || part.len() > 256 || part.chars().any(char::is_control)
-                })
+                || !valid_config_path(&rule.path)
                 || manifest.rules[..index]
                     .iter()
                     .any(|old| old.path == rule.path)
@@ -101,6 +129,18 @@ impl Manifest {
                 _ => {}
             }
         }
+        if manifest.key_completions.len() > MAX_RULES {
+            return Err("invalid_key_completions");
+        }
+        for (index, completion) in manifest.key_completions.iter().enumerate() {
+            if !valid_config_path(&completion.path)
+                || manifest.key_completions[..index]
+                    .iter()
+                    .any(|old| old.path == completion.path)
+            {
+                return Err("invalid_key_completion_path");
+            }
+        }
         Ok(manifest)
     }
 
@@ -113,6 +153,23 @@ impl Manifest {
     pub fn rules(&self) -> &[Rule] {
         &self.rules
     }
+    /// Подбирает правило для полного пути содержащего mapping, не для
+    /// ещё не введённого ключа. `*` соответствует ровно одному сегменту.
+    /// Чем меньше `*`, тем конкретнее правило; при равенстве — первое.
+    pub fn key_completion(&self, mapping_path: &[String]) -> Option<&KeyCompletion> {
+        self.key_completions
+            .iter()
+            .filter(|rule| {
+                rule.path.len() == mapping_path.len()
+                    && rule
+                        .path
+                        .iter()
+                        .zip(mapping_path)
+                        .all(|(expected, actual)| expected == "*" || expected == actual)
+            })
+            .min_by_key(|rule| rule.path.iter().filter(|part| *part == "*").count())
+    }
+
     pub fn matches(&self, relative: &Path) -> bool {
         relative
             .components()
@@ -122,6 +179,13 @@ impl Manifest {
             })
             .eq(self.file.iter().map(|part| Some(part.as_str())))
     }
+}
+
+fn valid_config_path(path: &[String]) -> bool {
+    path.len() <= MAX_DEPTH
+        && path.iter().all(|part| {
+            !part.is_empty() && part.len() <= 256 && !part.chars().any(char::is_control)
+        })
 }
 
 fn valid_component(part: &str) -> bool {
@@ -204,6 +268,91 @@ mod tests {
             assert!(Manifest::parse(invalid.as_bytes()).is_err());
         }
         assert!(Manifest::parse(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn completion_rules_match_mapping_paths_and_preserve_legacy_manifests() {
+        let old = Manifest::parse(VALID.as_bytes()).unwrap();
+        let mapping_path = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(old.key_completion(&mapping_path(&["items", "x"])).is_none());
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::from_str::<serde_json::Value>(VALID).unwrap()
+        );
+
+        let completion_only = r#"{"api_version":1,"id":"dev.example","file":["plugins","ExamplePlugin","config.yml"],"key_completions":[
+            {"path":["groups","*","items"],"source":"bukkit_materials","lowercase":true},
+            {"path":["groups","special","items"],"source":"bukkit_materials"},
+            {"path":["groups","*","*"],"source":"bukkit_materials"},
+            {"path":[],"source":"bukkit_materials"}
+        ]}"#;
+        let manifest = Manifest::parse(completion_only.as_bytes()).unwrap();
+        assert!(manifest.rules().is_empty());
+        let ordinary = manifest
+            .key_completion(&mapping_path(&["groups", "ordinary", "items"]))
+            .unwrap();
+        assert_eq!(ordinary.source(), KeyCompletionSource::BukkitMaterials);
+        assert!(ordinary.lowercase());
+        assert!(
+            !manifest
+                .key_completion(&mapping_path(&["groups", "special", "items"]))
+                .unwrap()
+                .lowercase()
+        );
+        assert!(!manifest.key_completion(&[]).unwrap().lowercase());
+        assert!(
+            manifest
+                .key_completion(&mapping_path(&["groups", "ordinary"]))
+                .is_none()
+        );
+        assert!(
+            manifest
+                .key_completion(&mapping_path(&["groups", "ordinary", "items", "extra"]))
+                .is_none()
+        );
+        assert!(
+            manifest
+                .key_completion(&mapping_path(&["other", "ordinary", "items"]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_and_oversized_completion_rules_are_rejected() {
+        let base = serde_json::json!({"api_version":1,"id":"dev.example","file":["plugins","ExamplePlugin","config.yml"]});
+        let rule = serde_json::json!({"path":["groups","*","items"],"source":"bukkit_materials"});
+        let parse = |rules| {
+            let mut manifest = base.clone();
+            manifest["key_completions"] = rules;
+            Manifest::parse(&serde_json::to_vec(&manifest).unwrap())
+        };
+        assert!(parse(serde_json::json!([])).is_err());
+        assert!(parse(serde_json::json!([rule.clone(), rule.clone()])).is_err());
+        for path in [
+            serde_json::json!([""]),
+            serde_json::json!(["\n"]),
+            serde_json::json!(["x".repeat(257)]),
+            serde_json::json!(vec!["groups"; MAX_DEPTH + 1]),
+        ] {
+            let mut invalid = rule.clone();
+            invalid["path"] = path;
+            assert!(parse(serde_json::json!([invalid])).is_err());
+        }
+        let mut invalid = rule.clone();
+        invalid["source"] = serde_json::json!("script");
+        assert!(parse(serde_json::json!([invalid])).is_err());
+        let mut invalid = rule.clone();
+        invalid["lowercase"] = serde_json::json!("true");
+        assert!(parse(serde_json::json!([invalid])).is_err());
+        let too_many = (0..=MAX_RULES)
+            .map(|i| serde_json::json!({"path": [i.to_string()],"source":"bukkit_materials"}))
+            .collect::<Vec<_>>();
+        assert!(parse(serde_json::json!(too_many)).is_err());
     }
 
     #[test]

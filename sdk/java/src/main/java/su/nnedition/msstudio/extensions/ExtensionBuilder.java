@@ -15,6 +15,7 @@ import java.util.Objects;
 public final class ExtensionBuilder {
     private final JsonObject manifest = new JsonObject();
     private final JsonArray rules = new JsonArray();
+    private final JsonArray keyCompletions = new JsonArray();
 
     public ExtensionBuilder(String id, String... relativeFile) {
         manifest.addProperty("api_version", 1);
@@ -64,6 +65,19 @@ public final class ExtensionBuilder {
         constraint.add("values", strings(values));
         constraint.addProperty("ignore_case", ignoreCase);
         return add(constraint, path);
+    }
+
+    /** Подсказывает имена Bukkit Material для ключей указанного YAML mapping. */
+    public ExtensionBuilder materialKeys(boolean lowercase, String... mappingPath) {
+        JsonObject completion = new JsonObject();
+        completion.add("path", strings(Arrays.asList(mappingPath)));
+        completion.addProperty("source", "bukkit_materials");
+        completion.addProperty("lowercase", lowercase);
+        if (keyCompletions.size() == 0) {
+            manifest.add("key_completions", keyCompletions);
+        }
+        keyCompletions.add(completion);
+        return this;
     }
 
     public void write(Path destination) throws IOException {
