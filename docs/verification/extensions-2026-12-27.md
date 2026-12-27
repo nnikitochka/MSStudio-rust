@@ -18,3 +18,15 @@
 версии установленного плагина. Контекстное автодополнение, динамический
 Java API и UI управления расширениями — дальнейшие этапы. Gradle использует
 Kotlin DSL, Java bytecode release 17; Gson только в среде разработки SDK.
+
+## Проверки публичного примера
+
+- `cargo fmt --all --check`, `cargo test --workspace --release --locked --offline`
+  — 972 теста прошли, 7 пропущены, 0 упали.
+- `cargo clippy --workspace --release --locked --offline --all-targets -- -D warnings`
+  — успешно.
+- Gradle 9.6.1 офлайн с `--warning-mode fail`: `generateExample jar packageExample`
+  — успешно; JSON-манифест совпадает с фикстурой тестов. Публичный пример
+  не ссылается на реальные серверные плагины.
+- Нативные Linux/Windows/macOS визуальные сценарии и новые замеры RAM/CPU
+  не проводились; изменения примера не затрагивают runtime-контракт.
