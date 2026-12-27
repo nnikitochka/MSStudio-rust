@@ -63,6 +63,10 @@ mod undo;
 pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    completion_pending: Option<(
+        crate::presentation::CompletionTarget,
+        Receiver<crate::presentation::CompletionOutcome>,
+    )>,
     large_pending: Option<(
         LargeReadRequest,
         Receiver<Result<crate::domain::projects::LargeTextPage, ProjectError>>,
@@ -128,6 +132,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            completion_pending: None,
             large_pending: None,
             log_pending: None,
             log_watch: DirectorySubscription::default(),
@@ -259,6 +264,56 @@ impl ProjectIo {
         scope: Option<(u64, WatchScope)>,
     ) -> Option<WatchEvent> {
         self.build_watch.poll(context, WatchDirectory::Build, scope)
+    }
+
+    pub fn completion_pending(&self) -> bool {
+        self.completion_pending.is_some()
+    }
+
+    pub fn submit_key_completion(
+        &mut self,
+        context: &IoHost,
+        request: crate::presentation::CompletionRequest,
+    ) {
+        debug_assert!(self.completion_pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        let repo = self.repository.clone();
+        self.completion_pending = Some((request.target.clone(), receiver));
+        let wake = context.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-completion-io".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| request.resolve(repo)).unwrap_or(
+                    crate::presentation::CompletionOutcome::Unavailable(
+                        crate::localization::Key::ProjectIoError,
+                    ),
+                );
+                if sender.send(result).is_ok() {
+                    (wake.wake)();
+                }
+            })
+            .is_err()
+        {
+            (context.wake)();
+        }
+    }
+
+    pub fn take_key_completion(
+        &mut self,
+    ) -> Option<(
+        crate::presentation::CompletionTarget,
+        crate::presentation::CompletionOutcome,
+    )> {
+        use crate::presentation::CompletionOutcome;
+        let result = match self.completion_pending.as_ref()?.1.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                CompletionOutcome::Unavailable(crate::localization::Key::ProjectIoError)
+            }
+        };
+        let (target, _) = self.completion_pending.take()?;
+        Some((target, result))
     }
 
     pub fn build_pending(&self) -> bool {

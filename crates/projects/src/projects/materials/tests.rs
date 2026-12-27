@@ -244,3 +244,40 @@ fn ambiguous_core_and_vanilla_do_not_use_cache() {
     );
     assert_eq!(resolve(&root, None), Err(MaterialError::UnsupportedCore));
 }
+
+#[test]
+fn completion_requires_core_declared_bytes_not_matching_version_alone() {
+    let area = TestArea::new();
+    let root = area.dir("build");
+    let version = "1.21.4-R0.1-SNAPSHOT";
+    let relative = format!("io/papermc/paper/paper-api/{version}/paper-api-{version}.jar");
+    let library_path = root.join("libraries").join(&relative);
+    api_jar(
+        &library_path,
+        Some(&format!("version={version}\n")),
+        &["STONE"],
+    );
+    wrapper(&root, "1.21.4", None);
+    assert_eq!(
+        resolve_with_policy(&root, None, true),
+        Err(MaterialError::NoSource)
+    );
+
+    let digest = format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap()));
+    wrapper(
+        &root,
+        "1.21.4",
+        Some(&format!(
+            "{digest}\tio.papermc.paper:paper-api:{version}\t{relative}\n"
+        )),
+    );
+    assert_eq!(
+        resolve_with_policy(&root, None, true).unwrap().names,
+        ["STONE"]
+    );
+    api_jar(&library_path, None, &["DIAMOND_BLOCK"]);
+    assert_eq!(
+        resolve_with_policy(&root, None, true),
+        Err(MaterialError::InvalidSource)
+    );
+}

@@ -2,6 +2,8 @@
 //! Ни графический API, ни раскладка окна не входят в этот слой.
 
 mod build_live;
+mod completion;
+pub use completion::{CompletionItems, CompletionOutcome, CompletionRequest, CompletionTarget};
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;

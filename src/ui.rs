@@ -81,6 +81,7 @@ pub(crate) struct Studio {
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
+    completion: editor::completion::CompletionUi,
     file_drop_position: Option<eframe::egui::Pos2>,
     file_drops: file_drop::DropQueue,
     #[cfg(target_os = "linux")]
@@ -205,6 +206,7 @@ impl Studio {
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
             color_preview: Default::default(),
+            completion: Default::default(),
             file_drop_position: None,
             file_drops: file_drop::DropQueue::default(),
             #[cfg(target_os = "linux")]
@@ -653,11 +655,15 @@ impl Studio {
             context.request_repaint();
         }
         let build_scope = self.presentation.sync_build_watch();
-        if let Some(event) = self.project_io.poll_build_watch(&self.io_host, build_scope)
-            && self.presentation.build_watch_event(event)
-        {
-            context.request_repaint();
+        if let Some(event) = self.project_io.poll_build_watch(&self.io_host, build_scope) {
+            if event.artifacts || !event.available {
+                self.completion.close();
+            }
+            if self.presentation.build_watch_event(event) {
+                context.request_repaint();
+            }
         }
+        self.poll_completion(context);
         self.project_io
             .cancel_stale_build(|request| self.presentation.build_request_should_continue(request));
         if self.presentation.build_refresh_allowed() {
@@ -914,6 +920,7 @@ impl Studio {
         if rename && let Some(action) = self.presentation.rename_shortcut() {
             self.apply_actions(ui.ctx(), vec![action]);
         }
+        self.completion_input(ui.ctx());
         let target = (!project::drag::captured(ui.ctx())
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window)
@@ -1225,6 +1232,7 @@ impl Studio {
             }
         }
         self.apply_actions(ui.ctx(), actions);
+        self.draw_completion(ui.ctx());
     }
 
     fn apply_editor_batch(

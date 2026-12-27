@@ -2180,6 +2180,13 @@ impl<'a> Surface<'a> {
                         .ctx()
                         .layer_transform_to_global(ui.layer_id())
                         .unwrap_or_default();
+                    if self.state.preedit.is_empty() && paint_viewport.intersects(rect) {
+                        super::completion::remember_anchor(
+                            ui.ctx(),
+                            self.state.owner,
+                            global * rect,
+                        );
+                    }
                     ui.output_mut(|output| {
                         output.ime = Some(IMEOutput {
                             purpose: IMEPurpose::Normal,

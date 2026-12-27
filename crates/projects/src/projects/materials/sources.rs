@@ -45,14 +45,21 @@ impl Family {
                 "paper-api",
                 b"META-INF/maven/io.papermc.paper/paper-api/pom.properties",
             ),
-            ServerCoreKind::Purpur | ServerCoreKind::Folia | ServerCoreKind::Leaf => {
-                // Прямой enum этих форков корректен; Paper API не выдаём за его enum.
-                return Some(Self {
-                    group: "",
-                    artifact: "",
-                    properties: b"",
-                });
-            }
+            ServerCoreKind::Leaf => (
+                "cn.dreeam.leaf",
+                "leaf-api",
+                b"META-INF/maven/cn.dreeam.leaf/leaf-api/pom.properties",
+            ),
+            ServerCoreKind::Purpur => (
+                "org.purpurmc.purpur",
+                "purpur-api",
+                b"META-INF/maven/org.purpurmc.purpur/purpur-api/pom.properties",
+            ),
+            ServerCoreKind::Folia => (
+                "dev.folia",
+                "folia-api",
+                b"META-INF/maven/dev.folia/folia-api/pom.properties",
+            ),
             _ => return None,
         };
         Some(Self {
@@ -87,7 +94,10 @@ impl Family {
         if version == format!("{mc}-R0.1-SNAPSHOT") {
             return true;
         }
-        if self.group != "io.papermc.paper" {
+        if !matches!(
+            self.group,
+            "io.papermc.paper" | "cn.dreeam.leaf" | "org.purpurmc.purpur" | "dev.folia"
+        ) {
             return false;
         }
         let Some((build, channel)) = version
@@ -232,6 +242,7 @@ pub(super) fn read(
     home: Option<&Path>,
     core: &ServerCore,
     family: Family,
+    require_declared: bool,
 ) -> Result<Data, MaterialError> {
     let file = safe_open::open_regular_file(root, &core.jar).map_err(invalid)?;
     let before = FileStamp::for_file(&file).map_err(invalid)?;
@@ -261,6 +272,17 @@ pub(super) fn read(
             .map(|bytes| declared_library(bytes, family, core))
             .transpose()?
             .flatten();
+        // Форки и контекстное дополнение не могут использовать предположительную
+        // версию API из имени ядра или глобального кэша.
+        if (require_declared
+            || matches!(
+                core.kind,
+                ServerCoreKind::Leaf | ServerCoreKind::Purpur | ServerCoreKind::Folia
+            ))
+            && declared.is_none()
+        {
+            return Err(MaterialError::NoSource);
+        }
         from_api(root, home, family, core, declared.as_ref(), remaining)?
     };
     let current = safe_open::open_regular_file(root, &core.jar).map_err(invalid)?;

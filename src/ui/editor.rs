@@ -27,6 +27,7 @@ mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
 pub(super) mod color_preview;
+pub(super) mod completion;
 pub(super) mod find;
 mod folding;
 mod gutter;
