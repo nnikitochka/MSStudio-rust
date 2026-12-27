@@ -396,8 +396,16 @@ impl Project {
     }
 
     pub fn scan_root(&self, id: &ServerRootId) -> Result<ProjectTree, ProjectError> {
+        self.scan_root_cancellable(id, &|| false)
+    }
+
+    fn scan_root_cancellable(
+        &self,
+        id: &ServerRootId,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ProjectTree, ProjectError> {
         let root = self.root(id)?;
-        Ok(ProjectTree::scan_registered_root(root.path())?)
+        Ok(ProjectTree::scan_registered_root(root.path(), cancelled)?)
     }
 
     /// Открывает текст UTF-8 в зарегистрированной серверной папке.

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     application_log, local_metadata,
-    project_files::{registered_directory_files, safe_open},
+    project_files::{check_cancelled, registered_directory_files_cancellable, safe_open},
 };
 
 use super::{
@@ -374,42 +374,47 @@ fn fingerprint(
     Ok(digest)
 }
 
-fn listing(root: &Path, plugins: bool) -> io::Result<Vec<Candidate>> {
+fn listing(
+    root: &Path,
+    plugins: bool,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Vec<Candidate>> {
     let paths = if plugins {
-        registered_directory_files(
+        registered_directory_files_cancellable(
             root,
             Some(PLUGINS_DIR.as_ref()),
             MAX_PLUGIN_ENTRIES,
             MAX_PLUGIN_JARS,
             |path| PluginFileState::from_path(path).is_some(),
+            cancelled,
         )?
     } else {
-        registered_directory_files(
+        registered_directory_files_cancellable(
             root,
             None,
             server_core::MAX_ROOT_ENTRIES,
             server_core::MAX_JARS,
             server_core::is_jar,
+            cancelled,
         )?
     };
-    let mut list: Vec<_> = paths
-        .into_iter()
-        .map(|name| {
-            let relative = if plugins {
-                Path::new(PLUGINS_DIR).join(name)
-            } else {
-                name
-            };
-            let stamp = (relative.as_os_str().len() <= 1024)
-                .then(|| {
-                    safe_open::open_regular_file(root, &relative)
-                        .and_then(|file| FileStamp::for_file(&file))
-                        .ok()
-                })
-                .flatten();
-            Candidate { relative, stamp }
-        })
-        .collect();
+    let mut list = Vec::with_capacity(paths.len());
+    for name in paths {
+        check_cancelled(cancelled)?;
+        let relative = if plugins {
+            Path::new(PLUGINS_DIR).join(name)
+        } else {
+            name
+        };
+        let stamp = (relative.as_os_str().len() <= 1024)
+            .then(|| {
+                safe_open::open_regular_file(root, &relative)
+                    .and_then(|file| FileStamp::for_file(&file))
+                    .ok()
+            })
+            .flatten();
+        list.push(Candidate { relative, stamp });
+    }
     list.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
     Ok(list)
 }
@@ -520,7 +525,8 @@ fn inspect_plugins(
 }
 
 fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
-    let root_jars = listing(root, false).ok();
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let root_jars = listing(root, false, &cancelled).ok();
     let mut core = root_jars.as_ref().map_or_else(CoreCache::default, |files| {
         inspect_core(root, files, old.map(|cache| &cache.core), cancel)
     });
@@ -535,7 +541,7 @@ fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
     let bungee = bungee_fallback(&core.detection());
     // Тот же архив перечитывается, когда меняется схема fallback plugin.yml.
     let old_plugins = old.filter(|cache| bungee_fallback(&cache.core.detection()) == bungee);
-    let plugin_files = listing(root, true).ok();
+    let plugin_files = listing(root, true, &cancelled).ok();
     let (mut plugin_jars, mut plugins_complete) = plugin_files.as_ref().map_or_else(
         || (Vec::new(), false),
         |files| {
@@ -547,11 +553,11 @@ fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
 
     // Повторная сверка нужна и на попадании в кэш. В частности, разбор
     // plugins не должен сохранить Bungee-схему после подмены ядра.
-    if root_jars != listing(root, false).ok() {
+    if root_jars != listing(root, false, &cancelled).ok() {
         core = CoreCache::default();
         plugin_jars.clear();
         plugins_complete = false;
-    } else if plugin_files != listing(root, true).ok() {
+    } else if plugin_files != listing(root, true, &cancelled).ok() {
         plugin_jars.clear();
         plugins_complete = false;
     }

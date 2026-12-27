@@ -454,7 +454,7 @@ fn same_fd_hash_is_not_published_if_the_jar_changes_or_is_replaced() {
     let (root, plugin) = fixture(&area);
     let mut budget = 1024 * 1024;
     for replace in [false, true] {
-        let candidate = listing(&root, true).unwrap().remove(0);
+        let candidate = listing(&root, true, &|| false).unwrap().remove(0);
         let result = candidate.inspect(&root, &mut budget, &AtomicBool::new(false), |_, _| {
             if replace {
                 // На исходном fd остаются прежние байты, но путь уже другой.
@@ -547,7 +547,7 @@ fn windows_stamp_rejects_changes_and_same_size_replacement() {
     let area = TestArea::new();
     let (root, plugin) = fixture(&area);
     let mut budget = 1024 * 1024;
-    let candidate = listing(&root, true).unwrap().remove(0);
+    let candidate = listing(&root, true, &|| false).unwrap().remove(0);
     let result = candidate.inspect(&root, &mut budget, &AtomicBool::new(false), |_, _| {
         fs::write(&plugin, b"changed during metadata read").unwrap();
         Ok(())
@@ -581,7 +581,7 @@ fn oversized_plugin_reports_exact_descriptor_without_hiding_other_plugins() {
     let (root, _) = fixture(&area);
     let oversized = root.join("plugins/too-large.jar");
     jar(&oversized, &[("plugin.yml", &vec![b'x'; 1024 * 1024 + 1])]);
-    let candidates = listing(&root, true).unwrap();
+    let candidates = listing(&root, true, &|| false).unwrap();
     let mut warnings = Vec::new();
     let (jars, complete) = inspect_plugins(
         &root,
