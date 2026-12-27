@@ -272,8 +272,7 @@ impl Stripe {
 
 pub(super) fn stripe(
     ui: &Ui,
-    painter: &eframe::egui::Painter,
-    layer: eframe::egui::layers::ShapeIdx,
+    (painter, layer): (&eframe::egui::Painter, eframe::egui::layers::ShapeIdx),
     stripe: Stripe,
     matches: &Matches,
     palette_color: u32,

@@ -1554,8 +1554,7 @@ impl Studio {
                     let geometry = geometry.as_ref().map(|g| g.lock().unwrap());
                     selection_occurrences::stripe(
                         ui,
-                        &stripe_painter,
-                        layer,
+                        (&stripe_painter, layer),
                         selection_occurrences::Stripe {
                             track: scrollbar_track.unwrap_or(output.inner_rect),
                             inner: output.inner_rect,
