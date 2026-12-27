@@ -694,7 +694,9 @@ impl Presentation {
             .roots()
             .iter()
             .find(|root| root.id() == source.root_id())?;
-        (self.workspace.root_binding(root.id()) == Some(&root.binding()))
+        self.workspace
+            .root_binding(root.id())
+            .is_some_and(|binding| root.matches_binding(binding))
             .then_some((project, root, source))
     }
 

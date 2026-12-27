@@ -42,12 +42,32 @@ impl FontRepository {
     /// Проверяет и читает локальные данные. Не создаёт каталог и не ходит в сеть.
     pub fn load(&self, version: &str) -> Result<Option<FontBundle>, FontError> {
         let filename = cache_filename(version)?;
-        let directory = match safe_open::resolve_root(&self.root) {
-            Ok(directory) => directory,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(FontError::Storage),
+        let Some(directory) = self.local_directory()? else {
+            return Ok(None);
         };
         read_cache(&directory, &filename, version, || Ok(()))
+    }
+
+    /// Проверяет маркер локального архива без загрузки данных глифов.
+    /// Это не подтверждает целостность остальных ресурсов или готовность шрифта.
+    pub fn probe_cached(&self, version: &str) -> Result<bool, FontError> {
+        let filename = cache_filename(version)?;
+        let Some(directory) = self.local_directory()? else {
+            return Ok(false);
+        };
+        let Some(file) = open_cache(&directory, &filename)? else {
+            return Ok(false);
+        };
+        resources::probe_cache_version(file, version)?;
+        Ok(true)
+    }
+
+    fn local_directory(&self) -> Result<Option<PathBuf>, FontError> {
+        match safe_open::resolve_root(&self.root) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(FontError::Storage),
+        }
     }
 
     /// Получает точную версию Mojang по явной команде. Уже сохранённая версия
@@ -163,14 +183,9 @@ fn read_cache(
     check: impl Fn() -> Result<(), FontError>,
 ) -> Result<Option<FontBundle>, FontError> {
     check()?;
-    let file = match safe_open::open_regular_file(directory, Path::new(filename)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(FontError::Storage),
+    let Some(file) = open_cache(directory, filename)? else {
+        return Ok(None);
     };
-    if file.metadata().map_err(|_| FontError::Storage)?.len() > CACHE_FILE_LIMIT {
-        return Err(FontError::Limit);
-    }
     let entries = resources::read_archive(file, true, &check)?;
     if entries.get(VERSION_MARKER).map(AsRef::as_ref) != Some(version.as_bytes()) {
         return Err(FontError::Integrity);
@@ -180,6 +195,18 @@ fn read_cache(
         Ok(entries.get(name).cloned())
     })
     .map(Some)
+}
+
+fn open_cache(directory: &Path, filename: &str) -> Result<Option<fs::File>, FontError> {
+    let file = match safe_open::open_regular_file(directory, Path::new(filename)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(FontError::Storage),
+    };
+    if file.metadata().map_err(|_| FontError::Storage)?.len() > CACHE_FILE_LIMIT {
+        return Err(FontError::Limit);
+    }
+    Ok(Some(file))
 }
 
 fn check_quota(directory: &Path, replaces: &str, new_size: u64) -> Result<(), FontError> {
@@ -304,6 +331,27 @@ mod tests {
         assert_eq!(bundle.version, "1.21.4");
         assert!(matches!(bundle.providers[1], FontProvider::Bitmap { .. }));
         assert!(!bundle.partial);
+    }
+
+    #[test]
+    fn cache_probe_neither_opens_font_payloads_nor_certifies_their_integrity() {
+        let area = tempfile::tempdir().unwrap();
+        let root = area.path().join("not-created");
+        let archive = FontRepository::new(root.clone());
+        assert!(!archive.probe_cached("1.21.4").unwrap());
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        let mut files = fixture();
+        files.insert(
+            "minecraft/font/default.json".into(),
+            Arc::from(b"invalid JSON".as_slice()),
+        );
+        publish(&root, "v1-1.21.4.zip", "1.21.4", &files, || Ok(())).unwrap();
+        assert!(archive.probe_cached("1.21.4").unwrap());
+        assert!(archive.load("1.21.4").is_err());
+        assert!(usable_cache(archive.load("1.21.4")).unwrap().is_none());
+        publish(&root, "v1-1.21.4.zip", "1.21.0", &fixture(), || Ok(())).unwrap();
+        assert_eq!(archive.probe_cached("1.21.4"), Err(FontError::Integrity));
     }
 
     #[test]

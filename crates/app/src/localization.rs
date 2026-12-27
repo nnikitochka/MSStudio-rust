@@ -373,6 +373,8 @@ keys! {
     SettingsColorFontDownload => "settings.color_preview.minecraft.download",
     SettingsColorFontMissing => "settings.color_preview.minecraft.missing",
     SettingsColorFontLoading => "settings.color_preview.minecraft.loading",
+    SettingsColorFontCached => "settings.color_preview.minecraft.cached",
+    SettingsColorFontVerify => "settings.color_preview.minecraft.verify",
     FontProgressTitle => "font_progress.title",
     FontProgressCache => "font_progress.cache",
     FontProgressManifest => "font_progress.manifest",

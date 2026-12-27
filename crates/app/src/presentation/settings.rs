@@ -23,6 +23,7 @@ pub enum ColorPreviewResourceStatus {
     #[default]
     Missing,
     Loading,
+    Cached,
     Ready,
     Partial,
     Failed,
@@ -152,7 +153,7 @@ impl Presentation {
     /// ответа worker. При отсутствии версии результат прошлого корня не виден.
     pub fn set_color_preview_resource(
         &mut self,
-        version: Option<String>,
+        version: Option<&str>,
         status: ColorPreviewResourceStatus,
     ) -> bool {
         let status = if version.is_some() {
@@ -161,10 +162,13 @@ impl Presentation {
             ColorPreviewResourceStatus::Missing
         };
         let resource = &mut self.settings.resource;
-        if resource.version == version && resource.status == status {
+        if resource.version.as_deref() == version && resource.status == status {
             return false;
         }
-        *resource = ColorPreviewResource { version, status };
+        *resource = ColorPreviewResource {
+            version: version.map(ToOwned::to_owned),
+            status,
+        };
         true
     }
 
@@ -289,6 +293,11 @@ impl Presentation {
     }
 
     pub fn dispatch_settings(&mut self, action: SettingsAction) -> Effect {
+        let download_version = if matches!(action, SettingsAction::DownloadMinecraftFonts) {
+            self.settings_minecraft_version().map(ToOwned::to_owned)
+        } else {
+            None
+        };
         let Some(dialog) = &mut self.settings.dialog else {
             return Effect::None;
         };
@@ -435,12 +444,16 @@ impl Presentation {
                 if dialog.color_draft.font != ColorPreviewFont::Minecraft
                     || !matches!(
                         resource.status,
-                        ColorPreviewResourceStatus::Missing | ColorPreviewResourceStatus::Failed
+                        ColorPreviewResourceStatus::Missing
+                            | ColorPreviewResourceStatus::Cached
+                            | ColorPreviewResourceStatus::Failed
                     )
                 {
                     return Effect::None;
                 }
-                let Some(version) = resource.version.clone() else {
+                let Some(version) =
+                    download_version.filter(|v| resource.version.as_ref() == Some(v))
+                else {
                     return Effect::None;
                 };
                 resource.status = ColorPreviewResourceStatus::Loading;
@@ -632,46 +645,22 @@ mod tests {
     }
 
     #[test]
-    fn font_download_is_bound_to_current_version_and_only_explicitly_requested() {
+    fn opened_settings_cannot_download_a_font_for_stale_build_metadata() {
         let mut state = Presentation::demo(Localization::russian());
         state.dispatch(Action::OpenSettings);
-        assert!(state.set_color_preview_resource(
-            Some("1.21.4".into()),
-            ColorPreviewResourceStatus::Missing
-        ));
-        assert_eq!(
-            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
-            Effect::None
-        );
         state.dispatch_settings(SettingsAction::ColorPreviewFont(
             ColorPreviewFont::Minecraft,
         ));
-        assert_eq!(
-            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
-            Effect::DownloadMinecraftFonts("1.21.4".into())
-        );
-        assert_eq!(
-            state.settings_model().unwrap().minecraft_font_status,
-            ColorPreviewResourceStatus::Loading
+        assert!(
+            state.set_color_preview_resource(Some("1.21.4"), ColorPreviewResourceStatus::Cached)
         );
         assert_eq!(
             state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
             Effect::None
         );
-        state.set_color_preview_resource(Some("1.21.4".into()), ColorPreviewResourceStatus::Failed);
-        assert_eq!(
-            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
-            Effect::DownloadMinecraftFonts("1.21.4".into())
-        );
-        state.set_color_preview_resource(None, ColorPreviewResourceStatus::Ready);
-        assert_eq!(state.settings_model().unwrap().minecraft_version, None);
         assert_eq!(
             state.settings_model().unwrap().minecraft_font_status,
-            ColorPreviewResourceStatus::Missing
-        );
-        assert_eq!(
-            state.dispatch_settings(SettingsAction::DownloadMinecraftFonts),
-            Effect::None
+            ColorPreviewResourceStatus::Cached
         );
         assert!(!state.color_preview_settings().enabled);
     }

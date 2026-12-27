@@ -14,7 +14,7 @@ use crate::{
 };
 use eframe::egui::{self, Context, FontData, FontFamily, TextureOptions};
 use msstudio::{
-    appearance::{ColorPreviewFont, ColorPreviewSettings},
+    appearance::ColorPreviewFont,
     minecraft_fonts::{
         FontBundle, FontError, FontRepository,
         render::{PreviewGlyphs, RasterPreview},
@@ -74,6 +74,16 @@ impl Drop for ResourceJob {
     }
 }
 
+struct CacheProbe {
+    revision: u64,
+    rx: Receiver<Result<bool, FontError>>,
+}
+
+struct SettingsResource {
+    version: String,
+    status: Option<Status>,
+}
+
 struct PickerJob {
     request: u64,
     rx: Receiver<Result<Option<PathBuf>, ()>>,
@@ -102,12 +112,15 @@ struct Prepared {
 #[derive(Default)]
 pub(in crate::ui) struct Runtime {
     pub(in crate::ui) progress: crate::ui::download_progress::Tracker,
-    desired: ColorPreviewSettings,
+    include_plain: bool,
     target_version: Option<String>,
     checked: bool,
     status: Status,
     bundle: Option<Arc<FontBundle>>,
     resource: Option<ResourceJob>,
+    settings_resource: Option<SettingsResource>,
+    settings_probe: Option<CacheProbe>,
+    settings_revision: u64,
     download_resource: Option<ResourceJob>,
     queued_download: Option<String>,
     picker: Option<PickerJob>,
@@ -153,21 +166,16 @@ fn install_custom(ctx: &Context, data: Option<Vec<u8>>) {
 
 impl Runtime {
     pub(in crate::ui) fn download(&mut self, ctx: &Context, version: String) {
-        if self.target_version.as_ref() != Some(&version) {
+        if self.settings_resource.as_ref().map(|r| &r.version) != Some(&version) {
             return;
         }
         if self.progress.active() {
             self.progress.show();
-            if !self.progress.has_version(&version) {
-                self.checked = false;
-                self.status = Status::Missing;
-            }
             ctx.request_repaint();
             return;
         }
         self.progress.start(version.clone());
         self.queued_download = Some(version);
-        self.status = Status::Loading;
         ctx.request_repaint();
     }
     pub(in crate::ui) fn choose_font(
@@ -265,6 +273,88 @@ impl Runtime {
         }
     }
 
+    fn set_settings_version(&mut self, version: Option<&str>) {
+        if self.settings_resource.as_ref().map(|r| r.version.as_str()) != version {
+            self.settings_revision = self.settings_revision.wrapping_add(1);
+            self.settings_resource = version.map(|version| SettingsResource {
+                version: version.to_owned(),
+                status: None,
+            });
+        }
+    }
+
+    fn set_settings_status(&mut self, version: &str, status: Status) {
+        if let Some(resource) = &mut self.settings_resource
+            && resource.version == version
+        {
+            resource.status = Some(status);
+        }
+    }
+
+    fn sync_settings_resource(&mut self, ctx: &Context, state: &mut Presentation, visible: bool) {
+        if let Some(result) = self.settings_probe.as_ref().and_then(|job| poll(&job.rx)) {
+            let job = self.settings_probe.take().unwrap();
+            if let Some(resource) = &mut self.settings_resource
+                && job.revision == self.settings_revision
+                && self.target_version.as_ref() != Some(&resource.version)
+                && resource.status.is_none()
+            {
+                let status = match result {
+                    Some(Ok(true)) => Status::Cached,
+                    Some(Ok(false)) => Status::Missing,
+                    _ => Status::Failed,
+                };
+                if status == Status::Failed {
+                    state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
+                }
+                resource.status = Some(status);
+            }
+        }
+        let Some(resource) = &mut self.settings_resource else {
+            state.set_color_preview_resource(None, Status::Missing);
+            return;
+        };
+        let version = resource.version.as_str();
+        let status = if self.queued_download.as_deref() == Some(version)
+            || self
+                .download_resource
+                .as_ref()
+                .is_some_and(|job| job.version == version)
+        {
+            Status::Loading
+        } else if self.target_version.as_deref() == Some(version) {
+            // Одна версия — одна проверка ресурсов. Страница наблюдает её
+            // состояние, но не владеет архивом редактора.
+            self.resource_status()
+        } else if let Some(status) = resource.status {
+            status
+        } else if !visible {
+            Status::Missing
+        } else {
+            if self.settings_probe.is_none() {
+                let requested = resource.version.clone();
+                if let Some(rx) = task(ctx, "msstudio-font-cache-probe", move || {
+                    FontRepository::local()
+                        .ok_or(FontError::Storage)?
+                        .probe_cached(&requested)
+                }) {
+                    self.settings_probe = Some(CacheProbe {
+                        revision: self.settings_revision,
+                        rx,
+                    });
+                } else {
+                    resource.status = Some(Status::Failed);
+                    state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
+                }
+            }
+            resource.status.unwrap_or(Status::Loading)
+        };
+        let version = self.settings_resource.as_ref().map(|r| r.version.as_str());
+        if state.set_color_preview_resource(version, status) {
+            ctx.request_repaint();
+        }
+    }
+
     pub(in crate::ui) fn loaded_bundle(&self) -> Option<&Arc<FontBundle>> {
         self.bundle.as_ref()
     }
@@ -273,43 +363,35 @@ impl Runtime {
         if self.progress.take_cancel() {
             if self.queued_download.take().is_some() {
                 self.progress.finish(Err(FontError::Cancelled));
-                self.checked = false;
-                self.status = Status::Missing;
             } else if let Some(job) = &self.download_resource {
                 job.cancel.store(true, Ordering::Release);
             }
         }
         let prefs = state.color_preview_settings().clone();
-        let dialog = state.settings_model();
-        let settings_open = dialog.is_some();
-        let needs_bundle = dialog.as_ref().map_or_else(
-            || prefs.enabled && matches!(prefs.font, ColorPreviewFont::Minecraft),
-            |model| {
-                model.page == Some(SettingsPage::ColorPreview)
-                    && matches!(model.color_draft.font, ColorPreviewFont::Minecraft)
-            },
-        );
-        let version = if settings_open || needs_bundle {
-            state.color_preview_version(settings_open)
+        let needs_bundle = prefs.enabled && prefs.font == ColorPreviewFont::Minecraft;
+        let version = if needs_bundle {
+            state.editor_minecraft_version()
         } else {
             None
         };
-        if self.target_version != version {
-            self.target_version = version;
+        let mut render_changed = false;
+        if self.target_version.as_deref() != version {
+            self.target_version = version.map(ToOwned::to_owned);
             self.bundle = None;
             self.checked = false;
             self.status = Status::Missing;
-            self.new_generation(ctx);
+            render_changed = true;
         }
-        if !needs_bundle && self.bundle.take().is_some() {
-            self.checked = false;
-            self.status = Status::Missing;
-            self.new_generation(ctx);
-        }
-        if self.desired != prefs {
-            self.desired = prefs.clone();
-            self.new_generation(ctx);
-        }
+        let dialog = state.settings_model();
+        let resource_visible = dialog.as_ref().is_some_and(|model| {
+            model.page == Some(SettingsPage::ColorPreview)
+                && model.color_draft.font == ColorPreviewFont::Minecraft
+        });
+        self.set_settings_version(if dialog.is_some() {
+            state.settings_minecraft_version()
+        } else {
+            None
+        });
         if let Some(result) = self.picker.as_ref().and_then(|job| poll(&job.rx)) {
             let job = self.picker.take().unwrap();
             let result = result.unwrap_or(Err(()));
@@ -318,7 +400,9 @@ impl Runtime {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontInvalid);
             }
         }
-        for download in [false, true] {
+        // Если оба результата уже готовы, сначала публикуем полную
+        // проверку скачанного архива, затем разбираем старое чтение.
+        for download in [true, false] {
             let slot = if download {
                 &mut self.download_resource
             } else {
@@ -336,34 +420,32 @@ impl Runtime {
                     }));
             }
             let same_version = self.target_version.as_ref() == Some(&job.version);
-            if (download || same_version)
-                && outcome.as_ref().is_err_and(|e| *e != FontError::Cancelled)
-            {
+            if !download && (!same_version || self.bundle.is_some()) {
+                // Проверка могла начаться до публикации другого архива.
+                // Её поздняя ошибка уже не описывает текущий результат.
+                continue;
+            }
+            let status = match &outcome {
+                Ok(Some(bundle)) if bundle.partial => Status::Partial,
+                Ok(Some(_)) => Status::Ready,
+                Ok(None) => Status::Missing,
+                Err(FontError::Cancelled) => continue,
+                Err(_) => Status::Failed,
+            };
+            if status == Status::Failed {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
             }
-            // Скачивание могло уже доставить этот архив; поздняя проверка
-            // не должна затирать опубликованный результат или сбрасывать строки.
-            if same_version && (download || self.bundle.is_none()) {
+            self.set_settings_status(&job.version, status);
+            // Явная загрузка другой сборки не подменяет шрифт открытого
+            // файла. Поздняя локальная проверка не затирает готовый архив.
+            if same_version {
                 self.checked = true;
-                match outcome {
-                    Ok(Some(bundle)) => {
-                        self.status = if bundle.partial {
-                            Status::Partial
-                        } else {
-                            Status::Ready
-                        };
-                        if needs_bundle {
-                            if self.bundle.as_ref().is_none_or(|current| current.partial) {
-                                self.bundle = Some(Arc::new(bundle));
-                                self.new_generation(ctx);
-                            }
-                        } else {
-                            self.checked = false;
-                        }
-                    }
-                    Ok(None) => self.status = Status::Missing,
-                    Err(FontError::Cancelled) => self.status = Status::Missing,
-                    Err(_) => self.status = Status::Failed,
+                self.status = status;
+                if let Ok(Some(bundle)) = outcome
+                    && self.bundle.as_ref().is_none_or(|current| current.partial)
+                {
+                    self.bundle = Some(Arc::new(bundle));
+                    render_changed = true;
                 }
             }
         }
@@ -371,14 +453,13 @@ impl Runtime {
         // сохранённой на диске. Проверка читает атомарно опубликованный архив.
         if self.download_resource.is_none()
             && let Some(version) = self.queued_download.take()
-            && !self.start_resource(ctx, version, true)
+            && !self.start_resource(ctx, version.clone(), true)
         {
             self.progress.finish(Err(FontError::Storage));
-            self.status = Status::Failed;
+            self.set_settings_status(&version, Status::Failed);
             state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
         }
         if self.resource.is_none()
-            && needs_bundle
             && !self.checked
             && let Some(version) = self.target_version.clone()
         {
@@ -387,14 +468,7 @@ impl Runtime {
                 self.status = Status::Failed;
             }
         }
-        self.status = self.resource_status();
-        if settings_open {
-            if state.set_color_preview_resource(self.target_version.clone(), self.status) {
-                ctx.request_repaint();
-            }
-        } else {
-            state.set_color_preview_resource(None, Status::Missing);
-        }
+        self.sync_settings_resource(ctx, state, resource_visible);
         let custom_path = match &prefs.font {
             ColorPreviewFont::Custom(path) if prefs.enabled => Some(path),
             _ => None,
@@ -413,10 +487,10 @@ impl Runtime {
                 if let Some(Some(bytes)) = result {
                     install_custom(ctx, Some(bytes));
                     self.custom_registered = true;
+                    render_changed = true;
                 } else {
                     state.notify_error(NotificationSource::Worker, Key::SettingsColorFontInvalid);
                 }
-                self.new_generation(ctx);
             }
         }
         if self.custom.is_none()
@@ -437,9 +511,23 @@ impl Runtime {
             _ => PreviewMode::Ide,
         };
         let enabled = prefs.enabled;
-        if self.mode != mode || self.enabled != enabled {
+        let resources_pending = match &prefs.font {
+            ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
+            ColorPreviewFont::Custom(path) => {
+                self.custom_checked.as_ref() != Some(path) && self.custom.is_some()
+            }
+            ColorPreviewFont::Ide => false,
+        };
+        let include_plain =
+            enabled && prefs.plain_values && (mode != PreviewMode::Ide || resources_pending);
+        if render_changed
+            || self.mode != mode
+            || self.enabled != enabled
+            || self.include_plain != include_plain
+        {
             self.mode = mode;
             self.enabled = enabled;
+            self.include_plain = include_plain;
             self.new_generation(ctx);
         }
         if let Some(result) = self.preview.as_ref().and_then(|job| poll(&job.rx)) {
@@ -504,13 +592,6 @@ impl Runtime {
                 publish(ctx, &job.batch, rows);
             }
         }
-        let resources_pending = match &prefs.font {
-            ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
-            ColorPreviewFont::Custom(path) => {
-                self.custom_checked.as_ref() != Some(path) && self.custom.is_some()
-            }
-            ColorPreviewFont::Ide => false,
-        };
         let analysis_pending = enabled
             .then(|| state.color_preview_target())
             .flatten()
@@ -525,8 +606,7 @@ impl Runtime {
                 generation: self.revision,
                 enabled: self.enabled,
                 mode: self.mode,
-                include_plain: self.desired.plain_values
-                    && (self.mode != PreviewMode::Ide || resources_pending),
+                include_plain: self.include_plain,
                 resources_pending,
                 analysis_pending,
             },
@@ -547,7 +627,7 @@ impl Runtime {
             .clone()
             .filter(|_| self.mode == PreviewMode::Minecraft);
         let tint = color(ISLAND_DARK.primary);
-        let include_plain = self.desired.plain_values && self.mode != PreviewMode::Ide;
+        let include_plain = self.include_plain && self.mode != PreviewMode::Ide;
         let texture_limit = ctx.input(|input| input.max_texture_side);
         if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
             let mut rows: Vec<_> = work
@@ -662,6 +742,9 @@ fn prepare_row(
         values,
     }
 }
+
+#[cfg(test)]
+mod settings_tests;
 
 #[cfg(test)]
 mod tests {

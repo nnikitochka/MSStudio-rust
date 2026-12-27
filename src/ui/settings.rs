@@ -293,6 +293,7 @@ fn color_preview_page(
                 let (status_key, can_download) = match model.minecraft_font_status {
                     ColorPreviewResourceStatus::Missing => (Key::SettingsColorFontMissing, true),
                     ColorPreviewResourceStatus::Loading => (Key::SettingsColorFontLoading, false),
+                    ColorPreviewResourceStatus::Cached => (Key::SettingsColorFontCached, true),
                     ColorPreviewResourceStatus::Ready => (Key::SettingsColorFontReady, false),
                     ColorPreviewResourceStatus::Partial => {
                         (Key::SettingsColorFontReadyPartial, false)
@@ -300,9 +301,15 @@ fn color_preview_page(
                     ColorPreviewResourceStatus::Failed => (Key::SettingsColorFontFailed, true),
                 };
                 ui.weak(t.text(status_key));
+                let download_key =
+                    if model.minecraft_font_status == ColorPreviewResourceStatus::Cached {
+                        Key::SettingsColorFontVerify
+                    } else {
+                        Key::SettingsColorFontDownload
+                    };
                 let download = ui.add_enabled(
                     can_download,
-                    modal_action::dialog_button(t.text(Key::SettingsColorFontDownload)),
+                    modal_action::dialog_button(t.text(download_key)),
                 );
                 #[cfg(test)]
                 super::test_support::ui_lab::observe::scroll_response(
