@@ -1,5 +1,5 @@
 //! Один запуск, один снимок диагностики, одна модаль. UI не читает ОС.
-use eframe::egui::{Id, Modal, Ui};
+use eframe::egui::{Frame, Id, Ui};
 use msstudio::{
     projects::{
         Check, LaunchWarning, ProcessIdentity, ProcessOwner, ServerLaunch, ServerPreflight,
@@ -220,23 +220,26 @@ impl Studio {
         let context = ui.ctx();
         let l = self.localization;
         let possible = !conflict.result.blocked() && conflict.result.needs_input();
-        let modal = Modal::new(Id::unique("server-launch-conflict"));
-        let response = modal_action::show(
-            modal,
+        let response = modal_action::bounded::Dialog {
+            id: Id::unique("server-launch-conflict"),
+            frame: Frame::popup(ui.style()),
+            width: 440.,
+            title: l.text(if possible {
+                Key::ServerPreflightPossibleTitle
+            } else {
+                Key::ServerPreflightTitle
+            }),
+            actions: [
+                Some((Choice::Cancel, l.text(Key::TerminalCancel))),
+                possible.then(|| (Choice::Continue, l.text(Key::ServerPreflightContinue))),
+                Some((Choice::Retry, l.text(Key::ServerPreflightRetry))),
+            ],
+            default: Some(2),
+        }
+        .show(
             context,
             Some(Id::unique(("server-launch-retry", conflict.pending.id))),
-            modal_action::Fields::Preserve,
             |ui, primary| {
-                modal_action::dialog_style(ui);
-                ui.set_width(440.0);
-                modal_action::title(
-                    ui,
-                    l.text(if possible {
-                        Key::ServerPreflightPossibleTitle
-                    } else {
-                        Key::ServerPreflightTitle
-                    }),
-                );
                 let mut choice = None;
                 if let Check::Conflict(tcp) | Check::Possible(tcp) = &conflict.result.tcp {
                     ui.label(format!(
@@ -295,19 +298,6 @@ impl Studio {
                 {
                     choice = Some(Choice::WorldConfig);
                 }
-                modal_action::footer(ui, |ui| {
-                    if primary.secondary_button(ui, l.text(Key::TerminalCancel), true) {
-                        choice = Some(Choice::Cancel);
-                    }
-                    if possible
-                        && primary.secondary_button(ui, l.text(Key::ServerPreflightContinue), true)
-                    {
-                        choice = Some(Choice::Continue);
-                    }
-                    if primary.footer_button(ui, l.text(Key::ServerPreflightRetry), true) {
-                        choice = Some(Choice::Retry);
-                    }
-                });
                 choice
             },
         );

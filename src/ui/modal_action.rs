@@ -1,6 +1,7 @@
 //! Общая кнопка основного действия модального окна. Решение о доступности
 //! и само типизированное действие остаются у вызывающей модели.
 use super::widgets::color;
+pub(in crate::ui) mod bounded;
 use crate::theme::{ISLAND_DARK, metrics};
 use eframe::egui::{
     Align, Button, Context, Event, FontFamily, FontId, Id, ImeEvent, Key, LayerId, Layout, Modal,
