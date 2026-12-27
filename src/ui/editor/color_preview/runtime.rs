@@ -87,6 +87,7 @@ struct PreviewJob {
     batch: Batch,
     rx: Receiver<Vec<(usize, PreparedRow)>>,
 }
+#[derive(Default)]
 struct PreparedRow {
     raw: String,
     values: Vec<Prepared>,
@@ -401,7 +402,6 @@ impl Runtime {
         if let Some(result) = self.preview.as_ref().and_then(|job| poll(&job.rx)) {
             let job = self.preview.take().unwrap();
             if job.batch.generation == self.revision
-                && let Some(result) = result
                 && let TextSource::Buffer(source) = &job.batch.document.text
                 && state
                     .color_preview_target()
@@ -411,6 +411,13 @@ impl Runtime {
                     })
                 && accepts_batch(ctx, &job.batch)
             {
+                let result = result.unwrap_or_else(|| {
+                    job.batch
+                        .rows
+                        .iter()
+                        .map(|&line| (line, PreparedRow::default()))
+                        .collect()
+                });
                 let rows = result
                     .into_iter()
                     .map(|(index, row)| {
@@ -454,13 +461,36 @@ impl Runtime {
                 publish(ctx, &job.batch, rows);
             }
         }
+        let resources_pending = match &prefs.font {
+            ColorPreviewFont::Minecraft => {
+                self.bundle.is_none()
+                    && self.resource.as_ref().is_some_and(|job| {
+                        !job.download && self.target_version.as_ref() == Some(&job.version)
+                    })
+            }
+            ColorPreviewFont::Custom(path) => {
+                self.custom_checked.as_ref() != Some(path) && self.custom.is_some()
+            }
+            ColorPreviewFont::Ide => false,
+        };
+        let analysis_pending = enabled
+            .then(|| state.color_preview_target())
+            .flatten()
+            .and_then(|(epoch, id, generation, _)| {
+                state
+                    .color_preview_waits_for_analysis(id)
+                    .then(|| super::super::surface::widget_id(epoch, id, generation))
+            });
         set_config(
             ctx,
             FrameConfig {
                 generation: self.revision,
                 enabled: self.enabled,
                 mode: self.mode,
-                include_plain: self.desired.plain_values && self.mode != PreviewMode::Ide,
+                include_plain: self.desired.plain_values
+                    && (self.mode != PreviewMode::Ide || resources_pending),
+                resources_pending,
+                analysis_pending,
             },
         );
     }
@@ -518,6 +548,22 @@ impl Runtime {
             rows
         }) {
             self.preview = Some(PreviewJob { batch, rx });
+        } else {
+            // Сбой запуска задачи не оставляет первое открытие пустым навсегда.
+            let rows = batch
+                .rows
+                .iter()
+                .map(|&line| {
+                    (
+                        line,
+                        Row {
+                            raw: String::new(),
+                            values: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+            publish(ctx, &batch, rows);
         }
     }
 }
@@ -570,7 +616,11 @@ fn prepare_row(
         });
     }
     PreparedRow {
-        raw: raw.to_owned(),
+        raw: if values.is_empty() {
+            String::new()
+        } else {
+            raw.to_owned()
+        },
         values,
     }
 }
@@ -667,6 +717,7 @@ mod tests {
                 enabled: true,
                 mode: PreviewMode::Ide,
                 include_plain: false,
+                ..Default::default()
             },
         );
         let mut frame = |events: Vec<Event>, seed: bool| {
@@ -899,6 +950,7 @@ mod tests {
                             enabled: true,
                             mode: PreviewMode::Minecraft,
                             include_plain: false,
+                            ..Default::default()
                         },
                     );
                     super::super::begin(&ctx, &active, true);
@@ -981,119 +1033,137 @@ mod tests {
     }
 
     #[test]
-    fn warm_tab_switches_already_format_the_first_rendered_frame() {
+    fn first_document_paint_waits_for_projection_and_warm_tabs_do_not_wait() {
         use crate::ui::{
             Studio,
-            editor::{folding, surface, test_fixture},
+            editor::{surface, test_fixture},
             test_support::HeadlessContextExt,
         };
         use crate::{presentation::EditorDocument, workspace::FileId};
-        use eframe::egui::{RawInput, Rect, pos2, vec2};
+        use eframe::egui::{Event, RawInput, Rect, Shape, pos2, vec2};
+        use std::collections::BTreeSet;
 
+        fn text(shape: &Shape) -> String {
+            match shape {
+                Shape::Text(text) => text.galley.text().to_owned(),
+                Shape::Vec(group) => group.iter().map(text).collect(),
+                _ => String::new(),
+            }
+        }
         let ctx = Context::default();
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        let (_, a) = test_fixture::editor("first: '&aAlpha'", "alpha.yml", true);
+        let (_, a) = test_fixture::editor("first: '&aAlpha'\n# не значение: &a", "alpha.yml", true);
         let (_, mut b) = test_fixture::editor("second: '&bBeta'", "beta.yml", true);
         let (_, mut plain) = test_fixture::editor("plain", "plain.txt", true);
         b.id = FileId::ServerProperties;
         plain.id = FileId::BuildScript;
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let base = FrameConfig {
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        };
         set_config(
             &ctx,
             FrameConfig {
-                generation: 1,
-                enabled: true,
-                mode: PreviewMode::Ide,
-                include_plain: false,
+                resources_pending: true,
+                ..base
             },
         );
 
-        let frame = |active: &EditorDocument, ready: Option<Batch>| {
-            let mut shown = None;
-            ctx.run_headless_ui(
+        let frame = |active: &EditorDocument, ready: Option<(&Batch, bool)>, typing: bool| {
+            let events = if typing {
+                vec![Event::Text("невидимый ввод".into())]
+            } else {
+                Vec::new()
+            };
+            let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
+                    events,
                     ..Default::default()
                 },
                 |ui| {
-                    if let Some(batch) = &ready {
-                        let row = prepare_row(&batch.document, 0, false);
-                        publish(
-                            &ctx,
-                            batch,
-                            vec![(
-                                0,
-                                Row {
-                                    raw: row.raw,
-                                    values: row
-                                        .values
-                                        .into_iter()
-                                        .map(|value| Value {
-                                            range: value.range,
-                                            interior: value.interior,
-                                            styled: value.styled,
-                                            boundaries: value.boundaries,
-                                            bitmap: None,
-                                        })
-                                        .collect(),
-                                },
-                            )],
-                        );
+                    if let Some((batch, partial)) = ready {
+                        let rows = batch
+                            .rows
+                            .iter()
+                            .take(if partial { 1 } else { usize::MAX })
+                            .map(|&line| {
+                                let row = prepare_row(&batch.document, line, false);
+                                (
+                                    line,
+                                    Row {
+                                        raw: row.raw,
+                                        values: row
+                                            .values
+                                            .into_iter()
+                                            .map(|value| Value {
+                                                range: value.range,
+                                                interior: value.interior,
+                                                styled: value.styled,
+                                                boundaries: value.boundaries,
+                                                bitmap: None,
+                                            })
+                                            .collect(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        publish(&ctx, batch, rows);
                     }
-                    let _ = studio.virtual_document(ui, rect, active, true, &mut Vec::new());
-                    shown = Some(
-                        folding::layout(
-                            ui.painter(),
-                            active,
-                            0,
-                            None,
-                            None,
-                            &ISLAND_DARK.editor,
-                            Localization::russian(),
-                        )
-                        .galley
-                        .text()
-                        .to_owned(),
-                    );
+                    let update = studio.virtual_document(ui, rect, active, true, &mut Vec::new());
+                    if typing {
+                        assert!(update.is_none(), "ввод в невидимый редактор");
+                    }
                 },
-            )
-            .drop_without_applying_deltas();
+            );
+            let shown: String = output
+                .shapes
+                .iter()
+                .map(|shape| text(&shape.shape))
+                .collect();
+            output.drop_without_applying_deltas();
             release_unseen(&ctx);
-            (shown.unwrap(), take_request(&ctx))
+            (shown, take_request(&ctx))
         };
 
-        let (cold_a, work_a) = frame(&a, None);
-        assert_eq!(cold_a, "first: '&aAlpha'");
+        // Ожидающий локальный ресурс не вызывает временную IDE-раскладку.
+        assert_eq!(frame(&a, None, true).0, "");
+        assert!(frame(&a, None, true).1.is_none());
+        set_config(&ctx, base);
+        let (cold_a, work_a) = frame(&a, None, true);
+        assert_eq!(cold_a, "");
         let work_a = work_a.unwrap();
-        let (warm_a, pending) = frame(&a, Some(work_a.clone()));
-        assert!(warm_a.contains("Alpha") && !warm_a.contains("&a"));
+        assert_eq!(work_a.rows, BTreeSet::from([0, 1]));
+        assert_eq!(frame(&a, None, true).0, "");
+        let (partial, pending) = frame(&a, Some((&work_a, true)), true);
+        assert_eq!(partial, "");
+        assert_eq!(pending.unwrap().rows, work_a.rows);
+        let (warm_a, pending) = frame(&a, Some((&work_a, false)), false);
+        assert!(warm_a.contains("Alpha") && !warm_a.contains("&aAlpha"));
         assert!(pending.is_none());
 
-        let (cold_b, work_b) = frame(&b, None);
-        assert_eq!(cold_b, "second: '&bBeta'");
-        // Поздний результат A во время показа B не может породить текстуры.
+        let (cold_b, work_b) = frame(&b, None, false);
+        assert_eq!(cold_b, "");
         assert!(!accepts_batch(&ctx, &work_a));
-        let (warm_b, pending) = frame(&b, work_b);
-        assert!(warm_b.contains("Beta") && !warm_b.contains("&b"));
+        let (warm_b, pending) = frame(&b, Some((&work_b.unwrap(), false)), false);
+        assert!(warm_b.contains("Beta") && !warm_b.contains("&bBeta"));
         assert!(pending.is_none());
 
-        // Каждая проверка читает именно первый кадр после смены файла, а не
-        // кадр после очередного результата фоновой подготовки.
-        for (doc, expected) in [(&a, &warm_a), (&b, &warm_b), (&a, &warm_a)] {
-            let (shown, pending) = frame(doc, None);
-            assert_eq!(&shown, expected);
+        // Именно первый кадр после смены файла, а не новый результат worker.
+        for (doc, expected) in [(&a, "Alpha"), (&b, "Beta"), (&a, "Alpha")] {
+            let (shown, pending) = frame(doc, None, false);
+            assert!(shown.contains(expected));
+            assert!(!shown.contains("&aAlpha") && !shown.contains("&bBeta"));
             assert!(pending.is_none());
         }
-        assert_eq!(frame(&plain, None).0, "plain");
-        let (shown, pending) = frame(&a, None);
-        assert_eq!(shown, warm_a);
-        assert!(pending.is_none());
-
-        // Закрытие владельца освобождает его строки даже пока открыт другой файл.
-        assert_eq!(frame(&b, None).0, warm_b);
+        assert!(frame(&plain, None, false).0.contains("plain"));
+        assert!(frame(&a, None, false).0.contains("Alpha"));
+        assert!(frame(&b, None, false).0.contains("Beta"));
         ctx.data_mut(|data| surface::release_widget(data, super::super::owner(&a)));
-        let (shown, pending) = frame(&a, None);
-        assert_eq!(shown, cold_a);
+        let (shown, pending) = frame(&a, None, false);
+        assert_eq!(shown, "");
         assert!(pending.is_some());
     }
 
@@ -1122,6 +1192,7 @@ mod tests {
                     enabled: true,
                     mode: PreviewMode::Ide,
                     include_plain: false,
+                    ..Default::default()
                 },
             );
             super::super::begin(&ctx, &active, true);

@@ -625,6 +625,13 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn waits_for_preview_analysis(&self, id: FileId) -> bool {
+        self.edits
+            .states
+            .get(&id)
+            .is_some_and(|state| state.due.is_some() && state.failure.is_none())
+    }
+
     /// Сначала пишется страховая копия, затем (после паузы) оригинал.
     /// При продолжающемся вводе в очереди остаётся только свежая версия.
     pub fn next_save(&self, now: Instant, flush: bool) -> (Option<SaveJob>, Option<Instant>) {

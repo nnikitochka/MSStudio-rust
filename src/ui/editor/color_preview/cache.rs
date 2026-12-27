@@ -51,6 +51,7 @@ struct Active {
     rows: Rows,
     center: usize,
     seen_frame: u64,
+    first_ready_frame: Option<u64>,
     focused: bool,
 }
 
@@ -151,6 +152,7 @@ impl Cache {
             rows,
             center,
             seen_frame: frame,
+            first_ready_frame: None,
             focused,
         });
         self.trim(None);
@@ -165,9 +167,7 @@ impl Cache {
         };
         // Не держим снимок файла, синтаксический анализ или неподтверждённую
         // геометрию, которые могли относиться к другой ревизии.
-        active
-            .rows
-            .retain(|_, entry| entry.confirmed && !entry.row.values.is_empty());
+        active.rows.retain(|_, entry| entry.confirmed);
         if !active.rows.is_empty() {
             self.recent.retain(|entry| entry.stamp.owner != stamp.owner);
             self.recent.push_back(Recent {
@@ -210,6 +210,18 @@ impl Cache {
                     && Some(active.format) == doc.syntax_format()
                     && active.source.same_identity(&doc.text)
             })
+    }
+
+    pub(super) fn opening(&self, frame: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.first_ready_frame.is_none_or(|ready| ready == frame))
+    }
+
+    pub(super) fn initial_ready(&mut self, frame: u64) {
+        if let Some(active) = &mut self.active {
+            active.first_ready_frame = Some(frame);
+        }
     }
 
     pub(super) fn confirmed(&self, line: usize) -> bool {
@@ -396,6 +408,49 @@ mod tests {
         assert!(cache.row(0, "A").is_none());
         cache.begin(2, &b, SyntaxFormat::Yaml, 4, true);
         assert!(cache.row(0, "B").is_none());
+        assert!(cache.recent.is_empty());
+    }
+
+    #[test]
+    fn raster_and_inactive_cpu_budgets_are_shared_across_tabs() {
+        use super::super::BitmapView;
+        use eframe::egui::{Color32, ColorImage, Context, TextureOptions};
+
+        let (_, a) = test_fixture::editor("first: '&aAlpha'", "a.yml", true);
+        let (_, mut b) = test_fixture::editor("second: '&bBeta'", "b.yml", true);
+        b.id = FileId::ServerProperties;
+        let mut cache = Cache::new(1);
+        let ctx = Context::default();
+        let bitmap_row = || {
+            let mut row = row("{}");
+            // Геометрия имитирует крупный логический растр, не создавая
+            // многомегабайтный массив пикселей в headless-тесте лимита.
+            let bitmap = BitmapView {
+                texture: ctx.load_texture(
+                    "test",
+                    ColorImage::filled([1, 1], Color32::WHITE),
+                    TextureOptions::NEAREST,
+                ),
+                width: 1000,
+                height: 750,
+                fallbacks: Vec::new(),
+                caret_x: Vec::new(),
+            };
+            row.values[0].bitmap = Some(Arc::new(bitmap));
+            row
+        };
+        cache.begin(1, &a, SyntaxFormat::Yaml, 1, true);
+        assert!(cache.publish(&batch(&a, [0]), vec![(0, bitmap_row())]));
+        cache.begin(1, &b, SyntaxFormat::Yaml, 2, true);
+        assert_eq!(cache.recent.len(), 1);
+        assert!(cache.publish(&batch(&b, [0]), vec![(0, bitmap_row())]));
+        assert!(cache.confirmed(0));
+        assert!(cache.recent.is_empty());
+
+        let mut oversize = row("{}");
+        oversize.values[0].styled.text = "x".repeat(MAX_INACTIVE_CPU_BYTES);
+        assert!(cache.publish(&batch(&b, [0]), vec![(0, oversize)]));
+        cache.begin(1, &a, SyntaxFormat::Yaml, 3, true);
         assert!(cache.recent.is_empty());
     }
 }

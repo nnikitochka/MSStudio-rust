@@ -984,7 +984,20 @@ impl Studio {
             .painter()
             .with_clip_rect(gutter.content().intersect(ui.clip_rect()));
         let mut stripe_layer = None;
+        let mut opening = false;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
+            if projection.is_none()
+                && !color_preview::prepare_initial(
+                    content.ctx(),
+                    active,
+                    rows.clone().map(|visual| folding::physical(active, visual)),
+                )
+            {
+                // Viewport уже зарезервировал полный размер файла. Не рисуем
+                // исходник и не регистрируем ввод или hit-цели невидимых строк.
+                opening = true;
+                return;
+            }
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
             {
@@ -1503,6 +1516,11 @@ impl Studio {
             && (active.restore_scroll || active.scroll != Some(offset))
         {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
+        }
+        if opening {
+            surface::release_inactive_in_context(ui.ctx());
+            overlay_hit::Layer::Sticky.remember(ui.ctx(), owner, None);
+            return None;
         }
         let composing = editor_surface
             .as_ref()

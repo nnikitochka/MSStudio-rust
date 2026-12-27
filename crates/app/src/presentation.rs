@@ -415,6 +415,11 @@ impl Presentation {
         ))
     }
 
+    /// У изменений видимого документа ещё ожидается снимок от автосохранения.
+    pub fn color_preview_waits_for_analysis(&self, id: FileId) -> bool {
+        self.workspace.waits_for_preview_analysis(id)
+    }
+
     /// Настройки относятся к выбранной сборке. Предпросмотр же относится
     /// к корню фактически открытого файла, даже если пользователь переключил сборку.
     pub fn color_preview_version(&self, for_settings: bool) -> Option<String> {

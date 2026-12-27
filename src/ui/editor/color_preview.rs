@@ -1,7 +1,11 @@
 //! Встроенная визуальная проекция литералов. Исходный буфер принадлежит
 //! редактору; ограниченный кэш видимых строк заполняется вне рендера.
 use super::{BOLD_BRACE_FONT, typography::Typography};
-use crate::{presentation::EditorDocument, theme::ISLAND_DARK, workspace::PreviewText};
+use crate::{
+    presentation::EditorDocument,
+    theme::ISLAND_DARK,
+    workspace::{PreviewText, SyntaxFormat, TextSource},
+};
 use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
@@ -38,6 +42,8 @@ struct FrameConfig {
     enabled: bool,
     mode: PreviewMode,
     include_plain: bool,
+    resources_pending: bool,
+    analysis_pending: Option<Id>,
 }
 #[derive(Clone)]
 struct Batch {
@@ -95,8 +101,12 @@ fn config(ctx: &Context) -> FrameConfig {
 fn supported(active: &EditorDocument) -> bool {
     active.editable
         && active.nbt_edit.is_none()
-        && active.document.syntax_format().is_some()
-        && !active.document.is_markdown()
+        && active.editor_buffer.is_some()
+        && matches!(active.document.text, TextSource::Buffer(_))
+        && active
+            .document
+            .syntax_format()
+            .is_some_and(|format| !matches!(format, SyntaxFormat::Script(_)))
 }
 
 // Один активный владелец, недавние строки не держат снимки документов.
@@ -139,19 +149,91 @@ pub(super) fn release(data: &mut egui::util::IdTypeMap, owner: Id) {
     }
 }
 
-// Запросы только для реального viewport, не для измерения ширины.
-pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
-    if active.document.analysis().is_none() {
-        return;
+fn candidate(c: FrameConfig, active: &EditorDocument, physical: usize) -> bool {
+    let raw = active.document.line(physical);
+    // Пока выясняем наличие внешнего шрифта, plain_values всё ещё
+    // применим для ресурса, который может оказаться доступен.
+    !raw.is_empty()
+        && raw.len() <= MAX_ROW_BYTES
+        && (c.include_plain || raw.contains(['&', '§', '<', '#', '\\']))
+}
+
+fn request_batch<'a>(
+    data: &'a mut egui::util::IdTypeMap,
+    c: FrameConfig,
+    active: &EditorDocument,
+    owner: Id,
+) -> &'a mut Batch {
+    let id = Id::unique(REQUEST);
+    let fresh = || Batch {
+        generation: c.generation,
+        owner,
+        document: active.document.clone(),
+        rows: BTreeSet::new(),
+    };
+    let batch = data.get_temp_mut_or_insert_with::<Batch>(id, fresh);
+    if batch.generation != c.generation
+        || batch.owner != owner
+        || !batch.document.text.same_identity(&active.document.text)
+        || batch.document.syntax_format() != active.document.syntax_format()
+    {
+        *batch = fresh();
     }
+    batch
+}
+
+// Полностью готовим первый настоящий viewport либо оставляем область
+// редактора пустой. После первого показа набор и прокрутку не блокируем.
+pub(super) fn prepare_initial(
+    ctx: &Context,
+    active: &EditorDocument,
+    physical_rows: impl Iterator<Item = usize> + Clone,
+) -> bool {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
-        return;
+        return true;
     }
-    let raw = active.document.line(physical);
-    if raw.is_empty()
-        || raw.len() > MAX_ROW_BYTES
-        || !c.include_plain && !raw.contains(['&', '§', '<', '#', '\\'])
+    let owner = owner(active);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let Some(cache) = data.get_temp::<SharedCache>(Id::unique(CACHE)) else {
+            return true;
+        };
+        let mut cache = cache.lock().unwrap();
+        if !cache.accepts(c.generation, owner, &active.document) || !cache.opening(frame) {
+            return true;
+        }
+        let rows = physical_rows
+            .filter(|&row| candidate(c, active, row))
+            .take(MAX_ROWS);
+        if rows.clone().next().is_some() {
+            if c.resources_pending
+                || (active.document.analysis().is_none() && c.analysis_pending == Some(owner))
+            {
+                return false;
+            }
+            if active.document.analysis().is_some() && rows.clone().any(|row| !cache.confirmed(row))
+            {
+                // Частично готовый viewport пересчитывается целиком: так
+                // растр и готовые отрицательные ответы помещаются в общий
+                // лимит по итогам одной атомарной публикации.
+                request_batch(data, c, active, owner).rows = rows.collect();
+                return false;
+            }
+        }
+        cache.initial_ready(frame);
+        true
+    })
+}
+
+// Запросы только для реального viewport, не для измерения ширины.
+pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
+    let c = config(ctx);
+    if !c.enabled
+        || c.resources_pending
+        || !supported(active)
+        || active.document.analysis().is_none()
+        || !candidate(c, active, physical)
     {
         return;
     }
@@ -164,25 +246,7 @@ pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
         if !cache.accepts(c.generation, owner, &active.document) || cache.confirmed(physical) {
             return;
         }
-        let id = Id::unique(REQUEST);
-        let batch = d.get_temp_mut_or_insert_with::<Batch>(id, || Batch {
-            generation: c.generation,
-            owner,
-            document: active.document.clone(),
-            rows: BTreeSet::new(),
-        });
-        if batch.generation != c.generation
-            || batch.owner != owner
-            || !batch.document.text.same_identity(&active.document.text)
-            || batch.document.syntax_format() != active.document.syntax_format()
-        {
-            *batch = Batch {
-                generation: c.generation,
-                owner,
-                document: active.document.clone(),
-                rows: BTreeSet::new(),
-            };
-        }
+        let batch = request_batch(d, c, active, owner);
         if batch.rows.len() < MAX_ROWS {
             batch.rows.insert(physical);
         }
