@@ -137,6 +137,31 @@ pub(super) fn key_command(
     }
 }
 
+/// Просмотр без редактируемого буфера оставляет F2 / Shift+F2 у диагностики,
+/// но не забирает клавиши у всплывающей панели.
+pub(in crate::ui::editor) fn preview_diagnostics(
+    ui: &eframe::egui::Ui,
+    file: crate::workspace::FileId,
+    actions: &mut Vec<crate::presentation::Action>,
+) {
+    if !eframe::egui::Popup::is_any_open(ui.ctx()) {
+        ui.input_mut(|input| {
+            if input.focused {
+                input.events.retain(|event| {
+                    if let Some(direction) = diagnostic_shortcut(event) {
+                        actions.push(crate::presentation::Action::NavigateDiagnostic(
+                            file, direction,
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub(in crate::ui) fn diagnostic_shortcut(event: &Event) -> Option<DiagnosticDirection> {
     let Event::Key {
         key,
