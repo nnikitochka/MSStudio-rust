@@ -173,6 +173,7 @@ pub enum SessionPanel {
     Plugins,
     Problems,
     Server,
+    Configuration,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
@@ -189,6 +190,8 @@ pub struct PanelState {
     pub details_size: u16,
     #[serde(default)]
     pub logs: SidePanelState,
+    #[serde(default)]
+    pub configuration: SidePanelState,
     #[serde(default)]
     pub plugins: SidePanelState,
     #[serde(default)]
@@ -249,6 +252,7 @@ impl Default for PanelState {
             terminal_size: 3300,
             details_size: DEFAULT_SIDE_WIDTH,
             logs: SidePanelState::default(),
+            configuration: SidePanelState::default(),
             plugins: SidePanelState::default(),
             problems: BottomPanelState::default(),
             server: BottomPanelState::default(),
@@ -519,6 +523,30 @@ impl PanelState {
         self.maximized = self
             .maximized
             .filter(|&p| !is_bottom(p) || bottom == Some(p));
+        // Правый остров тоже имеет только одного владельца. Старые
+        // профили без configuration читаются с её выключенным состоянием.
+        let choose_right = |logs, configuration, preferred: Option<SessionPanel>| {
+            let visible = |p| match p {
+                SessionPanel::Logs => logs,
+                SessionPanel::Configuration => configuration,
+                _ => false,
+            };
+            preferred.filter(|&p| visible(p)).or_else(|| {
+                [SessionPanel::Configuration, SessionPanel::Logs]
+                    .into_iter()
+                    .find(|&p| visible(p))
+            })
+        };
+        let is_right = |p| matches!(p, SessionPanel::Logs | SessionPanel::Configuration);
+        let right = choose_right(
+            self.logs.visible,
+            self.configuration.visible,
+            self.focus.filter(|&p| is_right(p)).or(self.maximized),
+        );
+        self.logs.visible = right == Some(SessionPanel::Logs);
+        self.configuration.visible = right == Some(SessionPanel::Configuration);
+        self.focus = self.focus.filter(|&p| !is_right(p) || right == Some(p));
+        self.maximized = self.maximized.filter(|&p| !is_right(p) || right == Some(p));
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
             visible[2] = false;
             let bottom = choose_bottom(
@@ -530,8 +558,16 @@ impl PanelState {
             visible[1] = bottom == Some(SessionPanel::Terminal);
             self.problems.restore_visible = bottom == Some(SessionPanel::Problems);
             self.server.restore_visible = bottom == Some(SessionPanel::Server);
+            let right = choose_right(
+                self.logs.restore_visible,
+                self.configuration.restore_visible,
+                maximized,
+            );
+            self.logs.restore_visible = right == Some(SessionPanel::Logs);
+            self.configuration.restore_visible = right == Some(SessionPanel::Configuration);
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
+                || self.configuration.restore_visible
                 || self.plugins.restore_visible
                 || self.problems.restore_visible
                 || self.server.restore_visible)
@@ -540,11 +576,13 @@ impl PanelState {
                     maximized.filter(|&panel| {
                         panel != SessionPanel::Details
                             && (!is_bottom(panel) || bottom == Some(panel))
+                            && (!is_right(panel) || right == Some(panel))
                     }),
                 ))
         });
         if self.restore.is_none() {
             self.logs.restore_visible = false;
+            self.configuration.restore_visible = false;
             self.plugins.restore_visible = false;
             self.problems.restore_visible = false;
             self.server.restore_visible = false;
@@ -576,6 +614,7 @@ impl PanelState {
         self.project_size <= side_limit
             && self.details_size <= side_limit
             && self.logs.width <= MAX_SIDE_WIDTH
+            && self.configuration.width <= MAX_SIDE_WIDTH
             && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
             && self.problems.ratio <= 10_000

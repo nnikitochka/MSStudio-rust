@@ -101,6 +101,7 @@ fn example(project: &Project) -> SessionState {
             terminal_size: 5300,
             details_size: 190,
             logs: Default::default(),
+            configuration: Default::default(),
             plugins: Default::default(),
             problems: Default::default(),
             server: Default::default(),
@@ -476,6 +477,38 @@ fn logs_panel_is_independent_of_retired_details_and_roundtrips() {
     legacy["panels"].as_object_mut().unwrap().remove("logs");
     let reopened: SessionState = serde_json::from_value(legacy).unwrap();
     assert!(!reopened.panels.logs.visible);
+}
+
+#[test]
+fn configuration_session_is_optional_and_normalizes_right_panel_conflicts() {
+    let mut json = serde_json::to_value(PanelState::default()).unwrap();
+    json.as_object_mut().unwrap().remove("configuration");
+    let mut state: PanelState = serde_json::from_value(json).unwrap();
+    assert_eq!(state.configuration, SidePanelState::default());
+    state.logs = SidePanelState {
+        visible: true,
+        width: 321,
+        restore_visible: true,
+    };
+    state.configuration = SidePanelState {
+        visible: true,
+        width: 432,
+        restore_visible: true,
+    };
+    state.focus = Some(SessionPanel::Configuration);
+    state.maximized = Some(SessionPanel::Logs);
+    state.restore = Some(([false, false, false], Some(SessionPanel::Logs)));
+    assert!(state.retire_file_details());
+    assert!(state.configuration.visible && !state.logs.visible);
+    assert!(state.logs.restore_visible && !state.configuration.restore_visible);
+    assert_eq!(state.focus, Some(SessionPanel::Configuration));
+    assert_eq!(state.maximized, None);
+    assert_eq!(state.configuration.width, 432);
+    assert_eq!(state.logs.width, 321);
+    let loaded: PanelState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(state, loaded);
+    state.configuration.width = MAX_SIDE_WIDTH + 1;
+    assert!(!state.valid_sizes());
 }
 
 #[test]

@@ -17,6 +17,7 @@ pub(super) struct WorkbenchLayout {
     pub left_rail: Rect,
     pub right_rail: Rect,
     pub project: Option<Rect>,
+    pub configuration: Option<Rect>,
     pub logs: Option<Rect>,
     pub notifications: Option<Rect>,
     pub editor: Rect,
@@ -81,7 +82,7 @@ impl PanelDivider {
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
-            PanelId::Logs | PanelId::Notifications => -delta.x,
+            PanelId::Configuration | PanelId::Logs | PanelId::Notifications => -delta.x,
             PanelId::Terminal | PanelId::Problems | PanelId::Server => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -237,12 +238,15 @@ impl WorkbenchLayout {
             PanelId::Project
         };
         let has_left = model.project.is_some() || model.plugins.is_some();
-        let right_panel = if model.notifications.is_some() {
+        let right_panel = if model.configuration.is_some() {
+            PanelId::Configuration
+        } else if model.notifications.is_some() {
             PanelId::Notifications
         } else {
             PanelId::Logs
         };
-        let has_right = model.logs.is_some() || model.notifications.is_some();
+        let has_right =
+            model.configuration.is_some() || model.logs.is_some() || model.notifications.is_some();
         let side_count = u8::from(has_left) + u8::from(has_right);
         let side_gap = if side_count == 0 {
             0.
@@ -273,10 +277,10 @@ impl WorkbenchLayout {
             0.
         };
         let preferred_right = if has_right {
-            f32::from(if right_panel == PanelId::Notifications {
-                model.sizes.notifications_width
-            } else {
-                model.sizes.logs_width
+            f32::from(match right_panel {
+                PanelId::Configuration => model.sizes.configuration_width,
+                PanelId::Notifications => model.sizes.notifications_width,
+                _ => model.sizes.logs_width,
             })
             .clamp(side_min, available.max(side_min))
         } else {
@@ -354,6 +358,7 @@ impl WorkbenchLayout {
             left_rail,
             right_rail,
             project,
+            configuration: right_rect.filter(|_| right_panel == PanelId::Configuration),
             logs: right_rect.filter(|_| right_panel == PanelId::Logs),
             notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
@@ -382,9 +387,10 @@ impl WorkbenchLayout {
             self.project.map(|rect| between(rect, true)),
             Some(between(
                 self.editor,
-                self.logs.is_some() || self.notifications.is_some(),
+                self.configuration.is_some() || self.logs.is_some() || self.notifications.is_some(),
             )),
-            self.logs
+            self.configuration
+                .or(self.logs)
                 .or(self.notifications)
                 .map(|rect| between(rect, false)),
             bottom,
@@ -502,9 +508,13 @@ mod tests {
     }
 
     #[test]
-    fn maximized_notifications_use_same_editor_minimum_as_logs() {
+    fn maximized_right_panels_use_same_editor_minimum() {
         let mut state = Presentation::default();
-        for panel in [PanelId::Logs, PanelId::Notifications] {
+        for panel in [
+            PanelId::Configuration,
+            PanelId::Logs,
+            PanelId::Notifications,
+        ] {
             state.dispatch(Action::ActivatePanel(panel));
             state.dispatch(Action::TogglePanelMaximized(panel));
             let model = state.model();
@@ -804,6 +814,36 @@ mod tests {
 mod logs_layout_tests {
     use super::*;
     use crate::presentation::Presentation;
+    #[test]
+    fn configuration_divider_and_compression_preserve_its_independent_width() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Project, 310));
+        state.dispatch(Action::ResizePanel(PanelId::Logs, 280));
+        state.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        state.dispatch(Action::ResizePanel(PanelId::Configuration, 410));
+        let model = state.model();
+        let full =
+            WorkbenchLayout::new(Rect::from_min_size(pos2(0., 0.), vec2(1280., 760.)), &model);
+        let configuration = full.configuration.unwrap();
+        assert_eq!(configuration.width(), 410.);
+        assert!(full.logs.is_none() && full.notifications.is_none());
+        let divider = full
+            .dividers
+            .iter()
+            .find(|d| d.panel == PanelId::Configuration)
+            .unwrap();
+        assert_eq!(
+            divider.action(410., vec2(-20., 0.)),
+            Some(Action::ResizePanel(PanelId::Configuration, 430))
+        );
+        let narrow =
+            WorkbenchLayout::new(Rect::from_min_size(pos2(0., 0.), vec2(640., 480.)), &model);
+        assert!(narrow.configuration.unwrap().width() < 410.);
+        assert!(narrow.editor.right() <= narrow.configuration.unwrap().left());
+        assert_eq!(state.model().sizes.configuration_width, 410);
+        assert_eq!(state.model().sizes.logs_width, 280);
+    }
+
     #[test]
     fn simultaneous_right_and_left_panels_keep_preferred_sizes_on_compression() {
         let mut state = Presentation::default();

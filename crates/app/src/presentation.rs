@@ -7,6 +7,8 @@ pub use completion::{
     CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
     CompletionTarget,
 };
+mod configuration;
+pub use configuration::ConfigurationModel;
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;
@@ -93,10 +95,11 @@ pub enum PanelId {
     Notifications,
     Problems,
     Server,
+    Configuration,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
@@ -104,6 +107,7 @@ impl PanelId {
         Self::Notifications,
         Self::Problems,
         Self::Server,
+        Self::Configuration,
     ];
 
     pub const fn is_bottom(self) -> bool {
@@ -119,6 +123,7 @@ impl PanelId {
             Self::Notifications => 4,
             Self::Problems => 5,
             Self::Server => 6,
+            Self::Configuration => 7,
         }
     }
 }
@@ -136,6 +141,7 @@ pub struct PanelSizes {
     pub logs_width: u16,
     pub plugins_width: u16,
     pub notifications_width: u16,
+    pub configuration_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
@@ -149,6 +155,7 @@ impl Default for PanelSizes {
             logs_width: DEFAULT_SIDE_WIDTH,
             plugins_width: DEFAULT_SIDE_WIDTH,
             notifications_width: DEFAULT_SIDE_WIDTH,
+            configuration_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
             problems_ratio: 3300,
             server_ratio: 3300,
@@ -163,6 +170,7 @@ impl PanelSizes {
             PanelId::Logs => (&mut self.logs_width, MAX_SIDE_WIDTH),
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
+            PanelId::Configuration => (&mut self.configuration_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
             PanelId::Server => (&mut self.server_ratio, 10_000),
@@ -493,7 +501,7 @@ impl Presentation {
             notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
-            visible: [true, true, false, false, false, false, false],
+            visible: [true, true, false, false, false, false, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
@@ -807,8 +815,17 @@ third: value
         match panel {
             PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
-            PanelId::Logs => changed |= self.hide_panel(PanelId::Notifications),
-            PanelId::Notifications => changed |= self.hide_panel(PanelId::Logs),
+            PanelId::Logs | PanelId::Notifications | PanelId::Configuration => {
+                for other in [
+                    PanelId::Configuration,
+                    PanelId::Logs,
+                    PanelId::Notifications,
+                ] {
+                    if panel != other {
+                        changed |= self.hide_panel(other);
+                    }
+                }
+            }
             PanelId::Terminal | PanelId::Problems | PanelId::Server => {
                 for other in [PanelId::Terminal, PanelId::Problems, PanelId::Server] {
                     if panel != other {

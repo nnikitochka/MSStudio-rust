@@ -26,6 +26,7 @@ pub enum Icon {
     Plus,
     Folder,
     LogFolder,
+    Configuration,
     File,
     Image,
     Package,
@@ -143,6 +144,7 @@ pub struct ToolbarModel {
 }
 
 pub struct RailsModel {
+    pub configuration: Control,
     pub logs: Control,
     pub notifications: Control,
     pub notification_unread: Option<NotificationSeverity>,
@@ -662,6 +664,7 @@ pub struct WorkbenchModel {
     pub menu: Option<MenuModel>,
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
+    pub configuration: Option<super::ConfigurationModel>,
     pub logs: Option<super::LogsModel>,
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
@@ -836,6 +839,12 @@ impl WorkbenchModel {
                 ],
             },
             rails: RailsModel {
+                configuration: Control::panel(
+                    Key::ConfigurationTitle,
+                    Icon::Configuration,
+                    PanelId::Configuration,
+                    state,
+                ),
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
                 notifications: Control::panel(
                     Key::NotificationsTitle,
@@ -864,6 +873,9 @@ impl WorkbenchModel {
             plugins: state
                 .panel_visible(PanelId::Plugins)
                 .then(|| state.plugins_model()),
+            configuration: state
+                .panel_visible(PanelId::Configuration)
+                .then(|| state.configuration_model()),
             logs: state.panel_visible(PanelId::Logs).then(|| {
                 state
                     .logs
@@ -1263,6 +1275,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Notifications, Key::NotificationsTitle),
             (PanelId::Problems, Key::ProblemsTitle),
             (PanelId::Server, Key::ServerTitle),
+            (PanelId::Configuration, Key::ConfigurationTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))
