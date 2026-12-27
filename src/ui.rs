@@ -1217,6 +1217,7 @@ impl Studio {
             self.apply_actions(ui.ctx(), actions);
             return;
         }
+        let popup_was_open = eframe::egui::Popup::is_any_open(ui.ctx());
         let mut inputs = WorkbenchInputs::default();
         let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut inputs);
         let has_other_tabs = model.editor.tabs.len() > 1;
@@ -1302,10 +1303,11 @@ impl Studio {
             !matches!(a, Action::FocusPanel(panel) if Some(*panel) == self.presentation.console_panel())
                 && !passive_action(a)
         });
-        self.terminal.keyboard(
+        self.terminal.keyboard_after_draw(
             ui.ctx(),
             terminal_owner && !main_menu_open,
             terminal_ambiguity || self.terminal.changes_owner(),
+            popup_was_open,
         );
         // A tab click can coexist with the pointer batch, but not a competing
         // panel/window action. Keep the owner switch and the following input
