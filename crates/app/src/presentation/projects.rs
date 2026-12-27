@@ -1513,7 +1513,7 @@ impl Presentation {
                         && file == id
                         && self.workspace.has_preview(id)
                     {
-                        self.jump_to_caret(file, line, column);
+                        self.jump_to_disk_match(file, line, column);
                     }
                 } else {
                     self.workspace

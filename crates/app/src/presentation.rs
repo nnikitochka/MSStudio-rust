@@ -787,11 +787,25 @@ third: value
         if self.workspace.has_preview(file) {
             self.workspace.open(file);
             self.set_focus(FocusTarget::Editor);
-            self.jump_to_caret(file, line, column);
+            self.jump_to_disk_match(file, line, column);
             Effect::Changed
         } else {
             Effect::None
         }
+    }
+
+    /// Полнотекстовый поиск возвращает колонки исходного дискового текста.
+    /// При загрузке обычного UTF-8 буфера BOM удаляется, в mixed/raw — остаётся.
+    /// Координаты диагностики и sticky lines уже принадлежат редактору.
+    fn jump_to_disk_match(&mut self, file: FileId, line: usize, column: usize) {
+        use crate::workspace::TextEncoding;
+        let removed_bom = line == 1
+            && matches!(
+                self.workspace.edit_encoding(file),
+                Some(TextEncoding::Lf { bom: true } | TextEncoding::Crlf { bom: true })
+            );
+        let column = column.saturating_sub(usize::from(removed_bom)).max(1);
+        self.jump_to_caret(file, line, column);
     }
 
     fn jump_to_caret(&mut self, file: FileId, line: usize, column: usize) {
