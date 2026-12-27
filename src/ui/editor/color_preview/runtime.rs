@@ -858,6 +858,120 @@ mod tests {
     }
 
     #[test]
+    fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use crate::ui::{
+            Studio,
+            editor::{folding, test_fixture, typography::Typography, viewport::VisualLine},
+        };
+        use eframe::egui::{ColorImage, RawInput};
+        use msstudio::appearance::AppearanceScale;
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        ctx.run_headless_ui(RawInput::default(), |ui| {
+            for scale in [
+                AppearanceScale::Percent100,
+                AppearanceScale::Percent125,
+                AppearanceScale::Percent150,
+            ] {
+                Typography::apply(&ctx, scale);
+                for (path, source) in [
+                    ("x.yml", "name: '&aHello' # suffix"),
+                    ("x.toml", "name = '&aHello' # suffix"),
+                    ("x.conf", r#"name = "&aHello" # suffix"#),
+                    ("x.json", r#"{"name":"&aHello","tail":42}"#),
+                    ("x.properties", "name=&aHello"),
+                ] {
+                    let (_, active) = test_fixture::editor(source, path, true);
+                    set_config(
+                        &ctx,
+                        FrameConfig {
+                            generation: 1,
+                            enabled: true,
+                            mode: PreviewMode::Minecraft,
+                            include_plain: false,
+                        },
+                    );
+                    super::super::begin(&ctx, &active, true);
+                    super::super::request(&ctx, &active, 0);
+                    let batch = take_request(&ctx).unwrap();
+                    let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
+                    let interior_end = prepared.interior.end;
+                    let count = prepared.boundaries.len();
+                    let bitmap = Arc::new(BitmapView {
+                        texture: ctx.load_texture(
+                            "baseline-test",
+                            ColorImage::from_rgba_unmultiplied([80, 26], &vec![255; 80 * 26 * 4]),
+                            TextureOptions::NEAREST,
+                        ),
+                        width: 80,
+                        height: 26,
+                        fallbacks: Vec::new(),
+                        caret_x: (0..count).map(|i| i as f32 * 8.).collect(),
+                    });
+                    publish(
+                        &ctx,
+                        &batch,
+                        vec![(
+                            0,
+                            Row {
+                                raw: source.to_owned(),
+                                values: vec![Value {
+                                    range: prepared.range,
+                                    interior: prepared.interior,
+                                    styled: prepared.styled,
+                                    boundaries: prepared.boundaries,
+                                    bitmap: Some(bitmap),
+                                }],
+                            },
+                        )],
+                    );
+                    let raw = VisualLine::layout(
+                        ui.painter(),
+                        &active.document,
+                        0,
+                        None,
+                        &ISLAND_DARK.editor,
+                        false,
+                    );
+                    let styled = folding::layout(
+                        ui.painter(),
+                        &active,
+                        0,
+                        None,
+                        None,
+                        &ISLAND_DARK.editor,
+                        Localization::russian(),
+                    );
+                    assert!(styled.is_mapped(), "{path}");
+                    assert_eq!(styled.height(), raw.height(), "{path}");
+                    let baseline = |line: &VisualLine, first: bool| {
+                        let row = &line.galley.rows[0];
+                        let glyph = if first {
+                            row.glyphs.first().unwrap()
+                        } else {
+                            row.glyphs.last().unwrap()
+                        };
+                        row.pos.y + glyph.pos.y - line.galley.size().y * 0.5
+                    };
+                    assert!(
+                        (baseline(&raw, true) - baseline(&styled, true)).abs() <= 0.5,
+                        "{path}: префикс смещён"
+                    );
+                    if interior_end < source.len() {
+                        assert!(
+                            (baseline(&raw, false) - baseline(&styled, false)).abs() <= 0.5,
+                            "{path}: суффикс смещён"
+                        );
+                    }
+                    super::super::clear(&ctx);
+                }
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         use crate::ui::test_support::HeadlessContextExt;
         use crate::{

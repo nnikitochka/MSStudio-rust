@@ -562,6 +562,12 @@ fn inline_row(
             PartKind::Source { markdown: None },
         );
     }
+    // Растровая вставка резервирует полную высоту строки. Обычные
+    // глифы и текстовые вставки центрируются внутри той же рамки,
+    // иначе стандартный Align::BOTTOM сдвигает ключи и кавычки вниз.
+    for section in &mut job.sections {
+        section.format.valign = eframe::egui::Align::Center;
+    }
     Some(VisualLine::folded(painter.layout_job(job), map))
 }
 
