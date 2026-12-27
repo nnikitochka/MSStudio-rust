@@ -21,7 +21,14 @@ MS Studio modified these files:
   original fixed four-word unsafe swap), uniform blank spare rows.
 - `src/term/cell.rs`: bounded cheap dictionary candidate key; exact equality
   remains authoritative. Extended cell attributes remain in dense rows.
-- `src/term/mod.rs`: opt-in configuration; precise mutable range API.
+- `src/term/mod.rs`: opt-in configuration; precise mutable range API. The common VT
+  selection writer now lives in `src/term/selection_text.rs`. Its budgeted
+  entry point counts the final UTF-8 bytes (including tabs, wide glyphs,
+  combining marks and VT wrapping), stops before allocating the rest of an
+  oversized selection, and leaves the original unbounded methods available.
+  The public upstream serializer returned only an already-built String.
+  A selected placeholder before a soft-wrapped wide glyph resolves to the
+  next row, not the previous row.
 - `tests/ref.rs`: optional compact mode for upstream recorded terminal
   reference tests. `src/selection.rs` has rustfmt-only changes.
 
