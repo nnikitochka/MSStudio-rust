@@ -133,6 +133,7 @@ impl Workspace {
     /// индексированным, даже если последующий scan завершился ошибкой или
     /// имя занял новый файл. Его старый FileId/кеш не переезжают в новый inode.
     pub(crate) fn remove_deleted_sources(&mut self, sources: &[ProjectFileId]) {
+        self.invalidate_tree_selections(|source| sources.contains(source));
         let ids: HashSet<_> = self
             .files
             .iter()
@@ -187,6 +188,7 @@ impl Workspace {
         destination: &ProjectFileId,
         aliases: &crate::domain::projects::MovedFile,
         trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
+        panel: TreePanel,
     ) -> bool {
         let old_order = self.open_files.clone();
         let old_active = self.active_file;
@@ -253,7 +255,7 @@ impl Workspace {
                 }
             }
             if indexed.is_some() {
-                self.reveal_file(new_id);
+                self.reveal_tree_file(destination, new_id, panel);
             }
         }
         indexed.is_some() && (old_source_tabs.is_empty() || new_id.is_some())
@@ -267,6 +269,7 @@ impl Workspace {
         destination: &ProjectFileId,
         aliases: &[crate::domain::projects::PrefixChange],
         trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
+        panel: TreePanel,
     ) -> bool {
         let under = |file: &ProjectFileId, prefix: &ProjectFileId| {
             file.root_id() == prefix.root_id()
@@ -278,6 +281,7 @@ impl Workspace {
                     || under(file, &alias.destination)
             })
         };
+        self.invalidate_tree_selections(affected);
         let old_order = self.open_files.clone();
         let old_active = self.active_file;
         let mut retarget = Vec::new();
@@ -369,14 +373,32 @@ impl Workspace {
         {
             self.set_active(Some(id));
         }
-        complete && self.reveal_named_entry(destination)
+        complete && self.reveal_named_entry(destination, panel)
     }
 
-    fn reveal_named_entry(&mut self, destination: &ProjectFileId) -> bool {
+    pub(crate) fn reveal_tree_file(
+        &mut self,
+        destination: &ProjectFileId,
+        file: FileId,
+        panel: TreePanel,
+    ) {
+        match panel {
+            TreePanel::Files => {
+                self.reveal_file(file);
+            }
+            TreePanel::Plugins => self.reveal_plugin_entry(destination, TreeId::File(file)),
+        }
+    }
+
+    pub(crate) fn reveal_named_entry(
+        &mut self,
+        destination: &ProjectFileId,
+        panel: TreePanel,
+    ) -> bool {
         if let Some(file) = self.file_order.iter().copied().find(|id| {
             self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(destination)
         }) {
-            self.reveal_file(file);
+            self.reveal_tree_file(destination, file, panel);
             return true;
         }
         let Some(folder) = self
@@ -386,7 +408,13 @@ impl Workspace {
         else {
             return false;
         };
-        self.select_root(destination.root_id());
+        if panel == TreePanel::Plugins {
+            self.reveal_plugin_entry(destination, TreeId::Folder(folder));
+            return true;
+        }
+        if self.select_root(destination.root_id()) {
+            self.restore_tree_scroll = Some(TreeScrollRestore::RootSwitch);
+        }
         for (&id, source) in &self.folders {
             if source.root_id() == destination.root_id()
                 && id != folder
@@ -525,10 +553,12 @@ impl Workspace {
         self.pending_expanded
             .retain(|source| source.root_id() != root);
         self.tree_scroll_by_root.remove(&root);
+        self.clear_tree_root_state(root);
         if self.active_root == Some(root) {
             self.active_root = None;
             self.selected_node = None;
             self.restore_tree_scroll = None;
+            self.restore_plugin_scroll = false;
             if let Some(neighbor) = self
                 .server_trees
                 .get(index.min(self.server_trees.len().saturating_sub(1)))
@@ -692,6 +722,10 @@ impl Workspace {
             self.pending_expanded
                 .retain(|path| path.root_id() != root_id);
         }
+        if health.indexed() {
+            self.revalidate_tree_root_state(root_id);
+            self.restore_files_selection(root_id);
+        }
         true
     }
 
@@ -737,6 +771,9 @@ impl Workspace {
         };
         let health_changed = self.server_trees[index].health != health;
         self.server_trees[index].health = health;
+        if !same {
+            self.revalidate_tree_root_state(root);
+        }
         if partial && !was_partial {
             self.partial_roots += 1;
         } else if !partial && was_partial {

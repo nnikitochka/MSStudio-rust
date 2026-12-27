@@ -71,7 +71,7 @@ use std::path::PathBuf;
 use crate::localization::Localization;
 use search::SearchSession;
 
-use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, Workspace};
+use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, TreePanel, Workspace};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PanelId {
@@ -279,11 +279,14 @@ pub enum Action {
     ActivatePluginNode(plugins::PluginTarget),
     TogglePluginFolder(plugins::PluginTarget),
     MovePluginSelection(TreeMovement),
+    ClearTreeSelection(TreePanel, ServerRootId, u64),
+    SetPluginsScroll(ServerRootId, u32, u32),
     ActivateSelectedPluginNode,
     ActivateTreeNode(TreeId),
     ActivateSelectedTreeNode,
     MoveTreeSelection(TreeMovement),
     ToggleFolder(FolderId),
+    ExpandTreeDropFolder(TreeMoveIntent),
     ResolveImport(ImportResolution),
     PrepareMove(TreeMoveIntent),
     ResolveMove(MoveDecision),
@@ -319,7 +322,6 @@ pub enum Action {
     DismissUndoUncertain,
     CopyTreeFile(FileId),
     PasteTreeFile(Option<TreeId>),
-    SelectTreeRoot,
     OpenFileExternally(FileId, ExternalOpenTarget),
     CloseFile(FileId),
     CloseFocusedContent,
@@ -364,7 +366,6 @@ pub struct Presentation {
     restore_panels: Option<([bool; PanelId::ALL.len()], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
-    plugin_selection: Option<plugins::PluginTarget>,
     build_live: build_live::BuildLive,
     sizes: PanelSizes,
     server_console_ratio: crate::domain::session::ServerConsoleRatio,
@@ -382,6 +383,7 @@ pub struct Presentation {
 }
 
 struct PendingImport {
+    panel: TreePanel,
     binding: crate::domain::projects::RootBinding,
     project: crate::domain::projects::ProjectId,
     root: ServerRootId,
@@ -436,7 +438,6 @@ impl Presentation {
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
-            plugin_selection: None,
             build_live: build_live::BuildLive::default(),
             sizes: PanelSizes::default(),
             server_console_ratio: crate::domain::session::ServerConsoleRatio::default(),
@@ -698,6 +699,20 @@ third: value
         if self.workspace.active_file() == Some(file) {
             self.workspace.set_caret(file, line, column);
             self.reveal_caret = Some(file);
+        }
+    }
+
+    pub fn tree_panel_visible(&self, panel: TreePanel) -> bool {
+        self.panel_visible(match panel {
+            TreePanel::Files => PanelId::Project,
+            TreePanel::Plugins => PanelId::Plugins,
+        })
+    }
+
+    fn tree_operation_panel(&self) -> TreePanel {
+        match self.focus {
+            FocusTarget::Panel(PanelId::Plugins) => TreePanel::Plugins,
+            _ => TreePanel::Files,
         }
     }
 
@@ -1173,6 +1188,7 @@ third: value
                 self.jump_diagnostic_at(file, generation, revision, byte)
             }
             Action::SetTreeScroll(root, x, y) => self.workspace.set_tree_scroll(root, x, y),
+            Action::SetPluginsScroll(root, x, y) => self.workspace.set_plugins_scroll(root, x, y),
             Action::SelectRoot(root) => return self.select_server_root(root),
             Action::AddServerRoot => return self.open_add_root(),
             Action::ChangeRootPath(root) => return self.open_root_dialog(root, false),
@@ -1207,9 +1223,20 @@ third: value
                     self.set_focus(FocusTarget::Editor)
                 }
             }
-            Action::SelectTreeRoot => {
-                let changed = self.workspace.clear_tree_selection();
-                self.focus_panel(PanelId::Project) || changed
+            Action::ClearTreeSelection(panel, root, epoch) => {
+                if self.workspace.active_root() != Some(root)
+                    || self.workspace.epoch() != epoch
+                    || !self.tree_panel_visible(panel)
+                {
+                    return Effect::None;
+                }
+                let (changed, panel) = match panel {
+                    TreePanel::Files => (self.workspace.clear_tree_selection(), PanelId::Project),
+                    TreePanel::Plugins => {
+                        (self.workspace.clear_plugins_selection(), PanelId::Plugins)
+                    }
+                };
+                self.focus_panel(panel) || changed
             }
             Action::SelectTreeNode(node) => {
                 let changed = self.workspace.select_node(node);
@@ -1221,7 +1248,7 @@ third: value
             Action::MovePluginSelection(movement) => self.move_plugin_selection(movement),
             Action::ActivateSelectedPluginNode => {
                 return self
-                    .plugin_selection
+                    .selected_plugin_target()
                     .map_or(Effect::None, |target| self.activate_plugin_node(target));
             }
             Action::ActivateTreeNode(node) => return self.activate_tree_node(node),
@@ -1236,6 +1263,13 @@ third: value
                 self.focus_panel(PanelId::Project);
                 self.workspace.toggle_folder(folder);
                 true
+            }
+            Action::ExpandTreeDropFolder(intent) => {
+                self.tree_panel_visible(intent.seed.panel)
+                    && self.tree_move_target_valid(intent)
+                    && intent
+                        .folder
+                        .is_some_and(|folder| self.workspace.expand_folder(folder))
             }
             Action::ResolveImport(resolution) => return self.resolve_import(resolution),
             Action::PrepareMove(intent) => return self.request_move(intent),

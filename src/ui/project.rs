@@ -7,9 +7,9 @@ use eframe::egui::{
 
 use crate::{
     localization::Key,
-    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem, project_root_menu},
+    presentation::{Action, FileKind, ProjectModel, ProjectRow, TreeItem},
     theme::{Palette, metrics},
-    workspace::{TreeId, TreeScrollRestore},
+    workspace::{TreeId, TreePanel, TreeScrollRestore},
 };
 
 use super::{
@@ -22,6 +22,7 @@ use super::{
 pub(super) mod clipboard;
 pub(super) mod drag;
 mod glyphs;
+pub(super) mod interaction;
 pub(super) mod menu;
 mod plugins;
 pub(super) use plugins::release_width as release_plugins_width;
@@ -427,11 +428,13 @@ impl Studio {
         }
         let content_width =
             TreeWidth::measure(ui, panel.epoch, &panel.rows, color(self.palette.primary));
-        let mut drop_view = panel.root.filter(|_| enabled).map(|root| {
-            super::file_drop::DropView::new(panel.epoch, root, panel.root_revision, body)
-        });
-        let wants_drag_rows = enabled && panel.root.is_some() && drag::wants_rows(ui.ctx());
-        let mut drag_rows = Vec::new();
+        let mut interaction = interaction::TreeInteraction::new(
+            TreePanel::Files,
+            panel.root,
+            panel.root_revision,
+            panel.epoch,
+            Some(None),
+        );
         let output = scroll.show_island_viewport(&mut child, |ui, viewport| {
             let origin = ui.max_rect().top();
             // Округление viewport до физпикселей не должно добавлять ложное
@@ -479,133 +482,19 @@ impl Studio {
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
                     let (_, row_bounds, owns_press) =
-                        self.tree_row(ui, body, row, panel.active, (None, true), actions);
-                    if wants_drag_rows {
-                        let bounds = row_bounds.intersect(ui.clip_rect()).intersect(body);
-                        if bounds.is_positive() {
-                            drag_rows.push(drag::HitRow {
-                                row,
-                                rect: bounds,
-                                owns_press,
-                            });
-                        }
-                    }
-                    if let Some(view) = &mut drop_view {
-                        let folder = match row.id {
-                            TreeId::Folder(folder) => Some(folder),
-                            TreeId::File(_) => row.parent,
-                        };
-                        view.row(row_bounds, folder);
-                    }
+                        self.tree_row(ui, body, row, panel.active, None, actions);
+                    interaction.row(row, row_bounds.intersect(ui.clip_rect()), owns_press);
                 }
             });
         });
-        let mut viewport = output.inner_rect.intersect(body).intersect(ui.clip_rect());
-        // Floating bars рисуются поверх content_rect. Их полоса не является
-        // ни строкой файла, ни свободным местом для переноса в корень.
-        let scrollbar_strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET + 1.;
-        if output.content_size.y > output.inner_rect.height() + 0.5 {
-            viewport.max.x = (viewport.max.x - scrollbar_strip).max(viewport.min.x);
-        }
-        if output.content_size.x > output.inner_rect.width() + 0.5 {
-            viewport.max.y = (viewport.max.y - scrollbar_strip).max(viewport.min.y);
-        }
-        let mut move_actions = Vec::new();
-        let visual = drag::frame(
-            ui.ctx(),
-            &self.presentation,
-            viewport,
-            &drag_rows,
-            ui.layer_id(),
-            enabled && panel.root.is_some(),
-            &mut move_actions,
+        interaction.finish(
+            self,
+            ui,
+            body,
+            &output,
+            padding + panel.rows.len() as f32 * height,
+            actions,
         );
-        if drag::captured(ui.ctx()) {
-            actions.clear();
-            actions.append(&mut move_actions);
-            super::file_drop::DropView::clear(ui.ctx());
-        }
-        if let Some(visual) = visual {
-            use eframe::egui::{CursorIcon, LayerId, Order, Stroke, StrokeKind};
-            if let Some(destination) = visual.destination {
-                ui.painter().with_clip_rect(viewport).rect_stroke(
-                    destination.shrink(1.),
-                    metrics::TREE_SELECTION_RADIUS,
-                    Stroke::new(1.5, color(self.palette.tab_border)),
-                    StrokeKind::Inside,
-                );
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            } else {
-                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
-            }
-            let painter = ui
-                .ctx()
-                .layer_painter(LayerId::new(Order::Tooltip, Id::unique("tree-drag-ghost")));
-            let galley = layout_label(&painter, &visual.label, false, color(self.palette.primary));
-            let bounds = Rect::from_min_size(
-                visual.position + vec2(14., 12.),
-                galley.size() + vec2(16., 8.),
-            );
-            painter.rect_filled(
-                bounds,
-                metrics::TREE_SELECTION_RADIUS,
-                color(self.palette.popup),
-            );
-            painter.rect_stroke(
-                bounds,
-                metrics::TREE_SELECTION_RADIUS,
-                Stroke::new(1., color(self.palette.outline)),
-                StrokeKind::Inside,
-            );
-            painter.galley(
-                bounds.min + vec2(8., 4.),
-                galley,
-                color(self.palette.primary),
-            );
-        }
-        let drag_scroll_next = drag::scroll_delta(ui.ctx(), viewport);
-        if drag_scroll_next != 0. && drag::captured(ui.ctx()) {
-            let offset = output.state.clamped_offset().y;
-            if (drag_scroll_next < 0. && offset > 0.)
-                || (drag_scroll_next > 0.
-                    && offset < (output.content_size.y - output.inner_rect.height()).max(0.))
-            {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
-        }
-        if enabled
-            && !drag::captured(ui.ctx())
-            && let Some(entries) = project_root_menu(&self.presentation)
-        {
-            let content_end = output.inner_rect.top() + padding + panel.rows.len() as f32 * height
-                - output.state.clamped_offset().y;
-            let blank = viewport.with_min_y(content_end.max(viewport.top()));
-            if blank.is_positive() {
-                let response = ui.interact(
-                    blank,
-                    ui.make_persistent_id(("project-root-blank", panel.epoch, panel.root)),
-                    eframe::egui::Sense::click(),
-                );
-                if response.clicked() || response.secondary_clicked() {
-                    actions.push(Action::SelectTreeRoot);
-                }
-                self.project_blank_menu(&response, entries, actions);
-            }
-        }
-        if let Some(view) = drop_view.filter(|_| !drag::captured(ui.ctx())) {
-            view.show(ui.ctx());
-            if self.file_drop_position.is_some_and(|position| {
-                body.contains(position) && !eframe::egui::Popup::is_any_open(ui.ctx())
-            }) {
-                ui.painter().rect_stroke(
-                    body,
-                    metrics::TREE_SELECTION_RADIUS,
-                    eframe::egui::Stroke::new(1., color(self.palette.selection)),
-                    eframe::egui::StrokeKind::Inside,
-                );
-            }
-        }
         let offset = super::scroll_offset(output.state.clamped_offset());
         if enabled
             && let Some(root) = panel.root
@@ -623,7 +512,7 @@ impl Studio {
         viewport: Rect,
         model: &ProjectRow,
         active: bool,
-        (version, file_drop): (Option<&str>, bool),
+        version: Option<&str>,
         actions: &mut Vec<Action>,
     ) -> (bool, Rect, bool) {
         let label = model.label.as_ref();
@@ -684,13 +573,7 @@ impl Studio {
             };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
-        let drop_hovered = file_drop
-            && ui.is_enabled()
-            && self.file_drop_position.is_some_and(|position| {
-                row.intersect(viewport).contains(position)
-                    && !eframe::egui::Popup::is_any_open(ui.ctx())
-            });
-        if model.selected || hovered || drop_hovered {
+        if model.selected || hovered {
             ui.painter().rect_filled(
                 geometry.selection,
                 metrics::TREE_SELECTION_RADIUS,
@@ -700,8 +583,6 @@ impl Studio {
                     } else {
                         self.palette.inactive_selection
                     }
-                } else if drop_hovered {
-                    self.palette.selection
                 } else {
                     self.palette.row_hover
                 }),

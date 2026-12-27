@@ -21,6 +21,25 @@ pub enum TreeScrollRestore {
     Session,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TreePanel {
+    #[default]
+    Files,
+    Plugins,
+}
+
+#[derive(Default)]
+pub(super) struct PluginTreeState {
+    selected: Option<TreeSelection>,
+    scroll: Option<[u32; 2]>,
+}
+
+impl PluginTreeState {
+    fn is_empty(&self) -> bool {
+        self.selected.is_none() && self.scroll.is_none()
+    }
+}
+
 impl Workspace {
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -53,6 +72,171 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn plugins_scroll(&self) -> Option<[u32; 2]> {
+        self.active_root.map(|root| {
+            self.plugin_tree_by_root
+                .get(&root)
+                .and_then(|state| state.scroll)
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn restore_plugins_scroll(&self) -> Option<TreeScrollRestore> {
+        self.restore_plugin_scroll
+            .then_some(TreeScrollRestore::Session)
+    }
+
+    pub(crate) fn set_plugins_scroll(&mut self, root: ServerRootId, x: u32, y: u32) -> bool {
+        if self.active_root != Some(root)
+            || self
+                .root_health(root)
+                .is_none_or(|health| !health.indexed())
+        {
+            return false;
+        }
+        self.restore_plugin_scroll = false;
+        let offset = [x, y];
+        if self.plugins_scroll() == Some(offset) {
+            return false;
+        }
+        self.plugin_tree_by_root.entry(root).or_default().scroll = Some(offset);
+        true
+    }
+
+    pub(crate) fn plugin_selection(&self, root: ServerRootId) -> Option<&TreeSelection> {
+        self.plugin_tree_by_root.get(&root)?.selected.as_ref()
+    }
+
+    pub(crate) fn is_plugin_selected(&self, root: ServerRootId, id: TreeId) -> bool {
+        self.plugin_selection(root)
+            .is_some_and(|selection| self.matches_tree_selection(id, selection))
+    }
+
+    pub(crate) fn select_plugin_row(&mut self, root: ServerRootId, id: TreeId) -> bool {
+        if self.active_root != Some(root) || self.is_plugin_selected(root, id) {
+            return false;
+        }
+        let Some(selection) = self.selection_identity(id) else {
+            return false;
+        };
+        self.plugin_tree_by_root.entry(root).or_default().selected = Some(selection);
+        true
+    }
+
+    pub(crate) fn clear_plugins_selection(&mut self) -> bool {
+        let Some(root) = self.active_root else {
+            return false;
+        };
+        self.plugin_tree_by_root
+            .get_mut(&root)
+            .is_some_and(|state| state.selected.take().is_some())
+    }
+
+    fn matches_tree_selection(&self, id: TreeId, saved: &TreeSelection) -> bool {
+        match (id, saved) {
+            (TreeId::Folder(id), TreeSelection::Directory(path)) => {
+                self.folders.get(&id) == Some(path)
+            }
+            (TreeId::File(id), TreeSelection::File(path)) => {
+                self.files.get(&id).and_then(|meta| meta.source.as_ref()) == Some(path)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn restore_files_selection(&mut self, root: ServerRootId) {
+        if self.active_root != Some(root) || self.root_health(root) == Some(RootHealth::Pending) {
+            return;
+        }
+        if let Some(saved) = self.tree_selection_by_root.remove(&root) {
+            self.selected_node = self
+                .visible_nodes()
+                .into_iter()
+                .find_map(|(id, _)| self.matches_tree_selection(id, &saved).then_some(id));
+        }
+    }
+
+    /// Не восстанавливаем выбор по пути после подтверждённой замены объекта.
+    pub(super) fn invalidate_tree_selections(&mut self, affects: impl Fn(&ProjectFileId) -> bool) {
+        let invalid = |selection: &TreeSelection| match selection {
+            TreeSelection::Directory(path) | TreeSelection::File(path) => affects(path),
+            TreeSelection::ProjectRoot => false,
+        };
+        if self
+            .selected_node
+            .and_then(|id| self.selection_identity(id))
+            .is_some_and(|id| invalid(&id))
+        {
+            self.selected_node = None;
+        }
+        self.tree_selection_by_root
+            .retain(|_, selection| !invalid(selection));
+        self.plugin_tree_by_root.retain(|_, state| {
+            if state.selected.as_ref().is_some_and(invalid) {
+                state.selected = None;
+            }
+            !state.is_empty()
+        });
+    }
+
+    pub(super) fn clear_tree_root_state(&mut self, root: ServerRootId) {
+        self.tree_selection_by_root.remove(&root);
+        self.plugin_tree_by_root.remove(&root);
+    }
+
+    pub(super) fn revalidate_tree_root_state(&mut self, root: ServerRootId) {
+        let exists = |saved: &TreeSelection| match saved {
+            TreeSelection::Directory(path) => self.folders.values().any(|entry| entry == path),
+            TreeSelection::File(path) => self
+                .file_order
+                .iter()
+                .any(|id| self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(path)),
+            TreeSelection::ProjectRoot => false,
+        };
+        if self
+            .tree_selection_by_root
+            .get(&root)
+            .is_some_and(|saved| !exists(saved))
+        {
+            self.tree_selection_by_root.remove(&root);
+        }
+        if self
+            .plugin_tree_by_root
+            .get(&root)
+            .and_then(|state| state.selected.as_ref())
+            .is_some_and(|saved| !exists(saved))
+            && let Some(state) = self.plugin_tree_by_root.get_mut(&root)
+        {
+            state.selected = None;
+        }
+    }
+
+    pub(super) fn reveal_plugin_entry(&mut self, destination: &ProjectFileId, id: TreeId) {
+        let root = destination.root_id();
+        let path = destination.relative_path();
+        // Файлы, лежащие прямо в plugins/, не попадают в проекцию.
+        let min_components = if matches!(id, TreeId::Folder(_)) {
+            2
+        } else {
+            3
+        };
+        if !path.starts_with("plugins") || path.components().count() < min_components {
+            return;
+        }
+        let Some(selection) = self.selection_identity(id) else {
+            return;
+        };
+        for (&folder, parent) in &self.folders {
+            if parent.root_id() == root
+                && parent.relative_path() != path
+                && path.starts_with(parent.relative_path())
+            {
+                self.expanded.insert(folder);
+            }
+        }
+        self.plugin_tree_by_root.entry(root).or_default().selected = Some(selection);
+    }
+
     pub(crate) fn editor_scroll(&self, file: FileId) -> Option<[u32; 2]> {
         self.editor_scroll.get(&file).copied()
     }
@@ -72,7 +256,7 @@ impl Workspace {
         true
     }
 
-    fn selection_identity(&self, id: TreeId) -> Option<TreeSelection> {
+    pub(super) fn selection_identity(&self, id: TreeId) -> Option<TreeSelection> {
         match id {
             TreeId::Folder(folder) => self
                 .folders
@@ -96,15 +280,48 @@ impl Workspace {
         let active = self
             .active_file
             .and_then(|id| self.files.get(&id)?.source.clone());
-        let selected_cost = selected.as_ref().map_or(0, |selection| match selection {
-            TreeSelection::Directory(path) | TreeSelection::File(path) => session_path_cost(path),
-            TreeSelection::ProjectRoot => 0,
-        });
-        let fixed = 2048
+        let selected_cost = selected.as_ref().map_or(0, tree_selection_cost);
+        let mut fixed = 2048
             + self.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
             + self.tab_metadata_cost()
             + selected_cost
             + active.as_ref().map_or(0, session_path_cost);
+        let tree_selection_by_root = self
+            .tree_selection_by_root
+            .iter()
+            .filter_map(|(&root, saved)| {
+                let cost = ROOT_SCROLL_METADATA_COST + tree_selection_cost(saved);
+                if fixed + cost > PROJECT_STATE_BUDGET {
+                    return None;
+                }
+                fixed += cost;
+                Some((root, saved.clone()))
+            })
+            .collect();
+        let plugins_by_root = self
+            .plugin_tree_by_root
+            .iter()
+            .filter(|(_, state)| !state.is_empty())
+            .filter_map(|(&root, state)| {
+                if fixed + ROOT_SCROLL_METADATA_COST > PROJECT_STATE_BUDGET {
+                    return None;
+                }
+                fixed += ROOT_SCROLL_METADATA_COST;
+                let selected = state.selected.as_ref().and_then(|saved| {
+                    let cost = tree_selection_cost(saved);
+                    if fixed + cost > PROJECT_STATE_BUDGET {
+                        return None;
+                    }
+                    fixed += cost;
+                    Some(saved.clone())
+                });
+                let scroll = state.scroll.map(to_saved_scroll);
+                (selected.is_some() || scroll.is_some()).then_some((
+                    root,
+                    crate::domain::session::PluginTreeState { selected, scroll },
+                ))
+            })
+            .collect();
         let mut budget = EXPANDED_PATH_BUDGET.min(PROJECT_STATE_BUDGET.saturating_sub(fixed));
         let expanded = self
             .expanded
@@ -146,6 +363,8 @@ impl Workspace {
                 .iter()
                 .map(|(&root, &offset)| (root, to_saved_scroll(offset)))
                 .collect(),
+            tree_selection_by_root,
+            plugins_by_root,
             root_revisions: self
                 .server_trees
                 .iter()
@@ -260,18 +479,13 @@ impl Workspace {
         self.selected_node = None;
 
         // Сопоставляем лишь сохранённые ссылки, а не строим второй индекс 60k файлов.
-        let mut wanted_files: HashSet<_> = state
+        let wanted_files: HashSet<_> = state
             .tabs
             .iter()
             .take(MAX_TABS)
             .map(|tab| &tab.file)
             .filter(|file| current.contains(&file.root_id()))
             .collect();
-        if let Some(TreeSelection::File(source)) = &state.selected
-            && current.contains(&source.root_id())
-        {
-            wanted_files.insert(source);
-        }
         let ids: HashMap<_, _> = self
             .files
             .iter()
@@ -283,17 +497,45 @@ impl Workspace {
             })
             .collect();
 
-        let selected = match &state.selected {
-            Some(TreeSelection::ProjectRoot) => None,
-            Some(TreeSelection::Directory(source)) if current.contains(&source.root_id()) => self
-                .folders
-                .iter()
-                .find_map(|(&id, path)| (path == source).then_some(TreeId::Folder(id))),
-            Some(TreeSelection::File(source)) => ids.get(source).copied().map(TreeId::File),
-            _ => None,
-        };
-        if let Some(selected) = selected {
-            self.select_node(selected);
+        self.tree_selection_by_root = state
+            .tree_selection_by_root
+            .iter()
+            .filter(|(root, _)| current.contains(root))
+            .map(|(&root, saved)| (root, saved.clone()))
+            .collect();
+        if let Some(saved @ (TreeSelection::Directory(source) | TreeSelection::File(source))) =
+            &state.selected
+            && current.contains(&source.root_id())
+        {
+            self.tree_selection_by_root
+                .entry(source.root_id())
+                .or_insert_with(|| saved.clone());
+        }
+        self.plugin_tree_by_root = state
+            .plugins_by_root
+            .iter()
+            .filter(|(root, _)| current.contains(root))
+            .map(|(&root, saved)| {
+                (
+                    root,
+                    PluginTreeState {
+                        selected: saved.selected.clone(),
+                        scroll: saved.scroll.map(from_saved_scroll),
+                    },
+                )
+            })
+            .collect();
+        for root in current.iter().copied() {
+            if self
+                .root_health(root)
+                .is_some_and(|health| health.indexed())
+            {
+                self.revalidate_tree_root_state(root);
+            }
+        }
+        if let Some(root) = self.active_root {
+            self.restore_files_selection(root);
+            self.restore_plugin_scroll = true;
         }
 
         // Удалённые сборки не переносят смещение на новый активный корень.
@@ -391,6 +633,13 @@ pub fn session_path_cost(path: &ProjectFileId) -> usize {
         .as_encoded_bytes()
         .len()
         .saturating_mul(6)
+}
+
+pub fn tree_selection_cost(selection: &TreeSelection) -> usize {
+    match selection {
+        TreeSelection::ProjectRoot => 0,
+        TreeSelection::Directory(path) | TreeSelection::File(path) => session_path_cost(path),
+    }
 }
 
 fn to_saved_scroll(offset: [u32; 2]) -> [f32; 2] {

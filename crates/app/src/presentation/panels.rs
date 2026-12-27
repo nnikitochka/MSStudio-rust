@@ -330,13 +330,17 @@ fn rename_command(state: &Presentation, target: TreeId) -> ContextCommand {
         .shortcut("Shift+F6")
 }
 
-/// Контекст свободного места дерева адресован корню, не прежней строке.
-pub fn project_root_menu(state: &Presentation) -> Option<Vec<ProjectMenuEntry>> {
+/// Контекст фона адресуется явному каталогу, не прежней строке.
+pub fn project_background_menu(
+    state: &Presentation,
+    folder: Option<crate::workspace::FolderId>,
+) -> Option<Vec<ProjectMenuEntry>> {
+    let target = folder.map(TreeId::Folder);
     state.file_tree_enabled().then(|| {
         vec![
-            new_group(state, None),
+            new_group(state, target),
             ProjectMenuEntry::Separator,
-            ProjectMenuEntry::Command(paste_command(state, None)),
+            ProjectMenuEntry::Command(paste_command(state, target)),
         ]
     })
 }

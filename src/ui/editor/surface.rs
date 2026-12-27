@@ -223,7 +223,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::CopyTreeFile(_)
         | Action::UndoTreeFile
         | Action::PasteTreeFile(_)
-        | Action::SelectTreeRoot
+        | Action::ClearTreeSelection(..)
         | Action::OpenFileExternally(_, _)
         | Action::SelectTreeNode(_)
         | Action::ActivateTreeNode(_)
@@ -245,6 +245,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ResizeServerConsole(_)
         | Action::FocusEditor
         | Action::SetTreeScroll(..)
+        | Action::SetPluginsScroll(..)
+        | Action::ExpandTreeDropFolder(_)
         | Action::SetEditorScroll(..)
         | Action::MoveTreeSelection(_)
         | Action::CaretRevealHandled(_)

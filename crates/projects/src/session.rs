@@ -99,6 +99,10 @@ pub struct ProjectSessionState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree_scroll_by_root: BTreeMap<ServerRootId, [f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree_selection_by_root: BTreeMap<ServerRootId, TreeSelection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins_by_root: BTreeMap<ServerRootId, PluginTreeState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_revisions: BTreeMap<ServerRootId, u64>,
     pub panels: PanelState,
 }
@@ -115,6 +119,8 @@ impl ProjectSessionState {
             active: None,
             tree_scroll: None,
             tree_scroll_by_root: BTreeMap::new(),
+            tree_selection_by_root: BTreeMap::new(),
+            plugins_by_root: BTreeMap::new(),
             root_revisions: BTreeMap::new(),
             panels: PanelState::default(),
         }
@@ -126,6 +132,13 @@ pub enum TreeSelection {
     ProjectRoot,
     Directory(ProjectFileId),
     File(ProjectFileId),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTreeState {
+    pub selected: Option<TreeSelection>,
+    pub scroll: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -318,6 +331,8 @@ impl ProjectSessionState {
         if self.expanded.len() > MAX_EXPANDED
             || self.tabs.len() > MAX_TABS
             || self.tree_scroll_by_root.len() > MAX_ROOTS
+            || self.tree_selection_by_root.len() > MAX_ROOTS
+            || self.plugins_by_root.len() > MAX_ROOTS
             || self.root_revisions.len() > MAX_ROOTS
         {
             return Err(SessionError::LimitExceeded);
@@ -345,6 +360,17 @@ impl ProjectSessionState {
             Some(TreeSelection::File(file)) => validate_path(file, false)?,
             _ => {}
         }
+        for (&root, selection) in &self.tree_selection_by_root {
+            validate_tree_selection(root, selection, false)?;
+        }
+        for (&root, state) in &self.plugins_by_root {
+            if !root.valid() || !valid_scroll(state.scroll) {
+                return Err(SessionError::InvalidState);
+            }
+            if let Some(selection) = &state.selected {
+                validate_tree_selection(root, selection, true)?;
+            }
+        }
         let mut files = HashSet::new();
         for tab in &self.tabs {
             validate_path(&tab.file, false)?;
@@ -365,6 +391,26 @@ impl ProjectSessionState {
         }
         Ok(())
     }
+}
+
+fn validate_tree_selection(
+    root: ServerRootId,
+    selection: &TreeSelection,
+    plugins: bool,
+) -> Result<(), SessionError> {
+    let (path, directory) = match selection {
+        TreeSelection::Directory(path) => (path, true),
+        TreeSelection::File(path) => (path, false),
+        TreeSelection::ProjectRoot => return Err(SessionError::InvalidState),
+    };
+    if path.root_id() != root
+        || (plugins
+            && (!path.relative_path().starts_with("plugins")
+                || path.relative_path().components().count() < if directory { 2 } else { 3 }))
+    {
+        return Err(SessionError::InvalidState);
+    }
+    validate_path(path, directory)
 }
 
 impl PanelState {

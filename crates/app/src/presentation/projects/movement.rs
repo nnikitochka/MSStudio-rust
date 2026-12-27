@@ -10,7 +10,7 @@ use crate::domain::{
         ServerRootId,
     },
 };
-use crate::workspace::FolderId;
+use crate::workspace::{FolderId, TreePanel};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeMoveSeed {
@@ -18,6 +18,7 @@ pub struct TreeMoveSeed {
     pub root: ServerRootId,
     pub revision: u64,
     pub file: FileId,
+    pub panel: TreePanel,
 }
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeMoveIntent {
@@ -93,6 +94,10 @@ impl Presentation {
     }
 
     pub fn tree_move_seed(&self, file: FileId) -> Option<TreeMoveSeed> {
+        self.tree_move_seed_in(TreePanel::Files, file)
+    }
+
+    pub fn tree_move_seed_in(&self, panel: TreePanel, file: FileId) -> Option<TreeMoveSeed> {
         if !cfg!(any(target_os = "linux", windows))
             || !self.root_actions_available()
             || self.search.is_some()
@@ -103,6 +108,10 @@ impl Presentation {
         }
         let (_, root, source) = self.registered_file(file)?;
         if self.workspace.active_root() != Some(root.id())
+            || (panel == TreePanel::Plugins
+                && (!self.tree_panel_visible(panel)
+                    || !source.relative_path().starts_with("plugins")
+                    || source.relative_path().components().count() < 3))
             || source
                 .relative_path()
                 .components()
@@ -115,6 +124,7 @@ impl Presentation {
             root: root.id(),
             revision: root.binding().revision(),
             file,
+            panel,
         })
     }
 
@@ -135,6 +145,9 @@ impl Presentation {
             Some(id) => self.workspace.folder_path(seed.root, id)?,
             None => PathBuf::new(),
         };
+        if seed.panel == TreePanel::Plugins && !parent.starts_with("plugins") {
+            return None;
+        }
         let destination =
             ProjectFileId::new(seed.root, parent.join(source.relative_path().file_name()?));
         (destination != *source
@@ -146,7 +159,7 @@ impl Presentation {
     }
 
     pub fn tree_move_target_valid(&self, intent: TreeMoveIntent) -> bool {
-        self.tree_move_seed(intent.seed.file) == Some(intent.seed)
+        self.tree_move_seed_in(intent.seed.panel, intent.seed.file) == Some(intent.seed)
             && self.move_destination(intent.seed, intent.folder).is_some()
     }
 
@@ -333,6 +346,7 @@ impl Presentation {
                 &update.task.request.destination,
                 aliases,
                 &update.trees,
+                update.task.seed.panel,
             );
             self.workspace.refresh_imported_files(&refreshed);
         } else if matches!(

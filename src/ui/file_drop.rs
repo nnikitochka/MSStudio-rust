@@ -3,12 +3,14 @@
 
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
-use eframe::egui::{Context, Id, Popup, Pos2, Rect};
+#[cfg(target_os = "linux")]
+use eframe::egui::Rect;
+use eframe::egui::{Context, Id, Popup, Pos2};
 use msstudio::projects::ServerRootId;
 
 use crate::{
     presentation::{ImportTarget, Presentation},
-    workspace::FolderId,
+    ui::project::interaction::TreeDropAreas,
 };
 
 #[cfg(target_os = "linux")]
@@ -17,28 +19,21 @@ use crate::localization::Key;
 const MAX_PENDING: usize = 8;
 const VIEW: &str = "project-file-drop-view";
 
-#[derive(Clone)]
 pub(super) struct DropView {
     root: ServerRootId,
     epoch: u64,
     revision: u64,
-    body: Rect,
-    rows: Vec<(Rect, Option<FolderId>)>,
+    areas: TreeDropAreas,
 }
 
 impl DropView {
-    pub(super) fn new(epoch: u64, root: ServerRootId, revision: u64, body: Rect) -> Self {
+    pub(super) fn new(epoch: u64, root: ServerRootId, revision: u64, areas: TreeDropAreas) -> Self {
         Self {
             root,
             epoch,
             revision,
-            body,
-            rows: Vec::new(),
+            areas,
         }
-    }
-
-    pub(super) fn row(&mut self, bounds: Rect, folder: Option<FolderId>) {
-        self.rows.push((bounds, folder));
     }
 
     pub(super) fn show(self, context: &Context) {
@@ -60,23 +55,29 @@ impl DropView {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn surface_area(context: &Context) -> Option<Rect> {
-        let view = Self::visible(context)?;
+    pub(super) fn surface_areas(context: &Context) -> Vec<Rect> {
+        let Some(view) = Self::visible(context) else {
+            return Vec::new();
+        };
         let zoom = context.zoom_factor();
         let scale = |p: Pos2| eframe::egui::pos2(p.x * zoom, p.y * zoom);
-        Some(Rect::from_min_max(
-            scale(view.body.min),
-            scale(view.body.max),
-        ))
-    }
-
-    fn folder_at(&self, position: Pos2) -> Option<Option<FolderId>> {
-        self.body.contains(position).then(|| {
-            self.rows
-                .iter()
-                .find(|(row, _)| row.contains(position))
-                .and_then(|(_, folder)| *folder)
-        })
+        let mut areas: Vec<Rect> = Vec::new();
+        for rect in view.areas.surface_regions() {
+            let rect = Rect::from_min_max(scale(rect.min), scale(rect.max));
+            // Склеиваем только соседние разрешённые полосы, не перекрывая
+            // разделители и строки без папки, которые нельзя принять.
+            if let Some(last) = areas.last_mut()
+                && last.left() == rect.left()
+                && last.right() == rect.right()
+                && last.top() <= rect.top()
+                && last.bottom() >= rect.top()
+            {
+                last.max.y = last.max.y.max(rect.bottom());
+            } else {
+                areas.push(rect);
+            }
+        }
+        areas
     }
 
     pub(super) fn target(
@@ -85,8 +86,16 @@ impl DropView {
         position: Pos2,
     ) -> Option<ImportTarget> {
         let view = Self::visible(context)?;
+        if !presentation.tree_panel_visible(view.areas.panel) {
+            return None;
+        }
         presentation
-            .import_target(view.epoch, view.root, view.folder_at(position)?)
+            .import_target_in(
+                view.areas.panel,
+                view.epoch,
+                view.root,
+                view.areas.at(position)?.1,
+            )
             .filter(|target| target.revision() == view.revision)
     }
 }
@@ -215,15 +224,25 @@ mod tests {
         let context = Context::default();
         let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(100., 100.));
         let position = Pos2::new(20., 20.);
-        DropView::new(epoch, root, 0, bounds).show(&context);
+        DropView::new(
+            epoch,
+            root,
+            0,
+            TreeDropAreas::new(
+                crate::workspace::TreePanel::Files,
+                bounds,
+                Some((bounds, None)),
+            ),
+        )
+        .show(&context);
         let target = DropView::target(&context, &state, position).unwrap();
-        assert!(DropView::surface_area(&context).is_some());
+        assert!(!DropView::surface_areas(&context).is_empty());
         let mut queue = DropQueue::default();
         assert!(queue.started(target.clone(), 42));
 
         Popup::open_id(&context, Id::unique("tree-context-menu"));
         assert!(DropView::target(&context, &state, position).is_none());
-        assert!(DropView::surface_area(&context).is_none());
+        assert!(DropView::surface_areas(&context).is_empty());
         queue.retain_current(&state);
         let paths = vec![PathBuf::from("/synthetic-source")];
         assert!(queue.finished(42, Ok(paths.clone())).0);
@@ -231,7 +250,46 @@ mod tests {
 
         Popup::close_all(&context);
         assert_eq!(DropView::target(&context, &state, position), Some(target));
-        assert!(DropView::surface_area(&context).is_some());
+        assert!(!DropView::surface_areas(&context).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_acceptance_area_keeps_separator_name_and_scrollbar_outside() {
+        use crate::workspace::{FolderId, TreePanel};
+        use eframe::egui::pos2;
+
+        let context = Context::default();
+        context.set_zoom_factor(1.25);
+        let full = |top, bottom| Rect::from_min_max(pos2(0., top), pos2(100., bottom));
+        let viewport = full(10., 90.).with_max_x(91.);
+        let mut areas = TreeDropAreas::new(
+            TreePanel::Plugins,
+            viewport,
+            Some((full(70., 100.), Some(FolderId::Project))),
+        );
+        areas.row(full(0., 20.), Some(FolderId::Project));
+        areas.row(full(20., 30.), Some(FolderId::Project));
+        for position in [
+            pos2(20., 5.),
+            pos2(20., 35.),
+            pos2(20., 60.),
+            pos2(99., 75.),
+            pos2(20., 95.),
+        ] {
+            assert!(areas.at(position).is_none());
+        }
+        let root = serde_json::from_str("1").expect("fixture root");
+        DropView::new(1, root, 0, areas).show(&context);
+        let regions = DropView::surface_areas(&context);
+        let to_surface = |p: Pos2| pos2(p.x * context.zoom_factor(), p.y * context.zoom_factor());
+        assert_eq!(
+            regions,
+            [
+                Rect::from_min_max(to_surface(pos2(0., 10.)), to_surface(pos2(91., 30.))),
+                Rect::from_min_max(to_surface(pos2(0., 70.)), to_surface(pos2(91., 90.)))
+            ]
+        );
     }
 
     #[test]

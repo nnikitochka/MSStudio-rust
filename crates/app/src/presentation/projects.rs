@@ -15,7 +15,7 @@ use crate::domain::{
 
 use crate::{
     localization::Key,
-    workspace::{FileId, LoadedFile, Workspace},
+    workspace::{FileId, LoadedFile, TreePanel, Workspace},
 };
 
 use super::{
@@ -90,6 +90,7 @@ pub struct ImportConflictModel {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportTarget {
+    pub(crate) panel: TreePanel,
     pub(crate) project: ProjectId,
     pub(crate) epoch: u64,
     pub(crate) root: ServerRootId,
@@ -178,6 +179,7 @@ pub enum ProjectOperation {
         prepared: Box<PreparedDelete>,
     },
     CheckImport {
+        panel: TreePanel,
         binding: RootBinding,
         project: ProjectId,
         root: crate::domain::projects::ServerRootId,
@@ -185,6 +187,7 @@ pub enum ProjectOperation {
         sources: Vec<PathBuf>,
     },
     Import {
+        panel: TreePanel,
         binding: RootBinding,
         project: ProjectId,
         root: crate::domain::projects::ServerRootId,
@@ -284,6 +287,7 @@ pub enum ProjectCompletion {
     },
     Deleted(DeleteUpdate),
     ImportChecked {
+        panel: TreePanel,
         binding: RootBinding,
         project: ProjectId,
         root: crate::domain::projects::ServerRootId,
@@ -292,6 +296,7 @@ pub enum ProjectCompletion {
         result: Result<crate::domain::projects::ImportConflicts, ProjectError>,
     },
     Imported {
+        panel: TreePanel,
         project: ProjectId,
         root: crate::domain::projects::ServerRootId,
         tree: Result<ProjectTree, ProjectError>,
@@ -483,7 +488,17 @@ impl Presentation {
     pub fn import_target(
         &self,
         epoch: u64,
-        root: crate::domain::projects::ServerRootId,
+        root: ServerRootId,
+        folder: Option<crate::workspace::FolderId>,
+    ) -> Option<ImportTarget> {
+        self.import_target_in(TreePanel::Files, epoch, root, folder)
+    }
+
+    pub fn import_target_in(
+        &self,
+        panel: TreePanel,
+        epoch: u64,
+        root: ServerRootId,
         folder: Option<crate::workspace::FolderId>,
     ) -> Option<ImportTarget> {
         if self.workspace.epoch() != epoch
@@ -499,15 +514,25 @@ impl Presentation {
         {
             return None;
         }
+        let folder = match folder {
+            Some(folder) => Some(self.workspace.folder_path(root, folder)?),
+            None => None,
+        };
+        if panel == TreePanel::Plugins
+            && (!self.tree_panel_visible(panel)
+                || folder
+                    .as_ref()
+                    .is_none_or(|path| !path.starts_with("plugins")))
+        {
+            return None;
+        }
         Some(ImportTarget {
+            panel,
             project: self.workspace.project_id()?,
             epoch,
             root,
             revision: self.workspace.root_binding(root)?.revision(),
-            folder: match folder {
-                Some(folder) => Some(self.workspace.folder_path(root, folder)?),
-                None => None,
-            },
+            folder,
         })
     }
 
@@ -544,6 +569,7 @@ impl Presentation {
             return Effect::None;
         };
         self.projects.request(ProjectOperation::CheckImport {
+            panel: target.panel,
             binding,
             project: target.project,
             root: target.root,
@@ -575,6 +601,7 @@ impl Presentation {
             ImportResolution::Cancel => return Effect::Changed,
         };
         self.projects.request(ProjectOperation::Import {
+            panel: pending.panel,
             binding: pending.binding,
             project: pending.project,
             root: pending.root,
@@ -1508,6 +1535,7 @@ impl Presentation {
                 self.notify_error(NotificationSource::Projects, Key::ProjectPickerUnavailable);
             }
             ProjectCompletion::ImportChecked {
+                panel,
                 binding,
                 project,
                 root,
@@ -1522,6 +1550,7 @@ impl Presentation {
                 }
                 if conflicts.count() == 0 {
                     return session.request(ProjectOperation::Import {
+                        panel,
                         binding,
                         project,
                         root,
@@ -1531,6 +1560,7 @@ impl Presentation {
                     });
                 }
                 self.pending_import = Some(super::PendingImport {
+                    panel,
                     binding,
                     project,
                     root,
@@ -1552,6 +1582,7 @@ impl Presentation {
                 }
             }
             ProjectCompletion::Imported {
+                panel,
                 project,
                 root,
                 tree,
@@ -1563,6 +1594,11 @@ impl Presentation {
                 self.workspace.refresh_imported_files(&files);
                 session.notice = match tree {
                     Ok(tree) if self.workspace.replace_root(root, &tree) => {
+                        if self.workspace.active_root() == Some(root)
+                            && let Some(file) = files.iter().find(|file| file.root_id() == root)
+                        {
+                            self.workspace.reveal_named_entry(file, panel);
+                        }
                         (self.workspace.partial_roots() != 0).then_some(Key::ProjectPartialScan)
                     }
                     _ => Some(Key::ProjectImportScanFailed),
@@ -1573,6 +1609,7 @@ impl Presentation {
                 root,
                 tree,
                 result: Err(ProjectError::ImportRollbackFailed),
+                ..
             } => {
                 if self.workspace.project_id() != Some(project) {
                     return Effect::None;

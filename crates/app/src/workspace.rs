@@ -38,7 +38,9 @@ pub use edit::{
     recovery_full_limit,
 };
 pub use image::{ImageState, LoadedFile, RestoredFile};
-pub use session::{ROOT_SCROLL_METADATA_COST, TreeScrollRestore, session_path_cost};
+pub use session::{
+    ROOT_SCROLL_METADATA_COST, TreePanel, TreeScrollRestore, session_path_cost, tree_selection_cost,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FolderId {
@@ -643,6 +645,9 @@ pub struct Workspace {
     carets: HashMap<FileId, (usize, usize)>,
     tree_scroll_by_root: BTreeMap<ServerRootId, [u32; 2]>,
     restore_tree_scroll: Option<TreeScrollRestore>,
+    tree_selection_by_root: BTreeMap<ServerRootId, crate::domain::session::TreeSelection>,
+    plugin_tree_by_root: BTreeMap<ServerRootId, session::PluginTreeState>,
+    restore_plugin_scroll: bool,
     editor_scroll: HashMap<FileId, [u32; 2]>,
     restore_editor_scroll: HashSet<FileId>,
     pub(crate) restore_incomplete: bool,
@@ -723,11 +728,21 @@ impl Workspace {
         if self.active_root == Some(root) || !self.server_trees.iter().any(|tree| tree.id == root) {
             return false;
         }
+        if let Some(previous) = self.active_root {
+            if let Some(selection) = self
+                .selected_node
+                .and_then(|id| self.selection_identity(id))
+            {
+                self.tree_selection_by_root.insert(previous, selection);
+            } else if self.root_health(previous) != Some(RootHealth::Pending) {
+                self.tree_selection_by_root.remove(&previous);
+            }
+        }
         self.active_root = Some(root);
-        // Раскрытие и смещение сохраняются у своих корней; выделение
-        // обычной сменой сборки не переносится.
         self.selected_node = None;
-        self.restore_tree_scroll = Some(TreeScrollRestore::RootSwitch);
+        self.restore_files_selection(root);
+        self.restore_tree_scroll = Some(TreeScrollRestore::Session);
+        self.restore_plugin_scroll = true;
         true
     }
     pub fn file_ids(&self) -> &[FileId] {
@@ -1003,6 +1018,10 @@ impl Workspace {
         self.expanded.contains(&folder)
     }
 
+    pub(crate) fn expand_folder(&mut self, folder: FolderId) -> bool {
+        self.expanded.insert(folder)
+    }
+
     pub(crate) fn toggle_folder(&mut self, folder: FolderId) {
         if self.expanded.remove(&folder) {
             if let Some(selected) = self.selected_node
@@ -1054,12 +1073,16 @@ impl Workspace {
             .get(&file)
             .and_then(|meta| meta.source.as_ref())
             .map(ProjectFileId::root_id);
-        let mut changed = root.is_some_and(|root| self.select_root(root));
+        let switched = root.is_some_and(|root| self.select_root(root));
+        let mut changed = switched;
         if !find_file_path(self.nodes(), file, &mut path) {
             return false;
         }
         for folder in path {
             changed |= self.expanded.insert(folder);
+        }
+        if switched {
+            self.restore_tree_scroll = Some(TreeScrollRestore::RootSwitch);
         }
         self.select_node(TreeId::File(file)) || changed
     }

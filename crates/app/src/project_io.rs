@@ -897,6 +897,7 @@ fn execute(
             ProjectCompletion::Picked(choose_directory(title))
         }
         ProjectOperation::CheckImport {
+            panel,
             binding,
             project,
             root,
@@ -912,6 +913,7 @@ fn execute(
                 })
             });
             ProjectCompletion::ImportChecked {
+                panel,
                 binding,
                 project,
                 root,
@@ -921,6 +923,7 @@ fn execute(
             }
         }
         ProjectOperation::Import {
+            panel,
             binding,
             project,
             root,
@@ -957,6 +960,7 @@ fn execute(
                 Err(error) => Err(*error),
             };
             ProjectCompletion::Imported {
+                panel,
                 project,
                 root,
                 tree,
@@ -2625,6 +2629,188 @@ mod tests {
         assert_eq!(state.dispatch(open), Effect::None);
         action(&mut state, &repo, Action::SelectRoot(first));
         assert_eq!(summarize(&state)[1], "1:config.yml:");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn plugin_tree_operations_and_root_state_stay_with_the_initiating_panel() {
+        use crate::domain::session::{SessionRepository, WindowState};
+        use crate::presentation::{MoveDecision, PanelId, PluginRow, TreeMoveIntent};
+        use crate::workspace::{TreePanel, TreeScrollRestore};
+
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        fs::create_dir_all(game.join("plugins/Alpha")).unwrap();
+        fs::create_dir_all(game.join("plugins/Beta")).unwrap();
+        fs::create_dir_all(proxy.join("plugins/Proxy")).unwrap();
+        fs::write(game.join("plugins/Alpha/config.yml"), "value: yes").unwrap();
+        fs::write(game.join("plugins/Beta/other.yml"), "value: no").unwrap();
+        fs::write(game.join("marker.yml"), "marker: true").unwrap();
+        fs::write(proxy.join("marker-proxy.yml"), "marker: false").unwrap();
+        let external = area.0.join("external.yml");
+        fs::write(&external, "outside: retained").unwrap();
+
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let first = repo.add_root(&id, "game", &game).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        let files = |state: &Presentation, label: &str| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|row| row.label.as_ref() == label)
+                .unwrap()
+        };
+        let plugins = |state: &Presentation, label: &str| {
+            state
+                .model()
+                .plugins
+                .unwrap()
+                .rows
+                .into_iter()
+                .find_map(|entry| match entry {
+                    PluginRow::Tree { row, .. } if row.label.as_ref() == label => Some(row),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let marker = files(&state, "marker.yml").select_action;
+        action(&mut state, &repo, marker);
+        action(&mut state, &repo, Action::SetTreeScroll(first, 9, 41));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let alpha = plugins(&state, "Alpha").disclosure_action.unwrap();
+        action(&mut state, &repo, alpha);
+        let source = plugins(&state, "config.yml");
+        let beta = plugins(&state, "Beta");
+        let (TreeId::File(file), TreeId::Folder(beta)) = (source.id, beta.id) else {
+            panic!("expected actual file and folder");
+        };
+        action(&mut state, &repo, source.select_action);
+        let seed = state.tree_move_seed_in(TreePanel::Plugins, file).unwrap();
+        let intent = TreeMoveIntent {
+            seed,
+            folder: Some(beta),
+        };
+        let expanded = Action::ExpandTreeDropFolder(intent);
+        action(&mut state, &repo, expanded);
+        action(&mut state, &repo, expanded);
+        assert!(plugins(&state, "config.yml").selected);
+        assert!(matches!(
+            plugins(&state, "Beta").item,
+            crate::presentation::TreeItem::Folder { expanded: true, .. }
+        ));
+        assert!(!state.tree_move_target_valid(TreeMoveIntent { seed, folder: None }));
+        action(
+            &mut state,
+            &repo,
+            Action::PrepareMove(TreeMoveIntent {
+                seed,
+                folder: Some(beta),
+            }),
+        );
+        assert!(state.move_dialog_model().is_some());
+        action(&mut state, &repo, Action::ResolveMove(MoveDecision::Move));
+        assert_eq!(
+            fs::read_to_string(game.join("plugins/Beta/config.yml")).unwrap(),
+            "value: yes"
+        );
+        assert!(!game.join("plugins/Alpha/config.yml").exists());
+        assert!(plugins(&state, "config.yml").selected);
+        let epoch = state.model().plugins.unwrap().epoch;
+        action(
+            &mut state,
+            &repo,
+            Action::ClearTreeSelection(TreePanel::Plugins, first, epoch),
+        );
+        assert!(state.rename_shortcut().is_none());
+
+        // Архив или незарегистрированная точка не означают корень сервера.
+        let model = state.model().plugins.unwrap();
+        assert!(
+            state
+                .import_target_in(TreePanel::Plugins, model.epoch, first, None)
+                .is_none()
+        );
+        let target = state
+            .import_target_in(TreePanel::Plugins, model.epoch, first, model.folder)
+            .unwrap();
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Project));
+        assert!(files(&state, "marker.yml").selected);
+        assert!(state.import_target_current(&target));
+        let effect = state.import_dropped(target, vec![external.clone()]);
+        complete(&mut state, &repo, effect);
+        assert_eq!(
+            fs::read_to_string(game.join("plugins/external.yml")).unwrap(),
+            "outside: retained"
+        );
+        assert!(external.is_file());
+        assert!(!game.join("external.yml").exists());
+        assert!(files(&state, "marker.yml").selected);
+
+        action(&mut state, &repo, Action::SelectRoot(second));
+        let marker = files(&state, "marker-proxy.yml").select_action;
+        action(&mut state, &repo, marker);
+        action(&mut state, &repo, Action::SetTreeScroll(second, 5, 65));
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let proxy_node = plugins(&state, "Proxy").select_action;
+        action(&mut state, &repo, proxy_node);
+        action(
+            &mut state,
+            &repo,
+            Action::ClearTreeSelection(TreePanel::Plugins, first, epoch),
+        );
+        assert!(plugins(&state, "Proxy").selected);
+        action(&mut state, &repo, Action::SetPluginsScroll(second, 2, 70));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        let beta_node = plugins(&state, "Beta").select_action;
+        action(&mut state, &repo, beta_node);
+        action(&mut state, &repo, Action::SetPluginsScroll(first, 4, 33));
+        action(&mut state, &repo, Action::SelectRoot(second));
+        assert!(plugins(&state, "Proxy").selected);
+        assert_eq!(state.model().plugins.unwrap().scroll, Some([2, 70]));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        assert!(plugins(&state, "Beta").selected);
+        assert_eq!(state.model().plugins.unwrap().scroll, Some([4, 33]));
+
+        let session = SessionRepository::new(area.0.join("session"));
+        session
+            .save(&state.session_snapshot(WindowState::default()))
+            .unwrap();
+        fs::create_dir(game.join("plugins/000-before")).unwrap();
+        let mut restarted = Presentation::new(Localization::russian());
+        let effect = restarted.load_session(session.load().unwrap());
+        complete(&mut restarted, &repo, effect);
+        assert!(plugins(&restarted, "Beta").selected);
+        let restored = restarted.model().plugins.unwrap();
+        assert_eq!(restored.scroll, Some([4, 33]));
+        assert!(matches!(
+            restored.restore_scroll,
+            Some(TreeScrollRestore::Session)
+        ));
+        action(
+            &mut restarted,
+            &repo,
+            Action::ActivatePanel(PanelId::Project),
+        );
+        assert!(files(&restarted, "marker.yml").selected);
+        assert_eq!(restarted.model().project.unwrap().scroll, Some([9, 41]));
+        action(&mut restarted, &repo, Action::SelectRoot(second));
+        assert!(files(&restarted, "marker-proxy.yml").selected);
+        assert_eq!(restarted.model().project.unwrap().scroll, Some([5, 65]));
+        action(
+            &mut restarted,
+            &repo,
+            Action::ActivatePanel(PanelId::Plugins),
+        );
+        assert!(plugins(&restarted, "Proxy").selected);
+        assert_eq!(restarted.model().plugins.unwrap().scroll, Some([2, 70]));
     }
 
     #[test]
@@ -6962,7 +7148,9 @@ mod tests {
     fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         use crate::{
             localization::Key,
-            presentation::{FilePathKind, ProjectMenuEntry, project_root_menu, project_row_menu},
+            presentation::{
+                FilePathKind, ProjectMenuEntry, project_background_menu, project_row_menu,
+            },
         };
         let sandbox = Sandbox::new();
         let game = sandbox.0.join("game");
@@ -7053,8 +7241,13 @@ mod tests {
                 .any(|tab| tab.id == source_id)
         );
         action(&mut state, &repo, Action::SelectRoot(proxy_id));
-        action(&mut state, &repo, Action::SelectTreeRoot);
-        let root_menu = project_root_menu(&state).unwrap();
+        let epoch = state.model().project.unwrap().epoch;
+        action(
+            &mut state,
+            &repo,
+            Action::ClearTreeSelection(crate::workspace::TreePanel::Files, proxy_id, epoch),
+        );
+        let root_menu = project_background_menu(&state, None).unwrap();
         let [
             ProjectMenuEntry::Submenu { .. },
             ProjectMenuEntry::Separator,
@@ -7070,7 +7263,12 @@ mod tests {
             fs::read_to_string(proxy.join("same.txt")).unwrap(),
             "source"
         );
-        action(&mut state, &repo, Action::SelectTreeRoot);
+        let epoch = state.model().project.unwrap().epoch;
+        action(
+            &mut state,
+            &repo,
+            Action::ClearTreeSelection(crate::workspace::TreePanel::Files, proxy_id, epoch),
+        );
         let keys = state.tree_clipboard_actions(false, true);
         action(&mut state, &repo, keys[0]);
         assert!(matches!(

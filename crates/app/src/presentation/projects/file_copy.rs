@@ -6,7 +6,7 @@ use crate::domain::{
         CopiedFile, CopyRequest, PasteRequest, PreparedCopy, Project, ProjectError, ServerRootId,
     },
 };
-use crate::workspace::TreeId;
+use crate::workspace::{TreeId, TreePanel};
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19,6 +19,7 @@ pub struct PasteTask {
     pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
     pub request: PasteRequest,
+    pub(crate) panel: TreePanel,
 }
 pub struct PasteUpdate {
     pub(crate) receipt: Option<crate::domain::projects::UndoReceipt>,
@@ -69,8 +70,19 @@ impl Presentation {
         if copy && let Some(TreeId::File(file)) = target {
             actions.push(Action::CopyTreeFile(file));
         }
-        if paste && (target.is_some() || self.focus == FocusTarget::Panel(PanelId::Project)) {
-            actions.push(Action::PasteTreeFile(target));
+        if paste {
+            match (self.focus, target) {
+                (_, Some(target)) => actions.push(Action::PasteTreeFile(Some(target))),
+                (FocusTarget::Panel(PanelId::Project), None) => {
+                    actions.push(Action::PasteTreeFile(None))
+                }
+                (FocusTarget::Panel(PanelId::Plugins), None) => {
+                    if let Some(folder) = self.plugin_root_folder() {
+                        actions.push(Action::PasteTreeFile(Some(TreeId::Folder(folder))));
+                    }
+                }
+                _ => {}
+            }
         }
         actions
     }
@@ -195,6 +207,7 @@ impl Presentation {
             loaded_roots: self.workspace.loaded_root_ids(),
             epoch: self.workspace.epoch(),
             request,
+            panel: self.tree_operation_panel(),
         });
         self.projects.delete_notice = None;
         self.projects.move_notice = None;
@@ -286,7 +299,8 @@ impl Presentation {
                         == Some(&copied.destination)
                 });
                 if let Some(id) = id {
-                    self.workspace.reveal_file(id);
+                    self.workspace
+                        .reveal_tree_file(&copied.destination, id, update.task.panel);
                 }
                 if update.scan_failed || id.is_none() {
                     Key::ProjectImportScanFailed

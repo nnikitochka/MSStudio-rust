@@ -8,6 +8,7 @@ use crate::domain::{
         ServerRootId, UndoChange, UndoFailure, UndoKind, UndoOutcome, UndoReceipt, UndoRequest,
     },
 };
+use crate::workspace::TreePanel;
 use std::sync::Arc;
 
 const MAX_UNDO: usize = 16;
@@ -23,6 +24,7 @@ pub struct UndoTask {
     pub epoch: u64,
     pub receipt: Arc<UndoReceipt>,
     pub request: UndoRequest,
+    pub(crate) panel: TreePanel,
 }
 impl PartialEq for UndoTask {
     fn eq(&self, other: &Self) -> bool {
@@ -30,6 +32,7 @@ impl PartialEq for UndoTask {
             && self.loaded_roots == other.loaded_roots
             && Arc::ptr_eq(&self.receipt, &other.receipt)
             && self.request == other.request
+            && self.panel == other.panel
     }
 }
 impl Eq for UndoTask {}
@@ -46,6 +49,7 @@ pub(super) enum UndoState {
     Idle,
     Confirming {
         entry: UndoEntry,
+        panel: TreePanel,
         error: Option<Key>,
     },
     Running(Box<UndoTask>),
@@ -154,12 +158,17 @@ impl Presentation {
         self.close_search();
         self.switcher = None;
         self.show_menu = false;
-        self.projects.undo = UndoState::Confirming { entry, error };
+        let panel = self.tree_operation_panel();
+        self.projects.undo = UndoState::Confirming {
+            entry,
+            panel,
+            error,
+        };
         Effect::Changed
     }
 
     pub fn undo_dialog_model(&self) -> Option<UndoDialogModel> {
-        let UndoState::Confirming { entry, error } = &self.projects.undo else {
+        let UndoState::Confirming { entry, error, .. } = &self.projects.undo else {
             return None;
         };
         let receipt = &entry.receipt;
@@ -194,7 +203,12 @@ impl Presentation {
         if !matches!(self.projects.undo, UndoState::Confirming { .. }) {
             return Effect::None;
         }
-        let UndoState::Confirming { entry, error } = std::mem::take(&mut self.projects.undo) else {
+        let UndoState::Confirming {
+            entry,
+            panel,
+            error,
+        } = std::mem::take(&mut self.projects.undo)
+        else {
             unreachable!()
         };
         match decision {
@@ -212,7 +226,11 @@ impl Presentation {
                 return Effect::Changed;
             }
             UndoDecision::Forget => {
-                self.projects.undo = UndoState::Confirming { entry, error };
+                self.projects.undo = UndoState::Confirming {
+                    entry,
+                    panel,
+                    error,
+                };
                 return Effect::None;
             }
             UndoDecision::Confirm => {}
@@ -220,6 +238,7 @@ impl Presentation {
         if self.project_busy() || !self.undo_entry_current(&entry) {
             self.projects.undo = UndoState::Confirming {
                 entry,
+                panel,
                 error: Some(Key::ProjectUndoChanged),
             };
             return Effect::Changed;
@@ -230,6 +249,7 @@ impl Presentation {
         else {
             self.projects.undo = UndoState::Confirming {
                 entry,
+                panel,
                 error: Some(Key::ProjectDeleteAliasLimit),
             };
             return Effect::Changed;
@@ -238,6 +258,7 @@ impl Presentation {
             loaded_roots: self.workspace.loaded_root_ids(),
             epoch: entry.epoch,
             receipt: entry.receipt,
+            panel,
             request: UndoRequest {
                 protected: self.workspace.pending_sources(),
                 alias_candidates,
@@ -312,10 +333,12 @@ impl Presentation {
                         destination,
                         aliases,
                     } => {
-                        scan_failed |=
-                            !self
-                                .workspace
-                                .apply_moved_file(&destination, &aliases, &update.trees);
+                        scan_failed |= !self.workspace.apply_moved_file(
+                            &destination,
+                            &aliases,
+                            &update.trees,
+                            update.task.panel,
+                        );
                     }
                     UndoChange::Removed(aliases) => {
                         self.workspace.remove_deleted_sources(&aliases);
@@ -338,7 +361,8 @@ impl Presentation {
                             self.workspace.file(id).and_then(|m| m.source.as_ref()) == Some(&file)
                         });
                         if let Some(id) = id {
-                            self.workspace.reveal_file(id);
+                            self.workspace
+                                .reveal_tree_file(&file, id, update.task.panel);
                         } else {
                             scan_failed = true;
                         }
@@ -377,6 +401,7 @@ impl Presentation {
                         epoch: update.task.epoch,
                         receipt: update.task.receipt.clone(),
                     },
+                    panel: update.task.panel,
                     error: Some(undo_error(error)),
                 };
             }
