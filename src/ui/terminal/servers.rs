@@ -28,6 +28,23 @@ impl Pane {
         }
     }
 
+    pub(in crate::ui) fn preflight_slot(&self, binding: &RootBinding) -> Option<Option<TabId>> {
+        match self.run_slot(binding) {
+            RunSlot::Ready => Some(None),
+            RunSlot::Previous => Some(Some(Self::server_tab(&self.sessions, binding)?.id)),
+            _ => None,
+        }
+    }
+
+    pub(in crate::ui) fn server_processes(
+        &self,
+    ) -> impl Iterator<Item = (msstudio::projects::ProcessIdentity, TabId)> + '_ {
+        self.sessions
+            .tabs_in(SessionGroup::Server)
+            .filter(|tab| !tab.retiring)
+            .filter_map(|tab| Some((tab.value.session.running_server_process()?, tab.id)))
+    }
+
     pub(in crate::ui) fn start_server(
         &mut self,
         context: &Context,
@@ -35,12 +52,8 @@ impl Pane {
         repository: Result<ProjectRepository, ProjectError>,
         palette: &Palette,
     ) -> bool {
-        let replace = match self.run_slot(target.binding()) {
-            RunSlot::Previous => {
-                Self::server_tab(&self.sessions, target.binding()).map(|tab| tab.id)
-            }
-            RunSlot::Ready => None,
-            _ => return false,
+        let Some(replace) = self.preflight_slot(target.binding()) else {
+            return false;
         };
         self.start_program(
             context,

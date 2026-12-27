@@ -40,6 +40,10 @@ pub(super) fn start(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(&shared, reader, program, repository)
             }));
+            #[cfg(target_os = "linux")]
+            {
+                *shared.server_process.lock().unwrap() = None;
+            }
             let status = match result {
                 Ok(Ok(code)) => Status::Exited(code),
                 Ok(Err(failure)) => Status::Failed(failure),
@@ -367,6 +371,11 @@ fn run_command(
     );
     let mut pty = spawn(command, cwd, size)?;
     let mut server_metrics = server.then(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let identity = crate::projects::ProcessIdentity::capture(pty.child.id());
+            *shared.server_process.lock().unwrap() = identity;
+        }
         (
             metrics::Sampler::new(Instant::now()),
             metrics::ProcessProbe::new(pty.child.id()),
@@ -582,6 +591,10 @@ fn run_command(
             }
         }
         if let Some(status) = pty.wait().map_err(|_| Failure::Pty)? {
+            #[cfg(target_os = "linux")]
+            {
+                *shared.server_process.lock().unwrap() = None;
+            }
             shared.mail.metrics.set_enabled(false);
             // Preserve the tail already buffered by the kernel without waiting
             // on a descendant keeping the slave open after the shell exits.

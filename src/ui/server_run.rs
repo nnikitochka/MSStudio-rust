@@ -119,6 +119,9 @@ impl Studio {
         }
 
         let (action, label, icon) = match slot {
+            RunSlot::Ready | RunSlot::Previous if self.server_preflight.checking() => {
+                (None, Key::ServerPreflightChecking, Icon::Run)
+            }
             RunSlot::Ready | RunSlot::Previous => match run.core.as_ref() {
                 Ok(_) => (
                     Some(Action::RunServer(run.binding.id())),

@@ -1,8 +1,8 @@
 //! Модель запуска не рисует кнопки и не открывает процессы.
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use crate::domain::projects::{
-    CoreDetection, ProjectId, RootBinding, ServerCore, ServerLaunch, ServerRoot,
+    CoreDetection, ProjectFileId, ProjectId, RootBinding, ServerCore, ServerLaunch, ServerRoot,
 };
 
 use super::{Effect, Presentation, ServerRootId};
@@ -96,6 +96,17 @@ impl Presentation {
             Effect::StartServer(current) if current.as_ref() == target => Some(current),
             _ => None,
         }
+    }
+
+    pub fn open_preflight_config(&mut self, launch: &ServerLaunch, path: &Path) -> Effect {
+        if !self.restart_binding_matches(launch) || self.project_busy() || self.project_is_modal() {
+            return Effect::None;
+        }
+        let source = ProjectFileId::new(launch.binding().id(), path.to_owned());
+        let Some(file) = self.workspace.project_file_for_open(&source) else {
+            return Effect::None;
+        };
+        self.open_file(file)
     }
 
     pub(super) fn request_server_launch(&mut self, root: ServerRootId) -> Effect {

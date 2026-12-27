@@ -646,7 +646,18 @@ impl Pane {
         if tab.retiring {
             return l.text(Key::TerminalClosing).into();
         }
-        Self::status_label(tab.value.session.status(), l)
+        Self::tab_status_with(tab, tab.value.session.status(), l)
+    }
+
+    fn tab_status_with(tab: &Tab<TerminalTab>, status: Status, l: Localization) -> String {
+        let retry =
+            tab.value.server.is_some() && matches!(status, Status::Exited(Some(code)) if code != 0);
+        let mut label = Self::status_label(status, l);
+        if retry {
+            label.push_str(" · ");
+            label.push_str(l.text(Key::ServerPreflightRunAgainHint));
+        }
+        label
     }
 
     fn status_label(status: Status, l: Localization) -> String {
@@ -695,7 +706,7 @@ impl Pane {
             return if matches!(status, Status::Running { .. }) {
                 None
             } else {
-                Some(Self::status_label(status, l))
+                Some(Self::tab_status_with(tab, status, l))
             };
         }
         Some(self.status_text(l))

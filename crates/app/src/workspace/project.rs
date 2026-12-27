@@ -912,6 +912,13 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn project_file_for_open(&mut self, source: &ProjectFileId) -> Option<FileId> {
+        self.files
+            .iter()
+            .find_map(|(&id, meta)| (meta.source.as_ref() == Some(source)).then_some(id))
+            .or_else(|| self.register_recovery_file(source))
+    }
+
     pub(super) fn register_recovery_file(&mut self, source: &ProjectFileId) -> Option<FileId> {
         let path = source.relative_path();
         let kind = DiskKind::from_path(path);

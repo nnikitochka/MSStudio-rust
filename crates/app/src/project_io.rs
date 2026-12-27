@@ -37,7 +37,7 @@ use crate::domain::image_preview::ImagePreviewError;
 use crate::domain::projects::{
     BuildSnapshot, DirectoryWatcher, MaterialCatalog, MaterialError, Project, ProjectError,
     ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding, RootMaintenance,
-    TrashRepository, WatchDirectory, WatchEvent, WatchScope,
+    ServerLaunch, ServerPreflight, TrashRepository, WatchDirectory, WatchEvent, WatchScope,
 };
 
 use crate::{
@@ -63,6 +63,7 @@ mod undo;
 pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    server_preflight_pending: Option<(u64, Receiver<Result<ServerPreflight, ProjectError>>)>,
     completion_pending: Option<(
         crate::presentation::CompletionTarget,
         Receiver<crate::presentation::CompletionOutcome>,
@@ -132,6 +133,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            server_preflight_pending: None,
             completion_pending: None,
             large_pending: None,
             log_pending: None,
@@ -149,6 +151,48 @@ impl ProjectIo {
 
     pub fn repository(&self) -> Result<ProjectRepository, ProjectError> {
         self.repository.clone()
+    }
+
+    pub fn submit_server_preflight(
+        &mut self,
+        context: &IoHost,
+        id: u64,
+        launch: ServerLaunch,
+    ) -> bool {
+        if self.server_preflight_pending.is_some() {
+            return false;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let wake = context.wake.clone();
+        let repository = self.repository.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-project-preflight".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| repository?.probe_server_launch(&launch))
+                    .unwrap_or(Err(ProjectError::Io(std::io::ErrorKind::Other)));
+                let _ = sender.send(result);
+                wake();
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.server_preflight_pending = Some((id, receiver));
+        true
+    }
+
+    pub fn take_server_preflight(
+        &mut self,
+    ) -> Option<(u64, Result<ServerPreflight, ProjectError>)> {
+        let (id, receiver) = self.server_preflight_pending.as_ref()?;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(ProjectError::Io(std::io::ErrorKind::Other)),
+            Err(TryRecvError::Empty) => return None,
+        };
+        let id = *id;
+        self.server_preflight_pending = None;
+        Some((id, result))
     }
 
     pub fn submit(&mut self, context: &IoHost, operation: ProjectOperation) {
