@@ -629,7 +629,13 @@ impl Studio {
                 surface.update_projection_viewport(viewport.gutter.content());
             }
         }
-        color_preview::begin(ui.ctx(), active);
+        color_preview::begin(
+            ui.ctx(),
+            active,
+            editor_surface
+                .as_ref()
+                .is_some_and(surface::Surface::has_focus),
+        );
         let folding_active = projection.is_none() && folding::projection(active).is_some();
         let count = if folding_active {
             folding::row_count(active)

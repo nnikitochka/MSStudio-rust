@@ -645,7 +645,8 @@ mod tests {
         let ctx = Context::default();
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
         let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
-        let area = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(680., 460.));
+        let area = Rect::from_min_max(pos2(0., 40.), screen.max);
         let target = source.find("ривет").unwrap();
         let mut point = pos2(0., 0.);
         let mut drag_point = pos2(0., 0.);
@@ -663,13 +664,13 @@ mod tests {
             let mut shown = String::new();
             ctx.run_headless_ui(
                 RawInput {
-                    screen_rect: Some(area),
+                    screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 },
                 |ui| {
                     if seed {
-                        super::super::begin(&ctx, &active);
+                        super::super::begin(&ctx, &active, true);
                         super::super::request(&ctx, &active, 0);
                         let batch = take_request(&ctx).unwrap();
                         let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
@@ -711,7 +712,7 @@ mod tests {
                             &ISLAND_DARK.editor,
                         );
                         let rect = Rect::from_min_size(
-                            pos2(viewport.gutter.content().left(), 6.),
+                            pos2(viewport.gutter.content().left(), area.top() + 6.),
                             vec2(400., visual.height()),
                         );
                         let origin = visual.origin(rect, viewport.cell_width);
@@ -797,6 +798,34 @@ mod tests {
                 head: target
             }
         );
+        // Клик вне редактора (хедер) не сбрасывает сохранённую каретку,
+        // но уже в следующем кадре значение снова рисуется цветным.
+        let header = pos2(200., 20.);
+        frame(vec![Event::PointerMoved(header)], false);
+        frame(vec![button(header, true)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
+        assert!(shown.contains("Hello Привет") && !shown.contains("&a"));
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        frame(vec![button(header, false)], false);
+        // Повторный клик в цветной текст восстанавливает редактирование.
+        frame(vec![Event::PointerMoved(at)], false);
+        frame(vec![button(at, true)], false);
+        frame(vec![button(at, false)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
+        assert!(shown.contains("&aHello &cПривет"));
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
         // Сначала возвращаемся к началу ключа и повторно видим цветное значение.
         frame(vec![Event::PointerMoved(key)], false);
         frame(vec![button(key, true)], false);
@@ -855,7 +884,7 @@ mod tests {
                     include_plain: false,
                 },
             );
-            super::super::begin(&ctx, &active);
+            super::super::begin(&ctx, &active, true);
             super::super::request(&ctx, &active, 0);
             let batch = take_request(&ctx).unwrap();
             let prepared = prepare_row(&batch.document, 0, false);

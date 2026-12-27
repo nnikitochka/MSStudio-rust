@@ -84,6 +84,7 @@ struct Cache {
     rows: BTreeMap<usize, Arc<Row>>,
     confirmed: BTreeSet<usize>,
     seen_frame: u64,
+    focused: bool,
 }
 type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {
@@ -111,7 +112,7 @@ fn supported(active: &EditorDocument) -> bool {
 
 // Один активный документ. Смена владельца и ревизии проверяется до
 // раскладки, даже если в новом файле вообще нет разметки.
-pub(super) fn begin(ctx: &Context, active: &EditorDocument) {
+pub(super) fn begin(ctx: &Context, active: &EditorDocument, focused: bool) {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
         clear(ctx);
@@ -129,6 +130,7 @@ pub(super) fn begin(ctx: &Context, active: &EditorDocument) {
                 rows: BTreeMap::new(),
                 confirmed: BTreeSet::new(),
                 seen_frame: 0,
+                focused,
             }))
         });
         let mut cache = shared.lock().unwrap();
@@ -148,6 +150,7 @@ pub(super) fn begin(ctx: &Context, active: &EditorDocument) {
             });
         }
         cache.seen_frame = frame;
+        cache.focused = focused;
     });
 }
 fn release_unseen(ctx: &Context) {
@@ -239,7 +242,11 @@ fn publish(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
     ctx.request_repaint();
 }
 
-pub(super) fn row(ctx: &Context, active: &EditorDocument, physical: usize) -> Option<Arc<Row>> {
+pub(super) fn row(
+    ctx: &Context,
+    active: &EditorDocument,
+    physical: usize,
+) -> Option<(Arc<Row>, bool)> {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
         return None;
@@ -251,7 +258,8 @@ pub(super) fn row(ctx: &Context, active: &EditorDocument, physical: usize) -> Op
             return None;
         }
         let row = cache.rows.get(&physical)?;
-        (active.document.line(physical) == row.raw && !row.values.is_empty()).then(|| row.clone())
+        (active.document.line(physical) == row.raw && !row.values.is_empty())
+            .then(|| (row.clone(), cache.focused))
     })
 }
 

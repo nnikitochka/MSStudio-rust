@@ -2179,7 +2179,9 @@ impl<'a> Surface<'a> {
             self.state.editing_focus = focused;
         }
         self.state.owned_last_frame = focused;
-        if composition_activity || interrupt_ime {
+        if composition_activity || interrupt_ime || focused != self.focused {
+            // Смена фактического фокуса меняет отображение цветного текста
+            // даже без изменения каретки или содержимого.
             ui.ctx().request_repaint();
         }
         if focused {

@@ -484,14 +484,14 @@ fn inline_row(
     physical: usize,
     palette: &EditorPalette,
 ) -> Option<VisualLine> {
-    let cached = super::color_preview::row(painter.ctx(), active, physical)?;
+    let (cached, focused) = super::color_preview::row(painter.ctx(), active, physical)?;
     let doc = &active.document;
     let range = doc.line_range(physical);
     let primary = active.editor_buffer.as_ref()?.primary;
     let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
     let values = cached.values().iter().filter(|value| {
         let r = range.start + value.range.start..range.start + value.range.end;
-        !contains(&r, primary.head) && !contains(&r, primary.anchor)
+        !focused || (!contains(&r, primary.head) && !contains(&r, primary.anchor))
     });
     let mut values = values.peekable();
     values.peek()?;
