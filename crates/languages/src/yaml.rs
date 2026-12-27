@@ -1,9 +1,11 @@
 //! Анализ текста YAML без доступа к файлам, UI и хранилищу проекта.
 
+mod completion;
 mod highlight;
 mod reason;
 mod validate;
 
+pub use completion::{YamlKeyCompletionContext, key_completion_context};
 pub use reason::YamlDiagnosticReason;
 
 use std::time::Instant;
