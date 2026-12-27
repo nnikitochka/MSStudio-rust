@@ -3241,7 +3241,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn tree_select_all_is_not_the_mutation_limit() {
-        use crate::workspace::TreePanel;
+        use crate::{localization::Key, workspace::TreePanel};
         let area = Sandbox::new();
         let server = area.0.join("game");
         fs::create_dir(&server).unwrap();
@@ -3254,6 +3254,11 @@ mod tests {
         let mut state = Presentation::new(Localization::russian());
         action(&mut state, &repo, Action::ManageProjects);
         project_action(&mut state, &repo, ProjectAction::Open(project));
+        action(
+            &mut state,
+            &repo,
+            Action::FocusPanel(crate::presentation::PanelId::Project),
+        );
         let epoch = state.model().project.unwrap().epoch;
         action(
             &mut state,

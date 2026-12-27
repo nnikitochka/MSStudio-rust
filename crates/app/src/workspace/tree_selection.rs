@@ -18,7 +18,8 @@ pub(super) struct SelectionSet<T> {
     members: HashSet<T>,
     lead: Option<T>,
     anchor: Option<T>,
-    revision: u64,
+    // Короткое поколение жеста; не физическая stamp/revision корня.
+    revision: u32,
 }
 
 impl<T> Default for SelectionSet<T> {
@@ -33,7 +34,7 @@ impl<T> Default for SelectionSet<T> {
 }
 
 impl<T: Copy + Eq + Hash + Ord> SelectionSet<T> {
-    pub(super) fn revision(&self) -> u64 {
+    pub(super) fn revision(&self) -> u32 {
         self.revision
     }
 

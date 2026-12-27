@@ -1013,16 +1013,12 @@ impl Workspace {
         self.selection(panel).lead()
     }
 
-    pub(crate) fn tree_selection_revision(&self, panel: TreePanel) -> u64 {
+    pub(crate) fn tree_selection_revision(&self, panel: TreePanel) -> u32 {
         self.selection(panel).revision()
     }
 
     pub(crate) fn tree_selection_count(&self, panel: TreePanel) -> usize {
         self.selection(panel).len()
-    }
-
-    pub(crate) fn selection_members(&self, panel: TreePanel) -> impl Iterator<Item = TreeId> + '_ {
-        self.selection(panel).members()
     }
 
     fn selection(&self, panel: TreePanel) -> &SelectionSet<TreeId> {

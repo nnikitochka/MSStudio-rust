@@ -283,12 +283,10 @@ pub(in crate::ui) fn frame(
                     state.consumed_frame = Some(frame);
                     if unobscured(pos)
                         && let Some((folder, _, _)) = folder_at(rows, areas, pos)
+                        && (held.seed.target_valid(presentation, folder)
+                            || held.seed.invalid_snapshot())
                     {
-                        if held.seed.target_valid(presentation, folder)
-                            || held.seed.invalid_snapshot()
-                        {
-                            actions.push(held.seed.drop_action(folder));
-                        }
+                        actions.push(held.seed.drop_action(folder));
                     }
                 }
             }

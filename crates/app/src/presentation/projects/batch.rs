@@ -17,13 +17,12 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeBatchSeed {
     pub panel: TreePanel,
-    pub root: ServerRootId,
     pub epoch: u64,
     pub revision: u64,
     /// Группа захватывается по выбранной строке; иначе одна строка.
     pub anchor: TreeId,
     pub group: bool,
-    selection_revision: u64,
+    selection_revision: u32,
 }
 
 /// Однократная нормализация при начале жеста. Путь/identity остаются
@@ -227,7 +226,6 @@ impl Presentation {
             && self.workspace.tree_selection_count(panel) > 1;
         Some(TreeBatchSeed {
             panel,
-            root,
             anchor,
             epoch: self.workspace.epoch(),
             revision: self.workspace.root_binding(root)?.revision(),
@@ -237,18 +235,20 @@ impl Presentation {
     }
 
     pub fn tree_batch_seed_current(&self, seed: TreeBatchSeed) -> bool {
+        // Runtime ID якоря однозначно относится к корню в течение epoch;
+        // хранить повторно root в каждом Copy Action не нужно.
+        let Some((source, _)) = self.workspace.tree_entry(seed.anchor) else {
+            return false;
+        };
+        let root = source.root_id();
         self.root_actions_available()
             && self.tree_panel_visible(seed.panel)
-            && self.workspace.active_root() == Some(seed.root)
+            && self.workspace.active_root() == Some(root)
             && self.workspace.epoch() == seed.epoch
             && self
                 .workspace
-                .root_binding(seed.root)
+                .root_binding(root)
                 .is_some_and(|b| b.revision() == seed.revision)
-            && self
-                .workspace
-                .tree_entry(seed.anchor)
-                .is_some_and(|(path, _)| path.root_id() == seed.root)
             && (!seed.group
                 || (self.workspace.tree_selected(seed.panel, seed.anchor)
                     && self.workspace.tree_selection_revision(seed.panel)
@@ -278,6 +278,10 @@ impl Presentation {
         if !self.tree_batch_seed_current(seed) {
             return Err(Key::ProjectBatchChanged);
         }
+        let root = self
+            .workspace
+            .active_root()
+            .ok_or(Key::ProjectBatchChanged)?;
         let visible = self.tree_selection_rows(seed.panel);
         let ids = if seed.group {
             let ids: Vec<_> = visible
@@ -302,7 +306,7 @@ impl Presentation {
             let Some((path, kind)) = self.workspace.tree_entry(id) else {
                 return Err(Key::ProjectBatchChanged);
             };
-            if path.root_id() != seed.root {
+            if path.root_id() != root {
                 return Err(Key::ProjectBatchChanged);
             }
             if kind == EntryKind::Directory {
@@ -312,7 +316,7 @@ impl Presentation {
         }
         let binding = self
             .workspace
-            .root_binding(seed.root)
+            .root_binding(root)
             .ok_or(Key::ProjectBatchChanged)?;
         let mut operands = Vec::new();
         for (path, kind) in entries {
@@ -608,8 +612,11 @@ impl Presentation {
         if !self.tree_batch_seed_current(seed) {
             return false;
         }
+        let Some(root) = self.workspace.active_root() else {
+            return false;
+        };
         let parent = match folder {
-            Some(folder) => match self.workspace.folder_path(seed.root, folder) {
+            Some(folder) => match self.workspace.folder_path(root, folder) {
                 Some(path) => path,
                 None => return false,
             },
@@ -643,9 +650,10 @@ impl Presentation {
         if !self.batch_target_for_operands(intent.seed, &request.sources, intent.folder) {
             return self.batch_error(Key::ProjectBatchChanged);
         }
-        let folder = intent
-            .folder
-            .and_then(|folder| self.workspace.folder_path(intent.seed.root, folder));
+        let folder = intent.folder.and_then(|folder| {
+            self.workspace
+                .folder_path(request.sources[0].binding.id(), folder)
+        });
         let binding = request.sources[0].binding.clone();
         let aliases = request.alias_candidates.clone();
         let protected = request.protected.clone();
