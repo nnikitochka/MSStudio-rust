@@ -35,6 +35,7 @@ mod server_artifacts;
 mod server_core;
 mod server_launch;
 mod server_plugins;
+mod server_preflight;
 mod stored_path;
 #[cfg(test)]
 mod tests;
@@ -78,6 +79,10 @@ pub use server_launch::ServerLaunch;
 pub use server_plugins::{
     PluginDependency, PluginFileState, PluginLoadOrder, PluginLoadPhase, PluginManifest,
     PluginPlatform,
+};
+pub use server_preflight::{
+    Check, LaunchWarning, ProcessIdentity, ProcessOwner, ServerPreflight, TcpConflict,
+    WorldConflict,
 };
 pub use trash::TrashRepository;
 pub use tree_batch::{

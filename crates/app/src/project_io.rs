@@ -35,9 +35,10 @@ impl IoHost {
 }
 use crate::domain::image_preview::ImagePreviewError;
 use crate::domain::projects::{
-    BuildSnapshot, DirectoryWatcher, MaterialCatalog, MaterialError, Project, ProjectError,
-    ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding, RootMaintenance,
-    TrashRepository, WatchDirectory, WatchEvent, WatchScope,
+    BuildSnapshot, DirectoryWatcher, LaunchWarning, MaterialCatalog, MaterialError, Project,
+    ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
+    RootMaintenance, ServerLaunch, ServerPreflight, TrashRepository, WatchDirectory, WatchEvent,
+    WatchScope,
 };
 
 use crate::{
@@ -64,6 +65,7 @@ mod undo;
 pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    server_preflight_pending: Option<(u64, Receiver<Result<ServerPreflight, ProjectError>>)>,
     completion_pending: Option<(
         crate::presentation::CompletionTarget,
         Receiver<crate::presentation::CompletionOutcome>,
@@ -133,6 +135,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            server_preflight_pending: None,
             completion_pending: None,
             large_pending: None,
             log_pending: None,
@@ -150,6 +153,51 @@ impl ProjectIo {
 
     pub fn repository(&self) -> Result<ProjectRepository, ProjectError> {
         self.repository.clone()
+    }
+
+    pub fn submit_server_preflight(
+        &mut self,
+        context: &IoHost,
+        id: u64,
+        launch: ServerLaunch,
+        approval: LaunchWarning,
+    ) -> bool {
+        if self.server_preflight_pending.is_some() {
+            return false;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let wake = context.wake.clone();
+        let repository = self.repository.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-project-preflight".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    repository?.probe_server_launch(&launch, &approval)
+                })
+                .unwrap_or(Err(ProjectError::Io(std::io::ErrorKind::Other)));
+                let _ = sender.send(result);
+                wake();
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.server_preflight_pending = Some((id, receiver));
+        true
+    }
+
+    pub fn take_server_preflight(
+        &mut self,
+    ) -> Option<(u64, Result<ServerPreflight, ProjectError>)> {
+        let (id, receiver) = self.server_preflight_pending.as_ref()?;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(ProjectError::Io(std::io::ErrorKind::Other)),
+            Err(TryRecvError::Empty) => return None,
+        };
+        let id = *id;
+        self.server_preflight_pending = None;
+        Some((id, result))
     }
 
     pub fn submit(&mut self, context: &IoHost, operation: ProjectOperation) {
@@ -1375,6 +1423,7 @@ pub mod fixtures {
     use std::{
         fs,
         path::PathBuf,
+        sync::atomic::AtomicU64,
         time::{SystemTime, UNIX_EPOCH},
     };
     pub(super) fn execute_fixture(
@@ -1390,13 +1439,15 @@ pub mod fixtures {
     pub(super) struct Sandbox(pub(super) PathBuf);
     impl Sandbox {
         pub fn new() -> Self {
+            static NEXT_SANDBOX: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "msstudio-project-ui-{}-{}",
+                "msstudio-project-ui-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_SANDBOX.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
@@ -1563,6 +1614,64 @@ mod tests {
         workspace::{PreviewText, SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxFormat, TreeId},
     };
     use std::fs;
+
+    #[test]
+    fn preflight_worker_rejects_replaced_catalog_settings_and_preserves_request_id() {
+        use crate::domain::projects::{ServerCore, ServerRunSettings};
+        use std::time::Duration;
+
+        let area = Sandbox::new();
+        let root = area.0.join("server");
+        fs::create_dir(&root).unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "server", &root).unwrap();
+        let binding = project.roots()[0].binding();
+        let core: ServerCore = serde_json::from_value(serde_json::json!({
+            "kind":"forge","evidence":"launcher","jar":"fixture.jar"
+        }))
+        .unwrap();
+        let launch = |settings| {
+            ServerLaunch::new(
+                project.id(),
+                binding.clone(),
+                &core,
+                "fixture".into(),
+                settings,
+            )
+            .unwrap()
+        };
+        let older = launch(None);
+        let settings = ServerRunSettings::default();
+        repo.save_run_settings(project.id(), &binding, None, settings.clone())
+            .unwrap();
+        let (wake, completions) = mpsc::channel();
+        let host = IoHost {
+            wake: Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            ..IoHost::headless()
+        };
+        let mut io = ProjectIo::new(Ok(repo));
+        assert!(io.submit_server_preflight(&host, 19, older.clone(), LaunchWarning::default()));
+        assert!(!io.submit_server_preflight(&host, 20, older, LaunchWarning::default()));
+        completions.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            io.take_server_preflight(),
+            Some((19, Err(ProjectError::RunSettingsChanged)))
+        );
+        assert!(io.submit_server_preflight(
+            &host,
+            21,
+            launch(Some(settings)),
+            LaunchWarning::default()
+        ));
+        completions.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            io.take_server_preflight(),
+            Some((21, Ok(ServerPreflight::default())))
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

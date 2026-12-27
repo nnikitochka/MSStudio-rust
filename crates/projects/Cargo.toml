@@ -52,6 +52,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Проверка bind без начала прослушивания, см. журнал решений.
+rustix = { workspace = true, features = ["net"] }
+
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 notify = { version = "=9.0.1", default-features = false }
 

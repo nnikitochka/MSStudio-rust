@@ -42,6 +42,7 @@ mod scroll;
 mod search;
 mod selection_scroll;
 mod server_panel;
+mod server_preflight;
 mod server_run;
 mod settings;
 mod switcher;
@@ -77,6 +78,7 @@ pub(crate) struct Studio {
     double_shift: double_shift::DoubleShift,
     pending_edit_exit: Option<save::PendingExit>,
     terminal: terminal::Pane,
+    server_preflight: server_preflight::Flow,
     close_permitted: bool,
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
@@ -203,6 +205,7 @@ impl Studio {
             pending_edit_exit: None,
             terminal: Default::default(),
             close_permitted: false,
+            server_preflight: Default::default(),
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
             color_preview: Default::default(),
@@ -520,14 +523,10 @@ impl Studio {
                 if !cfg!(test)
                     && !self.smoke
                     && !self.empty_window
-                    && self.terminal.start_server(
-                        context,
-                        *target,
-                        self.project_io.repository(),
-                        self.palette,
-                    )
+                    && !self.submit_server_preflight(context, *target)
                 {
-                    self.activate_server_console(context);
+                    self.presentation.session_notice(Key::ServerPreflightFailed);
+                    context.request_repaint();
                 }
             }
             Effect::RerunServer(target, id) => {
@@ -558,6 +557,7 @@ impl Studio {
             }
         }
         self.reconcile_restart(context);
+        self.reconcile_server_preflight(context);
     }
 
     fn reconcile_restart(&mut self, context: &Context) {
@@ -583,20 +583,7 @@ impl Studio {
                 return;
             }
         };
-        if self.pending_edit_exit.is_none()
-            && !self.close_permitted
-            && !context.input(|input| input.viewport().close_requested())
-            && let Some(current) = self.presentation.revalidate_restart(&target)
-            && !self.presentation.nbt_saving_for(current.binding())
-            && self.terminal.start_server(
-                context,
-                *current,
-                self.project_io.repository(),
-                self.palette,
-            )
-        {
-            self.activate_server_console(context);
-        } else {
+        if !self.submit_server_preflight(context, target) {
             self.presentation.session_notice(Key::ToolbarRerunCancelled);
             context.request_repaint();
         }
@@ -859,6 +846,17 @@ impl Studio {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             self.project_status(ui, (Key::SessionLoading, false), &mut Vec::new());
+            return;
+        }
+        self.reconcile_server_preflight(ui.ctx());
+        if self.server_preflight.has_conflict() {
+            self.terminal.keyboard(ui.ctx(), false, true);
+            self.presentation.end_editor_typing();
+            let model = self.presentation.model();
+            let layout = WorkbenchLayout::new(ui.max_rect(), &model);
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.server_preflight_modal(ui);
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
         // Подробности загрузки владеют вводом, пока открыты. Настройки
@@ -1624,6 +1622,7 @@ impl eframe::App for Studio {
             // с селектором/Stop; закрытие уже обработано pump_autosave.
             if context.input(|input| input.viewport().minimized.unwrap_or(false)) {
                 self.pump_restart(context);
+                self.pump_server_preflight(context);
             }
         }
     }
@@ -1660,6 +1659,7 @@ impl eframe::App for Studio {
             }
             if ui.ctx().current_pass_index() == 0 {
                 self.pump_restart(ui.ctx());
+                self.pump_server_preflight(ui.ctx());
                 self.observe_session(ui);
             }
         }

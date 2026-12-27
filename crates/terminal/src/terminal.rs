@@ -10,6 +10,7 @@ use std::{
     thread::JoinHandle,
 };
 
+use crate::projects::ProcessIdentity;
 use crate::projects::{
     ProjectError, ProjectId, ProjectRepository, RootBinding, ServerCoreKind, ServerLaunch,
 };
@@ -466,6 +467,8 @@ impl EventListener for Listener {
 }
 struct Shared {
     term: Mutex<Term<Listener>>,
+    #[cfg(target_os = "linux")]
+    server_process: Mutex<Option<ProcessIdentity>>,
     mail: Arc<Mailbox>,
 }
 impl Shared {
@@ -498,6 +501,8 @@ impl Shared {
         };
         Arc::new(Self {
             term: Mutex::new(Term::new(config, &size, Listener(mail.clone()))),
+            #[cfg(target_os = "linux")]
+            server_process: Default::default(),
             mail,
         })
     }
@@ -563,6 +568,20 @@ impl Session {
     pub fn status(&self) -> Status {
         self.shared.mail.status.lock().unwrap().clone()
     }
+    /// Не один PID, а снимок собственного прямого дочернего процесса.
+    /// Остановку по-прежнему выполняет владеющий процессом PTY worker.
+    pub fn running_server_process(&self) -> Option<ProcessIdentity> {
+        #[cfg(target_os = "linux")]
+        {
+            let process = *self.shared.server_process.lock().unwrap();
+            process.filter(|_| self.status().accepts_input())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub fn visible(&self, visible: bool) {
         let before = self.shared.mail.visible.swap(visible, Ordering::AcqRel);
         if !visible {
