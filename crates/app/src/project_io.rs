@@ -54,6 +54,7 @@ use crate::{
 
 mod deletion;
 
+mod batch;
 mod file_copy;
 mod movement;
 mod naming;
@@ -155,7 +156,7 @@ impl ProjectIo {
         // Приоритет явной операции, изменяющей каталог/файлы. Одна
         // отложенная проверка JAR не удерживает общую блокировку до
         // конца большого архива, если пользователь уже выбрал действие.
-        if matches!(
+        let mutation = matches!(
             &operation,
             ProjectOperation::Open { .. }
                 | ProjectOperation::Create(_)
@@ -168,8 +169,8 @@ impl ProjectIo {
                 | ProjectOperation::MoveToTrash { .. }
                 | ProjectOperation::Import { .. }
                 | ProjectOperation::SaveRunSettings { .. }
-        ) && let Some((request, _)) = &self.build_pending
-        {
+        ) || matches!(&operation, ProjectOperation::Batch(work) if work.mutates_files());
+        if mutation && let Some((request, _)) = &self.build_pending {
             request.cancel.store(true, Ordering::Relaxed);
         }
         if self.saving() {
@@ -712,6 +713,7 @@ fn execute(
             ProjectCompletion::MaterialsLoaded { task, result }
         }
         ProjectOperation::UndoFile(task) => undo::execute(repository, recovery, trash, task),
+        ProjectOperation::Batch(work) => batch::execute(repository, recovery, trash, work),
         ProjectOperation::PrepareCopy(task) => file_copy::prepare(repository, recovery, task),
         ProjectOperation::PasteFile { clipboard, task } => {
             file_copy::paste(repository, recovery, clipboard, task)
@@ -2036,6 +2038,7 @@ mod tests {
                     ..
                 },
                 ProjectMenuEntry::Separator,
+                ProjectMenuEntry::Command(cut_file),
                 ProjectMenuEntry::Command(copy_file),
                 ProjectMenuEntry::Command(path),
                 ProjectMenuEntry::Command(paste_file),
@@ -2067,6 +2070,10 @@ mod tests {
             assert!(delete.enabled && matches!(delete.action, Action::PrepareDelete(_)));
             assert_eq!(delete.shortcut, Some("Delete"));
             assert!(copy_file.enabled && matches!(copy_file.action, Action::CopyTreeFile(_)));
+            assert!(matches!(
+                cut_file.action,
+                Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Cut)
+            ));
             assert_eq!(copy_file.shortcut, Some("Ctrl+C"));
             assert!(!paste_file.enabled);
             assert_eq!(paste_file.shortcut, Some("Ctrl+V"));
@@ -2110,7 +2117,15 @@ mod tests {
                     Some((Key::ProjectOpeningExternal, false))
                 ));
                 assert!(matches!(
-                    project_row_menu(&state, row).get(11),
+                    project_row_menu(&state, row)
+                        .into_iter()
+                        .find(|entry| matches!(
+                            entry,
+                            ProjectMenuEntry::Submenu {
+                                label: Key::TreeOpenIn,
+                                ..
+                            }
+                        )),
                     Some(ProjectMenuEntry::Submenu { enabled: false, .. })
                 ));
                 let result = execute_external_open(Ok(repo.clone()), request, |resolve, actual| {
@@ -2811,6 +2826,294 @@ mod tests {
         );
         assert!(plugins(&restarted, "Proxy").selected);
         assert_eq!(restarted.model().plugins.unwrap().scroll, Some([2, 70]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_groups_cut_move_trash_undo_and_session_use_the_actual_panels() {
+        use crate::domain::session::{SessionRepository, WindowState};
+        use crate::presentation::{BatchCommand, PanelId, PluginRow, TreeBatchIntent};
+        use crate::workspace::{TreePanel, TreeSelectionMode};
+
+        let area = Sandbox::new();
+        let server = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        fs::create_dir_all(server.join("plugins/Alpha/nested")).unwrap();
+        fs::create_dir_all(server.join("plugins/Beta")).unwrap();
+        fs::create_dir_all(server.join("plugins/Target")).unwrap();
+        fs::create_dir_all(proxy.join("plugins/Proxy")).unwrap();
+        fs::write(
+            server.join("plugins/Alpha/nested/config.yml"),
+            "value: retained",
+        )
+        .unwrap();
+        fs::write(server.join("plugins/Beta/a.yml"), "value: a").unwrap();
+        fs::write(server.join("plugins/Beta/b.yml"), "value: b").unwrap();
+        fs::write(server.join("marker.yml"), "marker: true").unwrap();
+        fs::write(proxy.join("proxy.yml"), "proxy: true").unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let first = repo.add_root(&id, "game", &server).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        let files = |state: &Presentation, label: &str| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|row| row.label.as_ref() == label)
+                .unwrap()
+        };
+        let plugins = |state: &Presentation, label: &str| {
+            state
+                .model()
+                .plugins
+                .unwrap()
+                .rows
+                .into_iter()
+                .find_map(|entry| match entry {
+                    PluginRow::Tree { row, .. } if row.label.as_ref() == label => Some(row),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let epoch = state.model().project.unwrap().epoch;
+        let marker = files(&state, "marker.yml").id;
+        let root_folder = files(&state, "plugins").id;
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Files,
+                first,
+                epoch,
+                marker,
+                TreeSelectionMode::Replace,
+            ),
+        );
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Files,
+                first,
+                epoch,
+                root_folder,
+                TreeSelectionMode::Toggle,
+            ),
+        );
+        action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
+        let alpha = plugins(&state, "Alpha");
+        action(&mut state, &repo, alpha.disclosure_action.unwrap());
+        let nested = plugins(&state, "nested");
+        action(&mut state, &repo, nested.disclosure_action.unwrap());
+        let beta = plugins(&state, "Beta");
+        action(&mut state, &repo, beta.disclosure_action.unwrap());
+        let alpha = plugins(&state, "Alpha").id;
+        let child = plugins(&state, "config.yml").id;
+        let a = plugins(&state, "a.yml").id;
+        let b = plugins(&state, "b.yml").id;
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                alpha,
+                TreeSelectionMode::Replace,
+            ),
+        );
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                child,
+                TreeSelectionMode::Toggle,
+            ),
+        );
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                a,
+                TreeSelectionMode::Toggle,
+            ),
+        );
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                b,
+                TreeSelectionMode::Context,
+            ),
+        );
+        // Контекст на ранее не выбранном объекте заменяет группу; восстановим диапазон.
+        assert!(plugins(&state, "b.yml").selected);
+        assert!(!plugins(&state, "Alpha").selected);
+        action(
+            &mut state,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                a,
+                TreeSelectionMode::Toggle,
+            ),
+        );
+        // Сессия содержит целые наборы по двум панелям и проверяется репозиторием.
+        action(&mut state, &repo, Action::SetPluginsScroll(first, 9, 41));
+        action(&mut state, &repo, Action::SelectRoot(second));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        assert!(plugins(&state, "a.yml").selected && plugins(&state, "b.yml").selected);
+        let session = SessionRepository::new(area.0.join("session"));
+        session
+            .save(&state.session_snapshot(WindowState::default()))
+            .unwrap();
+        let mut restored = Presentation::new(Localization::russian());
+        let effect = restored.load_session(session.load().unwrap());
+        complete(&mut restored, &repo, effect);
+        assert!(plugins(&restored, "a.yml").selected && plugins(&restored, "b.yml").selected);
+        assert!(plugins(&restored, "a.yml").lead);
+        assert_eq!(restored.model().plugins.unwrap().scroll, Some([9, 41]));
+        action(
+            &mut restored,
+            &repo,
+            Action::ActivatePanel(PanelId::Project),
+        );
+        assert!(files(&restored, "marker.yml").selected && files(&restored, "plugins").selected);
+        // Ctrl+X закрепляет каталог и файл, но не удаляет их до Paste.
+        action(
+            &mut restored,
+            &repo,
+            Action::ActivatePanel(PanelId::Plugins),
+        );
+        let epoch = restored.model().plugins.unwrap().epoch;
+        let alpha = plugins(&restored, "Alpha").id;
+        let child = plugins(&restored, "config.yml").id;
+        let a = plugins(&restored, "a.yml").id;
+        for (node, mode) in [
+            (alpha, TreeSelectionMode::Replace),
+            (child, TreeSelectionMode::Toggle),
+            (a, TreeSelectionMode::Toggle),
+        ] {
+            action(
+                &mut restored,
+                &repo,
+                Action::SelectTreeMember(TreePanel::Plugins, first, epoch, node, mode),
+            );
+        }
+        let cut = restored.tree_cut_action().unwrap();
+        action(&mut restored, &repo, cut);
+        assert!(
+            server.join("plugins/Alpha/nested/config.yml").is_file()
+                && server.join("plugins/Beta/a.yml").is_file()
+        );
+        assert!(restored.tree_cut_mark(alpha) && restored.tree_cut_mark(a));
+        // Цель — отдельная папка. Выбранный descendant не становится вторым operand.
+        let TreeId::Folder(nested) = plugins(&restored, "nested").id else {
+            panic!("folder");
+        };
+        let seed = restored.tree_batch_seed(TreePanel::Plugins, a).unwrap();
+        assert!(!restored.tree_batch_target_valid(TreeBatchIntent {
+            seed,
+            folder: Some(nested)
+        }));
+        let target = plugins(&restored, "Target").id;
+        action(
+            &mut restored,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                target,
+                TreeSelectionMode::Replace,
+            ),
+        );
+        action(&mut restored, &repo, Action::PasteTreeFile(Some(target)));
+        assert_eq!(restored.batch_dialog_model().unwrap().paths.len(), 2);
+        action(&mut restored, &repo, Action::ResolveTreeBatch(false));
+        assert!(restored.has_tree_cut());
+        assert!(server.join("plugins/Alpha").is_dir());
+        action(&mut restored, &repo, Action::PasteTreeFile(Some(target)));
+        action(&mut restored, &repo, Action::ResolveTreeBatch(true));
+        assert_eq!(
+            fs::read_to_string(server.join("plugins/Target/Alpha/nested/config.yml")).unwrap(),
+            "value: retained"
+        );
+        assert_eq!(
+            fs::read_to_string(server.join("plugins/Target/a.yml")).unwrap(),
+            "value: a"
+        );
+        assert!(!server.join("plugins/Alpha").exists());
+        assert!(!restored.has_tree_cut());
+        action(&mut restored, &repo, Action::UndoTreeFile);
+        assert!(restored.batch_dialog_model().is_some());
+        action(&mut restored, &repo, Action::ResolveTreeBatch(true));
+        assert!(server.join("plugins/Alpha/nested/config.yml").is_file());
+        assert!(server.join("plugins/Beta/a.yml").is_file());
+        assert!(!server.join("plugins/Target/Alpha").exists());
+        let alpha = plugins(&restored, "Alpha").id;
+        let beta = plugins(&restored, "Beta").id;
+        action(
+            &mut restored,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                alpha,
+                TreeSelectionMode::Replace,
+            ),
+        );
+        action(
+            &mut restored,
+            &repo,
+            Action::SelectTreeMember(
+                TreePanel::Plugins,
+                first,
+                epoch,
+                beta,
+                TreeSelectionMode::Toggle,
+            ),
+        );
+        let commands = restored.tree_context_shortcuts(false, true);
+        let [delete] = commands.as_slice() else {
+            panic!("batch delete");
+        };
+        action(&mut restored, &repo, *delete);
+        assert!(restored.batch_dialog_model().is_some());
+        action(&mut restored, &repo, Action::ResolveTreeBatch(true));
+        assert!(!server.join("plugins/Alpha").exists() && !server.join("plugins/Beta").exists());
+        action(&mut restored, &repo, Action::UndoTreeFile);
+        action(&mut restored, &repo, Action::ResolveTreeBatch(true));
+        assert_eq!(
+            fs::read_to_string(server.join("plugins/Alpha/nested/config.yml")).unwrap(),
+            "value: retained"
+        );
+        assert_eq!(
+            fs::read_to_string(server.join("plugins/Beta/b.yml")).unwrap(),
+            "value: b"
+        );
+        assert!(matches!(
+            cut,
+            Action::PrepareTreeBatch(_, BatchCommand::Cut)
+        ));
     }
 
     #[test]

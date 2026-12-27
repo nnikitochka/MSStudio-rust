@@ -101,7 +101,10 @@ impl Presentation {
         self.file_keyboard_focus()
             .then(|| self.focused_tree_node())
             .flatten()
-            .filter(|target| self.rename_available(*target))
+            .filter(|target| {
+                !self.tree_selection_group(self.tree_operation_panel(), *target)
+                    && self.rename_available(*target)
+            })
             .map(Action::RenameEntry)
     }
 

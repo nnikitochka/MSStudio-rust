@@ -74,6 +74,46 @@ impl Workspace {
         Some(candidates.into_iter().collect())
     }
 
+    pub(crate) fn tree_entry(
+        &self,
+        node: TreeId,
+    ) -> Option<(&ProjectFileId, crate::domain::projects::EntryKind)> {
+        use crate::domain::projects::EntryKind;
+        match node {
+            TreeId::File(id) => Some((self.files.get(&id)?.source.as_ref()?, EntryKind::File)),
+            TreeId::Folder(id) => Some((self.folders.get(&id)?, EntryKind::Directory)),
+        }
+    }
+
+    /// Один проход по индексу для всех имён операции, включая папки и
+    /// известные сохранённые ссылки на отсутствующий дочерний путь.
+    pub(crate) fn batch_alias_candidates<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a ProjectFileId>,
+    ) -> Option<Vec<ProjectFileId>> {
+        let names: HashSet<_> = paths
+            .into_iter()
+            .filter_map(|path| path.relative_path().file_name())
+            .collect();
+        let mut candidates = HashSet::new();
+        for source in self
+            .files
+            .values()
+            .filter_map(|meta| meta.source.as_ref())
+            .chain(self.folders.values())
+        {
+            for path in source.relative_path().ancestors() {
+                if path.file_name().is_some_and(|name| names.contains(name)) {
+                    candidates.insert(ProjectFileId::new(source.root_id(), path.to_path_buf()));
+                    if candidates.len() > crate::domain::projects::MAX_DELETE_ALIAS_CANDIDATES {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(candidates.into_iter().collect())
+    }
+
     /// Возможные алиасы префиксов старого/нового имени, в том числе
     /// известный retained-файл под отсутствующей папкой назначения.
     pub(crate) fn name_prefix_candidates(
@@ -168,11 +208,16 @@ impl Workspace {
         }
         self.file_order.retain(|id| !ids.contains(id));
         self.recent_files.retain(|id| !ids.contains(id));
-        if self
-            .selected_node
-            .is_some_and(|node| matches!(node, TreeId::File(id) if ids.contains(&id)))
+        self.tree_selection
+            .retain(|node| !matches!(node, TreeId::File(id) if ids.contains(&id)));
+        self.plugin_selection
+            .retain(|node| !matches!(node, TreeId::File(id) if ids.contains(&id)));
+        for set in self
+            .inactive_files_selection
+            .values_mut()
+            .chain(self.inactive_plugins_selection.values_mut())
         {
-            self.selected_node = None;
+            set.retain(|node| !matches!(node, TreeId::File(id) if ids.contains(&id)));
         }
         for root in &mut self.server_trees {
             self.indexed_nodes = self
@@ -271,16 +316,64 @@ impl Workspace {
         trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
         panel: TreePanel,
     ) -> bool {
+        self.apply_batch_prefixes(
+            aliases,
+            &[],
+            std::slice::from_ref(destination),
+            trees,
+            panel,
+            false,
+        )
+    }
+
+    pub(crate) fn apply_batch_prefixes(
+        &mut self,
+        aliases: &[crate::domain::projects::PrefixChange],
+        invalidated: &[ProjectFileId],
+        destinations: &[ProjectFileId],
+        trees: &[(ServerRootId, Result<ProjectTree, ProjectError>)],
+        panel: TreePanel,
+        include_exact: bool,
+    ) -> bool {
         let under = |file: &ProjectFileId, prefix: &ProjectFileId| {
             file.root_id() == prefix.root_id()
                 && file.relative_path().starts_with(prefix.relative_path())
         };
         let affected = |file: &ProjectFileId| {
-            aliases.iter().any(|alias| {
-                alias.source.as_ref().is_some_and(|old| under(file, old))
-                    || under(file, &alias.destination)
-            })
+            invalidated.iter().any(|prefix| under(file, prefix))
+                || aliases.iter().any(|alias| {
+                    alias.source.as_ref().is_some_and(|old| under(file, old))
+                        || under(file, &alias.destination)
+                })
         };
+        // Запоминаем раскрытые папки по опубликованным префиксам до
+        // удаления старых runtime ID, без обхода файловой системы.
+        let moved_expansions: Vec<_> = self
+            .expanded
+            .iter()
+            .filter_map(|id| self.folders.get(id))
+            .filter_map(|file| {
+                aliases.iter().find_map(|alias| {
+                    let old = alias.source.as_ref()?;
+                    if file.root_id() != old.root_id() {
+                        return None;
+                    }
+                    let suffix = file
+                        .relative_path()
+                        .strip_prefix(old.relative_path())
+                        .ok()?;
+                    Some(ProjectFileId::new(
+                        alias.destination.root_id(),
+                        if suffix.as_os_str().is_empty() {
+                            alias.destination.relative_path().to_path_buf()
+                        } else {
+                            alias.destination.relative_path().join(suffix)
+                        },
+                    ))
+                })
+            })
+            .collect();
+        self.pending_expanded.retain(|source| !affected(source));
         self.invalidate_tree_selections(affected);
         let old_order = self.open_files.clone();
         let old_active = self.active_file;
@@ -296,13 +389,17 @@ impl Workspace {
                 if let Some(old) = &alias.source
                     && file.root_id() == old.root_id()
                     && let Ok(suffix) = file.relative_path().strip_prefix(old.relative_path())
-                    && !suffix.as_os_str().is_empty()
+                    && (include_exact || !suffix.as_os_str().is_empty())
                 {
                     retarget.push((
                         *id,
                         ProjectFileId::new(
                             alias.destination.root_id(),
-                            alias.destination.relative_path().join(suffix),
+                            if suffix.as_os_str().is_empty() {
+                                alias.destination.relative_path().to_path_buf()
+                            } else {
+                                alias.destination.relative_path().join(suffix)
+                            },
                         ),
                     ));
                     break;
@@ -324,11 +421,16 @@ impl Workspace {
             .collect();
         self.folders.retain(|id, _| !folders.contains(id));
         self.expanded.retain(|id| !folders.contains(id));
-        if self
-            .selected_node
-            .is_some_and(|node| matches!(node, TreeId::Folder(id) if folders.contains(&id)))
+        self.tree_selection
+            .retain(|node| !matches!(node, TreeId::Folder(id) if folders.contains(&id)));
+        self.plugin_selection
+            .retain(|node| !matches!(node, TreeId::Folder(id) if folders.contains(&id)));
+        for set in self
+            .inactive_files_selection
+            .values_mut()
+            .chain(self.inactive_plugins_selection.values_mut())
         {
-            self.selected_node = None;
+            set.retain(|node| !matches!(node, TreeId::Folder(id) if folders.contains(&id)));
         }
         for root in &mut self.server_trees {
             self.indexed_nodes = self
@@ -337,6 +439,12 @@ impl Workspace {
         }
         for (root, tree) in trees {
             self.replace_root_snapshot(*root, tree.as_ref().map(Some).map_err(|error| *error));
+        }
+        let expanded: HashSet<_> = moved_expansions.iter().collect();
+        for (&id, path) in &self.folders {
+            if expanded.contains(path) {
+                self.expanded.insert(id);
+            }
         }
         let mut remapped = HashMap::new();
         let mut complete = true;
@@ -373,7 +481,16 @@ impl Workspace {
         {
             self.set_active(Some(id));
         }
-        complete && self.reveal_named_entry(destination, panel)
+        // Один reveal обновляет lead только инициировавшей панели; не
+        // создаём N отдельных прокруток в одном batch.
+        let mut first = true;
+        for destination in destinations {
+            if first {
+                complete &= self.reveal_named_entry(destination, panel);
+                first = false;
+            }
+        }
+        complete
     }
 
     pub(crate) fn reveal_tree_file(
@@ -425,7 +542,7 @@ impl Workspace {
                 self.expanded.insert(id);
             }
         }
-        self.selected_node = Some(TreeId::Folder(folder));
+        self.tree_selection.single(TreeId::Folder(folder));
         true
     }
 
@@ -556,7 +673,8 @@ impl Workspace {
         self.clear_tree_root_state(root);
         if self.active_root == Some(root) {
             self.active_root = None;
-            self.selected_node = None;
+            self.tree_selection.clear();
+            self.plugin_selection.clear();
             self.restore_tree_scroll = None;
             self.restore_plugin_scroll = false;
             if let Some(neighbor) = self
@@ -896,11 +1014,18 @@ impl Workspace {
             self.folders.remove(&id);
             self.expanded.remove(&id);
         }
-        if self.selected_node.is_some_and(|node| match node {
-            TreeId::File(id) => unavailable.contains(&id),
-            TreeId::Folder(id) => !self.folders.contains_key(&id),
-        }) {
-            self.selected_node = None;
+        let valid = |node| match node {
+            TreeId::File(id) => !unavailable.contains(&id),
+            TreeId::Folder(id) => self.folders.contains_key(&id),
+        };
+        self.tree_selection.retain(valid);
+        self.plugin_selection.retain(valid);
+        for set in self
+            .inactive_files_selection
+            .values_mut()
+            .chain(self.inactive_plugins_selection.values_mut())
+        {
+            set.retain(valid);
         }
         nodes
     }

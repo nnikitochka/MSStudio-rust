@@ -54,6 +54,10 @@ pub use projects::RunSettingsTask;
 pub use projects::display_native_path;
 pub use projects::{ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab};
 pub use projects::{
+    BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
+    TreeBatchIntent, TreeBatchSeed,
+};
+pub use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
     ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest, ImportConflictModel,
     ImportResolution, ImportTarget, LargeDialogModel, LargePageAction, LargeReadRequest,
@@ -74,7 +78,9 @@ use std::path::PathBuf;
 use crate::localization::Localization;
 use search::SearchSession;
 
-use crate::workspace::{FileId, FolderId, TabGroup, TreeId, TreeMovement, TreePanel, Workspace};
+use crate::workspace::{
+    FileId, FolderId, TabGroup, TreeId, TreeMovement, TreePanel, TreeSelectionMode, Workspace,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PanelId {
@@ -283,6 +289,8 @@ pub enum Action {
     TogglePluginFolder(plugins::PluginTarget),
     MovePluginSelection(TreeMovement),
     ClearTreeSelection(TreePanel, ServerRootId, u64),
+    SelectTreeMember(TreePanel, ServerRootId, u64, TreeId, TreeSelectionMode),
+    MoveTreeRange(TreePanel, TreeMovement, TreeSelectionMode),
     SetPluginsScroll(ServerRootId, u32, u32),
     ActivateSelectedPluginNode,
     ActivateTreeNode(TreeId),
@@ -292,6 +300,13 @@ pub enum Action {
     ExpandTreeDropFolder(TreeMoveIntent),
     ResolveImport(ImportResolution),
     PrepareMove(TreeMoveIntent),
+    PrepareTreeBatch(TreeBatchSeed, BatchCommand),
+    MoveTreeBatch(TreeBatchIntent),
+    ExpandBatchDropFolder(TreeBatchIntent),
+    ResolveTreeBatch(bool),
+    CancelTreeCut,
+    TreePasteAmbiguous,
+    SelectAllTree(TreePanel, ServerRootId, u64),
     ResolveMove(MoveDecision),
     DismissMoveUncertain,
     PrepareDelete(FileId),
@@ -1026,6 +1041,14 @@ third: value
                 Effect::None
             };
         }
+        if self.batch_active() && !matches!(action, Action::ResolveTreeBatch(_) | Action::Window(_))
+        {
+            return if action == Action::Escape {
+                self.resolve_batch(false)
+            } else {
+                Effect::None
+            };
+        }
         if self.undo_active()
             && !matches!(
                 action,
@@ -1263,6 +1286,32 @@ third: value
                 };
                 self.focus_panel(panel) || changed
             }
+            Action::SelectTreeMember(panel, root, epoch, node, mode) => {
+                if self.workspace.active_root() != Some(root)
+                    || self.workspace.epoch() != epoch
+                    || !self.tree_panel_visible(panel)
+                {
+                    return Effect::None;
+                }
+                let visible = self.tree_selection_rows(panel);
+                let changed = self
+                    .workspace
+                    .choose_tree_selection(panel, node, mode, &visible);
+                let owner = match panel {
+                    TreePanel::Files => PanelId::Project,
+                    TreePanel::Plugins => PanelId::Plugins,
+                };
+                self.focus_panel(owner) || changed
+            }
+            Action::MoveTreeRange(panel, movement, mode) => {
+                if !self.tree_panel_visible(panel) || self.tree_operation_panel() != panel {
+                    return Effect::None;
+                }
+                match panel {
+                    TreePanel::Files => self.workspace.move_tree_selection_mode(movement, mode),
+                    TreePanel::Plugins => self.move_plugin_selection_mode(movement, mode),
+                }
+            }
             Action::SelectTreeNode(node) => {
                 let changed = self.workspace.select_node(node);
                 self.focus_panel(PanelId::Project) || changed
@@ -1298,6 +1347,45 @@ third: value
             }
             Action::ResolveImport(resolution) => return self.resolve_import(resolution),
             Action::PrepareMove(intent) => return self.request_move(intent),
+            Action::PrepareTreeBatch(seed, command) => {
+                return self.request_tree_batch(seed, command);
+            }
+            Action::MoveTreeBatch(intent) => return self.request_batch_move(intent),
+            Action::ExpandBatchDropFolder(intent) => {
+                self.tree_batch_target_valid(intent)
+                    && intent
+                        .folder
+                        .is_some_and(|folder| self.workspace.expand_folder(folder))
+            }
+            Action::ResolveTreeBatch(confirm) => return self.resolve_batch(confirm),
+            Action::CancelTreeCut => return self.cancel_tree_cut(),
+            Action::TreePasteAmbiguous => return self.ambiguous_batch_paste(),
+            Action::SelectAllTree(panel, root, epoch) => {
+                if self.workspace.active_root() != Some(root)
+                    || self.workspace.epoch() != epoch
+                    || !self.tree_panel_visible(panel)
+                {
+                    return Effect::None;
+                }
+                let rows = self.tree_selection_rows(panel);
+                match (rows.first(), rows.last()) {
+                    (Some(&first), Some(&last)) => {
+                        let changed = self.workspace.choose_tree_selection(
+                            panel,
+                            first,
+                            TreeSelectionMode::Replace,
+                            &rows,
+                        );
+                        self.workspace.choose_tree_selection(
+                            panel,
+                            last,
+                            TreeSelectionMode::Range,
+                            &rows,
+                        ) || changed
+                    }
+                    _ => false,
+                }
+            }
             Action::ResolveMove(decision) => return self.resolve_move(decision),
             Action::DismissMoveUncertain => return self.dismiss_move_uncertain(),
             Action::PrepareDelete(file) => return self.request_delete(file),

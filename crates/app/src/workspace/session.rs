@@ -3,7 +3,9 @@
 
 use crate::domain::{
     projects::{Project, ProjectFileId},
-    session::{MAX_EXPANDED, MAX_TABS, ProjectSessionState, TabState, TreeSelection},
+    session::{
+        MAX_EXPANDED, MAX_TABS, ProjectSessionState, TabState, TreeSelection, TreeSelectionGroup,
+    },
 };
 
 use super::*;
@@ -31,12 +33,13 @@ pub enum TreePanel {
 #[derive(Default)]
 pub(super) struct PluginTreeState {
     selected: Option<TreeSelection>,
+    group: Option<TreeSelectionGroup>,
     scroll: Option<[u32; 2]>,
 }
 
 impl PluginTreeState {
     fn is_empty(&self) -> bool {
-        self.selected.is_none() && self.scroll.is_none()
+        self.selected.is_none() && self.group.is_none() && self.scroll.is_none()
     }
 }
 
@@ -103,111 +106,242 @@ impl Workspace {
         true
     }
 
-    pub(crate) fn plugin_selection(&self, root: ServerRootId) -> Option<&TreeSelection> {
-        self.plugin_tree_by_root.get(&root)?.selected.as_ref()
-    }
-
     pub(crate) fn is_plugin_selected(&self, root: ServerRootId, id: TreeId) -> bool {
-        self.plugin_selection(root)
-            .is_some_and(|selection| self.matches_tree_selection(id, selection))
+        self.active_root == Some(root) && self.plugin_selection.contains(id)
     }
 
     pub(crate) fn select_plugin_row(&mut self, root: ServerRootId, id: TreeId) -> bool {
-        if self.active_root != Some(root) || self.is_plugin_selected(root, id) {
-            return false;
-        }
-        let Some(selection) = self.selection_identity(id) else {
-            return false;
-        };
-        self.plugin_tree_by_root.entry(root).or_default().selected = Some(selection);
-        true
+        self.active_root == Some(root) && self.plugin_selection.single(id)
     }
 
     pub(crate) fn clear_plugins_selection(&mut self) -> bool {
-        let Some(root) = self.active_root else {
-            return false;
-        };
-        self.plugin_tree_by_root
-            .get_mut(&root)
-            .is_some_and(|state| state.selected.take().is_some())
+        self.plugin_selection.clear()
     }
 
-    fn matches_tree_selection(&self, id: TreeId, saved: &TreeSelection) -> bool {
-        match (id, saved) {
-            (TreeId::Folder(id), TreeSelection::Directory(path)) => {
-                self.folders.get(&id) == Some(path)
+    fn snapshot_selection(
+        &self,
+        selection: &SelectionSet<TreeId>,
+        budget: usize,
+    ) -> (Option<TreeSelection>, Option<TreeSelectionGroup>) {
+        let mut cost = 128;
+        let mut members = Vec::new();
+        for id in selection.members() {
+            let path = match id {
+                TreeId::Folder(id) => self.folders.get(&id),
+                TreeId::File(id) => self.files.get(&id).and_then(|meta| meta.source.as_ref()),
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            cost += 128 + session_path_cost(path);
+            if cost > budget {
+                // Не восстанавливаем обрезанную группу, которая могла бы
+                // стать целью другого разрушительного действия.
+                return (None, None);
             }
-            (TreeId::File(id), TreeSelection::File(path)) => {
-                self.files.get(&id).and_then(|meta| meta.source.as_ref()) == Some(path)
-            }
-            _ => false,
+            members.push(id);
         }
+        let mut members: Vec<_> = members
+            .into_iter()
+            .filter_map(|id| self.selection_identity(id))
+            .collect();
+        members.sort_unstable();
+        let lead = selection
+            .lead()
+            .and_then(|id| self.selection_identity(id))
+            .or_else(|| members.first().cloned());
+        let anchor = selection
+            .anchor()
+            .and_then(|id| self.selection_identity(id))
+            .or_else(|| lead.clone());
+        let group = if members.len() > 1 {
+            anchor.map(|anchor| TreeSelectionGroup { members, anchor })
+        } else {
+            None
+        };
+        let cost = lead.as_ref().map_or(0, tree_selection_cost)
+            + group.as_ref().map_or(0, tree_group_cost);
+        if cost > budget {
+            (None, None)
+        } else {
+            (lead, group)
+        }
+    }
+
+    pub(super) fn save_tree_selections(&mut self, root: ServerRootId) {
+        if self.root_health(root) == Some(RootHealth::Pending) {
+            return;
+        }
+        // ID реестра живут весь epoch, поэтому переключение не копирует пути.
+        self.inactive_files_selection
+            .insert(root, std::mem::take(&mut self.tree_selection));
+        self.inactive_plugins_selection
+            .insert(root, std::mem::take(&mut self.plugin_selection));
+    }
+
+    fn resolve_saved_selection(
+        &self,
+        lead: &TreeSelection,
+        group: Option<&TreeSelectionGroup>,
+        visible_only: bool,
+    ) -> SelectionSet<TreeId> {
+        let members = group.map_or(std::slice::from_ref(lead), |g| g.members.as_slice());
+        let mut folders = HashSet::new();
+        let mut files = HashSet::new();
+        for entry in members {
+            match entry {
+                TreeSelection::Directory(path) => {
+                    folders.insert(path);
+                }
+                TreeSelection::File(path) => {
+                    files.insert(path);
+                }
+                TreeSelection::ProjectRoot => {}
+            }
+        }
+        let visible = visible_only.then(|| {
+            self.visible_nodes()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<HashSet<_>>()
+        });
+        let allowed = |id| visible.as_ref().is_none_or(|rows| rows.contains(&id));
+        let mut found = HashMap::new();
+        for (&id, path) in &self.folders {
+            if folders.contains(path) && allowed(TreeId::Folder(id)) {
+                found.insert(TreeSelection::Directory(path.clone()), TreeId::Folder(id));
+            }
+        }
+        for &id in &self.file_order {
+            let Some(path) = self.files.get(&id).and_then(|meta| meta.source.as_ref()) else {
+                continue;
+            };
+            if files.contains(path) && allowed(TreeId::File(id)) {
+                found.insert(TreeSelection::File(path.clone()), TreeId::File(id));
+            }
+        }
+        let mut result = SelectionSet::default();
+        result.restore(
+            members.iter().filter_map(|saved| found.get(saved).copied()),
+            found.get(lead).copied(),
+            group.and_then(|g| found.get(&g.anchor).copied()),
+        );
+        result
     }
 
     pub(super) fn restore_files_selection(&mut self, root: ServerRootId) {
         if self.active_root != Some(root) || self.root_health(root) == Some(RootHealth::Pending) {
             return;
         }
-        if let Some(saved) = self.tree_selection_by_root.remove(&root) {
-            self.selected_node = self
-                .visible_nodes()
-                .into_iter()
-                .find_map(|(id, _)| self.matches_tree_selection(id, &saved).then_some(id));
+        if let Some(runtime) = self.inactive_files_selection.remove(&root) {
+            self.tree_selection = runtime;
+            self.tree_selection_by_root.remove(&root);
+            self.tree_groups_by_root.remove(&root);
+        } else if let Some(saved) = self.tree_selection_by_root.remove(&root) {
+            let group = self.tree_groups_by_root.remove(&root);
+            self.tree_selection = self.resolve_saved_selection(&saved, group.as_ref(), true);
+        }
+        let plugin = self
+            .plugin_tree_by_root
+            .get_mut(&root)
+            .and_then(|state| state.selected.take().map(|lead| (lead, state.group.take())));
+        if let Some(runtime) = self.inactive_plugins_selection.remove(&root) {
+            self.plugin_selection = runtime;
+        } else if let Some((lead, group)) = plugin {
+            self.plugin_selection = self.resolve_saved_selection(&lead, group.as_ref(), false);
         }
     }
 
     /// Не восстанавливаем выбор по пути после подтверждённой замены объекта.
     pub(super) fn invalidate_tree_selections(&mut self, affects: impl Fn(&ProjectFileId) -> bool) {
-        let invalid = |selection: &TreeSelection| match selection {
-            TreeSelection::Directory(path) | TreeSelection::File(path) => affects(path),
+        let valid = |saved: &TreeSelection| match saved {
+            TreeSelection::Directory(path) | TreeSelection::File(path) => !affects(path),
             TreeSelection::ProjectRoot => false,
         };
-        if self
-            .selected_node
-            .and_then(|id| self.selection_identity(id))
-            .is_some_and(|id| invalid(&id))
-        {
-            self.selected_node = None;
-        }
-        self.tree_selection_by_root
-            .retain(|_, selection| !invalid(selection));
-        self.plugin_tree_by_root.retain(|_, state| {
-            if state.selected.as_ref().is_some_and(invalid) {
-                state.selected = None;
+        let folders = &self.folders;
+        let files = &self.files;
+        let live_valid = |id| {
+            match id {
+                TreeId::Folder(folder) => folders.get(&folder),
+                TreeId::File(file) => files.get(&file).and_then(|meta| meta.source.as_ref()),
             }
+            .is_some_and(|path| !affects(path))
+        };
+        self.tree_selection.retain(live_valid);
+        self.plugin_selection.retain(live_valid);
+        for set in self
+            .inactive_files_selection
+            .values_mut()
+            .chain(self.inactive_plugins_selection.values_mut())
+        {
+            set.retain(live_valid);
+        }
+        let roots: Vec<_> = self.tree_selection_by_root.keys().copied().collect();
+        for root in roots {
+            let mut lead = self.tree_selection_by_root.remove(&root);
+            let mut group = self.tree_groups_by_root.remove(&root);
+            retain_saved(&mut lead, &mut group, valid);
+            if let Some(lead) = lead {
+                self.tree_selection_by_root.insert(root, lead);
+            }
+            if let Some(group) = group {
+                self.tree_groups_by_root.insert(root, group);
+            }
+        }
+        self.plugin_tree_by_root.retain(|_, state| {
+            retain_saved(&mut state.selected, &mut state.group, valid);
             !state.is_empty()
         });
     }
 
     pub(super) fn clear_tree_root_state(&mut self, root: ServerRootId) {
         self.tree_selection_by_root.remove(&root);
+        self.tree_groups_by_root.remove(&root);
         self.plugin_tree_by_root.remove(&root);
+        self.inactive_files_selection.remove(&root);
+        self.inactive_plugins_selection.remove(&root);
+        if self.active_root == Some(root) {
+            self.tree_selection.clear();
+            self.plugin_selection.clear();
+        }
     }
 
     pub(super) fn revalidate_tree_root_state(&mut self, root: ServerRootId) {
+        if !self.tree_selection_by_root.contains_key(&root)
+            && self
+                .plugin_tree_by_root
+                .get(&root)
+                .is_none_or(|s| s.selected.is_none())
+        {
+            return;
+        }
+        let folders: HashSet<_> = self
+            .folders
+            .values()
+            .filter(|path| path.root_id() == root)
+            .collect();
+        let files: HashSet<_> = self
+            .file_order
+            .iter()
+            .filter_map(|id| self.files.get(id)?.source.as_ref())
+            .filter(|path| path.root_id() == root)
+            .collect();
         let exists = |saved: &TreeSelection| match saved {
-            TreeSelection::Directory(path) => self.folders.values().any(|entry| entry == path),
-            TreeSelection::File(path) => self
-                .file_order
-                .iter()
-                .any(|id| self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(path)),
+            TreeSelection::Directory(path) => folders.contains(path),
+            TreeSelection::File(path) => files.contains(path),
             TreeSelection::ProjectRoot => false,
         };
-        if self
-            .tree_selection_by_root
-            .get(&root)
-            .is_some_and(|saved| !exists(saved))
-        {
-            self.tree_selection_by_root.remove(&root);
+        let mut lead = self.tree_selection_by_root.remove(&root);
+        let mut group = self.tree_groups_by_root.remove(&root);
+        retain_saved(&mut lead, &mut group, exists);
+        if let Some(lead) = lead {
+            self.tree_selection_by_root.insert(root, lead);
         }
-        if self
-            .plugin_tree_by_root
-            .get(&root)
-            .and_then(|state| state.selected.as_ref())
-            .is_some_and(|saved| !exists(saved))
-            && let Some(state) = self.plugin_tree_by_root.get_mut(&root)
-        {
-            state.selected = None;
+        if let Some(group) = group {
+            self.tree_groups_by_root.insert(root, group);
+        }
+        if let Some(state) = self.plugin_tree_by_root.get_mut(&root) {
+            retain_saved(&mut state.selected, &mut state.group, exists);
         }
     }
 
@@ -223,9 +357,6 @@ impl Workspace {
         if !path.starts_with("plugins") || path.components().count() < min_components {
             return;
         }
-        let Some(selection) = self.selection_identity(id) else {
-            return;
-        };
         for (&folder, parent) in &self.folders {
             if parent.root_id() == root
                 && parent.relative_path() != path
@@ -234,7 +365,14 @@ impl Workspace {
                 self.expanded.insert(folder);
             }
         }
-        self.plugin_tree_by_root.entry(root).or_default().selected = Some(selection);
+        if self.active_root == Some(root) {
+            self.plugin_selection.single(id);
+        } else {
+            self.inactive_plugins_selection
+                .entry(root)
+                .or_default()
+                .single(id);
+        }
     }
 
     pub(crate) fn editor_scroll(&self, file: FileId) -> Option<[u32; 2]> {
@@ -274,54 +412,88 @@ impl Workspace {
 
     pub(crate) fn session_state(&self) -> Option<ProjectSessionState> {
         let project_id = self.project?;
-        let selected = self
-            .selected_node
-            .and_then(|id| self.selection_identity(id));
         let active = self
             .active_file
             .and_then(|id| self.files.get(&id)?.source.clone());
-        let selected_cost = selected.as_ref().map_or(0, tree_selection_cost);
         let mut fixed = 2048
             + self.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
             + self.tab_metadata_cost()
-            + selected_cost
             + active.as_ref().map_or(0, session_path_cost);
-        let tree_selection_by_root = self
-            .tree_selection_by_root
-            .iter()
-            .filter_map(|(&root, saved)| {
-                let cost = ROOT_SCROLL_METADATA_COST + tree_selection_cost(saved);
-                if fixed + cost > PROJECT_STATE_BUDGET {
-                    return None;
-                }
-                fixed += cost;
-                Some((root, saved.clone()))
-            })
-            .collect();
-        let plugins_by_root = self
-            .plugin_tree_by_root
-            .iter()
-            .filter(|(_, state)| !state.is_empty())
-            .filter_map(|(&root, state)| {
+        let mut selected = None;
+        let mut tree_selection_by_root = BTreeMap::new();
+        let mut tree_groups_by_root = BTreeMap::new();
+        let mut plugins_by_root = BTreeMap::new();
+        // Активный корень получает бюджет первым.
+        let roots = self.active_root.into_iter().chain(
+            self.server_trees
+                .iter()
+                .map(|tree| tree.id)
+                .filter(|root| Some(*root) != self.active_root),
+        );
+        for root in roots {
+            for panel in [TreePanel::Files, TreePanel::Plugins] {
                 if fixed + ROOT_SCROLL_METADATA_COST > PROJECT_STATE_BUDGET {
-                    return None;
+                    break;
                 }
                 fixed += ROOT_SCROLL_METADATA_COST;
-                let selected = state.selected.as_ref().and_then(|saved| {
-                    let cost = tree_selection_cost(saved);
-                    if fixed + cost > PROJECT_STATE_BUDGET {
-                        return None;
+                let state = self.plugin_tree_by_root.get(&root);
+                let scroll = state.and_then(|s| s.scroll).map(to_saved_scroll);
+                let active = Some(root) == self.active_root;
+                let runtime = if active && self.root_health(root) != Some(RootHealth::Pending) {
+                    Some(self.selection(panel))
+                } else {
+                    match panel {
+                        TreePanel::Files => self.inactive_files_selection.get(&root),
+                        TreePanel::Plugins => self.inactive_plugins_selection.get(&root),
                     }
+                };
+                let (lead, group) = if let Some(runtime) = runtime {
+                    self.snapshot_selection(runtime, PROJECT_STATE_BUDGET - fixed)
+                } else {
+                    match panel {
+                        TreePanel::Files => (
+                            self.tree_selection_by_root.get(&root).cloned(),
+                            self.tree_groups_by_root.get(&root).cloned(),
+                        ),
+                        TreePanel::Plugins => (
+                            state.and_then(|s| s.selected.clone()),
+                            state.and_then(|s| s.group.clone()),
+                        ),
+                    }
+                };
+                let cost = lead.as_ref().map_or(0, tree_selection_cost)
+                    + group.as_ref().map_or(0, tree_group_cost);
+                let (lead, group) = if fixed + cost > PROJECT_STATE_BUDGET {
+                    (None, None)
+                } else {
                     fixed += cost;
-                    Some(saved.clone())
-                });
-                let scroll = state.scroll.map(to_saved_scroll);
-                (selected.is_some() || scroll.is_some()).then_some((
-                    root,
-                    crate::domain::session::PluginTreeState { selected, scroll },
-                ))
-            })
-            .collect();
+                    (lead, group)
+                };
+                match panel {
+                    TreePanel::Files => {
+                        if active {
+                            selected = lead;
+                        } else if let Some(lead) = lead {
+                            tree_selection_by_root.insert(root, lead);
+                        }
+                        if let Some(group) = group {
+                            tree_groups_by_root.insert(root, group);
+                        }
+                    }
+                    TreePanel::Plugins if lead.is_some() || scroll.is_some() => {
+                        plugins_by_root.insert(
+                            root,
+                            crate::domain::session::PluginTreeState {
+                                selected: lead,
+                                group,
+                                scroll,
+                            },
+                        );
+                    }
+                    TreePanel::Plugins => {}
+                }
+            }
+        }
         let mut budget = EXPANDED_PATH_BUDGET.min(PROJECT_STATE_BUDGET.saturating_sub(fixed));
         let expanded = self
             .expanded
@@ -364,6 +536,7 @@ impl Workspace {
                 .map(|(&root, &offset)| (root, to_saved_scroll(offset)))
                 .collect(),
             tree_selection_by_root,
+            tree_groups_by_root,
             plugins_by_root,
             root_revisions: self
                 .server_trees
@@ -476,7 +649,10 @@ impl Workspace {
         if let Some(root) = state.active_root {
             self.select_root(root);
         }
-        self.selected_node = None;
+        self.tree_selection.clear();
+        self.plugin_selection.clear();
+        self.inactive_files_selection.clear();
+        self.inactive_plugins_selection.clear();
 
         // Сопоставляем лишь сохранённые ссылки, а не строим второй индекс 60k файлов.
         let wanted_files: HashSet<_> = state
@@ -511,6 +687,12 @@ impl Workspace {
                 .entry(source.root_id())
                 .or_insert_with(|| saved.clone());
         }
+        self.tree_groups_by_root = state
+            .tree_groups_by_root
+            .iter()
+            .filter(|(root, _)| current.contains(root))
+            .map(|(&root, group)| (root, group.clone()))
+            .collect();
         self.plugin_tree_by_root = state
             .plugins_by_root
             .iter()
@@ -520,6 +702,7 @@ impl Workspace {
                     root,
                     PluginTreeState {
                         selected: saved.selected.clone(),
+                        group: saved.group.clone(),
                         scroll: saved.scroll.map(from_saved_scroll),
                     },
                 )
@@ -647,4 +830,33 @@ fn to_saved_scroll(offset: [u32; 2]) -> [f32; 2] {
 }
 fn from_saved_scroll(offset: [f32; 2]) -> [u32; 2] {
     offset.map(|value| value.max(0.).round() as u32)
+}
+
+fn retain_saved(
+    lead: &mut Option<TreeSelection>,
+    group: &mut Option<TreeSelectionGroup>,
+    valid: impl Fn(&TreeSelection) -> bool,
+) {
+    if lead.as_ref().is_some_and(|entry| !valid(entry)) {
+        *lead = None;
+    }
+    if let Some(group) = group.as_mut() {
+        group.members.retain(valid);
+        if lead.is_none() {
+            *lead = group.members.first().cloned();
+        }
+        if !group.members.contains(&group.anchor)
+            && let Some(lead) = lead.as_ref()
+        {
+            group.anchor = lead.clone();
+        }
+    }
+    if group.as_ref().is_some_and(|g| g.members.len() < 2) {
+        *group = None;
+    }
+}
+
+pub fn tree_group_cost(group: &TreeSelectionGroup) -> usize {
+    128 + tree_selection_cost(&group.anchor)
+        + group.members.iter().map(tree_selection_cost).sum::<usize>()
 }

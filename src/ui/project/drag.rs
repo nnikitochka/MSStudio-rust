@@ -1,8 +1,11 @@
 //! Только геометрия и жизненный цикл жеста. Никаких путей/FS в UI.
 use super::interaction::TreeDropAreas;
 use crate::{
-    presentation::{Action, Presentation, ProjectRow, TreeItem, TreeMoveIntent, TreeMoveSeed},
-    workspace::{FileId, FolderId, TreeId},
+    presentation::{
+        Action, Presentation, ProjectRow, TreeBatchIntent, TreeBatchSeed, TreeItem, TreeMoveIntent,
+        TreeMoveSeed,
+    },
+    workspace::{FolderId, TreeId, TreePanel},
 };
 use eframe::egui::{self, Context, Event, Id, PointerButton, Pos2, Rect};
 use std::{sync::Arc, time::Duration};
@@ -12,9 +15,68 @@ const EXPAND_DELAY: f64 = 0.6;
 const EDGE: f32 = 28.;
 const KEY: &str = "project-tree-internal-drag";
 
+#[derive(Clone, Copy)]
+enum DragSeed {
+    File(TreeMoveSeed),
+    Batch(TreeBatchSeed),
+}
+
+impl DragSeed {
+    fn new(presentation: &Presentation, panel: TreePanel, node: TreeId) -> Option<Self> {
+        if let TreeId::File(file) = node
+            && !presentation.tree_selection_group(panel, node)
+        {
+            presentation.tree_move_seed_in(panel, file).map(Self::File)
+        } else {
+            presentation.tree_batch_seed(panel, node).map(Self::Batch)
+        }
+    }
+
+    fn current(self, presentation: &Presentation, panel: TreePanel) -> bool {
+        match self {
+            Self::File(seed) => {
+                seed.panel == panel
+                    && presentation.tree_move_seed_in(panel, seed.file) == Some(seed)
+            }
+            Self::Batch(seed) => seed.panel == panel && presentation.tree_batch_seed_current(seed),
+        }
+    }
+
+    fn target_valid(self, presentation: &Presentation, folder: Option<FolderId>) -> bool {
+        match self {
+            Self::File(seed) => {
+                presentation.tree_move_target_valid(TreeMoveIntent { seed, folder })
+            }
+            Self::Batch(seed) => {
+                presentation.tree_batch_target_valid(TreeBatchIntent { seed, folder })
+            }
+        }
+    }
+
+    fn drop_action(self, folder: Option<FolderId>) -> Action {
+        match self {
+            Self::File(seed) => Action::PrepareMove(TreeMoveIntent { seed, folder }),
+            Self::Batch(seed) => Action::MoveTreeBatch(TreeBatchIntent { seed, folder }),
+        }
+    }
+
+    fn expand_action(self, folder: FolderId) -> Action {
+        match self {
+            Self::File(seed) => Action::ExpandTreeDropFolder(TreeMoveIntent {
+                seed,
+                folder: Some(folder),
+            }),
+            Self::Batch(seed) => Action::ExpandBatchDropFolder(TreeBatchIntent {
+                seed,
+                folder: Some(folder),
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Held {
-    seed: TreeMoveSeed,
+    seed: DragSeed,
     label: Arc<str>,
     start: Pos2,
     dragging: bool,
@@ -109,14 +171,11 @@ fn folder_at(
     Some((folder, target, expand))
 }
 
-fn source_at(rows: &[HitRow<'_>], body: Rect, position: Pos2) -> Option<(FileId, Arc<str>)> {
+fn source_at(rows: &[HitRow<'_>], body: Rect, position: Pos2) -> Option<(TreeId, Arc<str>)> {
     let hit = rows
         .iter()
         .find(|r| r.owns_press && r.rect.intersect(body).contains(position))?;
-    let TreeId::File(id) = hit.row.id else {
-        return None;
-    };
-    Some((id, hit.row.label.clone()))
+    Some((hit.row.id, hit.row.label.clone()))
 }
 
 pub(in crate::ui) fn frame(
@@ -133,10 +192,10 @@ pub(in crate::ui) fn frame(
     if !allowed
         || egui::Popup::is_any_open(ctx)
         || !ctx.input(|i| i.focused)
-        || state.held.as_ref().is_some_and(|held| {
-            held.seed.panel != areas.panel
-                || presentation.tree_move_seed_in(areas.panel, held.seed.file) != Some(held.seed)
-        })
+        || state
+            .held
+            .as_ref()
+            .is_some_and(|held| !held.seed.current(presentation, areas.panel))
     {
         cancel(ctx);
         return None;
@@ -175,9 +234,13 @@ pub(in crate::ui) fn frame(
                     state.consumed_frame = Some(frame);
                 } else if modifiers.is_none()
                     && unobscured(pos)
-                    && let Some((file, label)) = source_at(rows, areas.viewport, pos)
-                    && let Some(seed) = presentation.tree_move_seed_in(areas.panel, file)
+                    && let Some((node, label)) = source_at(rows, areas.viewport, pos)
+                    && let Some(seed) = DragSeed::new(presentation, areas.panel, node)
                 {
+                    let label = match seed {
+                        DragSeed::Batch(batch) => presentation.tree_batch_drag_label(batch, label),
+                        DragSeed::File(_) => label,
+                    };
                     state.held = Some(Held {
                         seed,
                         label,
@@ -205,12 +268,8 @@ pub(in crate::ui) fn frame(
                     if unobscured(pos)
                         && let Some((folder, _, _)) = folder_at(rows, areas, pos)
                     {
-                        let intent = TreeMoveIntent {
-                            seed: held.seed,
-                            folder,
-                        };
-                        if presentation.tree_move_target_valid(intent) {
-                            actions.push(Action::PrepareMove(intent));
+                        if held.seed.target_valid(presentation, folder) {
+                            actions.push(held.seed.drop_action(folder));
                         }
                     }
                 }
@@ -237,12 +296,7 @@ pub(in crate::ui) fn frame(
     {
         let target = folder_at(rows, areas, position)
             .filter(|_| unobscured(position))
-            .filter(|(folder, _, _)| {
-                presentation.tree_move_target_valid(TreeMoveIntent {
-                    seed: held.seed,
-                    folder: *folder,
-                })
-            });
+            .filter(|(folder, _, _)| held.seed.target_valid(presentation, *folder));
         if let Some(folder) = target.and_then(|(_, _, folder)| folder) {
             let since = held
                 .hover
@@ -250,10 +304,7 @@ pub(in crate::ui) fn frame(
                 .map_or(now, |(_, since)| since);
             held.hover = Some((folder, since));
             if now - since >= EXPAND_DELAY {
-                actions.push(Action::ExpandTreeDropFolder(TreeMoveIntent {
-                    seed: held.seed,
-                    folder: Some(folder),
-                }));
+                actions.push(held.seed.expand_action(folder));
                 held.hover = Some((folder, now + 60.));
                 ctx.request_repaint();
             } else if since <= now {
@@ -281,7 +332,7 @@ mod tests {
     use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         presentation::{FileKind, FolderKind},
-        workspace::{FolderId, TreePanel},
+        workspace::{FileId, FolderId, TreePanel},
     };
 
     fn test_areas(body: Rect, blank: Rect, rows: &[HitRow<'_>]) -> TreeDropAreas {
@@ -308,6 +359,7 @@ mod tests {
             depth: 0,
             item,
             selected: false,
+            lead: false,
             parent,
             select_action: Action::Unavailable,
             activate_action: Action::Unavailable,

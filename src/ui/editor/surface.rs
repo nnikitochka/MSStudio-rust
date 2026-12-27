@@ -184,6 +184,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::SelectRoot(_)
         | Action::PrepareDelete(_)
         | Action::PrepareMove(_)
+        | Action::PrepareTreeBatch(..)
+        | Action::MoveTreeBatch(_)
         | Action::AddServerRoot
         | Action::ChangeRootPath(_)
         | Action::RemoveServerRoot(_)
@@ -225,6 +227,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::UndoTreeFile
         | Action::PasteTreeFile(_)
         | Action::ClearTreeSelection(..)
+        | Action::SelectTreeMember(..)
+        | Action::SelectAllTree(..)
         | Action::OpenFileExternally(_, _)
         | Action::SelectTreeNode(_)
         | Action::ActivateTreeNode(_)
@@ -248,8 +252,13 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::SetTreeScroll(..)
         | Action::SetPluginsScroll(..)
         | Action::ExpandTreeDropFolder(_)
+        | Action::ExpandBatchDropFolder(_)
+        | Action::ResolveTreeBatch(_)
+        | Action::CancelTreeCut
+        | Action::TreePasteAmbiguous
         | Action::SetEditorScroll(..)
         | Action::MoveTreeSelection(_)
+        | Action::MoveTreeRange(..)
         | Action::CaretRevealHandled(_)
         | Action::RetrySave(_)
         | Action::SaveNbt(_)

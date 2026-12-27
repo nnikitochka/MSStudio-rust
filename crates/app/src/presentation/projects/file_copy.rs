@@ -64,13 +64,33 @@ impl Presentation {
             && self.switcher.is_none()
             && !self.show_menu
     }
+    pub fn tree_cut_action(&self) -> Option<Action> {
+        if !self.file_keyboard_focus() {
+            return None;
+        }
+        let panel = self.tree_operation_panel();
+        let seed = self.tree_batch_seed(panel, self.focused_tree_node()?)?;
+        Some(Action::PrepareTreeBatch(seed, BatchCommand::Cut))
+    }
+
     pub fn tree_clipboard_actions(&self, copy: bool, paste: bool) -> Vec<Action> {
         let target = self.focused_tree_node();
+        let panel = self.tree_operation_panel();
         let mut actions = Vec::new();
-        if copy && let Some(TreeId::File(file)) = target {
-            actions.push(Action::CopyTreeFile(file));
+        if copy && let Some(target) = target {
+            if let Some(seed) = self.tree_batch_seed(panel, target)
+                && seed.group
+            {
+                actions.push(Action::PrepareTreeBatch(seed, BatchCommand::Copy));
+            } else if let TreeId::File(file) = target {
+                actions.push(Action::CopyTreeFile(file));
+            }
         }
         if paste {
+            if self.workspace.tree_selection_count(panel) > 1 {
+                actions.push(Action::TreePasteAmbiguous);
+                return actions;
+            }
             match (self.focus, target) {
                 (_, Some(target)) => actions.push(Action::PasteTreeFile(Some(target))),
                 (FocusTarget::Panel(PanelId::Project), None) => {
@@ -137,7 +157,7 @@ impl Presentation {
     pub(in crate::presentation) fn file_paste_available(&self, target: Option<TreeId>) -> bool {
         cfg!(any(target_os = "linux", windows))
             && self.root_actions_available()
-            && self.clipboard_current().is_some()
+            && (self.clipboard_current().is_some() || self.batch_clipboard_current().is_some())
             && self.destination(target).is_some()
     }
 
@@ -161,6 +181,7 @@ impl Presentation {
                 self.workspace.sources_have_pending_data(&aliases)
             });
         self.projects.file_clipboard = None;
+        self.clear_batch_clipboard();
         self.projects.delete_notice = None;
         self.projects.move_notice = None;
         if pending {
@@ -178,6 +199,9 @@ impl Presentation {
     pub(in crate::presentation) fn request_paste(&mut self, target: Option<TreeId>) -> Effect {
         if !self.root_actions_available() {
             return Effect::None;
+        }
+        if self.projects.batch_clipboard.is_some() {
+            return self.request_batch_paste(target);
         }
         let Some(clipboard) = self.clipboard_current().cloned() else {
             if self.projects.file_clipboard.take().is_some() {

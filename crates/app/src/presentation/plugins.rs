@@ -281,6 +281,10 @@ impl Presentation {
                 parent,
                 item,
                 selected: self.workspace.is_plugin_selected(root, id),
+                lead: self
+                    .workspace
+                    .tree_selection_lead(crate::workspace::TreePanel::Plugins)
+                    == Some(id),
                 select_action: Action::SelectPluginNode(target),
                 activate_action: Action::ActivatePluginNode(target),
                 disclosure_action: disclosure.then_some(Action::TogglePluginFolder(target)),
@@ -336,12 +340,13 @@ impl Presentation {
             return None;
         }
         let root = self.workspace.active_root()?;
-        self.workspace.plugin_selection(root)?;
+        self.workspace
+            .tree_selection_lead(crate::workspace::TreePanel::Plugins)?;
         self.plugins_model()
             .rows
             .into_iter()
             .find_map(|entry| match entry {
-                PluginRow::Tree { row, .. } if row.selected => Some(PluginTarget {
+                PluginRow::Tree { row, .. } if row.lead => Some(PluginTarget {
                     root,
                     epoch: self.workspace.epoch(),
                     node: row.id,
@@ -378,7 +383,14 @@ impl Presentation {
             return false;
         }
         self.workspace.toggle_folder(folder);
-        self.select_plugin_node(target);
+        if self
+            .workspace
+            .tree_selection_lead(crate::workspace::TreePanel::Plugins)
+            .is_none()
+        {
+            self.workspace.select_plugin_row(target.root, target.node);
+        }
+        self.focus_panel(PanelId::Plugins);
         true
     }
 
@@ -402,6 +414,14 @@ impl Presentation {
     }
 
     pub(super) fn move_plugin_selection(&mut self, movement: TreeMovement) -> bool {
+        self.move_plugin_selection_mode(movement, crate::workspace::TreeSelectionMode::Replace)
+    }
+
+    pub(super) fn move_plugin_selection_mode(
+        &mut self,
+        movement: TreeMovement,
+        mode: crate::workspace::TreeSelectionMode,
+    ) -> bool {
         if !self.panel_visible(PanelId::Plugins) {
             return false;
         }
@@ -417,7 +437,7 @@ impl Presentation {
         let Some(root) = model.root else {
             return false;
         };
-        let selected = rows.iter().position(|row| row.selected);
+        let selected = rows.iter().position(|row| row.lead);
         let target = match (movement, selected) {
             (TreeMovement::First, _) | (_, None) => rows.first().copied(),
             (TreeMovement::Last, _) => rows.last().copied(),
@@ -462,12 +482,35 @@ impl Presentation {
                     .copied()
             }
         };
-        target.is_some_and(|row| {
-            self.select_plugin_node(PluginTarget {
-                root,
-                epoch: model.epoch,
-                node: row.id,
-            })
-        })
+        let Some(row) = target else {
+            return false;
+        };
+        let visible: Vec<_> = rows.iter().map(|row| row.id).collect();
+        self.workspace.choose_tree_selection(
+            crate::workspace::TreePanel::Plugins,
+            row.id,
+            mode,
+            &visible,
+        )
+    }
+
+    pub(super) fn tree_selection_rows(&self, panel: crate::workspace::TreePanel) -> Vec<TreeId> {
+        match panel {
+            crate::workspace::TreePanel::Files => self
+                .workspace
+                .visible_nodes()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+            crate::workspace::TreePanel::Plugins => self
+                .plugins_model()
+                .rows
+                .into_iter()
+                .filter_map(|row| match row {
+                    PluginRow::Tree { row, .. } => Some(row.id),
+                    _ => None,
+                })
+                .collect(),
+        }
     }
 }

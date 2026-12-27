@@ -85,6 +85,10 @@ impl<'a> TreeInteraction<'a> {
         }
     }
 
+    pub(super) fn scope(&self) -> Option<(TreePanel, ServerRootId, u64)> {
+        Some((self.panel, self.root?, self.epoch))
+    }
+
     pub(super) fn row(&mut self, row: &'a ProjectRow, rect: Rect, owns_press: bool) {
         if self.root.is_some() && rect.is_positive() {
             self.rows.push(drag::HitRow {

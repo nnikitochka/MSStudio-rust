@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     Align, Align2, Color32, Context, FontFamily, FontId, Id, IdSalt, Layout, Painter, Pos2, Rect,
-    ScrollArea, Ui, UiBuilder, epaint::Galley, pos2, scroll_area::State, vec2,
+    ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, epaint::Galley, pos2, scroll_area::State, vec2,
 };
 
 use crate::{
@@ -352,7 +352,7 @@ impl Studio {
             return;
         }
         let enabled = ui.is_enabled();
-        let selection = panel.rows.iter().find(|row| row.selected).map(|row| row.id);
+        let selection = panel.rows.iter().find(|row| row.lead).map(|row| row.id);
         let scroll_to = if enabled {
             ui.ctx().data_mut(|data| {
                 let id = Id::unique(("project-last-rendered-selection", panel.epoch, panel.root));
@@ -481,8 +481,14 @@ impl Studio {
                 .with_max_y(origin + padding + end as f32 * height);
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rect), |ui| {
                 for row in &panel.rows[first..end] {
-                    let (_, row_bounds, owns_press) =
-                        self.tree_row(ui, body, row, panel.active, None, actions);
+                    let (_, row_bounds, owns_press) = self.tree_row(
+                        ui,
+                        body,
+                        row,
+                        panel.active,
+                        (None, interaction.scope()),
+                        actions,
+                    );
                     interaction.row(row, row_bounds.intersect(ui.clip_rect()), owns_press);
                 }
             });
@@ -512,16 +518,23 @@ impl Studio {
         viewport: Rect,
         model: &ProjectRow,
         active: bool,
-        version: Option<&str>,
+        (version, scope): (
+            Option<&str>,
+            Option<(
+                crate::workspace::TreePanel,
+                msstudio::projects::ServerRootId,
+                u64,
+            )>,
+        ),
         actions: &mut Vec<Action>,
     ) -> (bool, Rect, bool) {
         let label = model.label.as_ref();
-        let galley = layout_label(
-            ui.painter(),
-            label,
-            bold_label(model),
-            color(self.palette.primary),
-        );
+        let label_color = if self.presentation.tree_cut_mark(model.id) {
+            self.palette.tree_cut
+        } else {
+            self.palette.primary
+        };
+        let galley = layout_label(ui.painter(), label, bold_label(model), color(label_color));
         let suffix = layout_version_suffix(ui.painter(), version, self.palette);
         let label_width = galley.size().x + suffix.as_ref().map_or(0., |galley| galley.size().x);
         let (_, row) = ui.allocate_space(vec2(0., metrics::TREE_ROW_HEIGHT));
@@ -558,19 +571,18 @@ impl Studio {
         let select_rect = disclosure
             .as_ref()
             .map_or(row, |(_, rect, _)| row.with_min_x(rect.right()));
-        let response =
-            if matches!(model.id, TreeId::File(_)) && cfg!(any(target_os = "linux", windows)) {
-                use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
-                let response = ui.interact(
-                    select_rect,
-                    ui.make_persistent_id(("tree-row", model.id)),
-                    Sense::click_and_drag(),
-                );
-                response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-                response.on_hover_cursor(CursorIcon::PointingHand)
-            } else {
-                interactive(ui, ("tree-row", model.id), select_rect, label)
-            };
+        let response = if cfg!(any(target_os = "linux", windows)) {
+            use eframe::egui::{CursorIcon, Role, Sense, WidgetInfo};
+            let response = ui.interact(
+                select_rect,
+                ui.make_persistent_id(("tree-row", model.id)),
+                Sense::click_and_drag(),
+            );
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            interactive(ui, ("tree-row", model.id), select_rect, label)
+        };
         let hovered =
             response.hovered() || disclosure.as_ref().is_some_and(|(_, _, r)| r.hovered());
         if model.selected || hovered {
@@ -586,6 +598,21 @@ impl Studio {
                 } else {
                     self.palette.row_hover
                 }),
+            );
+        }
+        if model.lead
+            && active
+            && model.selected
+            && cfg!(any(target_os = "linux", windows))
+            && scope.is_some_and(|(panel, _, _)| {
+                self.presentation.tree_selection_group(panel, model.id)
+            })
+        {
+            ui.painter().rect_stroke(
+                geometry.selection.shrink(0.5),
+                metrics::TREE_SELECTION_RADIUS,
+                Stroke::new(1., color(self.palette.outline)),
+                StrokeKind::Inside,
             );
         }
         let painter = ui.painter();
@@ -605,10 +632,43 @@ impl Studio {
             && response.clicked()
         {
             actions.push(action);
-        } else if response.double_clicked() {
-            actions.push(model.activate_action);
-        } else if response.clicked() || response.secondary_clicked() {
-            actions.push(model.select_action);
+        } else {
+            use crate::workspace::TreeSelectionMode;
+            let modifiers = ui.input(|input| {
+                input
+                    .raw
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        eframe::egui::Event::PointerButton {
+                            pos,
+                            pressed: false,
+                            modifiers,
+                            ..
+                        } if select_rect.contains(*pos) => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(input.modifiers)
+            });
+            let mode = if response.secondary_clicked() {
+                TreeSelectionMode::Context
+            } else if modifiers.command && modifiers.shift {
+                TreeSelectionMode::Extend
+            } else if modifiers.shift {
+                TreeSelectionMode::Range
+            } else if modifiers.command {
+                TreeSelectionMode::Toggle
+            } else {
+                TreeSelectionMode::Replace
+            };
+            if response.double_clicked() && mode == TreeSelectionMode::Replace {
+                actions.push(model.activate_action);
+            } else if response.clicked() || response.secondary_clicked() {
+                actions.push(scope.map_or(model.select_action, |(panel, root, epoch)| {
+                    Action::SelectTreeMember(panel, root, epoch, model.id, mode)
+                }));
+            }
         }
         if !ui.is_enabled()
             || !ui.ctx().input(|input| input.focused)
@@ -697,6 +757,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                lead: false,
                 parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
@@ -745,6 +806,7 @@ mod tests {
         panel.restore_scroll = None;
         panel.scroll = Some([0, 0]); // Снимок UI имеет приоритет над моделью.
         panel.rows[180].selected = true;
+        panel.rows[180].lead = true;
         assert!(frame(&panel, true).is_empty());
         assert_eq!(
             State::load(&context, frozen_id).unwrap().clamped_offset(),
@@ -784,6 +846,7 @@ mod tests {
                 depth: 0,
                 item: TreeItem::File(FileKind::Text),
                 selected: false,
+                lead: false,
                 parent: None,
                 select_action: Action::Unavailable,
                 activate_action: Action::Unavailable,
@@ -813,6 +876,7 @@ mod tests {
         panel.scroll = Some([37, 1200]);
         panel.restore_scroll = Some(TreeScrollRestore::Session);
         panel.rows[180].selected = true;
+        panel.rows[180].lead = true;
         // Выделение из сессии не перебивает восстановленное смещение.
         let actions = frame(&panel, vec![Action::SelectRoot(proxy)]);
         assert_eq!(offset(game), vec2(37., 1200.));
@@ -840,6 +904,7 @@ mod tests {
         panel.root = Some(game);
         panel.scroll = Some([37, 1200]);
         panel.rows[180].selected = true;
+        panel.rows[180].lead = true;
         frame(&panel, vec![]);
         // egui применяет рассчитанную цель в следующем кадре.
         panel.restore_scroll = None;
@@ -898,6 +963,7 @@ mod tests {
                     depth: 0,
                     item: TreeItem::File(FileKind::Text),
                     selected: false,
+                    lead: false,
                     parent: None,
                     select_action: Action::Unavailable,
                     activate_action: Action::Unavailable,

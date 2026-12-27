@@ -23,6 +23,11 @@ use super::{
     Presentation,
 };
 
+mod batch;
+pub use batch::{
+    BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
+    TreeBatchIntent, TreeBatchSeed,
+};
 mod deletion;
 mod large_text;
 pub use large_text::{LargeDialogModel, LargePageAction, LargeReadRequest};
@@ -163,6 +168,7 @@ pub enum ProjectOperation {
     },
     BrowseDirectory(&'static str),
     UndoFile(Box<UndoTask>),
+    Batch(Box<BatchWork>),
     PrepareCopy(Box<CopyTask>),
     PasteFile {
         clipboard: Arc<PreparedCopy>,
@@ -271,6 +277,7 @@ pub enum ProjectCompletion {
     },
     Picked(Result<Option<PathBuf>, ()>),
     Undone(UndoUpdate),
+    Batch(BatchCompletion),
     CopyPrepared {
         task: Box<CopyTask>,
         result: Result<Arc<PreparedCopy>, ProjectError>,
@@ -377,7 +384,10 @@ pub(super) struct Projects {
     pending_read: Option<(FileId, bool)>,
     pub(super) large_confirmation: Option<large_text::LargeConfirmation>,
     large_serial: u64,
-    undo_history: Vec<undo::UndoEntry>,
+    undo_history: Vec<undo::UndoHistoryEntry>,
+    batch_serial: u64,
+    batch: batch::BatchState,
+    batch_clipboard: Option<batch::BatchClipboard>,
     undo: undo::UndoState,
     file_clipboard: Option<(u64, Arc<PreparedCopy>)>,
     copy_pending: Option<file_copy::CopyPending>,
@@ -451,6 +461,7 @@ impl Projects {
             | ProjectOperation::ReadFullFile { .. } => Key::ProjectReadingFile,
             ProjectOperation::BrowseDirectory(_) => Key::ProjectChoosingFolder,
             ProjectOperation::UndoFile(_) => Key::ProjectUndoRunning,
+            ProjectOperation::Batch(work) => work.status(),
             ProjectOperation::PrepareCopy(_) => Key::ProjectCopyChecking,
             ProjectOperation::PasteFile { .. } => Key::ProjectCopyPasting,
             ProjectOperation::PrepareMove(_) => Key::ProjectMoveChecking,
@@ -653,6 +664,7 @@ impl Presentation {
             || self.delete_active()
             || self.move_active()
             || self.undo_active()
+            || self.batch_active()
             || self.projects.materials.is_some()
             || self.projects.run_settings.is_some()
             || self.tree_path_picker.is_some()
@@ -1195,9 +1207,12 @@ impl Presentation {
         };
         if barrier {
             self.undo_barrier();
+            self.clear_batch_clipboard();
         }
         let completion = match completion {
             ProjectCompletion::Undone(update) => return self.complete_undo(update),
+            ProjectCompletion::Batch(completion) => return self.complete_batch(completion),
+            ProjectCompletion::Failed if self.batch_worker_failed() => return Effect::Changed,
             ProjectCompletion::Failed if self.undo_worker_failed() => return Effect::Changed,
             ProjectCompletion::CopyPrepared { task, result } => {
                 return self.complete_copy_prepare(task, result);
@@ -1252,6 +1267,7 @@ impl Presentation {
                 unreachable!("material completion handled above")
             }
             ProjectCompletion::Undone(_)
+            | ProjectCompletion::Batch(_)
             | ProjectCompletion::CopyPrepared { .. }
             | ProjectCompletion::Pasted(_)
             | ProjectCompletion::MovePrepared { .. }
@@ -1268,6 +1284,7 @@ impl Presentation {
             }
             ProjectCompletion::Opened(Ok((project, workspace))) => {
                 session.file_clipboard = None;
+                session.batch_clipboard = None;
                 session.delete_notice = None;
                 session.move_notice = None;
                 session.remember(project);
@@ -1296,6 +1313,7 @@ impl Presentation {
             }
             ProjectCompletion::Created(Ok((project, workspace))) => {
                 session.file_clipboard = None;
+                session.batch_clipboard = None;
                 session.delete_notice = None;
                 session.move_notice = None;
                 session.remember(project);
@@ -1765,6 +1783,7 @@ pub(super) fn error_key(error: ProjectError) -> Key {
         ProjectError::DeleteChanged => Key::ProjectDeleteChanged,
         ProjectError::DeleteHasDraft => Key::ProjectDeleteHasDraft,
         ProjectError::DeleteDraftUnverifiable => Key::ProjectDeleteDraftUnverifiable,
+        ProjectError::BatchLimit => Key::ProjectBatchLimit,
         ProjectError::DeleteAliasLimit => Key::ProjectDeleteAliasLimit,
         ProjectError::DeleteTrashUnavailable => Key::ProjectDeleteTrashUnavailable,
         ProjectError::DeleteUnsupported => Key::ProjectDeleteUnsupported,

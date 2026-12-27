@@ -12,7 +12,7 @@ struct ShortcutState {
     ctrl_down: bool,
 }
 fn ctrl(modifiers: Modifiers) -> bool {
-    modifiers.ctrl && !modifiers.alt && !modifiers.shift
+    (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift
 }
 
 fn consume(
@@ -253,6 +253,33 @@ pub(super) fn take_picker_absolute(ctx: &Context, popup_focused: bool) -> bool {
             }
         });
         absolute
+    })
+}
+
+pub(in crate::ui) fn take_cut(ctx: &Context, tree_focused: bool) -> bool {
+    if !tree_focused {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        let mut cut = false;
+        input.events.retain(|event| match event {
+            Event::Cut => {
+                cut = true;
+                false
+            }
+            Event::Key {
+                key: Key::X,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if ctrl(*modifiers) => {
+                cut |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        cut
     })
 }
 

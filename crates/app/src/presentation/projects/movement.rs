@@ -79,7 +79,8 @@ impl Presentation {
         !matches!(self.projects.movement, MoveState::Idle)
     }
     pub fn file_mutation_running(&self) -> bool {
-        self.delete_moving()
+        self.batch_running()
+            || self.delete_moving()
             || self.naming_running()
             || self.undo_running()
             || self.paste_running()

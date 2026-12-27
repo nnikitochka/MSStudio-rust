@@ -19,6 +19,45 @@ pub(super) struct UndoEntry {
     receipt: Arc<UndoReceipt>,
 }
 #[derive(Clone, Debug)]
+pub(super) enum UndoHistoryEntry {
+    Single(UndoEntry),
+    Group(super::batch::BatchReceipts),
+}
+
+impl UndoHistoryEntry {
+    fn single(&self) -> Option<&UndoEntry> {
+        match self {
+            Self::Single(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Group(receipts) => receipts.0.len(),
+        }
+    }
+
+    fn rebase(&mut self, update: &crate::domain::projects::UndoRebase) {
+        match self {
+            Self::Single(entry) => {
+                if let Some(receipt) = Arc::get_mut(&mut entry.receipt) {
+                    receipt.rebase(update);
+                }
+            }
+            Self::Group(receipts) => {
+                if let Some(receipts) = Arc::get_mut(&mut receipts.0) {
+                    for receipt in receipts {
+                        receipt.rebase(update);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct UndoTask {
     pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
@@ -110,15 +149,71 @@ impl Presentation {
             self.undo_barrier();
             return;
         }
-        let history = &mut self.projects.undo_history;
-        if history.len() >= MAX_UNDO {
-            history.remove(0);
-        }
-        history.push(UndoEntry {
+        self.push_undo(UndoHistoryEntry::Single(UndoEntry {
             epoch: self.workspace.epoch(),
             receipt: Arc::new(receipt),
-        });
+        }));
     }
+
+    fn push_undo(&mut self, entry: UndoHistoryEntry) {
+        // Каждая запись удерживает физические доказательства. Ограничиваем
+        // и число действий, и число receipt, не обрезая отдельную группу.
+        const MAX_RECEIPTS: usize = 128;
+        let history = &mut self.projects.undo_history;
+        while !history.is_empty()
+            && (history.len() >= MAX_UNDO
+                || history.iter().map(UndoHistoryEntry::count).sum::<usize>() + entry.count()
+                    > MAX_RECEIPTS)
+        {
+            history.remove(0);
+        }
+        if entry.count() <= MAX_RECEIPTS {
+            history.push(entry);
+        }
+    }
+
+    pub(super) fn record_group_undo(&mut self, receipts: Vec<UndoReceipt>) {
+        if receipts.is_empty()
+            || receipts
+                .iter()
+                .any(|receipt| Some(receipt.project()) != self.workspace.project_id())
+        {
+            self.undo_barrier();
+            return;
+        }
+        self.push_undo(UndoHistoryEntry::Group(super::batch::BatchReceipts(
+            Arc::new(receipts),
+        )));
+    }
+
+    pub(super) fn finish_group_undo(
+        &mut self,
+        count: usize,
+        rebases: &[crate::domain::projects::UndoRebase],
+    ) {
+        let Some(UndoHistoryEntry::Group(receipts)) = self.projects.undo_history.last_mut() else {
+            self.undo_barrier();
+            return;
+        };
+        let Some(receipts) = Arc::get_mut(&mut receipts.0) else {
+            self.undo_barrier();
+            return;
+        };
+        if count > receipts.len() {
+            self.undo_barrier();
+            return;
+        }
+        receipts.truncate(receipts.len() - count);
+        if receipts.is_empty() {
+            self.projects.undo_history.pop();
+        }
+        for rebase in rebases {
+            for entry in &mut self.projects.undo_history {
+                entry.rebase(rebase);
+            }
+        }
+    }
+
     pub(super) fn undo_barrier(&mut self) {
         self.projects.undo_history.clear();
     }
@@ -134,11 +229,10 @@ impl Presentation {
     fn undo_entry_current(&self, entry: &UndoEntry) -> bool {
         entry.epoch == self.workspace.epoch()
             && self.workspace.project_id() == Some(entry.receipt.project())
-            && self
-                .projects
-                .undo_history
-                .last()
-                .is_some_and(|top| Arc::ptr_eq(&top.receipt, &entry.receipt))
+            && self.projects.undo_history.last().is_some_and(|top| {
+                top.single()
+                    .is_some_and(|top| Arc::ptr_eq(&top.receipt, &entry.receipt))
+            })
             && self
                 .projects
                 .active_project()
@@ -153,6 +247,10 @@ impl Presentation {
         let Some(entry) = self.projects.undo_history.last().cloned() else {
             self.projects.notice = Some(Key::ProjectUndoEmpty);
             return Effect::Changed;
+        };
+        let entry = match entry {
+            UndoHistoryEntry::Single(entry) => entry,
+            UndoHistoryEntry::Group(receipts) => return self.request_group_undo(receipts),
         };
         let error = (!self.undo_entry_current(&entry)).then_some(Key::ProjectUndoChanged);
         self.close_search();
@@ -214,12 +312,10 @@ impl Presentation {
         match decision {
             UndoDecision::Cancel => return Effect::Changed,
             UndoDecision::Forget if error.is_some() => {
-                if self
-                    .projects
-                    .undo_history
-                    .last()
-                    .is_some_and(|top| Arc::ptr_eq(&top.receipt, &entry.receipt))
-                {
+                if self.projects.undo_history.last().is_some_and(|top| {
+                    top.single()
+                        .is_some_and(|top| Arc::ptr_eq(&top.receipt, &entry.receipt))
+                }) {
                     self.projects.undo_history.pop();
                 }
                 self.projects.notice = Some(Key::ProjectUndoForgotten);
@@ -309,18 +405,15 @@ impl Presentation {
 
         match update.result {
             Ok(outcome) => {
-                if self
-                    .projects
-                    .undo_history
-                    .last()
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.receipt, &update.task.receipt))
-                {
+                if self.projects.undo_history.last().is_some_and(|entry| {
+                    entry
+                        .single()
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.receipt, &update.task.receipt))
+                }) {
                     self.projects.undo_history.pop();
                     if let Some(rebase) = outcome.rebase {
                         for entry in &mut self.projects.undo_history {
-                            if let Some(receipt) = Arc::get_mut(&mut entry.receipt) {
-                                receipt.rebase(&rebase);
-                            }
+                            entry.rebase(&rebase);
                         }
                     }
                 } else {
@@ -338,6 +431,25 @@ impl Presentation {
                             &aliases,
                             &update.trees,
                             update.task.panel,
+                        );
+                    }
+                    UndoChange::MovedDirectory {
+                        destination,
+                        aliases,
+                        prefixes,
+                    } => {
+                        let invalidated: Vec<_> = aliases
+                            .source_aliases
+                            .into_iter()
+                            .chain(aliases.destination_aliases)
+                            .collect();
+                        scan_failed |= !self.workspace.apply_batch_prefixes(
+                            &prefixes,
+                            &invalidated,
+                            &[destination],
+                            &update.trees,
+                            update.task.panel,
+                            true,
                         );
                     }
                     UndoChange::Removed(aliases) => {

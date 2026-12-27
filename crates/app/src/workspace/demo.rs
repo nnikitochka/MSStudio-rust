@@ -239,7 +239,11 @@ pub(super) fn workspace() -> Workspace {
             FolderId::Package,
             FolderId::Resources,
         ]),
-        selected_node: Some(TreeId::File(FileId::Plugin)),
+        tree_selection: {
+            let mut selected = super::SelectionSet::default();
+            selected.single(TreeId::File(FileId::Plugin));
+            selected
+        },
         ..Workspace::default()
     }
 }

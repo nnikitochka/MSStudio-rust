@@ -86,6 +86,7 @@ fn example(project: &Project) -> SessionState {
             tree_scroll: Some([8.0, 900.5]),
             tree_scroll_by_root: BTreeMap::new(),
             tree_selection_by_root: BTreeMap::new(),
+            tree_groups_by_root: BTreeMap::new(),
             plugins_by_root: BTreeMap::new(),
             root_revisions: Default::default(),
             panels: PanelState {

@@ -1,0 +1,1132 @@
+//! Общая координация групповых файловых операций. UI передаёт ограниченное
+//! намерение, worker проверяет и закрепляет настоящие записи до подтверждения.
+use super::{path_display::display_path, *};
+use crate::{
+    domain::{
+        project_files::ProjectTree,
+        projects::{
+            BatchError, BatchOutcome, BatchTarget, BatchUndoOutcome, EntryKind, EntryOperand,
+            MAX_BATCH_ENTRIES, PrefixChange, PreparedEntries, PreparedTreeBatch, SelectionRequest,
+            TreeChange, TreeOperation, UndoChange, UndoFailure, UndoReceipt, UndoRequest,
+        },
+    },
+    workspace::{FolderId, TreeId, TreePanel},
+};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TreeBatchSeed {
+    pub panel: TreePanel,
+    pub root: ServerRootId,
+    pub epoch: u64,
+    pub revision: u64,
+    /// Группа захватывается по выбранной строке; иначе одна строка.
+    pub anchor: TreeId,
+    pub group: bool,
+    selection_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TreeBatchIntent {
+    pub seed: TreeBatchSeed,
+    pub folder: Option<FolderId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum BatchCommand {
+    Copy,
+    Cut,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchOwner {
+    epoch: u64,
+    pub panel: TreePanel,
+    pub project: ProjectId,
+    serial: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchReceipts(pub Arc<Vec<UndoReceipt>>);
+
+impl PartialEq for BatchReceipts {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for BatchReceipts {}
+
+#[derive(Debug, PartialEq)]
+pub enum BatchInput {
+    New(SelectionRequest, TreeOperation),
+    Clipboard(Arc<PreparedEntries>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BatchWork {
+    Clipboard {
+        owner: BatchOwner,
+        request: SelectionRequest,
+        operation: TreeOperation,
+    },
+    Prepare {
+        owner: BatchOwner,
+        input: BatchInput,
+        target: BatchTarget,
+        protected: Vec<ProjectFileId>,
+        aliases: Vec<ProjectFileId>,
+    },
+    Commit {
+        owner: BatchOwner,
+        prepared: Box<PreparedTreeBatch>,
+        expected: Project,
+        protected: Vec<ProjectFileId>,
+        loaded_roots: Vec<ServerRootId>,
+    },
+    Undo {
+        owner: BatchOwner,
+        receipts: BatchReceipts,
+        request: UndoRequest,
+        loaded_roots: Vec<ServerRootId>,
+    },
+}
+
+impl BatchWork {
+    pub fn status(&self) -> Key {
+        match self {
+            Self::Clipboard { .. } | Self::Prepare { .. } => Key::ProjectBatchChecking,
+            Self::Commit { .. } => Key::ProjectBatchRunning,
+            Self::Undo { .. } => Key::ProjectUndoRunning,
+        }
+    }
+
+    pub fn mutates_files(&self) -> bool {
+        matches!(self, Self::Commit { .. } | Self::Undo { .. })
+    }
+}
+
+type Trees = Vec<(ServerRootId, Result<ProjectTree, ProjectError>)>;
+
+pub enum BatchCompletion {
+    Clipboard(BatchOwner, Result<Arc<PreparedEntries>, ProjectError>),
+    Prepared(BatchOwner, Result<Box<PreparedTreeBatch>, ProjectError>),
+    Committed(BatchOwner, BatchOutcome, Trees, bool),
+    Undone(BatchOwner, BatchUndoOutcome, Trees, bool),
+}
+
+pub(super) struct BatchClipboard {
+    epoch: u64,
+    prepared: Arc<PreparedEntries>,
+    marks: HashSet<ProjectFileId>,
+}
+
+impl BatchClipboard {
+    fn new(epoch: u64, prepared: Arc<PreparedEntries>) -> Self {
+        let marks = if prepared.operation() == TreeOperation::Move {
+            prepared
+                .request()
+                .sources
+                .iter()
+                .map(|operand| operand.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        Self {
+            epoch,
+            prepared,
+            marks,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) enum BatchState {
+    #[default]
+    Idle,
+    Preparing {
+        owner: BatchOwner,
+        capture_clipboard: bool,
+        from_clipboard: bool,
+    },
+    Confirming {
+        owner: BatchOwner,
+        prepared: Box<PreparedTreeBatch>,
+        clipboard: bool,
+    },
+    Committing {
+        owner: BatchOwner,
+        operation: TreeOperation,
+        clipboard: bool,
+        paths: Vec<String>,
+    },
+    UndoConfirming {
+        owner: BatchOwner,
+        receipts: BatchReceipts,
+    },
+    Undoing {
+        owner: BatchOwner,
+        paths: Vec<String>,
+    },
+    Result {
+        title: Key,
+        body: Key,
+        paths: Vec<String>,
+    },
+}
+
+pub struct BatchDialogModel {
+    pub title: Key,
+    pub body: Key,
+    pub paths: Vec<String>,
+    pub confirm: Option<Key>,
+    pub cancel: Key,
+    pub destructive: bool,
+}
+
+impl Presentation {
+    fn batch_owner(&mut self, panel: TreePanel) -> Option<BatchOwner> {
+        self.projects.batch_serial = self.projects.batch_serial.wrapping_add(1);
+        Some(BatchOwner {
+            epoch: self.workspace.epoch(),
+            panel,
+            project: self.workspace.project_id()?,
+            serial: self.projects.batch_serial,
+        })
+    }
+
+    fn batch_owner_current(&self, owner: BatchOwner) -> bool {
+        owner.epoch == self.workspace.epoch() && self.workspace.project_id() == Some(owner.project)
+    }
+
+    pub fn tree_batch_seed(&self, panel: TreePanel, anchor: TreeId) -> Option<TreeBatchSeed> {
+        if !self.file_tree_enabled()
+            || !self.root_actions_available()
+            || !self.tree_panel_visible(panel)
+        {
+            return None;
+        }
+        let root = self.workspace.active_root()?;
+        let (source, _) = self.workspace.tree_entry(anchor)?;
+        if source.root_id() != root || !self.tree_selection_rows(panel).contains(&anchor) {
+            return None;
+        }
+        let group = self.workspace.tree_selected(panel, anchor)
+            && self.workspace.tree_selection_count(panel) > 1;
+        Some(TreeBatchSeed {
+            panel,
+            root,
+            anchor,
+            epoch: self.workspace.epoch(),
+            revision: self.workspace.root_binding(root)?.revision(),
+            group,
+            selection_revision: self.workspace.tree_selection_revision(panel),
+        })
+    }
+
+    pub fn tree_batch_seed_current(&self, seed: TreeBatchSeed) -> bool {
+        self.root_actions_available()
+            && self.tree_panel_visible(seed.panel)
+            && self.workspace.active_root() == Some(seed.root)
+            && self.workspace.epoch() == seed.epoch
+            && self
+                .workspace
+                .root_binding(seed.root)
+                .is_some_and(|b| b.revision() == seed.revision)
+            && self
+                .workspace
+                .tree_entry(seed.anchor)
+                .is_some_and(|(path, _)| path.root_id() == seed.root)
+            && (!seed.group
+                || (self.workspace.tree_selected(seed.panel, seed.anchor)
+                    && self.workspace.tree_selection_revision(seed.panel)
+                        == seed.selection_revision))
+    }
+
+    pub fn tree_batch_drag_label(&self, seed: TreeBatchSeed, label: Arc<str>) -> Arc<str> {
+        if seed.group {
+            self.localization
+                .text(Key::ProjectBatchSelectedCount)
+                .replace(
+                    "{count}",
+                    &self.workspace.tree_selection_count(seed.panel).to_string(),
+                )
+                .into()
+        } else {
+            label
+        }
+    }
+
+    pub fn tree_selection_group(&self, panel: TreePanel, anchor: TreeId) -> bool {
+        self.workspace.tree_selected(panel, anchor)
+            && self.workspace.tree_selection_count(panel) > 1
+    }
+
+    fn selected_operands(&self, seed: TreeBatchSeed) -> Result<Vec<EntryOperand>, Key> {
+        if !self.tree_batch_seed_current(seed) {
+            return Err(Key::ProjectBatchChanged);
+        }
+        let visible = self.tree_selection_rows(seed.panel);
+        let ids = if seed.group {
+            let ids: Vec<_> = visible
+                .iter()
+                .copied()
+                .filter(|id| self.workspace.tree_selected(seed.panel, *id))
+                .collect();
+            // При фильтрации нельзя выполнить незаметно только часть группы.
+            if ids.len() != self.workspace.tree_selection_count(seed.panel) {
+                return Err(Key::ProjectBatchHiddenSelection);
+            }
+            ids
+        } else {
+            if !visible.contains(&seed.anchor) {
+                return Err(Key::ProjectBatchChanged);
+            }
+            vec![seed.anchor]
+        };
+        let mut entries = Vec::new();
+        let mut directories = HashSet::new();
+        for id in ids {
+            let Some((path, kind)) = self.workspace.tree_entry(id) else {
+                return Err(Key::ProjectBatchChanged);
+            };
+            if path.root_id() != seed.root {
+                return Err(Key::ProjectBatchChanged);
+            }
+            if kind == EntryKind::Directory {
+                directories.insert(path.relative_path());
+            }
+            entries.push((path, kind));
+        }
+        let binding = self
+            .workspace
+            .root_binding(seed.root)
+            .ok_or(Key::ProjectBatchChanged)?;
+        let mut operands = Vec::new();
+        for (path, kind) in entries {
+            if path
+                .relative_path()
+                .ancestors()
+                .skip(1)
+                .any(|parent| directories.contains(parent))
+            {
+                continue;
+            }
+            if operands.len() == MAX_BATCH_ENTRIES {
+                return Err(Key::ProjectBatchLimit);
+            }
+            operands.push(EntryOperand {
+                id: path.clone(),
+                binding: binding.clone(),
+                kind,
+            });
+        }
+        if operands.is_empty() {
+            Err(Key::ProjectBatchChanged)
+        } else {
+            Ok(operands)
+        }
+    }
+
+    fn batch_request(
+        &self,
+        seed: TreeBatchSeed,
+        operation: TreeOperation,
+    ) -> Result<SelectionRequest, Key> {
+        let sources = self.selected_operands(seed)?;
+        if operation == TreeOperation::Copy
+            && sources
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Directory)
+        {
+            return Err(Key::ProjectBatchDirectoryCopy);
+        }
+        let expected = self
+            .projects
+            .active_project()
+            .ok_or(Key::ProjectBatchChanged)?
+            .clone();
+        let alias_candidates = self
+            .workspace
+            .batch_alias_candidates(sources.iter().map(|entry| &entry.id))
+            .ok_or(Key::ProjectBatchLimit)?;
+        Ok(SelectionRequest {
+            expected,
+            sources,
+            protected: self.workspace.pending_sources(),
+            alias_candidates,
+        })
+    }
+
+    fn batch_error(&mut self, key: Key) -> Effect {
+        self.projects.notice = Some(key);
+        self.notify_error(NotificationSource::Files, key);
+        Effect::Changed
+    }
+
+    pub(super) fn batch_clipboard_current(&self) -> Option<&BatchClipboard> {
+        let clipboard = self.projects.batch_clipboard.as_ref()?;
+        let project = self.projects.active_project()?;
+        (clipboard.epoch == self.workspace.epoch()
+            && project
+                .check_catalog_snapshot(&clipboard.prepared.request().expected)
+                .is_ok())
+        .then_some(clipboard)
+    }
+
+    pub fn tree_cut_mark(&self, node: TreeId) -> bool {
+        self.batch_clipboard_current().is_some_and(|clipboard| {
+            self.workspace
+                .tree_entry(node)
+                .is_some_and(|(path, _)| clipboard.marks.contains(path))
+        })
+    }
+
+    pub fn has_tree_cut(&self) -> bool {
+        self.batch_clipboard_current()
+            .is_some_and(|clipboard| clipboard.prepared.operation() == TreeOperation::Move)
+    }
+
+    pub(super) fn cancel_tree_cut(&mut self) -> Effect {
+        if !self.has_tree_cut() {
+            return Effect::None;
+        }
+        self.clear_batch_clipboard();
+        self.projects.notice = None;
+        Effect::Changed
+    }
+
+    pub(super) fn ambiguous_batch_paste(&mut self) -> Effect {
+        self.batch_error(Key::ProjectBatchChooseDestination)
+    }
+
+    pub(super) fn clear_batch_clipboard(&mut self) {
+        self.projects.batch_clipboard = None;
+    }
+
+    pub(super) fn request_tree_batch(
+        &mut self,
+        seed: TreeBatchSeed,
+        command: BatchCommand,
+    ) -> Effect {
+        let operation = match command {
+            BatchCommand::Copy => TreeOperation::Copy,
+            BatchCommand::Cut => TreeOperation::Move,
+            BatchCommand::Delete => TreeOperation::Trash,
+        };
+        let request = match self.batch_request(seed, operation) {
+            Ok(request) => request,
+            Err(key) => return self.batch_error(key),
+        };
+        let Some(owner) = self.batch_owner(seed.panel) else {
+            return Effect::None;
+        };
+        if command == BatchCommand::Delete {
+            let aliases = request.alias_candidates.clone();
+            let protected = request.protected.clone();
+            self.projects.batch = BatchState::Preparing {
+                owner,
+                capture_clipboard: false,
+                from_clipboard: false,
+            };
+            self.projects
+                .request(ProjectOperation::Batch(Box::new(BatchWork::Prepare {
+                    owner,
+                    input: BatchInput::New(request, operation),
+                    target: BatchTarget::Trash,
+                    protected,
+                    aliases,
+                })))
+        } else {
+            self.projects.file_clipboard = None;
+            self.clear_batch_clipboard();
+            self.projects.batch = BatchState::Preparing {
+                owner,
+                capture_clipboard: true,
+                from_clipboard: false,
+            };
+            self.projects
+                .request(ProjectOperation::Batch(Box::new(BatchWork::Clipboard {
+                    owner,
+                    request,
+                    operation,
+                })))
+        }
+    }
+
+    pub fn tree_batch_target_valid(&self, intent: TreeBatchIntent) -> bool {
+        if !self.tree_batch_seed_current(intent.seed) {
+            return false;
+        }
+        let parent = match intent.folder {
+            Some(folder) => match self.workspace.folder_path(intent.seed.root, folder) {
+                Some(path) => path,
+                None => return false,
+            },
+            None if intent.seed.panel == TreePanel::Files => PathBuf::new(),
+            None => return false,
+        };
+        if intent.seed.panel == TreePanel::Plugins && !parent.starts_with("plugins") {
+            return false;
+        }
+        let valid = |id| {
+            self.workspace.tree_entry(id).is_some_and(|(source, kind)| {
+                if kind == EntryKind::Directory && parent.starts_with(source.relative_path()) {
+                    return false;
+                }
+                source.relative_path().parent() != Some(parent.as_path())
+            })
+        };
+        if intent.seed.group {
+            // Реальный preflight проверит весь полный нормализованный набор.
+            // Здесь только дешёвая проверка наведения, без обхода дерева.
+            !self
+                .workspace
+                .selection_members(intent.seed.panel)
+                .any(|node| {
+                    self.workspace
+                        .tree_entry(node)
+                        .is_some_and(|(source, kind)| {
+                            kind == EntryKind::Directory
+                                && parent.starts_with(source.relative_path())
+                        })
+                })
+        } else {
+            valid(intent.seed.anchor)
+        }
+    }
+
+    pub(super) fn request_batch_move(&mut self, intent: TreeBatchIntent) -> Effect {
+        if !self.tree_batch_target_valid(intent) {
+            return self.batch_error(Key::ProjectBatchChanged);
+        }
+        let request = match self.batch_request(intent.seed, TreeOperation::Move) {
+            Ok(request) => request,
+            Err(key) => return self.batch_error(key),
+        };
+        let folder = intent
+            .folder
+            .and_then(|folder| self.workspace.folder_path(intent.seed.root, folder));
+        let binding = request.sources[0].binding.clone();
+        let aliases = request.alias_candidates.clone();
+        let protected = request.protected.clone();
+        let Some(owner) = self.batch_owner(intent.seed.panel) else {
+            return Effect::None;
+        };
+        self.projects.batch = BatchState::Preparing {
+            owner,
+            capture_clipboard: false,
+            from_clipboard: false,
+        };
+        self.projects
+            .request(ProjectOperation::Batch(Box::new(BatchWork::Prepare {
+                owner,
+                input: BatchInput::New(request, TreeOperation::Move),
+                target: BatchTarget::Folder {
+                    binding,
+                    relative: folder,
+                },
+                protected,
+                aliases,
+            })))
+    }
+
+    pub(super) fn request_batch_paste(&mut self, target: Option<TreeId>) -> Effect {
+        if !self.root_actions_available() {
+            return Effect::None;
+        }
+        let Some(clipboard) = self.batch_clipboard_current() else {
+            self.clear_batch_clipboard();
+            return self.batch_error(Key::ProjectBatchChanged);
+        };
+        let prepared = clipboard.prepared.clone();
+        let Some((_, binding, relative)) = self.destination(target) else {
+            return self.batch_error(Key::ProjectBatchChanged);
+        };
+        if prepared.operation() == TreeOperation::Move
+            && prepared
+                .request()
+                .sources
+                .iter()
+                .any(|source| source.binding.id() != binding.id())
+        {
+            return self.batch_error(Key::ProjectBatchSameRoot);
+        }
+        let panel = self.tree_operation_panel();
+        if panel == TreePanel::Plugins
+            && relative
+                .as_ref()
+                .is_none_or(|path| !path.starts_with("plugins"))
+        {
+            return self.batch_error(Key::ProjectBatchChanged);
+        }
+        let Some(aliases) = self
+            .workspace
+            .batch_alias_candidates(prepared.request().sources.iter().map(|entry| &entry.id))
+        else {
+            return self.batch_error(Key::ProjectBatchLimit);
+        };
+        let Some(owner) = self.batch_owner(panel) else {
+            return Effect::None;
+        };
+        self.projects.batch = BatchState::Preparing {
+            owner,
+            capture_clipboard: false,
+            from_clipboard: true,
+        };
+        self.projects
+            .request(ProjectOperation::Batch(Box::new(BatchWork::Prepare {
+                owner,
+                input: BatchInput::Clipboard(prepared),
+                target: BatchTarget::Folder { binding, relative },
+                protected: self.workspace.pending_sources(),
+                aliases,
+            })))
+    }
+
+    pub(super) fn batch_active(&self) -> bool {
+        !matches!(self.projects.batch, BatchState::Idle)
+    }
+
+    pub(super) fn batch_running(&self) -> bool {
+        matches!(
+            self.projects.batch,
+            BatchState::Committing { .. } | BatchState::Undoing { .. }
+        )
+    }
+
+    pub fn batch_progress(&self) -> Option<Key> {
+        match self.projects.batch {
+            BatchState::Preparing { .. } => Some(Key::ProjectBatchChecking),
+            BatchState::Committing { .. } => Some(Key::ProjectBatchRunning),
+            BatchState::Undoing { .. } => Some(Key::ProjectUndoRunning),
+            _ => None,
+        }
+    }
+
+    pub fn batch_dialog_model(&self) -> Option<BatchDialogModel> {
+        let mut model = BatchDialogModel {
+            title: Key::ProjectBatchTitle,
+            body: Key::ProjectBatchExplain,
+            paths: Vec::new(),
+            confirm: Some(Key::ProjectBatchConfirm),
+            cancel: Key::ProjectImportCancel,
+            destructive: false,
+        };
+        match &self.projects.batch {
+            BatchState::Confirming { prepared, .. } => {
+                let (title, confirm) = match prepared.operation() {
+                    TreeOperation::Move => (Key::ProjectBatchMove, Key::ProjectMoveConfirm),
+                    TreeOperation::Copy => (Key::ProjectBatchCopy, Key::ProjectBatchConfirm),
+                    TreeOperation::Trash => (Key::ProjectBatchDelete, Key::ProjectDeleteConfirm),
+                };
+                model.title = title;
+                model.confirm = Some(confirm);
+                model.destructive = prepared.operation() == TreeOperation::Trash;
+                if model.destructive {
+                    model.body = Key::ProjectBatchDeleteExplain;
+                }
+                model.paths = prepared
+                    .items()
+                    .iter()
+                    .map(|item| {
+                        let source = display_path(item.source.id.relative_path());
+                        if let Some(dest) = &item.destination {
+                            format!("{source} → {}", display_path(dest.relative_path()))
+                        } else {
+                            source
+                        }
+                    })
+                    .collect();
+            }
+            BatchState::UndoConfirming { receipts, .. } => {
+                model.title = Key::ProjectBatchUndo;
+                model.confirm = Some(Key::ProjectUndoConfirm);
+                model.paths = receipts
+                    .0
+                    .iter()
+                    .rev()
+                    .map(|receipt| display_path(receipt.file().relative_path()))
+                    .collect();
+            }
+            BatchState::Result { title, body, paths } => {
+                model.title = *title;
+                model.body = *body;
+                model.paths = paths.clone();
+                model.confirm = None;
+                model.cancel = Key::ProjectBatchClose;
+            }
+            _ => return None,
+        }
+        Some(model)
+    }
+
+    pub(super) fn resolve_batch(&mut self, confirm: bool) -> Effect {
+        let state = std::mem::take(&mut self.projects.batch);
+        match state {
+            BatchState::Confirming {
+                owner,
+                prepared,
+                clipboard,
+            } if confirm => {
+                if !self.batch_owner_current(owner) {
+                    return self.batch_error(Key::ProjectBatchChanged);
+                }
+                let Some(expected) = self.projects.active_project().cloned() else {
+                    return Effect::None;
+                };
+                let paths = prepared
+                    .items()
+                    .iter()
+                    .map(|item| display_path(item.source.id.relative_path()))
+                    .collect();
+                self.projects.batch = BatchState::Committing {
+                    owner,
+                    operation: prepared.operation(),
+                    clipboard,
+                    paths,
+                };
+                self.projects
+                    .request(ProjectOperation::Batch(Box::new(BatchWork::Commit {
+                        owner,
+                        prepared,
+                        expected,
+                        protected: self.workspace.pending_sources(),
+                        loaded_roots: self.workspace.loaded_root_ids(),
+                    })))
+            }
+            BatchState::UndoConfirming { owner, receipts } if confirm => {
+                let Some(aliases) =
+                    self.workspace
+                        .batch_alias_candidates(receipts.0.iter().flat_map(|receipt| {
+                            std::iter::once(receipt.file()).chain(receipt.original())
+                        }))
+                else {
+                    return self.batch_error(Key::ProjectBatchLimit);
+                };
+                self.projects.batch = BatchState::Undoing {
+                    owner,
+                    paths: receipts
+                        .0
+                        .iter()
+                        .map(|receipt| display_path(receipt.file().relative_path()))
+                        .collect(),
+                };
+                self.projects
+                    .request(ProjectOperation::Batch(Box::new(BatchWork::Undo {
+                        owner,
+                        receipts,
+                        request: UndoRequest {
+                            protected: self.workspace.pending_sources(),
+                            alias_candidates: aliases,
+                        },
+                        loaded_roots: self.workspace.loaded_root_ids(),
+                    })))
+            }
+            BatchState::Confirming { .. }
+            | BatchState::UndoConfirming { .. }
+            | BatchState::Result { .. } => Effect::Changed,
+            other => {
+                self.projects.batch = other;
+                Effect::None
+            }
+        }
+    }
+
+    pub(super) fn request_group_undo(&mut self, receipts: BatchReceipts) -> Effect {
+        let Some(first) = receipts.0.first() else {
+            return Effect::None;
+        };
+        if self
+            .projects
+            .active_project()
+            .is_none_or(|project| project.check_catalog_snapshot(first.expected()).is_err())
+        {
+            return self.batch_error(Key::ProjectBatchChanged);
+        }
+        let Some(owner) = self.batch_owner(self.tree_operation_panel()) else {
+            return Effect::None;
+        };
+        self.projects.batch = BatchState::UndoConfirming { owner, receipts };
+        Effect::Changed
+    }
+
+    pub(super) fn complete_batch(&mut self, completion: BatchCompletion) -> Effect {
+        let state = std::mem::take(&mut self.projects.batch);
+        match (state, completion) {
+            (
+                BatchState::Preparing {
+                    owner,
+                    capture_clipboard: true,
+                    ..
+                },
+                BatchCompletion::Clipboard(actual, result),
+            ) if owner == actual && self.batch_owner_current(owner) => match result {
+                Ok(prepared) => {
+                    let key = if prepared.operation() == TreeOperation::Move {
+                        Key::ProjectBatchCutReady
+                    } else {
+                        Key::ProjectBatchCopied
+                    };
+                    self.projects.batch_clipboard =
+                        Some(BatchClipboard::new(owner.epoch, prepared));
+                    self.projects.notice = Some(key);
+                    Effect::Changed
+                }
+                Err(error) => self.batch_error(batch_error_key(error)),
+            },
+            (
+                BatchState::Preparing {
+                    owner,
+                    capture_clipboard: false,
+                    from_clipboard,
+                },
+                BatchCompletion::Prepared(actual, result),
+            ) if owner == actual && self.batch_owner_current(owner) => {
+                match result {
+                    Ok(prepared) => {
+                        // Clipboard move остаётся отмеченным до результата
+                        // подтверждённой операции, не в момент подготовки.
+                        let from_cut =
+                            from_clipboard && prepared.operation() == TreeOperation::Move;
+                        self.projects.batch = BatchState::Confirming {
+                            owner,
+                            prepared,
+                            clipboard: from_cut,
+                        };
+                        Effect::Changed
+                    }
+                    Err(error) => self.batch_error(batch_error_key(error)),
+                }
+            }
+            (
+                BatchState::Committing {
+                    owner,
+                    operation,
+                    clipboard,
+                    paths,
+                },
+                BatchCompletion::Committed(actual, outcome, trees, scan_failed),
+            ) if owner == actual && self.batch_owner_current(owner) => self.complete_batch_commit(
+                owner,
+                operation,
+                clipboard,
+                paths,
+                outcome,
+                trees,
+                scan_failed,
+            ),
+            (
+                BatchState::Undoing { owner, paths },
+                BatchCompletion::Undone(actual, outcome, trees, scan_failed),
+            ) if owner == actual && self.batch_owner_current(owner) => {
+                self.complete_batch_undo(owner, paths, outcome, trees, scan_failed)
+            }
+            _ => {
+                self.undo_barrier();
+                self.clear_batch_clipboard();
+                self.batch_error(Key::ProjectBatchChanged)
+            }
+        }
+    }
+
+    fn complete_batch_commit(
+        &mut self,
+        owner: BatchOwner,
+        operation: TreeOperation,
+        clipboard: bool,
+        paths: Vec<String>,
+        outcome: BatchOutcome,
+        trees: Trees,
+        scan_failed: bool,
+    ) -> Effect {
+        let mut moves = Vec::new();
+        let mut invalidated = Vec::new();
+        let mut destinations = Vec::new();
+        let mut completed = Vec::new();
+        let mut receipts = Vec::new();
+        let mut receipt_missing = false;
+        for entry in outcome.completed {
+            let id = entry.item.source.id;
+            let destination = entry.item.destination;
+            match entry.change {
+                TreeChange::Copied { aliases } => invalidated.extend(aliases),
+                TreeChange::Moved(aliases) => {
+                    invalidated.extend(
+                        aliases
+                            .source_aliases
+                            .iter()
+                            .chain(&aliases.destination_aliases)
+                            .cloned(),
+                    );
+                    if let Some(dest) = destination.as_ref() {
+                        moves.extend(aliases.source_aliases.into_iter().map(|source| {
+                            PrefixChange {
+                                source: Some(source),
+                                destination: dest.clone(),
+                            }
+                        }));
+                    }
+                }
+                TreeChange::MovedDirectory { aliases, prefixes } => {
+                    invalidated.extend(
+                        aliases
+                            .source_aliases
+                            .into_iter()
+                            .chain(aliases.destination_aliases),
+                    );
+                    moves.extend(prefixes);
+                }
+                TreeChange::Removed(aliases) => invalidated.extend(aliases),
+            }
+            completed.push(id);
+            if let Some(dest) = destination {
+                destinations.push(dest);
+            }
+            if let Some(receipt) = entry.receipt {
+                receipts.push(receipt);
+            } else {
+                receipt_missing = true;
+            }
+        }
+        let uncertain = outcome
+            .failure
+            .as_ref()
+            .is_some_and(|failure| matches!(failure.error, BatchError::Uncertain { .. }));
+        self.publish_batch_changes(
+            owner.panel,
+            &moves,
+            &invalidated,
+            &destinations,
+            &trees,
+            scan_failed || uncertain,
+        );
+        if uncertain || receipt_missing {
+            self.undo_barrier();
+        }
+        if !receipts.is_empty() && !uncertain {
+            self.record_group_undo(receipts);
+        }
+        if receipt_missing {
+            self.notify_error(NotificationSource::Files, Key::ProjectBatchUndoIncomplete);
+        }
+        if clipboard && operation == TreeOperation::Move {
+            let remaining = self
+                .projects
+                .batch_clipboard
+                .take()
+                .and_then(|current| current.prepared.remaining(&completed));
+            if !uncertain && let Some(remaining) = remaining {
+                self.projects.batch_clipboard =
+                    Some(BatchClipboard::new(owner.epoch, Arc::new(remaining)));
+            }
+        } else if uncertain
+            || self
+                .projects
+                .batch_clipboard
+                .as_ref()
+                .is_some_and(|clipboard| {
+                    clipboard.marks.iter().any(|marked| {
+                        invalidated.iter().any(|prefix| {
+                            marked.root_id() == prefix.root_id()
+                                && marked.relative_path().starts_with(prefix.relative_path())
+                        })
+                    })
+                })
+        {
+            self.clear_batch_clipboard();
+        }
+        if let Some(failure) = outcome.failure {
+            let (body, extra) = match failure.error {
+                BatchError::Refused(error) => (batch_error_key(error), Vec::new()),
+                BatchError::Uncertain { paths } => (
+                    Key::ProjectBatchUncertain,
+                    paths.iter().map(|path| display_path(path)).collect(),
+                ),
+            };
+            self.batch_result(body, &paths, completed.len(), extra);
+        } else {
+            self.projects.notice = Some(Key::ProjectBatchDone);
+        }
+        Effect::Changed
+    }
+
+    fn complete_batch_undo(
+        &mut self,
+        owner: BatchOwner,
+        paths: Vec<String>,
+        outcome: BatchUndoOutcome,
+        trees: Trees,
+        scan_failed: bool,
+    ) -> Effect {
+        let mut moves = Vec::new();
+        let mut invalidated = Vec::new();
+        let mut destinations = Vec::new();
+        let count = outcome.completed.len();
+        let mut rebases = Vec::new();
+        for entry in outcome.completed {
+            if let Some(rebase) = entry.outcome.rebase {
+                rebases.push(rebase);
+            }
+            match entry.outcome.change {
+                UndoChange::Moved {
+                    destination,
+                    aliases,
+                } => {
+                    invalidated.extend(
+                        aliases
+                            .source_aliases
+                            .iter()
+                            .chain(&aliases.destination_aliases)
+                            .cloned(),
+                    );
+                    moves.extend(
+                        aliases
+                            .source_aliases
+                            .into_iter()
+                            .map(|source| PrefixChange {
+                                source: Some(source),
+                                destination: destination.clone(),
+                            }),
+                    );
+                    destinations.push(destination);
+                }
+                UndoChange::MovedDirectory {
+                    destination,
+                    aliases,
+                    prefixes,
+                } => {
+                    invalidated.extend(
+                        aliases
+                            .source_aliases
+                            .into_iter()
+                            .chain(aliases.destination_aliases),
+                    );
+                    moves.extend(prefixes);
+                    destinations.push(destination);
+                }
+                UndoChange::Removed(aliases) => invalidated.extend(aliases),
+                UndoChange::Restored { file, aliases } => {
+                    invalidated.extend(aliases);
+                    destinations.push(file);
+                }
+            }
+        }
+        let uncertain = outcome
+            .failure
+            .as_ref()
+            .is_some_and(|failure| matches!(failure.error, UndoFailure::Uncertain { .. }));
+        if uncertain {
+            self.undo_barrier();
+            self.clear_batch_clipboard();
+        } else {
+            self.finish_group_undo(count, &rebases);
+        }
+        self.publish_batch_changes(
+            owner.panel,
+            &moves,
+            &invalidated,
+            &destinations,
+            &trees,
+            scan_failed || uncertain,
+        );
+        if let Some(failure) = outcome.failure {
+            let (body, extra) = match failure.error {
+                UndoFailure::Refused(error) => (batch_error_key(error), Vec::new()),
+                UndoFailure::Uncertain { additional } => (
+                    Key::ProjectBatchUncertain,
+                    additional.iter().map(|path| display_path(path)).collect(),
+                ),
+            };
+            let reverse: Vec<_> = paths.into_iter().rev().collect();
+            self.batch_result(body, &reverse, count, extra);
+        } else {
+            self.projects.notice = Some(Key::ProjectBatchDone);
+        }
+        Effect::Changed
+    }
+
+    fn publish_batch_changes(
+        &mut self,
+        panel: TreePanel,
+        moves: &[PrefixChange],
+        invalidated: &[ProjectFileId],
+        destinations: &[ProjectFileId],
+        trees: &Trees,
+        incomplete: bool,
+    ) {
+        if incomplete {
+            for root in self.workspace.loaded_root_ids() {
+                self.workspace.refresh_import_root(root);
+            }
+        }
+        if !moves.is_empty() || !invalidated.is_empty() || !trees.is_empty() {
+            let complete = self.workspace.apply_batch_prefixes(
+                moves,
+                invalidated,
+                destinations,
+                trees,
+                panel,
+                true,
+            );
+            if !complete || incomplete {
+                self.notify_error(NotificationSource::Files, Key::ProjectBatchRefresh);
+            }
+            self.close_search();
+            self.session_changed();
+        }
+    }
+
+    fn batch_result(&mut self, body: Key, paths: &[String], count: usize, mut extra: Vec<String>) {
+        let mut lines: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let key = if index < count {
+                    Key::ProjectBatchCompletedEntry
+                } else {
+                    Key::ProjectBatchRemainingEntry
+                };
+                format!("{}: {path}", self.localization.text(key))
+            })
+            .collect();
+        lines.append(&mut extra);
+        self.notify_error(NotificationSource::Files, body);
+        self.projects.batch = BatchState::Result {
+            title: Key::ProjectBatchPartial,
+            body,
+            paths: lines,
+        };
+    }
+
+    pub(super) fn batch_worker_failed(&mut self) -> bool {
+        let state = std::mem::take(&mut self.projects.batch);
+        match state {
+            BatchState::Preparing { .. } => {
+                self.batch_error(Key::ProjectBatchChanged);
+                true
+            }
+            BatchState::Committing { paths, .. } | BatchState::Undoing { paths, .. } => {
+                self.undo_barrier();
+                self.clear_batch_clipboard();
+                for root in self.workspace.loaded_root_ids() {
+                    self.workspace.refresh_import_root(root);
+                }
+                self.batch_result(Key::ProjectBatchUncertain, &paths, 0, Vec::new());
+                true
+            }
+            other => {
+                self.projects.batch = other;
+                false
+            }
+        }
+    }
+}
+
+fn batch_error_key(error: ProjectError) -> Key {
+    match error {
+        ProjectError::BatchLimit | ProjectError::DeleteAliasLimit => Key::ProjectBatchLimit,
+        _ => error_key(error),
+    }
+}

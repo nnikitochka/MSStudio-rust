@@ -29,6 +29,7 @@ mod project;
 mod selection;
 pub use selection::word_char;
 mod session;
+mod tree_selection;
 pub use analysis::{
     SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxErrorPosition, SyntaxFormat,
 };
@@ -39,8 +40,11 @@ pub use edit::{
 };
 pub use image::{ImageState, LoadedFile, RestoredFile};
 pub use session::{
-    ROOT_SCROLL_METADATA_COST, TreePanel, TreeScrollRestore, session_path_cost, tree_selection_cost,
+    ROOT_SCROLL_METADATA_COST, TreePanel, TreeScrollRestore, session_path_cost, tree_group_cost,
+    tree_selection_cost,
 };
+use tree_selection::SelectionSet;
+pub use tree_selection::TreeSelectionMode;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FolderId {
@@ -59,7 +63,7 @@ pub enum FolderId {
     Resources,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FileId {
     Live(u32),
     #[cfg(any(test, feature = "test-support"))]
@@ -555,7 +559,7 @@ impl PreviewText {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TreeId {
     Folder(FolderId),
     File(FileId),
@@ -641,11 +645,15 @@ pub struct Workspace {
     recent_files: Vec<FileId>,
     expanded: BTreeSet<FolderId>,
     pending_expanded: BTreeSet<ProjectFileId>,
-    selected_node: Option<TreeId>,
+    tree_selection: SelectionSet<TreeId>,
+    plugin_selection: SelectionSet<TreeId>,
+    inactive_files_selection: BTreeMap<ServerRootId, SelectionSet<TreeId>>,
+    inactive_plugins_selection: BTreeMap<ServerRootId, SelectionSet<TreeId>>,
     carets: HashMap<FileId, (usize, usize)>,
     tree_scroll_by_root: BTreeMap<ServerRootId, [u32; 2]>,
     restore_tree_scroll: Option<TreeScrollRestore>,
     tree_selection_by_root: BTreeMap<ServerRootId, crate::domain::session::TreeSelection>,
+    tree_groups_by_root: BTreeMap<ServerRootId, crate::domain::session::TreeSelectionGroup>,
     plugin_tree_by_root: BTreeMap<ServerRootId, session::PluginTreeState>,
     restore_plugin_scroll: bool,
     editor_scroll: HashMap<FileId, [u32; 2]>,
@@ -729,17 +737,11 @@ impl Workspace {
             return false;
         }
         if let Some(previous) = self.active_root {
-            if let Some(selection) = self
-                .selected_node
-                .and_then(|id| self.selection_identity(id))
-            {
-                self.tree_selection_by_root.insert(previous, selection);
-            } else if self.root_health(previous) != Some(RootHealth::Pending) {
-                self.tree_selection_by_root.remove(&previous);
-            }
+            self.save_tree_selections(previous);
         }
         self.active_root = Some(root);
-        self.selected_node = None;
+        self.tree_selection.clear();
+        self.plugin_selection.clear();
         self.restore_files_selection(root);
         self.restore_tree_scroll = Some(TreeScrollRestore::Session);
         self.restore_plugin_scroll = true;
@@ -996,19 +998,56 @@ impl Workspace {
     }
 
     pub(crate) fn clear_tree_selection(&mut self) -> bool {
-        self.selected_node.take().is_some()
+        self.tree_selection.clear()
     }
 
     pub(crate) fn selected_node(&self) -> Option<TreeId> {
-        self.selected_node
+        self.tree_selection.lead()
+    }
+
+    pub(crate) fn tree_selected(&self, panel: TreePanel, node: TreeId) -> bool {
+        self.selection(panel).contains(node)
+    }
+
+    pub(crate) fn tree_selection_lead(&self, panel: TreePanel) -> Option<TreeId> {
+        self.selection(panel).lead()
+    }
+
+    pub(crate) fn tree_selection_revision(&self, panel: TreePanel) -> u64 {
+        self.selection(panel).revision()
+    }
+
+    pub(crate) fn tree_selection_count(&self, panel: TreePanel) -> usize {
+        self.selection(panel).len()
+    }
+
+    pub(crate) fn selection_members(&self, panel: TreePanel) -> impl Iterator<Item = TreeId> + '_ {
+        self.selection(panel).members()
+    }
+
+    fn selection(&self, panel: TreePanel) -> &SelectionSet<TreeId> {
+        match panel {
+            TreePanel::Files => &self.tree_selection,
+            TreePanel::Plugins => &self.plugin_selection,
+        }
+    }
+
+    pub(crate) fn choose_tree_selection(
+        &mut self,
+        panel: TreePanel,
+        node: TreeId,
+        mode: TreeSelectionMode,
+        visible: &[TreeId],
+    ) -> bool {
+        match panel {
+            TreePanel::Files => self.tree_selection.choose(node, mode, visible),
+            TreePanel::Plugins => self.plugin_selection.choose(node, mode, visible),
+        }
     }
 
     pub(crate) fn select_node(&mut self, node: TreeId) -> bool {
-        if self.selected_node != Some(node)
-            && self.visible_nodes().iter().any(|&(id, _)| id == node)
-        {
-            self.selected_node = Some(node);
-            true
+        if self.visible_nodes().iter().any(|&(id, _)| id == node) {
+            self.tree_selection.single(node)
         } else {
             false
         }
@@ -1024,10 +1063,29 @@ impl Workspace {
 
     pub(crate) fn toggle_folder(&mut self, folder: FolderId) {
         if self.expanded.remove(&folder) {
-            if let Some(selected) = self.selected_node
-                && !self.visible_nodes().iter().any(|&(id, _)| id == selected)
+            // Не оставлять скрытые поддеревья в группе файловой операции.
+            let visible: HashSet<_> = self.visible_nodes().into_iter().map(|(id, _)| id).collect();
+            let previous = self.tree_selection.lead();
+            self.tree_selection.retain(|id| visible.contains(&id));
+            if previous.is_some() && self.tree_selection.lead().is_none() {
+                self.tree_selection.single(TreeId::Folder(folder));
+            }
+            if let Some(prefix) = self.folders.get(&folder)
+                && prefix.relative_path() != std::path::Path::new("plugins")
             {
-                self.selected_node = Some(TreeId::Folder(folder));
+                let folders = &self.folders;
+                let files = &self.files;
+                self.plugin_selection.retain(|id| {
+                    let source = match id {
+                        TreeId::Folder(id) => folders.get(&id),
+                        TreeId::File(id) => files.get(&id).and_then(|meta| meta.source.as_ref()),
+                    };
+                    source.is_some_and(|path| {
+                        path == prefix
+                            || path.root_id() != prefix.root_id()
+                            || !path.relative_path().starts_with(prefix.relative_path())
+                    })
+                });
             }
         } else {
             self.expanded.insert(folder);
@@ -1035,10 +1093,18 @@ impl Workspace {
     }
 
     pub(crate) fn move_tree_selection(&mut self, movement: TreeMovement) -> bool {
+        self.move_tree_selection_mode(movement, TreeSelectionMode::Replace)
+    }
+
+    pub(crate) fn move_tree_selection_mode(
+        &mut self,
+        movement: TreeMovement,
+        mode: TreeSelectionMode,
+    ) -> bool {
         let visible = self.visible_nodes();
         let index = visible
             .iter()
-            .position(|&(id, _)| Some(id) == self.selected_node);
+            .position(|&(id, _)| Some(id) == self.selected_node());
         let target = match (movement, index) {
             (TreeMovement::First, _) | (_, None) => visible.first().map(|&(id, _)| id),
             (TreeMovement::Last, _) => visible.last().map(|&(id, _)| id),
@@ -1063,7 +1129,11 @@ impl Workspace {
                 visible.get(index + 1).map(|&(id, _)| id)
             }
         };
-        target.is_some_and(|node| self.select_node(node))
+        let visible: Vec<_> = visible.into_iter().map(|(id, _)| id).collect();
+        match target {
+            Some(node) => self.choose_tree_selection(TreePanel::Files, node, mode, &visible),
+            None => false,
+        }
     }
 
     pub fn reveal_file(&mut self, file: FileId) -> bool {
@@ -1087,7 +1157,7 @@ impl Workspace {
         self.select_node(TreeId::File(file)) || changed
     }
 
-    fn visible_nodes(&self) -> Vec<(TreeId, Option<FolderId>)> {
+    pub(crate) fn visible_nodes(&self) -> Vec<(TreeId, Option<FolderId>)> {
         fn collect(
             workspace: &Workspace,
             nodes: &[Node],

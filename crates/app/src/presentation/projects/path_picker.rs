@@ -170,18 +170,24 @@ impl Presentation {
         if !self.file_keyboard_focus() {
             return actions;
         }
+        let panel = self.tree_operation_panel();
         if let Some(target) = self.focused_tree_node() {
-            if absolute && self.tree_path_available(target) {
+            let group = self.tree_selection_group(panel, target);
+            if absolute && !group && self.tree_path_available(target) {
                 actions.push(match target {
                     TreeId::File(file) => Action::CopyFilePath(file, FilePathKind::Absolute),
                     TreeId::Folder(_) => Action::CopyTreePath(target, FilePathKind::Absolute),
                 });
             }
-            if delete
-                && let TreeId::File(file) = target
-                && self.delete_available(file)
-            {
-                actions.push(Action::PrepareDelete(file));
+            if delete {
+                if let TreeId::File(file) = target
+                    && !group
+                    && self.delete_available(file)
+                {
+                    actions.push(Action::PrepareDelete(file));
+                } else if let Some(seed) = self.tree_batch_seed(panel, target) {
+                    actions.push(Action::PrepareTreeBatch(seed, super::BatchCommand::Delete));
+                }
             }
         }
         actions

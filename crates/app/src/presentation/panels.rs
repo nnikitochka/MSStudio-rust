@@ -216,11 +216,60 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
     use ProjectMenuEntry::{Command, Separator, Submenu};
     let mut entries = Vec::new();
     let has_path = state.tree_path_available(row.id);
+    let panel = if matches!(row.select_action, Action::SelectPluginNode(_)) {
+        crate::workspace::TreePanel::Plugins
+    } else {
+        crate::workspace::TreePanel::Files
+    };
+    let seed = state.tree_batch_seed(panel, row.id);
+    let group = seed.is_some_and(|seed| seed.group);
+    let cut = seed.map(|seed| {
+        Command(
+            ContextCommand::new(
+                Key::TreeCutFile,
+                Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Cut),
+            )
+            .shortcut("Ctrl+X"),
+        )
+    });
+    let delete = seed.map(|seed| {
+        Command(
+            ContextCommand::new(
+                Key::TreeDelete,
+                Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Delete),
+            )
+            .shortcut("Delete"),
+        )
+    });
+    if group {
+        if let Some(cut) = cut {
+            entries.push(cut);
+        }
+        if let Some(seed) = seed {
+            entries.push(Command(
+                ContextCommand::new(
+                    Key::TreeCopyFile,
+                    Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Copy),
+                )
+                .icon(Icon::Copy)
+                .shortcut("Ctrl+C"),
+            ));
+        }
+        entries.push(Command(paste_command(state, Some(row.id))));
+        if let Some(delete) = delete {
+            entries.push(Separator);
+            entries.push(delete);
+        }
+        return entries;
+    }
     if state.file_tree_enabled() {
         entries.push(new_group(state, Some(row.id)));
         entries.push(Separator);
     }
     let TreeId::File(id) = row.id else {
+        if let Some(cut) = cut {
+            entries.push(cut);
+        }
         if has_path {
             entries.push(Command(
                 ContextCommand::new(
@@ -242,11 +291,17 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         if has_path && state.file_tree_enabled() {
             entries.push(Separator);
             entries.push(Command(rename_command(state, row.id)));
+            if let Some(delete) = delete {
+                entries.push(delete);
+            }
         }
         return entries;
     };
 
-    // CutCopyPasteGroup (без неподдерживаемых Cut/New), затем ProjectViewEditSource.
+    // Cut/Copy/PasteGroup, затем ProjectViewEditSource.
+    if let Some(cut) = cut {
+        entries.push(cut);
+    }
     if has_path && state.file_tree_enabled() {
         entries.push(Command(
             ContextCommand::new(Key::TreeCopyFile, Action::CopyTreeFile(id))
@@ -357,6 +412,7 @@ pub struct ProjectRow {
     pub depth: usize,
     pub item: TreeItem,
     pub selected: bool,
+    pub lead: bool,
     pub parent: Option<crate::workspace::FolderId>,
     pub select_action: Action,
     pub activate_action: Action,
@@ -1238,7 +1294,8 @@ fn collect_rows(
                         expanded,
                         kind: *kind,
                     },
-                    selected: workspace.selected_node() == Some(node_id),
+                    selected: workspace.tree_selected(crate::workspace::TreePanel::Files, node_id),
+                    lead: workspace.selected_node() == Some(node_id),
                     parent,
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),
@@ -1258,7 +1315,8 @@ fn collect_rows(
                     label: meta.name.clone(),
                     depth,
                     item: TreeItem::File(meta.kind),
-                    selected: workspace.selected_node() == Some(node_id),
+                    selected: workspace.tree_selected(crate::workspace::TreePanel::Files, node_id),
+                    lead: workspace.selected_node() == Some(node_id),
                     parent,
                     select_action: Action::SelectTreeNode(node_id),
                     activate_action: Action::ActivateTreeNode(node_id),

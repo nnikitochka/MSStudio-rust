@@ -16,6 +16,7 @@ mod tests;
 pub use repository::SessionRepository;
 
 pub const MAX_PROJECTS: usize = 64;
+pub const MAX_TREE_SELECTION: usize = 60_000;
 pub const MAX_TABS: usize = 256;
 pub const MAX_EXPANDED: usize = 4096;
 /// Предпочтительная ширина в логических единицах, не доля окна.
@@ -101,6 +102,8 @@ pub struct ProjectSessionState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree_selection_by_root: BTreeMap<ServerRootId, TreeSelection>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree_groups_by_root: BTreeMap<ServerRootId, TreeSelectionGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins_by_root: BTreeMap<ServerRootId, PluginTreeState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_revisions: BTreeMap<ServerRootId, u64>,
@@ -120,6 +123,7 @@ impl ProjectSessionState {
             tree_scroll: None,
             tree_scroll_by_root: BTreeMap::new(),
             tree_selection_by_root: BTreeMap::new(),
+            tree_groups_by_root: BTreeMap::new(),
             plugins_by_root: BTreeMap::new(),
             root_revisions: BTreeMap::new(),
             panels: PanelState::default(),
@@ -127,17 +131,28 @@ impl ProjectSessionState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum TreeSelection {
     ProjectRoot,
     Directory(ProjectFileId),
     File(ProjectFileId),
 }
 
+/// Lead хранится также в прежнем поле selected для совместимости
+/// с одиночным выбором, дополнительные члены записываются только для группы.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeSelectionGroup {
+    pub members: Vec<TreeSelection>,
+    pub anchor: TreeSelection,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginTreeState {
     pub selected: Option<TreeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<TreeSelectionGroup>,
     pub scroll: Option<[f32; 2]>,
 }
 
@@ -332,6 +347,7 @@ impl ProjectSessionState {
             || self.tabs.len() > MAX_TABS
             || self.tree_scroll_by_root.len() > MAX_ROOTS
             || self.tree_selection_by_root.len() > MAX_ROOTS
+            || self.tree_groups_by_root.len() > MAX_ROOTS
             || self.plugins_by_root.len() > MAX_ROOTS
             || self.root_revisions.len() > MAX_ROOTS
         {
@@ -363,12 +379,23 @@ impl ProjectSessionState {
         for (&root, selection) in &self.tree_selection_by_root {
             validate_tree_selection(root, selection, false)?;
         }
+        for (&root, group) in &self.tree_groups_by_root {
+            let lead = if self.active_root == Some(root) {
+                self.selected.as_ref()
+            } else {
+                self.tree_selection_by_root.get(&root)
+            };
+            validate_selection_group(root, group, lead, false)?;
+        }
         for (&root, state) in &self.plugins_by_root {
             if !root.valid() || !valid_scroll(state.scroll) {
                 return Err(SessionError::InvalidState);
             }
             if let Some(selection) = &state.selected {
                 validate_tree_selection(root, selection, true)?;
+            }
+            if let Some(group) = &state.group {
+                validate_selection_group(root, group, state.selected.as_ref(), true)?;
             }
         }
         let mut files = HashSet::new();
@@ -391,6 +418,29 @@ impl ProjectSessionState {
         }
         Ok(())
     }
+}
+
+fn validate_selection_group(
+    root: ServerRootId,
+    group: &TreeSelectionGroup,
+    lead: Option<&TreeSelection>,
+    plugins: bool,
+) -> Result<(), SessionError> {
+    if group.members.len() > MAX_TREE_SELECTION {
+        return Err(SessionError::LimitExceeded);
+    }
+    let members: HashSet<_> = group.members.iter().collect();
+    if members.len() != group.members.len()
+        || members.len() < 2
+        || !members.contains(&group.anchor)
+        || lead.is_none_or(|lead| !members.contains(lead))
+    {
+        return Err(SessionError::InvalidState);
+    }
+    for member in &group.members {
+        validate_tree_selection(root, member, plugins)?;
+    }
+    Ok(())
 }
 
 fn validate_tree_selection(

@@ -8,9 +8,9 @@ use eframe::egui::{
 use crate::{
     localization::Key,
     presentation::{
-        Action, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel, MoveDialogModel,
-        MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls, UndoDialogModel,
-        UndoUncertainModel,
+        Action, BatchDialogModel, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel,
+        MoveDialogModel, MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls,
+        UndoDialogModel, UndoUncertainModel,
     },
     theme::metrics,
 };
@@ -185,6 +185,58 @@ impl Studio {
         );
         if response.inner || response.should_close() {
             let effect = self.presentation.dispatch(model.close);
+            self.apply_effect(ui.ctx(), effect);
+        }
+    }
+
+    pub(super) fn batch_modal(&mut self, ui: &mut Ui, model: BatchDialogModel) {
+        let id = Id::unique("tree-batch-confirm");
+        let mut action = None;
+        let response = modal_action::show(
+            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
+            ui.ctx(),
+            Some(id.with(self.localization.text(model.title))),
+            Fields::Preserve,
+            |ui, primary| {
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 540.));
+                modal_action::dialog_style(ui);
+                let t = self.localization;
+                modal_action::title(ui, t.text(model.title));
+                ui.weak(t.text(model.body));
+                ScrollArea::vertical()
+                    .max_height((ui.ctx().content_rect().height() - 230.).clamp(80., 290.))
+                    .show_island(ui, |ui| {
+                        for path in &model.paths {
+                            ui.label(path);
+                        }
+                    });
+                modal_action::footer(ui, |ui| {
+                    let close = if model.confirm.is_some() {
+                        primary.secondary_button(ui, t.text(model.cancel), true)
+                    } else {
+                        primary.neutral_default_button(ui, t.text(model.cancel), true)
+                    };
+                    if close {
+                        action = Some(Action::ResolveTreeBatch(false));
+                    }
+                    if let Some(confirm) = model.confirm {
+                        let clicked = if model.destructive {
+                            primary.destructive_button(ui, t.text(confirm), true)
+                        } else {
+                            primary.footer_button(ui, t.text(confirm), true)
+                        };
+                        if clicked {
+                            action = Some(Action::ResolveTreeBatch(true));
+                        }
+                    }
+                });
+            },
+        );
+        if response.should_close() {
+            action = Some(Action::ResolveTreeBatch(false));
+        }
+        if let Some(action) = action {
+            let effect = self.presentation.dispatch(action);
             self.apply_effect(ui.ctx(), effect);
         }
     }

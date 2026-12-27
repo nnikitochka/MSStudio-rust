@@ -360,9 +360,67 @@ impl Studio {
                 }
             }
             if !editor_escape && input.consume_key(Modifiers::NONE, KeyboardKey::Escape) {
-                actions.push(Action::Escape);
+                actions.push(
+                    if self.presentation.file_keyboard_focus() && self.presentation.has_tree_cut() {
+                        Action::CancelTreeCut
+                    } else {
+                        Action::Escape
+                    },
+                );
+            }
+            if matches!(
+                model.focus,
+                FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
+            ) && model.menu.is_none()
+                && mods.command
+                && !mods.shift
+                && !mods.alt
+                && input.consume_key(mods, KeyboardKey::A)
+            {
+                use crate::workspace::TreePanel;
+                let scope = if model.focus == FocusTarget::Panel(PanelId::Plugins) {
+                    model
+                        .plugins
+                        .as_ref()
+                        .and_then(|panel| Some((TreePanel::Plugins, panel.root?, panel.epoch)))
+                } else {
+                    model
+                        .project
+                        .as_ref()
+                        .and_then(|panel| Some((TreePanel::Files, panel.root?, panel.epoch)))
+                };
+                if let Some((panel, root, epoch)) = scope {
+                    actions.push(Action::SelectAllTree(panel, root, epoch));
+                }
             }
 
+            if let FocusTarget::Panel(panel @ (PanelId::Project | PanelId::Plugins)) = model.focus
+                && model.menu.is_none()
+                && mods.shift
+                && !mods.alt
+            {
+                use crate::workspace::{TreePanel, TreeSelectionMode};
+                let panel = if panel == PanelId::Plugins {
+                    TreePanel::Plugins
+                } else {
+                    TreePanel::Files
+                };
+                let mode = if mods.command {
+                    TreeSelectionMode::Extend
+                } else {
+                    TreeSelectionMode::Range
+                };
+                for (key, movement) in [
+                    (KeyboardKey::ArrowUp, TreeMovement::Previous),
+                    (KeyboardKey::ArrowDown, TreeMovement::Next),
+                    (KeyboardKey::Home, TreeMovement::First),
+                    (KeyboardKey::End, TreeMovement::Last),
+                ] {
+                    if input.consume_key(mods, key) {
+                        actions.push(Action::MoveTreeRange(panel, movement, mode));
+                    }
+                }
+            }
             if matches!(
                 model.focus,
                 FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
@@ -901,6 +959,10 @@ impl Studio {
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.file_keyboard_focus();
+        let cut = project::clipboard::take_cut(ui.ctx(), file_shortcuts);
+        if cut && let Some(action) = self.presentation.tree_cut_action() {
+            self.apply_actions(ui.ctx(), vec![action]);
+        }
         let rename = project::clipboard::take_rename_key(ui.ctx(), file_shortcuts);
         let (absolute, delete) = project::clipboard::take_context_keys(ui.ctx(), file_shortcuts);
         let (copy, paste, undo) = project::clipboard::take(ui.ctx(), file_shortcuts);
@@ -1023,11 +1085,18 @@ impl Studio {
         if let Some(progress) = self
             .presentation
             .undo_progress()
+            .or_else(|| self.presentation.batch_progress())
             .or_else(|| self.presentation.move_progress())
             .or_else(|| self.presentation.delete_progress())
         {
             self.draw_frozen_workbench(ui, &layout, &model);
             self.project_status(ui, (progress, false), &mut Vec::new());
+            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
+            return;
+        }
+        if let Some(batch) = self.presentation.batch_dialog_model() {
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.batch_modal(ui, batch);
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
@@ -1170,7 +1239,9 @@ impl Studio {
                 matches!(
                     action,
                     Action::PrepareMove(_)
+                        | Action::MoveTreeBatch(_)
                         | Action::ExpandTreeDropFolder(_)
+                        | Action::ExpandBatchDropFolder(_)
                         | Action::SetTreeScroll(..)
                         | Action::SetPluginsScroll(..)
                 )

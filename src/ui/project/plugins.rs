@@ -233,7 +233,7 @@ impl Studio {
             }
         }
         let selection = panel.rows.iter().find_map(|r| match r {
-            PluginRow::Tree { row, .. } if row.selected => Some(row.id),
+            PluginRow::Tree { row, .. } if row.lead => Some(row.id),
             _ => None,
         });
         let reveal = enabled
@@ -304,7 +304,7 @@ impl Studio {
                                 body,
                                 row,
                                 panel.active,
-                                version.as_deref(),
+                                (version.as_deref(), interaction.scope()),
                                 actions,
                             );
                             interaction.row(row, bounds.intersect(row_ui.clip_rect()), owns_press);

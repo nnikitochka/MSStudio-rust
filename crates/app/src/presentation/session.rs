@@ -10,7 +10,9 @@ use crate::domain::{
 
 use crate::{
     localization::Key,
-    workspace::{ROOT_SCROLL_METADATA_COST, session_path_cost, tree_selection_cost},
+    workspace::{
+        ROOT_SCROLL_METADATA_COST, session_path_cost, tree_group_cost, tree_selection_cost,
+    },
 };
 
 const HISTORY_BUDGET: usize = 1024 * 1024;
@@ -50,6 +52,9 @@ impl Action {
                 | Self::SetTreeScroll(_, _, _)
                 | Self::SetPluginsScroll(_, _, _)
                 | Self::ClearTreeSelection(..)
+                | Self::SelectTreeMember(..)
+                | Self::SelectAllTree(..)
+                | Self::MoveTreeRange(..)
                 | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)
                 | Self::Escape
@@ -59,6 +64,7 @@ impl Action {
                 | Self::MoveTreeSelection(_)
                 | Self::ToggleFolder(_)
                 | Self::ExpandTreeDropFolder(_)
+                | Self::ExpandBatchDropFolder(_)
                 | Self::SelectPluginNode(_)
                 | Self::ActivatePluginNode(_)
                 | Self::TogglePluginFolder(_)
@@ -300,10 +306,17 @@ fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
             .map(|saved| ROOT_SCROLL_METADATA_COST + tree_selection_cost(saved))
             .sum::<usize>()
         + state
+            .tree_groups_by_root
+            .values()
+            .map(tree_group_cost)
+            .sum::<usize>()
+        + state
             .plugins_by_root
             .values()
             .map(|saved| {
-                ROOT_SCROLL_METADATA_COST + saved.selected.as_ref().map_or(0, tree_selection_cost)
+                ROOT_SCROLL_METADATA_COST
+                    + saved.selected.as_ref().map_or(0, tree_selection_cost)
+                    + saved.group.as_ref().map_or(0, tree_group_cost)
             })
             .sum::<usize>()
         + state.expanded.iter().map(session_path_cost).sum::<usize>()
