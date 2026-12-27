@@ -311,9 +311,16 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
     false
 }
 
-/// Диапазоны простых однострочных plain-скаляров конкретных путей
-/// блочных mapping. Один CST для всех полей, без сериализации YAML.
-pub fn scalar_value_ranges(source: &str, paths: &[&[&str]]) -> Option<Vec<Option<Range<usize>>>> {
+/// Подтверждённое CST простое значение. Диапазон включает кавычки,
+/// но не отступы, разделитель, пробелы или комментарий за значением.
+pub struct YamlScalarValue {
+    pub range: Range<usize>,
+    pub is_string: bool,
+}
+
+/// Однострочные скаляры конкретных путей блочных mapping. Один CST
+/// для всех полей, без сериализации YAML и разрешения alias или merge.
+pub fn scalar_values(source: &str, paths: &[&[&str]]) -> Option<Vec<Option<YamlScalarValue>>> {
     if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
         return None;
     }
@@ -368,8 +375,20 @@ pub fn scalar_value_ranges(source: &str, paths: &[&[&str]]) -> Option<Vec<Option
                     return None;
                 }
                 let scalar = value.named_child(0)?;
-                (scalar.kind() == "plain_scalar" && scalar.byte_range() == value.byte_range())
-                    .then_some(scalar.byte_range())
+                if scalar.byte_range() != value.byte_range() {
+                    return None;
+                }
+                let is_string = match scalar.kind() {
+                    "plain_scalar" if scalar.named_child_count() == 1 => {
+                        scalar.named_child(0)?.kind() == "string_scalar"
+                    }
+                    "single_quote_scalar" | "double_quote_scalar" => true,
+                    _ => return None,
+                };
+                Some(YamlScalarValue {
+                    range: scalar.byte_range(),
+                    is_string,
+                })
             })
             .collect(),
     )

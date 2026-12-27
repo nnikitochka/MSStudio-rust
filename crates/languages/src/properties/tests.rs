@@ -342,3 +342,23 @@ fn unicode_reason_distinguishes_missing_digits_and_invalid_characters() {
             .is_empty()
     );
 }
+
+#[test]
+fn scalar_ranges_require_standalone_explicit_empty_and_keep_trailing_spaces() {
+    for (source, expected) in [
+        ("simple :  \r\n", Some("")),
+        ("simple=value  \r\n", Some("value  ")),
+        ("simple=value#literal", Some("value#literal")),
+        ("simple  ", None),
+        ("simple=\\", None),
+        ("simple=\\\r\n  continued", None),
+        ("simple=one\nsimple=", None),
+        ("simple=one\nsim\\ple=", None),
+    ] {
+        let ranges = super::scalar_value_ranges(source, &["simple"]).unwrap();
+        assert_eq!(
+            ranges[0].as_ref().map(|range| &source[range.clone()]),
+            expected
+        );
+    }
+}

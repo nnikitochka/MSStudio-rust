@@ -5,11 +5,11 @@ mod highlight;
 mod reason;
 mod validate;
 
-pub use completion::scalar_value_ranges;
 pub use completion::{
     YamlKeyCompletionContext, YamlMaterialValueContext, key_completion_context,
     material_value_context,
 };
+pub use completion::{YamlScalarValue, scalar_values};
 pub use reason::YamlDiagnosticReason;
 
 use std::time::Instant;
