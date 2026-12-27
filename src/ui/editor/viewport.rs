@@ -442,6 +442,9 @@ impl VisualLine {
 
     pub(super) fn local_rect(&self, byte: usize) -> Option<Rect> {
         let index = if let Some(map) = &self.folded {
+            if let Some(rect) = map.raster_rect(&self.galley, byte) {
+                return Some(rect);
+            }
             map.cursor(byte, self.galley.text())?
         } else if let Some((map, _, _, _)) = &self.markdown {
             map.cursor(byte)?
@@ -628,6 +631,9 @@ impl VisualLine {
     /// Результат: абсолютный байт и 1-based колонка старого Workspace.
     pub(super) fn hit(&self, pointer: Pos2, origin: Pos2) -> (usize, usize) {
         if let Some(map) = &self.folded {
+            if let Some(hit) = map.raster_hit(&self.galley, pointer, origin) {
+                return hit;
+            }
             return map.hit(
                 self.galley.cursor_from_pos(pointer - origin).index.0,
                 self.galley.text(),

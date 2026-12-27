@@ -18,9 +18,9 @@ use msstudio::{
         FontBundle, FontError, FontRepository,
         render::{PreviewGlyphs, RasterPreview},
     },
-    text_colors::{FormatPolicy, parse},
+    text_colors::{FormatPolicy, parse_with_map},
 };
-use msstudio_app::workspace::color_preview_value::{ValueKind, at, decode};
+use msstudio_app::workspace::color_preview_value::{SourceBoundary, at, decode_with_offsets};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -92,6 +92,7 @@ struct Prepared {
     range: std::ops::Range<usize>,
     interior: std::ops::Range<usize>,
     styled: Styled,
+    boundaries: Arc<[SourceBoundary]>,
     bitmap: Option<RasterPreview>,
 }
 
@@ -409,6 +410,7 @@ impl Runtime {
                                 range: p.range,
                                 interior: p.interior,
                                 styled: p.styled,
+                                boundaries: p.boundaries,
                                 bitmap: p.bitmap.map(|bitmap| {
                                     let image = egui::ColorImage::from_rgba_unmultiplied(
                                         [bitmap.width as usize, bitmap.height as usize],
@@ -424,6 +426,7 @@ impl Runtime {
                                         width: bitmap.width,
                                         height: bitmap.height,
                                         fallbacks: bitmap.fallbacks,
+                                        caret_x: bitmap.caret_x,
                                     })
                                 }),
                             })
@@ -490,7 +493,11 @@ impl Runtime {
                         &value.styled.spans,
                         [tint.r(), tint.g(), tint.b()],
                     );
-                    if !bitmap.truncated && bitmap.height <= 32 && bitmap.rgba.len() <= remaining {
+                    if !bitmap.truncated
+                        && bitmap.height <= 32
+                        && bitmap.caret_x.len() == value.boundaries.len()
+                        && bitmap.rgba.len() <= remaining
+                    {
                         remaining -= bitmap.rgba.len();
                         value.bitmap = Some(bitmap);
                     }
@@ -526,29 +533,31 @@ fn prepare_row(doc: &crate::workspace::PreviewText, row: usize) -> PreparedRow {
         let range = candidate.range.start - line.start..candidate.range.end - line.start;
         end = range.end;
         let literal = &raw[range.clone()];
-        let Some(decoded) = decode(candidate.kind, literal) else {
+        let Some(decoded) = decode_with_offsets(candidate.kind, literal) else {
             continue;
         };
-        let parsed = parse(&decoded, FormatPolicy::CONFIG);
+        let (parsed, projection) = parse_with_map(&decoded.text, FormatPolicy::CONFIG);
         if parsed.spans.is_empty()
             || parsed.text.is_empty()
             || parsed.limited
-            || parsed.text.contains(['\n', '\r', '\t'])
+            || parsed.text.chars().any(char::is_control)
             || parsed.text.chars().count() > 512
         {
             continue;
         }
-        // Кавычки отображаются обычной синтаксической подсветкой.
-        // В Properties кавычки — буквальная часть самого значения.
-        let interior = if candidate.kind != ValueKind::Properties
-            && literal.len() >= 2
-            && matches!(literal.as_bytes()[0], b'\'' | b'"')
-            && literal.as_bytes().last() == literal.as_bytes().first()
-        {
-            range.start + 1..range.end - 1
-        } else {
-            range.clone()
+        // Обратная карта парсера цветовых кодов композиционно переводит
+        // видимые границы в декодированный литерал, затем в исходные байты.
+        let Some(boundaries) = parsed
+            .text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(parsed.text.len()))
+            .map(|byte| decoded.source_at(projection.source_at(byte)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
         };
+        let interior = range.start + decoded.interior.start..range.start + decoded.interior.end;
         values.push(Prepared {
             range,
             interior,
@@ -556,6 +565,7 @@ fn prepare_row(doc: &crate::workspace::PreviewText, row: usize) -> PreparedRow {
                 text: parsed.text.into_owned(),
                 spans: parsed.spans,
             },
+            boundaries: boundaries.into(),
             bitmap: None,
         });
         if values.len() == MAX_VALUES {
@@ -584,6 +594,27 @@ mod tests {
         assert_eq!(first.styled.text, "Hello Привет");
         assert_eq!(row.values[1].styled.text, "World");
         assert_eq!(row.raw, source);
+    }
+    #[test]
+    fn exact_source_offsets_compose_unicode_escapes_and_removed_color_tags() {
+        let source = r#"{"v":"\u0026aA\uD83D\uDE00<red>Ж</red>"}"#;
+        let doc = crate::workspace::PreviewText::for_path(source.to_owned(), Path::new("x.json"));
+        let row = prepare_row(&doc, 0);
+        let value = &row.values[0];
+        assert_eq!(value.styled.text, "A😀Ж");
+        let offsets = [
+            source.find('A').unwrap(),
+            source.find(r"\uD83D").unwrap(),
+            source.find('Ж').unwrap(),
+            value.interior.end,
+        ];
+        for (boundary, expected) in value.boundaries.iter().zip(offsets) {
+            assert_eq!(value.interior.start + usize::from(boundary.byte), expected);
+            assert_eq!(
+                usize::from(boundary.column),
+                source[value.interior.start..expected].chars().count()
+            );
+        }
     }
     #[test]
     fn unsupported_multiline_or_plain_values_stay_literal() {
@@ -640,6 +671,7 @@ mod tests {
                             range: prepared.range,
                             interior: prepared.interior,
                             styled: prepared.styled,
+                            boundaries: prepared.boundaries,
                             bitmap: None,
                         }],
                     },
@@ -660,13 +692,17 @@ mod tests {
             assert!(shown.galley.text().contains("Hello Привет"));
             assert!(!shown.galley.text().contains("&a"));
             assert!(shown.galley.text().contains("# comment"));
-            let left = shown.local_x(bounds.start).unwrap();
-            let right = shown.local_x(bounds.end).unwrap();
-            assert!(right > left);
-            let caret = shown
-                .hit(pos2(left + (right - left) * 0.25, 8.), pos2(0., 0.))
-                .0;
-            assert_eq!(caret, bounds.start);
+            // Нажимаем между буквами П и р, когда перед текстом
+            // скрыты оба цветовых кода, включая &c.
+            let glyph = shown.galley.text().find("ривет").unwrap();
+            let index = shown.galley.text()[..glyph].chars().count();
+            let x = shown
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(index))
+                .left();
+            let caret = shown.hit(pos2(x, 8.), pos2(0., 0.)).0;
+            assert_eq!(caret, source.find("ривет").unwrap());
+            assert!((shown.local_x(caret).unwrap() - x).abs() < 0.01);
             let marks = shown.range_rects(bounds.start + 1..bounds.end - 1, pos2(0., 0.), 0.);
             assert_eq!(marks.len(), 1);
             test_fixture::select(

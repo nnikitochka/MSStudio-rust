@@ -49,6 +49,9 @@ pub struct RasterPreview {
     /// RGBA8 с непредумноженной альфой, сверху вниз.
     pub rgba: Vec<u8>,
     pub fallbacks: Vec<PreviewFallback>,
+    /// Позиции вставки в пикселях действительной однострочной раскладки.
+    /// При переносе строк пусто: такой растр не используется как inline.
+    pub caret_x: Vec<f32>,
     /// Не весь ввод поместился в заданные пределы предпросмотра.
     pub truncated: bool,
     /// Граф провайдеров неполон либо некоторые глифы доступны только в IDE.
@@ -341,6 +344,17 @@ fn render(
         rgba: vec![0; (width * height * 4) as usize],
     };
     let mut fallbacks = Vec::new();
+    let caret_x = if lines.len() == 1 {
+        let line = &lines[0];
+        let offset = -line.left.floor();
+        line.entries
+            .iter()
+            .map(|p| offset + p.x)
+            .chain(std::iter::once(offset + line.x))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut top = 0;
     for line in lines {
         let baseline = top + line.ascent;
@@ -409,6 +423,7 @@ fn render(
         rgba: surface.rgba,
         partial: partial || !fallbacks.is_empty(),
         fallbacks,
+        caret_x,
         truncated: text_limited || layout_limited,
     }
 }

@@ -1,5 +1,8 @@
 //! Ограниченный разбор одного строкового литерала конфигурации для preview.
 
+mod offsets;
+pub use offsets::{DecodedLiteral, SourceBoundary, decode_with_offsets};
+
 pub const MAX_VALUE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

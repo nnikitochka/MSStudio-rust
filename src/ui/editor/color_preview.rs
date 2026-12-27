@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
 use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
+use msstudio_app::workspace::color_preview_value::SourceBoundary;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -56,12 +57,20 @@ pub(super) struct BitmapView {
     width: u32,
     height: u32,
     fallbacks: Vec<PreviewFallback>,
+    caret_x: Vec<f32>,
+}
+#[derive(Clone)]
+pub(super) struct BitmapLayout {
+    view: Arc<BitmapView>,
+    scale: f32,
+    padding: f32,
 }
 pub(super) struct Value {
     // Относительно начала исходной строки; кавычки остаются в исходном оформлении.
     pub range: Range<usize>,
     pub interior: Range<usize>,
     styled: Styled,
+    pub boundaries: Arc<[SourceBoundary]>,
     bitmap: Option<Arc<BitmapView>>,
 }
 pub(super) struct Row {
@@ -262,7 +271,7 @@ impl Value {
         painter: &Painter,
         job: &mut egui::text::LayoutJob,
         typography: Typography,
-    ) -> Option<Arc<BitmapView>> {
+    ) -> Option<BitmapLayout> {
         let font = FontId::monospace(typography.font_size());
         let padding = 4. * typography.factor();
         let cell = painter
@@ -283,7 +292,11 @@ impl Value {
                     ..Default::default()
                 },
             );
-            return Some(bitmap.clone());
+            return Some(BitmapLayout {
+                view: bitmap.clone(),
+                scale: bitmap.scale(typography),
+                padding,
+            });
         }
         let mut styled = crate::ui::logs::text::job(
             &self.styled.text,
@@ -329,22 +342,38 @@ impl BitmapView {
         ((typography.line_height() - 4. * typography.factor()) / self.height.max(1) as f32)
             .min(typography.factor())
     }
-    pub(super) fn paint(&self, painter: &Painter, target: Rect) {
-        let typography = Typography::from_context(painter.ctx());
-        let scale = self.scale(typography);
-        let size = vec2(self.width as f32, self.height as f32) * scale;
-        let rect = Rect::from_min_size(
-            target.left_center() + vec2(4. * typography.factor(), -size.y * 0.5),
+}
+impl BitmapLayout {
+    fn rect(&self, target: Rect) -> Rect {
+        let size = vec2(self.view.width as f32, self.view.height as f32) * self.scale;
+        Rect::from_min_size(
+            target.left_center() + vec2(self.padding, -size.y * 0.5),
             size,
-        );
+        )
+    }
+    pub(super) fn caret_x(&self, target: Rect, index: usize) -> Option<f32> {
+        Some(self.rect(target).left() + self.view.caret_x.get(index)? * self.scale)
+    }
+    pub(super) fn hit(&self, target: Rect, x: f32) -> usize {
+        let local = (x - self.rect(target).left()) / self.scale;
+        self.view
+            .caret_x
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - local).abs().total_cmp(&(*b - local).abs()))
+            .map_or(0, |(index, _)| index)
+    }
+    pub(super) fn paint(&self, painter: &Painter, target: Rect) {
+        let scale = self.scale;
+        let rect = self.rect(target);
         let painter = painter.with_clip_rect(target.intersect(painter.clip_rect()));
         painter.image(
-            self.texture.id(),
+            self.view.texture.id(),
             rect,
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             Color32::WHITE,
         );
-        for glyph in &self.fallbacks {
+        for glyph in &self.view.fallbacks {
             let p = pos2(
                 rect.left() + glyph.x * scale,
                 rect.top() + glyph.baseline * scale,

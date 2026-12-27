@@ -71,6 +71,8 @@ fn bitmap_uses_ascent_advance_and_exact_colors_from_shared_parser() {
     let parsed = parse("&cA<green>Ж</green>漢", FormatPolicy::LOGS);
     let result = rasterize_preview(&bundle(vec![bitmap()]), &parsed, [190; 3]).unwrap();
     assert_eq!(result.height, 18);
+    // Каждый X происходит из реального advance, в том числе fallback.
+    assert_eq!(result.caret_x, vec![0., 4., 10., 27.]);
     assert_eq!(glyph_pixel(&result, 0, 10), [255, 85, 85, 255]);
     assert_eq!(glyph_pixel(&result, 2, 10), [0; 4]);
     assert_eq!(glyph_pixel(&result, 4, 10), [85, 255, 85, 255]);

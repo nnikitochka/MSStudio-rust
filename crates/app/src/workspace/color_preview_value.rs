@@ -11,7 +11,9 @@ use super::{PreviewText, SyntaxAnalysis};
 use msstudio_languages::color_preview::{
     MAX_VALUE_BYTES, is_simple_quoted as quoted, may_contain_markup,
 };
-pub use msstudio_languages::color_preview::{ValueKind, decode};
+pub use msstudio_languages::color_preview::{
+    SourceBoundary, ValueKind, decode, decode_with_offsets,
+};
 
 const MAX_CONTEXT_BYTES: usize = 512;
 const MAX_RANGES: usize = 32;

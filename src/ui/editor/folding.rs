@@ -125,7 +125,8 @@ enum PartKind {
     },
     Placeholder,
     Preview {
-        bitmap: Option<Arc<super::color_preview::BitmapView>>,
+        bitmap: Option<super::color_preview::BitmapLayout>,
+        boundaries: Arc<[msstudio_app::workspace::color_preview_value::SourceBoundary]>,
     },
 }
 
@@ -158,7 +159,30 @@ impl RowMap {
             return None;
         }
         match &part.kind {
-            PartKind::Placeholder | PartKind::Preview { .. } => {
+            PartKind::Placeholder => {
+                if byte == part.source.start {
+                    Some(part.glyphs.start)
+                } else if byte == part.source.end {
+                    Some(part.glyphs.end)
+                } else {
+                    None
+                }
+            }
+            PartKind::Preview {
+                boundaries,
+                bitmap: None,
+            } => {
+                let relative = byte - part.source.start;
+                let visible = boundaries
+                    .partition_point(|b| usize::from(b.byte) < relative)
+                    .min(boundaries.len() - 1);
+                Some(part.glyphs.start + 1 + visible)
+            }
+            PartKind::Preview {
+                bitmap: Some(_), ..
+            } => {
+                // Геометрия растровых глифов вычисляется отдельно, не по
+                // невидимым пробелам, резервирующим место в текстовой строке.
                 if byte == part.source.start {
                     Some(part.glyphs.start)
                 } else if byte == part.source.end {
@@ -199,12 +223,21 @@ impl RowMap {
         };
         let local = index.saturating_sub(p.glyphs.start).min(p.glyphs.len());
         match &p.kind {
-            PartKind::Placeholder | PartKind::Preview { .. } => {
+            PartKind::Placeholder => {
                 if local * 2 < p.glyphs.len() {
                     (p.source.start, p.start_col)
                 } else {
                     (p.source.end, p.end_col)
                 }
+            }
+            PartKind::Preview { boundaries, .. } => {
+                // Текстовый inlay имеет один пробел отступа с каждой стороны.
+                let at = local.saturating_sub(1).min(boundaries.len() - 1);
+                let boundary = boundaries[at];
+                (
+                    p.source.start + usize::from(boundary.byte),
+                    p.start_col + usize::from(boundary.column),
+                )
             }
             PartKind::Source {
                 markdown: Some((map, base)),
@@ -224,6 +257,56 @@ impl RowMap {
                 (p.source.start + byte, p.start_col + local)
             }
         }
+    }
+    pub(super) fn raster_rect(&self, galley: &Galley, byte: usize) -> Option<Rect> {
+        for p in &self.parts {
+            let PartKind::Preview {
+                bitmap: Some(bitmap),
+                boundaries,
+            } = &p.kind
+            else {
+                continue;
+            };
+            if byte < p.source.start || byte > p.source.end {
+                continue;
+            }
+            let relative = byte - p.source.start;
+            let index = boundaries
+                .partition_point(|b| usize::from(b.byte) < relative)
+                .min(boundaries.len() - 1);
+            let mark = glyph_rects(galley, p.glyphs.clone(), Pos2::ZERO)
+                .into_iter()
+                .next()?;
+            let x = bitmap.caret_x(mark, index)?;
+            return Some(mark.with_min_x(x).with_max_x(x));
+        }
+        None
+    }
+    pub(super) fn raster_hit(
+        &self,
+        galley: &Galley,
+        pointer: Pos2,
+        origin: Pos2,
+    ) -> Option<(usize, usize)> {
+        for p in &self.parts {
+            let PartKind::Preview {
+                bitmap: Some(bitmap),
+                boundaries,
+            } = &p.kind
+            else {
+                continue;
+            };
+            for rect in glyph_rects(galley, p.glyphs.clone(), origin) {
+                if rect.left() <= pointer.x && pointer.x <= rect.right() {
+                    let boundary = *boundaries.get(bitmap.hit(rect, pointer.x))?;
+                    return Some((
+                        p.source.start + usize::from(boundary.byte),
+                        p.start_col + usize::from(boundary.column),
+                    ));
+                }
+            }
+        }
+        None
     }
     pub(super) fn source_glyph_index(&self, byte: usize, rendered: &str) -> Option<usize> {
         let part = self
@@ -285,6 +368,7 @@ impl RowMap {
         for part in &self.parts {
             if let PartKind::Preview {
                 bitmap: Some(bitmap),
+                ..
             } = &part.kind
             {
                 for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
@@ -392,8 +476,8 @@ fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize
 }
 
 /// Разделяем только подтверждённые значения; остальной текст и подсветка
-/// сохраняются. Внутренность проекции недоступна для прямого редактирования:
-/// попадание на её границу раскрывает оригинал тем же путём, что и каретка.
+/// сохраняются. Попадание в проекцию переводится в точную позицию
+/// исходника и раскрывает значение для обычного редактирования.
 fn inline_row(
     painter: &Painter,
     active: &EditorDocument,
@@ -461,7 +545,10 @@ fn inline_row(
             &job,
             start,
             value.interior.clone(),
-            PartKind::Preview { bitmap },
+            PartKind::Preview {
+                bitmap,
+                boundaries: value.boundaries.clone(),
+            },
         );
         cursor = value.interior.end;
     }
