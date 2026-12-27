@@ -43,6 +43,8 @@ pub struct ImagePreview {
     /// Пиксели RGBA8, сверху вниз, alpha не premultiplied.
     pub rgba: Vec<u8>,
     pub format: ImagePreviewFormat,
+    /// Есть хотя бы один не полностью непрозрачный пиксель первого кадра.
+    pub has_transparency: bool,
 }
 
 impl ImagePreview {
@@ -115,16 +117,19 @@ pub fn decode(bytes: &[u8]) -> Result<ImagePreview, ImagePreviewError> {
     decoder.set_limits(limits)?;
 
     // Сохраняет существующий буфер без копии, если декодер уже выдал RGBA8.
-    let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
-    let rgba = image.into_raw();
+    let image = DynamicImage::from_decoder(decoder)?;
+    let has_alpha = image.color().has_alpha();
+    let rgba = image.into_rgba8().into_raw();
     if rgba.len() as u64 != rgba_bytes {
         return Err(ImagePreviewError::DecodeFailed);
     }
+    let has_transparency = has_alpha && rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255);
     Ok(ImagePreview {
         width,
         height,
         rgba,
         format,
+        has_transparency,
     })
 }
 

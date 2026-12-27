@@ -76,15 +76,19 @@ impl EffectRange {
             .any(|entry| entry.start <= range.start && range.end <= entry.end)
     }
 
-    pub fn mapped(&self, mut offset: impl FnMut(usize) -> usize) -> Self {
+    /// Посетить границы в порядке исходника: проекция читает каждый фрагмент один раз.
+    pub fn map_ordered(&self, mut offset: impl FnMut(usize) -> usize) -> Self {
         let mut next = self.clone();
-        next.range = offset(self.range.start)..offset(self.range.end);
-        next.excluded = self
-            .excluded
-            .iter()
-            .map(|range| offset(range.start)..offset(range.end))
-            .filter(|range| !range.is_empty())
-            .collect();
+        let mut points = Vec::with_capacity(2 + 2 * next.excluded.len());
+        for range in std::iter::once(&mut next.range).chain(&mut next.excluded) {
+            points.push(&mut range.start);
+            points.push(&mut range.end);
+        }
+        points.sort_unstable_by_key(|point| **point);
+        for point in points {
+            *point = offset(*point);
+        }
+        next.excluded.retain(|range| !range.is_empty());
         next
     }
 
