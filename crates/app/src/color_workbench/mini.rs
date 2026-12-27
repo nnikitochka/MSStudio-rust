@@ -13,7 +13,7 @@ const MAX_TAGS: usize = 512;
 const MAX_DEPTH: usize = 32;
 const MAX_EXPANSIONS: usize = 64;
 const MAX_EVENT_ARGUMENT: usize = 512;
-const MAX_RUNS: usize = 4096;
+pub(super) const MAX_RUNS: usize = 4096;
 const MAX_EXPANDED_BYTES: usize = 32 * 1024;
 const MAX_COMPONENT_DEPTH: usize = 3;
 const MAX_PLACEHOLDER_DEPTH: usize = 8;
@@ -97,6 +97,36 @@ pub struct Run {
     pub style: Style,
     pub events: EventStyle,
     component: Option<Arc<Value>>,
+}
+
+impl Run {
+    pub(super) fn literal(range: Range<usize>, style: Style) -> Self {
+        Self {
+            range,
+            style,
+            events: EventStyle::default(),
+            component: None,
+        }
+    }
+
+    pub(super) fn mergeable_with(&self, other: &Self) -> bool {
+        self.component.is_none()
+            && other.component.is_none()
+            && self.style == other.style
+            && self.events == other.events
+    }
+
+    pub(super) fn contains_component_metadata(&self) -> bool {
+        self.component.is_some() || self.events != EventStyle::default()
+    }
+}
+
+/// Сопоставление узла исходного текста с видимым фрагментом после общего разбора.
+/// Подстановки и динамические компоненты намеренно не входят в эти диапазоны.
+#[derive(Clone, Debug)]
+pub(super) struct Origin {
+    pub raw: Range<usize>,
+    pub visible: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +308,7 @@ fn spend(remaining: &mut usize, amount: usize) -> bool {
 
 struct Builder<'a, 'budget> {
     visual_source: String,
+    origins: Vec<Origin>,
     annotations: Vec<AnnotationRange>,
     frames: Vec<Frame>,
     events: EventStyle,
@@ -304,6 +335,7 @@ impl<'a, 'budget> Builder<'a, 'budget> {
     ) -> Self {
         Self {
             visual_source: String::new(),
+            origins: Vec::new(),
             annotations: Vec::new(),
             frames: Vec::new(),
             events: EventStyle::default(),
@@ -391,7 +423,30 @@ impl<'a, 'budget> Builder<'a, 'budget> {
         ready
     }
 
-    fn parse(&mut self, source: &str) -> bool {
+    fn literal_segment(
+        &mut self,
+        source: &str,
+        raw: Range<usize>,
+        selected: &[Range<usize>],
+    ) -> bool {
+        let start = self.visual_source.len();
+        if !self.add(&source[raw.clone()], None) {
+            return false;
+        }
+        for selection in selected {
+            let from = raw.start.max(selection.start);
+            let to = raw.end.min(selection.end);
+            if from < to {
+                self.origins.push(Origin {
+                    raw: from..to,
+                    visible: start + (from - raw.start)..start + (to - raw.start),
+                });
+            }
+        }
+        true
+    }
+
+    fn parse(&mut self, source: &str, selected: &[Range<usize>]) -> bool {
         let mut start = 0;
         let mut at = 0;
         while at < source.len() {
@@ -412,7 +467,7 @@ impl<'a, 'budget> Builder<'a, 'budget> {
                 push_issue(&mut self.issues, Issue::Limit);
                 return false;
             }
-            if !self.add(&source[start..at], None) {
+            if !self.literal_segment(source, start..at, selected) {
                 return false;
             }
             let raw = &rest[..len];
@@ -437,7 +492,7 @@ impl<'a, 'budget> Builder<'a, 'budget> {
         }
         // Разобранный Placeholder.parsed встраивает разметку в тот же поток:
         // незакрытый стиль влияет на последующий исходник, а не только на подстановку.
-        self.add(&source[start..], None)
+        self.literal_segment(source, start..source.len(), selected)
     }
 
     fn recognized_prefix(&self, raw: &str) -> bool {
@@ -544,7 +599,7 @@ impl<'a, 'budget> Builder<'a, 'budget> {
                 return false;
             }
             self.budget.visiting.push(&place.name);
-            let valid = self.parse(&place.value);
+            let valid = self.parse(&place.value, &[]);
             self.budget.visiting.pop();
             return valid;
         }
@@ -657,7 +712,7 @@ impl<'a, 'budget> Builder<'a, 'budget> {
         }
     }
 
-    fn finish(mut self) -> Analysis {
+    fn finish(mut self) -> (Analysis, Vec<Origin>) {
         let (parsed, map) =
             text_colors::parse_with_map(&self.visual_source, FormatPolicy::MINIMESSAGE);
         if parsed.limited {
@@ -697,36 +752,66 @@ impl<'a, 'budget> Builder<'a, 'budget> {
                 break;
             }
         }
-        Analysis {
-            text: parsed.text.into_owned(),
-            runs,
-            tree: self.tree,
-            issues: self.issues,
+        for origin in &mut self.origins {
+            origin.visible =
+                map.visible_at(origin.visible.start)..map.visible_at(origin.visible.end);
         }
+        self.origins.retain(|entry| !entry.visible.is_empty());
+        (
+            Analysis {
+                text: parsed.text.into_owned(),
+                runs,
+                tree: self.tree,
+                issues: self.issues,
+            },
+            self.origins,
+        )
     }
 }
 
 pub fn analyse(source: &str, placeholders: &[Placeholder], target: JsonTarget) -> Analysis {
+    analyse_ranges(source, placeholders, target, &[]).0
+}
+
+pub(super) fn analyse_ranges(
+    source: &str,
+    placeholders: &[Placeholder],
+    target: JsonTarget,
+    selected: &[Range<usize>],
+) -> (Analysis, Vec<Origin>) {
     if !valid_source(source)
         || placeholders.len() > MAX_PLACEHOLDERS
         || placeholders.iter().any(|entry| !entry.valid())
     {
-        return Analysis {
-            issues: vec![Issue::Limit],
-            ..Default::default()
-        };
+        return (
+            Analysis {
+                issues: vec![Issue::Limit],
+                ..Default::default()
+            },
+            Vec::new(),
+        );
     }
     if placeholders.iter().enumerate().any(|(i, entry)| {
         placeholders[..i]
             .iter()
             .any(|other| other.name == entry.name)
     }) {
-        return Analysis {
-            issues: vec![Issue::InvalidArgument],
-            ..Default::default()
-        };
+        return (
+            Analysis {
+                issues: vec![Issue::InvalidArgument],
+                ..Default::default()
+            },
+            Vec::new(),
+        );
     }
-    build(source, placeholders, target, 0, &mut Budget::default())
+    build_with_ranges(
+        source,
+        placeholders,
+        target,
+        0,
+        &mut Budget::default(),
+        selected,
+    )
 }
 
 fn build<'a>(
@@ -736,17 +821,99 @@ fn build<'a>(
     depth: usize,
     budget: &mut Budget<'a>,
 ) -> Analysis {
+    build_with_ranges(source, placeholders, target, depth, budget, &[]).0
+}
+
+fn build_with_ranges<'a>(
+    source: &str,
+    placeholders: &'a [Placeholder],
+    target: JsonTarget,
+    depth: usize,
+    budget: &mut Budget<'a>,
+    selected: &[Range<usize>],
+) -> (Analysis, Vec<Origin>) {
     let mut builder = Builder::new(placeholders, target, depth, budget);
-    if !builder.parse(source) {
-        // Не позволяем копировать усечённый/неполный результат как полный.
+    if !builder.parse(source, selected) {
         push_issue(&mut builder.issues, Issue::Limit);
-        return Analysis {
-            tree: builder.tree,
-            issues: builder.issues,
-            ..Default::default()
-        };
+        return (
+            Analysis {
+                tree: builder.tree,
+                issues: builder.issues,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
     }
     builder.finish()
+}
+
+pub(super) fn is_visual_formatting_tag(raw: &str) -> bool {
+    parse_tag(raw).is_some_and(|tag| visual_tag(canonical(&tag.name)))
+}
+
+/// При вставке оболочки в середину документа нельзя пересекать чужую область тегов.
+pub(super) fn balanced_fragment(raw: &str, placeholders: &[Placeholder]) -> bool {
+    let mut stack = Vec::<String>::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let ch = rest.chars().next().expect("непустая строка");
+        if ch == '\\' && rest[1..].starts_with(['\\', '<']) {
+            rest = &rest[2..];
+            continue;
+        }
+        let Some(len) = text_colors::minimessage_tag_len(rest) else {
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        };
+        let Some(tag) = parse_tag(&rest[..len]) else {
+            return false;
+        };
+        let name = canonical(&tag.name);
+        if name == "reset" || placeholders.iter().any(|entry| entry.name == name) {
+            return false;
+        }
+        if tag.close {
+            if stack.pop().as_deref() != Some(name) {
+                return false;
+            }
+        } else if !tag.self_closing
+            && (visual_tag(name) || matches!(name, "click" | "hover" | "insertion"))
+        {
+            stack.push(name.to_owned());
+        }
+        rest = &rest[len..];
+    }
+    stack.is_empty()
+}
+
+/// Сравнение семантики независимо от дробления строк на цветовые отрезки.
+pub(super) fn same_component_metadata(before: &Analysis, after: &Analysis) -> bool {
+    if before.text != after.text || !before.issues.is_empty() || !after.issues.is_empty() {
+        return false;
+    }
+    let mut left = 0;
+    let mut right = 0;
+    let mut at = 0;
+    while at < before.text.len() {
+        let (Some(a), Some(b)) = (before.runs.get(left), after.runs.get(right)) else {
+            return false;
+        };
+        if !a.range.contains(&at)
+            || !b.range.contains(&at)
+            || a.events != b.events
+            || a.component != b.component
+        {
+            return false;
+        }
+        at = a.range.end.min(b.range.end);
+        if a.range.end == at {
+            left += 1;
+        }
+        if b.range.end == at {
+            right += 1;
+        }
+    }
+    true
 }
 
 #[derive(Debug)]

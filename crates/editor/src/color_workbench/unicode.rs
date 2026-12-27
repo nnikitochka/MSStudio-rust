@@ -59,7 +59,7 @@ impl UnicodeStyle {
         Self::Combining,
     ];
 
-    pub(super) fn append(self, target: &mut String, text: &str) {
+    pub fn append(self, target: &mut String, text: &str) {
         for ch in text.chars() {
             target.push(self.map(ch));
             if ch.is_ascii_alphanumeric()

@@ -226,3 +226,58 @@ fn inline_all_values_share_font_wide_metrics_and_long_rows_never_wrap() {
     );
     assert!(both.render_inline(&long, &[], [255; 3], 2048, 100).is_err());
 }
+
+#[test]
+fn game_scene_repaints_pixels_at_the_same_bounds_and_utf8_positions() {
+    let fonts = bundle(vec![bitmap()]);
+    let text = "AЖ\nЖ";
+    let geometry =
+        SceneGeometry::prepare(&fonts, text, &[], SceneLimits::new(32, 3, true, true)).unwrap();
+    let a = geometry.paint(&[], [20, 40, 60], false);
+    let b = geometry.paint(&[], [90, 60, 30], false);
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    assert_ne!(a.rgba, b.rgba);
+    assert!(
+        a.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.rgba.as_chunks::<4>().0.iter())
+            .all(|(a, b)| a[3] == b[3])
+    );
+    assert_eq!(geometry.rows().len(), 2);
+    assert_eq!(geometry.rows()[1].left, 2);
+    assert_eq!(geometry.byte_at(3., 28.), Some(4));
+    assert_eq!(geometry.byte_at(1., 28.), None);
+    assert!(geometry.byte_at(3., 34.).is_none());
+    assert!(b.fallbacks.is_empty());
+}
+
+#[test]
+fn game_scene_wraps_to_width_limits_rows_and_masks_obfuscated_ink() {
+    let fonts = bundle(vec![bitmap()]);
+    let width = SceneLimits::new(8, 2, false, true);
+    let text = "ЖЖЖ";
+    let geometry = SceneGeometry::prepare(&fonts, text, &[], width).unwrap();
+    let image = geometry.paint(&[], [255; 3], false);
+    assert!(image.width <= 8);
+    assert_eq!(geometry.rows().len(), 2);
+    assert!(image.truncated);
+    assert_eq!(geometry.byte_at(1., 28.), Some(2));
+    assert_eq!(geometry.byte_at(1., 46.), None);
+
+    let styles = [Span {
+        range: 0..2,
+        style: Style {
+            obfuscated: true,
+            ..Style::default()
+        },
+    }];
+    let masked = SceneGeometry::prepare(&fonts, "Ж", &styles, width).unwrap();
+    let reference = SceneGeometry::prepare(&fonts, "A", &[], width).unwrap();
+    assert_eq!(
+        masked.paint(&styles, [255; 3], false).rgba,
+        reference.paint(&[], [255; 3], false).rgba,
+    );
+    assert_eq!(masked.byte_at(0., 11.), Some(0));
+}

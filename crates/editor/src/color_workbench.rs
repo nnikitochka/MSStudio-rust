@@ -254,6 +254,18 @@ impl Gradient {
         })
     }
 
+    pub fn sampling(&self, count: usize, group: usize, trim_spaces: bool) -> GradientSampling<'_> {
+        let group = group.clamp(1, MAX_GRAPHEMES);
+        GradientSampling {
+            gradient: self,
+            denominator: count.div_ceil(group).saturating_sub(1).max(1),
+            group,
+            trim_spaces,
+            index: 0,
+            cached: None,
+        }
+    }
+
     pub fn styled(
         &self,
         source: &str,
@@ -265,32 +277,15 @@ impl Gradient {
         if !valid_source(source) {
             return None;
         }
-        let group = group.clamp(1, MAX_GRAPHEMES);
-        let color_step = |grapheme: &str| !matches!(grapheme, "\n" | "\r" | "\r\n");
         let count = source
             .graphemes(true)
-            .filter(|text| color_step(text))
+            .filter(|glyph| gradient_step(glyph))
             .count();
-        let denominator = count.div_ceil(group).saturating_sub(1).max(1);
-        let mut color_index = 0;
+        let mut sampling = self.sampling(count, group, trim_spaces);
         let mut text = String::with_capacity(source.len());
         let mut runs: Vec<ColorRun> = Vec::new();
         for (index, grapheme) in source.graphemes(true).enumerate() {
-            let rgb =
-                if color_step(grapheme) {
-                    let step = color_index / group;
-                    color_index += 1;
-                    // Пробел участвует в раскладке градиента, даже если его код скрыт.
-                    if trim_spaces && grapheme.chars().all(char::is_whitespace) {
-                        None
-                    } else {
-                        Some(self.sample(
-                            step as f64 * f64::from(COLOR_POSITION_MAX) / denominator as f64,
-                        ))
-                    }
-                } else {
-                    None
-                };
+            let rgb = sampling.next_color(grapheme);
             let style = decorations.get(index).copied().unwrap_or_default();
             let start = text.len();
             unicode.append(&mut text, grapheme);
@@ -312,6 +307,43 @@ impl Gradient {
             }
         }
         Some(GradientText { text, runs })
+    }
+}
+
+/// Одна последовательность цветов может проходить через несколько оформленных фрагментов.
+pub struct GradientSampling<'a> {
+    gradient: &'a Gradient,
+    denominator: usize,
+    group: usize,
+    trim_spaces: bool,
+    index: usize,
+    cached: Option<(usize, Rgb)>,
+}
+
+pub fn gradient_step(glyph: &str) -> bool {
+    !matches!(glyph, "\n" | "\r" | "\r\n")
+}
+
+impl GradientSampling<'_> {
+    pub fn next_color(&mut self, glyph: &str) -> Option<Rgb> {
+        if !gradient_step(glyph) {
+            return None;
+        }
+        let step = self.index / self.group;
+        self.index += 1;
+        if self.trim_spaces && glyph.chars().all(char::is_whitespace) {
+            return None;
+        }
+        if let Some((previous, color)) = self.cached
+            && previous == step
+        {
+            return Some(color);
+        }
+        let color = self
+            .gradient
+            .sample(step as f64 * f64::from(COLOR_POSITION_MAX) / self.denominator as f64);
+        self.cached = Some((step, color));
+        Some(color)
     }
 }
 

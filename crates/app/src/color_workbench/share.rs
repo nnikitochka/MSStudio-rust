@@ -70,25 +70,6 @@ fn bg_name(bg: Backdrop) -> &'static str {
     }
 }
 
-pub(super) fn gradient(settings: &GradientSettings, source: &Source) -> Option<String> {
-    let value = preset::birdflop_export(settings, source);
-    let mut out = format!("{BIRD}?");
-    for (index, (name, value)) in value.as_object()?.iter().enumerate() {
-        if index != 0 {
-            out.push('&');
-        }
-        if let Some(v) = value.as_str() {
-            append(&mut out, name, v);
-        } else {
-            append(&mut out, name, &value.to_string());
-        }
-        if out.len() > MAX_LINK {
-            return None;
-        }
-    }
-    Some(out)
-}
-
 pub(super) fn minimessage(
     source: &str,
     scene: Scene,
@@ -150,7 +131,7 @@ pub(super) fn parse(address: &str) -> Option<Imported> {
     }
     if birdflop {
         params.entry("version").or_insert(Value::from(5));
-        let (settings, data) = preset::birdflop_import(&Value::Object(params))?;
+        let (settings, data) = birdflop::birdflop_import(&Value::Object(params))?;
         return Some(Imported::Gradient(Box::new(settings), data));
     }
     let source = params.get("input")?.as_str()?.to_owned();

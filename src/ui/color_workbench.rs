@@ -15,7 +15,7 @@ use eframe::egui::{
     vec2,
 };
 use msstudio_app::color_workbench::{
-    self as cw, Action, CopyKind, DeveloperOutput, Issue, JsonTarget, Mode, Model, Notice,
+    self as cw, Action, CopyKind, DeveloperOutput, Issue, Model, Notice, OutputFormat,
 };
 
 use super::{
@@ -70,104 +70,164 @@ impl Studio {
         {
             actions.push(panel.focus);
         }
-        let mut ui = section(&mut ui, "colors-body", body, Layout::top_down(Align::Min));
         let model = &panel.content;
-        let font = ui
-            .is_enabled()
-            .then(|| self.color_workbench_font.ready())
-            .flatten();
-        ui.spacing_mut().item_spacing = vec2(7., 6.);
-        ScrollArea::vertical()
-            .id_salt("colors-scroll")
-            .auto_shrink([false, false])
-            .show(&mut ui, |ui| {
-                egui::Frame::new().inner_margin(10.).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (mode, key) in [
-                            (Mode::Gradient, Key::ColorGradient),
-                            (Mode::MiniMessage, Key::ColorMini),
-                        ] {
-                            if ui
-                                .selectable_label(model.mode == mode, local.text(key))
-                                .clicked()
-                                && model.mode != mode
-                            {
-                                commands.push(Action::Mode(mode));
+        let font = self
+            .color_workbench_font
+            .with_bundle(self.color_preview.loaded_bundle());
+        let geometry = WorkbenchGeometry::new(body, ui.spacing().interact_size.y);
+        if geometry.body.is_positive() {
+            let mut view = section(
+                &mut ui,
+                "colors-body",
+                geometry.body,
+                Layout::top_down(Align::Min),
+            );
+            view.spacing_mut().item_spacing = vec2(7., 6.);
+            ScrollArea::vertical()
+                .id_salt("colors-scroll")
+                .auto_shrink([false, false])
+                .show(&mut view, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(geometry.padding)
+                        .show(ui, |ui| {
+                            if let Some(notice) = model.notice {
+                                let key = match notice {
+                                    Notice::Limit => Key::ColorLimit,
+                                    Notice::InvalidFormat => Key::ColorInvalidFormat,
+                                    Notice::DecodeApproximate => Key::ColorDecodeApproximate,
+                                    Notice::EmptySelection => Key::ColorEmptySelection,
+                                    Notice::UnsupportedShare => Key::ColorUnsupportedShare,
+                                    Notice::IncompatibleOutput => Key::ColorExportIncompatible,
+                                    Notice::InvalidSelection => Key::ColorInvalidSelection,
+                                };
+                                ui.label(
+                                    RichText::new(local.text(key))
+                                        .color(color(self.palette.warning)),
+                                );
                             }
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                model.can_undo,
-                                egui::Button::new(local.text(Key::ColorUndo)),
-                            )
-                            .clicked()
-                        {
-                            commands.push(Action::Undo);
-                        }
-                        if ui
-                            .add_enabled(
-                                model.can_redo,
-                                egui::Button::new(local.text(Key::ColorRedo)),
-                            )
-                            .clicked()
-                        {
-                            commands.push(Action::Redo);
-                        }
-                    });
-                    if let Some(notice) = model.notice {
-                        let key = match notice {
-                            Notice::Limit => Key::ColorLimit,
-                            Notice::InvalidFormat => Key::ColorInvalidFormat,
-                            Notice::InvalidPreset => Key::ColorInvalidPreset,
-                            Notice::DecodeApproximate => Key::ColorDecodeApproximate,
-                            Notice::DecodePresetApproximate => Key::ColorDecodePresetApproximate,
-                            Notice::EmptySelection => Key::ColorEmptySelection,
-                            Notice::UnsupportedShare => Key::ColorUnsupportedShare,
-                        };
-                        ui.label(RichText::new(local.text(key)).color(color(self.palette.warning)));
-                    }
-                    ui.separator();
-                    if model.mode == Mode::Gradient {
-                        controls::gradient(ui, model, local, commands);
-                        ui.separator();
-                    }
-                    if ui.available_width() >= 760. {
-                        ui.columns(2, |cols| {
-                            source_column(
-                                &mut cols[0],
-                                panel,
-                                local,
-                                actions,
+                            workbench_columns(
+                                ui,
                                 commands,
-                                self.palette,
+                                |ui, commands| {
+                                    let selected = source_column(
+                                        ui,
+                                        panel,
+                                        local,
+                                        actions,
+                                        commands,
+                                        self.palette,
+                                        geometry.source_rows(),
+                                    );
+                                    controls::styles(ui, model, selected.clone(), local, commands);
+                                    ui.separator();
+                                    controls::gradient(ui, model, selected, local, commands);
+                                },
+                                |ui, commands| {
+                                    preview_column(ui, model, local, commands, font, self.palette);
+                                },
                             );
-                            preview_column(
-                                &mut cols[1],
-                                model,
-                                local,
-                                commands,
-                                font,
-                                self.palette,
-                            );
-                        });
-                    } else {
-                        source_column(ui, panel, local, actions, commands, self.palette);
-                        preview_column(ui, model, local, commands, font, self.palette);
-                    }
-                    ui.separator();
-                    match model.mode {
-                        Mode::Gradient => {
+                            ui.separator();
                             controls::gradient_options(ui, model, local, commands);
-                            controls::presets(ui, model, local, commands);
+                            controls::placeholders(ui, model, local, commands);
+                            developer(ui, model, local, commands, self.palette);
                             controls::decode(ui, local, commands);
-                        }
-                        Mode::MiniMessage => controls::placeholders(ui, model, local, commands),
-                    }
-                    controls::exchange(ui, local, commands);
+                            controls::exchange(ui, local, commands);
+                        });
                 });
-            });
+        }
+        if geometry.footer.is_positive() {
+            output_footer(
+                &mut ui,
+                geometry.footer,
+                model,
+                local,
+                commands,
+                self.palette,
+            );
+        }
     }
+}
+
+const SOURCE_MIN_WIDTH: f32 = 290.;
+const PREVIEW_MIN_WIDTH: f32 = 270.;
+const COLUMN_GAP: f32 = 14.;
+
+struct WorkbenchGeometry {
+    body: Rect,
+    footer: Rect,
+    padding: i8,
+}
+
+impl WorkbenchGeometry {
+    fn new(rect: Rect, interaction_height: f32) -> Self {
+        let footer_height = (interaction_height + 12.).min(rect.height());
+        let boundary = rect.bottom() - footer_height;
+        Self {
+            body: rect.with_max_y(boundary),
+            footer: rect.with_min_y(boundary),
+            padding: if rect.width() >= 220. { 10 } else { 5 },
+        }
+    }
+
+    fn source_rows(&self) -> usize {
+        if self.body.height() >= 280. { 3 } else { 2 }
+    }
+}
+
+fn column_widths(width: f32) -> Option<(f32, f32)> {
+    let columns = width - COLUMN_GAP;
+    if columns < SOURCE_MIN_WIDTH + PREVIEW_MIN_WIDTH {
+        return None;
+    }
+    let source = (columns * 0.53).clamp(SOURCE_MIN_WIDTH, columns - PREVIEW_MIN_WIDTH);
+    Some((source, columns - source))
+}
+
+fn workbench_columns(
+    ui: &mut Ui,
+    commands: &mut Vec<Action>,
+    source: impl FnOnce(&mut Ui, &mut Vec<Action>),
+    preview: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
+    let width = ui.available_width();
+    if width <= 0. {
+        return;
+    }
+    let origin = ui.next_widget_position();
+    let limit_y = ui.max_rect().bottom();
+    let bounds =
+        |x, y, width| Rect::from_min_max(egui::pos2(x, y), egui::pos2(x + width, limit_y.max(y)));
+    let (source_width, preview_width) = column_widths(width).unwrap_or((width, width));
+    let source_rect = bounds(origin.x, origin.y, source_width);
+    let alongside = source_width < width;
+    let mut source_ui = section(
+        ui,
+        "colors-source-column",
+        source_rect,
+        Layout::top_down(Align::Min),
+    );
+    source(&mut source_ui, commands);
+    let source_bottom = source_ui.min_rect().bottom();
+    let preview_origin = if alongside {
+        egui::pos2(source_rect.right() + COLUMN_GAP, origin.y)
+    } else {
+        egui::pos2(origin.x, source_bottom + COLUMN_GAP)
+    };
+    let preview_rect = bounds(preview_origin.x, preview_origin.y, preview_width);
+    let mut preview_ui = section(
+        ui,
+        "colors-preview-column",
+        preview_rect,
+        Layout::top_down(Align::Min),
+    );
+    preview(&mut preview_ui, commands);
+    let bottom = source_bottom.max(preview_ui.min_rect().bottom());
+    // Дочерние области отсекаются до отрисовки. Даже длинная подпись
+    // не меняет ширину колонки и не перекрывает её соседку.
+    ui.advance_cursor_after_rect(Rect::from_min_max(
+        origin,
+        egui::pos2(origin.x + width, bottom),
+    ));
 }
 
 fn source_column(
@@ -177,11 +237,25 @@ fn source_column(
     actions: &mut Vec<AppAction>,
     commands: &mut Vec<Action>,
     palette: &Palette,
-) {
+    rows: usize,
+) -> Range<usize> {
     let model = &panel.content;
-    ui.label(RichText::new(local.text(Key::ColorSource)).strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(local.text(Key::ColorSource)).strong());
+        for (enabled, action, key) in [
+            (model.can_undo, Action::Undo, Key::ColorUndo),
+            (model.can_redo, Action::Redo, Key::ColorRedo),
+        ] {
+            if ui
+                .add_enabled(enabled, egui::Button::new(local.text(key)))
+                .clicked()
+            {
+                commands.push(action);
+            }
+        }
+    });
 
-    let id = egui::Id::unique(("colors-source", model.mode == Mode::Gradient));
+    let id = egui::Id::unique("colors-source");
     let selection_id = id.with("selection");
     let cursor = ui.memory(|memory| memory.has_focus(id));
     // Мы храним одну ограниченную историю для текста и оформления. Встроенный
@@ -228,14 +302,14 @@ fn source_column(
         .show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt(id.with("scroll"))
-                .max_height(122.)
+                .max_height(if rows == 2 { 78. } else { 122. })
                 .show(ui, |ui| {
                     TextEdit::multiline(&mut buffer)
                         .id(id)
                         .frame(egui::Frame::NONE)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(ui.available_width())
-                        .desired_rows(3)
+                        .desired_rows(rows)
                         .show(ui)
                 })
                 .inner
@@ -285,11 +359,10 @@ fn source_column(
     {
         commands.push(Action::Source {
             revision: model.revision,
-            mode: model.mode,
             text,
         });
     }
-    controls::styles(ui, model, cursor_selection, local, commands);
+    cursor_selection
 }
 
 fn preview_column(
@@ -297,7 +370,7 @@ fn preview_column(
     model: &Model,
     local: Localization,
     commands: &mut Vec<Action>,
-    font: Option<&font_preview::FontPreviewImage>,
+    font: Option<font_preview::SceneFont<'_>>,
     palette: &Palette,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -305,121 +378,176 @@ fn preview_column(
         controls::preview_profile(ui, model, local, commands);
     });
     scene::draw(ui, model, &local, font);
-    match model.mode {
-        Mode::Gradient => {
-            let result = model
-                .gradient_result
-                .as_ref()
-                .and_then(|result| result.output.as_deref());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(local.text(Key::ColorResult));
-                if ui
-                    .add_enabled(
-                        result.is_some(),
-                        egui::Button::new(local.text(Key::ColorCopy)),
-                    )
-                    .clicked()
-                {
-                    commands.push(Action::Copy(CopyKind::Output));
-                }
-                if ui.button(local.text(Key::ColorToMini)).clicked() {
-                    commands.push(Action::ToMiniMessage);
-                }
-                controls::format(ui, model, local, commands);
-            });
-            if let Some(value) = result {
-                output(ui, value, local, palette);
-            }
-        }
-        Mode::MiniMessage => {
-            let analysis = model.mini_result.as_ref();
-            if let Some(data) = analysis {
-                for issue in &data.analysis.issues {
-                    ui.label(
-                        RichText::new(local.text(match issue {
-                            Issue::Limit => Key::ColorLimit,
-                            Issue::RecursivePlaceholder => Key::ColorRecursivePlaceholder,
-                            Issue::UnsupportedTag => Key::ColorUnsupportedTag,
-                            Issue::InvalidArgument => Key::ColorInvalidFormat,
-                        }))
-                        .small(),
-                    );
-                }
-            }
-            ui.collapsing(local.text(Key::ColorDeveloper), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, text) in [
-                        (DeveloperOutput::Source, Key::ColorSource),
-                        (DeveloperOutput::Json, Key::ColorJson),
-                        (DeveloperOutput::Tree, Key::ColorTree),
-                    ] {
-                        if ui
-                            .selectable_label(tab == model.developer, local.text(text))
-                            .clicked()
-                        {
-                            commands.push(Action::Developer(tab));
-                        }
-                    }
-                });
-                match model.developer {
-                    DeveloperOutput::Source => {
-                        ui.horizontal_wrapped(|ui| {
-                            copy(ui, local, Key::ColorCopy, CopyKind::MiniRaw, commands);
-                            copy(
-                                ui,
-                                local,
-                                Key::ColorCopyEscaped,
-                                CopyKind::MiniEscaped,
-                                commands,
-                            );
-                        });
-                    }
-                    DeveloperOutput::Json => {
-                        ui.horizontal_wrapped(|ui| {
-                            for (version, key) in [
-                                (JsonTarget::Current, Key::ColorJsonCurrent),
-                                (JsonTarget::Legacy, Key::ColorJsonLegacy),
-                            ] {
-                                if ui
-                                    .selectable_label(version == model.target, local.text(key))
-                                    .clicked()
-                                {
-                                    commands.push(Action::JsonTarget(version));
-                                }
-                            }
-                            if analysis.is_some_and(|a| a.json.is_some()) {
-                                copy(ui, local, Key::ColorCopy, CopyKind::MiniJson, commands);
-                            }
-                        });
-                        if let Some(value) = analysis.and_then(|a| a.json.as_deref()) {
-                            output(ui, value, local, palette);
-                        }
-                    }
-                    DeveloperOutput::Tree => {
-                        if let Some(data) = analysis {
-                            copy(ui, local, Key::ColorCopy, CopyKind::MiniTree, commands);
-                            ScrollArea::vertical()
-                                .id_salt("colors-component-tree")
-                                .max_height(130.)
-                                .show(ui, |ui| {
-                                    for row in &data.analysis.tree {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(8. * f32::from(row.depth));
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&row.tag).monospace(),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    }
-                }
-            });
+    if model.gradient.options.format == OutputFormat::Json {
+        controls::json_target(ui, model.target, local, commands);
+    }
+    if let Some(snapshot) = &model.result {
+        for issue in &snapshot.analysis.issues {
+            ui.label(
+                RichText::new(local.text(match issue {
+                    Issue::Limit => Key::ColorLimit,
+                    Issue::RecursivePlaceholder => Key::ColorRecursivePlaceholder,
+                    Issue::UnsupportedTag => Key::ColorUnsupportedTag,
+                    Issue::InvalidArgument => Key::ColorInvalidFormat,
+                }))
+                .small(),
+            );
         }
     }
+    if model.export_blocked {
+        ui.label(
+            RichText::new(local.text(Key::ColorExportIncompatible))
+                .small()
+                .color(color(palette.warning)),
+        );
+    }
+    if let Some(value) = model
+        .result
+        .as_ref()
+        .and_then(|result| result.output.as_deref())
+    {
+        ui.label(RichText::new(local.text(Key::ColorResult)).strong());
+        output(ui, value, local, palette);
+    }
+}
+
+fn output_footer(
+    ui: &mut Ui,
+    rect: Rect,
+    model: &Model,
+    local: Localization,
+    commands: &mut Vec<Action>,
+    palette: &Palette,
+) {
+    ui.painter_at(rect)
+        .rect_filled(rect, 0., color(palette.alternate));
+    header_divider(ui, rect.with_max_y(rect.top() + 1.), palette);
+    let inner = rect.shrink2(vec2(if rect.width() >= 220. { 10. } else { 5. }, 2.));
+    if !inner.is_positive() {
+        return;
+    }
+    let mut footer = section(
+        ui,
+        "colors-output-footer",
+        inner,
+        Layout::left_to_right(Align::Center),
+    );
+    let copy_label = local.text(Key::ColorCopy);
+    let can_copy = !model.export_blocked
+        && model
+            .result
+            .as_ref()
+            .is_some_and(|result| result.output.is_some());
+    let font = egui::TextStyle::Button.resolve(footer.style());
+    let copy_width = footer.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(copy_label.into(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    }) + 2. * footer.spacing().button_padding.x
+        + 2.;
+    let copy_width = copy_width.min(inner.width() * 0.49);
+    let format_width = (inner.width() - copy_width - footer.spacing().item_spacing.x).max(0.);
+    if format_width > 0. {
+        let format_rect = inner.with_max_x(inner.left() + format_width);
+        let mut format = section(
+            &mut footer,
+            "colors-output-format",
+            format_rect,
+            Layout::left_to_right(Align::Center),
+        );
+        controls::format(&mut format, model, local, commands);
+    }
+    let copy_rect = inner.with_min_x(inner.right() - copy_width);
+    let mut copy = section(
+        &mut footer,
+        "colors-output-copy",
+        copy_rect,
+        Layout::left_to_right(Align::Center),
+    );
+    let response = copy.add_enabled(can_copy, egui::Button::new(copy_label).truncate());
+    let response = if model.export_blocked {
+        response.on_disabled_hover_text(local.text(Key::ColorExportIncompatible))
+    } else {
+        response
+    };
+    if response.clicked() {
+        commands.push(Action::Copy(CopyKind::Output));
+    }
+}
+
+fn developer(
+    ui: &mut Ui,
+    model: &Model,
+    local: Localization,
+    commands: &mut Vec<Action>,
+    palette: &Palette,
+) {
+    ui.collapsing(local.text(Key::ColorDeveloper), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, text) in [
+                (DeveloperOutput::Source, Key::ColorSource),
+                (DeveloperOutput::Json, Key::ColorJson),
+                (DeveloperOutput::Tree, Key::ColorTree),
+            ] {
+                if ui
+                    .selectable_label(tab == model.developer, local.text(text))
+                    .clicked()
+                {
+                    commands.push(Action::Developer(tab));
+                }
+            }
+        });
+        let result = model.result.as_ref();
+        match model.developer {
+            DeveloperOutput::Source => {
+                ui.horizontal_wrapped(|ui| {
+                    copy(ui, local, Key::ColorCopy, CopyKind::MiniRaw, commands);
+                    copy(
+                        ui,
+                        local,
+                        Key::ColorCopyEscaped,
+                        CopyKind::MiniEscaped,
+                        commands,
+                    );
+                });
+            }
+            DeveloperOutput::Json => {
+                ui.horizontal_wrapped(|ui| {
+                    controls::json_target(ui, model.target, local, commands);
+                    if result.is_some_and(|snapshot| snapshot.json.is_some()) {
+                        copy(ui, local, Key::ColorCopy, CopyKind::MiniJson, commands);
+                    }
+                });
+                if let Some(value) = result.and_then(|snapshot| snapshot.json.as_deref()) {
+                    ui.push_id("colors-developer-json", |ui| {
+                        output(ui, value, local, palette)
+                    });
+                }
+            }
+            DeveloperOutput::Tree => {
+                if let Some(snapshot) = result {
+                    copy(ui, local, Key::ColorCopy, CopyKind::MiniTree, commands);
+                    ScrollArea::vertical()
+                        .id_salt("colors-component-tree")
+                        .max_height(130.)
+                        .show(ui, |ui| {
+                            for row in &snapshot.analysis.tree {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(
+                                        (8. * f32::from(row.depth)).min(ui.available_width() * 0.4),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&row.tag).monospace())
+                                            .truncate(),
+                                    );
+                                });
+                            }
+                        });
+                }
+            }
+        }
+    });
 }
 
 fn output(ui: &mut Ui, value: &str, local: Localization, palette: &Palette) {
@@ -481,5 +609,37 @@ impl TextBuffer for DraftBuffer<'_> {
     }
     fn type_id(&self) -> std::any::TypeId {
         std::any::TypeId::of::<DraftBuffer<'static>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_keep_their_minimums_and_gap_at_supported_widths() {
+        for width in [574., 680., 840., 870., 1180., 1600.] {
+            let (source, preview) = column_widths(width).unwrap();
+            assert!(source >= SOURCE_MIN_WIDTH);
+            assert!(preview >= PREVIEW_MIN_WIDTH);
+            assert!((source + COLUMN_GAP + preview - width).abs() < 0.001);
+        }
+
+        for width in [96., 180., 445., 573.9] {
+            assert!(column_widths(width).is_none());
+        }
+    }
+
+    #[test]
+    fn copy_footer_does_not_consume_scrollable_body_bounds() {
+        for height in [24., 120., 220., 520.] {
+            let rect = Rect::from_min_size(egui::pos2(16., 40.), vec2(840., height));
+            let layout = WorkbenchGeometry::new(rect, 24.);
+            assert_eq!(layout.body.top(), rect.top());
+            assert_eq!(layout.body.bottom(), layout.footer.top());
+            assert_eq!(layout.footer.bottom(), rect.bottom());
+            assert_eq!(layout.footer.height(), height.min(36.));
+            assert_eq!(layout.source_rows(), if height >= 316. { 3 } else { 2 });
+        }
     }
 }

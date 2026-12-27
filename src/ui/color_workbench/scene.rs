@@ -1,6 +1,6 @@
 //! Проекции разобранного текста на игровые сцены. Никаких действий над исходником.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Stroke,
@@ -8,15 +8,11 @@ use eframe::egui::{
     text::{Galley, LayoutJob, TextFormat},
     vec2,
 };
-use msstudio_app::color_workbench::{
-    Analysis, Backdrop, Decoration, GradientText, Mode, Model, Scene,
-};
-use msstudio_editor::{
-    color_workbench::ColorRun,
-    text_colors::{Color, Style},
-};
+use msstudio::minecraft_fonts::render::{SceneBounds, SceneLimits, obfuscated_character};
+use msstudio_app::color_workbench::{Analysis, Backdrop, Model, Scene};
+use msstudio_editor::text_colors::{Color, Style};
 
-use super::font_preview::FontPreviewImage;
+use super::font_preview::{FontPreviewImage, SceneFont};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -32,36 +28,6 @@ const MAX_SCALARS: usize = 512;
 const MAX_BYTES: usize = 4096;
 const MAX_ROWS: usize = 24;
 const GAME_TEXT: Color32 = Color32::from_rgb(240, 240, 240);
-
-#[derive(Clone, Copy)]
-enum Preview<'a> {
-    Gradient(&'a GradientText),
-    Mini(&'a Analysis),
-}
-
-impl<'a> Preview<'a> {
-    fn text(self) -> &'a str {
-        match self {
-            Self::Gradient(result) => &result.text,
-            Self::Mini(result) => &result.text,
-        }
-    }
-
-    fn has_obfuscation(self) -> bool {
-        match self {
-            Self::Gradient(result) => result
-                .runs
-                .iter()
-                .take_while(|run| run.range.start < MAX_BYTES)
-                .any(|run| run.decorations.contains(Decoration::Obfuscated)),
-            Self::Mini(result) => result
-                .runs
-                .iter()
-                .take_while(|run| run.range.start < MAX_BYTES)
-                .any(|run| run.style.obfuscated),
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct SceneLayout {
@@ -98,17 +64,17 @@ impl SceneLayout {
         }
     }
 
-    fn place(self, frame: Rect, galley: &Galley, scene: Scene) -> Pos2 {
+    fn place(self, frame: Rect, size: egui::Vec2, scene: Scene) -> Pos2 {
         let left = frame.left() + INSET + self.icon;
         let width = (frame.right() - INSET - left).max(0.);
         let x = if self.align == Align::Center {
-            left + width * 0.5
+            left + (width - size.x).max(0.) * 0.5
         } else {
             left
         };
         let top = frame.top() + INSET + self.above;
         let bottom = frame.bottom() - INSET - self.below;
-        let height = galley.size().y;
+        let height = size.y;
         let y = match scene {
             Scene::ChatOpen | Scene::ChatClosed => bottom - height,
             Scene::Hologram | Scene::ItemName | Scene::TabPlayer => (top + bottom - height) * 0.5,
@@ -118,99 +84,233 @@ impl SceneLayout {
     }
 }
 
+enum TextView<'a> {
+    Minecraft(&'a FontPreviewImage),
+    Editor(Arc<Galley>),
+    Pending(f32),
+}
+
+impl TextView<'_> {
+    fn size(&self) -> egui::Vec2 {
+        match self {
+            Self::Minecraft(image) => image.texture.resolution_vec2(),
+            Self::Editor(galley) => galley.size(),
+            Self::Pending(height) => vec2(0., *height),
+        }
+    }
+
+    fn clipped(&self) -> bool {
+        match self {
+            Self::Minecraft(image) => image.truncated,
+            Self::Editor(galley) => galley.elided,
+            Self::Pending(_) => false,
+        }
+    }
+
+    fn rows(&self, origin: Pos2) -> impl Iterator<Item = Rect> + '_ {
+        let raster = match self {
+            Self::Minecraft(image) => image.geometry.rows(),
+            _ => &[],
+        };
+        let native = match self {
+            Self::Editor(galley) => Some(galley),
+            _ => None,
+        };
+        raster
+            .iter()
+            .map(move |bounds| bounds_rect(*bounds).translate(origin.to_vec2()))
+            .chain(native.into_iter().flat_map(move |galley| {
+                let offset = origin - galley.rect.min;
+                galley
+                    .rows
+                    .iter()
+                    .map(move |row| row.rect().translate(offset))
+            }))
+    }
+
+    fn byte_at(&self, pointer: Pos2, origin: Pos2, visible: &str) -> Option<usize> {
+        match self {
+            Self::Minecraft(image) => {
+                let offset = pointer - origin;
+                image.geometry.byte_at(offset.x, offset.y)
+            }
+            Self::Editor(galley) => text_byte_at(
+                galley,
+                pointer - origin + galley.rect.min.to_vec2(),
+                visible,
+            ),
+            Self::Pending(_) => None,
+        }
+    }
+
+    fn paint(&self, painter: &Painter, origin: Pos2, foreground: Color32) {
+        match self {
+            Self::Minecraft(image) => {
+                let bounds = Rect::from_min_size(origin, self.size());
+                painter.image(
+                    image.texture.id(),
+                    bounds,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                for glyph in image
+                    .fallbacks
+                    .iter()
+                    .filter(|glyph| !glyph.character.is_whitespace())
+                {
+                    let caret = origin + vec2(glyph.x, glyph.baseline);
+                    let clip = Rect::from_min_max(
+                        caret - vec2(0., 14.),
+                        caret + vec2(glyph.advance.max(1.), 2.),
+                    )
+                    .intersect(bounds)
+                    .intersect(painter.clip_rect());
+                    let painter = painter.with_clip_rect(clip);
+                    let mut job = LayoutJob::default();
+                    let color = Color32::from_rgb(glyph.rgb[0], glyph.rgb[1], glyph.rgb[2]);
+                    let mut format = default_format(color);
+                    format.italics = glyph.italic;
+                    if glyph.bold {
+                        format.font_id.family = FontFamily::Name(BOLD_BRACE_FONT.into());
+                    }
+                    let mut buf = [0; 4];
+                    job.append(glyph.character.encode_utf8(&mut buf), 0., format);
+                    let glyph = painter.layout_job(job);
+                    painter.galley(caret - vec2(0., glyph.size().y), glyph, color);
+                }
+            }
+            Self::Editor(galley) => {
+                let position = origin - galley.rect.min.to_vec2();
+                painter.galley(position, Arc::clone(galley), foreground);
+            }
+            Self::Pending(_) => {}
+        }
+    }
+}
+
+fn bounds_rect(bounds: SceneBounds) -> Rect {
+    Rect::from_min_max(
+        pos2(bounds.left as f32, bounds.top as f32),
+        pos2(bounds.right as f32, bounds.bottom as f32),
+    )
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     model: &Model,
     strings: &Localization,
-    preview: Option<&FontPreviewImage>,
+    fonts: Option<SceneFont<'_>>,
 ) {
-    if model.mode == Mode::Gradient
-        && model.scene == Scene::Plain
-        && let Some(preview) = preview
-    {
-        draw_minecraft(ui, preview, strings);
-        return;
-    }
-    let source = match model.mode {
-        Mode::Gradient => model
-            .gradient_result
-            .as_deref()
-            .map(|result| Preview::Gradient(&result.styled)),
-        Mode::MiniMessage => model
-            .mini_result
-            .as_deref()
-            .map(|result| Preview::Mini(&result.analysis)),
-    };
+    let source = model.result.as_deref().map(|result| &result.analysis);
     let width = ui.available_width();
     if !width.is_finite() || width <= 0. {
         return;
     }
     let scene = model.scene;
     let layout = SceneLayout::new(scene, width >= 148.);
-    let (visible, truncated) = bounded_text(source.map_or("", Preview::text));
-    let fallback = match scene {
+    let (visible, truncated) = bounded_text(source.map_or("", |analysis| &analysis.text));
+    let foreground = match scene {
         Scene::ChestTitle => Color32::from_gray(63),
-        Scene::Lore => Color32::from_gray(170),
+        Scene::Lore => Color32::from_rgb(170, 0, 170),
         Scene::Plain => ui.visuals().text_color(),
         _ => GAME_TEXT,
     };
-    let mut job = LayoutJob {
-        halign: layout.align,
-        ..Default::default()
-    };
-    job.wrap.max_width = (width - 2. * INSET - layout.icon).max(1.);
-    job.wrap.max_rows = layout.rows;
-    if visible.is_empty() {
-        let mut empty = default_format(ui.visuals().weak_text_color());
-        if scene == Scene::ChestTitle {
-            empty.color = fallback;
+    let chat = matches!(scene, Scene::ChatOpen | Scene::ChatClosed);
+    let wrap_width = (width - 2. * INSET - layout.icon).max(1.);
+    let limits = SceneLimits::new(
+        wrap_width.floor() as u32,
+        layout.rows,
+        layout.align == Align::Center,
+        chat,
+    );
+    let [r, g, b, _] = foreground.to_array();
+    let font = fonts
+        .and_then(|font| font.view(ui, model.result.as_ref(), visible, scene, limits, [r, g, b]));
+    let text = if let Some(view) = &font {
+        if let Some(image) = view.image() {
+            TextView::Minecraft(image)
+        } else if view.unavailable() {
+            TextView::Editor(editor_text(
+                ui, source, visible, foreground, layout, wrap_width, strings,
+            ))
+        } else {
+            // До первого растра оставляем место. Во время перекраски
+            // здесь остаётся совместимый игровой растр, а не шрифт IDE.
+            TextView::Pending(view.reserved_height())
         }
-        job.append(strings.text(Key::ColorPreviewEmpty), 0., empty);
-    } else if let Some(source) = source {
-        append_preview(&mut job, source, visible, fallback);
-    }
-    let galley = ui.painter().layout_job(job);
-    let height = (galley.size().y + 2. * INSET + layout.above + layout.below).max(layout.height);
-    let chat =
-        model.mode == Mode::MiniMessage && matches!(scene, Scene::ChatOpen | Scene::ChatClosed);
+    } else {
+        TextView::Editor(editor_text(
+            ui, source, visible, foreground, layout, wrap_width, strings,
+        ))
+    };
+    let size = text.size();
+    let height = (size.y + 2. * INSET + layout.above + layout.below).max(layout.height);
     let sense = if chat { Sense::click() } else { Sense::hover() };
     let (frame, response) = ui.allocate_exact_size(vec2(width, height), sense);
-    let origin = layout.place(frame, &galley, scene);
+    let origin = layout.place(frame, size, scene);
     let painter = ui.painter().with_clip_rect(frame.intersect(ui.clip_rect()));
     let visuals = ui.visuals();
     let chrome = Chrome {
         surface: visuals.extreme_bg_color,
         outline: visuals.widgets.noninteractive.bg_stroke.color,
     };
-    let clipped = truncated || galley.elided;
     paint_frame(&painter, frame, scene, model.backdrop, chrome, strings);
-    paint_underlay(&painter, frame, scene, layout, &galley, origin);
-    let selected_event = if chat && let Some(Preview::Mini(analysis)) = source {
+    paint_underlay(
+        &painter,
+        frame,
+        scene,
+        layout,
+        Rect::from_min_size(origin, size),
+        text.rows(origin),
+    );
+    let selected_event = if chat && let Some(result) = model.result.as_deref() {
         chat_event(
             ui,
             response,
-            ChatHit {
-                galley: &galley,
-                origin,
-                visible,
-                analysis,
-                revision: model.revision,
-            },
+            &result.analysis,
+            result.revision,
+            |pointer| text.byte_at(pointer, origin, visible),
             strings,
         )
     } else {
         None
     };
-    painter.galley(origin, galley, fallback);
+    text.paint(&painter, origin, foreground);
     ui.horizontal_wrapped(|ui| {
-        ui.weak(strings.text(Key::ColorPreviewMono));
-        if clipped {
+        let has_game_font = !matches!(&text, TextView::Editor(_));
+        if has_game_font {
+            ui.weak(strings.text(Key::ColorPreviewMinecraft));
+        }
+        let has_editor_fallback = match &text {
+            TextView::Minecraft(image) => image
+                .fallbacks
+                .iter()
+                .any(|glyph| !glyph.character.is_whitespace()),
+            TextView::Editor(_) => true,
+            TextView::Pending(_) => false,
+        };
+        if has_editor_fallback {
+            ui.weak(strings.text(Key::ColorPreviewMono));
+        }
+        if font.as_ref().is_some_and(|view| view.unavailable()) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                strings.text(Key::ColorPreviewFontFailed),
+            );
+        }
+        if truncated || text.clipped() {
             ui.label(strings.text(Key::ColorPreviewClipped));
         }
         if selected_event.is_some() {
             ui.weak(strings.text(Key::ColorPreviewInert));
         }
-        if source.is_some_and(Preview::has_obfuscation) {
+        if source.is_some_and(|analysis| {
+            analysis
+                .runs
+                .iter()
+                .take_while(|run| run.range.start < visible.len())
+                .any(|run| run.style.obfuscated)
+        }) {
             ui.weak(strings.text(Key::ColorPreviewObfuscated));
         }
     });
@@ -223,39 +323,36 @@ pub(super) fn draw(
     }
 }
 
-fn draw_minecraft(ui: &mut Ui, preview: &FontPreviewImage, strings: &Localization) {
-    let visuals = ui.visuals();
-    let width = ui.available_width();
-    if !width.is_finite() || width <= 2. * INSET + 2. {
-        return;
+fn editor_text(
+    ui: &Ui,
+    source: Option<&Analysis>,
+    visible: &str,
+    foreground: Color32,
+    layout: SceneLayout,
+    wrap_width: f32,
+    strings: &Localization,
+) -> Arc<Galley> {
+    let mut job = LayoutJob {
+        halign: layout.align,
+        ..Default::default()
+    };
+    job.wrap.max_width = wrap_width;
+    job.wrap.max_rows = layout.rows;
+    if visible.is_empty() {
+        let color = if foreground == Color32::from_gray(63) {
+            foreground
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        job.append(
+            strings.text(Key::ColorPreviewEmpty),
+            0.,
+            default_format(color),
+        );
+    } else if let Some(source) = source {
+        append_preview(&mut job, source, visible, foreground);
     }
-    egui::Frame::new()
-        .fill(visuals.extreme_bg_color)
-        .stroke(Stroke::new(
-            1.,
-            visuals.widgets.noninteractive.bg_stroke.color,
-        ))
-        .corner_radius(4.)
-        .inner_margin(INSET)
-        .show(ui, |ui| {
-            // Не сжимаем глифы до нечитаемого размера в узкой колонке.
-            // Прокрутка показывает остаток растра, не затрагивая исходник.
-            ui.set_min_width((width - 2. * INSET - 2.).max(1.));
-            ui.set_min_height(64. - 2. * INSET);
-            let size = preview.texture.resolution_vec2();
-            egui::ScrollArea::horizontal()
-                .id_salt("minecraft-color-preview")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add(egui::Image::new((preview.texture.id(), size)));
-                });
-        });
-    ui.horizontal_wrapped(|ui| {
-        ui.weak(strings.text(Key::ColorPreviewMinecraft));
-        if preview.truncated {
-            ui.label(strings.text(Key::ColorPreviewClipped));
-        }
-    });
+    ui.painter().layout_job(job)
 }
 
 pub(super) fn bounded_text(text: &str) -> (&str, bool) {
@@ -308,19 +405,7 @@ fn format_style(style: Style, fallback: Color32) -> TextFormat {
     format
 }
 
-pub(super) fn gradient_style(run: &ColorRun) -> Style {
-    Style {
-        foreground: run.rgb.map(Color::Rgb),
-        bold: run.decorations.contains(Decoration::Bold),
-        italic: run.decorations.contains(Decoration::Italic),
-        underline: run.decorations.contains(Decoration::Underline),
-        strikethrough: run.decorations.contains(Decoration::Strike),
-        obfuscated: run.decorations.contains(Decoration::Obfuscated),
-        ..Style::default()
-    }
-}
-
-fn append_preview(job: &mut LayoutJob, source: Preview<'_>, visible: &str, fallback: Color32) {
+fn append_preview(job: &mut LayoutJob, source: &Analysis, visible: &str, fallback: Color32) {
     let default = Style::default();
     let mut position = 0;
     let mut append = |range: Range<usize>, style: Style| {
@@ -341,21 +426,9 @@ fn append_preview(job: &mut LayoutJob, source: Preview<'_>, visible: &str, fallb
         position = end;
         position < visible.len()
     };
-    match source {
-        Preview::Gradient(result) => {
-            for run in &result.runs {
-                let style = gradient_style(run);
-                if !append(run.range.clone(), style) {
-                    break;
-                }
-            }
-        }
-        Preview::Mini(result) => {
-            for run in &result.runs {
-                if !append(run.range.clone(), run.style) {
-                    break;
-                }
-            }
+    for run in &source.runs {
+        if !append(run.range.clone(), run.style) {
+            break;
         }
     }
     if position < visible.len() {
@@ -376,17 +449,9 @@ fn append_run(
     }
     // Статическая маска сохраняет число скаляров и переводы строк:
     // подсказка события продолжает ссылаться на исходный диапазон.
-    const MASK: [char; 8] = ['A', 'K', 'M', 'R', 'W', 'X', '7', '9'];
     let masked: String = segment
-        .chars()
-        .enumerate()
-        .map(|(index, ch)| {
-            if ch.is_whitespace() {
-                ch
-            } else {
-                MASK[(position + index + ch as usize) % MASK.len()]
-            }
-        })
+        .char_indices()
+        .map(|(offset, ch)| obfuscated_character(position + offset, ch))
         .collect();
     job.append(&masked, 0., format);
 }
@@ -484,18 +549,14 @@ fn paint_underlay(
     frame: Rect,
     scene: Scene,
     layout: SceneLayout,
-    galley: &Galley,
-    origin: Pos2,
+    content: Rect,
+    rows: impl Iterator<Item = Rect>,
 ) {
     let translucent = Color32::from_black_alpha(155);
     match scene {
         Scene::ChatOpen | Scene::ChatClosed => {
-            for row in &galley.rows {
-                painter.rect_filled(
-                    row.rect().translate(origin.to_vec2()).expand2(vec2(4., 0.)),
-                    0.,
-                    translucent,
-                );
+            for row in rows {
+                painter.rect_filled(row.expand2(vec2(4., 0.)), 0., translucent);
             }
             if scene == Scene::ChatOpen {
                 let bounds = Rect::from_min_max(
@@ -513,11 +574,10 @@ fn paint_underlay(
             }
         }
         Scene::Hologram => {
-            let bounds = galley
-                .rect
-                .translate(origin.to_vec2())
-                .expand2(vec2(5., 2.));
-            painter.rect_filled(bounds, 2., Color32::from_black_alpha(120));
+            if content.is_positive() {
+                let bounds = content.expand2(vec2(5., 2.));
+                painter.rect_filled(bounds, 2., Color32::from_black_alpha(120));
+            }
         }
         Scene::TabHeader | Scene::TabFooter | Scene::TabPlayer => {
             let panel = frame.shrink2(vec2(6., 4.));
@@ -525,7 +585,9 @@ fn paint_underlay(
             match scene {
                 Scene::TabHeader => paint_tab_grid(painter, panel, panel.bottom() - 39.),
                 Scene::TabFooter => paint_tab_grid(painter, panel, panel.top() + 9.),
-                Scene::TabPlayer if layout.icon > 0. => paint_tab_avatar(painter, origin),
+                Scene::TabPlayer if layout.icon > 0. => {
+                    paint_tab_avatar(painter, content.left_top())
+                }
                 _ => {}
             }
         }
@@ -671,33 +733,20 @@ fn paint_tab_avatar(painter: &Painter, origin: Pos2) {
     }
 }
 
-struct ChatHit<'a> {
-    galley: &'a Galley,
-    origin: Pos2,
-    visible: &'a str,
-    analysis: &'a Analysis,
-    revision: u64,
-}
-
 fn chat_event(
     ui: &Ui,
     response: Response,
-    hit: ChatHit<'_>,
+    analysis: &Analysis,
+    revision: u64,
+    byte_at: impl FnOnce(Pos2) -> Option<usize>,
     strings: &Localization,
 ) -> Option<(String, String)> {
-    let ChatHit {
-        galley,
-        origin,
-        visible,
-        analysis,
-        revision,
-    } = hit;
     let click = response.clicked();
     let pointer = response
         .hover_pos()
         .or_else(|| response.interact_pointer_pos());
     let events = pointer.and_then(|pointer| {
-        let index = text_byte_at(galley, pointer - origin, visible)?;
+        let index = byte_at(pointer)?;
         let run = analysis.runs.partition_point(|run| run.range.end <= index);
         analysis
             .runs

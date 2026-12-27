@@ -851,7 +851,7 @@ impl Studio {
 
     fn workbench(&mut self, ui: &mut Ui) {
         if !self.presentation.colors_visible() {
-            self.color_workbench_font.sync(ui.ctx(), None, None);
+            self.color_workbench_font.clear();
         }
         // logic уже привязал входящие drop к последнему показанному дереву.
         // Следующий снимок записывает только доступная для ввода панель.
@@ -1221,11 +1221,6 @@ impl Studio {
             self.apply_actions(ui.ctx(), actions);
             return;
         }
-        self.color_workbench_font.sync(
-            ui.ctx(),
-            model.colors.as_ref().map(|panel| &panel.content),
-            self.color_preview.loaded_bundle(),
-        );
         let mut inputs = WorkbenchInputs::default();
         let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut inputs);
         let has_other_tabs = model.editor.tabs.len() > 1;

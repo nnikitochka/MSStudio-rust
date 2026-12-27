@@ -9,7 +9,10 @@ use msstudio_editor::text_colors::{Color, MAX_SPANS, Span, Style, StyledText};
 use super::{FontBundle, FontProvider};
 
 mod glyphs;
+mod scene;
 mod unihex;
+
+pub use scene::{SceneBounds, SceneGeometry, SceneLimits, obfuscated_character};
 
 use glyphs::Glyph;
 
@@ -64,6 +67,7 @@ pub struct RasterPreview {
 struct Token {
     character: char,
     style: Style,
+    offset: u16,
 }
 
 struct Placement {
@@ -209,22 +213,34 @@ fn tokens(text: &str, styles: &[Span]) -> (Vec<Token>, bool) {
             .peek()
             .filter(|span| span.range.contains(&offset))
             .map_or_else(Style::default, |span| span.style);
-        result.push(Token { character, style });
+        result.push(Token {
+            character,
+            style,
+            // До первого неразрешённого скаляра не больше 2048 байт UTF-8.
+            offset: offset as u16,
+        });
     }
     (result, styles.len() > MAX_SPANS)
 }
 
-fn layout(tokens: Vec<Token>, glyphs: &BTreeMap<char, Glyph>) -> (Vec<Line>, bool) {
+fn layout(
+    tokens: Vec<Token>,
+    glyphs: &BTreeMap<char, Glyph>,
+    width_limit: i32,
+    row_limit: usize,
+) -> (Vec<Line>, bool) {
     let mut lines = Vec::new();
     let mut line = Line::default();
     let mut height = 0;
     for token in tokens {
         let glyph = glyphs.get(&token.character);
         let (_, left, right) = line.geometry(token, glyph);
-        if token.character == '\n' || (right.ceil() - left.floor()) > MAX_WIDTH as f32 {
+        if token.character == '\n'
+            || (!line.entries.is_empty() && (right.ceil() - left.floor()) > width_limit as f32)
+        {
             height += line.height();
             lines.push(std::mem::take(&mut line));
-            if lines.len() == MAX_LINES || height + line.height() > MAX_HEIGHT {
+            if lines.len() == row_limit || height + line.height() > MAX_HEIGHT {
                 return (lines, true);
             }
             if token.character == '\n' {
@@ -384,7 +400,7 @@ impl PreviewGlyphs {
             return Err(PreviewError::ResourceLimit);
         }
         Ok(render_lines(
-            vec![line],
+            &[line],
             false,
             &self.glyphs,
             self.partial,
@@ -423,9 +439,9 @@ fn render(
     partial: bool,
     default_rgb: [u8; 3],
 ) -> RasterPreview {
-    let (lines, layout_limited) = layout(tokens, glyphs);
+    let (lines, layout_limited) = layout(tokens, glyphs, MAX_WIDTH, MAX_LINES);
     render_lines(
-        lines,
+        &lines,
         text_limited || layout_limited,
         glyphs,
         partial,
@@ -434,22 +450,14 @@ fn render(
 }
 
 fn render_lines(
-    lines: Vec<Line>,
+    lines: &[Line],
     truncated: bool,
     glyphs: &BTreeMap<char, Glyph>,
     partial: bool,
     default_rgb: [u8; 3],
 ) -> RasterPreview {
-    let width = lines.iter().map(Line::width).max().unwrap_or(1);
-    let height = lines.iter().map(Line::height).sum::<i32>().max(1);
-    let mut surface = Surface {
-        width,
-        height,
-        rgba: vec![0; (width * height * 4) as usize],
-    };
-    let mut fallbacks = Vec::new();
-    let caret_x = if lines.len() == 1 {
-        let line = &lines[0];
+    let width = lines_width(lines);
+    let caret_x = if let [line] = lines {
         let offset = -line.left.floor();
         line.entries
             .iter()
@@ -459,14 +467,54 @@ fn render_lines(
     } else {
         Vec::new()
     };
+    let mut image = paint_lines(
+        lines,
+        glyphs,
+        (width, false),
+        (truncated, partial),
+        default_rgb,
+        |placement| placement.token.style,
+    );
+    image.caret_x = caret_x;
+    image
+}
+
+fn lines_width(lines: &[Line]) -> i32 {
+    lines.iter().map(Line::width).max().unwrap_or(1)
+}
+
+fn line_offset(line: &Line, width: i32, centered: bool) -> f32 {
+    let alignment = if centered {
+        (width - line.width()).max(0) / 2
+    } else {
+        0
+    };
+    alignment as f32 - line.left.floor()
+}
+
+fn paint_lines(
+    lines: &[Line],
+    glyphs: &BTreeMap<char, Glyph>,
+    (width, centered): (i32, bool),
+    (truncated, partial): (bool, bool),
+    default_rgb: [u8; 3],
+    style_at: impl Fn(&Placement) -> Style,
+) -> RasterPreview {
+    let height = lines.iter().map(Line::height).sum::<i32>().max(1);
+    let mut surface = Surface {
+        width,
+        height,
+        rgba: vec![0; (width * height * 4) as usize],
+    };
+    let mut fallbacks = Vec::new();
     let mut top = 0;
     for line in lines {
         let baseline = top + line.ascent;
-        let offset = -line.left.floor();
+        let offset = line_offset(line, width, centered);
         // Фоны всех ячеек идут раньше глифов, иначе соседний фон сотрёт
         // наклонный, широкий либо перекрытый отрицательным пробелом глиф.
         for entry in &line.entries {
-            let style = entry.token.style;
+            let style = style_at(entry);
             let fg = rgb(style.foreground).unwrap_or(default_rgb);
             let bg = if style.inverse {
                 Some(fg)
@@ -485,7 +533,8 @@ fn render_lines(
             }
         }
         for entry in &line.entries {
-            let Token { character, style } = entry.token;
+            let character = entry.token.character;
+            let style = style_at(entry);
             let foreground = if style.inverse {
                 rgb(style.background).unwrap_or([0; 3])
             } else {
@@ -527,7 +576,7 @@ fn render_lines(
         rgba: surface.rgba,
         partial: partial || !fallbacks.is_empty(),
         fallbacks,
-        caret_x,
+        caret_x: Vec::new(),
         truncated,
     }
 }

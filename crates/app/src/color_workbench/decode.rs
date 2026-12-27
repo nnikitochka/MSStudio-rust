@@ -9,7 +9,6 @@ use super::*;
 
 pub(super) struct Decoded {
     pub styled: GradientText,
-    pub decorations: Vec<Decorations>,
     pub gradient: Gradient,
 }
 
@@ -34,6 +33,23 @@ fn json_component(
     depth: u8,
     out: &mut GradientText,
 ) -> Option<()> {
+    if node.as_object().is_some_and(|fields| {
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "text"
+                    | "extra"
+                    | "color"
+                    | "bold"
+                    | "italic"
+                    | "underlined"
+                    | "strikethrough"
+                    | "obfuscated"
+            )
+        })
+    }) {
+        return None;
+    }
     if depth > 16 || out.runs.len() >= MAX_GRAPHEMES {
         return None;
     }
@@ -233,7 +249,6 @@ pub(super) fn decode(text: &str, threshold: u16) -> Option<Decoded> {
     }
     Some(Decoded {
         styled,
-        decorations,
         gradient: Gradient::new(stops, ColorSpace::Rgb)?,
     })
 }

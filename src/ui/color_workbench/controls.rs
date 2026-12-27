@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use eframe::egui::{
     self, Color32, ComboBox, Id, Key as Keyboard, Modifiers, RichText, Sense, Shape, Stroke, Ui,
     pos2, vec2,
 };
 use msstudio_app::color_workbench::{
-    self as cw, Action, Backdrop, ColorSpace, CopyKind, Decoration, Markup, Mode, Model,
+    self as cw, Action, Backdrop, ColorSpace, CopyKind, Decoration, JsonTarget, Markup, Model,
     OutputFormat, Scene, Stop, UnicodeStyle,
 };
 
@@ -17,10 +15,13 @@ fn choice<T: Copy + PartialEq>(
     id: &str,
     value: T,
     options: &[T],
+    width: f32,
     label: impl Fn(T) -> &'static str,
 ) -> Option<T> {
     let mut next = value;
     ComboBox::from_id_salt(id)
+        .width(width.min(ui.available_width()))
+        .truncate()
         .selected_text(label(value))
         .show_ui(ui, |ui| {
             for &option in options {
@@ -29,14 +30,6 @@ fn choice<T: Copy + PartialEq>(
         });
     (value != next).then_some(next)
 }
-
-const MINI_SCENES: [Scene; 5] = [
-    Scene::ChatClosed,
-    Scene::ChatOpen,
-    Scene::Lore,
-    Scene::Hologram,
-    Scene::ServerList,
-];
 
 pub(super) fn preview_profile(
     ui: &mut Ui,
@@ -59,17 +52,7 @@ pub(super) fn preview_profile(
             Scene::Lore => Key::ColorSceneLore,
         })
     };
-    let scenes = if model.mode == Mode::Gradient {
-        &Scene::ALL[..]
-    } else {
-        &MINI_SCENES
-    };
-    let current = if scenes.contains(&model.scene) {
-        model.scene
-    } else {
-        scenes[0]
-    };
-    if let Some(value) = choice(ui, "colors-scene", current, scenes, label) {
+    if let Some(value) = choice(ui, "colors-scene", model.scene, &Scene::ALL, 132., label) {
         commands.push(Action::Preview(value));
     }
     if model.scene != Scene::ServerList
@@ -78,6 +61,7 @@ pub(super) fn preview_profile(
             "colors-backdrop",
             model.backdrop,
             &Backdrop::ALL,
+            92.,
             |bg| {
                 local.text(match bg {
                     Backdrop::Grass => Key::ColorBackdropGrass,
@@ -119,70 +103,68 @@ pub(super) fn styles(
                 markup = Some(Markup::Decoration(decoration));
             }
         }
-        if model.mode == Mode::MiniMessage {
-            ui.menu_button(local.text(Key::ColorWorkbench), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(230.);
-                    for (i, (name, rgb)) in cw::NAMED_COLORS
-                        .iter()
-                        .zip([
-                            [0, 0, 0],
-                            [0, 0, 170],
-                            [0, 170, 0],
-                            [0, 170, 170],
-                            [170, 0, 0],
-                            [170, 0, 170],
-                            [255, 170, 0],
-                            [170, 170, 170],
-                            [85, 85, 85],
-                            [85, 85, 255],
-                            [85, 255, 85],
-                            [85, 255, 255],
-                            [255, 85, 85],
-                            [255, 85, 255],
-                            [255, 255, 85],
-                            [255, 255, 255],
-                        ])
-                        .enumerate()
-                    {
-                        let (rect, hit) = ui.allocate_exact_size(vec2(19., 19.), Sense::click());
-                        ui.painter().rect_filled(
-                            rect.shrink(1.),
-                            3.,
-                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                        );
-                        if hit.on_hover_text(*name).clicked() {
-                            markup = Some(Markup::NamedColor(i));
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            let id = ui.make_persistent_id("mini-color");
-            let mut custom = ui
-                .data_mut(|d| d.get_temp::<[u8; 3]>(id))
-                .unwrap_or([84, 218, 244]);
-            if ui.color_edit_button_srgb(&mut custom).changed() {
-                ui.data_mut(|d| d.insert_temp(id, custom));
-            }
-            if ui.button(local.text(Key::ColorApplyHex)).clicked() {
-                markup = Some(Markup::Color(custom));
-            }
-            ui.menu_button(local.text(Key::ColorEvents), |ui| {
-                for (variant, text) in [
-                    (Markup::ClickUrl, Key::ColorEventUrl),
-                    (Markup::RunCommand, Key::ColorEventRun),
-                    (Markup::SuggestCommand, Key::ColorEventSuggest),
-                    (Markup::HoverText, Key::ColorEventHover),
-                    (Markup::Insertion, Key::ColorPreviewInsertion),
-                ] {
-                    if ui.button(local.text(text)).clicked() {
-                        markup = Some(variant);
+        ui.menu_button(local.text(Key::ColorWorkbench), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(230.);
+                for (i, (name, rgb)) in cw::NAMED_COLORS
+                    .iter()
+                    .zip([
+                        [0, 0, 0],
+                        [0, 0, 170],
+                        [0, 170, 0],
+                        [0, 170, 170],
+                        [170, 0, 0],
+                        [170, 0, 170],
+                        [255, 170, 0],
+                        [170, 170, 170],
+                        [85, 85, 85],
+                        [85, 85, 255],
+                        [85, 255, 85],
+                        [85, 255, 255],
+                        [255, 85, 85],
+                        [255, 85, 255],
+                        [255, 255, 85],
+                        [255, 255, 255],
+                    ])
+                    .enumerate()
+                {
+                    let (rect, hit) = ui.allocate_exact_size(vec2(19., 19.), Sense::click());
+                    ui.painter().rect_filled(
+                        rect.shrink(1.),
+                        3.,
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                    );
+                    if hit.on_hover_text(*name).clicked() {
+                        markup = Some(Markup::NamedColor(i));
                         ui.close();
                     }
                 }
             });
+        });
+        let id = ui.make_persistent_id("mini-color");
+        let mut custom = ui
+            .data_mut(|d| d.get_temp::<[u8; 3]>(id))
+            .unwrap_or([84, 218, 244]);
+        if ui.color_edit_button_srgb(&mut custom).changed() {
+            ui.data_mut(|d| d.insert_temp(id, custom));
         }
+        if ui.button(local.text(Key::ColorApplyHex)).clicked() {
+            markup = Some(Markup::Color(custom));
+        }
+        ui.menu_button(local.text(Key::ColorEvents), |ui| {
+            for (variant, text) in [
+                (Markup::ClickUrl, Key::ColorEventUrl),
+                (Markup::RunCommand, Key::ColorEventRun),
+                (Markup::SuggestCommand, Key::ColorEventSuggest),
+                (Markup::HoverText, Key::ColorEventHover),
+                (Markup::Insertion, Key::ColorPreviewInsertion),
+            ] {
+                if ui.button(local.text(text)).clicked() {
+                    markup = Some(variant);
+                    ui.close();
+                }
+            }
+        });
         if ui.button(local.text(Key::ColorClearStyles)).clicked() {
             commands.push(Action::ClearFormatting);
         }
@@ -212,6 +194,7 @@ pub(super) fn format(ui: &mut Ui, model: &Model, local: Localization, commands: 
         "colors-format",
         model.gradient.options.format,
         &OutputFormat::ALL,
+        164.,
         |format| {
             if format == OutputFormat::Custom {
                 local.text(Key::ColorCustom)
@@ -226,13 +209,61 @@ pub(super) fn format(ui: &mut Ui, model: &Model, local: Localization, commands: 
     }
 }
 
-pub(super) fn gradient(
+pub(super) fn json_target(
     ui: &mut Ui,
-    model: &Model,
+    target: JsonTarget,
     local: Localization,
     commands: &mut Vec<Action>,
 ) {
-    ui.label(RichText::new(local.text(Key::ColorStops)).strong());
+    if let Some(version) = choice(
+        ui,
+        "colors-json-target",
+        target,
+        &[JsonTarget::Current, JsonTarget::Legacy],
+        124.,
+        |version| {
+            local.text(match version {
+                JsonTarget::Current => Key::ColorJsonCurrent,
+                JsonTarget::Legacy => Key::ColorJsonLegacy,
+            })
+        },
+    ) {
+        commands.push(Action::JsonTarget(version));
+    }
+}
+
+pub(super) fn gradient(
+    ui: &mut Ui,
+    model: &Model,
+    selected: std::ops::Range<usize>,
+    local: Localization,
+    commands: &mut Vec<Action>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(local.text(Key::ColorGradient)).strong());
+        if ui
+            .add_enabled(
+                !model.source.is_empty(),
+                egui::Button::new(local.text(Key::ColorApplyGradient)),
+            )
+            .on_hover_text(local.text(Key::ColorGradientSelectionHelp))
+            .clicked()
+        {
+            commands.push(Action::ApplyGradient {
+                revision: model.revision,
+                range: selected,
+            });
+        }
+        if ui
+            .add_enabled(
+                model.gradient_active,
+                egui::Button::new(local.text(Key::ColorClearGradient)),
+            )
+            .clicked()
+        {
+            commands.push(Action::ClearGradient);
+        }
+    });
     timeline(ui, model, local, commands);
     let stops = model.gradient.gradient.stops();
     let index = model.gradient.selected;
@@ -242,20 +273,24 @@ pub(super) fn gradient(
         let mut position = f64::from(active.position()) / 100.;
         let mut count = stops.len();
         let picked = ui.color_edit_button_srgb(&mut rgb).changed();
-        let edited = ui
-            .add(
-                egui::DragValue::new(&mut position)
-                    .range(0. ..=100.)
-                    .speed(0.25)
-                    .fixed_decimals(2)
-                    .suffix("%"),
-            )
-            .changed();
-        if picked || edited {
+        let position_edit = ui.add(
+            egui::DragValue::new(&mut position)
+                .range(0. ..=100.)
+                .speed(0.25)
+                .fixed_decimals(2)
+                .suffix("%"),
+        );
+        if position_edit.drag_started_by(egui::PointerButton::Primary) {
+            commands.push(Action::BeginPaletteGesture);
+        }
+        if picked || position_edit.changed() {
             commands.push(Action::SetStop(
                 index,
                 Stop::new((position * 100.).round() as u16, rgb),
             ));
+        }
+        if position_edit.drag_stopped() {
+            commands.push(Action::EndPaletteGesture);
         }
         ui.push_id("stop-hex", |ui| {
             let id = ui.make_persistent_id("hex-string");
@@ -263,9 +298,15 @@ pub(super) fn gradient(
                 .data_mut(|d| d.get_temp::<(usize, [u8; 3], String)>(id))
                 .filter(|&(saved, color, _)| saved == index && color == active.rgb())
                 .map_or_else(|| cw::hex_color(rgb, false), |(_, _, hex)| hex);
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_width = ui
+                .fonts_mut(|fonts| fonts.layout_no_wrap("#000000".into(), font, Color32::WHITE))
+                .size()
+                .x;
             let hit = ui.add(
                 egui::TextEdit::singleline(&mut hex)
-                    .desired_width(68.)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(text_width + 12.)
                     .char_limit(7),
             );
             if hit.changed() {
@@ -310,6 +351,7 @@ pub(super) fn gradient(
             "colors-space",
             model.gradient.gradient.space(),
             &ColorSpace::ALL,
+            83.,
             |space| ["sRGB", "HSL", "OKLab", "OKLCH", "CIELAB", "Luv LCh"][space as usize],
         ) {
             commands.push(Action::Space(space));
@@ -332,66 +374,27 @@ pub(super) fn gradient(
     });
 }
 
-struct ComparisonCache {
-    gradient: cw::Gradient,
-    colors: [[cw::Rgb; msstudio_editor::color_workbench::PREVIEW_SAMPLES]; 6],
-}
-
 pub(super) fn gradient_options(
     ui: &mut Ui,
     model: &Model,
     local: Localization,
     commands: &mut Vec<Action>,
 ) {
-    ui.collapsing(local.text(Key::ColorCompare), |ui| {
-        let id = ui.make_persistent_id("colors-space-comparison");
-        let gradient = &model.gradient.gradient;
-        let cached = ui.data_mut(|data| {
-            if let Some(prepared) = data
-                .get_temp::<Arc<ComparisonCache>>(id)
-                .filter(|past| &past.gradient == gradient)
-            {
-                return prepared;
-            }
-            let colors = ColorSpace::ALL.map(|space| {
-                let mut sample = gradient.clone();
-                sample.set_space(space);
-                sample.preview_samples()
-            });
-            let prepared = Arc::new(ComparisonCache {
-                gradient: gradient.clone(),
-                colors,
-            });
-            data.insert_temp(id, Arc::clone(&prepared));
-            prepared
-        });
-        for (index, space) in ColorSpace::ALL.into_iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(66., 16.),
-                    egui::Label::new(["sRGB", "HSL", "OKLab", "OKLCH", "CIELAB", "Luv LCh"][index]),
-                );
-                let (rect, hit) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 15.), Sense::click());
-                if rect.is_positive() {
-                    paint_gradient(ui, rect, &cached.colors[index]);
-                }
-                if hit.clicked() {
-                    commands.push(Action::Space(space));
-                }
-            });
-        }
-    });
     ui.collapsing(local.text(Key::ColorAdvanced), |ui| {
         let mut options = model.gradient.options.clone();
         let mut group = model.gradient.group;
         let mut trim = model.gradient.trim_spaces;
+        let text_templates = !matches!(
+            options.format,
+            OutputFormat::MiniMessage | OutputFormat::Json
+        );
         ui.horizontal_wrapped(|ui| {
             if let Some(unicode) = choice(
                 ui,
                 "colors-unicode",
                 model.gradient.unicode,
                 &UnicodeStyle::ALL,
+                162.,
                 |style| local.text(UNICODE_KEYS[style as usize]),
             ) {
                 commands.push(Action::Unicode(unicode));
@@ -412,14 +415,15 @@ pub(super) fn gradient_options(
             {
                 commands.push(Action::TrimSpaces(trim));
             }
-            if ui
-                .checkbox(&mut options.lowercase_hex, local.text(Key::ColorLowercase))
-                .changed()
+            if text_templates
+                && ui
+                    .checkbox(&mut options.lowercase_hex, local.text(Key::ColorLowercase))
+                    .changed()
             {
                 commands.push(Action::Export(options.clone()));
             }
         });
-        if options.format == OutputFormat::Json {
+        if !text_templates {
             ui.label(local.text(Key::ColorJsonPlainOnly));
             return;
         }
@@ -433,12 +437,15 @@ pub(super) fn gradient_options(
             (&mut draft.custom, Key::ColorTemplate, "$1…$6, $f, $c"),
             (&mut draft.newline, Key::ColorNewline, "\\n"),
         ] {
+            if matches!(label, Key::ColorTemplate) && options.format != OutputFormat::Custom {
+                continue;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(local.text(label));
                 ui.add(
                     egui::TextEdit::singleline(field)
                         .char_limit(256)
-                        .desired_width(220.),
+                        .desired_width(220_f32.min(ui.available_width())),
                 )
                 .on_hover_text(tip);
             });
@@ -459,7 +466,7 @@ pub(super) fn gradient_options(
                     ui.add(
                         egui::TextEdit::singleline(value)
                             .char_limit(256)
-                            .desired_width(220.),
+                            .desired_width(220_f32.min(ui.available_width())),
                     )
                     .on_hover_text("$t");
                 });
@@ -511,10 +518,7 @@ fn timeline(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<
     };
     let x =
         |p: u16| strip.left() + strip.width() * f32::from(p) / f32::from(cw::COLOR_POSITION_MAX);
-    let Some(result) = &model.gradient_result else {
-        return;
-    };
-    paint_gradient(ui, strip, &result.bar);
+    paint_gradient(ui, strip, &model.bar);
     let stops = model.gradient.gradient.stops();
     for (i, stop) in stops.iter().enumerate() {
         let selected = i == model.gradient.selected;
@@ -552,10 +556,20 @@ fn timeline(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<
             .map_or(0, |(idx, _)| idx);
         if response.double_clicked() {
             commands.push(Action::AddStop(position));
-        } else if response.clicked() || response.drag_started() {
+        } else if response.drag_started_by(egui::PointerButton::Primary) {
             response.request_focus();
             commands.push(Action::SelectStop(nearest));
-        } else if response.dragged() {
+            commands.push(Action::BeginPaletteGesture);
+            if stops[nearest].position() != position {
+                commands.push(Action::SetStop(
+                    nearest,
+                    Stop::new(position, stops[nearest].rgb()),
+                ));
+            }
+        } else if response.clicked() {
+            response.request_focus();
+            commands.push(Action::SelectStop(nearest));
+        } else if response.dragged_by(egui::PointerButton::Primary) {
             let index = model.gradient.selected;
             if stops[index].position() != position {
                 commands.push(Action::SetStop(
@@ -564,6 +578,9 @@ fn timeline(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<
                 ));
             }
         }
+    }
+    if response.drag_stopped() {
+        commands.push(Action::EndPaletteGesture);
     }
     if response.has_focus() {
         let index = model.gradient.selected;
@@ -616,83 +633,6 @@ fn local_field(
     );
     action(ui, &value);
     ui.data_mut(|d| d.insert_temp(id, value));
-}
-
-pub(super) fn presets(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<Action>) {
-    ui.collapsing(local.text(Key::ColorPresets), |ui| {
-        if model.exact_decode {
-            ui.label(local.text(Key::ColorDecodePresetApproximate));
-        }
-        let id = ui.make_persistent_id("preset-name");
-        local_field(
-            ui,
-            id,
-            local.text(Key::ColorPresetName),
-            96,
-            false,
-            |ui, value| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !value.trim().is_empty(),
-                            egui::Button::new(local.text(Key::ColorSave)),
-                        )
-                        .clicked()
-                    {
-                        commands.push(Action::PresetSave(value.trim().to_owned()));
-                    }
-                    copy(ui, local, Key::ColorPresetCopy, CopyKind::Preset, commands);
-                });
-            },
-        );
-        let name = ui
-            .data_mut(|d| d.get_temp::<String>(id))
-            .unwrap_or_default();
-        for (index, label) in model.preset_names.iter().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(label);
-                if ui.button(local.text(Key::ColorLoad)).clicked() {
-                    commands.push(Action::PresetLoad(index));
-                }
-                if ui
-                    .add_enabled(
-                        !name.trim().is_empty(),
-                        egui::Button::new(local.text(Key::ColorRename)),
-                    )
-                    .clicked()
-                {
-                    commands.push(Action::PresetRename {
-                        index,
-                        name: name.trim().into(),
-                    });
-                }
-                ui.menu_button("⋯", |ui| {
-                    if ui.button(local.text(Key::ColorDelete)).clicked() {
-                        commands.push(Action::PresetDelete(index));
-                        ui.close();
-                    }
-                });
-            });
-        }
-        local_field(
-            ui,
-            ui.make_persistent_id("preset-import"),
-            local.text(Key::ColorPresetPaste),
-            48 * 1024,
-            true,
-            |ui, value| {
-                if ui
-                    .add_enabled(
-                        !value.is_empty(),
-                        egui::Button::new(local.text(Key::ColorImport)),
-                    )
-                    .clicked()
-                {
-                    commands.push(Action::PresetImport(value.to_owned()));
-                }
-            },
-        );
-    });
 }
 
 pub(super) fn decode(ui: &mut Ui, local: Localization, commands: &mut Vec<Action>) {
@@ -772,13 +712,13 @@ pub(super) fn placeholders(
                     ui.add(
                         egui::TextEdit::singleline(&mut entry.name)
                             .hint_text(local.text(Key::ColorPlaceholderName))
-                            .desired_width(110.)
+                            .desired_width(110_f32.min(ui.available_width()))
                             .char_limit(32),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut entry.value)
                             .hint_text(local.text(Key::ColorPlaceholderValue))
-                            .desired_width(210.)
+                            .desired_width(210_f32.min(ui.available_width()))
                             .char_limit(cw::MAX_PLACEHOLDER_VALUE),
                     );
                     if ui
