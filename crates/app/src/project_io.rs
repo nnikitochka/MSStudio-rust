@@ -7711,14 +7711,24 @@ mod tests {
         let [
             ProjectMenuEntry::Submenu { .. },
             ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Command(cut),
             ProjectMenuEntry::Command(path),
             ProjectMenuEntry::Command(folder_paste),
             ProjectMenuEntry::Separator,
             ProjectMenuEntry::Command(rename),
+            ProjectMenuEntry::Command(delete),
         ] = commands.as_slice()
         else {
             panic!("empty folder menu")
         };
+        assert!(matches!(
+            cut.action,
+            Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Cut)
+        ));
+        assert!(matches!(
+            delete.action,
+            Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Delete)
+        ));
         assert_eq!(rename.action, Action::RenameEntry(empty.id));
         assert_eq!(path.action, Action::OpenTreePathPicker(empty.id));
         assert_eq!(folder_paste.action, Action::PasteTreeFile(Some(empty.id)));

@@ -114,6 +114,73 @@ fn consume_project_shortcut(input: &mut eframe::egui::InputState) -> bool {
     consumed
 }
 
+/// Модификаторы относятся к событию нажатия, а не к состоянию после
+/// отпускания клавиш в том же кадре. Это важно и при быстром Ctrl+A,
+/// и при Shift+стрелках с одновременным отпусканием Shift.
+fn collect_tree_selection_keys(
+    input: &mut eframe::egui::InputState,
+    scope: (
+        crate::workspace::TreePanel,
+        msstudio::projects::ServerRootId,
+        u64,
+    ),
+    actions: &mut Vec<Action>,
+) {
+    use crate::workspace::TreeSelectionMode;
+    use eframe::egui::Event;
+    let (panel, root, epoch) = scope;
+    input.events.retain(|event| {
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        if modifiers.alt {
+            return true;
+        }
+        if *key == KeyboardKey::A && modifiers.command && !modifiers.shift {
+            if !repeat {
+                actions.push(Action::SelectAllTree(panel, root, epoch));
+            }
+            return false;
+        }
+        let mode = if *modifiers == Modifiers::NONE {
+            if *key == KeyboardKey::Enter {
+                actions.push(match panel {
+                    crate::workspace::TreePanel::Files => Action::ActivateSelectedTreeNode,
+                    crate::workspace::TreePanel::Plugins => Action::ActivateSelectedPluginNode,
+                });
+                return false;
+            }
+            TreeSelectionMode::Replace
+        } else if modifiers.shift && (!modifiers.ctrl || modifiers.command) {
+            if modifiers.command {
+                TreeSelectionMode::Extend
+            } else {
+                TreeSelectionMode::Range
+            }
+        } else {
+            return true;
+        };
+        let movement = match key {
+            KeyboardKey::ArrowUp => TreeMovement::Previous,
+            KeyboardKey::ArrowDown => TreeMovement::Next,
+            KeyboardKey::Home => TreeMovement::First,
+            KeyboardKey::End => TreeMovement::Last,
+            KeyboardKey::ArrowLeft if mode == TreeSelectionMode::Replace => TreeMovement::Left,
+            KeyboardKey::ArrowRight if mode == TreeSelectionMode::Replace => TreeMovement::Right,
+            _ => return true,
+        };
+        actions.push(Action::MoveTreeRange(panel, root, epoch, movement, mode));
+        false
+    });
+}
+
 impl Studio {
     pub(crate) fn new(
         context: &Context,
@@ -375,10 +442,6 @@ impl Studio {
                 model.focus,
                 FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
             ) && model.menu.is_none()
-                && mods.command
-                && !mods.shift
-                && !mods.alt
-                && input.consume_key(mods, KeyboardKey::A)
             {
                 use crate::workspace::TreePanel;
                 let scope = if model.focus == FocusTarget::Panel(PanelId::Plugins) {
@@ -392,87 +455,8 @@ impl Studio {
                         .as_ref()
                         .and_then(|panel| Some((TreePanel::Files, panel.root?, panel.epoch)))
                 };
-                if let Some((panel, root, epoch)) = scope {
-                    actions.push(Action::SelectAllTree(panel, root, epoch));
-                }
-            }
-
-            if let FocusTarget::Panel(panel @ (PanelId::Project | PanelId::Plugins)) = model.focus
-                && model.menu.is_none()
-                && mods.shift
-                && !mods.alt
-            {
-                use crate::workspace::{TreePanel, TreeSelectionMode};
-                let panel = if panel == PanelId::Plugins {
-                    TreePanel::Plugins
-                } else {
-                    TreePanel::Files
-                };
-                let mode = if mods.command {
-                    TreeSelectionMode::Extend
-                } else {
-                    TreeSelectionMode::Range
-                };
-                for (key, movement) in [
-                    (KeyboardKey::ArrowUp, TreeMovement::Previous),
-                    (KeyboardKey::ArrowDown, TreeMovement::Next),
-                    (KeyboardKey::Home, TreeMovement::First),
-                    (KeyboardKey::End, TreeMovement::Last),
-                ] {
-                    if input.consume_key(mods, key) {
-                        actions.push(Action::MoveTreeRange(panel, movement, mode));
-                    }
-                }
-            }
-            if matches!(
-                model.focus,
-                FocusTarget::Panel(PanelId::Project | PanelId::Plugins)
-            ) && mods == Modifiers::NONE
-                && model.menu.is_none()
-            {
-                for (key, action) in [
-                    (KeyboardKey::Enter, Action::ActivateSelectedTreeNode),
-                    (
-                        KeyboardKey::ArrowUp,
-                        Action::MoveTreeSelection(TreeMovement::Previous),
-                    ),
-                    (
-                        KeyboardKey::ArrowDown,
-                        Action::MoveTreeSelection(TreeMovement::Next),
-                    ),
-                    (
-                        KeyboardKey::ArrowLeft,
-                        Action::MoveTreeSelection(TreeMovement::Left),
-                    ),
-                    (
-                        KeyboardKey::ArrowRight,
-                        Action::MoveTreeSelection(TreeMovement::Right),
-                    ),
-                    (
-                        KeyboardKey::Home,
-                        Action::MoveTreeSelection(TreeMovement::First),
-                    ),
-                    (
-                        KeyboardKey::End,
-                        Action::MoveTreeSelection(TreeMovement::Last),
-                    ),
-                ] {
-                    if input.consume_key(Modifiers::NONE, key) {
-                        let action = if model.focus == FocusTarget::Panel(PanelId::Plugins) {
-                            match action {
-                                Action::ActivateSelectedTreeNode => {
-                                    Action::ActivateSelectedPluginNode
-                                }
-                                Action::MoveTreeSelection(movement) => {
-                                    Action::MovePluginSelection(movement)
-                                }
-                                _ => action,
-                            }
-                        } else {
-                            action
-                        };
-                        actions.push(action);
-                    }
+                if let Some(scope) = scope {
+                    collect_tree_selection_keys(input, scope, actions);
                 }
             }
         });
@@ -2304,6 +2288,72 @@ mod tests {
             }
         ));
         assert_eq!(document(&studio), Some(FileId::Commands));
+    }
+
+    #[test]
+    fn tree_selection_keyboard_uses_press_modifiers_after_same_frame_release() {
+        use crate::workspace::{TreePanel, TreeSelectionMode};
+        let root = serde_json::from_str("1").unwrap();
+        let context = Context::default();
+        let event = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let output = context.run_headless_ui(
+            RawInput {
+                events: vec![
+                    event(KeyboardKey::A, true, Modifiers::COMMAND),
+                    event(KeyboardKey::A, false, Modifiers::NONE),
+                    event(KeyboardKey::ArrowDown, true, Modifiers::NONE),
+                    event(KeyboardKey::End, true, Modifiers::SHIFT),
+                    event(KeyboardKey::End, false, Modifiers::NONE),
+                    event(
+                        KeyboardKey::ArrowUp,
+                        true,
+                        Modifiers::COMMAND | Modifiers::SHIFT,
+                    ),
+                    event(KeyboardKey::A, true, Modifiers::ALT),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ui.input_mut(|input| {
+                    let mut actions = Vec::new();
+                    collect_tree_selection_keys(input, (TreePanel::Plugins, root, 3), &mut actions);
+                    assert_eq!(
+                        actions,
+                        [
+                            Action::SelectAllTree(TreePanel::Plugins, root, 3),
+                            Action::MoveTreeRange(
+                                TreePanel::Plugins,
+                                root,
+                                3,
+                                TreeMovement::Next,
+                                TreeSelectionMode::Replace
+                            ),
+                            Action::MoveTreeRange(
+                                TreePanel::Plugins,
+                                root,
+                                3,
+                                TreeMovement::Last,
+                                TreeSelectionMode::Range
+                            ),
+                            Action::MoveTreeRange(
+                                TreePanel::Plugins,
+                                root,
+                                3,
+                                TreeMovement::Previous,
+                                TreeSelectionMode::Extend
+                            ),
+                        ]
+                    );
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
     }
 
     #[test]

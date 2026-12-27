@@ -290,7 +290,13 @@ pub enum Action {
     MovePluginSelection(TreeMovement),
     ClearTreeSelection(TreePanel, ServerRootId, u64),
     SelectTreeMember(TreePanel, ServerRootId, u64, TreeId, TreeSelectionMode),
-    MoveTreeRange(TreePanel, TreeMovement, TreeSelectionMode),
+    MoveTreeRange(
+        TreePanel,
+        ServerRootId,
+        u64,
+        TreeMovement,
+        TreeSelectionMode,
+    ),
     SetPluginsScroll(ServerRootId, u32, u32),
     ActivateSelectedPluginNode,
     ActivateTreeNode(TreeId),
@@ -1308,8 +1314,16 @@ third: value
                 };
                 self.focus_panel(owner) || changed
             }
-            Action::MoveTreeRange(panel, movement, mode) => {
-                if !self.tree_panel_visible(panel) || self.tree_operation_panel() != panel {
+            Action::MoveTreeRange(panel, root, epoch, movement, mode) => {
+                if self.workspace.active_root() != Some(root)
+                    || self.workspace.epoch() != epoch
+                    || !self.tree_panel_visible(panel)
+                    || self.focus
+                        != FocusTarget::Panel(match panel {
+                            TreePanel::Files => PanelId::Project,
+                            TreePanel::Plugins => PanelId::Plugins,
+                        })
+                {
                     return Effect::None;
                 }
                 match panel {
@@ -1370,6 +1384,11 @@ third: value
                 if self.workspace.active_root() != Some(root)
                     || self.workspace.epoch() != epoch
                     || !self.tree_panel_visible(panel)
+                    || self.focus
+                        != FocusTarget::Panel(match panel {
+                            TreePanel::Files => PanelId::Project,
+                            TreePanel::Plugins => PanelId::Plugins,
+                        })
                 {
                     return Effect::None;
                 }
