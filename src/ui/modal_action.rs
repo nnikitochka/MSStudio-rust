@@ -4,8 +4,7 @@ use super::widgets::color;
 use crate::theme::{ISLAND_DARK, metrics};
 use eframe::egui::{
     Align, Button, Context, Event, FontFamily, FontId, Id, ImeEvent, Key, LayerId, Layout, Modal,
-    ModalResponse, Modifiers, Painter, Popup, Rect, Response, RichText, Stroke, TextEdit, Ui, pos2,
-    vec2,
+    ModalResponse, Modifiers, Popup, Response, RichText, Stroke, TextEdit, Ui, vec2,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,16 +34,12 @@ struct Seen {
     composing: bool,
 }
 
-struct PaintedButton {
-    state: ButtonState,
-    painter: Painter,
-    rect: Rect,
-}
-
 pub(super) struct Primary {
     target: Option<ButtonState>,
     raw_enter: bool,
-    painted: Vec<PaintedButton>,
+    buttons: Vec<ButtonState>,
+    #[cfg(test)]
+    rects: Vec<eframe::egui::Rect>,
 }
 
 fn memory_key() -> Id {
@@ -98,7 +93,7 @@ fn focus_owner(ctx: &Context, layer: LayerId, focus: Option<Id>) -> (bool, bool)
     (modal_focus, field_focus)
 }
 
-/// One selection rule for keyboard dispatch and the accent after painting.
+/// Resolve the actual keyboard target independently of the button color.
 /// A disabled or unrelated focused control never falls back to the default.
 fn target(
     buttons: impl IntoIterator<Item = ButtonState>,
@@ -133,7 +128,9 @@ pub(super) fn show<T>(
     let mut primary = Primary {
         target: None,
         raw_enter: false,
-        painted: Vec::new(),
+        buttons: Vec::new(),
+        #[cfg(test)]
+        rects: Vec::new(),
     };
     let frame = ctx.cumulative_frame_nr();
     let layer = modal.area.layer();
@@ -217,26 +214,6 @@ pub(super) fn show<T>(
         && response.is_top_modal
         && !response.any_popup_open
         && !Popup::is_any_open(ctx);
-    if ready && !composing {
-        let (modal_focus, field_focus) = focus_owner(ctx, layer, focus);
-        // Resolve only after all buttons and fields have processed focus. A
-        // Tab/click may have moved focus in this very pass; no stale green fill.
-        let selected = target(
-            primary.painted.iter().map(|button| button.state),
-            focus,
-            modal_focus,
-            field_focus,
-            fields,
-            stage.is_some(),
-        );
-        if let Some(button) = primary
-            .painted
-            .iter()
-            .find(|button| Some(button.state) == selected)
-        {
-            paint_enter_accent(&button.painter, button.rect);
-        }
-    }
     ctx.data_mut(|data| {
         data.insert_temp(
             memory_key(),
@@ -246,32 +223,12 @@ pub(super) fn show<T>(
                 frame,
                 ready,
                 focus,
-                buttons: primary
-                    .painted
-                    .into_iter()
-                    .map(|button| button.state)
-                    .collect(),
+                buttons: primary.buttons,
                 composing,
             },
         );
     });
     response
-}
-
-fn enter_accent_rect(rect: Rect) -> Rect {
-    // Two logical pixels inside the lower edge; never changes the button's
-    // layout or obscures the centered label. Draw only the selected button.
-    Rect::from_min_max(
-        pos2(rect.left() + 5., rect.bottom() - 3.),
-        pos2(rect.right() - 5., rect.bottom() - 1.),
-    )
-}
-
-fn paint_enter_accent(painter: &Painter, rect: Rect) {
-    let marker = enter_accent_rect(rect);
-    if marker.is_positive() {
-        painter.rect_filled(marker, 1., color(ISLAND_DARK.dialog_primary));
-    }
 }
 
 /// Compact IDEA-style modal controls. Keep the existing modal action routing.
@@ -309,23 +266,48 @@ pub(super) fn footer(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     );
 }
 
+/// A semantic action color belongs to the entire button, not its keyboard
+/// assignment. The normal egui focus/hover/pressed styling remains in charge.
+fn semantic_button(label: &str, enabled: bool, fill: u32) -> Button<'_> {
+    if enabled {
+        Button::new(RichText::new(label).color(color(ISLAND_DARK.on_accent))).fill(color(fill))
+    } else {
+        Button::new(label)
+    }
+}
+
 impl Primary {
     pub(super) fn footer_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
+        let button = semantic_button(
+            label,
+            enabled && ui.is_enabled(),
+            ISLAND_DARK.dialog_primary,
+        )
+        .min_size(vec2(
+            metrics::DIALOG_BUTTON_WIDTH,
+            metrics::DIALOG_CONTROL_HEIGHT,
+        ));
+        self.render(ui, label, enabled, true, button).1
+    }
+
+    /// Informational acknowledgement may be the default Enter action while
+    /// retaining neutral styling (e.g. Close on an uncertain-operation notice).
+    pub(super) fn neutral_default_button(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        enabled: bool,
+    ) -> bool {
         self.render(ui, label, enabled, true, dialog_button(label))
             .1
     }
 
     pub(super) fn destructive_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
-        let button = if enabled && ui.is_enabled() {
-            Button::new(RichText::new(label).color(color(ISLAND_DARK.on_accent)))
-                .min_size(vec2(
-                    metrics::DIALOG_BUTTON_WIDTH,
-                    metrics::DIALOG_CONTROL_HEIGHT,
-                ))
-                .fill(color(ISLAND_DARK.danger))
-        } else {
-            dialog_button(label)
-        };
+        let button = semantic_button(label, enabled && ui.is_enabled(), ISLAND_DARK.danger)
+            .min_size(vec2(
+                metrics::DIALOG_BUTTON_WIDTH,
+                metrics::DIALOG_CONTROL_HEIGHT,
+            ));
         self.render(ui, label, enabled, true, button).1
     }
 
@@ -336,14 +318,14 @@ impl Primary {
         enabled: bool,
         size: eframe::egui::Vec2,
     ) -> bool {
-        self.render(
-            ui,
+        let button = semantic_button(
             label,
-            enabled,
-            true,
-            Button::new(label).min_size(size).truncate(),
+            enabled && ui.is_enabled(),
+            ISLAND_DARK.dialog_primary,
         )
-        .1
+        .min_size(size)
+        .truncate();
+        self.render(ui, label, enabled, true, button).1
     }
 
     pub(super) fn secondary_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
@@ -389,11 +371,9 @@ impl Primary {
         };
         // A different label at a reused auto-id does not inherit last frame's
         // keyboard target. Keep the whole current snapshot for focus selection.
-        self.painted.push(PaintedButton {
-            state,
-            painter: ui.painter().clone(),
-            rect: response.rect,
-        });
+        self.buttons.push(state);
+        #[cfg(test)]
+        self.rects.push(response.rect);
         let clicked = response.clicked_by(eframe::egui::PointerButton::Primary)
             || (!self.raw_enter && response.clicked());
         let enter = available && self.target == Some(state) && !Popup::is_any_open(ui.ctx());
@@ -639,17 +619,15 @@ mod tests {
     }
 
     #[test]
-    fn registered_enter_accent_follows_enabled_focused_button_without_changing_geometry() {
+    fn registered_enter_routing_and_semantic_fills_are_independent() {
         let ctx = Context::default();
-        // В приложении configure_theme отключает анимацию egui. Повторяем
-        // этот параметр, иначе Area::fade_in изменяет точный RGBA маркера
-        // в первые headless кадры, хотя геометрия и назначение уже верны.
         ctx.global_style_mut(|style| style.animation_time = 0.);
-        let id = Id::unique("registered-enter-accent");
+        let id = Id::unique("semantic-dialog-colors");
         let run = |stage: Option<Id>,
                    enabled: bool,
                    requested: Option<usize>,
-                   events: Vec<Event>| {
+                   events: Vec<Event>,
+                   danger: bool| {
             let mut clicked = [false; 3];
             let mut rects = [Rect::NOTHING; 3];
             let output = ctx.run_headless_ui(
@@ -665,17 +643,17 @@ mod tests {
                         stage,
                         Fields::Preserve,
                         |ui, primary| {
-                            clicked[0] = primary.destructive_button(ui, "Delete", enabled);
+                            clicked[0] = if danger {
+                                primary.destructive_button(ui, "Delete", enabled)
+                            } else {
+                                primary.footer_button(ui, "Continue", enabled)
+                            };
                             clicked[1] = primary.secondary_button(ui, "Cancel", true);
                             clicked[2] = primary.secondary_button(ui, "Apply", enabled);
                             if !ui.is_sizing_pass() {
-                                for (rect, button) in rects.iter_mut().zip(&primary.painted) {
-                                    *rect = button.rect;
-                                }
+                                rects.copy_from_slice(&primary.rects);
                                 if let Some(index) = requested {
-                                    ui.memory_mut(|m| {
-                                        m.request_focus(primary.painted[index].state.id)
-                                    });
+                                    ui.memory_mut(|m| m.request_focus(primary.buttons[index].id));
                                 } else if let Some(focus) = ui.memory(|m| m.focused()) {
                                     ui.memory_mut(|m| m.surrender_focus(focus));
                                 }
@@ -684,70 +662,94 @@ mod tests {
                     );
                 },
             );
-            let markers: Vec<_> = output
+            let fills: Vec<_> = output
                 .shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {
                     eframe::egui::Shape::Rect(rect)
-                        if rect.fill == color(ISLAND_DARK.dialog_primary) =>
+                        if rect.fill == color(ISLAND_DARK.dialog_primary)
+                            || rect.fill == color(ISLAND_DARK.danger) =>
                     {
-                        Some(rect.rect)
+                        Some((rect.fill, rect.rect))
                     }
                     _ => None,
                 })
                 .collect();
-            let red = output.shapes.iter().any(|shape| matches!(&shape.shape, eframe::egui::Shape::Rect(rect) if rect.fill == color(ISLAND_DARK.danger)));
             output.drop_without_applying_deltas();
-            (clicked, rects, markers, red)
+            if enabled && rects[0].is_positive() && !fills.is_empty() {
+                assert_eq!(fills.len(), 1, "only the semantic primary is colored");
+                let (fill, painted) = fills[0];
+                assert_eq!(
+                    fill,
+                    color(if danger {
+                        ISLAND_DARK.danger
+                    } else {
+                        ISLAND_DARK.dialog_primary
+                    })
+                );
+                assert!(painted.width() >= rects[0].width() - 2.);
+                assert!(
+                    painted.height() >= rects[0].height() - 2.,
+                    "a thin underline is not a button fill"
+                );
+                assert!(painted.contains(rects[0].center()));
+                assert!(!painted.intersects(rects[1]) && !painted.intersects(rects[2]));
+            } else if !enabled {
+                assert!(
+                    fills.is_empty(),
+                    "disabled and secondary buttons must stay neutral"
+                );
+            }
+            (clicked, rects, fills)
         };
         let stage = Some(id.with("confirmation"));
         for _ in 0..3 {
-            run(stage, true, None, vec![]);
+            run(stage, true, None, vec![], true);
         }
-        let (_, initial, markers, red) = run(stage, true, None, vec![]);
-        assert_eq!(markers, vec![enter_accent_rect(initial[0])]);
-        assert!(
-            red,
-            "danger keeps its red fill independently of the green marker"
-        );
-        let (_, focused, markers, red) = run(stage, true, Some(1), vec![]);
-        assert_eq!(focused, initial, "accent never changes button geometry");
-        assert_eq!(markers, vec![enter_accent_rect(focused[1])]);
-        assert!(red, "unfocused destructive button stays red");
-        let (_, _, markers, _) = run(stage, false, Some(1), vec![]);
+        let (_, initial, fills) = run(stage, true, None, vec![], true);
+        assert_eq!(fills.len(), 1);
+        let (_, focused, fills) = run(stage, true, Some(1), vec![], true);
         assert_eq!(
-            markers.len(),
-            1,
-            "Cancel must still own Enter when Delete is disabled"
+            focused, initial,
+            "keyboard focus does not change button geometry"
         );
-        let (clicked, rects, markers, _) =
-            run(stage, false, Some(1), vec![event(false), release()]);
+        assert_eq!(fills.len(), 1, "danger stays red when Cancel has focus");
+        run(stage, false, Some(1), vec![], true);
+        let (clicked, _, _) = run(stage, false, Some(1), vec![event(false), release()], true);
         assert_eq!(clicked, [false, true, false]);
-        assert_eq!(markers, vec![enter_accent_rect(rects[1])]);
-        let (_, _, markers, _) = run(stage, false, None, vec![]);
-        assert!(
-            markers.is_empty(),
-            "disabled default and no explicit focus have no marker"
-        );
-        run(stage, true, Some(2), vec![]);
-        let (clicked, rects, markers, _) = run(stage, true, Some(2), vec![event(false), release()]);
+        // First move focus out of Cancel; Enter belongs to the focus present
+        // at the beginning of the next frame, not a later change in that frame.
+        let (_, _, fills) = run(stage, false, None, vec![], true);
+        assert!(fills.is_empty());
+        let (clicked, _, _) = run(stage, false, None, vec![event(false), release()], true);
+        assert_eq!(clicked, [false; 3]);
+        run(stage, true, Some(2), vec![], true);
+        let (clicked, _, _) = run(stage, true, Some(2), vec![event(false), release()], true);
         assert_eq!(clicked, [false, false, true]);
-        assert_eq!(markers, vec![enter_accent_rect(rects[2])]);
-        // A stage change rejects the previous target even with explicit focus.
+        // A stage change rejects the previous keyboard target.
         let next = Some(id.with("another-confirmation"));
         assert_eq!(
-            run(next, true, Some(2), vec![event(false), release()]).0,
+            run(next, true, Some(2), vec![event(false), release()], true).0,
             [false; 3]
         );
         // Multi-choice stage allows only an explicitly focused action.
-        run(None, true, None, vec![]);
-        let (clicked, _, markers, _) = run(None, true, None, vec![event(false), release()]);
-        assert_eq!(clicked, [false; 3]);
-        assert!(markers.is_empty());
-        run(None, false, Some(1), vec![]);
-        let (clicked, rects, markers, _) = run(None, false, Some(1), vec![event(false), release()]);
+        run(None, true, None, vec![], true);
+        assert_eq!(
+            run(None, true, None, vec![event(false), release()], true).0,
+            [false; 3]
+        );
+        run(None, false, Some(1), vec![], true);
+        assert_eq!(
+            run(None, false, Some(1), vec![event(false), release()], true).0,
+            [false, true, false]
+        );
+        // Positive actions get a full green fill, independent of focused Cancel.
+        run(stage, true, Some(1), vec![], false);
+        let (clicked, _, fills) = run(stage, true, Some(1), vec![event(false), release()], false);
         assert_eq!(clicked, [false, true, false]);
-        assert_eq!(markers, vec![enter_accent_rect(rects[1])]);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, color(ISLAND_DARK.dialog_primary));
+        run(stage, false, None, vec![], false);
     }
 
     #[test]

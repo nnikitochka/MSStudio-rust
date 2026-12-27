@@ -117,7 +117,8 @@ impl Studio {
                                 }
                             });
                         modal_action::footer(ui, |ui| {
-                            if primary.footer_button(ui, t.text(Key::ProjectsClose), true) {
+                            if primary.neutral_default_button(ui, t.text(Key::ProjectsClose), true)
+                            {
                                 actions.push(NameAction::Cancel);
                             }
                         });

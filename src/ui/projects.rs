@@ -342,7 +342,7 @@ impl Studio {
                 }
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = primary.footer_button(ui, t.text(Key::ProjectsClose), true);
+                    close = primary.neutral_default_button(ui, t.text(Key::ProjectsClose), true);
                 });
                 close
             },
