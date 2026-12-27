@@ -35,9 +35,10 @@ impl IoHost {
 }
 use crate::domain::image_preview::ImagePreviewError;
 use crate::domain::projects::{
-    BuildSnapshot, DirectoryWatcher, MaterialCatalog, MaterialError, Project, ProjectError,
-    ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding, RootMaintenance,
-    ServerLaunch, ServerPreflight, TrashRepository, WatchDirectory, WatchEvent, WatchScope,
+    BuildSnapshot, DirectoryWatcher, LaunchWarning, MaterialCatalog, MaterialError, Project,
+    ProjectError, ProjectFileId, ProjectRepository, RecoveryRepository, RootBinding,
+    RootMaintenance, ServerLaunch, ServerPreflight, TrashRepository, WatchDirectory, WatchEvent,
+    WatchScope,
 };
 
 use crate::{
@@ -158,6 +159,7 @@ impl ProjectIo {
         context: &IoHost,
         id: u64,
         launch: ServerLaunch,
+        approval: LaunchWarning,
     ) -> bool {
         if self.server_preflight_pending.is_some() {
             return false;
@@ -168,8 +170,10 @@ impl ProjectIo {
         if std::thread::Builder::new()
             .name("msstudio-project-preflight".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| repository?.probe_server_launch(&launch))
-                    .unwrap_or(Err(ProjectError::Io(std::io::ErrorKind::Other)));
+                let result = std::panic::catch_unwind(|| {
+                    repository?.probe_server_launch(&launch, &approval)
+                })
+                .unwrap_or(Err(ProjectError::Io(std::io::ErrorKind::Other)));
                 let _ = sender.send(result);
                 wake();
             })
@@ -1647,14 +1651,19 @@ mod tests {
             ..IoHost::headless()
         };
         let mut io = ProjectIo::new(Ok(repo));
-        assert!(io.submit_server_preflight(&host, 19, older.clone()));
-        assert!(!io.submit_server_preflight(&host, 20, older));
+        assert!(io.submit_server_preflight(&host, 19, older.clone(), LaunchWarning::default()));
+        assert!(!io.submit_server_preflight(&host, 20, older, LaunchWarning::default()));
         completions.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             io.take_server_preflight(),
             Some((19, Err(ProjectError::RunSettingsChanged)))
         );
-        assert!(io.submit_server_preflight(&host, 21, launch(Some(settings))));
+        assert!(io.submit_server_preflight(
+            &host,
+            21,
+            launch(Some(settings)),
+            LaunchWarning::default()
+        ));
         completions.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             io.take_server_preflight(),

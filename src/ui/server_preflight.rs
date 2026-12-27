@@ -15,7 +15,6 @@ struct Pending {
     launch: ServerLaunch,
     previous: Option<TabId>,
     owned_processes: Vec<(ProcessIdentity, TabId)>,
-    allowed_warning: Option<LaunchWarning>,
 }
 
 struct Conflict {
@@ -109,14 +108,14 @@ impl Studio {
         context: &eframe::egui::Context,
         launch: ServerLaunch,
     ) -> bool {
-        self.submit_preflight_with_warning(context, launch, None)
+        self.submit_preflight_with_warning(context, launch, LaunchWarning::default())
     }
 
     fn submit_preflight_with_warning(
         &mut self,
         context: &eframe::egui::Context,
         launch: ServerLaunch,
-        allowed_warning: Option<LaunchWarning>,
+        approval: LaunchWarning,
     ) -> bool {
         if !self.preflight_allowed(context)
             || self.server_preflight.checking()
@@ -137,7 +136,7 @@ impl Studio {
         let owned_processes = self.terminal.server_processes().collect();
         if !self
             .project_io
-            .submit_server_preflight(&self.io_host, id, launch)
+            .submit_server_preflight(&self.io_host, id, launch, approval)
         {
             return false;
         }
@@ -146,7 +145,6 @@ impl Studio {
             launch: *current,
             previous,
             owned_processes,
-            allowed_warning,
         });
         context.request_repaint();
         true
@@ -172,12 +170,7 @@ impl Studio {
             return;
         }
         match result {
-            Ok(result)
-                if result.blocked()
-                    || result.warning().is_some_and(|warning| {
-                        pending.allowed_warning.as_ref() != Some(&warning)
-                    }) =>
-            {
+            Ok(result) if result.needs_input() => {
                 if matches!(result.tcp, Check::Conflict(_)) {
                     self.presentation
                         .notify_error(NotificationSource::Terminal, Key::ServerPreflightPortNotice);
@@ -226,7 +219,7 @@ impl Studio {
         };
         let context = ui.ctx();
         let l = self.localization;
-        let possible = !conflict.result.blocked() && conflict.result.warning().is_some();
+        let possible = !conflict.result.blocked() && conflict.result.needs_input();
         let modal = Modal::new(Id::unique("server-launch-conflict"));
         let response = modal_action::show(
             modal,
@@ -329,17 +322,20 @@ impl Studio {
         };
         match choice {
             Choice::Retry => {
-                if !self.submit_server_preflight(context, conflict.pending.launch) {
+                if !self.submit_preflight_with_warning(
+                    context,
+                    conflict.pending.launch,
+                    conflict.result.acknowledged(),
+                ) {
                     self.presentation.session_notice(Key::ServerPreflightFailed);
                 }
             }
             Choice::Continue => {
-                if !conflict.result.blocked()
-                    && let Some(warning) = conflict.result.warning()
+                if let Some(approval) = conflict.result.accept_current_warning()
                     && !self.submit_preflight_with_warning(
                         context,
                         conflict.pending.launch,
-                        Some(warning),
+                        approval,
                     )
                 {
                     self.presentation.session_notice(Key::ServerPreflightFailed);
@@ -441,7 +437,6 @@ mod tests {
             launch: launch(),
             previous: None,
             owned_processes: Vec::new(),
-            allowed_warning: None,
         });
         assert!(flow.finish(stale).is_none());
         assert_eq!(flow.finish(current).unwrap().id, current);
