@@ -173,7 +173,7 @@ mod tests {
                     },
                     |ui| {
                         let dialog = Dialog {
-                            id: Id::new("diagnosis-test"),
+                            id: Id::unique("diagnosis-test"),
                             frame: Frame::popup(ui.style()),
                             width: 440.,
                             title: t.text(Key::ServerPreflightPossibleTitle),

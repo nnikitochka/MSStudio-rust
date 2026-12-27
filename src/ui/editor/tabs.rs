@@ -125,6 +125,7 @@ pub(super) fn fit_name(painter: &Painter, natural: Arc<Galley>, width: f32) -> O
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, RawInput};
 
     use super::*;

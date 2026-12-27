@@ -1,7 +1,10 @@
 use eframe::egui::{Context, RawInput, Shape};
 
 use super::*;
-use crate::{ui::editor::test_fixture, workspace::FileId};
+use crate::{
+    ui::{editor::test_fixture, test_support::HeadlessContextExt},
+    workspace::FileId,
+};
 
 #[test]
 fn mode_actions_fit_even_when_markdown_and_large_file_controls_coexist() {

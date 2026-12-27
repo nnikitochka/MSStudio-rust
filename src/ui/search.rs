@@ -514,7 +514,10 @@ fn search_keys(ui: &Ui) -> Vec<SearchAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{localization::Localization, presentation::ContentSummary};
+    use crate::{
+        localization::Localization, presentation::ContentSummary,
+        ui::test_support::HeadlessContextExt,
+    };
 
     #[test]
     fn partial_summary_wraps_inside_small_search_popup_without_eliding_reasons() {
