@@ -328,7 +328,17 @@ pub(super) fn pointer_captured(ctx: &Context, document: &EditorDocument) -> bool
 /// Мышь, IME и глобальные команды требуют обычного порядка обработки.
 pub(in crate::ui) fn take_prepaint_input(
     ctx: &Context,
+    target: EditorBatch,
+) -> Option<EditorBatch> {
+    take_prepaint_prefix(ctx, target, usize::MAX)
+}
+
+/// При активном lookup обрабатываем ввод до следующей команды его списка,
+/// не переставляя события и не вводя второй обработчик редактирования.
+pub(in crate::ui) fn take_prepaint_prefix(
+    ctx: &Context,
     mut target: EditorBatch,
+    limit: usize,
 ) -> Option<EditorBatch> {
     let owner = widget_id(target.epoch, target.id, target.generation);
     if !typing_has_owner(ctx, &target)
@@ -343,22 +353,27 @@ pub(in crate::ui) fn take_prepaint_input(
     }
     let os = ctx.os();
     let commands = ctx.input_mut(|input| {
-        if input.events.is_empty()
+        let limit = limit.min(input.events.len());
+        if limit == 0
             || input.events.len() >= MAX_PLATFORM_EVENTS
             || !input.focused
             || input.viewport().visible() == Some(false)
             || input.viewport().close_requested()
             || input.pointer.any_down()
             || input.modifiers.alt
-            || !input
-                .events
+            || !input.events[..limit]
                 .iter()
                 .all(|event| is_prepaint_event(event, os))
         {
             return None;
         }
         let mut commands = Vec::new();
+        let mut index = 0;
         input.events.retain_mut(|event| {
+            index += 1;
+            if index > limit {
+                return true;
+            }
             if let Some(command) = keyboard_event(event, os) {
                 commands.push(command);
                 false
@@ -385,6 +400,24 @@ pub(in crate::ui) fn take_prepaint_input(
         )
     });
     Some(target)
+}
+
+pub(in crate::ui) fn completion_prefix_has_input(
+    events: &[Event],
+    os: eframe::egui::os::OperatingSystem,
+) -> bool {
+    events.iter().any(|event| match event {
+        Event::Text(text) | Event::Paste(text) => !text.is_empty(),
+        Event::Copy | Event::Cut | Event::Ime(_) => true,
+        Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            modifiers,
+            ..
+        } => key_command(*key, *physical_key, *modifiers, os).is_some(),
+        _ => false,
+    })
 }
 
 fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bool {
@@ -451,6 +484,8 @@ pub(super) struct Surface<'a> {
     task_toggle: Option<(usize, char)>,
     markdown_geometry: Option<std::sync::Arc<std::sync::Mutex<markdown::Geometry>>>,
     caret_rect: Option<(Rect, f32)>,
+    completion_anchor: Option<Rect>,
+    focused_overlay: Option<Rect>,
     composition_row: Option<composition::Row>,
     projection: Option<composition_projection::Projection>,
     preview_rendered: Option<composition::Preview>,
@@ -819,6 +854,8 @@ impl<'a> Surface<'a> {
             task_toggle: None,
             markdown_geometry: None,
             caret_rect: None,
+            completion_anchor: None,
+            focused_overlay: None,
             composition_row: None,
             projection,
             preview_rendered,
@@ -866,6 +903,13 @@ impl<'a> Surface<'a> {
         {
             self.primary_paste = None;
         }
+    }
+
+    /// Нефокусируемый lookup связан с редактором: его мышь не является
+    /// кликом по документу или уходом фокуса. События остаются для списка.
+    pub(super) fn preserve_focus_for_overlay(&mut self, bounds: Rect) {
+        self.exclude_control_presses(bounds);
+        self.focused_overlay = Some(bounds);
     }
 
     pub(super) fn composing(&self) -> bool {
@@ -1561,6 +1605,21 @@ impl<'a> Surface<'a> {
         });
     }
 
+    pub(super) fn set_completion_anchor(
+        &mut self,
+        visual: &VisualLine,
+        origin: Pos2,
+        row: Rect,
+        start: usize,
+    ) {
+        self.completion_anchor = visual.local_x(start).map(|x| {
+            Rect::from_min_size(
+                pos2(origin.x + x, row.top()),
+                vec2(metrics::EDITOR_CARET_WIDTH, row.height()),
+            )
+        });
+    }
+
     fn claim_focus(&self, ui: &Ui, actions: &mut Vec<Action>) {
         ui.memory_mut(|memory| memory.request_focus(self.state.owner));
         if !self.state.logical_focus {
@@ -1732,6 +1791,13 @@ impl<'a> Surface<'a> {
                             .and_then(|hit| hit.target.as_ref())
                     };
                     let command = match event {
+                        Event::PointerButton { pos, .. }
+                            if self
+                                .focused_overlay
+                                .is_some_and(|bounds| bounds.contains(*pos)) =>
+                        {
+                            return true;
+                        }
                         Event::PointerButton {
                             pos,
                             button: PointerButton::Primary,
@@ -2184,7 +2250,7 @@ impl<'a> Surface<'a> {
                         super::completion::remember_anchor(
                             ui.ctx(),
                             self.state.owner,
-                            global * rect,
+                            global * self.completion_anchor.unwrap_or(rect),
                         );
                     }
                     ui.output_mut(|output| {

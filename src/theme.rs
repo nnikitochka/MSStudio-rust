@@ -24,6 +24,11 @@ pub(crate) struct Palette {
     pub run_stop: u32,
     pub run_more: u32,
     pub popup: u32,
+    pub completion_background: u32,
+    pub completion_selection: u32,
+    pub completion_hover: u32,
+    pub completion_match: u32,
+    pub completion_text: u32,
     pub menu_disabled: u32,
     pub inactive_selection: u32,
     pub inactive_tab: u32,
@@ -173,6 +178,13 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     run_stop: 0xc54e58,
     run_more: 0xafb1b3,
     popup: 0x26282c,
+    // IslandSchemeDark LOOKUP_COLOR overrides the general popup background.
+    completion_background: 0x27282b,
+    // CompletionPopup: Islands Dark foreground/match, inherited Darcula selection.
+    completion_selection: 0x113a5c,
+    completion_hover: 0x353639,
+    completion_match: 0x538af9,
+    completion_text: 0xbcbec4,
     menu_disabled: 0x4c4f56,
     inactive_selection: 0x33353b,
     inactive_tab: 0x26282c,
@@ -314,6 +326,14 @@ pub(crate) mod metrics {
     pub const ROOT_CHIP_MIN_WIDTH: f32 = 48.;
     pub const ROOT_CHIP_MAX_WIDTH: f32 = 140.;
     pub const TREE_ROW_HEIGHT: f32 = 24.;
+    // LookupCellRenderer / ScrollingUtil, normal IDEA density.
+    pub const COMPLETION_ROW_HEIGHT: f32 = 24.;
+    pub const COMPLETION_VISIBLE_ROWS: usize = 11;
+    pub const COMPLETION_BODY_INSET: f32 = 4.;
+    pub const COMPLETION_TEXT_INSET: f32 = 8.;
+    pub const COMPLETION_SELECTION_RADIUS: f32 = 4.;
+    pub const COMPLETION_MAX_WIDTH: f32 = 500.;
+
     pub const NOTIFICATION_DOT_RADIUS: f32 = 3.;
     pub const NOTIFICATION_DOT_OFFSET: f32 = 7.;
     pub const NOTIFICATION_LIST_INSET: i8 = 8;

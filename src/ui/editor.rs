@@ -610,6 +610,9 @@ impl Studio {
         );
         if let Some(surface) = &mut editor_surface {
             inspection::exclude_presses(ui.ctx(), owner, surface);
+            if let Some(bounds) = self.completion.bounds(owner) {
+                surface.preserve_focus_for_overlay(bounds);
+            }
             if let Some(bounds) = overlay_hit::Layer::Sticky.previous(ui.ctx(), owner) {
                 surface.exclude_control_presses(bounds);
             }
@@ -1295,6 +1298,9 @@ impl Studio {
                     surface.paint_selection(content, &visual, (origin, row), physical, cell_width);
                     if index == caret_row {
                         surface.set_caret_rect(&visual, origin, row);
+                        if let Some(start) = self.completion.anchor_start(owner) {
+                            surface.set_completion_anchor(&visual, origin, row, start);
+                        }
                     }
                 } else if number_response.clicked() {
                     actions.push(Action::SetCaret(active.id, physical + 1, 1));

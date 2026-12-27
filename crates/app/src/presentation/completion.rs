@@ -34,6 +34,7 @@ pub struct CompletionItems {
     pub range: Range<usize>,
     pub needs_colon: bool,
     pub names: Vec<String>,
+    pub prefix: String,
 }
 
 pub enum CompletionOutcome {
@@ -77,11 +78,12 @@ impl CompletionRequest {
         });
         match result {
             Ok(catalog) => {
-                let names = matching_names(catalog.names, &context.prefix, rule.lowercase());
+                let names = catalog_names(catalog.names, rule.lowercase());
                 CompletionOutcome::Ready(CompletionItems {
                     range: context.range,
                     needs_colon: context.needs_colon,
                     names,
+                    prefix: context.prefix,
                 })
             }
             Err(error) => CompletionOutcome::Unavailable(match error {
@@ -96,15 +98,55 @@ impl CompletionRequest {
     }
 }
 
-fn matching_names(mut names: Vec<String>, prefix: &str, lowercase: bool) -> Vec<String> {
-    let prefix = prefix.to_ascii_uppercase();
-    names.retain(|name| !name.starts_with("LEGACY_") && name.starts_with(&prefix));
+fn catalog_names(mut names: Vec<String>, lowercase: bool) -> Vec<String> {
+    names.retain(|name| !name.starts_with("LEGACY_"));
     if lowercase {
         for name in &mut names {
             name.make_ascii_lowercase();
         }
     }
     names
+}
+
+impl CompletionItems {
+    /// Каталог получен от ядра ровно один раз за сеанс подсказки.
+    pub fn matching_indices(&self) -> Vec<usize> {
+        self.names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                name.get(..self.prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&self.prefix))
+                    .then_some(index)
+            })
+            .collect()
+    }
+}
+
+fn updated_key(
+    before: &str,
+    after: &str,
+    range: Range<usize>,
+    caret: usize,
+) -> Option<(Range<usize>, String)> {
+    // Доказываем, что изменения ограничены прежним ключом. Не строим новый
+    // CST и не перечитываем JAR на каждую введённую букву.
+    let leading = before.get(..range.start)?;
+    let trailing = before.get(range.end..)?;
+    let end = after.len().checked_sub(trailing.len())?;
+    if end < range.start
+        || caret < range.start
+        || caret > end
+        || !after.starts_with(leading)
+        || !after.ends_with(trailing)
+    {
+        return None;
+    }
+    let key = after.get(range.start..end)?;
+    if key.len() > 256 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((range.start..end, after.get(range.start..caret)?.to_owned()))
 }
 
 impl Presentation {
@@ -149,6 +191,35 @@ impl Presentation {
         })
     }
 
+    pub fn completion_snapshot(&self, target: &CompletionTarget) -> Option<TextSource> {
+        if !self.completion_current(target) {
+            return None;
+        }
+        Some(self.workspace.document(target.id)?.text)
+    }
+
+    pub fn refresh_completion(
+        &self,
+        old: &CompletionTarget,
+        before: &TextSource,
+        items: &mut CompletionItems,
+    ) -> Option<CompletionTarget> {
+        let target = self.completion_target()?;
+        if target.id != old.id
+            || target.epoch != old.epoch
+            || target.generation != old.generation
+            || target.project != old.project
+            || target.binding != old.binding
+        {
+            return None;
+        }
+        let after = self.workspace.document(target.id)?.text;
+        let (range, prefix) = updated_key(before, &after, items.range.clone(), target.caret)?;
+        items.range = range;
+        items.prefix = prefix;
+        Some(target)
+    }
+
     pub fn completion_current(&self, target: &CompletionTarget) -> bool {
         self.completion_target().as_ref() == Some(target)
     }
@@ -163,13 +234,40 @@ mod tests {
         let values = ["BRICK", "BRICKS", "LEGACY_BRICK", "STONE"]
             .map(str::to_owned)
             .to_vec();
+        let items = CompletionItems {
+            names: catalog_names(values.clone(), true),
+            range: 0..2,
+            needs_colon: true,
+            prefix: "BR".into(),
+        };
+        assert_eq!(items.names, ["brick", "bricks", "stone"]);
+        assert_eq!(items.matching_indices(), [0, 1]);
+        assert_eq!(catalog_names(values, false), ["BRICK", "BRICKS", "STONE"]);
+    }
+    #[test]
+    fn only_key_edit_and_horizontal_caret_changes_keep_the_session() {
+        let before = "items:\n  dia:\n    value: 1\n";
+        let after = "items:\n  diam:\n    value: 1\n";
         assert_eq!(
-            matching_names(values.clone(), "br", true),
-            ["brick", "bricks"]
+            updated_key(before, after, 9..12, 13),
+            Some((9..13, "diam".into()))
         );
         assert_eq!(
-            matching_names(values, "", false),
-            ["BRICK", "BRICKS", "STONE"]
+            updated_key(after, before, 9..13, 12),
+            Some((9..12, "dia".into()))
+        );
+        assert_eq!(
+            updated_key(before, before, 9..12, 10),
+            Some((9..12, "d".into()))
+        );
+        assert_eq!(updated_key(before, after, 9..12, 3), None);
+        assert_eq!(
+            updated_key(before, "items:\n  diam:\n    value: 2\n", 9..12, 13),
+            None
+        );
+        assert_eq!(
+            updated_key(before, "items:\n  dia-:\n    value: 1\n", 9..12, 13),
+            None
         );
     }
 }

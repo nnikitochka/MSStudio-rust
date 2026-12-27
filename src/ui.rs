@@ -1249,7 +1249,15 @@ impl Studio {
                 crate::presentation::EditorInput::DeleteSurrounding { .. }
             )
         });
+        let completion_guard = self.completion_before_edit(&input);
         let feedback = self.presentation.apply_editor_batch(input, Instant::now());
+        if let Some(guard) = completion_guard {
+            if feedback.error.is_none() {
+                self.completion_after_edit(guard);
+            } else {
+                self.completion.close();
+            }
+        }
         if surrounding {
             if !feedback.surrounding_applied || feedback.error.is_some() {
                 editor::surface::invalidate_composition(context, owner);
