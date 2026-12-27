@@ -877,10 +877,6 @@ impl<'a> Surface<'a> {
         })
     }
 
-    pub(super) fn color_preview_selection(&self) -> Option<msstudio::editor_engine::Selection> {
-        self.state.gesture.preview_selection()
-    }
-
     pub(super) fn has_focus(&self) -> bool {
         self.focused
     }
@@ -1788,12 +1784,6 @@ impl<'a> Surface<'a> {
                     .iter()
                     .any(|e| selection_event_is_ambiguous(e, self.state.owns_composition))
             });
-            let freeze_preview = self
-                .pointer
-                .iter()
-                .any(|hit| hit.kind == PointerKind::Press && hit.target.is_some())
-                && super::color_preview::enabled_for(ui.ctx(), self.active);
-            let mut reveal_color_preview = false;
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -1842,9 +1832,6 @@ impl<'a> Surface<'a> {
                                     modifiers.shift,
                                     modifiers.is_none(),
                                 );
-                                self.state
-                                    .gesture
-                                    .set_preview_selection(freeze_preview.then_some(model.primary));
                                 if let Some(bounds) = self.scroll_bounds {
                                     self.state.gesture.set_viewport(bounds.viewport);
                                 }
@@ -1894,11 +1881,6 @@ impl<'a> Surface<'a> {
                                 .and_then(|target| {
                                     self.state.gesture.move_to(target, *pos, distance)
                                 });
-                            reveal_color_preview |= self
-                                .state
-                                .gesture
-                                .preview_selection()
-                                .is_some_and(|selection| selection != model.primary);
                             publish |= self.state.gesture.release(*pos, time, distance);
                             command
                         }
@@ -2105,9 +2087,6 @@ impl<'a> Surface<'a> {
                     matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_))
                 });
             });
-            if reveal_color_preview {
-                ui.ctx().request_repaint();
-            }
             if focused
                 && self.state.gesture.timer_active()
                 && let Some(bounds) = self.scroll_bounds
@@ -2204,7 +2183,9 @@ impl<'a> Surface<'a> {
             self.state.editing_focus = focused;
         }
         self.state.owned_last_frame = focused;
-        if composition_activity || interrupt_ime {
+        if composition_activity || interrupt_ime || focused != self.focused {
+            // Смена фактического фокуса меняет отображение цветного текста
+            // даже без изменения каретки или содержимого.
             ui.ctx().request_repaint();
         }
         if focused {

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use eframe::egui::{Pos2, Rect};
-use msstudio::editor_engine::{Revision, Selection};
+use msstudio::editor_engine::Revision;
 
 use crate::{
     presentation::EditorInput,
@@ -341,8 +341,6 @@ struct Drag {
     time: f64,
     count: u8,
     granularity: Granularity,
-    // Выбор в момент нажатия фиксирует геометрию цветной проекции до release.
-    preview_selection: Option<Selection>,
     moved: bool,
     lead: usize,
     viewport: Option<Rect>,
@@ -424,7 +422,6 @@ impl Gesture {
             time,
             count: if count_click && !hit.gutter { count } else { 0 },
             granularity,
-            preview_selection: None,
             moved: false,
             lead: command_lead(&command),
             viewport: None,
@@ -433,16 +430,6 @@ impl Gesture {
         });
         self.completed = None;
         command
-    }
-
-    pub fn set_preview_selection(&mut self, selection: Option<Selection>) {
-        if let Some(drag) = &mut self.drag {
-            drag.preview_selection = selection;
-        }
-    }
-
-    pub fn preview_selection(&self) -> Option<Selection> {
-        self.drag.as_ref().and_then(|drag| drag.preview_selection)
     }
 
     pub fn move_to(&mut self, hit: &Hit, at: Pos2, distance: f32) -> Option<EditorInput> {

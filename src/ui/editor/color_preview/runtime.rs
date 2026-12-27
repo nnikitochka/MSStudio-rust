@@ -633,7 +633,7 @@ mod tests {
         }
     }
     #[test]
-    fn color_click_preserves_press_geometry_until_release_and_ignores_jitter() {
+    fn color_click_reveals_on_press_and_ignores_jitter() {
         use crate::ui::test_support::HeadlessContextExt;
         use crate::ui::{
             Studio,
@@ -645,7 +645,8 @@ mod tests {
         let ctx = Context::default();
         let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
         let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
-        let area = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(680., 460.));
+        let area = Rect::from_min_max(pos2(0., 40.), screen.max);
         let target = source.find("ривет").unwrap();
         let mut point = pos2(0., 0.);
         let mut drag_point = pos2(0., 0.);
@@ -663,13 +664,13 @@ mod tests {
             let mut shown = String::new();
             ctx.run_headless_ui(
                 RawInput {
-                    screen_rect: Some(area),
+                    screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 },
                 |ui| {
                     if seed {
-                        super::super::begin(&ctx, &active, None);
+                        super::super::begin(&ctx, &active, true);
                         super::super::request(&ctx, &active, 0);
                         let batch = take_request(&ctx).unwrap();
                         let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
@@ -703,7 +704,7 @@ mod tests {
                         Localization::russian(),
                     );
                     shown = visual.galley.text().to_owned();
-                    if seed {
+                    {
                         let viewport = Viewport::new(
                             ui,
                             area,
@@ -711,12 +712,16 @@ mod tests {
                             &ISLAND_DARK.editor,
                         );
                         let rect = Rect::from_min_size(
-                            pos2(viewport.gutter.content().left(), 6.),
+                            pos2(viewport.gutter.content().left(), area.top() + 6.),
                             vec2(400., visual.height()),
                         );
                         let origin = visual.origin(rect, viewport.cell_width);
-                        point = pos2(origin.x + visual.local_x(target).unwrap(), rect.center().y);
-                        key_point = pos2(origin.x + visual.local_x(1).unwrap(), rect.center().y);
+                        if seed {
+                            point =
+                                pos2(origin.x + visual.local_x(target).unwrap(), rect.center().y);
+                            key_point =
+                                pos2(origin.x + visual.local_x(1).unwrap(), rect.center().y);
+                        }
                         drag_point = pos2(
                             origin.x + visual.local_x(source.find("Hello").unwrap() + 1).unwrap(),
                             rect.center().y,
@@ -734,7 +739,7 @@ mod tests {
                 key_point,
             )
         };
-        let (shown, _, at, drag_to, key) = frame(vec![], true);
+        let (shown, _, at, _, key) = frame(vec![], true);
         assert!(shown.contains("Hello Привет") && !shown.contains("&a"));
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -751,12 +756,10 @@ mod tests {
                 head: target
             }
         );
-        // Небольшое движение между кадрами не выделяет исходные коды.
-        let shifted = at + vec2(2., 1.);
-        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(shifted)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
         assert!(
-            !shown.contains("&a"),
-            "проекция должна оставаться стабильной до release"
+            shown.contains("&aHello &cПривет"),
+            "исходник раскрывается в следующем кадре без ожидания отпускания"
         );
         assert_eq!(
             selected,
@@ -765,8 +768,56 @@ mod tests {
                 head: target
             }
         );
-        frame(vec![button(shifted, false)], false);
-        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(pos2(400., 100.))], false);
+        // Небольшое движение между кадрами не выделяет исходные коды.
+        let shifted = at + vec2(2., 1.);
+        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(shifted)], false);
+        assert!(
+            shown.contains("&aHello &cПривет"),
+            "исходник должен раскрыться ещё до release"
+        );
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        frame(
+            vec![
+                button(shifted, false),
+                Event::PointerMoved(pos2(400., 100.)),
+            ],
+            false,
+        );
+        let (shown, selected, _, _, _) = frame(vec![], false);
+        assert!(shown.contains("&aHello &cПривет"));
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        // Клик вне редактора (хедер) не сбрасывает сохранённую каретку,
+        // но уже в следующем кадре значение снова рисуется цветным.
+        let header = pos2(200., 20.);
+        frame(vec![Event::PointerMoved(header)], false);
+        frame(vec![button(header, true)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
+        assert!(shown.contains("Hello Привет") && !shown.contains("&a"));
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        frame(vec![button(header, false)], false);
+        // Повторный клик в цветной текст восстанавливает редактирование.
+        frame(vec![Event::PointerMoved(at)], false);
+        frame(vec![button(at, true)], false);
+        frame(vec![button(at, false)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
         assert!(shown.contains("&aHello &cПривет"));
         assert_eq!(
             selected,
@@ -781,9 +832,11 @@ mod tests {
         frame(vec![button(key, false)], false);
         let (shown, _, _, _, _) = frame(vec![], false);
         assert!(!shown.contains("&a"));
-        // Реальное перетаскивание использует исходные координаты проекции.
+        // После раскрытия настоящий drag использует геометрию видимого исходника.
         frame(vec![Event::PointerMoved(at)], false);
         frame(vec![button(at, true)], false);
+        let (shown, _, _, drag_to, _) = frame(vec![], false);
+        assert!(shown.contains("&aHello &cПривет"));
         let (_, selected, _, _, _) = frame(vec![Event::PointerMoved(drag_to)], false);
         assert_eq!(
             selected,
@@ -802,6 +855,120 @@ mod tests {
             }
         );
         assert_eq!(&*active.document.text, source);
+    }
+
+    #[test]
+    fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use crate::ui::{
+            Studio,
+            editor::{folding, test_fixture, typography::Typography, viewport::VisualLine},
+        };
+        use eframe::egui::{ColorImage, RawInput};
+        use msstudio::appearance::AppearanceScale;
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        ctx.run_headless_ui(RawInput::default(), |ui| {
+            for scale in [
+                AppearanceScale::Percent100,
+                AppearanceScale::Percent125,
+                AppearanceScale::Percent150,
+            ] {
+                Typography::apply(&ctx, scale);
+                for (path, source) in [
+                    ("x.yml", "name: '&aHello' # suffix"),
+                    ("x.toml", "name = '&aHello' # suffix"),
+                    ("x.conf", r#"name = "&aHello" # suffix"#),
+                    ("x.json", r#"{"name":"&aHello","tail":42}"#),
+                    ("x.properties", "name=&aHello"),
+                ] {
+                    let (_, active) = test_fixture::editor(source, path, true);
+                    set_config(
+                        &ctx,
+                        FrameConfig {
+                            generation: 1,
+                            enabled: true,
+                            mode: PreviewMode::Minecraft,
+                            include_plain: false,
+                        },
+                    );
+                    super::super::begin(&ctx, &active, true);
+                    super::super::request(&ctx, &active, 0);
+                    let batch = take_request(&ctx).unwrap();
+                    let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
+                    let interior_end = prepared.interior.end;
+                    let count = prepared.boundaries.len();
+                    let bitmap = Arc::new(BitmapView {
+                        texture: ctx.load_texture(
+                            "baseline-test",
+                            ColorImage::filled([80, 26], egui::Color32::WHITE),
+                            TextureOptions::NEAREST,
+                        ),
+                        width: 80,
+                        height: 26,
+                        fallbacks: Vec::new(),
+                        caret_x: (0..count).map(|i| i as f32 * 8.).collect(),
+                    });
+                    publish(
+                        &ctx,
+                        &batch,
+                        vec![(
+                            0,
+                            Row {
+                                raw: source.to_owned(),
+                                values: vec![Value {
+                                    range: prepared.range,
+                                    interior: prepared.interior,
+                                    styled: prepared.styled,
+                                    boundaries: prepared.boundaries,
+                                    bitmap: Some(bitmap),
+                                }],
+                            },
+                        )],
+                    );
+                    let raw = VisualLine::layout(
+                        ui.painter(),
+                        &active.document,
+                        0,
+                        None,
+                        &ISLAND_DARK.editor,
+                        false,
+                    );
+                    let styled = folding::layout(
+                        ui.painter(),
+                        &active,
+                        0,
+                        None,
+                        None,
+                        &ISLAND_DARK.editor,
+                        Localization::russian(),
+                    );
+                    assert!(styled.is_mapped(), "{path}");
+                    assert_eq!(styled.height(), raw.height(), "{path}");
+                    let baseline = |line: &VisualLine, first: bool| {
+                        let row = &line.galley.rows[0];
+                        let glyph = if first {
+                            row.glyphs.first().unwrap()
+                        } else {
+                            row.glyphs.last().unwrap()
+                        };
+                        row.pos.y + glyph.pos.y - line.galley.size().y * 0.5
+                    };
+                    assert!(
+                        (baseline(&raw, true) - baseline(&styled, true)).abs() <= 0.5,
+                        "{path}: префикс смещён"
+                    );
+                    if interior_end < source.len() {
+                        assert!(
+                            (baseline(&raw, false) - baseline(&styled, false)).abs() <= 0.5,
+                            "{path}: суффикс смещён"
+                        );
+                    }
+                    super::super::clear(&ctx);
+                }
+            }
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -831,7 +998,7 @@ mod tests {
                     include_plain: false,
                 },
             );
-            super::super::begin(&ctx, &active, None);
+            super::super::begin(&ctx, &active, true);
             super::super::request(&ctx, &active, 0);
             let batch = take_request(&ctx).unwrap();
             let prepared = prepare_row(&batch.document, 0, false);
@@ -891,7 +1058,6 @@ mod tests {
                     head: caret,
                 },
             );
-            super::super::begin(&ctx, &active, None);
             assert_eq!(layout(&active).galley.text(), active.document.line(0));
             let outside = source.find("other").unwrap();
             test_fixture::select(
@@ -902,7 +1068,6 @@ mod tests {
                     head: outside,
                 },
             );
-            super::super::begin(&ctx, &active, None);
             assert!(layout(&active).galley.text().contains("Hello Привет"));
             assert_eq!(&*active.document.text, source);
         });

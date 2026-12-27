@@ -634,7 +634,7 @@ impl Studio {
             active,
             editor_surface
                 .as_ref()
-                .and_then(surface::Surface::color_preview_selection),
+                .is_some_and(surface::Surface::has_focus),
         );
         let folding_active = projection.is_none() && folding::projection(active).is_some();
         let count = if folding_active {

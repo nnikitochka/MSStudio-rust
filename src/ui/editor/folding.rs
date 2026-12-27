@@ -484,13 +484,14 @@ fn inline_row(
     physical: usize,
     palette: &EditorPalette,
 ) -> Option<VisualLine> {
-    let (cached, primary) = super::color_preview::row(painter.ctx(), active, physical)?;
+    let (cached, focused) = super::color_preview::row(painter.ctx(), active, physical)?;
     let doc = &active.document;
     let range = doc.line_range(physical);
+    let primary = active.editor_buffer.as_ref()?.primary;
     let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
     let values = cached.values().iter().filter(|value| {
         let r = range.start + value.range.start..range.start + value.range.end;
-        !contains(&r, primary.head) && !contains(&r, primary.anchor)
+        !focused || (!contains(&r, primary.head) && !contains(&r, primary.anchor))
     });
     let mut values = values.peekable();
     values.peek()?;
@@ -560,6 +561,12 @@ fn inline_row(
             cursor..range.len(),
             PartKind::Source { markdown: None },
         );
+    }
+    // Растровая вставка резервирует полную высоту строки. Обычные
+    // глифы и текстовые вставки центрируются внутри той же рамки,
+    // иначе стандартный Align::BOTTOM сдвигает ключи и кавычки вниз.
+    for section in &mut job.sections {
+        section.format.valign = eframe::egui::Align::Center;
     }
     Some(VisualLine::folded(painter.layout_job(job), map))
 }
