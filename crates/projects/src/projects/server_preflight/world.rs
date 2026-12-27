@@ -80,13 +80,14 @@ mod tests {
     const TEST_MODE: &str = "MSSTUDIO_SYNTHETIC_LOCK_FIXTURE";
 
     #[test]
+    #[ignore = "вспомогательный дочерний процесс теста блокировки"]
     fn synthetic_lock_holder() {
         let Some(path) = std::env::var_os(TEST_MODE) else {
             return;
         };
         let file = OpenOptions::new().write(true).open(path).unwrap();
         fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
-        println!("READY");
+        println!("\nREADY");
         io::stdout().flush().unwrap();
         let mut stop = String::new();
         io::stdin().read_line(&mut stop).unwrap();
@@ -103,12 +104,11 @@ mod tests {
         fs::write(&lock, b"unchanged").unwrap();
         let original = fs::metadata(&lock).unwrap().modified().unwrap();
         assert_eq!(check(&root, world), Check::NotObserved);
+        // libtest именует сценарии без первого сегмента имени crate.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let fixture = format!("{module}::synthetic_lock_holder");
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                concat!(module_path!(), "::synthetic_lock_holder"),
-                "--nocapture",
-            ])
+            .args(["--exact", &fixture, "--ignored", "--nocapture"])
             .env(TEST_MODE, &lock)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
