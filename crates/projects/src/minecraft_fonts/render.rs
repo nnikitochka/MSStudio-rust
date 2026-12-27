@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use msstudio_editor::text_colors::{Color, MAX_SPANS, Span, Style, StyledText};
 
-use super::FontBundle;
+use super::{FontBundle, FontProvider};
 
 mod glyphs;
 mod unihex;
@@ -20,6 +20,8 @@ const MAX_SCALARS: usize = 512;
 const MAX_WIDTH: i32 = 640;
 const MAX_HEIGHT: i32 = 512;
 const MAX_LINES: usize = 24;
+const MAX_INLINE_WIDTH: i32 = 8192;
+const MAX_INLINE_HEIGHT: i32 = 128;
 const DEFAULT_ASCENT: i32 = 14;
 const DEFAULT_DESCENT: i32 = 2;
 const LINE_GAP: i32 = 2;
@@ -88,6 +90,44 @@ impl Default for Line {
             right: 0.,
             ascent: DEFAULT_ASCENT,
             descent: DEFAULT_DESCENT,
+        }
+    }
+}
+
+/// Общая рамка и базовая линия игрового шрифта. Даже если конкретная
+/// строка не содержит букв с диакритикой, их провайдер учитывается.
+#[derive(Clone, Copy)]
+struct InlineMetrics {
+    ascent: i32,
+    descent: i32,
+}
+impl InlineMetrics {
+    fn for_bundle(bundle: &FontBundle) -> Self {
+        let mut metrics = Self {
+            ascent: DEFAULT_ASCENT,
+            descent: DEFAULT_DESCENT,
+        };
+        for provider in &bundle.providers {
+            if let FontProvider::Bitmap { height, ascent, .. } = provider
+                && (1..=32).contains(height)
+                && *ascent <= *height as i16
+                && *ascent >= -32
+            {
+                let top = i32::from(*ascent) * PIXELS_PER_UNIT as i32;
+                let bottom = i32::from(*height) * PIXELS_PER_UNIT as i32 - top;
+                metrics.ascent = metrics.ascent.max(top);
+                metrics.descent = metrics.descent.max(bottom);
+            }
+        }
+        // Unihex имеет стандартный ascent 14, descent 2; они учтены выше.
+        metrics
+    }
+
+    fn line(self) -> Line {
+        Line {
+            ascent: self.ascent,
+            descent: self.descent,
+            ..Line::default()
         }
     }
 }
@@ -285,6 +325,7 @@ fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
 pub struct PreviewGlyphs {
     glyphs: BTreeMap<char, Glyph>,
     partial: bool,
+    inline_metrics: InlineMetrics,
 }
 impl PreviewGlyphs {
     pub fn new(
@@ -302,8 +343,55 @@ impl PreviewGlyphs {
         Ok(Self {
             glyphs,
             partial: bundle.partial,
+            inline_metrics: InlineMetrics::for_bundle(bundle),
         })
     }
+    /// В редакторе горизонтальная прокрутка уже реализована. Не переносим
+    /// текст при достижении ширины старой подсказки: сохраняем одну строку
+    /// в общей для всей версии шрифта рамке и учитываем предел GPU.
+    pub fn render_inline(
+        &self,
+        text: &str,
+        spans: &[Span],
+        default_rgb: [u8; 3],
+        texture_limit: usize,
+        byte_limit: usize,
+    ) -> Result<RasterPreview, PreviewError> {
+        let (tokens, limited) = tokens(text, spans);
+        let max_width = texture_limit.min(MAX_INLINE_WIDTH as usize) as i32;
+        let mut line = self.inline_metrics.line();
+        if limited
+            || text.chars().any(char::is_control)
+            || line.height() > MAX_INLINE_HEIGHT
+            || line.height() as usize > texture_limit
+        {
+            return Err(PreviewError::ResourceLimit);
+        }
+        for token in tokens {
+            let glyph = self.glyphs.get(&token.character);
+            let (_, left, right) = line.geometry(token, glyph);
+            if token.character.is_control() || (right.ceil() - left.floor()) > max_width as f32 {
+                return Err(PreviewError::ResourceLimit);
+            }
+            line.push(token, glyph);
+        }
+        if line.height() as usize > texture_limit
+            || line.height() > MAX_INLINE_HEIGHT
+            || line.width() as usize * line.height() as usize * 4 > byte_limit
+            || line.ascent != self.inline_metrics.ascent
+            || line.descent != self.inline_metrics.descent
+        {
+            return Err(PreviewError::ResourceLimit);
+        }
+        Ok(render_lines(
+            vec![line],
+            false,
+            &self.glyphs,
+            self.partial,
+            default_rgb,
+        ))
+    }
+
     pub fn render(&self, text: &str, spans: &[Span], default_rgb: [u8; 3]) -> RasterPreview {
         let (tokens, text_limited) = tokens(text, spans);
         render(
@@ -336,6 +424,22 @@ fn render(
     default_rgb: [u8; 3],
 ) -> RasterPreview {
     let (lines, layout_limited) = layout(tokens, glyphs);
+    render_lines(
+        lines,
+        text_limited || layout_limited,
+        glyphs,
+        partial,
+        default_rgb,
+    )
+}
+
+fn render_lines(
+    lines: Vec<Line>,
+    truncated: bool,
+    glyphs: &BTreeMap<char, Glyph>,
+    partial: bool,
+    default_rgb: [u8; 3],
+) -> RasterPreview {
     let width = lines.iter().map(Line::width).max().unwrap_or(1);
     let height = lines.iter().map(Line::height).sum::<i32>().max(1);
     let mut surface = Surface {
@@ -424,7 +528,7 @@ fn render(
         partial: partial || !fallbacks.is_empty(),
         fallbacks,
         caret_x,
-        truncated: text_limited || layout_limited,
+        truncated,
     }
 }
 

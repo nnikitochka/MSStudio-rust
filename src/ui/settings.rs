@@ -269,6 +269,19 @@ fn color_preview_page(
                 }
             });
     });
+    let mut plain_values = model.color_draft.plain_values;
+    if ui
+        .add_enabled(
+            enabled && model.color_draft.font != ColorPreviewFont::Ide,
+            egui::Checkbox::new(
+                &mut plain_values,
+                t.text(Key::SettingsColorPreviewPlainValues),
+            ),
+        )
+        .changed()
+    {
+        actions.push(SettingsAction::ColorPreviewPlainValues(plain_values));
+    }
     match &model.color_draft.font {
         ColorPreviewFont::Ide => {}
         ColorPreviewFont::Minecraft => {

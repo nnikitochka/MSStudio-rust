@@ -114,6 +114,7 @@ impl ColorPreviewFont {
 pub struct ColorPreviewSettings {
     pub enabled: bool,
     pub font: ColorPreviewFont,
+    pub plain_values: bool,
 }
 
 impl ColorPreviewSettings {

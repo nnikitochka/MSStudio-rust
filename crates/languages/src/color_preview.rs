@@ -1,7 +1,9 @@
 //! Ограниченный разбор одного строкового литерала конфигурации для preview.
 
 mod offsets;
-pub use offsets::{DecodedLiteral, SourceBoundary, decode_with_offsets};
+pub use offsets::{
+    DecodedLiteral, SourceBoundary, decode_literal_with_offsets, decode_with_offsets,
+};
 
 pub const MAX_VALUE_BYTES: usize = 4096;
 
@@ -162,6 +164,13 @@ fn escaped_marker(tail: &str) -> bool {
 /// Worker: только декодирование самостоятельного литерала. Никаких include,
 /// разрешения ссылок, шаблонов или чтения конфигов; не изменяет raw.
 pub fn decode(kind: ValueKind, raw: &str) -> Option<String> {
+    let value = decode_literal(kind, raw)?;
+    potential_markup(&value, false).then_some(value)
+}
+
+/// Для выбранного отдельного шрифта допустим и обычный строковый литерал,
+/// но все ограничения форматного декодирования остаются прежними.
+fn decode_literal(kind: ValueKind, raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_VALUE_BYTES || raw.contains(['\r', '\n']) {
         return None;
     }
@@ -184,7 +193,7 @@ pub fn decode(kind: ValueKind, raw: &str) -> Option<String> {
         }
         _ => return None,
     };
-    (value.len() <= MAX_VALUE_BYTES && potential_markup(&value, false)).then_some(value)
+    (value.len() <= MAX_VALUE_BYTES).then_some(value)
 }
 
 fn decode_yaml(raw: &str) -> Option<String> {

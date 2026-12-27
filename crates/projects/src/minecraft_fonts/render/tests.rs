@@ -174,3 +174,55 @@ fn hostile_provider_metadata_and_archive_lines_fall_back_without_fake_glyphs() {
         Err(PreviewError::ResourceLimit)
     ));
 }
+
+#[test]
+fn inline_all_values_share_font_wide_metrics_and_long_rows_never_wrap() {
+    let FontProvider::Bitmap { png, .. } = bitmap() else {
+        unreachable!();
+    };
+    let ordinary = FontProvider::Bitmap {
+        png: png.clone(),
+        height: 8,
+        ascent: 7,
+        chars: vec!["A\0".to_owned()],
+    };
+    let accented = FontProvider::Bitmap {
+        png,
+        height: 12,
+        ascent: 10,
+        chars: vec!["\0Ж".to_owned()],
+    };
+    let font = bundle(vec![ordinary, accented]);
+    let first = PreviewGlyphs::new(&font, "A".chars())
+        .unwrap()
+        .render_inline("A", &[], [255; 3], 2048, 4_000_000)
+        .unwrap();
+    let both = PreviewGlyphs::new(&font, "AЖ".chars()).unwrap();
+    let second = both
+        .render_inline("AЖ", &[], [255; 3], 2048, 4_000_000)
+        .unwrap();
+    assert_eq!(first.height, 26);
+    assert_eq!(first.height, second.height);
+    assert_eq!(first.caret_x, &second.caret_x[..2]);
+    for y in 0..first.height {
+        for x in 0..first.width {
+            assert_eq!(
+                glyph_pixel(&first, x, y),
+                glyph_pixel(&second, x, y),
+                "same glyph at {x},{y}"
+            );
+        }
+    }
+    let long = "A".repeat(90);
+    let inline = both
+        .render_inline(&long, &[], [255; 3], 2048, 4_000_000)
+        .unwrap();
+    assert!(inline.width > 640);
+    assert_eq!(inline.height, first.height);
+    assert_eq!(inline.caret_x.len(), 91);
+    assert!(
+        both.render_inline(&long, &[], [255; 3], 640, 4_000_000)
+            .is_err()
+    );
+    assert!(both.render_inline(&long, &[], [255; 3], 2048, 100).is_err());
+}
