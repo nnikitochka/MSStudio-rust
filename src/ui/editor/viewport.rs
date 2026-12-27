@@ -441,6 +441,12 @@ impl VisualLine {
         row.left_center() + vec2(self.inset(cell_width), -self.galley.size().y * 0.5)
     }
 
+    /// Обычная строка редактора включает межстрочный шаг. У live Markdown
+    /// фактические подстроки и поля блока остаются в собственной раскладке.
+    pub(super) fn unwrapped_row_band(&self, row: Rect) -> Option<eframe::egui::Rangef> {
+        (!self.is_markdown() && self.galley.rows.len() == 1).then(|| row.y_range())
+    }
+
     /// Относительный X по реальным позициям глифов, не по средней ширине.
     /// Координаты вне окна (или внутри UTF-8 символа) не подменяют конец строки.
     pub(super) fn local_x(&self, byte: usize) -> Option<f32> {

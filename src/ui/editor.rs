@@ -1275,6 +1275,9 @@ impl Studio {
                     );
                     painter.extend(shapes);
                 }
+                let occurrence_band = occurrences
+                    .as_ref()
+                    .and_then(|_| visual.unwrapped_row_band(row));
                 if let Some((ranges, current, background)) = row_marks
                     && visual.is_mapped()
                 {
@@ -1289,6 +1292,8 @@ impl Studio {
                             origin,
                             0.,
                         ) {
+                            let mark = occurrence_band
+                                .map_or(mark, |band| Rect::from_x_y_ranges(mark.x_range(), band));
                             painter.rect_filled(mark, 0., color(background));
                             if current == Some(first + n) {
                                 painter.rect_stroke(
@@ -1305,7 +1310,7 @@ impl Studio {
                 {
                     let mut shapes = Vec::new();
                     find::mark_row(
-                        painter.clip_rect(),
+                        (painter.clip_rect(), occurrence_band),
                         origin,
                         shaped_row,
                         &active.document,

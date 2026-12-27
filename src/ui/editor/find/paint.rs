@@ -2,9 +2,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Pos2, Rect, Shape, Stroke, StrokeKind,
+    Pos2, Rangef, Rect, Shape, Stroke, StrokeKind,
     epaint::text::{CharIndex, PlacedRow},
-    pos2,
 };
 
 use crate::{theme::EditorPalette, workspace::PreviewText};
@@ -14,7 +13,7 @@ use super::super::color;
 /// Диапазон соответствует ровно тем байтам, которые разложены в row.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui::editor) fn mark_row(
-    bounds: Rect,
+    (bounds, band): (Rect, Option<Rangef>),
     origin: Pos2,
     row: &PlacedRow,
     document: &PreviewText,
@@ -24,8 +23,11 @@ pub(in crate::ui::editor) fn mark_row(
     shapes: &mut Vec<Shape>,
 ) {
     let (ranges, current) = matches;
-    let y = origin.y + row.pos.y;
-    if y >= bounds.bottom() || y + row.height() < bounds.top() {
+    let y = band.unwrap_or_else(|| {
+        let top = origin.y + row.pos.y;
+        Rangef::new(top, top + row.height())
+    });
+    if y.min >= bounds.bottom() || y.max < bounds.top() {
         return;
     }
     let mut byte = line.start;
@@ -46,7 +48,7 @@ pub(in crate::ui::editor) fn mark_row(
         byte = visible.end;
         let right = origin.x + row.pos.x + row.x_offset(CharIndex(column));
         if right > bounds.left() {
-            let rect = Rect::from_min_max(pos2(left, y), pos2(right, y + row.height()));
+            let rect = Rect::from_x_y_ranges(Rangef::new(left, right), y);
             shapes.push(Shape::rect_filled(rect, 0., color(background)));
             if current == Some(first + offset) {
                 shapes.push(Shape::rect_stroke(
@@ -86,7 +88,7 @@ mod tests {
                 ));
                 let mut shapes = Vec::new();
                 mark_row(
-                    Rect::EVERYTHING,
+                    (Rect::EVERYTHING, None),
                     Pos2::ZERO,
                     &galley.rows[0],
                     &document,

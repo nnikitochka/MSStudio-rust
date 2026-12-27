@@ -13,7 +13,6 @@ use msstudio::editor_engine::{Revision, Selection};
 
 use crate::{
     presentation::{Action, EditorBatch, EditorDocument, EditorInput},
-    theme::metrics,
     workspace::TextSource,
 };
 
@@ -254,7 +253,9 @@ impl Stripe {
         let height = self.track.height().min(MARK_HEIGHT);
         let y = y * (self.track.height() / self.content_height.max(1.)).min(1.);
         let y = y.round().clamp(0., self.track.height() - height);
-        let right = self.inner.right() - metrics::SCROLLBAR_EDGE_INSET;
+        // Полоса совпадений заканчивается у края трека редактора,
+        // независимо от собственного отступа плавающего бегунка.
+        let right = self.inner.right();
         let rect = Rect::from_min_max(
             pos2(
                 (right - MARK_WIDTH).max(self.inner.left()),
@@ -280,7 +281,7 @@ pub(super) fn stripe(
     surface: &mut Surface<'_>,
 ) -> Option<Range<usize>> {
     let viewport_clip = ui.clip_rect();
-    if stripe.inner.width() <= metrics::SCROLLBAR_EDGE_INSET || stripe.track.height() <= 0. {
+    if stripe.inner.width() <= 0. || stripe.track.height() <= 0. {
         return None;
     }
     let mut marks = Vec::with_capacity(matches.ranges.len());

@@ -686,6 +686,8 @@ fn selection_occurrences_paint_text_and_short_document_marks_and_jump() {
     h.select(3);
     let background = occurrence_rects(h.draw_frame(AREA, vec![], Modifiers::NONE), 0x373B39);
     assert_eq!(background.len(), 2);
+    assert!(background.iter().all(|rect| rect.height() == 22.));
+    assert_eq!(background[0].bottom(), background[1].top());
     let stripe = occurrence_stripes(&mut h);
     assert_eq!(stripe.len(), 2);
     assert!(
@@ -693,6 +695,7 @@ fn selection_occurrences_paint_text_and_short_document_marks_and_jump() {
             .iter()
             .all(|rect| rect.width() == 14. && rect.height() == 2.)
     );
+    assert!(stripe.iter().all(|rect| rect.right() == AREA.right()));
     assert!((stripe[1].top() - stripe[0].top() - 22.).abs() <= 1.);
     let at = pos2(stripe[1].left() + 2., stripe[1].center().y);
     h.click(at.x, at.y);
@@ -700,6 +703,72 @@ fn selection_occurrences_paint_text_and_short_document_marks_and_jump() {
     let selected = h.doc.editor_buffer.as_ref().unwrap().primary;
     assert_eq!(selected.range(), expected..expected);
     assert!(occurrence_stripes(&mut h).is_empty());
+}
+
+#[test]
+fn selection_occurrences_fill_scaled_rows_without_covering_the_original_selection() {
+    use crate::{theme::ISLAND_DARK, ui::editor::typography::Typography};
+    use msstudio::appearance::AppearanceScale;
+
+    for scale in [AppearanceScale::Percent100, AppearanceScale::Percent125] {
+        let mut h = Harness::new("needle\nneedle\nneedle\n", true);
+        Typography::apply(&h.context, scale);
+        h.select(6);
+        let line_height = Typography::from_context(&h.context).line_height();
+        let marks = occurrence_rects(h.draw_frame(AREA, vec![], Modifiers::NONE), 0x373B39);
+        assert_eq!(marks.len(), 2);
+        assert!(marks.iter().all(|rect| rect.height() == line_height));
+        assert_eq!(marks[0].bottom(), marks[1].top());
+        assert_eq!(marks[0].x_range(), marks[1].x_range());
+    }
+
+    // Перекрывающиеся буквальные попадания по краям исходного выделения
+    // — реальная ситуация, в которой важен порядок отрисовки слоёв.
+    let mut h = Harness::new("aaaaa", true);
+    h.context.memory_mut(|mem| mem.request_focus(h.widget()));
+    test_fixture::select(
+        &mut h.workspace,
+        &mut h.doc,
+        Selection { anchor: 1, head: 3 },
+    );
+    let output = h.draw_frame(AREA, vec![], Modifiers::NONE);
+    let color = crate::ui::widgets::color;
+    let marks: Vec<_> = output
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, shape)| match &shape.shape {
+            Shape::Rect(rect) if rect.fill == color(ISLAND_DARK.editor.selection_occurrence) => {
+                Some((i, rect.rect))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks.len(), 2);
+    let (selection_layer, selection_rect) = output
+        .shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, shape)| match &shape.shape {
+            Shape::Mesh(mesh)
+                if mesh.vertices.iter().any(|vertex| {
+                    vertex.color == color(ISLAND_DARK.editor.selection)
+                        || vertex.color == color(ISLAND_DARK.editor.inactive_selection)
+                }) =>
+            {
+                Some((i, mesh.calc_bounds()))
+            }
+            _ => None,
+        })
+        .expect("видимое исходное выделение");
+    for (layer, mark) in marks {
+        assert!(selection_rect.intersects(mark));
+        assert!(
+            layer < selection_layer,
+            "исходное выделение поверх совпадений"
+        );
+    }
+    output.drop_without_applying_deltas();
 }
 
 #[test]
