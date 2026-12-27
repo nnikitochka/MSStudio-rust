@@ -158,7 +158,7 @@ fn parse_listener(row: &str, port: u16, v6: bool) -> Option<Listener> {
     }
     let addr = if v6 && hex_ip.len() == 32 {
         let mut bytes = [0; 16];
-        for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
+        for (i, dst) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             dst.copy_from_slice(&decode_word(hex_ip.get(i * 8..i * 8 + 8)?)?);
         }
         IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
