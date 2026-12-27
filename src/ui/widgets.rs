@@ -342,7 +342,7 @@ fn action_pressed(response: &Response) -> bool {
 }
 
 fn darkened(rgb: u32) -> u32 {
-    let scale = |shift| (((rgb >> shift) & 0xff_u32) * 215 / 255) << shift;
+    let scale = |shift: u32| (((rgb >> shift) & 0xff) * 215_u32 / 255) << shift;
     scale(16) | scale(8) | scale(0)
 }
 
