@@ -767,9 +767,13 @@ impl<'a> Surface<'a> {
         let timer_reveal = expected_reveal == Some((model.revision, model.primary, viewport_rect))
             && focused
             && state.gesture.dragging();
+        let can_compose = super::color_preview::can_compose(ui.ctx(), active);
+        if !can_compose {
+            state.cancel_composition();
+        }
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
-        if focused && active.editable && !overflow {
+        if focused && active.editable && !overflow && can_compose {
             ui.input(|input| {
                 // Только чистый пакет preedit можно показать сразу. При
                 // Commit/click оставляем прежнюю проекцию до применения
@@ -801,7 +805,7 @@ impl<'a> Surface<'a> {
             || preview != state.preedit
             || previous_projection != Some((model.revision, model.primary));
         let preview_rendered = (!preview.is_empty()).then(|| preview.clone());
-        let projection = (focused && active.editable && !overflow)
+        let projection = (focused && active.editable && !overflow && can_compose)
             .then(|| {
                 composition_projection::Projection::new(&active.document, model.primary, preview)
             })

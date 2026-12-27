@@ -782,6 +782,7 @@ impl Studio {
             scroll = scroll.scroll_bar_rect(track);
         }
         let mut requested_offset = None;
+        let mut reveal_handled = false;
         let page_delta = enabled
             .then(|| {
                 surface::vertical::take_page(
@@ -892,7 +893,7 @@ impl Studio {
                 viewport.reveal_offset(caret_row, x, count, scroll_anchor)
             };
             requested_offset = Some(offset);
-            actions.push(Action::CaretRevealHandled(active.id));
+            reveal_handled = true;
         } else if (active.restore_scroll
             || editor_surface
                 .as_ref()
@@ -1521,6 +1522,9 @@ impl Studio {
             surface::release_inactive_in_context(ui.ctx());
             overlay_hit::Layer::Sticky.remember(ui.ctx(), owner, None);
             return None;
+        }
+        if reveal_handled {
+            actions.push(Action::CaretRevealHandled(active.id));
         }
         let composing = editor_surface
             .as_ref()

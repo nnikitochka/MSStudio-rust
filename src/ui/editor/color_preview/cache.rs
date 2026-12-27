@@ -218,6 +218,13 @@ impl Cache {
             .is_some_and(|active| active.first_ready_frame.is_none_or(|ready| ready == frame))
     }
 
+    pub(super) fn painted_before(&self, generation: u64, owner: Id, frame: u64) -> bool {
+        generation == self.generation
+            && self.active.as_ref().is_some_and(|active| {
+                active.owner == owner && active.first_ready_frame.is_some_and(|ready| ready < frame)
+            })
+    }
+
     pub(super) fn initial_ready(&mut self, frame: u64) {
         if let Some(active) = &mut self.active {
             active.first_ready_frame = Some(frame);

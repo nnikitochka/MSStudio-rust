@@ -109,6 +109,23 @@ fn supported(active: &EditorDocument) -> bool {
             .is_some_and(|format| !matches!(format, SyntaxFormat::Script(_)))
 }
 
+// IME может рисовать только поверх уже видимого документа; не даём
+// старой композиции или чистому Preedit обойти первый ограничитель.
+pub(super) fn can_compose(ctx: &Context, active: &EditorDocument) -> bool {
+    let c = config(ctx);
+    if !c.enabled || !supported(active) {
+        return true;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
+        .is_some_and(|cache| {
+            cache
+                .lock()
+                .unwrap()
+                .painted_before(c.generation, owner(active), frame)
+        })
+}
+
 // Один активный владелец, недавние строки не держат снимки документов.
 pub(super) fn begin(ctx: &Context, active: &EditorDocument, focused: bool) {
     let c = config(ctx);

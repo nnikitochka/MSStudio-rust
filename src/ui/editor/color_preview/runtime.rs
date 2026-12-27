@@ -65,7 +65,6 @@ fn poll<T>(rx: &Receiver<T>) -> Option<Option<T>> {
 
 struct ResourceJob {
     version: String,
-    download: bool,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<Option<FontBundle>, FontError>>,
 }
@@ -109,6 +108,7 @@ pub(in crate::ui) struct Runtime {
     status: Status,
     bundle: Option<Arc<FontBundle>>,
     resource: Option<ResourceJob>,
+    download_resource: Option<ResourceJob>,
     queued_download: Option<String>,
     picker: Option<PickerJob>,
     custom: Option<CustomJob>,
@@ -223,23 +223,38 @@ impl Runtime {
         }) else {
             return false;
         };
-        self.resource = Some(ResourceJob {
+        let slot = if download {
+            &mut self.download_resource
+        } else {
+            &mut self.resource
+        };
+        *slot = Some(ResourceJob {
             version,
-            download,
             cancel,
             rx,
         });
         true
     }
+
+    fn awaiting_local_bundle(&self, needed: bool) -> bool {
+        needed
+            && self.bundle.is_none()
+            && self.target_version.as_ref().is_some_and(|target| {
+                !self.checked
+                    || self
+                        .resource
+                        .as_ref()
+                        .is_some_and(|job| &job.version == target)
+            })
+    }
+
     pub(in crate::ui) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
         if self.progress.take_cancel() {
             if self.queued_download.take().is_some() {
                 self.progress.finish(Err(FontError::Cancelled));
                 self.checked = false;
                 self.status = Status::Missing;
-            } else if let Some(job) = &self.resource
-                && job.download
-            {
+            } else if let Some(job) = &self.download_resource {
                 job.cancel.store(true, Ordering::Release);
             }
         }
@@ -282,21 +297,32 @@ impl Runtime {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontInvalid);
             }
         }
-        if let Some(result) = self.resource.as_ref().and_then(|job| poll(&job.rx)) {
-            let job = self.resource.take().unwrap();
+        for download in [false, true] {
+            let slot = if download {
+                &mut self.download_resource
+            } else {
+                &mut self.resource
+            };
+            let Some(result) = slot.as_ref().and_then(|job| poll(&job.rx)) else {
+                continue;
+            };
+            let job = slot.take().unwrap();
             let outcome = result.unwrap_or(Err(FontError::Storage));
-            if job.download {
+            if download {
                 self.progress
                     .finish(outcome.as_ref().map_err(|error| *error).and_then(|bundle| {
                         bundle.as_ref().map(|b| b.partial).ok_or(FontError::Storage)
                     }));
             }
-            if (job.download || self.target_version.as_ref() == Some(&job.version))
+            let same_version = self.target_version.as_ref() == Some(&job.version);
+            if (download || same_version)
                 && outcome.as_ref().is_err_and(|e| *e != FontError::Cancelled)
             {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
             }
-            if self.target_version.as_ref() == Some(&job.version) {
+            // Скачивание могло уже доставить этот архив; поздняя проверка
+            // не должна затирать опубликованный результат или сбрасывать строки.
+            if same_version && (download || self.bundle.is_none()) {
                 self.checked = true;
                 match outcome {
                     Ok(Some(bundle)) => {
@@ -307,41 +333,42 @@ impl Runtime {
                         };
                         if needs_bundle {
                             self.bundle = Some(Arc::new(bundle));
+                            self.new_generation(ctx);
                         } else {
                             self.checked = false;
-                        }
-                        if self.queued_download.as_ref() == Some(&job.version) {
-                            self.queued_download = None;
                         }
                     }
                     Ok(None) => self.status = Status::Missing,
                     Err(FontError::Cancelled) => self.status = Status::Missing,
                     Err(_) => self.status = Status::Failed,
                 }
-                self.new_generation(ctx);
             }
         }
-        if self.resource.is_none() {
-            if let Some(version) = self.queued_download.take() {
-                if !self.start_resource(ctx, version, true) {
-                    self.progress.finish(Err(FontError::Storage));
-                    self.status = Status::Failed;
-                    state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
-                }
-            } else if needs_bundle
-                && !self.checked
-                && let Some(version) = self.target_version.clone()
-            {
-                self.checked = true;
-                if !self.start_resource(ctx, version, false) {
-                    self.status = Status::Failed;
-                }
+        // Явная сетевая операция не задерживает открытие версии, уже
+        // сохранённой на диске. Проверка читает атомарно опубликованный архив.
+        if self.download_resource.is_none()
+            && let Some(version) = self.queued_download.take()
+            && !self.start_resource(ctx, version, true)
+        {
+            self.progress.finish(Err(FontError::Storage));
+            self.status = Status::Failed;
+            state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
+        }
+        if self.resource.is_none()
+            && needs_bundle
+            && !self.checked
+            && let Some(version) = self.target_version.clone()
+        {
+            self.checked = true;
+            if !self.start_resource(ctx, version, false) {
+                self.status = Status::Failed;
             }
         }
         if self
             .resource
-            .as_ref()
-            .is_some_and(|job| self.target_version.as_ref() == Some(&job.version))
+            .iter()
+            .chain(self.download_resource.iter())
+            .any(|job| self.target_version.as_ref() == Some(&job.version))
         {
             self.status = Status::Loading;
         }
@@ -462,12 +489,7 @@ impl Runtime {
             }
         }
         let resources_pending = match &prefs.font {
-            ColorPreviewFont::Minecraft => {
-                self.bundle.is_none()
-                    && self.resource.as_ref().is_some_and(|job| {
-                        !job.download && self.target_version.as_ref() == Some(&job.version)
-                    })
-            }
+            ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
             ColorPreviewFont::Custom(path) => {
                 self.custom_checked.as_ref() != Some(path) && self.custom.is_some()
             }
@@ -629,6 +651,29 @@ fn prepare_row(
 mod tests {
     use super::*;
     use std::path::Path;
+    #[test]
+    fn new_tab_waits_for_its_local_font_even_while_another_version_is_read() {
+        let (_tx, rx) = mpsc::channel();
+        let mut runtime = Runtime {
+            target_version: Some("26.2".into()),
+            resource: Some(ResourceJob {
+                version: "26.1".into(),
+                cancel: Arc::default(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        assert!(runtime.awaiting_local_bundle(true));
+        assert!(!runtime.awaiting_local_bundle(false));
+        runtime.resource.as_mut().unwrap().version = "26.2".into();
+        runtime.checked = true;
+        assert!(runtime.awaiting_local_bundle(true));
+        runtime.download_resource = runtime.resource.take();
+        // Проверка уже завершилась отсутствием архива. Ручная сеть не
+        // удерживает текст, пока могла бы работать штатная раскладка.
+        assert!(!runtime.awaiting_local_bundle(true));
+    }
+
     #[test]
     fn inline_values_use_verified_literals_and_preserve_quotes_and_neighbors() {
         let source = r#"{"&aKey":"plain","msg":"&aHello &cПривет","next":"<red>World</red>"}"#;
@@ -1040,7 +1085,7 @@ mod tests {
             test_support::HeadlessContextExt,
         };
         use crate::{presentation::EditorDocument, workspace::FileId};
-        use eframe::egui::{Event, RawInput, Rect, Shape, pos2, vec2};
+        use eframe::egui::{Event, ImeEvent, RawInput, Rect, Shape, pos2, vec2};
         use std::collections::BTreeSet;
 
         fn text(shape: &Shape) -> String {
@@ -1071,12 +1116,11 @@ mod tests {
             },
         );
 
-        let frame = |active: &EditorDocument, ready: Option<(&Batch, bool)>, typing: bool| {
-            let events = if typing {
-                vec![Event::Text("невидимый ввод".into())]
-            } else {
-                Vec::new()
-            };
+        let frame = |active: &EditorDocument,
+                     ready: Option<(&Batch, bool)>,
+                     event: Option<Event>| {
+            let typing = event.is_some();
+            let events = event.into_iter().collect();
             let output = ctx.run_headless_ui(
                 RawInput {
                     screen_rect: Some(rect),
@@ -1128,41 +1172,48 @@ mod tests {
             (shown, take_request(&ctx))
         };
 
+        let typing = || Some(Event::Text("невидимый ввод".into()));
+        // Preedit не рисует скрытый документ даже при чистом пакете IME.
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "ねこ".into(),
+            active_range_chars: None,
+        });
+        assert_eq!(frame(&a, None, Some(preedit)).0, "");
         // Ожидающий локальный ресурс не вызывает временную IDE-раскладку.
-        assert_eq!(frame(&a, None, true).0, "");
-        assert!(frame(&a, None, true).1.is_none());
+        assert_eq!(frame(&a, None, typing()).0, "");
+        assert!(frame(&a, None, typing()).1.is_none());
         set_config(&ctx, base);
-        let (cold_a, work_a) = frame(&a, None, true);
+        let (cold_a, work_a) = frame(&a, None, typing());
         assert_eq!(cold_a, "");
         let work_a = work_a.unwrap();
         assert_eq!(work_a.rows, BTreeSet::from([0, 1]));
-        assert_eq!(frame(&a, None, true).0, "");
-        let (partial, pending) = frame(&a, Some((&work_a, true)), true);
+        assert_eq!(frame(&a, None, typing()).0, "");
+        let (partial, pending) = frame(&a, Some((&work_a, true)), typing());
         assert_eq!(partial, "");
         assert_eq!(pending.unwrap().rows, work_a.rows);
-        let (warm_a, pending) = frame(&a, Some((&work_a, false)), false);
+        let (warm_a, pending) = frame(&a, Some((&work_a, false)), None);
         assert!(warm_a.contains("Alpha") && !warm_a.contains("&aAlpha"));
         assert!(pending.is_none());
 
-        let (cold_b, work_b) = frame(&b, None, false);
+        let (cold_b, work_b) = frame(&b, None, None);
         assert_eq!(cold_b, "");
         assert!(!accepts_batch(&ctx, &work_a));
-        let (warm_b, pending) = frame(&b, Some((&work_b.unwrap(), false)), false);
+        let (warm_b, pending) = frame(&b, Some((&work_b.unwrap(), false)), None);
         assert!(warm_b.contains("Beta") && !warm_b.contains("&bBeta"));
         assert!(pending.is_none());
 
         // Именно первый кадр после смены файла, а не новый результат worker.
         for (doc, expected) in [(&a, "Alpha"), (&b, "Beta"), (&a, "Alpha")] {
-            let (shown, pending) = frame(doc, None, false);
+            let (shown, pending) = frame(doc, None, None);
             assert!(shown.contains(expected));
             assert!(!shown.contains("&aAlpha") && !shown.contains("&bBeta"));
             assert!(pending.is_none());
         }
-        assert!(frame(&plain, None, false).0.contains("plain"));
-        assert!(frame(&a, None, false).0.contains("Alpha"));
-        assert!(frame(&b, None, false).0.contains("Beta"));
+        assert!(frame(&plain, None, None).0.contains("plain"));
+        assert!(frame(&a, None, None).0.contains("Alpha"));
+        assert!(frame(&b, None, None).0.contains("Beta"));
         ctx.data_mut(|data| surface::release_widget(data, super::super::owner(&a)));
-        let (shown, pending) = frame(&a, None, false);
+        let (shown, pending) = frame(&a, None, None);
         assert_eq!(shown, "");
         assert!(pending.is_some());
     }
