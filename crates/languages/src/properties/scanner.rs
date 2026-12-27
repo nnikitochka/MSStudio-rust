@@ -119,11 +119,20 @@ impl Requested<'_> {
             self.values[index] = None;
             return;
         }
-        self.values[index] = entry.value_start.map(|start| start..end).filter(|range| {
-            self.source
-                .get(range.clone())
-                .is_some_and(|text| !text.is_empty() && !text.contains(['\\', '\r', '\n']))
-        });
+        if entry.continued {
+            return;
+        }
+        // Пустая замена безопасна только после явного разделителя.
+        // У строки из одного ключа простая вставка меняла бы сам ключ.
+        self.values[index] = entry
+            .value_start
+            .or_else(|| entry.explicit_separator.then_some(end))
+            .map(|start| start..end)
+            .filter(|range| {
+                self.source
+                    .get(range.clone())
+                    .is_some_and(|text| !text.contains(['\\', '\r', '\n']))
+            });
     }
 }
 
@@ -170,6 +179,8 @@ struct Entry {
     start: usize,
     key_end: Option<usize>,
     value_start: Option<usize>,
+    explicit_separator: bool,
+    continued: bool,
 }
 
 impl Scanner<'_> {
@@ -219,6 +230,8 @@ impl Scanner<'_> {
                 start: content_start,
                 key_end: None,
                 value_start: None,
+                explicit_separator: false,
+                continued: false,
             });
         }
         let continued = source.as_bytes()[content_start..line.end]
@@ -228,6 +241,9 @@ impl Scanner<'_> {
             .count()
             % 2
             == 1;
+        if continued && let Some(entry) = &mut self.entry {
+            entry.continued = true;
+        }
         let content_end = line.end - usize::from(continued);
 
         // IDEA включает отступ продолженного значения в его цвет. Для Java
@@ -267,6 +283,7 @@ impl Scanner<'_> {
             Field::Start | Field::Key if !self.key_slash && (separator || field_space) => {
                 if let Some(entry) = &mut self.entry {
                     entry.key_end = Some(range.start);
+                    entry.explicit_separator = separator;
                 }
                 self.finish_escape()?;
                 self.field = if separator {
@@ -279,6 +296,9 @@ impl Scanner<'_> {
             }
             Field::BeforeSeparator | Field::AfterSeparator if field_space => Ok(()),
             Field::BeforeSeparator if separator => {
+                if let Some(entry) = &mut self.entry {
+                    entry.explicit_separator = true;
+                }
                 self.field = Field::AfterSeparator;
                 self.span(range, Separator)
             }

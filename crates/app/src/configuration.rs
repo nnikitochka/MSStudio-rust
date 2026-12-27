@@ -4,7 +4,8 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 use crate::localization::Key;
 
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub const MAX_CONFIGURATION_SECRET_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConfigurationFile {
@@ -52,10 +53,43 @@ impl ConfigurationFile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ConfigurationGroup {
+    General,
+    Worlds,
+    Players,
+    Other,
+    Security,
+}
+
+impl ConfigurationGroup {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Worlds,
+        Self::Players,
+        Self::Other,
+        Self::Security,
+    ];
+
+    pub fn label(self) -> Key {
+        match self {
+            Self::General => Key::ConfigurationGroupGeneral,
+            Self::Worlds => Key::ConfigurationGroupWorlds,
+            Self::Players => Key::ConfigurationGroupPlayers,
+            Self::Other => Key::ConfigurationGroupOther,
+            Self::Security => Key::ConfigurationGroupSecurity,
+        }
+    }
+}
+
+use ConfigurationGroup::{General, Other, Players, Security, Worlds};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConfigurationValue {
     Bool(bool),
     Integer(i32),
     Choice(u8),
+    /// Проекция подтверждает наличие ключа, но не хранит секрет или его длину.
+    SecretPresent,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +103,7 @@ pub enum ConfigurationValueKind {
     Bool,
     Integer { min: i32, max: i32 },
     Choice(&'static [ConfigurationChoice]),
+    Secret,
 }
 
 impl ConfigurationValueKind {
@@ -91,6 +126,7 @@ impl ConfigurationValueKind {
                 .position(|choice| choice.value == raw)
                 .and_then(|index| u8::try_from(index).ok())
                 .map(ConfigurationValue::Choice),
+            Self::Secret => None,
         }
     }
 
@@ -111,17 +147,24 @@ impl ConfigurationValueKind {
 }
 
 pub struct ConfigurationFieldSpec {
+    pub group: ConfigurationGroup,
     pub path: &'static [&'static str],
     pub label: Key,
     pub kind: ConfigurationValueKind,
 }
 
 const fn field(
+    group: ConfigurationGroup,
     path: &'static [&'static str],
     label: Key,
     kind: ConfigurationValueKind,
 ) -> ConfigurationFieldSpec {
-    ConfigurationFieldSpec { path, label, kind }
+    ConfigurationFieldSpec {
+        group,
+        path,
+        label,
+        kind,
+    }
 }
 
 const fn integer(min: i32, max: i32) -> ConfigurationValueKind {
@@ -170,63 +213,133 @@ const DIFFICULTIES: &[ConfigurationChoice] = &[
 ];
 
 const SERVER_PROPERTIES: &[ConfigurationFieldSpec] = &[
-    field(&["max-players"], Key::ConfigurationMaxPlayers, NONNEGATIVE),
-    field(&["server-port"], Key::ConfigurationPort, integer(1, 65535)),
     field(
+        Players,
+        &["max-players"],
+        Key::ConfigurationMaxPlayers,
+        NONNEGATIVE,
+    ),
+    field(
+        General,
+        &["server-port"],
+        Key::ConfigurationPort,
+        integer(1, 65535),
+    ),
+    field(
+        General,
         &["gamemode"],
         Key::ConfigurationGamemode,
         ConfigurationValueKind::Choice(GAMEMODES),
     ),
     field(
+        General,
         &["difficulty"],
         Key::ConfigurationDifficulty,
         ConfigurationValueKind::Choice(DIFFICULTIES),
     ),
     field(
+        Worlds,
         &["view-distance"],
         Key::ConfigurationViewDistance,
         integer(2, 32),
     ),
     field(
+        Worlds,
         &["simulation-distance"],
         Key::ConfigurationSimulationDistance,
         integer(2, 32),
     ),
-    field(&["pvp"], Key::ConfigurationPvp, BOOLEAN),
-    field(&["hardcore"], Key::ConfigurationHardcore, BOOLEAN),
-    field(&["white-list"], Key::ConfigurationWhitelist, BOOLEAN),
+    field(Players, &["pvp"], Key::ConfigurationPvp, BOOLEAN),
+    field(General, &["hardcore"], Key::ConfigurationHardcore, BOOLEAN),
     field(
+        Security,
+        &["white-list"],
+        Key::ConfigurationWhitelist,
+        BOOLEAN,
+    ),
+    field(
+        Security,
         &["enforce-whitelist"],
         Key::ConfigurationEnforceWhitelist,
         BOOLEAN,
     ),
-    field(&["online-mode"], Key::ConfigurationOnlineMode, BOOLEAN),
-    field(&["allow-flight"], Key::ConfigurationAllowFlight, BOOLEAN),
-    field(&["allow-nether"], Key::ConfigurationAllowNether, BOOLEAN),
     field(
+        Security,
+        &["online-mode"],
+        Key::ConfigurationOnlineMode,
+        BOOLEAN,
+    ),
+    field(
+        Players,
+        &["allow-flight"],
+        Key::ConfigurationAllowFlight,
+        BOOLEAN,
+    ),
+    field(
+        Worlds,
+        &["allow-nether"],
+        Key::ConfigurationAllowNether,
+        BOOLEAN,
+    ),
+    field(
+        Worlds,
         &["spawn-protection"],
         Key::ConfigurationSpawnProtection,
         NONNEGATIVE,
+    ),
+    field(
+        Security,
+        &["enforce-secure-profile"],
+        Key::ConfigurationSecureProfile,
+        BOOLEAN,
+    ),
+    field(
+        Security,
+        &["enable-rcon"],
+        Key::ConfigurationRconEnabled,
+        BOOLEAN,
+    ),
+    field(
+        Security,
+        &["rcon.port"],
+        Key::ConfigurationRconPort,
+        integer(1, 65535),
+    ),
+    field(
+        Security,
+        &["rcon.password"],
+        Key::ConfigurationRconPassword,
+        ConfigurationValueKind::Secret,
+    ),
+    field(
+        Security,
+        &["broadcast-rcon-to-ops"],
+        Key::ConfigurationRconBroadcast,
+        BOOLEAN,
     ),
 ];
 
 const BUKKIT: &[ConfigurationFieldSpec] = &[
     field(
+        Worlds,
         &["settings", "allow-end"],
         Key::ConfigurationAllowEnd,
         BOOLEAN,
     ),
     field(
+        Other,
         &["settings", "warn-on-overload"],
         Key::ConfigurationWarnOverload,
         BOOLEAN,
     ),
     field(
+        Worlds,
         &["spawn-limits", "monsters"],
         Key::ConfigurationMonsterLimit,
         SIGNED,
     ),
     field(
+        Worlds,
         &["spawn-limits", "animals"],
         Key::ConfigurationAnimalLimit,
         SIGNED,
@@ -235,16 +348,19 @@ const BUKKIT: &[ConfigurationFieldSpec] = &[
 
 const SPIGOT: &[ConfigurationFieldSpec] = &[
     field(
+        Other,
         &["settings", "restart-on-crash"],
         Key::ConfigurationRestartCrash,
         BOOLEAN,
     ),
     field(
+        Players,
         &["settings", "sample-count"],
         Key::ConfigurationSampleCount,
         NONNEGATIVE,
     ),
     field(
+        Security,
         &["settings", "bungeecord"],
         Key::ConfigurationBungeecord,
         BOOLEAN,
@@ -253,24 +369,46 @@ const SPIGOT: &[ConfigurationFieldSpec] = &[
 
 const PAPER_GLOBAL: &[ConfigurationFieldSpec] = &[
     field(
+        Players,
         &["misc", "max-joins-per-tick"],
         Key::ConfigurationMaxJoins,
         SIGNED,
     ),
     field(
+        Worlds,
         &["chunk-loading-advanced", "auto-config-send-distance"],
         Key::ConfigurationAutoSendDistance,
         BOOLEAN,
+    ),
+    field(
+        Security,
+        &["proxies", "velocity", "enabled"],
+        Key::ConfigurationVelocityEnabled,
+        BOOLEAN,
+    ),
+    field(
+        Security,
+        &["proxies", "velocity", "online-mode"],
+        Key::ConfigurationVelocityOnlineMode,
+        BOOLEAN,
+    ),
+    field(
+        Security,
+        &["proxies", "velocity", "secret"],
+        Key::ConfigurationVelocitySecret,
+        ConfigurationValueKind::Secret,
     ),
 ];
 
 const PAPER_WORLD_DEFAULTS: &[ConfigurationFieldSpec] = &[
     field(
+        Worlds,
         &["chunks", "max-auto-save-chunks-per-tick"],
         Key::ConfigurationMaxAutosaveChunks,
         SIGNED,
     ),
     field(
+        Worlds,
         &["collisions", "max-entity-collisions"],
         Key::ConfigurationMaxCollisions,
         SIGNED,
@@ -299,14 +437,20 @@ impl ConfigurationSnapshot {
             return None;
         }
         let specs = file.fields();
-        let ranges = match file {
+        let ranges: Vec<_> = match file {
             ConfigurationFile::ServerProperties => {
                 let keys: Vec<_> = specs.iter().map(|spec| spec.path[0]).collect();
                 crate::domain::properties::scalar_value_ranges(text, &keys)?
+                    .into_iter()
+                    .map(|range| range.map(|range| (range, true)))
+                    .collect()
             }
             _ => {
                 let paths: Vec<_> = specs.iter().map(|spec| spec.path).collect();
-                crate::domain::yaml::scalar_value_ranges(text, &paths)?
+                crate::domain::yaml::scalar_values(text, &paths)?
+                    .into_iter()
+                    .map(|value| value.map(|value| (value.range, value.is_string)))
+                    .collect()
             }
         };
         let fields = specs
@@ -314,8 +458,17 @@ impl ConfigurationSnapshot {
             .zip(ranges)
             .enumerate()
             .filter_map(|(index, (spec, range))| {
-                let range = range?;
-                let value = spec.kind.parse(text.get(range.clone())?)?;
+                let (range, is_string) = range?;
+                let raw = text.get(range.clone())?;
+                let value = if matches!(spec.kind, ConfigurationValueKind::Secret) {
+                    if !is_string {
+                        return None;
+                    }
+                    SecretLiteral::parse(file, raw)?;
+                    ConfigurationValue::SecretPresent
+                } else {
+                    spec.kind.parse(raw)?
+                };
                 Some(ConfigurationField {
                     index: u8::try_from(index).ok()?,
                     range,
@@ -329,6 +482,44 @@ impl ConfigurationSnapshot {
             confirmed: true,
             fields,
         })
+    }
+
+    /// Используется только для явного раскрытия пользователем. В доказательстве
+    /// и обычной модели формы остаётся только непрозрачный маркер.
+    pub(crate) fn secret(&self, text: &str, index: u8) -> Option<String> {
+        let (_, literal) = self.secret_literal(text, index)?;
+        Some(literal.into_value())
+    }
+
+    /// Готовит одну лексему для штатной ReplaceRange. Ни сериализации
+    /// документа, ни доступа к файлу здесь нет.
+    pub(crate) fn encode_secret(&self, text: &str, index: u8, value: &str) -> Option<String> {
+        if value.len() > MAX_CONFIGURATION_SECRET_BYTES {
+            return None;
+        }
+        let (raw, literal) = self.secret_literal(text, index)?;
+        if literal.equals(value) {
+            return Some(raw.to_owned());
+        }
+        let encoded = SecretLiteral::encode(self.file, value)?;
+        (text.len() - raw.len() + encoded.len() <= MAX_CONFIG_BYTES).then_some(encoded)
+    }
+
+    fn secret_literal<'a>(&self, text: &'a str, index: u8) -> Option<(&'a str, SecretLiteral<'a>)> {
+        if !self.confirmed
+            || !matches!(
+                self.file.fields().get(usize::from(index))?.kind,
+                ConfigurationValueKind::Secret
+            )
+        {
+            return None;
+        }
+        let field = self.fields.iter().find(|field| field.index == index)?;
+        if field.value != ConfigurationValue::SecretPresent {
+            return None;
+        }
+        let raw = text.get(field.range.clone())?;
+        Some((raw, SecretLiteral::parse(self.file, raw)?))
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -398,6 +589,134 @@ impl ConfigurationSnapshot {
             confirmed: true,
             fields: fields.into(),
         }
+    }
+}
+
+/// Однострочный, ограниченный поднабор строк. Не реализуем второй
+/// универсальный YAML/Properties декодер только ради полей панели.
+/// Borrow даёт подтвердить скаляр без копирования открытого секрета.
+struct SecretLiteral<'a> {
+    content: &'a str,
+    doubled_quote: bool,
+}
+
+impl<'a> SecretLiteral<'a> {
+    fn parse(file: ConfigurationFile, raw: &'a str) -> Option<Self> {
+        if raw.len() > MAX_CONFIGURATION_SECRET_BYTES * 2 + 2 {
+            return None;
+        }
+        let mut doubled_quote = false;
+        let (content, length) = if file == ConfigurationFile::ServerProperties {
+            if !Self::properties_value(raw) {
+                return None;
+            }
+            (raw, raw.len())
+        } else if let Some(content) = raw
+            .strip_prefix('\'')
+            .and_then(|text| text.strip_suffix('\''))
+        {
+            let mut length = content.len();
+            let mut remaining = content;
+            while let Some(index) = remaining.find('\'') {
+                remaining = remaining[index + 1..].strip_prefix('\'')?;
+                length -= 1;
+                doubled_quote = true;
+            }
+            if !Self::yaml_value(content) {
+                return None;
+            }
+            (content, length)
+        } else if let Some(content) = raw
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+        {
+            if content.contains(['\\', '"']) || !Self::yaml_value(content) {
+                return None;
+            }
+            (content, content.len())
+        } else {
+            // Некоторые YAML 1.1 загрузчики считают эти legacy-лексемы
+            // bool/null даже при распознавании plain string в CST.
+            if raw.is_empty()
+                || !Self::yaml_value(raw)
+                || [
+                    "y", "n", "yes", "no", "on", "off", "true", "false", "null", "~",
+                ]
+                .iter()
+                .any(|token| raw.eq_ignore_ascii_case(token))
+            {
+                return None;
+            }
+            (raw, raw.len())
+        };
+        (length <= MAX_CONFIGURATION_SECRET_BYTES).then_some(Self {
+            content,
+            doubled_quote,
+        })
+    }
+
+    fn properties_value(value: &str) -> bool {
+        // Ведущий пробел потребовал бы escape, а без точной информации
+        // о Java Properties loader не гадаем о кодировке не-ASCII байтов.
+        !value.starts_with(' ')
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b' '..=b'~') && byte != b'\\')
+    }
+
+    fn yaml_value(value: &str) -> bool {
+        value.chars().all(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                )
+        })
+    }
+
+    fn into_value(self) -> String {
+        if self.doubled_quote {
+            self.content.replace("''", "'")
+        } else {
+            self.content.to_owned()
+        }
+    }
+
+    fn equals(&self, value: &str) -> bool {
+        if !self.doubled_quote {
+            return self.content == value;
+        }
+        let mut raw = self.content.bytes();
+        for byte in value.bytes() {
+            if raw.next() != Some(byte) || byte == b'\'' && raw.next() != Some(b'\'') {
+                return false;
+            }
+        }
+        raw.next().is_none()
+    }
+
+    fn encode(file: ConfigurationFile, value: &str) -> Option<String> {
+        if value.len() > MAX_CONFIGURATION_SECRET_BYTES {
+            return None;
+        }
+        if file == ConfigurationFile::ServerProperties {
+            return Self::properties_value(value).then(|| value.to_owned());
+        }
+        if !Self::yaml_value(value) {
+            return None;
+        }
+        // Каноническая YAML-строка сохраняет семантику `true`, `:` и `#`,
+        // а doubled apostrophe является однозначным escape одной строки.
+        let mut encoded = String::with_capacity(value.len() + 2);
+        encoded.push('\'');
+        for ch in value.chars() {
+            if ch == '\'' {
+                encoded.push('\'');
+            }
+            encoded.push(ch);
+        }
+        encoded.push('\'');
+        Some(encoded)
     }
 }
 
@@ -510,6 +829,159 @@ mod tests {
                     .is_none_or(|snapshot| snapshot.fields.is_empty()),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn security_catalog_uses_exact_existing_paths_and_opaque_values() {
+        let cases = [
+            (
+                ConfigurationFile::ServerProperties,
+                "enable-rcon=false\nrcon.port=25575\nrcon.password=\nbroadcast-rcon-to-ops=true\nonline-mode=true\nenforce-secure-profile=true\n",
+                &[
+                    ("enable-rcon", Bool(false)),
+                    ("rcon.port", Integer(25575)),
+                    ("rcon.password", ConfigurationValue::SecretPresent),
+                    ("broadcast-rcon-to-ops", Bool(true)),
+                    ("online-mode", Bool(true)),
+                    ("enforce-secure-profile", Bool(true)),
+                ][..],
+            ),
+            (
+                ConfigurationFile::Spigot,
+                "settings:\n  bungeecord: true\n",
+                &[("settings.bungeecord", Bool(true))][..],
+            ),
+            (
+                ConfigurationFile::PaperGlobal,
+                "proxies:\n  velocity:\n    enabled: false\n    online-mode: true\n    secret: 'example-only' # unchanged\n",
+                &[
+                    ("proxies.velocity.enabled", Bool(false)),
+                    ("proxies.velocity.online-mode", Bool(true)),
+                    ("proxies.velocity.secret", ConfigurationValue::SecretPresent),
+                ][..],
+            ),
+        ];
+        for (file, text, expected) in cases {
+            let snapshot = ConfigurationSnapshot::analyze(Path::new(file.path()), text).unwrap();
+            let actual: Vec<_> = snapshot
+                .fields
+                .iter()
+                .map(|field| {
+                    let spec = &file.fields()[usize::from(field.index)];
+                    assert_eq!(spec.group, ConfigurationGroup::Security);
+                    (spec.path.join("."), field.value)
+                })
+                .collect();
+            for (key, value) in expected {
+                assert!(
+                    actual
+                        .iter()
+                        .any(|(actual, v)| actual.as_str() == *key && v == value)
+                );
+            }
+            assert_eq!(actual.len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn security_secret_round_trips_one_proven_token_without_touching_neighbors() {
+        let cases = [
+            (
+                ConfigurationFile::ServerProperties,
+                "# ordinary comment\r\nrcon.password :  \r\nmax-players=20\r\n",
+                "",
+                "example:#! =value  ",
+                "# ordinary comment\r\nrcon.password :  example:#! =value  \r\nmax-players=20\r\n",
+            ),
+            (
+                ConfigurationFile::PaperGlobal,
+                "proxies:\r\n  velocity:\r\n    secret: 'a''b' # keep\r\n    enabled: false\r\n",
+                "a'b",
+                "true: # тест's",
+                "proxies:\r\n  velocity:\r\n    secret: 'true: # тест''s' # keep\r\n    enabled: false\r\n",
+            ),
+            (
+                ConfigurationFile::PaperGlobal,
+                "proxies:\n  velocity:\n    secret: \"\"",
+                "",
+                "false",
+                "proxies:\n  velocity:\n    secret: 'false'",
+            ),
+        ];
+        for (file, before, previous, next, expected) in cases {
+            let path = Path::new(file.path());
+            let snapshot = ConfigurationSnapshot::analyze(path, before).unwrap();
+            let field = snapshot
+                .fields
+                .iter()
+                .find(|field| field.value == ConfigurationValue::SecretPresent)
+                .unwrap();
+            assert!(
+                snapshot
+                    .secret(before, field.index)
+                    .is_some_and(|s| s == previous)
+            );
+            assert_eq!(
+                snapshot
+                    .encode_secret(before, field.index, previous)
+                    .as_deref(),
+                Some(&before[field.range.clone()]),
+            );
+            let token = snapshot.encode_secret(before, field.index, next).unwrap();
+            let mut after = before.to_owned();
+            after.replace_range(field.range.clone(), &token);
+            assert_eq!(after, expected);
+            let transient = snapshot.project(before, &after);
+            assert!(!transient.confirmed);
+            assert!(transient.secret(&after, field.index).is_none());
+            let committed = ConfigurationSnapshot::analyze(path, &after).unwrap();
+            assert!(
+                committed
+                    .secret(&after, field.index)
+                    .is_some_and(|s| s == next)
+            );
+            assert!(
+                committed
+                    .encode_secret(&after, field.index, "line\nbreak")
+                    .is_none()
+            );
+            let oversized = "x".repeat(MAX_CONFIGURATION_SECRET_BYTES + 1);
+            assert!(
+                committed
+                    .encode_secret(&after, field.index, &oversized)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn security_refuses_absent_ambiguous_or_unproven_secret() {
+        for text in [
+            "# rcon.password=example\n",
+            "rcon.password   ",
+            "rcon.password=duplicate\nrcon.password=",
+            "rcon.password=\\\n  continued",
+            "rcon.password=\\",
+            "rcon.password=escaped\\tvalue",
+        ] {
+            let snapshot = ConfigurationSnapshot::analyze(Path::new("server.properties"), text);
+            assert!(snapshot.is_none_or(|value| value.fields.is_empty()));
+        }
+        for token in [
+            "true",
+            "ON",
+            "123",
+            "null",
+            "&anchor text",
+            "*alias",
+            "\"odd\\tvalue\"",
+            "",
+        ] {
+            let text = format!("proxies:\n  velocity:\n    secret: {token}\n");
+            let snapshot =
+                ConfigurationSnapshot::analyze(Path::new("config/paper-global.yml"), &text);
+            assert!(snapshot.is_none_or(|value| value.fields.is_empty()));
         }
     }
 
