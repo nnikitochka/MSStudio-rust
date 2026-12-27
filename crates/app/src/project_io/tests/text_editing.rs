@@ -617,7 +617,11 @@ fn autosave_worker_failure_wakes_and_releases_waiting_project_operation() {
     let mut io = ProjectIo::new(Ok(f.repo.clone()));
     let (tx, rx) = mpsc::channel();
     io.saving = Some((job, rx));
-    let host = IoHost::headless();
+    let (project_wake, project_ready) = mpsc::channel();
+    let host = IoHost {
+        wake: Arc::new(move || project_wake.send(()).unwrap()),
+        ..IoHost::headless()
+    };
     io.submit(&host, ProjectOperation::List);
     assert!(io.queued.is_some());
 
@@ -640,7 +644,14 @@ fn autosave_worker_failure_wakes_and_releases_waiting_project_operation() {
     assert!(f.state.finish_save(failed));
     assert!(!io.saving());
     assert!(io.queued.is_none());
-    assert!(io.project_pending());
+    project_ready
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(matches!(
+        io.take_completed(),
+        Some(ProjectCompletion::Listed(Ok(_)))
+    ));
+    assert!(!io.project_pending());
     assert_eq!(
         fs::read_to_string(f.root.join("config.yml")).unwrap(),
         "\u{feff}value: old\r\n"

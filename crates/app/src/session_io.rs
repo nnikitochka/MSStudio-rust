@@ -247,7 +247,7 @@ mod tests {
         let mut worker = SessionIo::start(
             Arc::new(move || {
                 if let Some(wait) = wait.lock().unwrap().take() {
-                    let _ = wait.recv_timeout(Duration::from_secs(5));
+                    let _ = wait.recv();
                 }
             }),
             Ok(repo.clone()),
