@@ -134,6 +134,7 @@ impl ProjectRepository {
                 run_settings: None,
                 legacy_core: None,
                 artifacts: None,
+                artifacts_stale: false,
             });
             catalog.root_high_water = id;
             Ok(project.clone())
@@ -282,6 +283,7 @@ impl ProjectRepository {
             root.legacy_core = None;
             if only.is_none_or(|id| id == root.id) {
                 root.artifacts = Some(Arc::new(server_artifacts::refresh(&root.path)));
+                root.artifacts_stale = false;
             }
         }
         project

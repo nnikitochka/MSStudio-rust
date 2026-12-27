@@ -46,6 +46,7 @@ impl<'a> RootMaintenance<'a> {
             root.path = path;
             root.legacy_core = None;
             root.artifacts = None;
+            root.artifacts_stale = false;
             Ok(())
         })
     }

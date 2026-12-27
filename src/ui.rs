@@ -705,10 +705,14 @@ impl Studio {
         self.project_io
             .cancel_stale_build(|request| self.presentation.build_request_should_continue(request));
         if self.presentation.build_refresh_allowed() {
-            if let Some((request, result)) = self.project_io.take_build_completed()
-                && self.presentation.complete_build(request, result)
-            {
-                context.request_repaint();
+            if let Some((request, result)) = self.project_io.take_build_completed() {
+                let artifacts = request.artifacts;
+                if self.presentation.complete_build(request, result) {
+                    if artifacts {
+                        self.completion.close();
+                    }
+                    context.request_repaint();
+                }
             }
             if !self.project_io.build_pending()
                 && let Some(request) = self.presentation.take_build_request()

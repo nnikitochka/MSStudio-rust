@@ -425,6 +425,15 @@ impl Projects {
         self.active.as_ref()
     }
 
+    pub(super) fn invalidate_build_artifacts(
+        &mut self,
+        scope: &crate::domain::projects::WatchScope,
+    ) -> bool {
+        self.active.as_mut().is_some_and(|project| {
+            project.id() == scope.project && project.invalidate_artifacts(&scope.binding)
+        })
+    }
+
     pub(super) fn update_build_artifacts(
         &mut self,
         scope: &crate::domain::projects::WatchScope,

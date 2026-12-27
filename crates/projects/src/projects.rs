@@ -164,6 +164,10 @@ pub struct ServerRoot {
     legacy_core: Option<CoreDetection>,
     #[serde(skip)]
     artifacts: Option<Arc<BuildArtifacts>>,
+    // Последний снимок можно показать, но после события JAR он ещё не
+    // является доказательством для нового семантического запроса.
+    #[serde(skip)]
+    artifacts_stale: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -222,6 +226,10 @@ impl ServerRoot {
     pub fn artifacts(&self) -> Option<&BuildArtifacts> {
         self.artifacts.as_deref()
     }
+
+    pub fn confirmed_artifacts(&self) -> Option<&BuildArtifacts> {
+        (!self.artifacts_stale).then(|| self.artifacts()).flatten()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,8 +287,16 @@ impl Project {
                     .find(|old| old.binding() == root.binding() && old.artifacts.is_some())
             {
                 root.artifacts.clone_from(&old.artifacts);
+                root.artifacts_stale = old.artifacts_stale;
             }
         }
+    }
+
+    pub fn invalidate_artifacts(&mut self, binding: &RootBinding) -> bool {
+        let Some(root) = self.roots.iter_mut().find(|r| r.binding() == *binding) else {
+            return false;
+        };
+        !std::mem::replace(&mut root.artifacts_stale, true)
     }
 
     /// Публикует только метаданные проверенной сборки, не настройки
@@ -289,8 +305,9 @@ impl Project {
         let Some(root) = self.roots.iter_mut().find(|r| r.binding() == *binding) else {
             return false;
         };
+        let was_stale = std::mem::replace(&mut root.artifacts_stale, false);
         if root.artifacts.as_deref() == Some(&artifacts) {
-            return false;
+            return was_stale;
         }
         root.artifacts = Some(Arc::new(artifacts));
         true

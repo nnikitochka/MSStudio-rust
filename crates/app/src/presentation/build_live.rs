@@ -117,7 +117,14 @@ impl Presentation {
     }
 
     pub fn build_watch_event(&mut self, event: WatchEvent) -> bool {
-        self.build_live.watch(event)
+        let invalidated = (event.artifacts || !event.available)
+            && self
+                .build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(_, scope)| *scope == event.scope)
+            && self.projects.invalidate_build_artifacts(&event.scope);
+        self.build_live.watch(event) || invalidated
     }
 
     pub fn build_refresh_allowed(&self) -> bool {

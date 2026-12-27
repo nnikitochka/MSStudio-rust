@@ -1,12 +1,20 @@
-//! Контекстная подсказка ключа YAML. Запрос привязан к документу, ревизии и корню.
-use std::{borrow::Cow, ops::Range, path::PathBuf};
+//! Контекстная подсказка YAML. Запрос привязан к документу, ревизии и корню.
+use std::{
+    borrow::Cow,
+    ops::Range,
+    path::{Component, Path},
+};
+
+use msstudio_extensions::{Manifest, Registry};
 
 use super::{EditorBatch, EditorInput, Presentation};
 use crate::{
     domain::{
         editor_engine::Revision,
         project_files::FileKind,
-        projects::{MaterialCatalog, MaterialError, ProjectId, ProjectRepository, RootBinding},
+        projects::{
+            MaterialCatalog, MaterialError, PluginJar, ProjectId, ProjectRepository, RootBinding,
+        },
         yaml,
     },
     localization::Key,
@@ -26,8 +34,129 @@ pub struct CompletionTarget {
 
 pub struct CompletionRequest {
     pub target: CompletionTarget,
-    relative: PathBuf,
+    provider: CompletionProvider<'static>,
     text: TextSource,
+}
+
+/// Реестр неизменен в пределах запуска, поэтому запрос хранит ссылку на
+/// уже выбранный контракт, а не заново ищет его по пути в IO-потоке.
+#[derive(Clone, Copy)]
+enum CompletionProvider<'a> {
+    Extension(&'a Manifest),
+    MaterialValue,
+}
+
+fn plugin_folder(relative: &Path) -> Option<&str> {
+    let mut parts = relative.components();
+    let (Component::Normal(directory), Component::Normal(folder)) = (parts.next()?, parts.next()?)
+    else {
+        return None;
+    };
+    let folder = folder.to_str()?;
+    (directory == "plugins"
+        && !folder.eq_ignore_ascii_case(".paper-remapped")
+        && matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.all(|part| matches!(part, Component::Normal(_))))
+    .then_some(folder)
+}
+
+fn same_plugin_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
+}
+
+fn completion_provider<'a>(
+    registry: &'a Registry,
+    relative: &Path,
+    plugins: Option<&[PluginJar]>,
+) -> Option<CompletionProvider<'a>> {
+    if let Some(manifest) = registry.matching(relative) {
+        return Some(CompletionProvider::Extension(manifest));
+    }
+    let folder = plugin_folder(relative)?;
+    // Позитивное совпадение по существующей семантике панели Plugins:
+    // имя или ID из дескриптора, а не имя файла JAR.
+    let mut owners = plugins?.iter().filter(|jar| {
+        jar.manifests.iter().any(|manifest| {
+            same_plugin_name(&manifest.name, folder)
+                || manifest
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| same_plugin_name(id, folder))
+        })
+    });
+    let owner = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    let mut matched = owner.manifests.iter().filter(|manifest| {
+        same_plugin_name(&manifest.name, folder)
+            || manifest
+                .id
+                .as_deref()
+                .is_some_and(|id| same_plugin_name(id, folder))
+    });
+    let owner_name = &matched.next()?.name;
+    if matched.any(|manifest| !same_plugin_name(&manifest.name, owner_name)) {
+        return None;
+    }
+    let extension_installed = registry.manifests().iter().any(|extension| {
+        let [directory, extension_folder, _, ..] = extension.file_components() else {
+            return false;
+        };
+        directory.eq_ignore_ascii_case("plugins")
+            && (same_plugin_name(folder, extension_folder)
+                || owner
+                    .manifests
+                    .iter()
+                    .filter(|manifest| same_plugin_name(&manifest.name, owner_name))
+                    .any(|manifest| {
+                        same_plugin_name(&manifest.name, extension_folder)
+                            || manifest
+                                .id
+                                .as_deref()
+                                .is_some_and(|id| same_plugin_name(id, extension_folder))
+                    }))
+    });
+    (!extension_installed).then_some(CompletionProvider::MaterialValue)
+}
+
+/// Единая форма вставки для обоих источников Bukkit Material.
+struct CompletionPlan {
+    range: Range<usize>,
+    prefix: String,
+    needs_colon: bool,
+    default_lowercase: bool,
+}
+
+impl CompletionProvider<'_> {
+    fn plan(self, text: &str, caret: usize) -> Option<CompletionPlan> {
+        match self {
+            Self::Extension(manifest) => {
+                let context = yaml::key_completion_context(text, caret)?;
+                let rule = manifest.key_completion(&context.mapping_path)?;
+                match rule.source() {
+                    msstudio_extensions::KeyCompletionSource::BukkitMaterials => {
+                        Some(CompletionPlan {
+                            range: context.range,
+                            prefix: context.prefix,
+                            needs_colon: context.needs_colon,
+                            default_lowercase: rule.lowercase(),
+                        })
+                    }
+                }
+            }
+            Self::MaterialValue => {
+                let context = yaml::material_value_context(text, caret)?;
+                Some(CompletionPlan {
+                    range: context.range,
+                    prefix: context.prefix,
+                    needs_colon: false,
+                    default_lowercase: false,
+                })
+            }
+        }
+    }
 }
 
 /// Регистр зависит от источника, а не от редактора или механизма lookup.
@@ -95,30 +224,14 @@ impl CompletionRequest {
         self,
         repository: Result<ProjectRepository, crate::domain::projects::ProjectError>,
     ) -> CompletionOutcome {
-        let Some(manifest) =
-            crate::extensions::installed().and_then(|registry| registry.matching(&self.relative))
-        else {
+        let Some(context) = self.provider.plan(&self.text, self.target.caret) else {
             return CompletionOutcome::NoContext;
         };
-        let Some(context) = yaml::key_completion_context(&self.text, self.target.caret) else {
-            return CompletionOutcome::NoContext;
-        };
-        let Some(rule) = manifest.key_completion(&context.mapping_path) else {
-            return CompletionOutcome::NoContext;
-        };
-        let (result, case) = match rule.source() {
-            msstudio_extensions::KeyCompletionSource::BukkitMaterials => (
-                repository.map_err(MaterialError::Project).and_then(|repo| {
-                    MaterialCatalog::load_from_core(
-                        &repo,
-                        self.target.project,
-                        &self.target.binding,
-                    )
-                }),
-                CompletionCase::FollowLastAsciiLetter {
-                    default_lowercase: rule.lowercase(),
-                },
-            ),
+        let result = repository.map_err(MaterialError::Project).and_then(|repo| {
+            MaterialCatalog::load_from_core(&repo, self.target.project, &self.target.binding)
+        });
+        let case = CompletionCase::FollowLastAsciiLetter {
+            default_lowercase: context.default_lowercase,
         };
         match result {
             Ok(catalog) => {
@@ -364,14 +477,20 @@ impl Presentation {
         self.completion_target()
     }
 
-    pub fn completion_request(&self) -> Option<CompletionRequest> {
+    pub fn completion_request(&self, build_pending: bool) -> Option<CompletionRequest> {
         let target = self.completion_target()?;
-        let (_, _, source) = self.registered_file(target.id)?;
-        crate::extensions::installed()?.matching(source.relative_path())?;
+        let (_, root, source) = self.registered_file(target.id)?;
+        let provider = completion_provider(
+            crate::extensions::installed()?,
+            source.relative_path(),
+            root.confirmed_artifacts()
+                .filter(|artifacts| !build_pending && artifacts.plugins_complete())
+                .map(|artifacts| artifacts.plugins()),
+        )?;
         let text = self.workspace.document(target.id)?.text;
         Some(CompletionRequest {
             target,
-            relative: source.relative_path().to_path_buf(),
+            provider,
             text,
         })
     }
@@ -413,6 +532,104 @@ impl Presentation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plugin(name: &str, id: Option<&str>) -> PluginJar {
+        use crate::domain::projects::{PluginFileState, PluginManifest, PluginPlatform};
+        PluginJar {
+            relative_path: "plugins/renamed.jar".into(),
+            file_state: PluginFileState::Jar,
+            manifests: vec![PluginManifest {
+                platform: PluginPlatform::Bukkit,
+                name: name.into(),
+                id: id.map(str::to_owned),
+                main_class: "demo.Plugin".into(),
+                version: None,
+                api_version: None,
+                description: None,
+                website: None,
+                bootstrapper: None,
+                loader: None,
+                authors: vec![],
+                dependencies: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn generic_material_requires_proved_owner_without_installed_extension() {
+        use msstudio_extensions::DisabledExtensions;
+        let plugins = [
+            plugin("ExamplePlugin", Some("example-id")),
+            plugin("Other", None),
+        ];
+        let relative = Path::new("plugins/ExamplePlugin/nested/items.yml");
+        let manifest = || {
+            Manifest::parse(br#"{"api_version":1,"id":"dev.example","file":["plugins","example-id","config.yml"],"key_completions":[{"path":["items"],"source":"bukkit_materials","lowercase":true}]}"#).unwrap()
+        };
+        let mut registry = Registry::default();
+        assert!(matches!(
+            completion_provider(&registry, relative, Some(&plugins)),
+            Some(CompletionProvider::MaterialValue)
+        ));
+        assert!(completion_provider(&registry, relative, None).is_none());
+        for path in [
+            "config.yml",
+            "plugins/config.yml",
+            "plugins/.paper-remapped/config.yml",
+            "plugins/Unknown/config.yml",
+        ] {
+            assert!(
+                completion_provider(&registry, Path::new(path), Some(&plugins)).is_none(),
+                "{path}"
+            );
+        }
+        let ambiguous = [plugin("ExamplePlugin", None), plugin("ExamplePlugin", None)];
+        assert!(completion_provider(&registry, relative, Some(&ambiguous)).is_none());
+        let mut multiple = plugin("ExamplePlugin", Some("common"));
+        multiple
+            .manifests
+            .extend(plugin("Different", Some("common")).manifests);
+        assert!(
+            completion_provider(
+                &registry,
+                Path::new("plugins/common/config.yml"),
+                Some(&[multiple])
+            )
+            .is_none()
+        );
+        registry.register(manifest()).unwrap();
+        assert!(completion_provider(&registry, relative, Some(&plugins)).is_none());
+        let target = Path::new("plugins/example-id/config.yml");
+        let Some(CompletionProvider::Extension(active)) =
+            completion_provider(&registry, target, Some(&plugins))
+        else {
+            panic!("exact active SDK manifest must win");
+        };
+        let provider = CompletionProvider::Extension(active);
+        assert!(provider.plan("material: S", 11).is_none());
+        let sdk = provider.plan("items:\n  DI", 11).unwrap();
+        assert!(sdk.needs_colon && sdk.default_lowercase);
+        assert!(matches!(
+            completion_provider(
+                &registry,
+                Path::new("plugins/Other/config.yml"),
+                Some(&plugins)
+            ),
+            Some(CompletionProvider::MaterialValue)
+        ));
+        let mut disabled = DisabledExtensions::default();
+        disabled.set_enabled("dev.example", false).unwrap();
+        let mut registry = Registry::for_startup(Some(&disabled));
+        registry.register(manifest()).unwrap();
+        assert!(completion_provider(&registry, target, Some(&plugins)).is_none());
+        assert!(completion_provider(&registry, relative, Some(&plugins)).is_none());
+        let value = CompletionProvider::MaterialValue
+            .plan("material: DiAM # keep", 12)
+            .unwrap();
+        assert!(!value.needs_colon && !value.default_lowercase);
+        assert_eq!(value.range, 10..14);
+        assert_eq!(value.prefix, "Di");
+    }
 
     #[test]
     fn material_names_keep_canonical_catalog_and_use_last_letter_or_sdk_default() {

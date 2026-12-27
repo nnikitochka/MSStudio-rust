@@ -2517,6 +2517,19 @@ mod tests {
             if core.kind == ServerCoreKind::Vanilla)
         );
         assert!(repo.open(&id).unwrap().roots()[0].artifacts().is_none());
+        let confirmed = project.roots()[0].confirmed_artifacts().unwrap().clone();
+        assert!(project.invalidate_artifacts(&scope.binding));
+        assert!(project.roots()[0].confirmed_artifacts().is_none());
+        assert_eq!(project.roots()[0].artifacts(), Some(&confirmed));
+        let mut restored = repo.open(&id).unwrap();
+        restored.retain_artifact_snapshots(&project);
+        assert!(restored.roots()[0].confirmed_artifacts().is_none());
+        assert!(restored.update_artifacts(&scope.binding, confirmed));
+        assert!(restored.roots()[0].confirmed_artifacts().is_some());
+        assert!(project.update_artifacts(
+            &scope.binding,
+            restored.roots()[0].confirmed_artifacts().unwrap().clone()
+        ));
         let artifacts = project.roots()[0].artifacts().unwrap();
         assert!(artifacts.plugins_complete());
         assert_eq!(artifacts.plugins()[0].manifests[0].name, "DummyPlugin");

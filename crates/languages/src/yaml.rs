@@ -5,7 +5,10 @@ mod highlight;
 mod reason;
 mod validate;
 
-pub use completion::{YamlKeyCompletionContext, key_completion_context};
+pub use completion::{
+    YamlKeyCompletionContext, YamlMaterialValueContext, key_completion_context,
+    material_value_context,
+};
 pub use reason::YamlDiagnosticReason;
 
 use std::time::Instant;

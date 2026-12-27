@@ -418,7 +418,10 @@ impl Studio {
         });
         if trigger && self.completion.popup.is_none() && !self.project_io.completion_pending() {
             self.completion.close();
-            if let Some(request) = self.presentation.completion_request() {
+            if let Some(request) = self
+                .presentation
+                .completion_request(self.project_io.build_pending())
+            {
                 self.completion.requested = Some(request.target.clone());
                 self.project_io
                     .submit_key_completion(&self.io_host, request);
