@@ -32,6 +32,7 @@ mod context_menu;
 pub(super) mod find;
 mod folding;
 mod gutter;
+mod header;
 pub(super) mod image;
 mod indent_guides;
 mod inspection;
@@ -45,6 +46,7 @@ mod selection_occurrences;
 mod sticky;
 pub(super) mod surface;
 mod syntax;
+mod tabs;
 #[cfg(test)]
 mod test_fixture;
 pub(super) mod typography;
@@ -133,63 +135,10 @@ impl Studio {
         let tab_header = rect
             .with_min_y(tab_top)
             .with_max_y(tab_top + metrics::TAB_HEADER_HEIGHT);
-        let reveal_tab = if ui.is_enabled() {
-            let selected = model.tabs.iter().find(|tab| tab.selected).map(|tab| tab.id);
-            ui.ctx().data_mut(|data| {
-                let id = Id::unique("editor-tabs-last-selection");
-                let selection = (
-                    model.epoch,
-                    selected,
-                    model
-                        .log
-                        .as_ref()
-                        .filter(|log| log.active)
-                        .map(|log| log.id),
-                );
-                let previous =
-                    data.get_temp::<(u64, Option<crate::workspace::FileId>, Option<u64>)>(id);
-                if let Some((epoch, _, _)) = previous
-                    && epoch != model.epoch
-                {
-                    data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
-                        "editor-tabs",
-                        epoch,
-                    ));
-                    scroll::tabs::clear(data, epoch);
-                }
-                data.insert_temp(id, selection);
-                previous != Some(selection)
-            })
-        } else {
-            false
-        };
-        let markdown_owner = model
-            .document
-            .as_ref()
-            .filter(|d| d.document.is_markdown() && d.editor_buffer.is_some())
-            .map(|d| surface::widget_id(d.epoch, d.id, d.generation));
-        let nbt_save = model.document.as_ref().and_then(|document| {
-            let edit = document.nbt_edit.as_ref()?;
-            (model.log.as_ref().is_none_or(|log| !log.active)
-                && (edit.saving
-                    || edit.notice.is_some()
-                    || model
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.id == document.id && tab.dirty)))
-            .then_some((document, edit))
-        });
-        let mut mode_changed = false;
-        let control_width = if markdown_owner.is_some() {
-            220_f32.min(tab_header.width() * 0.5)
-        } else if model.full_mode.is_some() {
-            170_f32.min(tab_header.width() * 0.5)
-        } else if nbt_save.is_some() {
-            138_f32.min(tab_header.width() * 0.5)
-        } else {
-            0.
-        };
-        let tab_area = tab_header.with_max_x(tab_header.right() - control_width);
+        let controls = header::Strip::new(ui, tab_header, model, self.localization);
+        let tab_area = controls.tabs(tab_header);
+        let reveal_tab = tabs::reveal(ui, model, tab_area);
+        let tab_limit = tabs::tab_limit(tab_area.width());
         let (mut tab_ui, tab_scroll) = scroll::section(
             ui,
             "editor-tabs",
@@ -211,10 +160,9 @@ impl Studio {
             ui.add_space(metrics::TAB_FIRST_OFFSET);
             ui.spacing_mut().item_spacing.x = metrics::TAB_SPACING;
             for tab in &model.tabs {
-                let rect = self.editor_tab(ui, tab, model.active, actions);
-                // Выбранная вкладка становится видимой только при смене
-                // выбора, а обычная ручная прокрутка не перехватывается.
-                if reveal_tab && tab.selected {
+                let rect = self.editor_tab(ui, tab, tab_limit, model.active, actions);
+                // Раскрытие по смене выбора или геометрии, но не при ручной прокрутке.
+                if reveal_tab && tab.selected && model.log.as_ref().is_none_or(|log| !log.active) {
                     ui.scroll_to_rect_animation(
                         rect,
                         None,
@@ -234,105 +182,7 @@ impl Studio {
             }
         });
 
-        if let Some(owner) = markdown_owner {
-            let controls = tab_header.with_min_x(tab_area.right() + 2.);
-            let mut child = section(
-                ui,
-                ("markdown-mode", owner),
-                controls,
-                Layout::left_to_right(Align::Center),
-            );
-            let mode = markdown::mode(ui.ctx(), owner);
-            let options = [
-                (
-                    markdown::Mode::Source,
-                    crate::localization::Key::MarkdownSource,
-                ),
-                (markdown::Mode::Live, crate::localization::Key::MarkdownLive),
-            ];
-            for (choice, key) in options {
-                if control_width < 210. && mode == choice {
-                    continue;
-                }
-                let label = self.localization.text(key);
-                let name = if control_width < 120. { "MD" } else { label };
-                if child
-                    .selectable_label(mode == choice, name)
-                    .on_hover_text(label)
-                    .clicked()
-                    && mode != choice
-                {
-                    markdown::set_mode(ui.ctx(), owner, choice);
-                    surface::invalidate_composition(ui.ctx(), owner);
-                    surface::release_inactive_in_context(ui.ctx());
-                    actions.push(Action::FocusEditor);
-                    mode_changed = true;
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
-        if let Some((id, can_switch)) = model.full_mode {
-            let controls = tab_header.with_min_x(tab_area.right() + 2.);
-            let mut child = section(
-                ui,
-                "full-editor-mode",
-                controls,
-                Layout::left_to_right(Align::Center),
-            );
-            let response = child
-                .add_enabled(
-                    can_switch,
-                    eframe::egui::Button::new(
-                        self.localization
-                            .text(crate::localization::Key::LargeTextEconomic),
-                    ),
-                )
-                .on_disabled_hover_text(
-                    self.localization
-                        .text(crate::localization::Key::LargeTextEconomicPending),
-                );
-            if response.clicked() {
-                actions.push(Action::OpenEconomicFile(id));
-                mode_changed = true;
-            }
-        }
-        if let Some((document, edit)) = nbt_save {
-            use crate::localization::Key;
-            let controls = tab_header.with_min_x(tab_area.right() + 2.);
-            let mut child = section(
-                ui,
-                "nbt-save",
-                controls,
-                Layout::right_to_left(Align::Center),
-            );
-            let status = edit.notice.or(edit.saving.then_some(Key::NbtSaving));
-            let tooltip = if let Some(status) = status {
-                format!(
-                    "{}\n{}",
-                    self.localization.text(status),
-                    self.localization.text(Key::NbtEditExplicit)
-                )
-            } else {
-                self.localization.text(Key::NbtEditExplicit).to_owned()
-            };
-            if child
-                .add_enabled(
-                    document.editable && edit.can_save,
-                    Button::new(self.localization.text(Key::NbtSave)),
-                )
-                .on_hover_text(&tooltip)
-                .on_disabled_hover_text(&tooltip)
-                .clicked()
-            {
-                actions.push(Action::FocusEditor);
-                actions.push(Action::SaveNbt(document.id));
-            }
-            if edit.notice.is_some() {
-                child
-                    .label(eframe::egui::RichText::new("!").color(color(self.palette.warning)))
-                    .on_hover_text(tooltip);
-            }
-        }
+        let mode_changed = controls.show(self, ui, actions);
         let header = tab_header.intersect(rect);
         let body = Rect::from_min_max(
             pos2(rect.left() + 1., tab_header.bottom()),
@@ -423,23 +273,23 @@ impl Studio {
         &self,
         ui: &mut Ui,
         tab: &EditorTab,
+        width_limit: f32,
         editor_active: bool,
         actions: &mut Vec<Action>,
     ) -> Rect {
         let palette = self.palette;
         let id = tab.id;
-        let label_start = metrics::TAB_LABEL_INSET + metrics::TAB_LABEL_CONTENT_LEFT;
-        let text_start = label_start + metrics::TAB_ICON_SIZE + metrics::TAB_ICON_TEXT_GAP;
-        let width = text_start
-            + text_width(ui.painter(), &tab.name, metrics::BODY_SIZE)
-            + metrics::TAB_LABEL_CONTENT_RIGHT
-            + metrics::TAB_ICON_SIZE
-            + metrics::TAB_LABEL_INSET;
+        let natural = tabs::natural_name(ui.painter(), &tab.name);
+        let width = tabs::width(&natural, width_limit);
         let (rect, _) =
             ui.allocate_exact_size(vec2(width, metrics::TAB_LABEL_HEIGHT), Sense::hover());
+        if width < metrics::TAB_ICON_SIZE {
+            return rect;
+        }
         let card = rect.shrink2(vec2(metrics::TAB_CARD_INSET, metrics::TAB_LABEL_PADDING_Y));
+        let close_inset = metrics::TAB_LABEL_INSET.min((width - metrics::TAB_ICON_SIZE) * 0.5);
         let close_center =
-            rect.right_center() - vec2(metrics::TAB_LABEL_INSET + metrics::TAB_ICON_SIZE / 2., 0.);
+            rect.right_center() - vec2(close_inset + metrics::TAB_ICON_SIZE / 2., 0.);
         let close = Rect::from_center_size(
             close_center,
             vec2(metrics::TAB_ICON_SIZE, metrics::TAB_ICON_SIZE),
@@ -494,26 +344,43 @@ impl Studio {
         if dimmed {
             icon_painter.multiply_opacity(0.75);
         }
-        file_icon(
-            &icon_painter,
-            tab.kind,
-            rect.left_center() + vec2(label_start + metrics::TAB_ICON_SIZE / 2., 0.),
-            palette,
-        );
-        text(
-            ui.painter(),
-            rect.left_center() + vec2(text_start, 0.),
-            Align2::LEFT_CENTER,
-            &tab.name,
-            metrics::BODY_SIZE,
-            if dimmed {
+        let text_right = close.left() - metrics::TAB_LABEL_CONTENT_RIGHT;
+        let has_icon = rect.left() + tabs::TEXT_X <= text_right;
+        if has_icon {
+            file_icon(
+                &icon_painter,
+                tab.kind,
+                rect.left_center() + vec2(tabs::LABEL_X + metrics::TAB_ICON_SIZE / 2., 0.),
+                palette,
+            );
+        }
+        let text_left = rect.left()
+            + if has_icon {
+                tabs::TEXT_X
+            } else {
+                metrics::TAB_LABEL_INSET
+            };
+        let text_rect = rect.with_min_x(text_left).with_max_x(text_right);
+        if text_rect.is_positive()
+            && ui.is_rect_visible(text_rect)
+            && let Some(fitted) = tabs::fit_name(ui.painter(), natural, text_rect.width())
+        {
+            let text_color = if dimmed {
                 palette.tab_dimmed_text
             } else if tab.selected && !editor_active {
                 palette.on_accent
             } else {
                 palette.primary
-            },
-        );
+            };
+            ui.painter()
+                .with_clip_rect(text_rect.intersect(ui.clip_rect()))
+                .galley(
+                    text_rect.left_center() - vec2(0., fitted.size().y * 0.5),
+                    fitted,
+                    color(text_color),
+                );
+        }
+        let select = select.on_hover_text(tab.name.as_ref());
 
         if tab.dirty && !close.hovered() {
             ui.painter()
@@ -2712,7 +2579,7 @@ mod tests {
             })
             .collect();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
-        let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
+        let frame_in = |model: &EditorModel, enabled: bool, events: Vec<Event>, rect: Rect| {
             let mut actions = Vec::new();
             context
                 .run_headless_ui(
@@ -2736,6 +2603,9 @@ mod tests {
             assert!(actions.is_empty(), "прокрутка не меняет выбранную вкладку");
         };
         let normal_id = scroll::state_id("editor-tabs", model.epoch);
+        let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
+            frame_in(model, enabled, events, rect);
+        };
         let offset = || State::load(&context, normal_id).unwrap().clamped_offset().x;
         let strip = pos2(100., 18.);
         let wheel = |model: &EditorModel, enabled: bool, pointer, lines| {
@@ -2815,6 +2685,15 @@ mod tests {
         assert_eq!(offset(), 0.);
         frame(&model, true, vec![]);
         frame(&model, true, vec![]);
+        assert!(offset() > 500.);
+
+        // После изменения ширины активная вкладка снова доступна, даже
+        // если перед этим пользователь прокрутил ленту в начало.
+        wheel(&model, true, strip, 100.);
+        assert_eq!(offset(), 0.);
+        let narrower = rect.with_max_x(330.);
+        frame_in(&model, true, vec![], narrower);
+        frame_in(&model, true, vec![], narrower);
         assert!(offset() > 500.);
 
         model.tabs.truncate(1);
