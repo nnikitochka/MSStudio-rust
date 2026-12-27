@@ -633,7 +633,7 @@ mod tests {
         }
     }
     #[test]
-    fn color_click_preserves_press_geometry_until_release_and_ignores_jitter() {
+    fn color_click_reveals_on_press_and_ignores_jitter() {
         use crate::ui::test_support::HeadlessContextExt;
         use crate::ui::{
             Studio,
@@ -669,7 +669,7 @@ mod tests {
                 },
                 |ui| {
                     if seed {
-                        super::super::begin(&ctx, &active, None);
+                        super::super::begin(&ctx, &active);
                         super::super::request(&ctx, &active, 0);
                         let batch = take_request(&ctx).unwrap();
                         let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
@@ -703,7 +703,7 @@ mod tests {
                         Localization::russian(),
                     );
                     shown = visual.galley.text().to_owned();
-                    if seed {
+                    {
                         let viewport = Viewport::new(
                             ui,
                             area,
@@ -715,8 +715,12 @@ mod tests {
                             vec2(400., visual.height()),
                         );
                         let origin = visual.origin(rect, viewport.cell_width);
-                        point = pos2(origin.x + visual.local_x(target).unwrap(), rect.center().y);
-                        key_point = pos2(origin.x + visual.local_x(1).unwrap(), rect.center().y);
+                        if seed {
+                            point =
+                                pos2(origin.x + visual.local_x(target).unwrap(), rect.center().y);
+                            key_point =
+                                pos2(origin.x + visual.local_x(1).unwrap(), rect.center().y);
+                        }
                         drag_point = pos2(
                             origin.x + visual.local_x(source.find("Hello").unwrap() + 1).unwrap(),
                             rect.center().y,
@@ -734,7 +738,7 @@ mod tests {
                 key_point,
             )
         };
-        let (shown, _, at, drag_to, key) = frame(vec![], true);
+        let (shown, _, at, _, key) = frame(vec![], true);
         assert!(shown.contains("Hello Привет") && !shown.contains("&a"));
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -751,12 +755,10 @@ mod tests {
                 head: target
             }
         );
-        // Небольшое движение между кадрами не выделяет исходные коды.
-        let shifted = at + vec2(2., 1.);
-        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(shifted)], false);
+        let (shown, selected, _, _, _) = frame(vec![], false);
         assert!(
-            !shown.contains("&a"),
-            "проекция должна оставаться стабильной до release"
+            shown.contains("&aHello &cПривет"),
+            "исходник раскрывается в следующем кадре без ожидания отпускания"
         );
         assert_eq!(
             selected,
@@ -765,8 +767,28 @@ mod tests {
                 head: target
             }
         );
-        frame(vec![button(shifted, false)], false);
-        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(pos2(400., 100.))], false);
+        // Небольшое движение между кадрами не выделяет исходные коды.
+        let shifted = at + vec2(2., 1.);
+        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(shifted)], false);
+        assert!(
+            shown.contains("&aHello &cПривет"),
+            "исходник должен раскрыться ещё до release"
+        );
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        frame(
+            vec![
+                button(shifted, false),
+                Event::PointerMoved(pos2(400., 100.)),
+            ],
+            false,
+        );
+        let (shown, selected, _, _, _) = frame(vec![], false);
         assert!(shown.contains("&aHello &cПривет"));
         assert_eq!(
             selected,
@@ -781,9 +803,11 @@ mod tests {
         frame(vec![button(key, false)], false);
         let (shown, _, _, _, _) = frame(vec![], false);
         assert!(!shown.contains("&a"));
-        // Реальное перетаскивание использует исходные координаты проекции.
+        // После раскрытия настоящий drag использует геометрию видимого исходника.
         frame(vec![Event::PointerMoved(at)], false);
         frame(vec![button(at, true)], false);
+        let (shown, _, _, drag_to, _) = frame(vec![], false);
+        assert!(shown.contains("&aHello &cПривет"));
         let (_, selected, _, _, _) = frame(vec![Event::PointerMoved(drag_to)], false);
         assert_eq!(
             selected,
@@ -831,7 +855,7 @@ mod tests {
                     include_plain: false,
                 },
             );
-            super::super::begin(&ctx, &active, None);
+            super::super::begin(&ctx, &active);
             super::super::request(&ctx, &active, 0);
             let batch = take_request(&ctx).unwrap();
             let prepared = prepare_row(&batch.document, 0, false);
@@ -891,7 +915,6 @@ mod tests {
                     head: caret,
                 },
             );
-            super::super::begin(&ctx, &active, None);
             assert_eq!(layout(&active).galley.text(), active.document.line(0));
             let outside = source.find("other").unwrap();
             test_fixture::select(
@@ -902,7 +925,6 @@ mod tests {
                     head: outside,
                 },
             );
-            super::super::begin(&ctx, &active, None);
             assert!(layout(&active).galley.text().contains("Hello Привет"));
             assert_eq!(&*active.document.text, source);
         });

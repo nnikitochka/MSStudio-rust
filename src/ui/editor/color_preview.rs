@@ -9,9 +9,7 @@ use crate::{
 use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
-use msstudio::{
-    editor_engine::Selection, minecraft_fonts::render::PreviewFallback, text_colors::Span,
-};
+use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
 use msstudio_app::workspace::color_preview_value::SourceBoundary;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,7 +84,6 @@ struct Cache {
     rows: BTreeMap<usize, Arc<Row>>,
     confirmed: BTreeSet<usize>,
     seen_frame: u64,
-    selection: Selection,
 }
 type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {
@@ -112,24 +109,14 @@ fn supported(active: &EditorDocument) -> bool {
         && !active.document.is_markdown()
 }
 
-pub(super) fn enabled_for(ctx: &Context, active: &EditorDocument) -> bool {
-    config(ctx).enabled && supported(active)
-}
-
 // Один активный документ. Смена владельца и ревизии проверяется до
 // раскладки, даже если в новом файле вообще нет разметки.
-pub(super) fn begin(ctx: &Context, active: &EditorDocument, press_selection: Option<Selection>) {
+pub(super) fn begin(ctx: &Context, active: &EditorDocument) {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
         clear(ctx);
         return;
     }
-    let Some(selection) =
-        press_selection.or_else(|| active.editor_buffer.as_ref().map(|model| model.primary))
-    else {
-        clear(ctx);
-        return;
-    };
     let owner = owner(active);
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
@@ -142,7 +129,6 @@ pub(super) fn begin(ctx: &Context, active: &EditorDocument, press_selection: Opt
                 rows: BTreeMap::new(),
                 confirmed: BTreeSet::new(),
                 seen_frame: 0,
-                selection,
             }))
         });
         let mut cache = shared.lock().unwrap();
@@ -162,7 +148,6 @@ pub(super) fn begin(ctx: &Context, active: &EditorDocument, press_selection: Opt
             });
         }
         cache.seen_frame = frame;
-        cache.selection = selection;
     });
 }
 fn release_unseen(ctx: &Context) {
@@ -254,11 +239,7 @@ fn publish(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
     ctx.request_repaint();
 }
 
-pub(super) fn row(
-    ctx: &Context,
-    active: &EditorDocument,
-    physical: usize,
-) -> Option<(Arc<Row>, Selection)> {
+pub(super) fn row(ctx: &Context, active: &EditorDocument, physical: usize) -> Option<Arc<Row>> {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
         return None;
@@ -270,8 +251,7 @@ pub(super) fn row(
             return None;
         }
         let row = cache.rows.get(&physical)?;
-        (active.document.line(physical) == row.raw && !row.values.is_empty())
-            .then(|| (row.clone(), cache.selection))
+        (active.document.line(physical) == row.raw && !row.values.is_empty()).then(|| row.clone())
     })
 }
 
