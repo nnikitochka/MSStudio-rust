@@ -73,11 +73,13 @@ fn example(project: &Project) -> SessionState {
             tabs: vec![
                 TabState {
                     file,
+                    background: false,
                     caret: (12, 4),
                     scroll: Some([10.0, 100.25]),
                 },
                 TabState {
                     file: other.clone(),
+                    background: false,
                     caret: (2, 1),
                     scroll: None,
                 },

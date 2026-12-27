@@ -522,6 +522,7 @@ impl Workspace {
                 .filter_map(|&id| {
                     Some(TabState {
                         file: self.files.get(&id)?.source.clone()?,
+                        background: self.background_files.contains(&id),
                         caret: self.caret(id),
                         scroll: self.editor_scroll(id).map(to_saved_scroll),
                     })
@@ -574,6 +575,10 @@ impl Workspace {
                 skipped = true;
                 continue;
             };
+            let background = self.background_files.contains(&id)
+                || (!self.open_files.contains(&id)
+                    && crate::configuration::ConfigurationFile::for_path(path.relative_path())
+                        .is_some());
             if !self.defer_tab(id, true) {
                 if existing.is_none() {
                     self.retained_files.remove(&id);
@@ -582,9 +587,17 @@ impl Workspace {
                 skipped = true;
                 continue;
             }
+            if background {
+                self.background_files.insert(id);
+            }
             match read(path) {
                 Ok(Some(document)) => {
-                    if !self.insert_loaded(id, document) {
+                    let inserted = if background {
+                        self.insert_configuration_document(id, document)
+                    } else {
+                        self.insert_loaded(id, document)
+                    };
+                    if !inserted {
                         self.fail_deferred_load(id, DeferredError::CacheFull);
                         skipped = true;
                     }
@@ -598,11 +611,12 @@ impl Workspace {
         }
         // Если ни одна страховая копия не поместилась, вкладка остаётся
         // доступной для повторного чтения; оригинал и черновик не меняются.
-        self.set_active(
-            selected
-                .or(self.active_file)
-                .or_else(|| self.open_files.first().copied()),
-        );
+        self.set_active(selected.or(self.active_file).or_else(|| {
+            self.open_files
+                .iter()
+                .copied()
+                .find(|id| !self.background_files.contains(id))
+        }));
         skipped
     }
 
@@ -755,6 +769,9 @@ impl Workspace {
                 skipped = true;
                 continue;
             }
+            if tab.background {
+                self.background_files.insert(id);
+            }
             self.carets.insert(id, tab.caret);
             if let Some(scroll) = tab.scroll {
                 self.editor_scroll.insert(id, from_saved_scroll(scroll));
@@ -765,8 +782,13 @@ impl Workspace {
             .active
             .as_ref()
             .and_then(|path| ids.get(path).copied())
-            .filter(|file| self.open_files.contains(file))
-            .or_else(|| self.open_files.first().copied());
+            .filter(|file| self.open_files.contains(file) && !self.background_files.contains(file))
+            .or_else(|| {
+                self.open_files
+                    .iter()
+                    .copied()
+                    .find(|id| !self.background_files.contains(id))
+            });
         // Сессия не сериализует MRU; остальные восстановленные вкладки
         // всё равно доступны из переключателя без немедленного чтения.
         self.recent_files = self

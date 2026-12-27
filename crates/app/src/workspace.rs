@@ -675,6 +675,9 @@ pub struct Workspace {
     edits: edit::Documents,
     cache: cache::DocumentCache,
     open_files: Vec<FileId>,
+    // Канонические вкладки, созданные формой без явного открытия
+    // содержимого. Автоматический выбор не раскрывает их текст.
+    background_files: HashSet<FileId>,
     active_file: Option<FileId>,
     // Порядок обращения к файлам, а не физический порядок вкладок.
     recent_files: Vec<FileId>,
@@ -823,6 +826,8 @@ impl Workspace {
     }
 
     fn release_closed_previews(&mut self) {
+        self.background_files
+            .retain(|file| self.open_files.contains(file));
         self.retained_files.retain(|file| {
             if self.open_files.contains(file) {
                 true
@@ -884,6 +889,7 @@ impl Workspace {
     }
 
     fn set_active(&mut self, file: Option<FileId>) {
+        let file = file.filter(|id| !self.background_files.contains(id));
         if self.active_file != file {
             self.end_editor_typing();
             self.release_active_image();
@@ -923,6 +929,7 @@ impl Workspace {
             self.open_files.push(file);
         }
         let changed = self.active_file != Some(file);
+        self.background_files.remove(&file);
         self.set_active(Some(file));
         self.retry_deferred(file) || changed
     }
@@ -935,9 +942,15 @@ impl Workspace {
             return false;
         };
         self.open_files.remove(index);
+        self.background_files.remove(&file);
         if self.active_file == Some(file) {
             // EditorWindow: по умолчанию сосед слева, иначе первая оставшаяся.
-            let neighbor = self.open_files.get(index.saturating_sub(1)).copied();
+            let neighbor = self.open_files[..index.min(self.open_files.len())]
+                .iter()
+                .rev()
+                .chain(self.open_files[index.min(self.open_files.len())..].iter())
+                .copied()
+                .find(|id| !self.background_files.contains(id));
             self.set_active(neighbor);
         }
         self.release_closed_previews();

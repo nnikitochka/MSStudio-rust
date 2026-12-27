@@ -1176,9 +1176,43 @@ impl Workspace {
     }
 
     pub fn apply_editor_batch(&mut self, input: EditorBatch, now: Instant) -> EditorFeedback {
+        if self.active_file != Some(input.id) {
+            return EditorFeedback::default();
+        }
+        self.apply_editor_batch_inner(input, now)
+    }
+
+    /// Отдельный вход формы: только замена одного скаляра в известном
+    /// документе текущей сборки. Обычный ввод по-прежнему требует активную вкладку.
+    pub(crate) fn apply_configuration_scalar(
+        &mut self,
+        input: EditorBatch,
+        now: Instant,
+    ) -> EditorFeedback {
+        let Some(source) = self.file(input.id).and_then(|meta| meta.source.as_ref()) else {
+            return EditorFeedback::default();
+        };
+        let Some(kind) = crate::configuration::ConfigurationFile::for_path(source.relative_path())
+        else {
+            return EditorFeedback::default();
+        };
+        if !self.open_files.contains(&input.id)
+            || self.active_root != Some(source.root_id())
+            || self.configuration_files(source.root_id())[kind as usize] != Some(input.id)
+            || !self.can_edit(input.id)
+            || !matches!(
+                input.commands.as_slice(),
+                [EditorInput::EndTyping, EditorInput::ReplaceRange { .. }]
+            )
+        {
+            return EditorFeedback::default();
+        }
+        self.apply_editor_batch_inner(input, now)
+    }
+
+    fn apply_editor_batch_inner(&mut self, input: EditorBatch, now: Instant) -> EditorFeedback {
         let mut feedback = EditorFeedback::default();
         if self.epoch != input.epoch
-            || self.active_file != Some(input.id)
             || self.edit_generation(input.id) != input.generation
             || input.commands.len() > MAX_COMMANDS
         {

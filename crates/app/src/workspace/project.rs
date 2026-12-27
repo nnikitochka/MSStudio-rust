@@ -262,6 +262,7 @@ impl Workspace {
         panel: TreePanel,
     ) -> bool {
         let old_order = self.open_files.clone();
+        let old_background = self.background_files.clone();
         let old_active = self.active_file;
         let old_source_tabs: HashSet<_> = old_order
             .iter()
@@ -307,6 +308,9 @@ impl Workspace {
         };
         if let Some(new_id) = new_id {
             if !old_source_tabs.is_empty() {
+                if old_source_tabs.iter().all(|id| old_background.contains(id)) {
+                    self.background_files.insert(new_id);
+                }
                 let mut order = Vec::new();
                 for id in old_order {
                     let mapped = if old_source_tabs.contains(&id) {
@@ -402,6 +406,7 @@ impl Workspace {
         self.pending_expanded.retain(|source| !affected(source));
         self.invalidate_tree_selections(affected);
         let old_order = self.open_files.clone();
+        let old_background = self.background_files.clone();
         let old_active = self.active_file;
         let mut retarget = Vec::new();
         for id in &old_order {
@@ -481,6 +486,9 @@ impl Workspace {
             let new = indexed.or_else(|| self.register_recovery_file(&source));
             match new {
                 Some(id) if self.open_files.contains(&id) || self.defer_tab(id, false) => {
+                    if old_background.contains(&old) {
+                        self.background_files.insert(id);
+                    }
                     remapped.insert(old, id);
                 }
                 Some(id) => {

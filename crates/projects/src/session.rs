@@ -160,6 +160,9 @@ pub struct PluginTreeState {
 #[serde(deny_unknown_fields)]
 pub struct TabState {
     pub file: ProjectFileId,
+    /// Файл загружен для работы с формой, а не для показа содержимого.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// Строка и столбец, начиная с единицы.
     pub caret: (usize, usize),
     pub scroll: Option<[f32; 2]>,

@@ -486,7 +486,27 @@ impl Workspace {
             .is_some_and(|state| state.full_limit.is_some() || state.locked_recovery)
     }
 
-    pub fn insert_loaded(&mut self, id: FileId, mut document: LoadedDocument) -> bool {
+    pub fn insert_loaded(&mut self, id: FileId, document: LoadedDocument) -> bool {
+        self.insert_loaded_with_origin(id, document, false, true)
+    }
+
+    pub(crate) fn insert_configuration_document(
+        &mut self,
+        id: FileId,
+        document: LoadedDocument,
+    ) -> bool {
+        // Уже явно открытая вкладка не становится фоновой при перечитывании.
+        let background = !self.open_files.contains(&id) || self.background_files.contains(&id);
+        self.insert_loaded_with_origin(id, document, background, false)
+    }
+
+    fn insert_loaded_with_origin(
+        &mut self,
+        id: FileId,
+        mut document: LoadedDocument,
+        background: bool,
+        activate: bool,
+    ) -> bool {
         document.prepare_buffer();
         let bytes = document
             .state
@@ -516,7 +536,16 @@ impl Workspace {
         self.large_texts.remove(&id);
         self.track_resident(id);
         self.restore_text_metadata(id);
-        self.open(id);
+        if activate {
+            self.open(id);
+        } else {
+            if !self.open_files.contains(&id) {
+                self.open_files.push(id);
+            }
+            if background {
+                self.background_files.insert(id);
+            }
+        }
         // Позиция лёгкой вкладки может оказаться за новым концом файла.
         let caret = self.caret(id);
         self.set_caret(id, caret.0, caret.1);

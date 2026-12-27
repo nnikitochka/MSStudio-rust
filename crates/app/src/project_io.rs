@@ -1717,6 +1717,7 @@ mod tests {
         saved.active = Some(active.clone());
         saved.tabs.push(TabState {
             file: active.clone(),
+            background: false,
             caret: (1, 4),
             scroll: None,
         });
