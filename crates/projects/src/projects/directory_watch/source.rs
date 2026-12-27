@@ -424,6 +424,50 @@ mod tests {
     use super::*;
     use notify::event::{Flag, RenameMode};
     #[test]
+    fn ordinary_plugin_directories_and_nested_files_do_not_require_artifact_inspection() {
+        #[cfg(target_os = "linux")]
+        let (role, prefix) = (Role::BuildPlugins, Path::new(""));
+        #[cfg(any(windows, target_os = "macos"))]
+        let (role, prefix) = (Role::BuildTree, Path::new("plugins"));
+        for name in [".paper-remapped", ".ordinary", "Alpha"] {
+            let event = role.classify(&prefix.join(name), EventKind::Create(CreateKind::Folder));
+            assert!(event.dirty && !event.artifacts && !event.failure);
+        }
+        let jar = role.classify(
+            &prefix.join("alpha.jar"),
+            EventKind::Create(CreateKind::File),
+        );
+        assert!(jar.dirty && jar.artifacts && !jar.failure);
+
+        // These are the ordinary child-name cases whose native integration
+        // tests allow coalesced conservative artifact-refresh hints.
+        #[cfg(target_os = "linux")]
+        let (nested, paths) = (
+            Role::Nested,
+            ["new.yml", "added.yml", "renamed.yml", "config.yml"],
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        let (nested, paths) = (
+            Role::BuildTree,
+            [
+                "plugins/Alpha/new.yml",
+                "world/region/added.yml",
+                "world/region/renamed.yml",
+                "plugins/Alpha/config.yml",
+            ],
+        );
+        for (path, kind) in paths.into_iter().zip([
+            EventKind::Create(CreateKind::File),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Remove(RemoveKind::File),
+        ]) {
+            let event = nested.classify(Path::new(path), kind);
+            assert!(event.dirty && !event.artifacts && !event.failure);
+        }
+    }
+
+    #[test]
     fn lost_or_unowned_details_are_conservative() {
         let registry = Registry::default();
         assert_eq!(

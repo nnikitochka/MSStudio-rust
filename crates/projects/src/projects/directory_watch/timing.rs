@@ -135,7 +135,8 @@ mod tests {
         let mut now = Instant::now();
         let mut recovery = Recovery::default();
         assert_eq!(recovery.deadline(), None);
-        for (index, delay) in RETRY_DELAYS.into_iter().enumerate() {
+        for (index, millis) in [200, 600, 1800].into_iter().enumerate() {
+            let delay = Duration::from_millis(millis);
             assert_eq!(recovery.failed(now, true), index == 0);
             now += delay;
             assert_eq!(recovery.deadline(), Some(now));

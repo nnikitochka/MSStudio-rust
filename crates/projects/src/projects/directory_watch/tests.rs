@@ -189,11 +189,11 @@ fn persistent_async_failure_has_finite_recovery_budget() {
     #[cfg(windows)]
     use super::windows::Watches;
     use std::{
+        cell::RefCell,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
-        time::Instant,
     };
     let area = crate::projects::tests::TestArea::new();
     let root = area.dir("server");
@@ -206,19 +206,27 @@ fn persistent_async_failure_has_finite_recovery_budget() {
     };
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
     let mut bad_source: Option<Signal> = None;
     let mut watcher = DirectoryWatcher::with_arm(
         WatchDirectory::Build,
-        move || {
-            let _ = tx.send(());
-        },
+        || {},
         move |path, kind, signal, old, force| {
             if let Some(old) = bad_source.take() {
                 old.close();
             }
             counter.fetch_add(1, Ordering::SeqCst);
-            let armed = Watches::arm(path, kind, signal, old, force)?;
+            // The test drives asynchronous failure hints, not ambient filesystem
+            // notifications. Real registration/rearm are covered separately.
+            let registered = RefCell::new(Vec::new());
+            let register = || {
+                let token = signal();
+                registered.borrow_mut().push(token.clone());
+                token
+            };
+            let armed = Watches::arm(path, kind, &register, old, force)?;
+            for token in registered.into_inner() {
+                token.close();
+            }
             let fault = signal();
             fault.send(Hint::FAILED);
             bad_source = Some(fault);
@@ -226,19 +234,22 @@ fn persistent_async_failure_has_finite_recovery_budget() {
         },
     )
     .unwrap();
-    watcher.sync(Some(scope));
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut last = true;
-    while Instant::now() < deadline {
-        if rx.recv_timeout(Duration::from_millis(300)).is_ok()
-            && let Some(event) = watcher.take()
-        {
-            last = event.available;
+    let idle = watcher.observe_idle();
+    watcher.sync(Some(scope.clone()));
+    // Serial 0 is the initial empty subscription. The worker must return to
+    // an indefinite wait for the real selected scope after the final failure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let serial = idle
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        if serial == 1 {
+            break;
         }
     }
-    assert!(!last);
-    assert_eq!(attempts.load(Ordering::SeqCst), 4);
-    assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());
+    let event = watcher.take().expect("final recovery state");
+    assert_eq!(event.scope, scope);
+    assert!(!event.available);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
 }
 
