@@ -392,6 +392,50 @@ fn large_document_edits_keep_reserved_text_and_index_in_place_without_snapshot()
 }
 
 #[test]
+fn undo_budget_is_atomic_at_exact_entry_size_with_multiple_selections() {
+    // Полный режим; прежнюю правку можно отменить и повторить после отказа.
+    let mut buffer = EditorBuffer::new(
+        "xy".into(),
+        TextLimit::new(MAX_FULL_EDIT_BYTES, false, false),
+    )
+    .unwrap();
+    let before = [Selection::caret(0), Selection::caret(2)];
+    set(&mut buffer, &before, 1);
+    let at = buffer.revision();
+    buffer.apply(at, &[edit(0..1, "z")], &before, 1).unwrap();
+    let revision = buffer.revision();
+    let history = buffer.history.usage();
+    let selected_bytes = std::mem::size_of_val(&before);
+    let allowed = MAX_UNDO_BYTES - size_of::<Entry>() - size_of::<Delta>() - 2 * selected_bytes;
+    let mut value = "x".repeat(255);
+    value.push('\n');
+    let mut text = value.repeat(allowed.div_ceil(value.len()));
+    text.truncate(allowed);
+    text.push('x');
+    assert_eq!(
+        buffer.apply(revision, &[edit(2..2, &text)], &before, 1),
+        Err(EditError::BudgetRejected)
+    );
+    assert_eq!(buffer.revision(), revision);
+    assert_eq!(buffer.text(), "zy");
+    assert_eq!(buffer.history.usage(), history);
+    assert_eq!(buffer.selections().ranges(), before);
+    run(&mut buffer, Command::Undo);
+    assert_eq!(buffer.text(), "xy");
+    run(&mut buffer, Command::Redo);
+    assert_eq!(buffer.text(), "zy");
+    text.pop();
+    buffer
+        .apply(buffer.revision(), &[edit(2..2, &text)], &before, 1)
+        .unwrap();
+    assert_eq!(buffer.history.usage(), (1, MAX_UNDO_BYTES));
+    run(&mut buffer, Command::Undo);
+    assert_eq!(buffer.text(), "zy");
+    run(&mut buffer, Command::Redo);
+    assert_eq!(&buffer.text()[2..], text);
+}
+
+#[test]
 fn history_budget_limits_both_large_patches_and_small_entries() {
     let mut buffer = self::buffer("");
     for _ in 0..300 {

@@ -39,15 +39,21 @@ pub(super) struct Entry {
 
 impl Entry {
     fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + std::mem::size_of_val(self.changes.as_ref())
+        let deltas = std::mem::size_of_val(self.changes.as_ref())
             + self
                 .changes
                 .iter()
                 .map(|change| change.deleted.len() + change.inserted.len())
-                .sum::<usize>()
-            + self.before.heap_bytes()
-            + self.after.heap_bytes()
+                .sum::<usize>();
+        Self::required_bytes(deltas, &self.before, &self.after)
+    }
+
+    pub(super) fn required_bytes(
+        deltas: usize,
+        before: &SelectionSet,
+        after: &SelectionSet,
+    ) -> usize {
+        size_of::<Self>() + deltas + before.heap_bytes() + after.heap_bytes()
     }
 }
 
@@ -66,13 +72,8 @@ impl History {
             .map(|discarded| discarded.bytes())
             .sum::<usize>();
         let bytes = entry.bytes();
-        // При нынешнем лимите умещается даже замена всего файла.
-        // Если увеличим лимиты, не оставляем «дыру» в непрерывности undo.
-        if bytes > MAX_HISTORY_BYTES {
-            self.undo.clear();
-            self.bytes = 0;
-            return;
-        }
+        // EditorBuffer допускает транзакцию только целиком, до мутации текста и истории.
+        debug_assert!(bytes <= MAX_HISTORY_BYTES);
         while self.undo.len() >= MAX_HISTORY_ENTRIES || self.bytes + bytes > MAX_HISTORY_BYTES {
             self.bytes -= self
                 .undo
