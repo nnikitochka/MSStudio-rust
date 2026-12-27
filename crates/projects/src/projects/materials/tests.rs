@@ -263,7 +263,10 @@ fn completion_requires_core_declared_bytes_not_matching_version_alone() {
         Err(MaterialError::NoSource)
     );
 
-    let digest = format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap()));
+    let digest = Sha256::digest(fs::read(&library_path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     wrapper(
         &root,
         "1.21.4",

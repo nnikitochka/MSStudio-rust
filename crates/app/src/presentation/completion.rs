@@ -132,6 +132,11 @@ impl Presentation {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn completion_target_for_test(&self) -> Option<CompletionTarget> {
+        self.completion_target()
+    }
+
     pub fn completion_request(&self) -> Option<CompletionRequest> {
         let target = self.completion_target()?;
         let (_, _, source) = self.registered_file(target.id)?;
