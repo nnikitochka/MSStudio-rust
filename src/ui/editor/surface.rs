@@ -2425,6 +2425,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: Selection::caret(0),
                 displayed_caret: 0,
             }),
@@ -4269,6 +4270,7 @@ mod tests {
         doc.document = PreviewText::for_path(text, Path::new("x.txt"));
         doc.editor_buffer = Some(BufferView {
             revision: buffer.revision(),
+            caret_count: 1,
             primary: Selection::caret(0),
             displayed_caret: 0,
         });

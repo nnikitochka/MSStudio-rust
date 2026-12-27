@@ -41,6 +41,7 @@ mod nbt;
 mod nbt_edit;
 mod overlay_hit;
 mod selection;
+mod selection_occurrences;
 mod sticky;
 pub(super) mod surface;
 mod syntax;
@@ -97,6 +98,23 @@ impl Studio {
             super::logs::selection::clear(ui.ctx());
             super::continuous_text::clear(ui.ctx());
         }
+        selection_occurrences::retain(
+            ui.ctx(),
+            model
+                .document
+                .as_ref()
+                .filter(|document| {
+                    document.editor_buffer.is_some()
+                        && model.log.as_ref().is_none_or(|log| !log.active)
+                        && model.large_text.is_none()
+                        && model.image.is_none()
+                        && nbt_model.is_none()
+                        && model.deferred.is_none()
+                })
+                .map(|document| {
+                    surface::widget_id(document.epoch, document.id, document.generation)
+                }),
+        );
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());
         }
@@ -680,6 +698,33 @@ impl Studio {
             surface.discard_projection_wheel(ui);
         }
         let matches = search.ranges(&active.document.text);
+        let occurrences = selection_occurrences::prepare(
+            ui.ctx(),
+            active,
+            owner,
+            enabled
+                && projection.is_none()
+                && self
+                    .presentation
+                    .appearance()
+                    .highlight_selection_occurrences
+                && editor_surface
+                    .as_ref()
+                    .is_some_and(|surface| !surface.composing()),
+            &search,
+        );
+        let row_marks = matches
+            .map(|(ranges, current)| (ranges, current, palette.editor.find_result))
+            .or_else(|| {
+                occurrences.as_ref().map(|matches| {
+                    (
+                        matches.ranges.as_ref(),
+                        None,
+                        palette.editor.selection_occurrence,
+                    )
+                })
+            });
+
         let cell_width = viewport.cell_width;
         if geometry.is_some() {
             viewport::width::clear(ui.ctx());
@@ -729,9 +774,11 @@ impl Studio {
             ("editor-preview", owner)
         };
         let (mut child, mut scroll) = viewport.scroller(ui, role, scroll_owner, saved_offset);
-        if let Some(track) =
-            inspection::scrollbar_track(gutter.content(), active.document.syntax_format().is_some())
-        {
+        let scrollbar_track = inspection::scrollbar_track(
+            gutter.content(),
+            active.document.syntax_format().is_some(),
+        );
+        if let Some(track) = scrollbar_track {
             scroll = scroll.scroll_bar_rect(track);
         }
         let mut requested_offset = None;
@@ -817,6 +864,13 @@ impl Studio {
             let x = visual
                 .source_caret_x(caret_byte, column, cell_width)
                 .unwrap_or(0.);
+            let scroll_anchor = if let Some(buffer) = &active.editor_buffer
+                && selection_occurrences::take_center(ui.ctx(), owner, buffer.revision, caret_byte)
+            {
+                0.5
+            } else {
+                0.4
+            };
             let offset = if let Some(g) = &geometry {
                 let mut g = g.lock().unwrap();
                 g.set(caret_row, visual.height());
@@ -824,7 +878,7 @@ impl Studio {
                     (x - viewport.gutter.content().width() * 0.4).max(0.),
                     (g.top(caret_row)
                         + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
-                        - viewport.gutter.content().height() * 0.4)
+                        - viewport.gutter.content().height() * scroll_anchor)
                         .clamp(
                             0.,
                             viewport::max_scroll_y(
@@ -835,7 +889,7 @@ impl Studio {
                         ),
                 )
             } else {
-                viewport.reveal_offset(caret_row, x, count)
+                viewport.reveal_offset(caret_row, x, count, scroll_anchor)
             };
             requested_offset = Some(offset);
             actions.push(Action::CaretRevealHandled(active.id));
@@ -926,6 +980,10 @@ impl Studio {
         let mut nbt_popup = None;
         let inspection_status = crate::presentation::SyntaxStatus::from_document(&active.document);
         let mut inspection_caret = None;
+        let stripe_painter = ui
+            .painter()
+            .with_clip_rect(gutter.content().intersect(ui.clip_rect()));
+        let mut stripe_layer = None;
         let draw_rows = |content: &mut Ui, rows: Range<usize>| {
             if let Some(projection) = &projection
                 && let Some(surface) = &mut editor_surface
@@ -1207,7 +1265,7 @@ impl Studio {
                     );
                     painter.extend(shapes);
                 }
-                if let Some((ranges, current)) = matches
+                if let Some((ranges, current, background)) = row_marks
                     && visual.is_mapped()
                 {
                     let first = ranges.partition_point(|r| r.end <= range.start);
@@ -1221,7 +1279,7 @@ impl Studio {
                             origin,
                             0.,
                         ) {
-                            painter.rect_filled(mark, 0., color(palette.editor.find_result));
+                            painter.rect_filled(mark, 0., color(background));
                             if current == Some(first + n) {
                                 painter.rect_stroke(
                                     mark,
@@ -1232,7 +1290,7 @@ impl Studio {
                             }
                         }
                     }
-                } else if let Some(matches) = matches
+                } else if let Some((ranges, current, background)) = row_marks
                     && let Some(shaped_row) = galley.rows.first()
                 {
                     let mut shapes = Vec::new();
@@ -1242,8 +1300,8 @@ impl Studio {
                         shaped_row,
                         &active.document,
                         range.clone(),
-                        matches,
-                        &palette.editor,
+                        (ranges, current),
+                        (background, &palette.editor),
                         &mut shapes,
                     );
                     painter.extend(shapes);
@@ -1389,6 +1447,10 @@ impl Studio {
                 status_occlusion,
                 actions,
             );
+            if occurrences.is_some() {
+                // Та же поверхность отрисовки — после строк, до бегунка ScrollArea.
+                stripe_layer = Some(stripe_painter.add(eframe::egui::Shape::Noop));
+            }
         };
         let output = if let Some(g) = &geometry {
             viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
@@ -1468,7 +1530,52 @@ impl Studio {
             if let Some(bounds) = candidate_inspection_bounds {
                 surface.exclude_control_presses(bounds);
             }
+            let target = stripe_layer
+                .zip(occurrences.as_ref())
+                .and_then(|(layer, matches)| {
+                    let geometry = geometry.as_ref().map(|g| g.lock().unwrap());
+                    selection_occurrences::stripe(
+                        ui,
+                        &stripe_painter,
+                        layer,
+                        selection_occurrences::Stripe {
+                            track: scrollbar_track.unwrap_or(output.inner_rect),
+                            inner: output.inner_rect,
+                            offset_y: output.state.clamped_offset().y,
+                            content_height: output.content_size.y,
+                            obscured: candidate_inspection_bounds,
+                        },
+                        matches,
+                        palette.editor.selection_occurrence_stripe,
+                        |byte| {
+                            let physical = active.document.line_index(byte);
+                            let row = if folding_active {
+                                folding::visual(active, physical)
+                            } else {
+                                physical
+                            };
+                            f32::from(viewport::CONTENT_TOP)
+                                + geometry.as_ref().map_or_else(
+                                    || row as f32 * typography.line_height(),
+                                    |geometry| geometry.top(row),
+                                )
+                        },
+                        &mut surface,
+                    )
+                });
             let input = surface.finish(ui, &palette.editor, actions);
+            if let Some(target) = target
+                && input.as_ref().is_none_or(|batch| {
+                    batch.as_ref().is_ok_and(|batch| {
+                        batch.commands.iter().all(|command| {
+                            matches!(command, crate::presentation::EditorInput::EndTyping)
+                        })
+                    })
+                })
+                && let Some(jump) = selection_occurrences::jump(ui, active, owner, target, actions)
+            {
+                return Some(Ok(jump));
+            }
             surface::find_input::merge(active, search, input)
         });
         if sticky_hovered {
@@ -1902,6 +2009,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: selection,
                 displayed_caret: 7,
             }),
@@ -2029,6 +2137,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: Selection {
                     anchor: end,
                     head: anchor,
@@ -2289,6 +2398,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: Selection {
                     anchor: start,
                     head: end,

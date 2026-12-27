@@ -97,6 +97,8 @@ pub(crate) struct EditorPalette {
     pub inactive_selection: u32,
     pub caret: u32,
     pub find_result: u32,
+    pub selection_occurrence: u32,
+    pub selection_occurrence_stripe: u32,
     pub find_field: u32,
     pub find_border: u32,
     pub find_control_border: u32,
@@ -255,6 +257,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         caret: 0xced0d6,
         // IslandSchemeDark TEXT_SEARCH_RESULT_ATTRIBUTES и ManyIslandsDark Editor.SearchField.
         find_result: 0x114957,
+        selection_occurrence: 0x373B39,
+        selection_occurrence_stripe: 0x5B786A,
         find_field: 0x212326,
         find_border: 0x26282c,
         find_control_border: 0x40434a,

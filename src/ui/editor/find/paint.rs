@@ -20,7 +20,7 @@ pub(in crate::ui::editor) fn mark_row(
     document: &PreviewText,
     line: Range<usize>,
     matches: (&[Range<usize>], Option<usize>),
-    palette: &EditorPalette,
+    (background, palette): (u32, &EditorPalette),
     shapes: &mut Vec<Shape>,
 ) {
     let (ranges, current) = matches;
@@ -49,7 +49,7 @@ pub(in crate::ui::editor) fn mark_row(
         let right = origin.x + row.pos.x + row.x_offset(CharIndex(column));
         if right > bounds.left() {
             let rect = Rect::from_min_max(pos2(left, y), pos2(right, y + row.height()));
-            shapes.push(Shape::rect_filled(rect, 0., color(palette.find_result)));
+            shapes.push(Shape::rect_filled(rect, 0., color(background)));
             if current == Some(first + offset) {
                 shapes.push(Shape::rect_stroke(
                     rect,

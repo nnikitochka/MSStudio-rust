@@ -657,3 +657,96 @@ fn log_uses_shared_find_only_open_and_close_without_replace() {
     retain_log_viewer(&ctx, None);
     assert!(get().is_none());
 }
+
+fn occurrence_rects(output: FullOutput, rgb: u32) -> Vec<Rect> {
+    fn gather(shape: &Shape, fill: eframe::egui::Color32, result: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(shape) if shape.fill == fill => result.push(shape.rect),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, fill, result)),
+            _ => {}
+        }
+    }
+
+    let mut result = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, crate::ui::widgets::color(rgb), &mut result);
+    }
+    output.drop_without_applying_deltas();
+    result
+}
+
+fn occurrence_stripes(h: &mut Harness) -> Vec<Rect> {
+    occurrence_rects(h.draw_frame(AREA, vec![], Modifiers::NONE), 0x5B786A)
+}
+
+#[test]
+fn selection_occurrences_paint_text_and_short_document_marks_and_jump() {
+    // Обычный просмотр с полным каноническим буфером тоже поддерживает метки.
+    let mut h = Harness::new("one\ntwo ONE\nTHREE one\n", false);
+    h.select(3);
+    let background = occurrence_rects(h.draw_frame(AREA, vec![], Modifiers::NONE), 0x373B39);
+    assert_eq!(background.len(), 2);
+    let stripe = occurrence_stripes(&mut h);
+    assert_eq!(stripe.len(), 2);
+    assert!(
+        stripe
+            .iter()
+            .all(|rect| rect.width() == 14. && rect.height() == 2.)
+    );
+    assert!((stripe[1].top() - stripe[0].top() - 22.).abs() <= 1.);
+    let at = pos2(stripe[1].left() + 2., stripe[1].center().y);
+    h.click(at.x, at.y);
+    let expected = h.source().rfind("one").unwrap();
+    let selected = h.doc.editor_buffer.as_ref().unwrap().primary;
+    assert_eq!(selected.range(), expected..expected);
+    assert!(occurrence_stripes(&mut h).is_empty());
+}
+
+#[test]
+fn selection_occurrences_respect_find_options_and_not_find_selection_on_close() {
+    let mut h = Harness::new("one\nONE\nnone\none\n", true);
+    h.select(3);
+    assert_eq!(occurrence_stripes(&mut h).len(), 3);
+
+    h.key(KeyboardKey::F, CTRL);
+    h.click_control("find-case-button");
+    h.click_control("find-words-button");
+    assert!(occurrence_stripes(&mut h).is_empty());
+    h.key(KeyboardKey::Escape, Modifiers::NONE);
+    assert!(occurrence_stripes(&mut h).is_empty());
+    h.select(0);
+    h.frame(vec![], Modifiers::NONE);
+    h.select(3);
+    assert_eq!(occurrence_stripes(&mut h).len(), 1);
+    h.select(5);
+    assert!(occurrence_stripes(&mut h).is_empty());
+}
+
+#[test]
+fn selection_occurrences_mark_click_centers_offscreen_line() {
+    let source = format!(
+        "begin needle\n{}needle target\n{}",
+        "row\n".repeat(90),
+        "row\n".repeat(60)
+    );
+    let mut h = Harness::new(&source, true);
+    test_fixture::select(
+        &mut h.workspace,
+        &mut h.doc,
+        Selection {
+            anchor: 6,
+            head: 12,
+        },
+    );
+    let marks = occurrence_stripes(&mut h);
+    assert_eq!(marks.len(), 1);
+    let at = pos2(marks[0].left() + 2., marks[0].center().y);
+    h.click(at.x, at.y);
+    let expected = source.rfind("needle").unwrap();
+    assert_eq!(
+        h.doc.editor_buffer.as_ref().unwrap().primary.range(),
+        expected..expected
+    );
+    let offset = h.doc.scroll.unwrap()[1] as f32;
+    assert!((91. * 22. - offset - AREA.height() * 0.5).abs() <= 4.);
+}

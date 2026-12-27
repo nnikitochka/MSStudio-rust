@@ -7,15 +7,16 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 pub(super) const QUERY_LIMIT: usize = 256;
 pub(super) const REPLACEMENT_LIMIT: usize = 4096;
 const MATCH_LIMIT: usize = 10_000;
+const SCAN_BLOCK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Options {
+pub(in crate::ui::editor) struct Options {
     pub case: bool,
     pub words: bool,
 }
 
 #[derive(Default)]
-pub(super) struct Matches {
+pub(in crate::ui::editor) struct Matches {
     pub ranges: Vec<Range<usize>>,
     pub limited: bool,
 }
@@ -26,11 +27,48 @@ impl Matches {
     }
 
     fn collect_up_to(text: &str, query: &str, options: Options, limit: usize) -> Self {
-        let mut result = Self::default();
         if query.is_empty() || query.chars().count() > QUERY_LIMIT || query.contains(['\n', '\r']) {
-            return result;
+            return Self::default();
         }
-        let ascii = (!options.case
+        Self::scan_literal(text, query, options, limit, true, || false).unwrap_or_default()
+    }
+
+    /// Выделение не проходит через ограничения текстового поля поиска и
+    /// не копирует документ для сравнения регистра. Остановка атомарна:
+    /// на 51-м совпадении не публикуются даже первые 50.
+    pub(in crate::ui::editor) fn selection_occurrences(
+        text: &str,
+        selection: Range<usize>,
+        options: Options,
+        cancelled: impl FnMut() -> bool,
+    ) -> Option<Vec<Range<usize>>> {
+        let query = text.get(selection.clone())?;
+        if query.trim().is_empty() || query.contains('\n') {
+            return Some(Vec::new());
+        }
+        let result = Self::scan_literal(text, query, options, 50, false, cancelled)?;
+        if result.limited {
+            return Some(Vec::new());
+        }
+        let mut ranges = result.ranges;
+        ranges.retain(|range| range != &selection);
+        Some(ranges)
+    }
+
+    fn scan_literal(
+        text: &str,
+        query: &str,
+        options: Options,
+        limit: usize,
+        allow_document_copy: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        if cancelled() {
+            return None;
+        }
+        let mut result = Self::default();
+        let ascii = (allow_document_copy
+            && !options.case
             && query.is_ascii()
             && text.len() as u64 <= msstudio::projects::MAX_FILE_BYTES
             && text.is_ascii())
@@ -40,25 +78,45 @@ impl Matches {
         } else {
             // Экранированный литерал, не произвольное выражение. Unicode simple
             // case folding не теряет исходные границы (например, k ↔ K).
-            RegexBuilder::new(&escape(query))
-                .case_insensitive(true)
-                .build()
-                .ok()
+            Some(
+                RegexBuilder::new(&escape(query))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()?,
+            )
         };
         let (search_text, search_query) = ascii.as_ref().map_or((text, query), |(text, query)| {
             (text.as_str(), query.as_str())
         });
         let mut from = 0;
+        let mut block_end = if allow_document_copy { text.len() } else { 0 };
+        let mut search_end = block_end;
         while from < text.len() {
+            if cancelled() {
+                return None;
+            }
+            if from >= block_end {
+                block_end = text.ceil_char_boundary((from + SCAN_BLOCK).min(text.len()));
+                // Длина UTF-8 после Unicode case folding может отличаться.
+                // Запас нужен только для совпадения, начатого в этом блоке.
+                search_end =
+                    text.ceil_char_boundary((block_end + 4 * search_query.len()).min(text.len()));
+            }
+            let search = &search_text[from..search_end];
             let found = if let Some(pattern) = &pattern {
-                pattern.find_at(text, from).map(|found| found.range())
+                pattern
+                    .find(search)
+                    .map(|found| from + found.start()..from + found.end())
             } else {
-                search_text[from..].find(search_query).map(|index| {
+                search.find(search_query).map(|index| {
                     let start = from + index;
                     start..start + search_query.len()
                 })
             };
-            let Some(range) = found else { break };
+            let Some(range) = found.filter(|range| range.start < block_end) else {
+                from = block_end;
+                continue;
+            };
             if options.words && !whole_word(text, &range) {
                 // Отброшенное совпадение может перекрывать следующее.
                 from = range.start + text[range.start..].chars().next().unwrap().len_utf8();
@@ -71,7 +129,7 @@ impl Matches {
             from = range.end;
             result.ranges.push(range);
         }
-        result
+        Some(result)
     }
 
     pub fn near(&self, byte: usize) -> Option<usize> {
@@ -250,6 +308,86 @@ mod tests {
         assert_eq!(edit.range, 0..3);
         assert_eq!(edit.text, "🌳 🌳");
         assert_eq!(edit.range.start + edit.text.len(), 9);
+    }
+
+    #[test]
+    fn selection_occurrences_literal_case_word_and_nonoverlapping() {
+        let text = "a.a A.A xa.a a.a_ (a.a)\nёж ЁЖ ёжик";
+        let found = |range, options| {
+            Matches::selection_occurrences(text, range, options, || false)
+                .unwrap()
+                .into_iter()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found(0..3, Options::default()),
+            ["A.A", "a.a", "a.a", "a.a"]
+        );
+        assert_eq!(
+            found(
+                0..3,
+                Options {
+                    words: true,
+                    case: true
+                }
+            ),
+            ["a.a"]
+        );
+        let at = text.find("ёж").unwrap();
+        assert_eq!(
+            found(
+                at..at + 4,
+                Options {
+                    words: true,
+                    case: false
+                }
+            ),
+            ["ЁЖ"]
+        );
+        let overlapping =
+            Matches::selection_occurrences("aaaaa", 1..3, Options::default(), || false);
+        assert_eq!(overlapping.unwrap(), [0..2, 2..4]);
+        for range in [0..0, 3..4, 17..25] {
+            let text = "abc                \ndefgh";
+            assert!(
+                Matches::selection_occurrences(text, range, Options::default(), || false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn selection_occurrences_drop_all_on_51st_and_do_not_limit_query_length() {
+        let fifty = "x ".repeat(50);
+        let fifty_one = format!("{fifty}x");
+        let matches = |text| {
+            Matches::selection_occurrences(text, 0..1, Options::default(), || false).unwrap()
+        };
+        assert_eq!(matches(&fifty).len(), 49);
+        assert!(matches(&fifty_one).is_empty());
+
+        let query = "Ё.m?".repeat(96);
+        let alternate = query.to_lowercase();
+        let text = format!("{query}\n{alternate}");
+        let got =
+            Matches::selection_occurrences(&text, 0..query.len(), Options::default(), || false);
+        assert_eq!(got.unwrap(), [query.len() + 1..text.len()]);
+    }
+
+    #[test]
+    fn selection_scan_cancels_between_blocks_and_preserves_cross_boundary_matches() {
+        let text = format!("Kabc {}KAbc", " ".repeat(SCAN_BLOCK - 7));
+        let got = Matches::selection_occurrences(&text, 0..4, Options::default(), || false);
+        assert_eq!(got.unwrap(), [text.find('K').unwrap()..text.len()]);
+        let no_match = format!("key {}", " ".repeat(4 * SCAN_BLOCK));
+        let mut calls = 0;
+        let stopped = Matches::selection_occurrences(&no_match, 0..3, Options::default(), || {
+            calls += 1;
+            calls == 4
+        });
+        assert!(stopped.is_none());
     }
 
     #[test]
