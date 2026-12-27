@@ -43,6 +43,28 @@ impl PluginTreeState {
     }
 }
 
+/// Индекс только запрошенных путей: размер зависит от числа восстановленных
+/// вкладок/черновиков, а не от количества файлов в дереве сборки.
+fn locate_session_files<'a, 'b>(
+    wanted: impl Iterator<Item = &'a ProjectFileId>,
+    indexed: impl Iterator<Item = (FileId, &'b ProjectFileId)>,
+) -> HashMap<&'a ProjectFileId, Option<FileId>> {
+    let mut ids: HashMap<_, _> = wanted.map(|path| (path, None)).collect();
+    let mut missing = ids.len();
+    if missing != 0 {
+        for (file, path) in indexed {
+            if let Some(slot @ None) = ids.get_mut(path) {
+                *slot = Some(file);
+                missing -= 1;
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    ids
+}
+
 impl Workspace {
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -548,6 +570,12 @@ impl Workspace {
         })
     }
 
+    fn indexed_session_files(&self) -> impl Iterator<Item = (FileId, &ProjectFileId)> {
+        self.files
+            .iter()
+            .filter_map(|(&id, meta)| Some((id, meta.source.as_ref()?)))
+    }
+
     pub(crate) fn restore_recovery(
         &mut self,
         paths: &[ProjectFileId],
@@ -563,11 +591,9 @@ impl Workspace {
         }
         let selected = self.active_file;
         let mut skipped = false;
+        let mut ids = locate_session_files(paths.iter(), self.indexed_session_files());
         for path in paths {
-            let existing = self
-                .files
-                .iter()
-                .find_map(|(&id, meta)| (meta.source.as_ref() == Some(path)).then_some(id));
+            let existing = ids.get(path).copied().flatten();
             if existing.is_some_and(|id| self.has_preview(id)) {
                 continue;
             }
@@ -586,6 +612,9 @@ impl Workspace {
                 }
                 skipped = true;
                 continue;
+            }
+            if existing.is_none() {
+                ids.insert(path, Some(id));
             }
             if background {
                 self.background_files.insert(id);
@@ -669,23 +698,15 @@ impl Workspace {
         self.inactive_plugins_selection.clear();
 
         // Сопоставляем лишь сохранённые ссылки, а не строим второй индекс 60k файлов.
-        let wanted_files: HashSet<_> = state
-            .tabs
-            .iter()
-            .take(MAX_TABS)
-            .map(|tab| &tab.file)
-            .filter(|file| current.contains(&file.root_id()))
-            .collect();
-        let ids: HashMap<_, _> = self
-            .files
-            .iter()
-            .filter_map(|(&id, meta)| {
-                let source = meta.source.as_ref()?;
-                wanted_files
-                    .contains(source)
-                    .then_some((source.clone(), id))
-            })
-            .collect();
+        let ids = locate_session_files(
+            state
+                .tabs
+                .iter()
+                .take(MAX_TABS)
+                .map(|tab| &tab.file)
+                .filter(|file| current.contains(&file.root_id())),
+            self.indexed_session_files(),
+        );
 
         self.tree_selection_by_root = state
             .tree_selection_by_root
@@ -761,7 +782,7 @@ impl Workspace {
         // всех файлов. Реальный снимок нужен пока только активной вкладке.
         let mut skipped = false;
         for tab in state.tabs.iter().take(MAX_TABS) {
-            let Some(&id) = ids.get(&tab.file) else {
+            let Some(id) = ids.get(&tab.file).copied().flatten() else {
                 skipped = true;
                 continue;
             };
@@ -781,7 +802,7 @@ impl Workspace {
         let active = state
             .active
             .as_ref()
-            .and_then(|path| ids.get(path).copied())
+            .and_then(|path| ids.get(path).copied().flatten())
             .filter(|file| self.open_files.contains(file) && !self.background_files.contains(file))
             .or_else(|| {
                 self.open_files
@@ -882,4 +903,47 @@ fn retain_saved(
 pub fn tree_group_cost(group: &TreeSelectionGroup) -> usize {
     128 + tree_selection_cost(&group.anchor)
         + group.members.iter().map(tree_selection_cost).sum::<usize>()
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn recovery_lookup_scans_sixty_thousand_entries_at_most_once_for_thirty_two_paths() {
+        let root = serde_json::from_str("1").unwrap();
+        let other = serde_json::from_str("2").unwrap();
+        let file =
+            |root, index| ProjectFileId::new(root, format!("plugins/demo/{index}.yml").into());
+        let index: Vec<_> = (0..60_000).map(|id| file(root, id)).collect();
+        let visits = Cell::new(0);
+        let indexed = || {
+            index.iter().enumerate().map(|(i, path)| {
+                visits.set(visits.get() + 1);
+                (FileId::Live(i as u32), path)
+            })
+        };
+        let mut wanted: Vec<_> = (0..31).map(|id| file(root, id * 1_900)).collect();
+        wanted.push(file(other, 0));
+        let found = locate_session_files(wanted.iter(), indexed());
+        assert_eq!(found.len(), wanted.len());
+        assert_eq!(visits.get(), index.len());
+        for (i, request) in wanted[..31].iter().enumerate() {
+            assert_eq!(found[request], Some(FileId::Live(i as u32 * 1_900)));
+        }
+        assert_eq!(
+            found[&wanted[31]], None,
+            "тот же путь другой сборки не подходит"
+        );
+
+        visits.set(0);
+        assert!(locate_session_files(std::iter::empty(), indexed()).is_empty());
+        assert_eq!(visits.get(), 0);
+        let duplicate = [&index[2], &index[2]];
+        let found = locate_session_files(duplicate.into_iter(), indexed());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&index[2]], Some(FileId::Live(2)));
+        assert_eq!(visits.get(), 3);
+    }
 }

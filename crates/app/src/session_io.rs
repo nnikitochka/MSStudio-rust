@@ -24,7 +24,7 @@ pub enum SessionEvent {
 }
 
 pub struct SessionIo {
-    latest: Arc<Mutex<Option<SessionState>>>,
+    latest: Arc<Mutex<Option<Arc<SessionState>>>>,
     wake: Option<SyncSender<()>>,
     events: Receiver<SessionEvent>,
     done: Receiver<bool>,
@@ -129,7 +129,7 @@ impl SessionIo {
         self.events.try_recv().ok()
     }
 
-    pub fn save_latest(&self, state: SessionState) -> bool {
+    pub fn save_latest(&self, state: Arc<SessionState>) -> bool {
         let Some(wake) = self.wake.as_ref() else {
             return false;
         };
@@ -157,13 +157,16 @@ impl SessionIo {
 
 fn save_with_limit(
     repo: &SessionRepository,
-    mut state: SessionState,
+    mut state: Arc<SessionState>,
 ) -> Result<bool, SessionError> {
     let mut limited = false;
     loop {
         match repo.save(&state) {
             Ok(()) => return Ok(limited),
             Err(SessionError::StateTooLarge) => {
+                // Обычно сохранение читает тот же неизменяемый снимок, что UI.
+                // Копия понадобится только если фактически нужно урезать данные.
+                let state = Arc::make_mut(&mut state);
                 // Сохраняем текущий проект прежде старых. Обрезаем только метаданные,
                 // ни одного изменения на сервере.
                 if let Some(index) = state
@@ -229,10 +232,44 @@ mod tests {
         let mut state = SessionState::default();
         for width in 1000..1080 {
             state.window.inner_size[0] = width as f32;
-            assert!(worker.save_latest(state.clone()));
+            assert!(worker.save_latest(Arc::new(state.clone())));
         }
         assert!(worker.finish());
         assert_eq!(repo.load().unwrap(), state);
+    }
+
+    #[test]
+    fn worker_retains_only_the_latest_shared_snapshot_during_resize() {
+        let temp = Sandbox::new();
+        let repo = SessionRepository::new(temp.0.join("config"));
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(Some(wait));
+        let mut worker = SessionIo::start(
+            Arc::new(move || {
+                if let Some(wait) = wait.lock().unwrap().take() {
+                    let _ = wait.recv_timeout(Duration::from_secs(5));
+                }
+            }),
+            Ok(repo.clone()),
+        );
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            SessionEvent::Loaded(Ok(_))
+        ));
+        let old = Arc::new(SessionState::default());
+        let mut changed = SessionState::default();
+        changed.window.inner_size[0] = 1479.0;
+        let current = Arc::new(changed);
+        assert!(worker.save_latest(old.clone()));
+        assert!(worker.save_latest(current.clone()));
+        {
+            let pending = worker.latest.lock().unwrap();
+            assert!(Arc::ptr_eq(pending.as_ref().unwrap(), &current));
+            assert_eq!(Arc::strong_count(&old), 1);
+        }
+        resume.send(()).unwrap();
+        assert!(worker.finish());
+        assert_eq!(repo.load().unwrap(), *current);
     }
 
     #[test]
@@ -246,7 +283,7 @@ mod tests {
             worker.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             SessionEvent::Loaded(Err(_))
         ));
-        assert!(worker.save_latest(SessionState::default()));
+        assert!(worker.save_latest(Arc::new(SessionState::default())));
         assert!(!worker.finish());
     }
 }
