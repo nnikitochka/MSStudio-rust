@@ -4,8 +4,10 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -17,7 +19,7 @@ public final class ExtensionBuilder {
     public ExtensionBuilder(String id, String... relativeFile) {
         manifest.addProperty("api_version", 1);
         manifest.addProperty("id", Objects.requireNonNull(id));
-        manifest.add("file", strings(List.of(relativeFile)));
+        manifest.add("file", strings(Arrays.asList(relativeFile)));
         manifest.add("rules", rules);
     }
 
@@ -52,13 +54,14 @@ public final class ExtensionBuilder {
     }
 
     public void write(Path destination) throws IOException {
-        Files.writeString(destination, new GsonBuilder().setPrettyPrinting().create().toJson(manifest) + "\n");
+        String json = new GsonBuilder().setPrettyPrinting().create().toJson(manifest) + "\n";
+        Files.write(destination, json.getBytes(StandardCharsets.UTF_8));
     }
 
     private ExtensionBuilder add(JsonObject constraint, String[] path) {
         if (path.length == 0) throw new IllegalArgumentException("Empty configuration path");
         JsonObject rule = new JsonObject();
-        rule.add("path", strings(List.of(path)));
+        rule.add("path", strings(Arrays.asList(path)));
         rule.add("constraint", constraint);
         rules.add(rule);
         return this;
