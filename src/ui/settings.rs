@@ -662,6 +662,17 @@ impl Studio {
                                         }
                                     });
                             });
+                            let mut highlight = model.draft.highlight_selection_occurrences;
+                            if ui
+                                .checkbox(
+                                    &mut highlight,
+                                    t.text(Key::SettingsHighlightSelectionOccurrences),
+                                )
+                                .changed()
+                            {
+                                actions
+                                    .push(SettingsAction::HighlightSelectionOccurrences(highlight));
+                            }
                         });
                 } else if model.page == Some(SettingsPage::ColorPreview) {
                     let mut page = section(

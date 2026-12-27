@@ -23,10 +23,10 @@ use crate::{
 
 use super::{keyboard_commands::primary_modifier, surface::widget_id};
 
-use query::{Matches, Options, QUERY_LIMIT};
+use query::QUERY_LIMIT;
 
 pub(super) use paint::mark_row;
-pub(super) use query::Edit;
+pub(super) use query::{Edit, Matches, Options};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -90,6 +90,7 @@ pub(super) struct EditorFind {
     pub edit: Option<Edit>,
     pub field_focus: bool,
     pub rejected: bool,
+    pub open: bool,
 }
 
 impl EditorFind {
@@ -136,6 +137,19 @@ impl State {
             .get(self.current?)
             .cloned()
     }
+}
+
+// Cc/W относятся к последнему поиску в файле проекта: запрос, выбор
+// текущего результата и раскрытие панели по-прежнему принадлежат вкладке.
+fn occurrence_options_id() -> Id {
+    Id::unique("editor-find-project-occurrence-options")
+}
+
+pub(super) fn occurrence_options(context: &Context, epoch: u64) -> Options {
+    context
+        .data(|data| data.get_temp::<(u64, Options)>(occurrence_options_id()))
+        .filter(|(owner, _)| *owner == epoch)
+        .map_or_else(Options::default, |(_, options)| options)
 }
 
 fn state_id(widget: Id) -> Id {
@@ -408,6 +422,7 @@ pub(super) fn render(
     let widget = widget_id(doc.epoch, doc.id, doc.generation);
     let target = FindTarget {
         widget,
+        project_epoch: Some(doc.epoch),
         source: &doc.document.text,
         editor_active,
         editable: doc.editable,
@@ -424,6 +439,7 @@ pub(super) fn render(
 
 struct FindTarget<'a> {
     widget: Id,
+    project_epoch: Option<u64>,
     source: &'a TextSource,
     editor_active: bool,
     editable: bool,
@@ -446,6 +462,7 @@ fn render_target<'a>(
 ) -> (Rect, EditorFind) {
     let FindTarget {
         widget,
+        project_epoch,
         source,
         editor_active,
         editable,
@@ -482,6 +499,9 @@ fn render_target<'a>(
         state.mode = Some(Mode::Find);
     }
     if let Some(mode) = open {
+        if let Some(epoch) = project_epoch {
+            state.options = occurrence_options(ui.ctx(), epoch);
+        }
         state.mode = Some(if mode == Mode::Replace && !editable {
             Mode::Find
         } else {
@@ -544,6 +564,7 @@ fn render_target<'a>(
     let before_input = keyboard
         .replacement_before_input
         .then(|| state.replacement.clone());
+    let options_before = state.options;
     let mut draw = |ui: &mut Ui| {
         bar::render(
             ui,
@@ -590,6 +611,13 @@ fn render_target<'a>(
         if let Some(field) = next_focus {
             ui.memory_mut(|mem| mem.request_focus(field));
         }
+    }
+    if enabled
+        && options_before != state.options
+        && let Some(epoch) = project_epoch
+    {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(occurrence_options_id(), (epoch, state.options)));
     }
     if keyboard.close || buttons.close {
         let jump = state.match_range();
@@ -670,6 +698,7 @@ fn render_target<'a>(
         edit,
         rejected,
         select_jump: false,
+        open: true,
         field_focus: composing || bar::focused(ui.ctx(), widget).is_some(),
     };
     if ui.is_enabled() {
@@ -749,6 +778,7 @@ pub(in crate::ui) fn render_log(
     }
     let target = FindTarget {
         widget,
+        project_epoch: None,
         source: &source,
         editor_active,
         editable: false,

@@ -1,6 +1,6 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
-    Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, PreviewMode, Row, Styled, Value,
+    Batch, BitmapView, CUSTOM_FONT, FrameConfig, PreviewMode, Row, Styled, Value, accepts_batch,
     clear, publish, release_unseen, set_config, take_request,
 };
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
     },
     theme::ISLAND_DARK,
     ui::widgets::color,
+    workspace::TextSource,
 };
 use eframe::egui::{self, Context, FontData, FontFamily, TextureOptions};
 use msstudio::{
@@ -64,7 +65,6 @@ fn poll<T>(rx: &Receiver<T>) -> Option<Option<T>> {
 
 struct ResourceJob {
     version: String,
-    download: bool,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<Option<FontBundle>, FontError>>,
 }
@@ -86,6 +86,7 @@ struct PreviewJob {
     batch: Batch,
     rx: Receiver<Vec<(usize, PreparedRow)>>,
 }
+#[derive(Default)]
 struct PreparedRow {
     raw: String,
     values: Vec<Prepared>,
@@ -107,6 +108,7 @@ pub(in crate::ui) struct Runtime {
     status: Status,
     bundle: Option<Arc<FontBundle>>,
     resource: Option<ResourceJob>,
+    download_resource: Option<ResourceJob>,
     queued_download: Option<String>,
     picker: Option<PickerJob>,
     custom: Option<CustomJob>,
@@ -221,23 +223,55 @@ impl Runtime {
         }) else {
             return false;
         };
-        self.resource = Some(ResourceJob {
+        let slot = if download {
+            &mut self.download_resource
+        } else {
+            &mut self.resource
+        };
+        *slot = Some(ResourceJob {
             version,
-            download,
             cancel,
             rx,
         });
         true
     }
+
+    fn awaiting_local_bundle(&self, needed: bool) -> bool {
+        needed
+            && self.bundle.is_none()
+            && self.target_version.as_ref().is_some_and(|target| {
+                !self.checked
+                    || self
+                        .resource
+                        .as_ref()
+                        .is_some_and(|job| &job.version == target)
+            })
+    }
+
+    fn resource_status(&self) -> Status {
+        let current = |job: &ResourceJob| self.target_version.as_ref() == Some(&job.version);
+        if self.download_resource.as_ref().is_some_and(current) {
+            Status::Loading
+        } else if let Some(bundle) = &self.bundle {
+            if bundle.partial {
+                Status::Partial
+            } else {
+                Status::Ready
+            }
+        } else if self.resource.as_ref().is_some_and(current) {
+            Status::Loading
+        } else {
+            self.status
+        }
+    }
+
     pub(in crate::ui) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
         if self.progress.take_cancel() {
             if self.queued_download.take().is_some() {
                 self.progress.finish(Err(FontError::Cancelled));
                 self.checked = false;
                 self.status = Status::Missing;
-            } else if let Some(job) = &self.resource
-                && job.download
-            {
+            } else if let Some(job) = &self.download_resource {
                 job.cancel.store(true, Ordering::Release);
             }
         }
@@ -280,21 +314,32 @@ impl Runtime {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontInvalid);
             }
         }
-        if let Some(result) = self.resource.as_ref().and_then(|job| poll(&job.rx)) {
-            let job = self.resource.take().unwrap();
+        for download in [false, true] {
+            let slot = if download {
+                &mut self.download_resource
+            } else {
+                &mut self.resource
+            };
+            let Some(result) = slot.as_ref().and_then(|job| poll(&job.rx)) else {
+                continue;
+            };
+            let job = slot.take().unwrap();
             let outcome = result.unwrap_or(Err(FontError::Storage));
-            if job.download {
+            if download {
                 self.progress
                     .finish(outcome.as_ref().map_err(|error| *error).and_then(|bundle| {
                         bundle.as_ref().map(|b| b.partial).ok_or(FontError::Storage)
                     }));
             }
-            if (job.download || self.target_version.as_ref() == Some(&job.version))
+            let same_version = self.target_version.as_ref() == Some(&job.version);
+            if (download || same_version)
                 && outcome.as_ref().is_err_and(|e| *e != FontError::Cancelled)
             {
                 state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
             }
-            if self.target_version.as_ref() == Some(&job.version) {
+            // Скачивание могло уже доставить этот архив; поздняя проверка
+            // не должна затирать опубликованный результат или сбрасывать строки.
+            if same_version && (download || self.bundle.is_none()) {
                 self.checked = true;
                 match outcome {
                     Ok(Some(bundle)) => {
@@ -304,45 +349,41 @@ impl Runtime {
                             Status::Ready
                         };
                         if needs_bundle {
-                            self.bundle = Some(Arc::new(bundle));
+                            if self.bundle.as_ref().is_none_or(|current| current.partial) {
+                                self.bundle = Some(Arc::new(bundle));
+                                self.new_generation(ctx);
+                            }
                         } else {
                             self.checked = false;
-                        }
-                        if self.queued_download.as_ref() == Some(&job.version) {
-                            self.queued_download = None;
                         }
                     }
                     Ok(None) => self.status = Status::Missing,
                     Err(FontError::Cancelled) => self.status = Status::Missing,
                     Err(_) => self.status = Status::Failed,
                 }
-                self.new_generation(ctx);
             }
         }
-        if self.resource.is_none() {
-            if let Some(version) = self.queued_download.take() {
-                if !self.start_resource(ctx, version, true) {
-                    self.progress.finish(Err(FontError::Storage));
-                    self.status = Status::Failed;
-                    state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
-                }
-            } else if needs_bundle
-                && !self.checked
-                && let Some(version) = self.target_version.clone()
-            {
-                self.checked = true;
-                if !self.start_resource(ctx, version, false) {
-                    self.status = Status::Failed;
-                }
-            }
-        }
-        if self
-            .resource
-            .as_ref()
-            .is_some_and(|job| self.target_version.as_ref() == Some(&job.version))
+        // Явная сетевая операция не задерживает открытие версии, уже
+        // сохранённой на диске. Проверка читает атомарно опубликованный архив.
+        if self.download_resource.is_none()
+            && let Some(version) = self.queued_download.take()
+            && !self.start_resource(ctx, version, true)
         {
-            self.status = Status::Loading;
+            self.progress.finish(Err(FontError::Storage));
+            self.status = Status::Failed;
+            state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
         }
+        if self.resource.is_none()
+            && needs_bundle
+            && !self.checked
+            && let Some(version) = self.target_version.clone()
+        {
+            self.checked = true;
+            if !self.start_resource(ctx, version, false) {
+                self.status = Status::Failed;
+            }
+        }
+        self.status = self.resource_status();
         if settings_open {
             if state.set_color_preview_resource(self.target_version.clone(), self.status) {
                 ctx.request_repaint();
@@ -400,8 +441,22 @@ impl Runtime {
         if let Some(result) = self.preview.as_ref().and_then(|job| poll(&job.rx)) {
             let job = self.preview.take().unwrap();
             if job.batch.generation == self.revision
-                && let Some(result) = result
+                && let TextSource::Buffer(source) = &job.batch.document.text
+                && state
+                    .color_preview_target()
+                    .is_some_and(|(epoch, id, generation, revision)| {
+                        super::super::surface::widget_id(epoch, id, generation) == job.batch.owner
+                            && source.revision() == revision
+                    })
+                && accepts_batch(ctx, &job.batch)
             {
+                let result = result.unwrap_or_else(|| {
+                    job.batch
+                        .rows
+                        .iter()
+                        .map(|&line| (line, PreparedRow::default()))
+                        .collect()
+                });
                 let rows = result
                     .into_iter()
                     .map(|(index, row)| {
@@ -445,13 +500,31 @@ impl Runtime {
                 publish(ctx, &job.batch, rows);
             }
         }
+        let resources_pending = match &prefs.font {
+            ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
+            ColorPreviewFont::Custom(path) => {
+                self.custom_checked.as_ref() != Some(path) && self.custom.is_some()
+            }
+            ColorPreviewFont::Ide => false,
+        };
+        let analysis_pending = enabled
+            .then(|| state.color_preview_target())
+            .flatten()
+            .and_then(|(epoch, id, generation, _)| {
+                state
+                    .color_preview_waits_for_analysis(id)
+                    .then(|| super::super::surface::widget_id(epoch, id, generation))
+            });
         set_config(
             ctx,
             FrameConfig {
                 generation: self.revision,
                 enabled: self.enabled,
                 mode: self.mode,
-                include_plain: self.desired.plain_values && self.mode != PreviewMode::Ide,
+                include_plain: self.desired.plain_values
+                    && (self.mode != PreviewMode::Ide || resources_pending),
+                resources_pending,
+                analysis_pending,
             },
         );
     }
@@ -461,7 +534,7 @@ impl Runtime {
         let Some(batch) = take_request(ctx) else {
             return;
         };
-        if !self.enabled || batch.generation != self.revision || self.preview.is_some() {
+        if !self.enabled || self.preview.is_some() || !accepts_batch(ctx, &batch) {
             return;
         }
         let work = batch.clone();
@@ -488,7 +561,7 @@ impl Runtime {
                 .ok()
             });
             if let Some(glyphs) = glyphs {
-                let mut remaining = MAX_BITMAP_BYTES;
+                let mut remaining = work.bitmap_budget;
                 for value in rows.iter_mut().flat_map(|(_, r)| r.values.iter_mut()) {
                     if remaining == 0 {
                         break;
@@ -509,6 +582,22 @@ impl Runtime {
             rows
         }) {
             self.preview = Some(PreviewJob { batch, rx });
+        } else {
+            // Сбой запуска задачи не оставляет первое открытие пустым навсегда.
+            let rows = batch
+                .rows
+                .iter()
+                .map(|&line| {
+                    (
+                        line,
+                        Row {
+                            raw: String::new(),
+                            values: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+            publish(ctx, &batch, rows);
         }
     }
 }
@@ -561,7 +650,11 @@ fn prepare_row(
         });
     }
     PreparedRow {
-        raw: raw.to_owned(),
+        raw: if values.is_empty() {
+            String::new()
+        } else {
+            raw.to_owned()
+        },
         values,
     }
 }
@@ -570,6 +663,99 @@ fn prepare_row(
 mod tests {
     use super::*;
     use std::path::Path;
+    #[test]
+    fn new_tab_waits_for_its_local_font_even_while_another_version_is_read() {
+        let (_tx, rx) = mpsc::channel();
+        let mut runtime = Runtime {
+            target_version: Some("26.2".into()),
+            resource: Some(ResourceJob {
+                version: "26.1".into(),
+                cancel: Arc::default(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        assert!(runtime.awaiting_local_bundle(true));
+        assert!(!runtime.awaiting_local_bundle(false));
+        runtime.resource.as_mut().unwrap().version = "26.2".into();
+        runtime.checked = true;
+        assert!(runtime.awaiting_local_bundle(true));
+        runtime.download_resource = runtime.resource.take();
+        // Проверка уже завершилась отсутствием архива. Ручная сеть не
+        // удерживает текст, пока могла бы работать штатная раскладка.
+        assert!(!runtime.awaiting_local_bundle(true));
+    }
+
+    #[test]
+    fn ready_bundle_status_survives_late_local_check() {
+        let (_tx, rx) = mpsc::channel();
+        let mut runtime = Runtime {
+            target_version: Some("26.2".into()),
+            bundle: Some(Arc::new(FontBundle {
+                version: "26.2".into(),
+                partial: false,
+                providers: Vec::new(),
+            })),
+            status: Status::Loading,
+            resource: Some(ResourceJob {
+                version: "26.2".into(),
+                cancel: Arc::default(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(runtime.resource_status(), Status::Ready);
+        runtime.resource = None;
+        assert_eq!(runtime.resource_status(), Status::Ready);
+    }
+
+    #[test]
+    fn same_tall_viewport_does_not_request_rows_outside_the_budget() {
+        use crate::ui::editor::test_fixture;
+        let cap = super::super::MAX_ROWS;
+        let source = (0..cap + 3)
+            .map(|row| format!("name{row}: '&aValue'\n"))
+            .collect::<String>();
+        let (_, document) = test_fixture::editor(&source, "tall.yml", true);
+        let ctx = Context::default();
+        set_config(
+            &ctx,
+            FrameConfig {
+                generation: 1,
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        super::super::begin(&ctx, &document, false);
+        let verify = |first| super::super::prepare_visible(&ctx, &document, first..cap + 3);
+        assert!(!verify(0));
+        let batch = take_request(&ctx).unwrap();
+        assert_eq!(batch.rows.len(), cap);
+        let rows = batch
+            .rows
+            .iter()
+            .map(|&line| {
+                (
+                    line,
+                    Row {
+                        raw: String::new(),
+                        values: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        publish(&ctx, &batch, rows);
+        assert!(verify(0));
+        assert!(take_request(&ctx).is_none());
+        // В следующий кадр обычная прокрутка добавляет лишь новую строку.
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert!(verify(1));
+        let batch = take_request(&ctx).unwrap();
+        assert_eq!(batch.rows.into_iter().collect::<Vec<_>>(), vec![cap]);
+        assert_eq!(batch.visible.len(), cap);
+    }
+
     #[test]
     fn inline_values_use_verified_literals_and_preserve_quotes_and_neighbors() {
         let source = r#"{"&aKey":"plain","msg":"&aHello &cПривет","next":"<red>World</red>"}"#;
@@ -658,6 +844,7 @@ mod tests {
                 enabled: true,
                 mode: PreviewMode::Ide,
                 include_plain: false,
+                ..Default::default()
             },
         );
         let mut frame = |events: Vec<Event>, seed: bool| {
@@ -890,6 +1077,7 @@ mod tests {
                             enabled: true,
                             mode: PreviewMode::Minecraft,
                             include_plain: false,
+                            ..Default::default()
                         },
                     );
                     super::super::begin(&ctx, &active, true);
@@ -972,6 +1160,150 @@ mod tests {
     }
 
     #[test]
+    fn first_document_paint_waits_for_projection_and_warm_tabs_do_not_wait() {
+        use crate::ui::{
+            Studio,
+            editor::{surface, test_fixture},
+            test_support::HeadlessContextExt,
+        };
+        use crate::{presentation::EditorDocument, workspace::FileId};
+        use eframe::egui::{Event, ImeEvent, RawInput, Rect, Shape, pos2, vec2};
+        use std::collections::BTreeSet;
+
+        fn text(shape: &Shape) -> String {
+            match shape {
+                Shape::Text(text) => text.galley.text().to_owned(),
+                Shape::Vec(group) => group.iter().map(text).collect(),
+                _ => String::new(),
+            }
+        }
+        let ctx = Context::default();
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let (_, a) = test_fixture::editor("first: '&aAlpha'\n# не значение: &a", "alpha.yml", true);
+        let (_, mut b) = test_fixture::editor("second: '&bBeta'", "beta.yml", true);
+        let (_, mut plain) = test_fixture::editor("plain", "plain.txt", true);
+        b.id = FileId::ServerProperties;
+        plain.id = FileId::BuildScript;
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let base = FrameConfig {
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        set_config(
+            &ctx,
+            FrameConfig {
+                resources_pending: true,
+                ..base
+            },
+        );
+
+        let frame = |active: &EditorDocument,
+                     ready: Option<(&Batch, bool)>,
+                     event: Option<Event>| {
+            let typing = event.is_some();
+            let events = event.into_iter().collect();
+            let output = ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some((batch, partial)) = ready {
+                        let rows = batch
+                            .rows
+                            .iter()
+                            .take(if partial { 1 } else { usize::MAX })
+                            .map(|&line| {
+                                let row = prepare_row(&batch.document, line, false);
+                                (
+                                    line,
+                                    Row {
+                                        raw: row.raw,
+                                        values: row
+                                            .values
+                                            .into_iter()
+                                            .map(|value| Value {
+                                                range: value.range,
+                                                interior: value.interior,
+                                                styled: value.styled,
+                                                boundaries: value.boundaries,
+                                                bitmap: None,
+                                            })
+                                            .collect(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        publish(&ctx, batch, rows);
+                    }
+                    let update = studio.virtual_document(ui, rect, active, true, &mut Vec::new());
+                    if typing {
+                        assert!(update.is_none(), "ввод в невидимый редактор");
+                    }
+                    release_unseen(&ctx);
+                },
+            );
+            let shown: String = output
+                .shapes
+                .iter()
+                .map(|shape| text(&shape.shape))
+                .collect();
+            output.drop_without_applying_deltas();
+            (shown, take_request(&ctx))
+        };
+
+        let typing = || Some(Event::Text("невидимый ввод".into()));
+        // Preedit не рисует скрытый документ даже при чистом пакете IME.
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "ねこ".into(),
+            active_range_chars: None,
+        });
+        assert_eq!(frame(&a, None, Some(preedit)).0, "");
+        // Ожидающий локальный ресурс не вызывает временную IDE-раскладку.
+        assert_eq!(frame(&a, None, typing()).0, "");
+        assert!(frame(&a, None, typing()).1.is_none());
+        set_config(&ctx, base);
+        let (cold_a, work_a) = frame(&a, None, typing());
+        assert_eq!(cold_a, "");
+        let work_a = work_a.unwrap();
+        assert_eq!(work_a.rows, BTreeSet::from([0, 1]));
+        assert_eq!(frame(&a, None, typing()).0, "");
+        let (partial, pending) = frame(&a, Some((&work_a, true)), typing());
+        assert_eq!(partial, "");
+        assert_eq!(pending.unwrap().rows, work_a.rows);
+        let (warm_a, pending) = frame(&a, Some((&work_a, false)), None);
+        assert!(
+            warm_a.contains("Alpha") && !warm_a.contains("&aAlpha"),
+            "{warm_a:?}"
+        );
+        assert!(pending.is_none());
+
+        let (cold_b, work_b) = frame(&b, None, None);
+        assert_eq!(cold_b, "");
+        assert!(!accepts_batch(&ctx, &work_a));
+        let (warm_b, pending) = frame(&b, Some((&work_b.unwrap(), false)), None);
+        assert!(warm_b.contains("Beta") && !warm_b.contains("&bBeta"));
+        assert!(pending.is_none());
+
+        // Именно первый кадр после смены файла, а не новый результат worker.
+        for (doc, expected) in [(&a, "Alpha"), (&b, "Beta"), (&a, "Alpha")] {
+            let (shown, pending) = frame(doc, None, None);
+            assert!(shown.contains(expected));
+            assert!(!shown.contains("&aAlpha") && !shown.contains("&bBeta"));
+            assert!(pending.is_none());
+        }
+        assert!(frame(&plain, None, None).0.contains("plain"));
+        assert!(frame(&a, None, None).0.contains("Alpha"));
+        assert!(frame(&b, None, None).0.contains("Beta"));
+        ctx.data_mut(|data| surface::release_widget(data, super::super::owner(&a)));
+        let (shown, pending) = frame(&a, None, None);
+        assert_eq!(shown, "");
+        assert!(pending.is_some());
+    }
+
+    #[test]
     fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         use crate::ui::test_support::HeadlessContextExt;
         use crate::{
@@ -996,6 +1328,7 @@ mod tests {
                     enabled: true,
                     mode: PreviewMode::Ide,
                     include_plain: false,
+                    ..Default::default()
                 },
             );
             super::super::begin(&ctx, &active, true);

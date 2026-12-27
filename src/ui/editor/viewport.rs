@@ -151,7 +151,13 @@ impl Viewport {
         })
     }
 
-    pub(super) fn reveal_offset(&self, line: usize, visual_x: f32, line_count: usize) -> Vec2 {
+    pub(super) fn reveal_offset(
+        &self,
+        line: usize,
+        visual_x: f32,
+        line_count: usize,
+        vertical_anchor: f32,
+    ) -> Vec2 {
         let rect = self.gutter.content();
         // ScrollArea ограничивает offset только после раскладки. У конца файла
         // заранее ограничиваем reveal, чтобы даже первый кадр не вышел за EOF.
@@ -162,7 +168,8 @@ impl Viewport {
         );
         vec2(
             (visual_x - rect.width() * 0.4).max(0.),
-            (line as f32 * self.typography.line_height() - rect.height() * 0.4).clamp(0., max_y),
+            (line as f32 * self.typography.line_height() - rect.height() * vertical_anchor)
+                .clamp(0., max_y),
         )
     }
 }
@@ -432,6 +439,12 @@ impl VisualLine {
 
     pub(super) fn origin(&self, row: Rect, cell_width: f32) -> Pos2 {
         row.left_center() + vec2(self.inset(cell_width), -self.galley.size().y * 0.5)
+    }
+
+    /// Обычная строка редактора включает межстрочный шаг. У live Markdown
+    /// фактические подстроки и поля блока остаются в собственной раскладке.
+    pub(super) fn unwrapped_row_band(&self, row: Rect) -> Option<eframe::egui::Rangef> {
+        (!self.is_markdown() && self.galley.rows.len() == 1).then(|| row.y_range())
     }
 
     /// Относительный X по реальным позициям глифов, не по средней ширине.
@@ -871,7 +884,10 @@ mod tests {
             let origin = big.origin(row, scaled.cell_width);
             let at = big.local_rect(5).unwrap();
             assert_eq!(big.hit(origin + at.left_center().to_vec2(), origin).0, 5);
-            assert!(scaled.reveal_offset(50, 0., 100).y > original.reveal_offset(50, 0., 100).y);
+            assert!(
+                scaled.reveal_offset(50, 0., 100, 0.4).y
+                    > original.reveal_offset(50, 0., 100, 0.4).y
+            );
         });
     }
 

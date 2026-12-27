@@ -63,13 +63,31 @@ impl AppearanceScale {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppearanceSettings {
     pub interface_font: InterfaceFont,
     pub mono_font: MonoFont,
     pub scale: AppearanceScale,
     pub editor_scale: AppearanceScale,
+    #[serde(skip_serializing_if = "is_true")]
+    pub highlight_selection_occurrences: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            interface_font: InterfaceFont::default(),
+            mono_font: MonoFont::default(),
+            scale: AppearanceScale::default(),
+            editor_scale: AppearanceScale::default(),
+            highlight_selection_occurrences: true,
+        }
+    }
 }
 
 impl AppearanceSettings {

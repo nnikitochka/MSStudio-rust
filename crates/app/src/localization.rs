@@ -242,6 +242,7 @@ keys! {
     SettingsMonoFont => "settings.appearance.font.monospace",
     SettingsScale => "settings.appearance.scale",
     SettingsEditorScale => "settings.appearance.editor_scale",
+    SettingsHighlightSelectionOccurrences => "settings.appearance.highlight_selection_occurrences",
     SettingsNoResults => "settings.search.no_results",
     SettingsOnlyTheme => "settings.appearance.theme.only",
     SettingsOnlyLanguage => "settings.appearance.language.only",

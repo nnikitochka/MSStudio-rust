@@ -144,6 +144,7 @@ pub(super) fn release_inactive_in_context(ctx: &Context) {
 
 pub(in crate::ui) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, owner: Id) {
     super::find::release(data, owner);
+    super::color_preview::release(data, owner);
     markdown::release(data, owner);
     data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
         "editor-markdown-preview",
@@ -786,9 +787,13 @@ impl<'a> Surface<'a> {
         let timer_reveal = expected_reveal == Some((model.revision, model.primary, viewport_rect))
             && focused
             && state.gesture.dragging();
+        let can_compose = super::color_preview::can_compose(ui.ctx(), active);
+        if !can_compose {
+            state.cancel_composition();
+        }
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
-        if focused && active.editable && !overflow {
+        if focused && active.editable && !overflow && can_compose {
             ui.input(|input| {
                 // Только чистый пакет preedit можно показать сразу. При
                 // Commit/click оставляем прежнюю проекцию до применения
@@ -820,7 +825,7 @@ impl<'a> Surface<'a> {
             || preview != state.preedit
             || previous_projection != Some((model.revision, model.primary));
         let preview_rendered = (!preview.is_empty()).then(|| preview.clone());
-        let projection = (focused && active.editable && !overflow)
+        let projection = (focused && active.editable && !overflow && can_compose)
             .then(|| {
                 composition_projection::Projection::new(&active.document, model.primary, preview)
             })
@@ -2445,6 +2450,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: Selection::caret(0),
                 displayed_caret: 0,
             }),
@@ -4289,6 +4295,7 @@ mod tests {
         doc.document = PreviewText::for_path(text, Path::new("x.txt"));
         doc.editor_buffer = Some(BufferView {
             revision: buffer.revision(),
+            caret_count: 1,
             primary: Selection::caret(0),
             displayed_caret: 0,
         });
