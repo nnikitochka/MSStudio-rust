@@ -180,6 +180,7 @@ fn color_preview_page(
     palette: &Palette,
     model: &SettingsModel<'_>,
     actions: &mut Vec<SettingsAction>,
+    progress: &super::download_progress::Tracker,
 ) {
     let mut enabled = model.color_draft.enabled;
     let toggle = ui.checkbox(&mut enabled, t.text(Key::SettingsColorPreviewEnable));
@@ -253,6 +254,16 @@ fn color_preview_page(
                 );
                 if download.clicked() {
                     actions.push(SettingsAction::DownloadMinecraftFonts);
+                }
+                if progress.has_version(version)
+                    && ui
+                        .add(modal_action::dialog_button(
+                            t.text(Key::FontProgressDetails),
+                        ))
+                        .clicked()
+                {
+                    progress.show();
+                    ui.ctx().request_repaint();
                 }
             } else {
                 ui.weak(t.text(Key::SettingsColorFontUnknownVersion));
@@ -596,7 +607,14 @@ impl Studio {
                         .max_height(page.available_height())
                         .auto_shrink([false, true])
                         .show_island(&mut page, |ui| {
-                            color_preview_page(ui, t, palette, &model, &mut actions)
+                            color_preview_page(
+                                ui,
+                                t,
+                                palette,
+                                &model,
+                                &mut actions,
+                                &self.color_preview.progress,
+                            )
                         });
                 } else {
                     text(

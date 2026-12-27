@@ -716,6 +716,11 @@ impl Studio {
             }
         }
 
+        right -= self.font_progress_inline(
+            ui,
+            rect.with_min_x(rect.left() + metrics::RAIL_WIDTH + 56.)
+                .with_max_x(right),
+        );
         let painter = painter.with_clip_rect(rect.with_max_x(right));
         let mut left = rect.left() + metrics::RAIL_WIDTH + metrics::ISLAND_INSET;
         text(

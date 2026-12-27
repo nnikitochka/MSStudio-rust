@@ -8,6 +8,48 @@ mod resources;
 
 pub use repository::FontRepository;
 
+/// Этап получения шрифта, отражающий фактическую операцию загрузчика.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadStage {
+    Cache,
+    Manifest,
+    Version,
+    AssetIndex,
+    Client,
+    Resources,
+    Save,
+}
+
+impl DownloadStage {
+    pub const ALL: [Self; 7] = [
+        Self::Cache,
+        Self::Manifest,
+        Self::Version,
+        Self::AssetIndex,
+        Self::Client,
+        Self::Resources,
+        Self::Save,
+    ];
+}
+
+/// Число байтов текущего HTTP-ответа; неизвестный размер не заменяется оценкой.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadProgress {
+    pub stage: DownloadStage,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+impl DownloadProgress {
+    pub const fn stage(stage: DownloadStage) -> Self {
+        Self {
+            stage,
+            bytes: 0,
+            total: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FontBundle {
     pub version: String,

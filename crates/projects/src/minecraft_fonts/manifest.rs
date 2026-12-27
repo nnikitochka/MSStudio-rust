@@ -15,7 +15,7 @@ use serde::{
 };
 use sha1::{Digest, Sha1};
 
-use super::FontError;
+use super::{DownloadProgress, DownloadStage, FontError};
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const META_HOSTS: [&str; 2] = ["piston-meta.mojang.com", "launchermeta.mojang.com"];
@@ -141,10 +141,11 @@ pub(super) struct Transfer<'a> {
     agent: ureq::Agent,
     deadline: Instant,
     cancel: &'a AtomicBool,
+    report: &'a dyn Fn(DownloadProgress),
 }
 
 impl<'a> Transfer<'a> {
-    pub(super) fn new(cancel: &'a AtomicBool) -> Self {
+    pub(super) fn new(cancel: &'a AtomicBool, report: &'a dyn Fn(DownloadProgress)) -> Self {
         use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
         let agent = ureq::Agent::config_builder()
             .tls_config(
@@ -165,6 +166,7 @@ impl<'a> Transfer<'a> {
             agent,
             deadline: Instant::now() + TOTAL_TIME,
             cancel,
+            report,
         }
     }
 
@@ -178,12 +180,18 @@ impl<'a> Transfer<'a> {
 
     fn fetch(
         &self,
+        stage: DownloadStage,
         url: &str,
         limit: u64,
         size: Option<u64>,
         sha1: Option<&str>,
         out: &mut dyn Write,
     ) -> Result<(), FontError> {
+        (self.report)(DownloadProgress {
+            stage,
+            bytes: 0,
+            total: size,
+        });
         self.check()?;
         if size.is_some_and(|size| size == 0 || size > limit) {
             return Err(FontError::Limit);
@@ -200,7 +208,7 @@ impl<'a> Transfer<'a> {
             .timeout_global(Some(remaining.min(REQUEST_TIME)))
             .build()
             .call()
-            .map_err(|_| FontError::Network)?;
+            .map_err(|_| self.check().err().unwrap_or(FontError::Network))?;
         if reply.status().as_u16() != 200
             || reply
                 .headers()
@@ -217,14 +225,28 @@ impl<'a> Transfer<'a> {
                 return Err(FontError::Integrity);
             }
         }
+        let total = size.or_else(|| reply.body().content_length());
+        let mut writer = ProgressWriter {
+            out,
+            report: self.report,
+            state: DownloadProgress {
+                stage,
+                bytes: 0,
+                total,
+            },
+            last: Instant::now(),
+        };
+        (self.report)(writer.state);
         copy_verified(
             reply.into_body().into_reader(),
-            out,
+            &mut writer,
             limit,
             size,
             sha1,
             || self.check(),
-        )
+        )?;
+        (self.report)(writer.state);
+        Ok(())
     }
 
     pub(super) fn version(
@@ -235,7 +257,14 @@ impl<'a> Transfer<'a> {
             return Err(FontError::InvalidVersion);
         }
         let mut bytes = Vec::new();
-        self.fetch(MANIFEST, MANIFEST_LIMIT, None, None, &mut bytes)?;
+        self.fetch(
+            DownloadStage::Manifest,
+            MANIFEST,
+            MANIFEST_LIMIT,
+            None,
+            None,
+            &mut bytes,
+        )?;
         let root: VersionIndex = serde_json::from_slice(&bytes).map_err(|_| FontError::Format)?;
         let mut matches = root.versions.into_iter().filter(|entry| entry.id == id);
         let entry = matches.next().ok_or(FontError::VersionNotFound)?;
@@ -251,6 +280,7 @@ impl<'a> Transfer<'a> {
         }
         bytes.clear();
         self.fetch(
+            DownloadStage::Version,
             &entry.url,
             VERSION_LIMIT,
             None,
@@ -287,6 +317,7 @@ impl<'a> Transfer<'a> {
         }
         bytes.clear();
         self.fetch(
+            DownloadStage::AssetIndex,
             &index.file.url,
             INDEX_LIMIT,
             Some(index.file.size),
@@ -299,6 +330,7 @@ impl<'a> Transfer<'a> {
 
     pub(super) fn client(&self, client: &Download, out: &mut dyn Write) -> Result<(), FontError> {
         self.fetch(
+            DownloadStage::Client,
             &client.url,
             CLIENT_LIMIT,
             Some(client.size),
@@ -317,8 +349,39 @@ impl<'a> Transfer<'a> {
             asset.hash
         );
         let mut data = Vec::new();
-        self.fetch(&url, limit, Some(asset.size), Some(&asset.hash), &mut data)?;
+        self.fetch(
+            DownloadStage::Resources,
+            &url,
+            limit,
+            Some(asset.size),
+            Some(&asset.hash),
+            &mut data,
+        )?;
         Ok(data)
+    }
+}
+
+/// События ограничены по частоте; счётчик обновляется только после записи байтов.
+struct ProgressWriter<'a> {
+    out: &'a mut dyn Write,
+    report: &'a dyn Fn(DownloadProgress),
+    state: DownloadProgress,
+    last: Instant,
+}
+
+impl Write for ProgressWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.out.write(buf)?;
+        self.state.bytes += count as u64;
+        if self.last.elapsed() >= Duration::from_millis(100) {
+            (self.report)(self.state);
+            self.last = Instant::now();
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -349,7 +412,10 @@ fn copy_verified(
             Ok(0) => break,
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(FontError::Network),
+            Err(_) => {
+                check()?;
+                return Err(FontError::Network);
+            }
         };
         read += count as u64;
         if read > limit {
@@ -386,6 +452,35 @@ fn copy_verified(
 mod tests {
     use super::*;
     #[test]
+    fn byte_progress_counts_written_data_and_throttles_events() {
+        let mut out = Vec::new();
+        let events = std::cell::RefCell::new(Vec::new());
+        let report = |event| events.borrow_mut().push(event);
+        let mut writer = ProgressWriter {
+            out: &mut out,
+            report: &report,
+            state: DownloadProgress {
+                stage: DownloadStage::Client,
+                bytes: 0,
+                total: Some(5),
+            },
+            last: Instant::now() - Duration::from_secs(1),
+        };
+        writer.write_all(b"ab").unwrap();
+        writer.write_all(b"cde").unwrap();
+        assert_eq!(writer.state.bytes, 5);
+        assert_eq!(
+            events.borrow()[0],
+            DownloadProgress {
+                stage: DownloadStage::Client,
+                bytes: 2,
+                total: Some(5)
+            }
+        );
+        assert_eq!(out, b"abcde");
+    }
+
+    #[test]
     fn https_transport_returns_error_instead_of_panicking() {
         // Закрытый локальный порт: проверяем создание штатного TLS-транспорта
         // без внешней сети и без отключения проверки сертификатов.
@@ -393,9 +488,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let cancel = AtomicBool::new(false);
-        let transfer = Transfer::new(&cancel);
+        let transfer = Transfer::new(&cancel, &|_| {});
         assert_eq!(
             transfer.fetch(
+                DownloadStage::Manifest,
                 &format!("https://{address}/"),
                 1024,
                 None,

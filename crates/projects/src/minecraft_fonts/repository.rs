@@ -11,7 +11,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use crate::{local_metadata, project_files::safe_open, user_paths};
 
 use super::{
-    FontBundle, FontError,
+    DownloadProgress, DownloadStage, FontBundle, FontError,
     manifest::{Transfer, check_cancel, valid_version},
     resources::{self, BUNDLE_LIMIT, MAX_FONT_ENTRIES, Resources, VERSION_MARKER},
 };
@@ -54,6 +54,16 @@ impl FontRepository {
     /// возвращается без сети. Сигнал отмены проверяется между чтениями и до
     /// публикации; зависшее сетевое чтение ограничено deadline запроса.
     pub fn download(&self, version: &str, cancel: &AtomicBool) -> Result<FontBundle, FontError> {
+        self.download_with_progress(version, cancel, |_| {})
+    }
+
+    pub fn download_with_progress(
+        &self,
+        version: &str,
+        cancel: &AtomicBool,
+        report: impl Fn(DownloadProgress),
+    ) -> Result<FontBundle, FontError> {
+        report(DownloadProgress::stage(DownloadStage::Cache));
         let filename = cache_filename(version)?;
         check_cancel(cancel)?;
         if let Some(bundle) = usable_cache(self.load(version))? {
@@ -83,12 +93,13 @@ impl FontRepository {
         }
         check_quota(&directory, &filename, 1)?;
 
-        let transfer = Transfer::new(cancel);
+        let transfer = Transfer::new(cancel, &report);
         let (client, index) = transfer.version(version)?;
         // Временный клиентский архив не держится в памяти и не остаётся
         // в кэше. Записываем его целиком только в закрытый временный файл.
         let mut jar = tempfile::tempfile_in(&directory).map_err(|_| FontError::Storage)?;
         transfer.client(&client, &mut jar)?;
+        report(DownloadProgress::stage(DownloadStage::Resources));
         jar.rewind().map_err(|_| FontError::Storage)?;
         let mut jar_entries = resources::read_archive(jar, false, || transfer.check())?;
         let mut selected = Resources::new();
@@ -118,6 +129,7 @@ impl FontRepository {
         })?;
         transfer.check()?;
         // Недостающие или недопустимые источники не создают частичный кэш.
+        report(DownloadProgress::stage(DownloadStage::Save));
         publish(&directory, &filename, version, &selected, || {
             transfer.check()
         })?;
@@ -279,9 +291,16 @@ mod tests {
         assert!(!root.exists());
         fs::create_dir(&root).unwrap();
         publish(&root, "v1-1.21.4.zip", "1.21.4", &fixture(), || Ok(())).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
         let bundle = FontRepository::new(root)
-            .download("1.21.4", &AtomicBool::new(false))
+            .download_with_progress("1.21.4", &AtomicBool::new(false), |event| {
+                events.borrow_mut().push(event)
+            })
             .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [DownloadProgress::stage(DownloadStage::Cache)]
+        );
         assert_eq!(bundle.version, "1.21.4");
         assert!(matches!(bundle.providers[1], FontProvider::Bitmap { .. }));
         assert!(!bundle.partial);

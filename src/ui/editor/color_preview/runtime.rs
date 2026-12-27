@@ -91,6 +91,7 @@ struct Prepared {
 
 #[derive(Default)]
 pub(in crate::ui) struct Runtime {
+    pub(in crate::ui) progress: crate::ui::download_progress::Tracker,
     desired: ColorPreviewSettings,
     target_version: Option<String>,
     checked: bool,
@@ -144,6 +145,16 @@ impl Runtime {
         if self.target_version.as_ref() != Some(&version) {
             return;
         }
+        if self.progress.active() {
+            self.progress.show();
+            if !self.progress.has_version(&version) {
+                self.checked = false;
+                self.status = Status::Missing;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        self.progress.start(version.clone());
         self.queued_download = Some(version);
         self.status = Status::Loading;
         ctx.request_repaint();
@@ -189,10 +200,12 @@ impl Runtime {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let requested = version.clone();
+        let report = self.progress.reporter(ctx);
         let Some(rx) = task(ctx, "msstudio-minecraft-fonts", move || {
             let repo = FontRepository::local().ok_or(FontError::Storage)?;
             if download {
-                repo.download(&requested, &cancelled).map(Some)
+                repo.download_with_progress(&requested, &cancelled, report)
+                    .map(Some)
             } else {
                 repo.load(&requested)
             }
@@ -208,6 +221,17 @@ impl Runtime {
         true
     }
     pub(in crate::ui) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
+        if self.progress.take_cancel() {
+            if self.queued_download.take().is_some() {
+                self.progress.finish(Err(FontError::Cancelled));
+                self.checked = false;
+                self.status = Status::Missing;
+            } else if let Some(job) = &self.resource
+                && job.download
+            {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
         let prefs = state.color_preview_settings().clone();
         let dialog = state.settings_model();
         let settings_open = dialog.is_some();
@@ -250,6 +274,12 @@ impl Runtime {
         if let Some(result) = self.resource.as_ref().and_then(|job| poll(&job.rx)) {
             let job = self.resource.take().unwrap();
             let outcome = result.unwrap_or(Err(FontError::Storage));
+            if job.download {
+                self.progress
+                    .finish(outcome.as_ref().map_err(|error| *error).and_then(|bundle| {
+                        bundle.as_ref().map(|b| b.partial).ok_or(FontError::Storage)
+                    }));
+            }
             if (job.download || self.target_version.as_ref() == Some(&job.version))
                 && outcome.as_ref().is_err_and(|e| *e != FontError::Cancelled)
             {
@@ -274,6 +304,7 @@ impl Runtime {
                         }
                     }
                     Ok(None) => self.status = Status::Missing,
+                    Err(FontError::Cancelled) => self.status = Status::Missing,
                     Err(_) => self.status = Status::Failed,
                 }
                 self.new_generation(ctx);
@@ -282,6 +313,7 @@ impl Runtime {
         if self.resource.is_none() {
             if let Some(version) = self.queued_download.take() {
                 if !self.start_resource(ctx, version, true) {
+                    self.progress.finish(Err(FontError::Storage));
                     self.status = Status::Failed;
                     state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
                 }

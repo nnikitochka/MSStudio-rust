@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 mod chrome;
 mod continuous_text;
 mod double_shift;
+mod download_progress;
 mod editor;
 mod file_drop;
 mod font_file;
@@ -793,6 +794,28 @@ impl Studio {
             self.project_status(ui, (Key::SessionLoading, false), &mut Vec::new());
             return;
         }
+        // Подробности загрузки владеют вводом, пока открыты. Настройки
+        // сохраняют черновик, редактор и терминал не получают клавиши модали.
+        if self.color_preview.progress.opened()
+            && self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+        {
+            self.terminal.keyboard(ui.ctx(), false, true);
+            self.presentation.end_editor_typing();
+            let model = self.presentation.model();
+            let layout = WorkbenchLayout::new(ui.max_rect(), &model);
+            self.draw_frozen_workbench(ui, &layout, &model);
+            self.font_progress_dialog(ui);
+            return;
+        }
+        if self.color_preview.progress.docked()
+            && ui
+                .ctx()
+                .input_mut(|input| input.consume_key(Modifiers::NONE, KeyboardKey::Escape))
+        {
+            self.color_preview.progress.hide();
+        }
         // Zoom is a global appearance action, including while Settings is
         // open. Don't steal shell shortcuts or a captured drag/popup.
         if !self.presentation.console_focus()
@@ -1514,6 +1537,7 @@ impl eframe::App for Studio {
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
+            self.font_progress_docked(ui);
             self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {
