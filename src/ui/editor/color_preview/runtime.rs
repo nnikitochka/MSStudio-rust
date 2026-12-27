@@ -901,7 +901,7 @@ mod tests {
                     let bitmap = Arc::new(BitmapView {
                         texture: ctx.load_texture(
                             "baseline-test",
-                            ColorImage::from_rgba_unmultiplied([80, 26], &vec![255; 80 * 26 * 4]),
+                            ColorImage::filled([80, 26], egui::Color32::WHITE),
                             TextureOptions::NEAREST,
                         ),
                         width: 80,
