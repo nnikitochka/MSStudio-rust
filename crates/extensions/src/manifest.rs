@@ -36,6 +36,7 @@ pub struct KeyCompletion {
 }
 
 impl KeyCompletion {
+    /// Регистр материала по умолчанию, пока в префиксе нет ASCII-букв.
     pub fn lowercase(&self) -> bool {
         self.lowercase
     }

@@ -316,7 +316,6 @@ keys! {
     MaterialsEmpty => "materials.empty",
     CompletionEmpty => "editor.completion.empty",
     CompletionHint => "editor.completion.hint",
-    CompletionMaterial => "editor.completion.material",
     CompletionOptions => "editor.completion.options",
     CompletionSortByName => "editor.completion.sort_by_name",
     MaterialsCopy => "materials.copy",

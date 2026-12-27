@@ -1,5 +1,5 @@
 //! Контекстная подсказка ключа YAML. Запрос привязан к документу, ревизии и корню.
-use std::{ops::Range, path::PathBuf};
+use std::{borrow::Cow, ops::Range, path::PathBuf};
 
 use super::{EditorBatch, EditorInput, Presentation};
 use crate::{
@@ -30,11 +30,44 @@ pub struct CompletionRequest {
     text: TextSource,
 }
 
+/// Регистр зависит от источника, а не от редактора или механизма lookup.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CompletionCase {
+    #[default]
+    Preserve,
+    FollowFirstAsciiLetter {
+        default_lowercase: bool,
+    },
+}
+
+pub struct CompletionCandidate {
+    /// Каноническое имя, не меняется при уточнении префикса.
+    pub name: String,
+    /// Собственная необязательная подпись справа; None не требует аллокации.
+    pub right_text: Option<Box<str>>,
+}
+
+impl From<String> for CompletionCandidate {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            right_text: None,
+        }
+    }
+}
+
+impl From<&str> for CompletionCandidate {
+    fn from(name: &str) -> Self {
+        Self::from(name.to_owned())
+    }
+}
+
 pub struct CompletionItems {
     pub range: Range<usize>,
     pub needs_colon: bool,
-    pub names: Vec<String>,
+    pub candidates: Vec<CompletionCandidate>,
     pub prefix: String,
+    pub case: CompletionCase,
 }
 
 pub enum CompletionOutcome {
@@ -73,17 +106,29 @@ impl CompletionRequest {
         let Some(rule) = manifest.key_completion(&context.mapping_path) else {
             return CompletionOutcome::NoContext;
         };
-        let result = repository.map_err(MaterialError::Project).and_then(|repo| {
-            MaterialCatalog::load_from_core(&repo, self.target.project, &self.target.binding)
-        });
+        let (result, case) = match rule.source() {
+            msstudio_extensions::KeyCompletionSource::BukkitMaterials => (
+                repository.map_err(MaterialError::Project).and_then(|repo| {
+                    MaterialCatalog::load_from_core(
+                        &repo,
+                        self.target.project,
+                        &self.target.binding,
+                    )
+                }),
+                CompletionCase::FollowFirstAsciiLetter {
+                    default_lowercase: rule.lowercase(),
+                },
+            ),
+        };
         match result {
             Ok(catalog) => {
-                let names = catalog_names(catalog.names, rule.lowercase());
+                let candidates = catalog_candidates(catalog.names);
                 CompletionOutcome::Ready(CompletionItems {
                     range: context.range,
                     needs_colon: context.needs_colon,
-                    names,
+                    candidates,
                     prefix: context.prefix,
+                    case,
                 })
             }
             Err(error) => CompletionOutcome::Unavailable(match error {
@@ -98,27 +143,50 @@ impl CompletionRequest {
     }
 }
 
-fn catalog_names(mut names: Vec<String>, lowercase: bool) -> Vec<String> {
-    names.retain(|name| !name.starts_with("LEGACY_"));
-    if lowercase {
-        for name in &mut names {
-            name.make_ascii_lowercase();
-        }
-    }
+fn catalog_candidates(names: Vec<String>) -> Vec<CompletionCandidate> {
     names
+        .into_iter()
+        .filter(|name| !name.starts_with("LEGACY_"))
+        .map(CompletionCandidate::from)
+        .collect()
 }
 
 impl CompletionItems {
+    /// Одно представление имени для показа и принятия. Материалы ядра
+    /// канонически UPPERCASE; нижний регистр создаём только для отображаемого
+    /// элемента или при вставке. Первая ASCII-буква текущего префикса
+    /// определяет регистр, а до появления букв действует default SDK.
+    pub fn display_name(&self, index: usize) -> Option<Cow<'_, str>> {
+        let name = &self.candidates.get(index)?.name;
+        let CompletionCase::FollowFirstAsciiLetter { default_lowercase } = self.case else {
+            return Some(Cow::Borrowed(name));
+        };
+        let lowercase = self
+            .prefix
+            .bytes()
+            .find(u8::is_ascii_alphabetic)
+            .map_or(default_lowercase, |letter| letter.is_ascii_lowercase());
+        Some(
+            if lowercase && name.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(name.to_ascii_lowercase())
+            } else if !lowercase && name.bytes().any(|b| b.is_ascii_lowercase()) {
+                Cow::Owned(name.to_ascii_uppercase())
+            } else {
+                Cow::Borrowed(name)
+            },
+        )
+    }
+
     /// Каталог получен от ядра ровно один раз за сеанс подсказки.
     /// Сначала непосредственные префиксы, затем подстроки и совпадения
     /// по частям имён (в том числе d_b → diamond_block).
     pub fn matching_indices(&self) -> Vec<usize> {
         let mut matches: Vec<_> = self
-            .names
+            .candidates
             .iter()
             .enumerate()
-            .filter_map(|(index, name)| {
-                match_text(name, &self.prefix, None).map(|rank| (rank, index))
+            .filter_map(|(index, candidate)| {
+                match_text(&candidate.name, &self.prefix, None).map(|rank| (rank, index))
             })
             .collect();
         matches.sort_unstable();
@@ -127,8 +195,8 @@ impl CompletionItems {
 
     pub fn matching_fragments(&self, index: usize) -> Vec<Range<usize>> {
         let mut parts = Vec::new();
-        if let Some(name) = self.names.get(index) {
-            match_text(name, &self.prefix, Some(&mut parts));
+        if let Some(candidate) = self.candidates.get(index) {
+            match_text(&candidate.name, &self.prefix, Some(&mut parts));
         }
         parts
     }
@@ -346,35 +414,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn material_names_come_from_catalog_and_filter_on_prefix() {
+    fn material_names_keep_canonical_catalog_and_use_first_letter_or_sdk_default() {
         let values = ["BRICK", "BRICKS", "LEGACY_BRICK", "STONE"]
             .map(str::to_owned)
             .to_vec();
-        let items = CompletionItems {
-            names: catalog_names(values.clone(), true),
+        let mut items = CompletionItems {
+            candidates: catalog_candidates(values),
             range: 0..2,
             needs_colon: true,
-            prefix: "BR".into(),
+            prefix: String::new(),
+            case: CompletionCase::FollowFirstAsciiLetter {
+                default_lowercase: true,
+            },
         };
-        assert_eq!(items.names, ["brick", "bricks", "stone"]);
-        assert_eq!(items.matching_indices(), [0, 1]);
-        assert_eq!(catalog_names(values, false), ["BRICK", "BRICKS", "STONE"]);
+        for default_lowercase in [false, true] {
+            items.case = CompletionCase::FollowFirstAsciiLetter { default_lowercase };
+            let default = if default_lowercase { "brick" } else { "BRICK" };
+            for (prefix, expected) in [
+                ("", default),
+                ("_2", default),
+                ("br", "brick"),
+                ("BR", "BRICK"),
+                ("bR", "brick"),
+                ("Br", "BRICK"),
+                ("_2B", "BRICK"),
+                ("_2b", "brick"),
+            ] {
+                items.prefix = prefix.into();
+                assert_eq!(items.display_name(0).as_deref(), Some(expected), "{prefix}");
+                assert_eq!(
+                    items
+                        .candidates
+                        .iter()
+                        .map(|candidate| candidate.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["BRICK", "BRICKS", "STONE"]
+                );
+            }
+            for prefix in ["br", "BR", "bR", "Br"] {
+                items.prefix = prefix.into();
+                assert_eq!(items.matching_indices(), [0, 1]);
+                assert_eq!(
+                    items.matching_fragments(0),
+                    std::iter::once(0..2).collect::<Vec<_>>()
+                );
+            }
+        }
+        assert_eq!(items.display_name(99), None);
+        assert!(
+            items
+                .candidates
+                .iter()
+                .all(|candidate| candidate.right_text.is_none())
+        );
+        // Любой другой источник оставляет собственный регистр неизменным.
+        items.case = CompletionCase::Preserve;
+        items.prefix = "br".into();
+        assert_eq!(items.display_name(0).as_deref(), Some("BRICK"));
     }
     #[test]
     fn completion_ranks_prefixes_before_parts_and_highlights_separate_fragments() {
         let mut items = CompletionItems {
-            names: [
+            candidates: [
                 "dark_oak",
                 "diamond_block",
                 "block_diamond",
                 "diamond_boots",
                 "stone",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(CompletionCandidate::from)
+            .into_iter()
+            .collect(),
             range: 0..3,
             needs_colon: true,
             prefix: "DIA".into(),
+            case: CompletionCase::Preserve,
         };
         assert_eq!(items.matching_indices(), [1, 3, 2]);
         assert_eq!(

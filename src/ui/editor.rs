@@ -584,6 +584,12 @@ impl Studio {
         // конец структурного выделения. Не сканируем строку повторно.
         let displayed_caret = active.caret;
         let owner = surface::widget_id(active.epoch, active.id, active.generation);
+        // Владелец клавиатуры — зарегистрированный focusable widget egui.
+        // Регистрируем до Find: его явный возврат фокуса после клика по
+        // кнопке закрытия не должен отменяться проверкой hover в egui.
+        if active.editor_buffer.is_some() {
+            ui.interact(rect, owner, eframe::egui::Sense::focusable_noninteractive());
+        }
         let gesture = links::gesture(ui.ctx());
         let enabled = ui.is_enabled();
         let authoritative = enabled && active.document.analysis().is_some();

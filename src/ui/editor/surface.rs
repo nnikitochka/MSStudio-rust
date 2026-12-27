@@ -281,6 +281,26 @@ pub(in crate::ui) fn has_document_input(input: &EditorBatch) -> bool {
     })
 }
 
+/// Канонический редактор сам обрабатывает Tab, стрелки и Escape. Egui
+/// определяет навигацию фокуса ещё до отрисовки, поэтому эти клавиши
+/// принадлежат поверхности, а не соседним виджетам.
+pub(super) fn request_editor_focus(ctx: &Context, owner: Id) {
+    ctx.memory_mut(|memory| {
+        if !memory.has_focus(owner) {
+            memory.request_focus(owner);
+        }
+        memory.set_focus_lock_filter(
+            owner,
+            eframe::egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+}
+
 pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &EditorBatch) -> bool {
     let owner = widget_id(target.epoch, target.id, target.generation);
     !eframe::egui::Popup::is_any_open(ctx)
@@ -1623,7 +1643,7 @@ impl<'a> Surface<'a> {
     }
 
     fn claim_focus(&self, ui: &Ui, actions: &mut Vec<Action>) {
-        ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+        request_editor_focus(ui.ctx(), self.state.owner);
         if !self.state.logical_focus {
             // Подтверждённое попадание в редактор меняет владельца ввода,
             // даже если клик оставил прежнюю каретку и буфер не изменился.

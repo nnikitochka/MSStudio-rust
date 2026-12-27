@@ -7,8 +7,8 @@ use eframe::egui::{
 use crate::{
     localization::Key as Label,
     presentation::{
-        CompletionItems, CompletionOutcome, CompletionTarget, EditorBatch, EditorInput, EditorMove,
-        NotificationSource,
+        CompletionCandidate, CompletionItems, CompletionOutcome, CompletionTarget, EditorBatch,
+        EditorInput, EditorMove, NotificationSource,
     },
     theme::metrics,
     ui::{
@@ -41,6 +41,10 @@ struct Popup {
     width: f32,
     above: bool,
     rect: Option<Rect>,
+    /// Действительно нарисованные hit-targets предыдущего кадра, включая
+    /// клиппинг строк и исключая бегунок. Индекс относится к каталогу,
+    /// а не к фильтруемому matches: экран ещё мог не успеть обновиться.
+    row_hits: Vec<(Rect, usize)>,
     options_open: bool,
     options_rect: Option<Rect>,
     sort_by_name: bool,
@@ -73,6 +77,7 @@ impl Popup {
             width: 0.,
             above: false,
             rect: None,
+            row_hits: Vec::new(),
             options_open: false,
             options_rect: None,
             sort_by_name: false,
@@ -137,6 +142,38 @@ impl Popup {
         self.scroll_to = Some(offset.clamp(0., (count as f32 * row - height).max(0.)));
     }
 
+    fn select_row(&mut self, index: usize) {
+        self.selected = index;
+        self.selection_touched = true;
+        self.close_options();
+    }
+
+    fn row_at(&self, pos: egui::Pos2) -> Option<usize> {
+        self.row_hits
+            .iter()
+            .find_map(|&(rect, index)| rect.contains(pos).then_some(index))
+    }
+
+    /// Нажатие по видимой строке может прийти вместе с последующей клавишей.
+    /// Применяем его до выбора клавишей, а не после отрисовки списка.
+    /// Координаты относятся к действительно показанному кадру, даже если
+    /// в очереди до щелчка уже есть прокрутка или изменение префикса.
+    fn click_before_key(&self, events: &[Event]) -> Option<usize> {
+        let mut selected = None;
+        for event in events {
+            if let Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } = event
+            {
+                selected = Some(self.row_at(*pos)?);
+            }
+        }
+        selected
+    }
+
     fn close_options(&mut self) {
         self.options_open = false;
         self.options_rect = None;
@@ -160,8 +197,11 @@ impl Popup {
         // по префиксу, от которого зависит Enter без ручного выбора.
         let best = self.matches.first().copied();
         if self.sort_by_name {
-            self.matches
-                .sort_unstable_by(|&a, &b| self.items.names[a].cmp(&self.items.names[b]));
+            self.matches.sort_unstable_by(|&a, &b| {
+                self.items.candidates[a]
+                    .name
+                    .cmp(&self.items.candidates[b].name)
+            });
         }
         let position = |index| self.matches.iter().position(|&i| i == index);
         self.selected = previous
@@ -387,6 +427,7 @@ impl Studio {
     }
 
     fn handle_lookup_keys(&mut self, ctx: &Context) {
+        let mut clicked_candidate = None;
         while self.completion.requested.is_some() {
             let list_open = self
                 .completion
@@ -435,6 +476,33 @@ impl Studio {
                 return;
             };
 
+            // Мышь выбирает строку до клавиши даже при доставке обоих
+            // событий в одном кадре. Уже использованные события lookup не
+            // могут затем попасть в документ после закрытия всплывающего окна.
+            if let Some(popup) = &mut self.completion.popup
+                && !popup.options_open
+                && let Some(candidate) =
+                    ctx.input(|input| popup.click_before_key(&input.events[..index]))
+            {
+                clicked_candidate = Some(candidate);
+                if let Some(row) = popup.matches.iter().position(|&id| id == candidate) {
+                    popup.select_row(row);
+                }
+                ctx.input_mut(|input| {
+                    let mut before_key = 0;
+                    input.events.retain(|event| {
+                        before_key += 1;
+                        if before_key > index {
+                            return true;
+                        }
+                        !matches!(event,
+                            Event::PointerButton { pos, button: egui::PointerButton::Primary, .. }
+                            | Event::PointerMoved(pos) if popup.row_at(*pos).is_some())
+                    });
+                });
+                continue;
+            }
+
             // В одном кадре могут прийти буква, Backspace и затем Enter.
             // Сначала редактируем сам префикс через обычную транзакцию.
             let os = ctx.os();
@@ -452,6 +520,21 @@ impl Studio {
                 }
                 // Мышь, IME и смена владельца требуют штатного порядка.
                 // Не принимаем устаревшую подсказку в смешанном кадре.
+                self.completion.close();
+                return;
+            }
+            // После фильтрации прошлый видимый кандидат мог исчезнуть. Не
+            // подменяем явный щелчок другим предложением при подтверждении.
+            if matches!(key, Key::Enter | Key::Tab)
+                && !options_open
+                && clicked_candidate.is_some_and(|candidate| {
+                    self.completion
+                        .popup
+                        .as_ref()
+                        .and_then(Popup::selected_index)
+                        != Some(candidate)
+                })
+            {
                 self.completion.close();
                 return;
             }
@@ -475,6 +558,9 @@ impl Studio {
                     input.events.remove(index);
                 }
             });
+            // begin_pass уже мог назначить направление фокуса по этому
+            // Key::Tab/стрелке. Удаления события недостаточно для его отмены.
+            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
             if key == Key::Escape {
                 if let Some(popup) = &mut self.completion.popup
                     && popup.options_open
@@ -500,6 +586,12 @@ impl Studio {
                 }
                 continue;
             }
+            if matches!(
+                key,
+                Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
+            ) {
+                clicked_candidate = None;
+            }
             match key {
                 Key::ArrowUp => popup.navigate(Navigation::Up),
                 Key::ArrowDown => popup.navigate(Navigation::Down),
@@ -523,9 +615,9 @@ impl Studio {
             && let Some(name) = popup
                 .matches
                 .get(index)
-                .and_then(|&i| popup.items.names.get(i))
+                .and_then(|&i| popup.items.display_name(i))
         {
-            let mut text = name.clone();
+            let mut text = name.into_owned();
             if popup.items.needs_colon {
                 text.push_str(": ");
             }
@@ -539,7 +631,7 @@ impl Studio {
             };
             let owner = super::surface::widget_id(target.epoch, target.id, target.generation);
             self.apply_editor_batch(ctx, target.edit(range, text));
-            ctx.memory_mut(|memory| memory.request_focus(owner));
+            super::surface::request_editor_focus(ctx, owner);
         }
     }
 
@@ -573,7 +665,6 @@ impl Studio {
         let inset = metrics::COMPLETION_BODY_INSET;
         let indent = metrics::COMPLETION_TEXT_INSET;
         let hint = self.localization.text(Label::CompletionHint);
-        let material = self.localization.text(Label::CompletionMaterial);
         let row = metrics::COMPLETION_ROW_HEIGHT.max(font.size + 4.);
         popup.row_height = row;
 
@@ -616,10 +707,17 @@ impl Studio {
             extra_letter_spacing: cell - natural_cell,
             ..egui::TextFormat::simple(font.clone(), ink)
         };
-        let mut type_job = egui::text::LayoutJob::default();
-        type_job.append(material, 0., text_format(color(palette.secondary)));
-        let type_galley = ctx.fonts_mut(|fonts| fonts.layout_job(type_job));
-        let type_width = type_galley.size().x;
+        let right_galley = |candidate: &CompletionCandidate| {
+            candidate
+                .right_text
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(text, 0., text_format(color(palette.secondary)));
+                    ctx.fonts_mut(|fonts| fonts.layout_job(job))
+                })
+        };
         let text_offset = vec2(-1., 1.) / pixels_per_point;
         let hint_width = ctx.fonts_mut(|fonts| {
             fonts
@@ -630,20 +728,18 @@ impl Studio {
         // Как LookupCellRenderer: ширина растёт по видимым элементам,
         // а не по произвольно длинному имени в конце каталога.
         let first = (popup.scroll_to.unwrap_or(popup.offset) / row).floor() as usize;
-        let longest = popup
+        let longest_row = popup
             .matches
             .iter()
             .skip(first.min(popup.matches.len().saturating_sub(1)))
             .take(metrics::COMPLETION_VISIBLE_ROWS + 2)
-            .map(|&i| popup.items.names[i].len())
-            .max()
-            .unwrap_or(0);
-        let preferred = (longest as f32 * cell
-            + indent
-            + type_width
-            + 24.
-            + metrics::COMPLETION_TYPE_INSET
-            + 2.)
+            .map(|&i| {
+                let candidate = &popup.items.candidates[i];
+                let detail = right_galley(candidate).map_or(0., |galley| galley.size().x + 12.);
+                candidate.name.len() as f32 * cell + detail
+            })
+            .fold(0., f32::max);
+        let preferred = (longest_row + indent + 12. + metrics::COMPLETION_TYPE_INSET + 2.)
             .max(hint_width + 2. * metrics::COMPLETION_FOOTER_INSET + 24.)
             .max(metrics::COMPLETION_MIN_WIDTH);
         popup.width = popup.width.max(preferred);
@@ -701,6 +797,7 @@ impl Studio {
                         if let Some(offset) = popup.scroll_to.take() {
                             scroll = scroll.vertical_scroll_offset(offset);
                         }
+                        popup.row_hits.clear();
                         let output = scroll.show_island_rows(
                             ui,
                             row,
@@ -716,10 +813,8 @@ impl Studio {
                                             || response.is_pointer_button_down_on()
                                                 && ctx.input(|input| input.pointer.primary_down()))
                                     {
-                                        popup.selected = index;
-                                        popup.selection_touched = true;
-                                        popup.close_options();
-                                        ctx.memory_mut(|memory| memory.request_focus(owner));
+                                        popup.select_row(index);
+                                        super::surface::request_editor_focus(ctx, owner);
                                         if response.clicked() {
                                             let same_row = popup.last_clicked == Some(index);
                                             if same_row
@@ -752,8 +847,17 @@ impl Studio {
                                         );
                                         continue;
                                     }
+                                    let mut hit = rect.intersect(ui.clip_rect());
+                                    if popup.matches.len() as f32 * row > list_height {
+                                        hit.max.x -= metrics::SCROLLBAR_WIDTH
+                                            + metrics::SCROLLBAR_EDGE_INSET;
+                                    }
                                     let model_index = popup.matches[index];
-                                    let text = &popup.items.names[model_index];
+                                    popup.row_hits.push((hit, model_index));
+                                    let text = &popup
+                                        .items
+                                        .display_name(model_index)
+                                        .expect("matching index belongs to the catalog");
                                     let label = color(palette.completion_text);
                                     let mut job = egui::text::LayoutJob::default();
                                     let mut previous = 0;
@@ -783,30 +887,56 @@ impl Studio {
                                         palette,
                                     );
                                     let right = rect.right() - metrics::COMPLETION_TYPE_INSET;
+                                    let left = rect.left() + indent;
+                                    let detail = right_galley(&popup.items.candidates[model_index]);
+                                    // Имя первично: если ширины экрана не хватает, обрезаем
+                                    // необязательную подпись, не вытесняя имя или пиктограмму.
+                                    let detail_width = detail.as_ref().map_or(0., |detail| {
+                                        detail
+                                            .size()
+                                            .x
+                                            .min((right - left - galley.size().x - 12.).max(0.))
+                                    });
+                                    let right_extent = if detail_width > 0. {
+                                        detail_width + 12.
+                                    } else {
+                                        0.
+                                    };
                                     let text_clip = Rect::from_min_max(
-                                        pos2(rect.left() + indent, rect.top()),
-                                        pos2(
-                                            (right - type_width - 12.).max(rect.left() + indent),
-                                            rect.bottom(),
-                                        ),
+                                        pos2(left, rect.top()),
+                                        pos2((right - right_extent).max(left), rect.bottom()),
                                     );
-                                    let text_pos = pos2(
-                                        rect.left() + indent,
-                                        rect.center().y - galley.size().y / 2.,
-                                    ) + text_offset;
+                                    let text_pos =
+                                        pos2(left, rect.center().y - galley.size().y / 2.)
+                                            + text_offset;
                                     painter
                                         .with_clip_rect(text_clip.intersect(painter.clip_rect()))
                                         .galley(text_pos, galley, label);
-                                    painter.galley(
-                                        Align2::RIGHT_CENTER
-                                            .anchor_size(
-                                                pos2(right, rect.center().y + text_offset.y),
-                                                type_galley.size(),
+                                    if let Some(detail) = detail
+                                        && detail_width > 0.
+                                    {
+                                        let detail_clip = Rect::from_min_max(
+                                            pos2(right - detail_width, rect.top()),
+                                            pos2(right, rect.bottom()),
+                                        );
+                                        painter
+                                            .with_clip_rect(
+                                                detail_clip.intersect(painter.clip_rect()),
                                             )
-                                            .min,
-                                        type_galley.clone(),
-                                        color(palette.secondary),
-                                    );
+                                            .galley(
+                                                Align2::RIGHT_CENTER
+                                                    .anchor_size(
+                                                        pos2(
+                                                            right,
+                                                            rect.center().y + text_offset.y,
+                                                        ),
+                                                        detail.size(),
+                                                    )
+                                                    .min,
+                                                detail,
+                                                color(palette.secondary),
+                                            );
+                                    }
                                 }
                             },
                         );
@@ -852,7 +982,7 @@ impl Studio {
                         lookup_more_icon(ui.painter(), button.center(), palette);
                         if response.clicked() {
                             popup.options_open = !popup.options_open;
-                            ctx.memory_mut(|memory| memory.request_focus(owner));
+                            super::surface::request_editor_focus(ctx, owner);
                         }
                         options_button = Some(button);
                     });
@@ -907,7 +1037,7 @@ impl Studio {
                             );
                             if response.clicked() {
                                 self.completion.sort_by_name = popup.toggle_sort();
-                                ctx.memory_mut(|memory| memory.request_focus(owner));
+                                super::surface::request_editor_focus(ctx, owner);
                             }
                         });
                 });
@@ -958,7 +1088,9 @@ fn lookup_more_icon(painter: &egui::Painter, center: egui::Pos2, palette: &crate
 mod tests {
     use super::*;
     use crate::{
-        localization::Localization, presentation::Action, project_io::ProjectIo,
+        localization::Localization,
+        presentation::{Action, CompletionCase},
+        project_io::ProjectIo,
         ui::test_support::HeadlessContextExt,
     };
     use msstudio_app::project_io::fixtures::EditingFixture;
@@ -1006,8 +1138,9 @@ mod tests {
         studio.completion.popup = Some(Popup::new(CompletionItems {
             range: target.caret - 3..target.caret,
             needs_colon: true,
-            names: vec!["diamond".into(), "diamond_block".into(), "stone".into()],
+            candidates: vec!["diamond".into(), "diamond_block".into(), "stone".into()],
             prefix: "dia".into(),
+            case: CompletionCase::Preserve,
         }));
         frame(&mut studio, vec![]);
         assert!(
@@ -1142,8 +1275,9 @@ mod tests {
         studio.completion.popup = Some(Popup::new(CompletionItems {
             range: target.caret..target.caret + "diamond_block".len(),
             needs_colon: false,
-            names: (0..30).map(|i| format!("item_{i:02}")).collect(),
+            candidates: (0..30).map(|i| format!("item_{i:02}").into()).collect(),
             prefix: String::new(),
+            case: CompletionCase::Preserve,
         }));
         frame(&mut studio, vec![]);
         let rect = studio.completion.popup.as_ref().unwrap().rect.unwrap();
@@ -1176,8 +1310,9 @@ mod tests {
         studio.completion.popup = Some(Popup::new(CompletionItems {
             range: target.caret - "diamond_block".len()..target.caret,
             needs_colon: false,
-            names: vec!["stone".into(), "stone_bricks".into()],
+            candidates: vec!["stone".into(), "stone_bricks".into()],
             prefix: String::new(),
+            case: CompletionCase::Preserve,
         }));
         frame(&mut studio, vec![]);
         let rect = studio.completion.popup.as_ref().unwrap().rect.unwrap();
@@ -1211,13 +1346,317 @@ mod tests {
             "items:\n  stone: \n"
         );
     }
+    fn seeded_lookup(source: &str, caret: usize, items: CompletionItems) -> (Context, Studio) {
+        let mut fixture = EditingFixture::for_file("config.yml", source);
+        fixture
+            .state
+            .dispatch(Action::SetCaret(fixture.file, 2, caret));
+        let ctx = Context::default();
+        let mut studio = Studio::with_state(
+            &ctx,
+            Localization::russian(),
+            false,
+            false,
+            false,
+            fixture.state,
+            ProjectIo::new(Err(msstudio::projects::ProjectError::StorageUnavailable)),
+        );
+        for _ in 0..4 {
+            lookup_frame(&ctx, &mut studio, vec![]).drop_without_applying_deltas();
+        }
+        let target = studio.presentation.completion_target_for_test().unwrap();
+        assert_eq!(items.range.start + items.prefix.len(), target.caret);
+        studio.completion.requested = Some(target);
+        studio.completion.popup = Some(Popup::new(items));
+        for _ in 0..4 {
+            lookup_frame(&ctx, &mut studio, vec![]).drop_without_applying_deltas();
+        }
+        let target = studio.completion.requested.as_ref().unwrap();
+        let owner = super::super::surface::widget_id(target.epoch, target.id, target.generation);
+        assert!(ctx.memory(|memory| memory.has_focus(owner)));
+        (ctx, studio)
+    }
+
+    fn lookup_frame(ctx: &Context, studio: &mut Studio, events: Vec<Event>) -> egui::FullOutput {
+        ctx.run_headless_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1180., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| studio.workbench(ui),
+        )
+    }
+
+    fn lookup_key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn lookup_pointer(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn lookup_mixed_right_metadata_uses_only_that_rows_space() {
+        let name_without = "first_synthetic_material_identifier";
+        let name_with = "other_synthetic_material_identifier";
+        let candidates = || vec![name_without.into(), name_with.into()];
+        let (ctx, mut studio) = seeded_lookup(
+            "items:\n  \n",
+            3,
+            CompletionItems {
+                range: 9..9,
+                needs_colon: true,
+                candidates: candidates(),
+                prefix: String::new(),
+                case: CompletionCase::Preserve,
+            },
+        );
+        let base = lookup_frame(&ctx, &mut studio, vec![]);
+        let base_width = studio
+            .completion
+            .popup
+            .as_ref()
+            .unwrap()
+            .rect
+            .unwrap()
+            .width();
+        assert!(!base.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "Material")));
+        base.drop_without_applying_deltas();
+        let popup = studio.completion.popup.as_mut().unwrap();
+        popup.items.candidates[1].right_text = Some("fixture-detail".into());
+        let mixed = lookup_frame(&ctx, &mut studio, vec![]);
+        let width = studio
+            .completion
+            .popup
+            .as_ref()
+            .unwrap()
+            .rect
+            .unwrap()
+            .width();
+        assert!(width > base_width, "only the real detail widens the lookup");
+        let clip_right = |name| {
+            mixed
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => {
+                        Some(entry.clip_rect.right())
+                    }
+                    _ => None,
+                })
+                .expect("label actually drawn")
+        };
+        assert!(
+            clip_right(name_without) > clip_right(name_with),
+            "row without detail uses all available name space"
+        );
+        assert!(mixed.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "fixture-detail")));
+        mixed.drop_without_applying_deltas();
+    }
+
+    fn material_items() -> CompletionItems {
+        CompletionItems {
+            range: 9..15,
+            needs_colon: true,
+            candidates: vec!["DIAMOND".into(), "DIAMOND_BLOCK".into()],
+            prefix: "dia".into(),
+            case: CompletionCase::FollowFirstAsciiLetter {
+                default_lowercase: true,
+            },
+        }
+    }
+
+    #[test]
+    fn lookup_case_changes_without_losing_manual_selection_and_tab_replaces_suffix() {
+        let (ctx, mut studio) = seeded_lookup("items:\n  diaxyz\n", 6, material_items());
+        lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::ArrowDown)])
+            .drop_without_applying_deltas();
+        let output = lookup_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                lookup_key(Key::Backspace),
+                lookup_key(Key::Backspace),
+                lookup_key(Key::Backspace),
+                Event::Text("D".into()),
+            ],
+        );
+        assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text() == "DIAMOND_BLOCK")));
+        output.drop_without_applying_deltas();
+        let popup = studio.completion.popup.as_ref().unwrap();
+        assert_eq!(popup.selected, 1);
+        assert_eq!(popup.items.prefix, "D");
+        lookup_frame(
+            &ctx,
+            &mut studio,
+            vec![lookup_key(Key::Tab), Event::Text("\t".into())],
+        )
+        .drop_without_applying_deltas();
+        assert!(studio.completion.popup.is_none());
+        assert_eq!(
+            studio
+                .presentation
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "items:\n  DIAMOND_BLOCK: \n"
+        );
+        lookup_frame(&ctx, &mut studio, vec![Event::Text("5".into())])
+            .drop_without_applying_deltas();
+        assert_eq!(
+            studio
+                .presentation
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "items:\n  DIAMOND_BLOCK: 5\n"
+        );
+    }
+
+    #[test]
+    fn lookup_click_and_tab_in_one_frame_selects_clicked_row_and_keeps_editor_focus() {
+        let (ctx, mut studio) = seeded_lookup("items:\n  diaxyz\n", 6, material_items());
+        let popup = studio.completion.popup.as_ref().unwrap();
+        let row = popup
+            .row_hits
+            .iter()
+            .find(|&&(_, index)| index == 1)
+            .unwrap()
+            .0;
+        let point = row.center();
+        lookup_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                Event::PointerMoved(point),
+                lookup_pointer(point, true),
+                lookup_pointer(point, false),
+                lookup_key(Key::Tab),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(studio.completion.popup.is_none());
+        assert_eq!(
+            studio
+                .presentation
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "items:\n  diamond_block: \n"
+        );
+        lookup_frame(&ctx, &mut studio, vec![Event::Text("7".into())])
+            .drop_without_applying_deltas();
+        assert_eq!(
+            studio
+                .presentation
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "items:\n  diamond_block: 7\n"
+        );
+        lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::Tab)]).drop_without_applying_deltas();
+        let text = studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .text;
+        assert_ne!(text.as_ref(), "items:\n  diamond_block: 7\n");
+        assert!(text.starts_with("items:\n  diamond_block: 7"));
+    }
+
+    #[test]
+    fn lookup_same_frame_prefix_navigation_and_click_use_the_painted_candidate() {
+        let (ctx, mut studio) = seeded_lookup(
+            "items:\n  dixyz\n",
+            5,
+            CompletionItems {
+                range: 9..14,
+                needs_colon: true,
+                candidates: vec!["DIAMOND".into(), "DIAMOND_BLOCK".into(), "DIRT".into()],
+                prefix: "di".into(),
+                case: CompletionCase::FollowFirstAsciiLetter {
+                    default_lowercase: true,
+                },
+            },
+        );
+        let point = studio
+            .completion
+            .popup
+            .as_ref()
+            .unwrap()
+            .row_hits
+            .iter()
+            .find(|&&(_, candidate)| candidate == 2)
+            .unwrap()
+            .0
+            .center();
+        lookup_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                Event::Text("r".into()),
+                lookup_key(Key::ArrowDown),
+                Event::PointerMoved(point),
+                lookup_pointer(point, true),
+                lookup_pointer(point, false),
+                lookup_key(Key::Tab),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(studio.completion.popup.is_none());
+        assert_eq!(
+            studio
+                .presentation
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .document
+                .text
+                .as_ref(),
+            "items:\n  dirt: \n"
+        );
+    }
+
     #[test]
     fn lookup_refilter_reselects_best_only_until_the_user_moves_selection() {
         let mut popup = Popup::new(CompletionItems {
             range: 0..0,
             needs_colon: true,
             prefix: String::new(),
-            names: vec!["blackstone".into(), "stone".into()],
+            case: CompletionCase::Preserve,
+            candidates: vec!["blackstone".into(), "stone".into()],
         });
         assert_eq!(popup.selected_index(), Some(0));
         popup.items.prefix = "stone".into();
@@ -1239,7 +1678,8 @@ mod tests {
             range: 0..0,
             needs_colon: true,
             prefix: String::new(),
-            names: (0..30).map(|i| format!("item_{i:02}")).collect(),
+            case: CompletionCase::Preserve,
+            candidates: (0..30).map(|i| format!("item_{i:02}").into()).collect(),
         });
         popup.viewport_height = Some(276.);
         popup.navigate(Navigation::PageDown);
@@ -1254,7 +1694,8 @@ mod tests {
             range: 0..0,
             needs_colon: true,
             prefix: String::new(),
-            names: (0..30).map(|i| format!("item_{i:02}")).collect(),
+            case: CompletionCase::Preserve,
+            candidates: (0..30).map(|i| format!("item_{i:02}").into()).collect(),
         });
         popup.visible_rows = 5;
         popup.row_height = 24.;
