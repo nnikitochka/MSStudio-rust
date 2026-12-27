@@ -15,8 +15,9 @@ pub use crate::configuration::{
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConfigurationTarget {
+    // FileId уже привязан к пути и сборке в пространстве эпохи.
+    // Повторно проверяем registered_file и активную сборку при исполнении.
     pub file: FileId,
-    pub root: ServerRootId,
     pub epoch: u64,
     pub generation: u64,
     pub revision: Revision,
@@ -93,7 +94,6 @@ impl Presentation {
         }
         Some(ConfigurationTarget {
             file,
-            root: root.id(),
             epoch: self.workspace.epoch(),
             generation: self.workspace.edit_generation(file),
             revision: self.workspace.editor_buffer_view(file)?.revision,
