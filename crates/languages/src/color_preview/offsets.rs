@@ -1,6 +1,6 @@
 //! Точные границы исходного литерала для каретки. Значение декодирует
 //! существующий форматный парсер; здесь только лексические границы атомов.
-use super::{ValueKind, decode, is_simple_quoted};
+use super::{ValueKind, decode, decode_literal, is_simple_quoted};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,7 +26,14 @@ impl DecodedLiteral {
 /// Карта строится только при доказанном совпадении лексических атомов с
 /// результатом форматного парсера. Не назначаем приближённые позиции.
 pub fn decode_with_offsets(kind: ValueKind, raw: &str) -> Option<DecodedLiteral> {
-    let text = decode(kind, raw)?;
+    offsets(kind, raw, decode(kind, raw)?)
+}
+
+pub fn decode_literal_with_offsets(kind: ValueKind, raw: &str) -> Option<DecodedLiteral> {
+    offsets(kind, raw, decode_literal(kind, raw)?)
+}
+
+fn offsets(kind: ValueKind, raw: &str, text: String) -> Option<DecodedLiteral> {
     let interior = if kind != ValueKind::Properties && is_simple_quoted(raw) {
         1..raw.len() - 1
     } else {

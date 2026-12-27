@@ -25,7 +25,6 @@ const REQUEST: &str = "color-preview-request";
 const CUSTOM_FONT: &str = "msstudio-color-preview-custom";
 const MAX_ROWS: usize = 128;
 const MAX_ROW_BYTES: usize = 8192;
-const MAX_VALUES: usize = 16;
 const MAX_BITMAP_BYTES: usize = 4_000_000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -40,6 +39,7 @@ struct FrameConfig {
     generation: u64,
     enabled: bool,
     mode: PreviewMode,
+    include_plain: bool,
 }
 #[derive(Clone)]
 struct Batch {
@@ -169,7 +169,10 @@ pub(super) fn request(ctx: &Context, active: &EditorDocument, physical: usize) {
         return;
     }
     let raw = active.document.line(physical);
-    if raw.len() > MAX_ROW_BYTES || !raw.contains(['&', '§', '<', '#', '\\']) {
+    if raw.is_empty()
+        || raw.len() > MAX_ROW_BYTES
+        || !c.include_plain && !raw.contains(['&', '§', '<', '#', '\\'])
+    {
         return;
     }
     let owner = owner(active);
@@ -288,6 +291,7 @@ impl Value {
                 0.,
                 egui::TextFormat {
                     font_id: font,
+                    line_height: Some(typography.line_height()),
                     color: Color32::TRANSPARENT,
                     ..Default::default()
                 },
@@ -339,6 +343,8 @@ impl Value {
 }
 impl BitmapView {
     fn scale(&self, typography: Typography) -> f32 {
+        // Высота всех inline-растров одной версии теперь определяется
+        // общей рамкой провайдеров, а не символами конкретного сообщения.
         ((typography.line_height() - 4. * typography.factor()) / self.height.max(1) as f32)
             .min(typography.factor())
     }

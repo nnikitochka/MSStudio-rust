@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
-    Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, MAX_VALUES, PreviewMode, Row,
-    Styled, Value, clear, publish, release_unseen, set_config, take_request,
+    Batch, BitmapView, CUSTOM_FONT, FrameConfig, MAX_BITMAP_BYTES, PreviewMode, Row, Styled, Value,
+    clear, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -20,7 +20,9 @@ use msstudio::{
     },
     text_colors::{FormatPolicy, parse_with_map},
 };
-use msstudio_app::workspace::color_preview_value::{SourceBoundary, at, decode_with_offsets};
+use msstudio_app::workspace::color_preview_value::{
+    SourceBoundary, decode_literal_with_offsets, line_values,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -449,6 +451,7 @@ impl Runtime {
                 generation: self.revision,
                 enabled: self.enabled,
                 mode: self.mode,
+                include_plain: self.desired.plain_values && self.mode != PreviewMode::Ide,
             },
         );
     }
@@ -467,11 +470,13 @@ impl Runtime {
             .clone()
             .filter(|_| self.mode == PreviewMode::Minecraft);
         let tint = color(ISLAND_DARK.primary);
+        let include_plain = self.desired.plain_values && self.mode != PreviewMode::Ide;
+        let texture_limit = ctx.input(|input| input.max_texture_side);
         if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
             let mut rows: Vec<_> = work
                 .rows
                 .iter()
-                .map(|&row| (row, prepare_row(&work.document, row)))
+                .map(|&row| (row, prepare_row(&work.document, row, include_plain)))
                 .collect();
             let glyphs = bundle.as_ref().and_then(|b| {
                 PreviewGlyphs::new(
@@ -488,15 +493,13 @@ impl Runtime {
                     if remaining == 0 {
                         break;
                     }
-                    let bitmap = glyphs.render(
+                    if let Ok(bitmap) = glyphs.render_inline(
                         &value.styled.text,
                         &value.styled.spans,
                         [tint.r(), tint.g(), tint.b()],
-                    );
-                    if !bitmap.truncated
-                        && bitmap.height <= 32
-                        && bitmap.caret_x.len() == value.boundaries.len()
-                        && bitmap.rgba.len() <= remaining
+                        texture_limit,
+                        remaining,
+                    ) && bitmap.caret_x.len() == value.boundaries.len()
                     {
                         remaining -= bitmap.rgba.len();
                         value.bitmap = Some(bitmap);
@@ -510,34 +513,22 @@ impl Runtime {
     }
 }
 
-fn prepare_row(doc: &crate::workspace::PreviewText, row: usize) -> PreparedRow {
+fn prepare_row(
+    doc: &crate::workspace::PreviewText,
+    row: usize,
+    include_plain: bool,
+) -> PreparedRow {
     let line = doc.line_range(row);
     let raw = &doc.text[line.clone()];
     let mut values = Vec::new();
-    let mut end = 0;
-    let mut probes = 0;
-    for (offset, marker) in raw.char_indices() {
-        if offset < end || !matches!(marker, '&' | '§' | '<' | '#' | '\\') {
-            continue;
-        }
-        probes += 1;
-        if probes > 128 {
-            break;
-        }
-        let Some(candidate) = at(doc, line.start + offset) else {
-            continue;
-        };
-        if candidate.range.start < line.start || candidate.range.end > line.end {
-            continue;
-        }
+    for candidate in line_values(doc, line.clone(), include_plain) {
         let range = candidate.range.start - line.start..candidate.range.end - line.start;
-        end = range.end;
         let literal = &raw[range.clone()];
-        let Some(decoded) = decode_with_offsets(candidate.kind, literal) else {
+        let Some(decoded) = decode_literal_with_offsets(candidate.kind, literal) else {
             continue;
         };
         let (parsed, projection) = parse_with_map(&decoded.text, FormatPolicy::CONFIG);
-        if parsed.spans.is_empty()
+        if !include_plain && parsed.spans.is_empty()
             || parsed.text.is_empty()
             || parsed.limited
             || parsed.text.chars().any(char::is_control)
@@ -568,9 +559,6 @@ fn prepare_row(doc: &crate::workspace::PreviewText, row: usize) -> PreparedRow {
             boundaries: boundaries.into(),
             bitmap: None,
         });
-        if values.len() == MAX_VALUES {
-            break;
-        }
     }
     PreparedRow {
         raw: raw.to_owned(),
@@ -586,7 +574,7 @@ mod tests {
     fn inline_values_use_verified_literals_and_preserve_quotes_and_neighbors() {
         let source = r#"{"&aKey":"plain","msg":"&aHello &cПривет","next":"<red>World</red>"}"#;
         let doc = crate::workspace::PreviewText::for_path(source.to_owned(), Path::new("x.json"));
-        let row = prepare_row(&doc, 0);
+        let row = prepare_row(&doc, 0, false);
         assert_eq!(row.values.len(), 2);
         let first = &row.values[0];
         assert_eq!(&source[first.range.clone()], r#""&aHello &cПривет""#);
@@ -599,7 +587,7 @@ mod tests {
     fn exact_source_offsets_compose_unicode_escapes_and_removed_color_tags() {
         let source = r#"{"v":"\u0026aA\uD83D\uDE00<red>Ж</red>"}"#;
         let doc = crate::workspace::PreviewText::for_path(source.to_owned(), Path::new("x.json"));
-        let row = prepare_row(&doc, 0);
+        let row = prepare_row(&doc, 0, false);
         let value = &row.values[0];
         assert_eq!(value.styled.text, "A😀Ж");
         let offsets = [
@@ -617,14 +605,31 @@ mod tests {
         }
     }
     #[test]
+    fn properties_descriptions_without_formatting_are_prepared_with_chosen_font() {
+        let source = "whoisLocation=&7Местоположение: {0}\nworkbenchCommandDescription=открывает верстак.\nworldCommandUsage=/<command> [мир]\nworldUsageDescription=перемещает между мирами, в незере или в верхнем мире, не изменяя выбранные значения.\n";
+        let doc =
+            crate::workspace::PreviewText::for_path(source.to_owned(), Path::new("x.properties"));
+        for row in 0..4 {
+            let prepared = prepare_row(&doc, row, true);
+            assert_eq!(prepared.values.len(), 1, "row {row}");
+            let value = &prepared.values[0];
+            assert_eq!(value.styled.spans.is_empty(), row != 0);
+            assert_eq!(
+                value.boundaries.len(),
+                value.styled.text.chars().count() + 1
+            );
+        }
+        assert!(prepare_row(&doc, 1, false).values.is_empty());
+    }
+    #[test]
     fn unsupported_multiline_or_plain_values_stay_literal() {
         let doc = crate::workspace::PreviewText::for_path(
             "a: '&aHi'\nb: plain\nc: '<red>one<newline>two'\n# &ccomment\n".to_owned(),
             Path::new("x.yaml"),
         );
-        assert_eq!(prepare_row(&doc, 0).values.len(), 1);
+        assert_eq!(prepare_row(&doc, 0, false).values.len(), 1);
         for row in 1..4 {
-            assert!(prepare_row(&doc, row).values.is_empty());
+            assert!(prepare_row(&doc, row, false).values.is_empty());
         }
     }
     #[test]
@@ -651,12 +656,13 @@ mod tests {
                     generation: 1,
                     enabled: true,
                     mode: PreviewMode::Ide,
+                    include_plain: false,
                 },
             );
             super::super::begin(&ctx, &active);
             super::super::request(&ctx, &active, 0);
             let batch = take_request(&ctx).unwrap();
-            let prepared = prepare_row(&batch.document, 0);
+            let prepared = prepare_row(&batch.document, 0, false);
             assert_eq!(prepared.values.len(), 1);
             let prepared = prepared.values.into_iter().next().unwrap();
             let bounds = prepared.interior.clone();

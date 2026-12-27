@@ -85,6 +85,7 @@ pub enum SettingsAction {
     EditorScale(AppearanceScale),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
+    ColorPreviewPlainValues(bool),
     ExtensionEnabled { id: String, enabled: bool },
     ColorPreviewFont(ColorPreviewFont),
     ChooseColorPreviewFont,
@@ -113,6 +114,7 @@ const APPEARANCE_KEYS: &[Key] = &[
 const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorPreview,
     Key::SettingsColorPreviewEnable,
+    Key::SettingsColorPreviewPlainValues,
     Key::SettingsColorPreviewFont,
     Key::SettingsColorFontIde,
     Key::SettingsColorFontMinecraft,
@@ -386,6 +388,13 @@ impl Presentation {
                 dialog.color_draft.enabled = enabled;
                 Effect::Changed
             }
+            SettingsAction::ColorPreviewPlainValues(enabled) => {
+                if dialog.color_draft.plain_values == enabled {
+                    return Effect::None;
+                }
+                dialog.color_draft.plain_values = enabled;
+                Effect::Changed
+            }
             SettingsAction::ColorPreviewFont(font) => {
                 // Свой файл появляется только после ответа worker на выбор.
                 if matches!(font, ColorPreviewFont::Custom(_))
@@ -571,6 +580,7 @@ mod tests {
         state.dispatch_settings(SettingsAction::ColorPreviewFont(
             ColorPreviewFont::Minecraft,
         ));
+        state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
         assert!(state.settings_model().unwrap().dirty);
         assert_eq!(
             *state.color_preview_settings(),
@@ -589,6 +599,7 @@ mod tests {
         state.dispatch_settings(SettingsAction::ColorPreviewFont(
             ColorPreviewFont::Minecraft,
         ));
+        state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
@@ -600,6 +611,7 @@ mod tests {
         assert!(!state.settings_model().unwrap().dirty);
         let expected = ColorPreviewSettings {
             enabled: true,
+            plain_values: true,
             font: ColorPreviewFont::Minecraft,
         };
         assert_eq!(state.color_preview_settings(), &expected);

@@ -12,7 +12,7 @@ use msstudio_languages::color_preview::{
     MAX_VALUE_BYTES, is_simple_quoted as quoted, may_contain_markup,
 };
 pub use msstudio_languages::color_preview::{
-    SourceBoundary, ValueKind, decode, decode_with_offsets,
+    SourceBoundary, ValueKind, decode, decode_literal_with_offsets, decode_with_offsets,
 };
 
 const MAX_CONTEXT_BYTES: usize = 512;
@@ -186,14 +186,19 @@ fn hocon_value(
 /// Только текущий полный структурный снимок без ошибок. В частности, визуальная
 /// проекция старой подсветки при незаконченной проверке не даёт разрешения на hover.
 pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
+    let value = literal_at(document, byte)?;
+    may_contain_markup(&document.text[value.range.clone()]).then_some(value)
+}
+
+fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     let source = &*document.text;
     if !source.is_char_boundary(byte) || byte >= source.len() {
         return None;
     }
     let analysis = document.analysis()?;
     let make = |range: Range<usize>, kind| {
-        let raw = single_line(source, &range)?;
-        may_contain_markup(raw).then_some(ValueRange { range, kind })
+        single_line(source, &range)?;
+        Some(ValueRange { range, kind })
     };
     match analysis {
         SyntaxAnalysis::Json(a) if a.has_structure() && a.diagnostics.is_empty() => {
@@ -234,7 +239,12 @@ pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             let range = span.range.clone();
             let raw = single_line(source, &range)?;
             if (span.kind == Y::Quoted && !quoted(raw))
-                || (span.kind == Y::Plain && raw.starts_with(['|', '>', '%']))
+                || (span.kind == Y::Plain
+                    && (raw.starts_with(['|', '>', '%'])
+                        || raw == "~"
+                        || ["true", "false", "null"]
+                            .iter()
+                            .any(|kind| raw.eq_ignore_ascii_case(kind))))
                 || !a
                     .selection_ranges(byte)
                     .take(MAX_RANGES)
@@ -281,6 +291,92 @@ pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     }
 }
 
+/// По уже готовой подсветке перебираем только строковые токены видимой
+/// строки. Отдельный шрифт применяется также к обычным строкам, не
+/// только к значениям с цветовыми маркерами.
+pub fn line_values(
+    document: &PreviewText,
+    line: Range<usize>,
+    include_plain: bool,
+) -> Vec<ValueRange> {
+    fn collect<S: Span>(
+        document: &PreviewText,
+        line: Range<usize>,
+        spans: &[S],
+        valid: impl Fn(S::Kind) -> bool,
+        include_plain: bool,
+    ) -> Vec<ValueRange> {
+        let start = spans.partition_point(|s| s.range().end <= line.start);
+        let mut values = Vec::new();
+        let mut covered = line.start;
+        for span in spans[start..]
+            .iter()
+            .take_while(|s| s.range().start < line.end)
+            .take(128)
+        {
+            let byte = span.range().start.max(line.start);
+            if byte < covered || !valid(span.kind()) {
+                continue;
+            }
+            let candidate = if include_plain {
+                literal_at(document, byte)
+            } else {
+                at(document, byte)
+            };
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            if candidate.range.start < line.start || candidate.range.end > line.end {
+                continue;
+            }
+            covered = candidate.range.end;
+            values.push(candidate);
+            if values.len() == 16 {
+                break;
+            }
+        }
+        values
+    }
+    match document.analysis() {
+        Some(SyntaxAnalysis::Json(a)) => collect(
+            document,
+            line,
+            &a.highlights,
+            |k| matches!(k, J::String | J::Escape),
+            include_plain,
+        ),
+        Some(SyntaxAnalysis::Yaml(a)) => collect(
+            document,
+            line,
+            &a.highlights,
+            |k| matches!(k, Y::Plain | Y::Quoted),
+            include_plain,
+        ),
+        Some(SyntaxAnalysis::Toml(a)) => collect(
+            document,
+            line,
+            &a.highlights,
+            |k| matches!(k, T::String | T::Escape),
+            include_plain,
+        ),
+        Some(SyntaxAnalysis::Properties(a)) => collect(
+            document,
+            line,
+            &a.highlights,
+            |k| matches!(k, P::Value | P::Escape),
+            include_plain,
+        ),
+        Some(SyntaxAnalysis::Hocon(a)) => collect(
+            document,
+            line,
+            &a.highlights,
+            |k| matches!(k, H::String | H::Escape),
+            include_plain,
+        ),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +410,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chosen_font_recognizes_plain_values_in_all_supported_formats() {
+        let cases = [
+            (
+                "x.yml",
+                "msg: 'plain text'\nflag: true\ncount: 42\nother: '&aHello'\n# comment\n",
+            ),
+            (
+                "x.toml",
+                "msg = 'plain text'\nflag = true\ncount = 42\nother = '&aHello'\n# comment\n",
+            ),
+            (
+                "x.conf",
+                r#"msg = "plain text"
+flag = true
+count = 42
+other = "&aHello"
+# comment
+"#,
+            ),
+            (
+                "x.json",
+                r#"{"msg":"plain text","flag":true,"count":42,"other":"&aHello"}"#,
+            ),
+            ("x.properties", "msg=plain text\nother=&aHello\n# comment\n"),
+        ];
+        for (name, source) in cases {
+            let d = doc(name, source);
+            let all: Vec<_> = (0..d.line_count())
+                .flat_map(|i| line_values(&d, d.line_range(i), true))
+                .collect();
+            let raw: Vec<_> = all.iter().map(|v| &source[v.range.clone()]).collect();
+            assert_eq!(all.len(), 2, "{name}: {raw:?}");
+            assert!(raw[0].contains("plain text"));
+            assert!(raw[1].contains("&aHello"));
+            let colored: Vec<_> = (0..d.line_count())
+                .flat_map(|i| line_values(&d, d.line_range(i), false))
+                .collect();
+            assert_eq!(colored.len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn plain_font_keeps_keys_and_comment_links_unprojected() {
+        let d = doc(
+            "x.properties",
+            "key=plain text\nurl=https://example.com/path\n# &ccomment https://example.com\n",
+        );
+        assert_eq!(line_values(&d, d.line_range(0), true).len(), 1);
+        assert_eq!(line_values(&d, d.line_range(1), true).len(), 1);
+        assert!(line_values(&d, d.line_range(2), true).is_empty());
+    }
     #[test]
     fn json_values_join_split_escapes_but_exclude_keys_urls_and_literals() {
         let d = doc(
