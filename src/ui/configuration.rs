@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use super::{
     Studio,
-    scroll::{IslandScrollArea, panel_bottom_margin},
+    scroll::{self, IslandScrollArea, panel_bottom_margin},
     tool_windows::Heading,
     widgets::{header_divider, section, text_width},
 };
@@ -40,7 +40,7 @@ impl Studio {
             Heading {
                 title: self.localization.text(Key::ConfigurationTitle),
                 hide: Control {
-                    label: Key::ConfigurationTitle,
+                    label: Key::ConfigurationHide,
                     icon: Icon::HideToolWindow,
                     action: Action::HidePanel(PanelId::Configuration),
                     enabled: true,
@@ -58,61 +58,69 @@ impl Studio {
         let body = rect.with_min_y(header.bottom());
         // При экстремальном сжатии остаётся заголовок; у невидимых
         // элементов формы не создаём активных hit-областей.
-        if body.width() < 55. || !body.is_positive() {
+        if body.width()
+            < INSET as f32 * 2. + metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET + 40.
+            || !body.is_positive()
+        {
             return;
         }
-        let mut content = section(
-            &mut pane,
-            "configuration-content",
-            body,
-            Layout::top_down(Align::Min),
-        );
-        ScrollArea::vertical()
-            .id_salt(("configuration-scroll", model.root))
+        let area = ScrollArea::vertical()
+            .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .content_margin(Margin {
                 left: INSET,
                 right: INSET + metrics::SCROLLBAR_WIDTH as i8 + metrics::SCROLLBAR_EDGE_INSET as i8,
                 top: VERTICAL_STEP as i8,
                 ..panel_bottom_margin()
-            })
-            .show_island(&mut content, |ui| {
-                ui.spacing_mut().item_spacing.y = VERTICAL_STEP;
-                ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                if let Some(name) = &model.root_name {
-                    ui.add(
-                        Label::new(RichText::new(name).weak().size(metrics::SMALL_SIZE)).truncate(),
-                    )
-                    .on_hover_text(name);
-                }
-                for file in &model.files {
-                    let response = ui
-                        .add_enabled(
-                            !model.opening,
-                            Button::new(
-                                RichText::new(file.kind.path())
-                                    .strong()
-                                    .size(metrics::BODY_SIZE),
-                            )
-                            .selected(file.selected)
-                            .truncate()
-                            .min_size(vec2(ui.available_width().max(0.), ROW_HEIGHT)),
-                        )
-                        .on_hover_text(file.kind.path());
-                    if response.clicked() {
-                        actions.push(file.action);
-                    }
-                }
-                if let Some(notice) = model.notice {
-                    self.configuration_note(ui, notice);
-                }
-                if let Some(document) = &model.document {
-                    ui.separator();
-                    ui.push_id((model.root, document.file), |ui| {
-                        self.configuration_document(ui, document, model.active, actions);
-                    });
-                }
             });
+        let owner = (
+            model.root,
+            model.document.as_ref().map(|document| document.file),
+        );
+        let (mut content, area) = scroll::section(
+            &mut pane,
+            "configuration-content",
+            owner,
+            body,
+            Layout::top_down(Align::Min),
+            area,
+            None,
+        );
+        area.show_island(&mut content, |ui| {
+            ui.spacing_mut().item_spacing = vec2(VERTICAL_STEP, VERTICAL_STEP);
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            if let Some(name) = &model.root_name {
+                ui.add(Label::new(RichText::new(name).weak().size(metrics::SMALL_SIZE)).truncate())
+                    .on_hover_text(name);
+            }
+            for file in &model.files {
+                let response = ui
+                    .add_enabled(
+                        !model.opening,
+                        Button::new(
+                            RichText::new(file.kind.path())
+                                .strong()
+                                .size(metrics::BODY_SIZE),
+                        )
+                        .selected(file.selected)
+                        .truncate()
+                        .min_size(vec2(ui.available_width().max(0.), ROW_HEIGHT)),
+                    )
+                    .on_hover_text(file.kind.path());
+                if response.clicked() {
+                    actions.push(file.action);
+                }
+            }
+            if let Some(notice) = model.notice {
+                self.configuration_note(ui, notice);
+            }
+            if let Some(document) = &model.document {
+                ui.separator();
+                ui.push_id((model.root, document.file), |ui| {
+                    self.configuration_document(ui, document, model.active, actions);
+                });
+            }
+        });
     }
 
     fn configuration_note(&self, ui: &mut Ui, key: Key) {
@@ -138,10 +146,10 @@ impl Studio {
         let width = ui.available_width().max(0.);
         let gap = ui.spacing().item_spacing.x;
         let longest = document
-            .fields
+            .kind
+            .fields()
             .iter()
-            .map(|field| {
-                let spec = &document.kind.fields()[usize::from(field.index)];
+            .map(|spec| {
                 text_width(
                     ui.painter(),
                     self.localization.text(spec.label),
@@ -197,7 +205,10 @@ impl Studio {
         let label =
             Label::new(RichText::new(self.localization.text(spec.label)).size(metrics::BODY_SIZE));
         let response = if let Some(width) = width {
-            ui.add_sized(vec2(width.max(0.), ROW_HEIGHT), label.truncate())
+            ui.add_sized(
+                vec2(width.max(0.), ROW_HEIGHT),
+                label.halign(Align::Min).truncate(),
+            )
         } else {
             ui.add(label.wrap())
         };
@@ -280,6 +291,7 @@ impl Studio {
                         next
                     });
                 let owns = response.response.clicked() || response.response.has_focus();
+                response.response.on_hover_text(selected);
                 let next = response.inner.flatten();
                 (next, owns || next.is_some())
             }

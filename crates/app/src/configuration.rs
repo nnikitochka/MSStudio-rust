@@ -400,3 +400,135 @@ impl ConfigurationSnapshot {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ConfigurationValue::{Bool, Integer};
+
+    #[test]
+    fn configuration_exact_existing_fields() {
+        let cases = [
+            (
+                "server.properties",
+                "#max-players=10\r\nmax-players : 20\r\npvp=true\r\nworld=untouched\r\n",
+                vec![("max-players", Integer(20)), ("pvp", Bool(true))],
+            ),
+            (
+                "bukkit.yml",
+                "settings:\n  allow-end: true # keep\nother:\n  allow-end: false\nspawn-limits:\n  monsters: -1\n",
+                vec![
+                    ("settings.allow-end", Bool(true)),
+                    ("spawn-limits.monsters", Integer(-1)),
+                ],
+            ),
+            (
+                "spigot.yml",
+                "settings:\n  sample-count: 12\n  restart-on-crash: false\n",
+                vec![
+                    ("settings.restart-on-crash", Bool(false)),
+                    ("settings.sample-count", Integer(12)),
+                ],
+            ),
+            (
+                "config/paper-global.yml",
+                "misc:\n  max-joins-per-tick: 5\nchunk-loading-advanced:\n  auto-config-send-distance: true\n",
+                vec![
+                    ("misc.max-joins-per-tick", Integer(5)),
+                    (
+                        "chunk-loading-advanced.auto-config-send-distance",
+                        Bool(true),
+                    ),
+                ],
+            ),
+            (
+                "config/paper-world-defaults.yml",
+                "chunks:\n  max-auto-save-chunks-per-tick: 24\ncollisions:\n  max-entity-collisions: 8\n",
+                vec![
+                    ("chunks.max-auto-save-chunks-per-tick", Integer(24)),
+                    ("collisions.max-entity-collisions", Integer(8)),
+                ],
+            ),
+        ];
+        for (path, text, expected) in cases {
+            let snapshot = ConfigurationSnapshot::analyze(Path::new(path), text).unwrap();
+            let actual: Vec<_> = snapshot
+                .fields
+                .iter()
+                .map(|field| {
+                    let spec = &snapshot.file.fields()[usize::from(field.index)];
+                    assert_eq!(
+                        spec.kind.parse(&text[field.range.clone()]),
+                        Some(field.value)
+                    );
+                    (spec.path.join("."), field.value)
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect::<Vec<_>>(),
+                "{path}"
+            );
+        }
+        assert!(
+            ConfigurationSnapshot::analyze(
+                Path::new("plugins/Other/bukkit.yml"),
+                "settings:\n  allow-end: true"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn configuration_refuses_ambiguous_values() {
+        for text in [
+            "max-players=10\nmax-players=20",
+            "max-players=10\nmax\\-players=20",
+            "max-players=2\\\n0",
+            "max-players=20 # not a Java Properties comment",
+            "max-players=020",
+        ] {
+            assert!(
+                ConfigurationSnapshot::analyze(Path::new("server.properties"), text)
+                    .is_none_or(|snapshot| snapshot.fields.is_empty()),
+                "{text}"
+            );
+        }
+        for text in [
+            "settings:\n  allow-end: true\n  allow-end: false\n",
+            "anchor: &ref true\nsettings:\n  allow-end: *ref\n",
+            "base: &ref {allow-end: true}\nsettings:\n  <<: *ref\n",
+            "settings:\n  allow-end: 'true'\n",
+            "nested:\n  settings:\n    allow-end: true\n",
+            "settings:\n  - allow-end: true\n",
+        ] {
+            assert!(
+                ConfigurationSnapshot::analyze(Path::new("bukkit.yml"), text)
+                    .is_none_or(|snapshot| snapshot.fields.is_empty()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_projection_proves_only_a_single_valid_scalar_change() {
+        let before = "max-players=20\npvp=true\n";
+        let snapshot =
+            ConfigurationSnapshot::analyze(Path::new("server.properties"), before).unwrap();
+        let after = "max-players=1000\npvp=true\n";
+        let next = snapshot.project(before, after);
+        assert!(next.confirmed);
+        assert_eq!(next.fields[0].value, Integer(1000));
+        assert_eq!(&after[next.fields[1].range.clone()], "true");
+        let third = "max-players=1000\npvp=false\n";
+        let next = next.project(after, third);
+        assert!(next.confirmed);
+        assert_eq!(next.fields[1].value, Bool(false));
+        let next = next.project(third, "max-players=1000\nother=false\n");
+        assert!(!next.confirmed);
+        assert_eq!(next.fields.len(), 2);
+    }
+}

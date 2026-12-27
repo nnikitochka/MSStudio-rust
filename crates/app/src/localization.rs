@@ -330,6 +330,7 @@ keys! {
     ProjectOpening => "projects.opening",
     ProjectServers => "projects.servers",
     ProjectNoServers => "projects.servers.empty",
+    ConfigurationHide => "configuration.hide",
     ConfigurationChooseFile => "configuration.choosefile",
     ConfigurationNoFiles => "configuration.nofiles",
     ConfigurationNoFields => "configuration.nofields",

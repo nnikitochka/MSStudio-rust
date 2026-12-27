@@ -8,7 +8,11 @@ pub use completion::{
     CompletionTarget,
 };
 mod configuration;
-pub use configuration::ConfigurationModel;
+pub use configuration::{
+    ConfigurationChange, ConfigurationDocumentModel, ConfigurationFieldRow, ConfigurationFieldSpec,
+    ConfigurationFile, ConfigurationModel, ConfigurationTarget, ConfigurationValue,
+    ConfigurationValueKind,
+};
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;

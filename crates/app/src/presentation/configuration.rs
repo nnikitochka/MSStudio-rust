@@ -10,8 +10,7 @@ use crate::{
 };
 
 pub use crate::configuration::{
-    ConfigurationChoice, ConfigurationFieldSpec, ConfigurationFile, ConfigurationValue,
-    ConfigurationValueKind,
+    ConfigurationFieldSpec, ConfigurationFile, ConfigurationValue, ConfigurationValueKind,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -101,6 +100,36 @@ impl Presentation {
         })
     }
 
+    fn configuration_field_supported(
+        &self,
+        file: FileId,
+        document: &crate::workspace::PreviewText,
+        snapshot: &crate::configuration::ConfigurationSnapshot,
+        field: &crate::configuration::ConfigurationField,
+    ) -> bool {
+        use crate::workspace::TextEncoding;
+        if snapshot.file != ConfigurationFile::ServerProperties
+            || !matches!(
+                self.workspace.edit_encoding(file),
+                Some(TextEncoding::Lf { bom: true } | TextEncoding::Crlf { bom: true })
+            )
+        {
+            return true;
+        }
+        let first = document.line_range(0);
+        // Java Properties.load может счесть BOM частью ключа первой
+        // строки, включая комментарий; последующие независимые строки
+        // остаются доказанными только без продолжения первой строки.
+        let odd_slash = document.text[first.clone()]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            % 2
+            == 1;
+        !odd_slash && field.range.start > first.end
+    }
+
     pub(super) fn configuration_model(&self) -> ConfigurationModel {
         let root = self.workspace.active_root();
         let root_name = self
@@ -141,6 +170,11 @@ impl Presentation {
                 snapshot
                     .fields
                     .iter()
+                    .filter(|field| {
+                        preview.as_ref().is_some_and(|doc| {
+                            self.configuration_field_supported(file, doc, snapshot, field)
+                        })
+                    })
                     .map(|field| ConfigurationFieldRow {
                         index: field.index,
                         value: field.value,
@@ -232,6 +266,7 @@ impl Presentation {
             return Effect::None;
         };
         if change.value == field.value
+            || !self.configuration_field_supported(target.file, &document, snapshot, field)
             || document
                 .text
                 .get(field.range.clone())

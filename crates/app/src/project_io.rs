@@ -3792,6 +3792,185 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn configuration_form_preserves_bytes_undo_and_external_conflicts() {
+        use crate::presentation::{
+            ConfigurationChange, ConfigurationValue as V, EditorInput as E, PanelId,
+        };
+        let original = "\u{feff}# keep\r\nmax-players = 20\r\npvp=true\r\nmotd=untouched\r\n";
+        let mut f = EditingFixture::for_file("server.properties", original);
+        let path = f.root.join("server.properties");
+        f.state
+            .dispatch(Action::ActivatePanel(PanelId::Configuration));
+        let model = f.state.model().configuration.unwrap();
+        assert_eq!(model.files.len(), 1);
+        let doc = model.document.unwrap();
+        assert_eq!(doc.fields.len(), 2);
+        let first = Action::SetConfiguration(ConfigurationChange {
+            target: doc.target.unwrap(),
+            field: 0,
+            value: V::Integer(120),
+        });
+        assert_eq!(f.state.dispatch(first), Effect::Changed);
+        assert_eq!(f.state.dispatch(first), Effect::None);
+        let doc = f.state.model().configuration.unwrap().document.unwrap();
+        assert_eq!(doc.fields[0].value, V::Integer(120));
+        let second = Action::SetConfiguration(ConfigurationChange {
+            target: doc.target.unwrap(),
+            field: 6,
+            value: V::Bool(false),
+        });
+        assert_eq!(f.state.dispatch(second), Effect::Changed);
+        assert_eq!(
+            f.state
+                .model()
+                .configuration
+                .unwrap()
+                .document
+                .unwrap()
+                .fields[1]
+                .value,
+            V::Bool(false)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let now = std::time::Instant::now();
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        let changed = original
+            .replace("= 20", "= 120")
+            .replace("pvp=true", "pvp=false");
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        for _ in 0..2 {
+            let undo = editor_batch(&f.state, vec![E::Undo]);
+            assert!(f.state.apply_editor_batch(undo, now).text_changed);
+        }
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        f.save(commit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let doc = f.state.model().configuration.unwrap().document.unwrap();
+        let third = Action::SetConfiguration(ConfigurationChange {
+            target: doc.target.unwrap(),
+            field: 0,
+            value: V::Integer(42),
+        });
+        assert_eq!(f.state.dispatch(third), Effect::Changed);
+        let record = f.state.next_save(now, true).0.unwrap();
+        f.save(record).unwrap();
+        let external = original.replace("= 20", "= 99");
+        fs::write(&path, &external).unwrap();
+        let commit = f.state.next_save(now, true).0.unwrap();
+        assert_eq!(f.save(commit), Err(ProjectError::SaveConflict));
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert!(
+            f.state
+                .model()
+                .configuration
+                .unwrap()
+                .document
+                .unwrap()
+                .target
+                .is_none()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn configuration_lists_only_existing_root_files_and_rejects_stale_actions() {
+        use crate::presentation::{
+            ConfigurationChange, ConfigurationFile as F, ConfigurationValue as V, PanelId,
+        };
+        let area = Sandbox::new();
+        let game = area.0.join("game");
+        let proxy = area.0.join("proxy");
+        fs::create_dir_all(game.join("config")).unwrap();
+        fs::create_dir_all(proxy.join("plugins/Other")).unwrap();
+        fs::write(game.join("server.properties"), "max-players=20\n").unwrap();
+        fs::write(
+            game.join("config/paper-global.yml"),
+            "misc:\n  max-joins-per-tick: 5\n",
+        )
+        .unwrap();
+        fs::write(proxy.join("bukkit.yml"), "settings:\n  allow-end: true\n").unwrap();
+        fs::write(
+            proxy.join("plugins/Other/server.properties"),
+            "max-players=10\n",
+        )
+        .unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let id = repo.create("test").unwrap().id();
+        let first = repo.add_root(&id, "Game", &game).unwrap().roots()[0].id();
+        let second = repo.add_root(&id, "Proxy", &proxy).unwrap().roots()[1].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(id));
+        action(&mut state, &repo, Action::SelectRoot(first));
+        action(
+            &mut state,
+            &repo,
+            Action::ActivatePanel(PanelId::Configuration),
+        );
+        let pane = state.model().configuration.unwrap();
+        assert_eq!(
+            pane.files.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            vec![F::ServerProperties, F::PaperGlobal]
+        );
+        action(&mut state, &repo, pane.files[0].action);
+        let old = state
+            .model()
+            .configuration
+            .unwrap()
+            .document
+            .unwrap()
+            .target
+            .unwrap();
+        action(&mut state, &repo, Action::SelectRoot(second));
+        assert_eq!(
+            state.dispatch(Action::SetConfiguration(ConfigurationChange {
+                target: old,
+                field: 0,
+                value: V::Integer(999)
+            })),
+            Effect::None
+        );
+        let pane = state.model().configuration.unwrap();
+        assert_eq!(
+            pane.files.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            vec![F::Bukkit]
+        );
+        assert!(pane.document.is_none());
+        let open = pane.files[0].action;
+        action(&mut state, &repo, open);
+        assert_eq!(
+            state
+                .model()
+                .configuration
+                .unwrap()
+                .document
+                .unwrap()
+                .fields[0]
+                .value,
+            V::Bool(true)
+        );
+        fs::remove_file(proxy.join("bukkit.yml")).unwrap();
+        let (_, scope) = state.sync_build_watch().unwrap();
+        state.build_watch_event(WatchEvent {
+            scope,
+            available: true,
+            artifacts: false,
+        });
+        let request = state.take_build_request().unwrap();
+        let snapshot = repo.inspect_build(&request.scope, request.artifacts);
+        assert!(state.complete_build(request, snapshot));
+        assert!(state.model().configuration.unwrap().files.is_empty());
+        assert_eq!(state.dispatch(open), Effect::None);
+        assert!(!proxy.join("bukkit.yml").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_keeps_ordinary_v1_recovery_and_refuses_full_large_editing() {
