@@ -24,7 +24,9 @@ public final class ExtensionBuilder {
     }
 
     public ExtensionBuilder integer(long min, long max, String... path) {
-        if (min > max) throw new IllegalArgumentException("min > max");
+        if (min > max) {
+            throw new IllegalArgumentException("min > max");
+        }
         JsonObject constraint = type("integer");
         constraint.addProperty("min", min);
         constraint.addProperty("max", max);
@@ -41,10 +43,21 @@ public final class ExtensionBuilder {
         return add(constraint, path);
     }
 
-    public ExtensionBuilder bool(String... path) { return add(type("boolean"), path); }
-    public ExtensionBuilder string(String... path) { return add(type("string"), path); }
-    public ExtensionBuilder mapping(String... path) { return add(type("mapping"), path); }
-    public ExtensionBuilder sequence(String... path) { return add(type("sequence"), path); }
+    public ExtensionBuilder bool(String... path) {
+        return add(type("boolean"), path);
+    }
+
+    public ExtensionBuilder string(String... path) {
+        return add(type("string"), path);
+    }
+
+    public ExtensionBuilder mapping(String... path) {
+        return add(type("mapping"), path);
+    }
+
+    public ExtensionBuilder sequence(String... path) {
+        return add(type("sequence"), path);
+    }
 
     public ExtensionBuilder oneOf(List<String> values, boolean ignoreCase, String... path) {
         JsonObject constraint = type("one_of");
@@ -59,7 +72,9 @@ public final class ExtensionBuilder {
     }
 
     private ExtensionBuilder add(JsonObject constraint, String[] path) {
-        if (path.length == 0) throw new IllegalArgumentException("Empty configuration path");
+        if (path.length == 0) {
+            throw new IllegalArgumentException("Empty configuration path");
+        }
         JsonObject rule = new JsonObject();
         rule.add("path", strings(Arrays.asList(path)));
         rule.add("constraint", constraint);
@@ -75,7 +90,9 @@ public final class ExtensionBuilder {
 
     private static JsonArray strings(List<String> entries) {
         JsonArray array = new JsonArray();
-        for (String value : entries) array.add(Objects.requireNonNull(value));
+        for (String value : entries) {
+            array.add(Objects.requireNonNull(value));
+        }
         return array;
     }
 }

@@ -19,7 +19,9 @@ public final class ExampleExtension {
         extension.string("groups", "*", "description");
         extension.integer(1, 50, "defaults", "max_connections");
         Path output = Paths.get(args[0]);
-        if (output.getParent() != null) Files.createDirectories(output.getParent());
+        if (output.getParent() != null) {
+            Files.createDirectories(output.getParent());
+        }
         extension.write(output);
     }
 }
