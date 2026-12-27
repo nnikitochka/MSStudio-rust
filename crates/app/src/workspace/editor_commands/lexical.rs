@@ -223,7 +223,7 @@ impl LiteralGuard {
             let byte = bytes[i];
             if let Some(quote) = self.quote {
                 if byte == b'\\'
-                    && quote.byte == b'"'
+                    && (quote.byte == b'"' || self.format == SyntaxFormat::Snbt)
                     && !(quote.triple && self.format == SyntaxFormat::Hocon)
                 {
                     i += 2;
@@ -250,7 +250,9 @@ impl LiteralGuard {
             }
             let token_start =
                 i == 0 || bytes[i - 1].is_ascii_whitespace() || b":,?[-{".contains(&bytes[i - 1]);
-            if (byte == b'#' && (!yaml || i == 0 || bytes[i - 1].is_ascii_whitespace()))
+            if (byte == b'#'
+                && self.format != SyntaxFormat::Snbt
+                && (!yaml || i == 0 || bytes[i - 1].is_ascii_whitespace()))
                 || (self.format == SyntaxFormat::Hocon && bytes[i..].starts_with(b"//"))
             {
                 self.comment = true;
@@ -258,7 +260,11 @@ impl LiteralGuard {
                 break;
             }
             if (byte == b'"'
-                || byte == b'\'' && matches!(self.format, SyntaxFormat::Yaml | SyntaxFormat::Toml))
+                || byte == b'\''
+                    && matches!(
+                        self.format,
+                        SyntaxFormat::Yaml | SyntaxFormat::Toml | SyntaxFormat::Snbt
+                    ))
                 && (!yaml || node_start)
             {
                 let triple = matches!(self.format, SyntaxFormat::Toml | SyntaxFormat::Hocon)

@@ -39,7 +39,6 @@ pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
 mod nbt;
-mod nbt_edit;
 mod overlay_hit;
 mod selection;
 mod selection_occurrences;
@@ -89,13 +88,6 @@ impl Studio {
                 .map(|d| surface::widget_id(d.epoch, d.id, d.generation)),
         );
         nbt::retain(ui.ctx(), nbt_model);
-        nbt_edit::retain(
-            ui.ctx(),
-            model
-                .document
-                .as_ref()
-                .filter(|_| model.log.as_ref().is_none_or(|log| !log.active)),
-        );
         find::retain_large_viewer(
             ui.ctx(),
             model
@@ -313,13 +305,7 @@ impl Studio {
                 controls,
                 Layout::right_to_left(Align::Center),
             );
-            let status = edit.notice.or(if edit.saving {
-                Some(Key::NbtSaving)
-            } else if edit.analysis.is_none() {
-                Some(Key::NbtAnalysisPending)
-            } else {
-                None
-            });
+            let status = edit.notice.or(edit.saving.then_some(Key::NbtSaving));
             let tooltip = if let Some(status) = status {
                 format!(
                     "{}\n{}",
@@ -331,7 +317,7 @@ impl Studio {
             };
             if child
                 .add_enabled(
-                    document.editable && !edit.saving && edit.analysis.is_some(),
+                    document.editable && edit.can_save,
                     Button::new(self.localization.text(Key::NbtSave)),
                 )
                 .on_hover_text(&tooltip)
@@ -776,12 +762,6 @@ impl Studio {
                         displayed_caret,
                     )
                 });
-            let width = width
-                + if active.nbt_edit.is_some() && projection.is_none() {
-                    nbt_edit::HINT_EXTENT
-                } else {
-                    0.
-                };
             projection.as_ref().map_or(width, |projection| {
                 width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
             })
@@ -1001,7 +981,6 @@ impl Studio {
         }
         let mut sticky_hovered = false;
         let mut eof_bottom = None;
-        let mut nbt_popup = None;
         let inspection_status = crate::presentation::SyntaxStatus::from_document(&active.document);
         let mut inspection_caret = None;
         let stripe_painter = ui
@@ -1227,21 +1206,6 @@ impl Studio {
                         .map(|x| pos2(row.left() + x, row.top()));
                 }
 
-                if active.nbt_edit.is_some()
-                    && let Some(popup) = nbt_edit::paint(
-                        content,
-                        active,
-                        &visual,
-                        row,
-                        origin,
-                        &mut editor_surface,
-                        palette,
-                        self.localization,
-                        actions,
-                    )
-                {
-                    nbt_popup = Some(popup);
-                }
                 if popup_ready && let Some(surface) = &editor_surface {
                     if keyboard_popup && index == caret_row {
                         let x = visual
@@ -1578,7 +1542,6 @@ impl Studio {
                 draw_rows,
             )
         };
-        nbt_edit::finish(ui.ctx(), nbt_popup);
         if gesture.release.is_some() {
             links::clear_press(ui.ctx());
         }

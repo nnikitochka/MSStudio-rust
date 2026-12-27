@@ -94,18 +94,16 @@ mod saving {
 
     fn prepare(snapshot: &NbtSnapshot, value: u8) -> PreparedNbt {
         let doc = snapshot.document();
-        let projection = doc.project_json().unwrap();
-        assert!(projection.text.contains("\"x\": 1"));
-        let text = projection
-            .text
-            .replace("\"x\": 1", &format!("\"x\": {value}"));
-        doc.prepare_json(&text, None).unwrap()
+        let projection = doc.project_snbt().unwrap();
+        assert!(projection.contains("x: 1"));
+        let text = projection.replace("x: 1", &format!("x: {value}"));
+        doc.prepare_snbt(&text).unwrap()
     }
 
     fn unchanged(snapshot: &NbtSnapshot) -> PreparedNbt {
         let doc = snapshot.document();
-        let projection = doc.project_json().unwrap();
-        let prepared = doc.prepare_json(&projection.text, None).unwrap();
+        let projection = doc.project_snbt().unwrap();
+        let prepared = doc.prepare_snbt(&projection).unwrap();
         assert!(prepared.bytes().is_none());
         prepared
     }
@@ -150,14 +148,7 @@ mod saving {
                 saved.document().name(saved.document().root()).as_deref(),
                 Some("root")
             );
-            assert!(
-                current
-                    .document()
-                    .project_json()
-                    .unwrap()
-                    .text
-                    .contains("\"x\": 2")
-            );
+            assert!(current.document().project_snbt().unwrap().contains("x: 2"));
             let metadata_after = fs::metadata(f.file()).unwrap();
             assert_eq!(metadata_after.mode() & 0o777, 0o640);
             assert_eq!(metadata_after.uid(), metadata.uid());

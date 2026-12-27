@@ -1,174 +1,120 @@
-//! Проекция NBT живёт в редакторе, но никогда не становится текстовым черновиком.
+//! SNBT имеет обычный текстовый буфер, но сохраняется только как двоичный NBT.
 use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crate::domain::{
-    editor_engine::{DocumentSnapshot, Revision, TextLimit},
-    nbt::{MAX_JSON_BYTES, NbtDocument, NbtError, NbtJsonAnalysis, NbtJsonError, NbtTypeAnchor},
-    projects::NbtSnapshot,
+use crate::{
+    domain::{
+        editor_engine::{DocumentSnapshot, Revision, TextLimit},
+        nbt::{
+            MAX_SNBT_BYTES, MAX_SNBT_NODES, NbtDocument, NbtError, NbtSnbtError, NbtSnbtLimitation,
+            analyze_snbt,
+        },
+        projects::NbtSnapshot,
+        snbt,
+    },
+    localization::Key,
 };
 
-use crate::localization::Key;
+use super::{FileId, FileKind, PreviewText, SyntaxAnalysis, Workspace, edit::buffer::BufferState};
 
-use super::{FileId, FileKind, PreviewText, Workspace, edit::buffer::BufferState};
-
-mod paint;
-mod types;
-use paint::project_paint;
-pub(in crate::workspace) use types::TypeHistory;
+const _: () = {
+    assert!(crate::domain::nbt::MAX_SNBT_LINES == super::MAX_EDITOR_LINES);
+    assert!(crate::domain::nbt::MAX_SNBT_LINE_COLUMNS == super::MAX_EDITOR_LINE_COLUMNS);
+};
 
 const ANALYSIS_DELAY: Duration = Duration::from_millis(150);
-static NBT_CHOICE_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-fn next_choice_generation() -> u64 {
-    NBT_CHOICE_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
 
 pub enum NbtState {
-    Ready(Arc<NbtDocument>),
+    Ready(Arc<NbtDocument>, Key),
     Editable(Box<NbtEditSession>),
     Failed(NbtError),
 }
 
 impl NbtState {
     pub(crate) fn from_snapshot(source: NbtSnapshot, recovery_verified: bool) -> Self {
-        if recovery_verified
-            && cfg!(target_os = "linux")
-            && let Ok(text) = source
-                .document()
-                .project_json()
-                .map(|projection| projection.text)
-        {
-            let view = PreviewText::for_path_arc(text.into(), nbt_json_path());
-            if !view.pathological_editor_size()
-                && let Some(editor) =
-                    BufferState::new(&view, Some(TextLimit::new(MAX_JSON_BYTES, false, false)))
-            {
-                let saved = editor.buffer.view().clone();
-                let Ok(analysis) = source.document().analyze_anchored_json(saved.text(), &[])
-                else {
-                    return Self::Ready(source.document().clone());
-                };
-                let origin = source.document().clone();
-                return Self::Editable(Box::new(NbtEditSession {
-                    source,
-                    origin,
-                    editor,
-                    saved,
-                    saved_types: Arc::default(),
-                    types: TypeHistory::default(),
-                    generation: 0,
-                    serial: next_choice_generation(),
-                    dirty: false,
-                    due: None,
-                    analysis: Some(Arc::new(analysis)),
-                    paint: None,
-                    paint_anchor: None,
-                    saving: false,
-                    save_reserve: 0,
-                    notice: None,
-                }));
-            }
+        let doc = source.document();
+        let fallback = |key| Self::Ready(doc.clone(), key);
+        if !cfg!(target_os = "linux") {
+            return fallback(Key::NbtReadOnly);
         }
-        Self::Ready(source.document().clone())
+        if !recovery_verified {
+            return fallback(Key::NbtRecoveryBlocked);
+        }
+        let text = match doc.project_snbt() {
+            Ok(text) => text,
+            Err(error) => return fallback(nbt_snbt_notice(error)),
+        };
+        let mut view = PreviewText::new_arc(text.into());
+        if view.pathological_editor_size() {
+            return fallback(Key::NbtSnbtLimit);
+        }
+        let analysis = analyze_snbt(&view.text);
+        if analysis.error.is_some() {
+            return fallback(Key::NbtSnbtUnrepresentable);
+        }
+        let node_count = analysis.node_count;
+        view.set_syntax_analysis(SyntaxAnalysis::Snbt(snbt::editor_analysis(
+            &view.text, analysis,
+        )));
+        view.metadata.full_edit_limit = Some(MAX_SNBT_BYTES);
+        let Some(editor) =
+            BufferState::new(&view, Some(TextLimit::new(MAX_SNBT_BYTES, false, false)))
+        else {
+            return fallback(Key::NbtSnbtLimit);
+        };
+        let saved = editor.buffer.view().clone();
+        Self::Editable(Box::new(NbtEditSession {
+            editor,
+            source,
+            saved,
+            generation: 0,
+            dirty: false,
+            due: None,
+            validated_nodes: Some(node_count),
+            saving: false,
+            save_reserve: 0,
+            notice: None,
+        }))
     }
 }
 
 pub struct NbtEditSession {
     pub(super) editor: BufferState,
     source: NbtSnapshot,
-    origin: Arc<NbtDocument>,
     saved: DocumentSnapshot,
-    saved_types: Arc<[NbtTypeAnchor]>,
-    pub(super) types: TypeHistory,
     pub(crate) generation: u64,
-    serial: u64,
     dirty: bool,
     due: Option<Instant>,
-    pub(crate) analysis: Option<Arc<NbtJsonAnalysis>>,
-    // Только визуальные диапазоны. Любое действие использует свежий analysis.
-    pub(crate) paint: Option<Arc<NbtJsonAnalysis>>,
-    // Невидимый диапазон изменяемого литерала: следующая правка того же
-    // значения сохраняет доказательство стабильности соседних подсказок.
-    paint_anchor: Option<std::ops::Range<usize>>,
+    validated_nodes: Option<usize>,
     pub(crate) saving: bool,
     save_reserve: usize,
     pub(crate) notice: Option<Key>,
 }
 
 impl NbtEditSession {
-    pub(crate) fn choice_generation(&self) -> u64 {
-        self.serial
+    pub(crate) fn can_save(&self) -> bool {
+        self.dirty && !self.saving && (self.validated_nodes.is_some() || self.notice.is_none())
     }
 
     pub fn pending(&self) -> bool {
         self.dirty || self.saving
     }
 
-    pub(super) fn changed(&mut self, now: Instant, previous: Option<&str>) {
-        self.refresh_dirty();
-        self.invalidate(now + ANALYSIS_DELAY);
-        self.paint = self.paint.take().and_then(|paint| {
-            project_paint(
-                paint,
-                previous?,
-                self.editor.buffer.text(),
-                &mut self.paint_anchor,
-            )
-        });
-        if self.paint.is_none() {
-            self.paint_anchor = None;
-        }
-    }
-
-    pub(super) fn metadata_changed(&mut self, now: Instant) {
-        self.refresh_dirty();
-        self.invalidate(now);
-    }
-
-    fn refresh_dirty(&mut self) {
-        self.dirty = self.editor.buffer.text() != self.saved.text()
-            || self.types.current(&self.editor.buffer) != self.saved_types.as_ref();
-    }
-
-    fn invalidate(&mut self, due: Instant) {
-        self.serial = next_choice_generation();
-        self.due = Some(due);
-        // При выборе типа текст не изменяется. До готовности новой
-        // ревизии показывается прежняя целостная раскладка подсказок.
-        if let Some(analysis) = self.analysis.take() {
-            self.paint = Some(analysis);
-        }
+    pub(super) fn changed(&mut self, now: Instant) {
+        self.dirty = self.editor.buffer.text() != self.saved.text();
+        self.due = Some(now + ANALYSIS_DELAY);
+        self.validated_nodes = None;
         self.notice = None;
     }
 
     pub(super) fn extra_bytes(&self) -> usize {
-        let doc = self.source.document();
-        fn document_bytes(doc: &NbtDocument) -> usize {
-            doc.decoded_len() + doc.node_count() * 128
-        }
-
-        document_bytes(doc)
-            + if Arc::ptr_eq(doc, &self.origin) {
-                0
-            } else {
-                document_bytes(&self.origin)
-            }
+        let document = self.source.document();
+        document.decoded_len()
+            + document.node_count() * size_of::<crate::domain::nbt::NbtNode>()
             + self.saved.text().len() * 2
-            + std::mem::size_of_val(self.saved_types.as_ref())
-            + self.types.bytes()
             + self.save_reserve
-            + self
-                .analysis
-                .as_ref()
-                .or(self.paint.as_ref())
-                .map_or(0, |analysis| analysis_bytes(analysis))
     }
 }
 
@@ -178,7 +124,6 @@ pub struct NbtJobId {
     file: FileId,
     generation: u64,
     revision: Revision,
-    serial: u64,
     save: bool,
 }
 
@@ -192,37 +137,26 @@ pub struct NbtJob {
     pub(crate) id: NbtJobId,
     pub(crate) source: NbtSnapshot,
     pub(crate) text: DocumentSnapshot,
-    pub(crate) origin: Arc<NbtDocument>,
-    pub(crate) choices: Arc<[NbtTypeAnchor]>,
 }
 
 pub enum NbtOutcome {
-    Analyzed(Result<NbtJsonAnalysis, NbtJsonError>, PreviewText),
+    Analyzed(Result<usize, NbtSnbtError>, PreviewText),
     Saved(NbtSnapshot),
     Failed(Key),
 }
 
-pub(crate) fn nbt_json_path() -> &'static Path {
-    Path::new("nbt.json")
-}
-
-fn analysis_bytes(analysis: &NbtJsonAnalysis) -> usize {
-    analysis.hints.capacity() * 64
-        + analysis.unresolved.capacity() * 64
-        + analysis.anchors.capacity() * size_of::<NbtTypeAnchor>()
-        + analysis
-            .unresolved
-            .iter()
-            .map(|issue| issue.options.capacity() * 8)
-            .sum::<usize>()
-}
-
-pub(crate) fn nbt_json_notice(error: NbtJsonError) -> Key {
+pub(crate) fn nbt_snbt_notice(error: NbtSnbtError) -> Key {
     match error {
-        NbtJsonError::MissingType(_) => Key::NbtMissingType,
-        NbtJsonError::Limit => Key::EditorDocumentLimit,
-        NbtJsonError::Unsupported(_) | NbtJsonError::Codec(_) => Key::NbtSaveUnsupported,
-        _ => Key::NbtInvalidJson,
+        NbtSnbtError::Limit => Key::NbtSnbtLimit,
+        NbtSnbtError::InvalidNumber(_) => Key::NbtSnbtNumber,
+        NbtSnbtError::MixedList(_) => Key::NbtSnbtMixedList,
+        NbtSnbtError::Syntax(_) => Key::NbtInvalidSnbt,
+        NbtSnbtError::Encoding(_) => Key::NbtEncoding,
+        NbtSnbtError::Unrepresentable(_) => Key::NbtSnbtUnrepresentable,
+        NbtSnbtError::Compression => Key::NbtSaveFailed,
+        NbtSnbtError::ReadOnly(NbtSnbtLimitation::NonFinite) => Key::NbtSnbtNonFinite,
+        NbtSnbtError::ReadOnly(NbtSnbtLimitation::TypedEmptyList) => Key::NbtSnbtTypedEmpty,
+        NbtSnbtError::ReadOnly(NbtSnbtLimitation::EmptyKey) => Key::NbtSnbtEmptyKey,
     }
 }
 
@@ -267,7 +201,7 @@ impl Workspace {
     pub fn discard_nbt_edits(&mut self, ids: &[FileId]) {
         for &id in ids {
             if let Some(edit) = self.nbt_edit(id).filter(|edit| edit.dirty && !edit.saving) {
-                let state = NbtState::Ready(edit.source.document().clone());
+                let state = NbtState::Ready(edit.source.document().clone(), Key::NbtReadOnly);
                 // Страхуем контекст, если следующее действие (например,
                 // открытие другого проекта) не удастся.
                 if self.active_file != Some(id) {
@@ -280,106 +214,31 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn select_nbt_type(
-        &mut self,
-        file: FileId,
-        generation: u64,
-        revision: Revision,
-        at: u32,
-        option: u16,
-    ) -> bool {
-        if self.active_file != Some(file) {
-            return false;
-        }
-        let Some(edit) = self.nbt_edit(file).filter(|edit| {
-            edit.choice_generation() == generation
-                && edit.editor.buffer.revision() == revision
-                && !edit.saving
-        }) else {
-            return false;
-        };
-        let Some(analysis) = edit.analysis.as_ref() else {
-            return false;
-        };
-        let at = at as usize;
-        let Ok(index) = analysis
-            .hints
-            .binary_search_by_key(&at, |hint| hint.range.start)
-        else {
-            return false;
-        };
-        let hint = &analysis.hints[index];
-        let Some(ty) = hint.alternatives.iter().nth(usize::from(option)) else {
-            return false;
-        };
-        let current = edit.types.current(&edit.editor.buffer);
-        let needed = edit.editor.retained_bytes()
-            + edit.extra_bytes()
-            + TypeHistory::additional_bytes(current.len() + 1);
-        let choice = NbtTypeAnchor {
-            range: hint.range.clone(),
-            exact: true,
-            origin: hint.origin,
-            ty,
-        };
-        if !self.reserve_preview(file, needed) {
-            if let Some(edit) = self.nbt_edit_mut(file) {
-                edit.notice = Some(Key::EditorDocumentLimit);
-            }
-            return false;
-        }
-        let edit = self
-            .nbt_edit_mut(file)
-            .expect("активное состояние защищено");
-        let mut choices = edit.types.current(&edit.editor.buffer).to_vec();
-        choices.retain(|old| {
-            !(old.exact && old.range.start == at
-                || choice
-                    .origin
-                    .is_some_and(|origin| old.origin == Some(origin)))
-        });
-        choices.push(choice);
-        let Ok(state) = edit.editor.buffer.record_metadata_change(revision) else {
-            return false;
-        };
-        edit.types.record(state, choices.into());
-        edit.types.prune(&edit.editor.buffer);
-        edit.metadata_changed(Instant::now());
-        true
-    }
-
     pub(crate) fn nbt_blocked_save_notice(&self, file: FileId) -> Option<Key> {
         (self.active_file == Some(file)).then_some(())?;
         let edit = self.nbt_edit(file)?;
-        (edit.dirty && !edit.saving && edit.analysis.is_none())
-            .then_some(edit.notice.unwrap_or(Key::NbtAnalysisPending))
+        if edit.dirty && !edit.saving && edit.validated_nodes.is_none() {
+            edit.notice
+        } else {
+            None
+        }
     }
 
     pub(crate) fn request_nbt_save(&mut self, file: FileId) -> bool {
         if self.active_file != Some(file) {
             return false;
         }
-        let Some(edit) = self
-            .nbt_edit(file)
-            .filter(|edit| !edit.saving && edit.dirty)
-        else {
+        let Some(edit) = self.nbt_edit(file).filter(|edit| edit.can_save()) else {
             return false;
         };
-        let Some(analysis) = edit.analysis.as_ref() else {
-            return false;
-        };
-        // Резервируем готовый дисковый снимок до запуска записи. Два байта
-        // на исходный байт покрывают MUTF-8; скрытое имя корня ограничено
-        // u16, на тег закладываем заголовок, числовое значение и арену.
-        let reserve = if analysis.unresolved.is_empty() {
-            let text_len = edit.editor.buffer.text().len();
-            text_len * 2
-                + text_len.saturating_sub(edit.saved.text().len()) * 2
-                + analysis.hints.len() * 144
-                + 65_538
-        } else {
-            0
-        };
+        // MUTF-8 может расширить исходный UTF-8. Заголовки тегов и новая
+        // арена входят в резерв одновременно со старым снимком.
+        let text_len = edit.editor.buffer.text().len();
+        let nodes = edit.validated_nodes.unwrap_or(text_len.min(MAX_SNBT_NODES));
+        let reserve = text_len * 2
+            + text_len.saturating_sub(edit.saved.text().len()) * 2
+            + nodes * (size_of::<crate::domain::nbt::NbtNode>() + 16)
+            + 65_538;
         let can_save = self.reserve_preview(
             file,
             edit.editor.retained_bytes() + edit.extra_bytes() + reserve,
@@ -391,6 +250,7 @@ impl Workspace {
             edit.notice = Some(Key::EditorDocumentLimit);
             return true;
         }
+        edit.due = None;
         edit.saving = true;
         edit.save_reserve = reserve;
         edit.notice = None;
@@ -429,13 +289,10 @@ impl Workspace {
                     file,
                     generation: edit.generation,
                     revision: edit.editor.buffer.revision(),
-                    serial: edit.serial,
                     save: edit.saving,
                 },
                 source: edit.source.clone(),
                 text: edit.editor.buffer.view().clone(),
-                origin: edit.origin.clone(),
-                choices: edit.types.snapshot(&edit.editor.buffer),
             }),
             None,
         )
@@ -448,16 +305,15 @@ impl Workspace {
         let Some(edit) = self.nbt_edit(job.file).filter(|edit| {
             edit.generation == job.generation
                 && edit.editor.buffer.revision() == job.revision
-                && edit.serial == job.serial
+                && edit.saving == job.save
         }) else {
             return false;
         };
         let outcome = match outcome {
-            NbtOutcome::Analyzed(analysis, mut preview) if !edit.saving => {
-                preview.metadata.full_edit_limit = Some(MAX_JSON_BYTES);
-                let bytes = edit.editor.retained_with_metadata(&preview.metadata)
-                    + edit.extra_bytes()
-                    + analysis.as_ref().map_or(0, analysis_bytes);
+            NbtOutcome::Analyzed(analysis, mut preview) => {
+                preview.metadata.full_edit_limit = Some(MAX_SNBT_BYTES);
+                let bytes =
+                    edit.editor.retained_with_metadata(&preview.metadata) + edit.extra_bytes();
                 if self.reserve_preview(job.file, bytes) {
                     NbtOutcome::Analyzed(analysis, preview)
                 } else {
@@ -477,42 +333,29 @@ impl Workspace {
         }
         match outcome {
             NbtOutcome::Analyzed(analysis, preview) if !edit.saving => {
-                // Проверка синтаксиса обычного JSON публикуется независимо
-                // от успешности типизации NBT, для одной точной ревизии.
                 edit.editor.metadata = preview.metadata;
                 edit.editor.refresh_folds();
-                match analysis {
-                    Ok(mut analysis) => {
-                        let anchors = std::mem::take(&mut analysis.anchors);
-                        if analysis.unresolved.is_empty()
-                            && anchors != edit.types.current(&edit.editor.buffer)
-                        {
-                            edit.types
-                                .record(edit.editor.buffer.history_state(), anchors.into());
-                            edit.refresh_dirty();
-                        }
-                        analysis.hints.sort_by_key(|hint| hint.range.start);
-                        edit.analysis = Some(Arc::new(analysis));
-                        edit.paint = None;
-                        edit.paint_anchor = None;
-                        edit.notice = None;
-                    }
-                    Err(error) => {
-                        edit.notice = Some(nbt_json_notice(error));
-                    }
+                edit.validated_nodes = analysis.ok();
+                if let Err(error) = analysis {
+                    edit.notice = Some(nbt_snbt_notice(error));
                 }
             }
             NbtOutcome::Saved(source) => {
                 edit.source = source;
                 edit.saved = edit.editor.buffer.view().clone();
-                edit.saved_types = edit.types.snapshot(&edit.editor.buffer);
                 edit.dirty = false;
+                if edit.validated_nodes.is_none() {
+                    edit.due = Some(Instant::now());
+                }
                 edit.notice = None;
             }
             NbtOutcome::Failed(notice) if job.save => {
-                // Запись никогда не повторяем. Синтаксис и варианты
-                // выбора уже принадлежат текущему подтверждённому анализу.
-                edit.due = None;
+                // Запись никогда не повторяем автоматически.
+                // После корректного SNBT, но неудавшейся записи, проверка
+                // нужна лишь для подсветки и не повторяет запись.
+                if edit.validated_nodes.is_none() {
+                    edit.due = Some(Instant::now());
+                }
                 edit.notice = Some(notice);
             }
             NbtOutcome::Failed(notice) if !edit.saving => edit.notice = Some(notice),
@@ -534,7 +377,7 @@ impl Workspace {
             if self.reserve_preview(id, bytes) {
                 edit.generation = self.next_edit_generation();
             } else {
-                state = NbtState::Ready(edit.source.document().clone());
+                state = NbtState::Ready(edit.source.document().clone(), Key::EditorDocumentLimit);
             }
         }
         self.previews.remove(&id);
@@ -547,7 +390,7 @@ impl Workspace {
         self.restore_editor_scroll.remove(&id);
         let meta = self.files.get_mut(&id).expect("зарегистрированный файл");
         meta.kind = FileKind::Nbt;
-        meta.language = "NBT";
+        meta.language = "SNBT";
         self.nbts.insert(id, state);
         self.open(id);
         true

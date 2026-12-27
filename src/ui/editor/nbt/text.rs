@@ -1,4 +1,4 @@
-//! Оформление ограниченной JSON-строки из реального NBT-тега.
+//! Оформление ограниченной SNBT-строки из реального NBT-тега.
 use std::ops::Range;
 
 use eframe::egui::{
@@ -29,33 +29,6 @@ pub(super) fn array_kind(kind: TagKind) -> TagKind {
         TagKind::LongArray => TagKind::Long,
         _ => kind,
     }
-}
-
-/// Экранирование JSON, включая управляющие направлением текста символы.
-/// Сокращение обозначено за кавычками: это не выдаётся за полное значение.
-fn quote_prefix(text: &str) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    result.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            '\u{8}' => result.push_str("\\b"),
-            '\u{c}' => result.push_str("\\f"),
-            c if c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
-            {
-                let _ = write!(result, "\\u{:04x}", c as u32);
-            }
-            c => result.push(c),
-        }
-    }
-    result.push('"');
-    result
 }
 
 pub(super) struct Line {
@@ -90,47 +63,42 @@ impl Line {
             },
         );
     }
-    fn quoted(&mut self, text: &str, truncated: bool, tint: u32, palette: &EditorPalette) {
-        let quoted = quote_prefix(text);
-        // Точные цвета JSON: escape-последовательности используют Keyword.
+    fn literal(&mut self, text: &str, truncated: bool, tint: u32, palette: &EditorPalette) {
+        // Видимый префикс уже экранирован тем же кодеком, что и полный SNBT.
         let mut start = 0;
         let mut pos = 0;
-        let bytes = quoted.as_bytes();
+        let bytes = text.as_bytes();
         while pos < bytes.len() {
             if bytes[pos] == b'\\' {
-                self.append(&quoted[start..pos], tint);
-                let len = if bytes.get(pos + 1) == Some(&b'u') {
-                    6
-                } else {
-                    2
-                };
-                self.append(&quoted[pos..pos + len], palette.keyword);
+                self.append(&text[start..pos], tint);
+                let len = match bytes.get(pos + 1) {
+                    Some(b'x') => 4,
+                    Some(b'u') => 6,
+                    Some(b'U') => 10,
+                    _ => 2,
+                }
+                .min(bytes.len() - pos);
+                self.append(&text[pos..pos + len], palette.keyword);
                 pos += len;
                 start = pos;
             } else {
                 pos += 1;
             }
         }
-        self.append(&quoted[start..], tint);
+        self.append(&text[start..], tint);
         if truncated {
             self.append("…", palette.folded_text);
         }
     }
 }
 
-fn number(value: &str, kind: TagKind) -> (String, bool) {
-    if matches!(kind, TagKind::Float | TagKind::Double) {
-        match value {
-            "NaN" => return (String::from("NaN"), true),
-            "inf" | "Infinity" => return (String::from("Infinity"), true),
-            "-inf" | "-Infinity" => return (String::from("-Infinity"), true),
-            _ => {}
-        }
-        if !value.contains(['.', 'e', 'E']) {
-            return (format!("{value}.0"), false);
-        }
+pub(super) fn array_literal(value: i64, kind: TagKind) -> String {
+    use std::fmt::Write;
+    let mut text = value.to_string();
+    if let Some(suffix) = array_kind(kind).snbt_number_suffix() {
+        let _ = write!(text, "{suffix}");
     }
-    (value.to_owned(), false)
+    text
 }
 
 pub(super) fn layout(
@@ -145,13 +113,13 @@ pub(super) fn layout(
     };
     match row.row {
         Row::Tag(id) => {
-            // Корневое имя NBT не является JSON-ключом. Именованный корень
+            // Корневое имя NBT не является ключом SNBT. Именованный корень
             // сохраняет имя как часть подсказки типа, не добавляя фиктивный объект.
             if id != doc.root()
-                && let Some((name, truncated)) = doc.name_preview(id, PREVIEW_CHARS)
+                && let Some((name, truncated)) = doc.snbt_name_preview(id, PREVIEW_CHARS)
             {
                 let start = line.chars;
-                line.quoted(name.as_ref(), truncated, palette.json_property_key, palette);
+                line.literal(&name, truncated, palette.json_property_key, palette);
                 line.name = Some(start..line.chars);
                 line.append(": ", palette.text);
             }
@@ -162,7 +130,15 @@ pub(super) fn layout(
                 } else {
                     ("[", "]")
                 };
-                line.append(open, palette.text);
+                if let Some(prefix) = node.kind.snbt_array_prefix() {
+                    line.append(open, palette.text);
+                    line.append(&prefix[1..], palette.keyword);
+                    if !expanded && node.child_count > 0 {
+                        line.append(" ", palette.text);
+                    }
+                } else {
+                    line.append(open, palette.text);
+                }
                 if node.child_count == 0 {
                     line.append(close, palette.text);
                 } else if !expanded {
@@ -170,26 +146,21 @@ pub(super) fn layout(
                     line.append("…", palette.folded_text);
                     line.append(close, palette.text);
                 }
-            } else if let Some((value, truncated)) = doc.value_preview(id, PREVIEW_CHARS) {
+            } else if let Some((value, truncated)) = doc.snbt_value_preview(id, PREVIEW_CHARS) {
                 if node.kind == TagKind::String {
-                    line.quoted(value.as_ref(), truncated, palette.string, palette);
+                    line.literal(&value, truncated, palette.string, palette);
                 } else {
-                    let (value, quoted) = number(value.as_ref(), node.kind);
-                    if quoted {
-                        line.quoted(&value, false, palette.number, palette);
-                    } else {
-                        line.append(&value, palette.number);
-                    }
+                    line.append(&value, palette.number);
                 }
             }
             line.value = Some(start..line.chars);
             let mut hint = type_label(node.kind, node.list_type);
             if id == doc.root()
-                && let Some((name, truncated)) = doc.name_preview(id, 32)
-                && !name.is_empty()
+                && let Some((name, truncated)) = doc.snbt_name_preview(id, 32)
+                && name != "\"\""
             {
                 hint.push_str(" · ");
-                hint.push_str(&quote_prefix(name.as_ref()));
+                hint.push_str(&name);
                 if truncated {
                     hint.push('…');
                 }
@@ -209,7 +180,7 @@ pub(super) fn layout(
         Row::Element(id, index) => {
             if let Some(value) = doc.array_value(id, index) {
                 let kind = array_kind(node.kind);
-                line.append(&value.to_string(), palette.number);
+                line.append(&array_literal(value, node.kind), palette.number);
                 line.value = Some(0..line.chars);
                 line.hint = Some(kind.label().to_owned());
             }
@@ -227,13 +198,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_preview_quotes_control_chars_and_keeps_nonfinite_types() {
+    fn array_literal_keeps_explicit_element_type() {
+        assert_eq!(array_literal(-7, TagKind::ByteArray), "-7b");
+        assert_eq!(array_literal(20, TagKind::IntArray), "20");
         assert_eq!(
-            quote_prefix("Привет\n\0\u{202e}\"\\😀"),
-            "\"Привет\\n\\u0000\\u202e\\\"\\\\😀\""
+            array_literal(i64::MAX, TagKind::LongArray),
+            "9223372036854775807L"
         );
-        assert_eq!(number("20", TagKind::Float), ("20.0".into(), false));
-        assert_eq!(number("inf", TagKind::Double), ("Infinity".into(), true));
         assert_eq!(type_label(TagKind::List, Some(TagKind::End)), "List<End>");
     }
 }

@@ -32,7 +32,9 @@ pub(super) fn edit(
         last_token(body, format)
     };
     let opens_block = match format {
-        Some(SyntaxFormat::Json | SyntaxFormat::Hocon) => matches!(token, Some('{' | '[')),
+        Some(SyntaxFormat::Json | SyntaxFormat::Hocon | SyntaxFormat::Snbt) => {
+            matches!(token, Some('{' | '['))
+        }
         // Самостоятельная '[' начинает секцию TOML, а не массив.
         Some(SyntaxFormat::Toml) => matches!(token, Some('[' | '{')) && !body.starts_with('['),
         _ => false,
@@ -43,7 +45,7 @@ pub(super) fn edit(
         String::new()
     };
     let mut result = Edit::replace(range, format!("\n{indent}{padding}"));
-    if format == Some(SyntaxFormat::Json)
+    if matches!(format, Some(SyntaxFormat::Json | SyntaxFormat::Snbt))
         && matches!(
             (token, right.trim_start().chars().next()),
             (Some('{'), Some('}')) | (Some('['), Some(']'))
@@ -229,7 +231,7 @@ fn tokens(body: &str, format: Option<SyntaxFormat>) -> impl Iterator<Item = (usi
         if let Some(delimiter) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' && delimiter == '"' {
+            } else if ch == '\\' && (delimiter == '"' || format == Some(SyntaxFormat::Snbt)) {
                 escaped = true;
             } else if ch == delimiter {
                 quote = None;

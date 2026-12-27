@@ -372,6 +372,15 @@ impl Studio {
                     Key::JsonResourceLimit,
                     Key::JsonUnavailable,
                 ),
+                SyntaxFormat::Snbt => (
+                    Key::NbtSnbtStatusOk,
+                    Key::NbtSnbtStatusErrors,
+                    Key::NbtSnbtStatusPartial,
+                    Key::NbtSnbtStatusPartialErrors,
+                    Key::NbtSnbtStatusExplanation,
+                    Key::NbtSnbtLimit,
+                    Key::NbtSnbtUnavailable,
+                ),
                 SyntaxFormat::Hocon => (
                     Key::HoconStatusOk,
                     Key::HoconStatusErrors,

@@ -129,6 +129,9 @@ impl Presentation {
     ) -> bool {
         let notice = match &outcome {
             crate::workspace::NbtOutcome::Failed(key) if job.is_save() => Some(*key),
+            crate::workspace::NbtOutcome::Analyzed(Err(error), _) if job.is_save() => {
+                Some(crate::workspace::nbt_snbt_notice(*error))
+            }
             _ => None,
         };
         let changed = self.workspace.finish_nbt_job(job, outcome);
@@ -138,7 +141,12 @@ impl Presentation {
             } else if !job.is_save()
                 && matches!(
                     self.projects.notice,
-                    Some(Key::NbtAnalysisPending | Key::NbtInvalidJson | Key::NbtSaveUnsupported)
+                    Some(
+                        Key::NbtInvalidSnbt
+                            | Key::NbtSnbtNumber
+                            | Key::NbtSnbtMixedList
+                            | Key::NbtSaveUnsupported
+                    )
                 )
             {
                 // Убираем разовый ответ на Ctrl+S после принятия ответа

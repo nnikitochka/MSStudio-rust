@@ -108,7 +108,8 @@ impl Pairs {
         if !context.code()
             || format == SyntaxFormat::Yaml && !context.node_start
             || authoritative_literal(exact, source, at)
-            || byte == b'"' && escaped(source, at)
+            || (byte == b'"' || byte == b'\'' && format == SyntaxFormat::Snbt)
+                && escaped(source, at)
             || byte == b'{' && format == SyntaxFormat::Hocon && source[..at].ends_with('$')
         {
             return fallback(text);
@@ -148,7 +149,7 @@ impl Pairs {
         if quote
             && (body.contains('\n')
                 || body.contains(char::from(right))
-                || byte == b'"' && body.contains('\\'))
+                || (byte == b'"' || format == SyntaxFormat::Snbt) && body.contains('\\'))
         {
             // Сложную строку не заменяем и не экранируем без понятной семантики.
             return Typed::edit(Edit {
@@ -294,7 +295,7 @@ fn close_for(left: u8, format: SyntaxFormat) -> Option<u8> {
         (_, b'[') => Some(b']'),
         (_, b'{') => Some(b'}'),
         (_, b'"') => Some(b'"'),
-        (SyntaxFormat::Yaml | SyntaxFormat::Toml, b'\'') => Some(b'\''),
+        (SyntaxFormat::Yaml | SyntaxFormat::Toml | SyntaxFormat::Snbt, b'\'') => Some(b'\''),
         _ => None,
     }
 }
@@ -317,7 +318,7 @@ fn matching_quote(source: &str, pair: Generated, format: SyntaxFormat) -> bool {
         if byte == b'\n' && format != SyntaxFormat::Yaml {
             return false;
         }
-        if pair.left == b'"' && byte == b'\\' {
+        if (pair.left == b'"' || format == SyntaxFormat::Snbt) && byte == b'\\' {
             i += 2;
             if i > body.len() {
                 return false;

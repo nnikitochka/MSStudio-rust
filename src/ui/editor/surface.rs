@@ -171,8 +171,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::SetCaret(closed, ..)
         | Action::NavigateStickyScope(closed, ..)
         | Action::ToggleFold(closed, ..)
-        | Action::ExpandFold(closed, ..)
-        | Action::ChooseNbtType(closed, ..) => closed == file,
+        | Action::ExpandFold(closed, ..) => closed == file,
         Action::PageLargeFile(..)
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)

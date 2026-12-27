@@ -112,6 +112,21 @@ fn json_text_format(kind: JsonHighlightKind, palette: &EditorPalette) -> TextFor
     }
 }
 
+fn snbt_text_format(kind: msstudio::snbt::SnbtTokenKind, palette: &EditorPalette) -> TextFormat {
+    use msstudio::snbt::SnbtTokenKind::*;
+    let rgb = match kind {
+        Key => palette.json_property_key,
+        String => palette.string,
+        Number => palette.number,
+        Keyword => palette.keyword,
+        Punctuation => palette.text,
+    };
+    TextFormat {
+        color: color(rgb),
+        ..plain_format(palette)
+    }
+}
+
 fn hocon_text_format(kind: HoconHighlightKind, palette: &EditorPalette) -> TextFormat {
     use HoconHighlightKind::*;
     // Одинаковая семантика получает существующие цвета Islands Dark:
@@ -215,6 +230,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| script_text_format(*kind, token.kind, palette),
+        ),
+        SyntaxAnalysis::Snbt(analysis) => layout_spans(
+            &analysis.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| snbt_text_format(token.kind, palette),
         ),
         SyntaxAnalysis::Hocon(analysis) => layout_spans(
             &analysis.highlights,
@@ -324,6 +347,7 @@ impl Studio {
                 SyntaxFormat::Properties => Key::PropertiesErrorLocation,
                 SyntaxFormat::Json => Key::JsonErrorLocation,
                 SyntaxFormat::Hocon => Key::HoconErrorLocation,
+                SyntaxFormat::Snbt => Key::NbtSnbtErrorLocation,
                 SyntaxFormat::Script(_) => Key::ScriptErrorLocation,
             })
             .replace("{line}", &line.to_string())

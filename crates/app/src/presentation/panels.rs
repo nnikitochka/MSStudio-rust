@@ -488,9 +488,7 @@ pub struct EditorDocument {
 }
 
 pub struct EditorNbtEdit {
-    pub generation: u64,
-    pub analysis: Option<Arc<crate::domain::nbt::NbtJsonAnalysis>>,
-    pub paint: Option<Arc<crate::domain::nbt::NbtJsonAnalysis>>,
+    pub can_save: bool,
     pub saving: bool,
     pub notice: Option<Key>,
 }
@@ -714,8 +712,8 @@ impl WorkbenchModel {
         });
         let nbt = current_file.and_then(|id| {
             let (data, notice) = match state.workspace.nbt_tab(id)? {
-                crate::workspace::NbtState::Ready(document) => {
-                    (Some(document.clone()), Key::NbtReadOnly)
+                crate::workspace::NbtState::Ready(document, notice) => {
+                    (Some(document.clone()), *notice)
                 }
                 crate::workspace::NbtState::Failed(error) => (None, nbt_error_key(*error)),
                 crate::workspace::NbtState::Editable(_) => return None,
@@ -1003,9 +1001,7 @@ impl WorkbenchModel {
                         editable: state.workspace.can_edit(id) && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
                         nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
-                            generation: edit.choice_generation(),
-                            analysis: edit.analysis.clone(),
-                            paint: edit.paint.clone(),
+                            can_save: edit.can_save(),
                             saving: edit.saving,
                             notice: edit.notice,
                         }),

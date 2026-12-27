@@ -2043,9 +2043,6 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "image",
- "serde",
- "serde_json",
- "sha2",
  "simd_cesu8",
 ]
 
@@ -2070,6 +2067,7 @@ dependencies = [
 name = "msstudio-languages"
 version = "0.1.0"
 dependencies = [
+ "msstudio-codecs",
  "msstudio-editor",
  "msstudio-extensions",
  "saphyr",

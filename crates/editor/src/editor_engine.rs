@@ -96,13 +96,7 @@ pub enum EditOutcome {
     Unchanged,
     SelectionChanged,
     TextChanged,
-    MetadataChanged,
 }
-
-/// Непрозрачный идентификатор позиции в истории одного буфера. В отличие
-/// от ревизии текста, Undo/Redo возвращают то же состояние метаданных.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct HistoryState(u64);
 
 /// Оценка результата до изменения текста, выделения или undo. Нужна
 /// рабочей области для общих лимитов резидентных документов.
@@ -122,14 +116,6 @@ pub struct SourceChange {
     pub to: Revision,
     pub old: Range<usize>,
     pub inserted_len: usize,
-}
-
-/// Точный сплайс принятой текстовой транзакции. Диапазоны принадлежат
-/// соответственно снимку до правки и её итоговому снимку.
-#[derive(Clone, Debug)]
-pub struct SourceSplice {
-    pub old: Range<usize>,
-    pub new: Range<usize>,
 }
 
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
@@ -163,10 +149,7 @@ pub struct EditorBuffer {
     read_only: bool,
     selections: SelectionSet,
     history: History,
-    history_state: HistoryState,
-    last_history_state: u64,
     last_change: Option<SourceChange>,
-    last_change_forward: bool,
 }
 
 impl EditorBuffer {
@@ -220,10 +203,7 @@ impl EditorBuffer {
             read_only,
             selections: SelectionSet::one(Selection::caret(0)),
             history: History::default(),
-            history_state: HistoryState::default(),
-            last_history_state: 0,
             last_change: None,
-            last_change_forward: false,
         })
     }
 
@@ -256,24 +236,6 @@ impl EditorBuffer {
             .filter(|change| change.from == revision && change.to == self.revision())
     }
 
-    pub fn edit_splices_from(
-        &self,
-        from: Revision,
-    ) -> Option<impl DoubleEndedIterator<Item = SourceSplice> + '_> {
-        self.change_from(from)?;
-        if !self.last_change_forward {
-            return None;
-        }
-        let entry = self.history.undo.back()?;
-        if entry.after_state != self.history_state || entry.changes.is_empty() {
-            return None;
-        }
-        Some(entry.changes.iter().map(|delta| SourceSplice {
-            old: delta.before..delta.before + delta.deleted.len(),
-            new: delta.after..delta.after + delta.inserted.len(),
-        }))
-    }
-
     fn record_change(&mut self, from: Revision, entry: &Entry, forward: bool) {
         let first = entry.changes.first().expect("accepted transaction");
         let last = entry.changes.last().expect("accepted transaction");
@@ -293,54 +255,6 @@ impl EditorBuffer {
             old,
             inserted_len: new.len(),
         });
-    }
-
-    pub fn history_state(&self) -> HistoryState {
-        self.history_state
-    }
-
-    pub fn retained_history_states(&self) -> impl Iterator<Item = HistoryState> + '_ {
-        std::iter::once(self.history_state).chain(
-            self.history
-                .undo
-                .iter()
-                .chain(&self.history.redo)
-                .flat_map(|entry| [entry.before_state, entry.after_state]),
-        )
-    }
-
-    fn next_history_state(&mut self) -> Result<HistoryState, EditError> {
-        self.last_history_state = self
-            .last_history_state
-            .checked_add(1)
-            .ok_or(EditError::RevisionExhausted)?;
-        Ok(HistoryState(self.last_history_state))
-    }
-
-    /// Отдельный шаг истории без фиктивной замены текста. Владелец буфера
-    /// хранит собственные метаданные по состояниям, которые ещё достижимы.
-    pub fn record_metadata_change(
-        &mut self,
-        expected: Revision,
-    ) -> Result<HistoryState, EditError> {
-        self.check_revision(expected)?;
-        if self.read_only {
-            return Err(EditError::ReadOnly);
-        }
-        let after_state = self.next_history_state()?;
-        self.history.push(Entry {
-            changes: Box::default(),
-            before_state: self.history_state,
-            after_state,
-            before: self.selections.clone(),
-            after: self.selections.clone(),
-            before_len: self.text().len(),
-            after_len: self.text().len(),
-            before_lines: self.line_count(),
-            after_lines: self.line_count(),
-        });
-        self.history_state = after_state;
-        Ok(after_state)
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -505,10 +419,7 @@ impl EditorBuffer {
         )) {
             return Err(EditError::BudgetRejected);
         }
-        let after_state = self.next_history_state()?;
         let entry = Entry {
-            before_state: self.history_state,
-            after_state,
             changes: plan
                 .into_iter()
                 .map(|edit| Delta {
@@ -534,8 +445,6 @@ impl EditorBuffer {
         );
         self.selections = next;
         self.record_change(expected, &entry, true);
-        self.last_change_forward = true;
-        self.history_state = after_state;
         self.history.push(entry);
         Ok(EditOutcome::TextChanged)
     }
@@ -713,18 +622,6 @@ impl EditorBuffer {
         let Some(target) = target else {
             return Ok(EditOutcome::Unchanged);
         };
-        if target.changes.is_empty() {
-            if redo {
-                let entry = self.history.redo.pop().expect("шаг метаданных");
-                self.history_state = entry.after_state;
-                self.history.undo.push_back(entry);
-            } else {
-                let entry = self.history.undo.pop_back().expect("шаг метаданных");
-                self.history_state = entry.before_state;
-                self.history.redo.push(entry);
-            }
-            return Ok(EditOutcome::MetadataChanged);
-        }
         let (len, lines) = if redo {
             (target.after_len, target.after_lines)
         } else {
@@ -748,8 +645,6 @@ impl EditorBuffer {
             );
             self.selections = entry.after.clone();
             self.record_change(before, &entry, true);
-            self.last_change_forward = false;
-            self.history_state = entry.after_state;
             self.history.undo.push_back(entry);
         } else {
             let entry = self.history.undo.pop_back().expect("есть правка");
@@ -761,8 +656,6 @@ impl EditorBuffer {
             );
             self.selections = entry.before.clone();
             self.record_change(before, &entry, false);
-            self.last_change_forward = false;
-            self.history_state = entry.before_state;
             self.history.redo.push(entry);
         }
         Ok(EditOutcome::TextChanged)

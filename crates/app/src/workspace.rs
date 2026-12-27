@@ -23,7 +23,7 @@ mod image;
 mod large_text;
 mod nbt;
 pub(crate) use large_text::LargeTab;
-pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_json_notice, nbt_json_path};
+pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_snbt_notice};
 pub mod navigation;
 mod project;
 mod selection;
@@ -365,23 +365,6 @@ impl PreviewText {
                 crate::domain::markdown::Document::parse(&self.text).map(Arc::new);
         }
         if let Some(analysis) = SyntaxAnalysis::for_path_with_registry(&self.text, path, registry) {
-            // Координаты первой ошибки считаются на worker даже у длинной
-            // строки, а не при каждом кадре строки состояния.
-            self.metadata.first_error = analysis
-                .diagnostics()
-                .find(|diagnostic| diagnostic.kind.is_error())
-                .map(|diagnostic| {
-                    let (line, column) = self.line_column(diagnostic.range.start);
-                    SyntaxErrorPosition {
-                        kind: diagnostic.kind,
-                        reason: diagnostic.reason,
-                        line,
-                        column,
-                    }
-                });
-            self.metadata.syntax_format = Some(analysis.format());
-            self.metadata.indent_guides =
-                guides::IndentGuides::build(&analysis, &self.text).map(Arc::new);
             // Никакого разбора при показе формы: точные диапазоны
             // вычисляются в том же worker анализа подтверждённого текста.
             if !analysis.diagnostics().any(|d| {
@@ -396,11 +379,57 @@ impl PreviewText {
                 self.metadata.configuration =
                     crate::configuration::ConfigurationSnapshot::analyze(path, &self.text);
             }
-            self.metadata.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
-                analysis, &self.text,
-            )));
+            self.set_syntax_analysis(analysis);
         }
         self
+    }
+
+    pub(crate) fn set_syntax_analysis(&mut self, analysis: SyntaxAnalysis) {
+        // Координаты вычисляются на worker, а не при рисовании редактора.
+        self.metadata.first_error = analysis
+            .diagnostics()
+            .find(|diagnostic| diagnostic.kind.is_error())
+            .map(|diagnostic| {
+                let (line, column) = self.line_column(diagnostic.range.start);
+                SyntaxErrorPosition {
+                    kind: diagnostic.kind,
+                    reason: diagnostic.reason,
+                    line,
+                    column,
+                }
+            });
+        self.metadata.syntax_format = Some(analysis.format());
+        self.metadata.indent_guides =
+            guides::IndentGuides::build(&analysis, &self.text).map(Arc::new);
+        self.metadata.analysis = Some(AnalysisSnapshot::Authoritative(SyntaxSnapshot::new(
+            analysis, &self.text,
+        )));
+    }
+
+    pub(crate) fn for_snbt_snapshot(
+        snapshot: DocumentSnapshot,
+        preparation_error: Option<crate::domain::nbt::NbtSnbtError>,
+    ) -> (Self, Result<usize, crate::domain::nbt::NbtSnbtError>) {
+        let max_line_columns = snapshot
+            .text()
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut view = Self::from_buffer(
+            snapshot,
+            PreviewMetadata {
+                max_line_columns,
+                ..PreviewMetadata::default()
+            },
+        );
+        let mut analysis = crate::domain::nbt::analyze_snbt(&view.text);
+        analysis.error = analysis.error.or(preparation_error);
+        let validation = analysis.error.map_or(Ok(analysis.node_count), Err);
+        view.set_syntax_analysis(SyntaxAnalysis::Snbt(crate::domain::snbt::editor_analysis(
+            &view.text, analysis,
+        )));
+        (view, validation)
     }
 
     pub(crate) fn configuration(&self) -> Option<&crate::configuration::ConfigurationSnapshot> {

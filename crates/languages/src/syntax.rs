@@ -155,6 +155,7 @@ pub enum DiagnosticReason {
     Properties(crate::properties::PropertiesDiagnosticReason),
     Hocon(crate::hocon::HoconDiagnosticReason),
     Script(crate::script::ScriptDiagnosticReason),
+    Snbt(msstudio_codecs::nbt::NbtSnbtError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

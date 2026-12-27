@@ -19,6 +19,7 @@ mod domain {
     pub(crate) use msstudio_languages::markdown;
     pub(crate) use msstudio_languages::properties;
     pub(crate) use msstudio_languages::script;
+    pub(crate) use msstudio_languages::snbt;
     pub(crate) use msstudio_languages::toml;
     pub(crate) use msstudio_languages::yaml;
     pub(crate) use msstudio_projects::appearance;
