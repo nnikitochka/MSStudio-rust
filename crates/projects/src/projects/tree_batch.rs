@@ -188,13 +188,21 @@ pub struct BatchUndoOutcome {
 pub struct TreeBatch<'a> {
     projects: &'a ProjectRepository,
     recovery: &'a RecoveryRepository,
-    trash: &'a TrashRepository,
+    trash: Option<&'a TrashRepository>,
 }
 impl<'a> TreeBatch<'a> {
     pub fn new(
         projects: &'a ProjectRepository,
         recovery: &'a RecoveryRepository,
         trash: &'a TrashRepository,
+    ) -> Self {
+        Self::with_optional_trash(projects, recovery, Some(trash))
+    }
+
+    pub fn with_optional_trash(
+        projects: &'a ProjectRepository,
+        recovery: &'a RecoveryRepository,
+        trash: Option<&'a TrashRepository>,
     ) -> Self {
         Self {
             projects,
@@ -289,3 +297,6 @@ fn unavailable(operation: TreeOperation) -> ProjectError {
 
 #[cfg(any(target_os = "linux", windows))]
 mod implementation;
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests;

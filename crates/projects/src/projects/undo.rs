@@ -270,13 +270,21 @@ impl From<MoveFailure> for UndoFailure {
 pub struct FileUndo<'a> {
     projects: &'a ProjectRepository,
     recovery: &'a RecoveryRepository,
-    trash: &'a TrashRepository,
+    trash: Option<&'a TrashRepository>,
 }
 impl<'a> FileUndo<'a> {
     pub fn new(
         projects: &'a ProjectRepository,
         recovery: &'a RecoveryRepository,
         trash: &'a TrashRepository,
+    ) -> Self {
+        Self::with_optional_trash(projects, recovery, Some(trash))
+    }
+
+    pub(super) fn with_optional_trash(
+        projects: &'a ProjectRepository,
+        recovery: &'a RecoveryRepository,
+        trash: Option<&'a TrashRepository>,
     ) -> Self {
         Self {
             projects,
@@ -347,13 +355,17 @@ impl<'a> FileUndo<'a> {
     ) -> Result<(), UndoFailure> {
         match &receipt.proof {
             Proof::Copy(stamp) => {
-                let prepared = FileDeletion::new(self.projects, self.recovery, self.trash)
-                    .prepare_locked(
-                        project,
-                        all,
-                        Self::delete_request(receipt, request),
-                        EntryKind::File,
-                    )?;
+                let prepared = FileDeletion::new(
+                    self.projects,
+                    self.recovery,
+                    self.trash.ok_or(ProjectError::UndoUnavailable)?,
+                )
+                .prepare_locked(
+                    project,
+                    all,
+                    Self::delete_request(receipt, request),
+                    EntryKind::File,
+                )?;
                 if &prepared.into_stamp() != stamp {
                     return Err(ProjectError::UndoChanged.into());
                 }
@@ -386,7 +398,11 @@ impl<'a> FileUndo<'a> {
     ) -> Result<UndoOutcome, UndoFailure> {
         match &receipt.proof {
             Proof::Copy(stamp) => {
-                let service = FileDeletion::new(self.projects, self.recovery, self.trash);
+                let service = FileDeletion::new(
+                    self.projects,
+                    self.recovery,
+                    self.trash.ok_or(ProjectError::UndoUnavailable)?,
+                );
                 let (aliases, _) = service.commit_locked(
                     project,
                     all,
@@ -480,6 +496,9 @@ impl<'a> FileUndo<'a> {
             )
         });
         if let Some(guard) = &directory {
+            if guard.affects(original.parent().ok_or(ProjectError::UndoChanged)?, true)? {
+                return Err(ProjectError::UndoChanged.into());
+            }
             guard.protect_roots(all)?;
             guard.protect_storages(
                 [self.projects.storage_path(), self.recovery.storage_path()],

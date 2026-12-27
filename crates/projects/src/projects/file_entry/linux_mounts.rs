@@ -98,7 +98,9 @@ fn checked(input: &[u8], directory: &Path, identity: Identity) -> Result<(), Pro
         if mount.id == current.id {
             continue;
         }
-        if mount.point.starts_with(directory) {
+        if mount.point.starts_with(directory)
+            || (mount.device == current.device && mount.root.starts_with(&physical))
+        {
             return Err(ProjectError::MoveCrossMount);
         }
         // A bind alias uses a distinct MNT_ID but the same filesystem root.
@@ -161,6 +163,12 @@ mod tests {
         nested.extend_from_slice(b"12 10 0:44 / /mnt/disk/srv/plugin/cache rw - tmpfs tmpfs rw\n");
         assert_eq!(
             checked(&nested, Path::new("/mnt/disk/srv/plugin"), identity),
+            Err(ProjectError::MoveCrossMount)
+        );
+        let mut external = clean.to_vec();
+        external.extend_from_slice(b"12 9 8:1 /srv/plugin/cache /another rw - ext4 /dev/x rw\n");
+        assert_eq!(
+            checked(&external, Path::new("/mnt/disk/srv/plugin"), identity),
             Err(ProjectError::MoveCrossMount)
         );
         assert!(checked(b"garbage", Path::new("/mnt/disk/srv/plugin"), identity).is_err());

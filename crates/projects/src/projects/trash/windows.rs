@@ -97,6 +97,11 @@ pub(super) fn prepare_kind(
     project: &Project,
     kind: EntryKind,
 ) -> Result<FileStamp, ProjectError> {
+    // Native Shell whole-directory recycling is not yet verified on NTFS.
+    // Never approximate it with recursion, permanent delete or private trash.
+    if repo.volume_trash && kind == EntryKind::Directory {
+        return Err(ProjectError::DeleteUnsupported);
+    }
     let source = Source::open_entry(root, relative, kind)?;
     if !repo.volume_trash {
         choose_base(repo, &source, root, project)?;
@@ -122,13 +127,16 @@ pub(super) fn move_kind(
     project: &Project,
     kind: EntryKind,
 ) -> Result<Option<TrashReceipt>, DeleteFailure> {
+    if repo.volume_trash && kind == EntryKind::Directory {
+        return Err(ProjectError::DeleteUnsupported.into());
+    }
     let source =
         Source::open_entry(root, relative, kind).map_err(|_| ProjectError::DeleteChanged)?;
     if source.stamp != expected.stamp || !expected.current() {
         return Err(ProjectError::DeleteChanged.into());
     }
     if repo.volume_trash {
-        return match native::recycle(&source, kind) {
+        return match native::recycle(&source) {
             native::Recycle::Verified(path) => {
                 let fail = || DeleteFailure::Uncertain {
                     trash_path: path.clone(),

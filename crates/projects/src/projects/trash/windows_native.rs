@@ -1,6 +1,5 @@
 //! Explorer's recycle API: require a recycle transfer and verify callback identity.
 use crate::project_files::safe_open::windows::{FileOptions, PinnedDir};
-use crate::projects::EntryKind;
 use crate::projects::file_entry::platform::{Revision, Source, revision};
 use std::{
     ffi::OsString,
@@ -43,7 +42,6 @@ struct Outcome {
 }
 #[implement(IFileOperationProgressSink)]
 struct Sink {
-    kind: EntryKind,
     expected: Revision,
     original: PathBuf,
     result: Arc<Mutex<Outcome>>,
@@ -121,22 +119,17 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             return Err(abort());
         }
         let current = requested_parent
-            .open_entry(
+            .open_file(
                 name,
                 FileOptions::new()
                     .read(true)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
-                self.kind == EntryKind::Directory,
             )
             .map_err(|_| abort())?;
         if revision(&current).ok() != Some(self.expected) {
             return Err(abort());
         }
-        let mut outcome = self.result.lock().map_err(|_| abort())?;
-        if outcome.attempted {
-            return Err(abort());
-        }
-        outcome.attempted = true;
+        self.result.lock().map_err(|_| abort())?.attempted = true;
         Ok(())
     }
     fn PostDeleteItem(
@@ -147,9 +140,6 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         new: Ref<IShellItem>,
     ) -> Result<()> {
         let mut outcome = self.result.lock().map_err(|_| abort())?;
-        if outcome.completed || !outcome.attempted {
-            return Err(abort());
-        }
         outcome.path = new.as_ref().and_then(|item| shell_path(item).ok());
         outcome.completed = hr.is_ok() && outcome.path.is_some();
         Ok(())
@@ -195,15 +185,14 @@ pub(super) enum Recycle {
     Uncertain(Option<PathBuf>),
 }
 
-pub(super) fn recycle(source: &Source<'_>, kind: EntryKind) -> Recycle {
+pub(super) fn recycle(source: &Source<'_>) -> Recycle {
     // The shell cannot be handed a file handle. Keep the parent chain pinned
     // and deny data writes, but share DELETE for the shell's same-volume move.
-    let Ok(guard) = source.parent.open_entry(
+    let Ok(guard) = source.parent.open_file(
         source.name,
         FileOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
-        kind == EntryKind::Directory,
     ) else {
         return Recycle::Refused;
     };
@@ -217,7 +206,6 @@ pub(super) fn recycle(source: &Source<'_>, kind: EntryKind) -> Recycle {
     let _apartment = Apartment;
     let result = Arc::new(Mutex::new(Outcome::default()));
     let sink: IFileOperationProgressSink = Sink {
-        kind,
         expected: source.stamp.file,
         original: source.path.clone(),
         result: result.clone(),
@@ -265,12 +253,11 @@ pub(super) fn recycle(source: &Source<'_>, kind: EntryKind) -> Recycle {
         && let Some(path) = recycled.as_ref()
         && let Some(parent) = path.parent().and_then(|p| PinnedDir::open(p).ok())
         && let Some(name) = path.file_name()
-        && let Ok(file) = parent.open_entry(
+        && let Ok(file) = parent.open_file(
             name,
             FileOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
-            kind == EntryKind::Directory,
         )
         && let Ok(current) = revision(&file)
         && source.stamp.file.matches_after_move(current)

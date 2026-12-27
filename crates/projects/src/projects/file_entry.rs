@@ -39,7 +39,8 @@ pub(super) fn physical_entry(root: &Path, relative: &Path) -> Result<PhysicalEnt
     }
 }
 
-pub(super) fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+/// Сравнение имён для обнаружения возможных алиасов без потери Unicode.
+pub fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
