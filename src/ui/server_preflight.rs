@@ -57,6 +57,7 @@ impl Flow {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Choice {
     Retry,
     Continue,
@@ -226,11 +227,11 @@ impl Studio {
         let context = ui.ctx();
         let l = self.localization;
         let possible = !conflict.result.blocked() && conflict.result.warning().is_some();
-        let modal = Modal::new(Id::new("server-launch-conflict"));
+        let modal = Modal::new(Id::unique("server-launch-conflict"));
         let response = modal_action::show(
             modal,
             context,
-            Some(Id::new(("server-launch-retry", conflict.pending.id))),
+            Some(Id::unique(("server-launch-retry", conflict.pending.id))),
             modal_action::Fields::Preserve,
             |ui, primary| {
                 modal_action::dialog_style(ui);
