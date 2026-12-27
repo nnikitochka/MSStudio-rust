@@ -1078,6 +1078,12 @@ mod tests {
             assert_eq!(map.hit(index, rendered).0, suffix);
             assert_eq!(map.glyph(index, rendered), Some(suffix));
             assert!(!line.range_rects(range.clone(), Pos2::ZERO, 0.).is_empty());
+            let allocated =
+                Rect::from_min_size(Pos2::ZERO, vec2(line.galley.size().x, line.height()));
+            assert_eq!(
+                line.unwrapped_row_band(allocated),
+                Some(allocated.y_range())
+            );
             assert!(map.source_glyph_index(range.start + 1, rendered).is_none());
             assert!(matches!(
                 expand_action(&active, range.clone()),

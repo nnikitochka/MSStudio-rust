@@ -34,6 +34,7 @@ const MAX_COMMANDS: usize = 4096;
 pub struct BufferView {
     pub revision: Revision,
     pub primary: Selection,
+    pub caret_count: usize,
     pub displayed_caret: usize,
 }
 
@@ -948,6 +949,7 @@ impl Workspace {
         Some(BufferView {
             revision: editor.buffer.revision(),
             primary: editor.buffer.selections().primary(),
+            caret_count: editor.buffer.selections().ranges().len(),
             displayed_caret: editor.displayed_caret(),
         })
     }

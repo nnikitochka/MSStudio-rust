@@ -83,6 +83,7 @@ pub enum SettingsAction {
     MonoFont(MonoFont),
     Scale(AppearanceScale),
     EditorScale(AppearanceScale),
+    HighlightSelectionOccurrences(bool),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
@@ -103,6 +104,7 @@ const APPEARANCE_KEYS: &[Key] = &[
     Key::SettingsMonoFont,
     Key::SettingsScale,
     Key::SettingsEditorScale,
+    Key::SettingsHighlightSelectionOccurrences,
     Key::SettingsThemeValue,
     Key::SettingsLanguageValue,
     Key::SettingsInter,
@@ -356,6 +358,13 @@ impl Presentation {
                     return Effect::None;
                 }
                 dialog.draft.editor_scale = scale;
+                Effect::Changed
+            }
+            SettingsAction::HighlightSelectionOccurrences(enabled) => {
+                if dialog.draft.highlight_selection_occurrences == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.highlight_selection_occurrences = enabled;
                 Effect::Changed
             }
             SettingsAction::Page(page) => {

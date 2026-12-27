@@ -4633,6 +4633,38 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn color_preview_waits_only_for_a_current_record() {
+        let now = std::time::Instant::now();
+        let mut fixture = EditingFixture::for_file("preview.yml", "motd: '&aBefore'\n");
+        let file = fixture.file;
+        assert!(!fixture.state.color_preview_waits_for_analysis(file));
+        assert!(
+            fixture
+                .state
+                .update_text(file, "motd: '&aAfter'\n".into(), now)
+        );
+        assert!(fixture.state.color_preview_waits_for_analysis(file));
+        let record = fixture.state.next_save(now, true).0.unwrap();
+        assert_eq!(record.phase, SavePhase::Record);
+        fixture.save(record).unwrap();
+        assert!(!fixture.state.color_preview_waits_for_analysis(file));
+        assert!(
+            fixture
+                .state
+                .update_text(file, "motd: '&aFailure'\n".into(), now)
+        );
+        let record = fixture.state.next_save(now, true).0.unwrap();
+        assert!(fixture.state.finish_save(SaveResult {
+            job: record,
+            result: Err(ProjectError::Io(std::io::ErrorKind::Other)),
+            analysis: None,
+            encoded: None,
+        }));
+        assert!(!fixture.state.color_preview_waits_for_analysis(file));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn sticky_headers_survive_incomplete_worker_roundtrip_without_reinstating_folds() {
         for (name, initial, invalid, flat) in [
             (

@@ -3,7 +3,10 @@
 
 mod build_live;
 mod completion;
-pub use completion::{CompletionItems, CompletionOutcome, CompletionRequest, CompletionTarget};
+pub use completion::{
+    CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
+    CompletionTarget,
+};
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;
@@ -400,6 +403,28 @@ impl Default for Presentation {
 }
 
 impl Presentation {
+    /// Лёгкая проверка адресата графической публикации, а не фокуса клавиатуры.
+    /// Рабочий поток не должен загружать результат прошлого файла после смены вкладки.
+    pub fn color_preview_target(
+        &self,
+    ) -> Option<(u64, FileId, u64, crate::domain::editor_engine::Revision)> {
+        let id = self.workspace.active_file()?;
+        if self.logs.active() || self.project_busy() || !self.workspace.can_edit(id) {
+            return None;
+        }
+        Some((
+            self.workspace.epoch(),
+            id,
+            self.workspace.edit_generation(id),
+            self.workspace.editor_buffer_view(id)?.revision,
+        ))
+    }
+
+    /// У изменений видимого документа ещё ожидается снимок от автосохранения.
+    pub fn color_preview_waits_for_analysis(&self, id: FileId) -> bool {
+        self.workspace.waits_for_preview_analysis(id)
+    }
+
     /// Настройки относятся к выбранной сборке. Предпросмотр же относится
     /// к корню фактически открытого файла, даже если пользователь переключил сборку.
     pub fn color_preview_version(&self, for_settings: bool) -> Option<String> {

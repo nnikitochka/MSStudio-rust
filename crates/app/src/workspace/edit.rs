@@ -625,6 +625,23 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn waits_for_preview_analysis(&self, id: FileId) -> bool {
+        // Только Record рабочего буфера может опубликовать новый анализ.
+        self.project.is_some()
+            && self.open_files.contains(&id)
+            && self.edits.states.get(&id).is_some_and(|state| {
+                state.has_writable_buffer()
+                    && state.dirty()
+                    && !state.durable()
+                    && state.failure.is_none()
+            })
+            && self
+                .files
+                .get(&id)
+                .and_then(|meta| meta.source.as_ref())
+                .is_some_and(|source| self.root_binding(source.root_id()).is_some())
+    }
+
     /// Сначала пишется страховая копия, затем (после паузы) оригинал.
     /// При продолжающемся вводе в очереди остаётся только свежая версия.
     pub fn next_save(&self, now: Instant, flush: bool) -> (Option<SaveJob>, Option<Instant>) {

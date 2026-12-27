@@ -209,6 +209,7 @@ mod tests {
                     editable: true,
                     editor_buffer: (!preview).then_some(crate::presentation::BufferView {
                         revision: buffer.revision(),
+                        caret_count: 1,
                         primary: msstudio::editor_engine::Selection::caret(at),
                         displayed_caret: at,
                     }),

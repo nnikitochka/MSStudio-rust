@@ -67,7 +67,10 @@ public final class ExtensionBuilder {
         return add(constraint, path);
     }
 
-    /** Подсказывает имена Bukkit Material для ключей указанного YAML mapping. */
+    /**
+     * Подсказывает имена Bukkit Material для ключей указанного YAML mapping.
+     * lowercase задаёт регистр по умолчанию, пока в префиксе нет ASCII-букв.
+     */
     public ExtensionBuilder materialKeys(boolean lowercase, String... mappingPath) {
         JsonObject completion = new JsonObject();
         completion.add("path", strings(Arrays.asList(mappingPath)));

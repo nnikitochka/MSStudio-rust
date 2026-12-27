@@ -982,6 +982,8 @@ mod tests {
             );
             assert!(!v.galley.text().contains("**") && !v.galley.text().contains("*italic*"));
             assert!(v.galley.rows.len() > 2);
+            let allocated = Rect::from_min_size(pos2(0., 0.), vec2(v.galley.size().x, v.height()));
+            assert!(v.unwrapped_row_band(allocated).is_none());
             let wrap = v.galley.rows[1].rect().left_center();
             let at = v.hit(wrap, eframe::egui::Pos2::ZERO).0;
             assert!(source.is_char_boundary(at));

@@ -144,6 +144,7 @@ pub(super) fn release_inactive_in_context(ctx: &Context) {
 
 pub(in crate::ui) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, owner: Id) {
     super::find::release(data, owner);
+    super::color_preview::release(data, owner);
     markdown::release(data, owner);
     data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
         "editor-markdown-preview",
@@ -281,6 +282,26 @@ pub(in crate::ui) fn has_document_input(input: &EditorBatch) -> bool {
                 | EditorInput::PublishSelection
         )
     })
+}
+
+/// Канонический редактор сам обрабатывает Tab, стрелки и Escape. Egui
+/// определяет навигацию фокуса ещё до отрисовки, поэтому эти клавиши
+/// принадлежат поверхности, а не соседним виджетам.
+pub(super) fn request_editor_focus(ctx: &Context, owner: Id) {
+    ctx.memory_mut(|memory| {
+        if !memory.has_focus(owner) {
+            memory.request_focus(owner);
+        }
+        memory.set_focus_lock_filter(
+            owner,
+            eframe::egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
 }
 
 pub(in crate::ui) fn typing_has_owner(ctx: &Context, target: &EditorBatch) -> bool {
@@ -768,9 +789,13 @@ impl<'a> Surface<'a> {
         let timer_reveal = expected_reveal == Some((model.revision, model.primary, viewport_rect))
             && focused
             && state.gesture.dragging();
+        let can_compose = super::color_preview::can_compose(ui.ctx(), active);
+        if !can_compose {
+            state.cancel_composition();
+        }
         let previous_projection = state.projected;
         let mut preview = state.preedit.clone();
-        if focused && active.editable && !overflow {
+        if focused && active.editable && !overflow && can_compose {
             ui.input(|input| {
                 // Только чистый пакет preedit можно показать сразу. При
                 // Commit/click оставляем прежнюю проекцию до применения
@@ -802,7 +827,7 @@ impl<'a> Surface<'a> {
             || preview != state.preedit
             || previous_projection != Some((model.revision, model.primary));
         let preview_rendered = (!preview.is_empty()).then(|| preview.clone());
-        let projection = (focused && active.editable && !overflow)
+        let projection = (focused && active.editable && !overflow && can_compose)
             .then(|| {
                 composition_projection::Projection::new(&active.document, model.primary, preview)
             })
@@ -1625,7 +1650,7 @@ impl<'a> Surface<'a> {
     }
 
     fn claim_focus(&self, ui: &Ui, actions: &mut Vec<Action>) {
-        ui.memory_mut(|memory| memory.request_focus(self.state.owner));
+        request_editor_focus(ui.ctx(), self.state.owner);
         if !self.state.logical_focus {
             // Подтверждённое попадание в редактор меняет владельца ввода,
             // даже если клик оставил прежнюю каретку и буфер не изменился.
@@ -2427,6 +2452,7 @@ mod tests {
             editable: true,
             editor_buffer: Some(BufferView {
                 revision: buffer.revision(),
+                caret_count: 1,
                 primary: Selection::caret(0),
                 displayed_caret: 0,
             }),
@@ -4271,6 +4297,7 @@ mod tests {
         doc.document = PreviewText::for_path(text, Path::new("x.txt"));
         doc.editor_buffer = Some(BufferView {
             revision: buffer.revision(),
+            caret_count: 1,
             primary: Selection::caret(0),
             displayed_caret: 0,
         });
