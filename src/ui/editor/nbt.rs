@@ -865,11 +865,9 @@ mod tests {
         assert_eq!(state().selected, (Row::Tag(target), Column::Value));
         let output = frame(vec![Event::Copy], ctrl);
         assert!(
-            output
-                .platform_output
-                .commands
-                .iter()
-                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#))
+            output.platform_output.commands.iter().any(
+                |command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#)
+            )
         );
         output.drop_without_applying_deltas();
         frame(
