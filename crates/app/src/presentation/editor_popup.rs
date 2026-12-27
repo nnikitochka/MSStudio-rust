@@ -244,22 +244,17 @@ impl Presentation {
             owner,
             section,
             |range| had_caret_move || self.workspace.editor_popup_can_collapse(owner.id, range),
-            |token, group, collapse| {
+            |token| {
                 self.workspace.editor_fold_group_changes(
                     owner,
                     token,
-                    group,
+                    FoldGroup::All,
                     had_caret_move,
-                    collapse,
+                    true,
                 )
             },
         );
-        if !folding.is_empty() {
-            Entry::group(
-                &mut menu,
-                vec![Entry::Submenu(Key::EditorMenuFolding, folding)],
-            );
-        }
+        Entry::group(&mut menu, folding);
         if has_file {
             Entry::group(
                 &mut menu,
@@ -332,7 +327,7 @@ fn folding_entries(
     owner: EditorPopupOwner,
     section: Option<&Range<usize>>,
     can_collapse: impl Fn(&Range<usize>) -> bool,
-    changes: impl Fn(u64, FoldGroup, bool) -> bool,
+    can_collapse_all: impl Fn(u64) -> bool,
 ) -> Vec<EditorMenuEntry> {
     use EditorMenuEntry as Entry;
     let Some(view) = &document.folding else {
@@ -366,51 +361,17 @@ fn folding_entries(
                 id as u32,
             )
         });
-    let scoped = exact.and_then(|(id, _)| u16::try_from(id).ok());
-    let changes_subtree =
-        |id, collapse| changes(token, FoldGroup::Subtree(u32::from(id)), collapse);
-
     let mut entries = Vec::new();
-    let mut expand = Vec::new();
     if let Some(action) = simple_expand {
-        expand.push(Entry::action(Key::FoldExpand, action));
+        entries.push(Entry::action(Key::FoldExpand, action));
+    } else if let Some(action) = simple_collapse {
+        entries.push(Entry::action(Key::FoldCollapse, action));
     }
-    if let Some(scope) = scoped.filter(|&id| changes_subtree(id, false)) {
-        expand.push(Entry::action(
-            Key::EditorMenuFoldExpandRecursively,
-            owner.group_action(token, EditorFoldGroup::ExpandSubtree(scope)),
-        ));
-    }
-    if changes(token, FoldGroup::All, false) {
-        expand.push(Entry::action(
-            Key::EditorMenuFoldExpandAll,
-            owner.group_action(token, EditorFoldGroup::ExpandAll),
-        ));
-    }
-    Entry::group(&mut entries, expand);
-
-    let mut collapse = Vec::new();
-    if let Some(action) = simple_collapse {
-        collapse.push(Entry::action(Key::FoldCollapse, action));
-    }
-    if let Some(scope) = scoped.filter(|&id| changes_subtree(id, true)) {
-        collapse.push(Entry::action(
-            Key::EditorMenuFoldCollapseRecursively,
-            owner.group_action(token, EditorFoldGroup::CollapseSubtree(scope)),
-        ));
-    }
-    if changes(token, FoldGroup::All, true) {
-        collapse.push(Entry::action(
+    if can_collapse_all(token) {
+        entries.push(Entry::action(
             Key::EditorMenuFoldCollapseAll,
             owner.group_action(token, EditorFoldGroup::CollapseAll),
         ));
-    }
-    Entry::group(&mut entries, collapse);
-    if let Some(action) = simple_expand.or(simple_collapse) {
-        Entry::group(
-            &mut entries,
-            vec![Entry::action(Key::EditorMenuToggleFolding, action)],
-        );
     }
     entries
 }

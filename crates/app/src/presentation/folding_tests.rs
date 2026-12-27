@@ -146,16 +146,16 @@ fn editor_popup_caps_commands_to_current_editability_selection_and_fold_identity
             })
             .collect()
     }
-    fn folds(entries: &[EditorMenuEntry]) -> &[EditorMenuEntry] {
-        entries
-            .iter()
-            .find_map(|entry| match entry {
-                EditorMenuEntry::Submenu(Key::EditorMenuFolding, entries) => {
-                    Some(entries.as_slice())
-                }
-                _ => None,
+    fn folds(entries: &[EditorMenuEntry]) -> Vec<Key> {
+        labels(entries)
+            .into_iter()
+            .filter(|key| {
+                matches!(
+                    key,
+                    Key::FoldExpand | Key::FoldCollapse | Key::EditorMenuFoldCollapseAll
+                )
             })
-            .unwrap()
+            .collect()
     }
     let (mut state, id) = setup();
     let document = state.model().editor.document.unwrap();
@@ -174,8 +174,7 @@ fn editor_popup_caps_commands_to_current_editability_selection_and_fold_identity
         .range();
     let before = state.editor_popup_entries(&document, owner, false, Some(&root));
     assert!(!labels(&before).contains(&Key::EditorMenuCopy));
-    assert!(labels(&folds(&before)[..1]) == [Key::FoldCollapse]);
-    assert!(!labels(folds(&before)).contains(&Key::FoldExpand));
+    assert!(folds(&before) == [Key::FoldCollapse, Key::EditorMenuFoldCollapseAll]);
     let inside = TEXT.find("second").unwrap();
     state.apply_editor_batch(
         owner.batch(vec![EditorInput::SetSelection {
@@ -186,10 +185,10 @@ fn editor_popup_caps_commands_to_current_editability_selection_and_fold_identity
     );
     let selected = state.model().editor.document.unwrap();
     let guarded = state.editor_popup_entries(&selected, owner, false, Some(&root));
-    assert!(!labels(&guarded).contains(&Key::EditorMenuFolding));
+    assert!(folds(&guarded).is_empty());
     assert_eq!(toggle(&mut state, id), Effect::None);
     let from_outside = state.editor_popup_entries(&selected, owner, true, Some(&root));
-    assert!(labels(folds(&from_outside)).contains(&Key::FoldCollapse));
+    assert!(folds(&from_outside) == [Key::FoldCollapse, Key::EditorMenuFoldCollapseAll]);
     state.apply_editor_batch(
         owner.batch(vec![EditorInput::SetCaret {
             byte: 0,
@@ -201,8 +200,7 @@ fn editor_popup_caps_commands_to_current_editability_selection_and_fold_identity
     assert_eq!(toggle(&mut state, id), Effect::Changed);
     let document = state.model().editor.document.unwrap();
     let after = state.editor_popup_entries(&document, owner, false, Some(&root));
-    assert!(labels(&folds(&after)[..1]) == [Key::FoldExpand]);
-    assert!(!labels(folds(&after)).contains(&Key::FoldCollapse));
+    assert!(folds(&after) == [Key::FoldExpand]);
     state.apply_editor_batch(
         owner.batch(vec![EditorInput::SetSelection { anchor: 0, head: 6 }]),
         Instant::now(),
@@ -241,12 +239,7 @@ fn menu_folds_real_regions_without_editing_each_supported_format() {
         presentation::{EditorMenuEntry, EditorMenuIntent, EditorPopupOwner},
     };
     fn command(entries: &[EditorMenuEntry], key: Key) -> Action {
-        let folding = entries.iter().find_map(|entry| match entry {
-            EditorMenuEntry::Submenu(Key::EditorMenuFolding, entries) => Some(entries),
-            _ => None,
-        });
-        folding
-            .expect("для реальной области доступно меню сворачивания")
+        entries
             .iter()
             .find_map(|entry| match entry {
                 EditorMenuEntry::Command {
@@ -287,13 +280,8 @@ fn menu_folds_real_regions_without_editing_each_supported_format() {
             .unwrap_or_else(|| panic!("не найдена область в {name}"))
             .range();
         let entries = state.editor_popup_entries(&document, owner, false, Some(&range));
-        let collapse = if name == "probe.yml" {
-            Key::EditorMenuFoldCollapseRecursively
-        } else {
-            Key::FoldCollapse
-        };
         assert_eq!(
-            state.dispatch(command(&entries, collapse)),
+            state.dispatch(command(&entries, Key::FoldCollapse)),
             Effect::Changed,
             "{name}"
         );
@@ -309,13 +297,8 @@ fn menu_folds_real_regions_without_editing_each_supported_format() {
             "{name}"
         );
         let entries = state.editor_popup_entries(&collapsed, owner, false, Some(&range));
-        let expand = if name == "probe.yml" {
-            Key::EditorMenuFoldExpandRecursively
-        } else {
-            Key::FoldExpand
-        };
         assert_eq!(
-            state.dispatch(command(&entries, expand)),
+            state.dispatch(command(&entries, Key::FoldExpand)),
             Effect::Changed,
             "{name}"
         );
@@ -339,4 +322,78 @@ fn menu_folds_real_regions_without_editing_each_supported_format() {
         );
         assert!(state.next_save(Instant::now(), true).0.is_none(), "{name}");
     }
+}
+
+#[test]
+fn menu_has_direct_fold_commands_and_only_useful_global_collapse() {
+    use crate::{
+        localization::Key,
+        presentation::{EditorMenuEntry, EditorMenuIntent, EditorPopupOwner},
+    };
+    fn commands(entries: &[EditorMenuEntry]) -> Vec<(Key, Action)> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                EditorMenuEntry::Command {
+                    label,
+                    intent: EditorMenuIntent::Dispatch(action),
+                    enabled: true,
+                    ..
+                } if matches!(
+                    label,
+                    Key::FoldCollapse | Key::FoldExpand | Key::EditorMenuFoldCollapseAll
+                ) =>
+                {
+                    Some((*label, *action))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let mut state = Presentation::default();
+    let id = FileId::ServerProperties;
+    let text = "alpha:\n  a: first\n  b: second\nbeta:\n  a: third\n  b: fourth\n";
+    assert!(state.workspace.insert_loaded(
+        id,
+        LoadedDocument::new(text.into(), Ok(None), Path::new("probe.yml"))
+    ));
+    let document = state.model().editor.document.unwrap();
+    let owner = EditorPopupOwner::from_document(&document).unwrap();
+    let range = document.folding.as_ref().unwrap().index.regions()[0].range();
+    let outside = commands(&state.editor_popup_entries(&document, owner, false, None));
+    assert!(
+        outside
+            .iter()
+            .map(|(key, _)| *key)
+            .eq([Key::EditorMenuFoldCollapseAll])
+    );
+    let on_section = commands(&state.editor_popup_entries(&document, owner, false, Some(&range)));
+    assert!(
+        on_section
+            .iter()
+            .map(|(key, _)| *key)
+            .eq([Key::FoldCollapse, Key::EditorMenuFoldCollapseAll])
+    );
+    assert_eq!(state.dispatch(on_section[0].1), Effect::Changed);
+    let collapsed = state.model().editor.document.unwrap();
+    let menu = commands(&state.editor_popup_entries(&collapsed, owner, false, Some(&range)));
+    assert!(
+        menu.iter()
+            .map(|(key, _)| *key)
+            .eq([Key::FoldExpand, Key::EditorMenuFoldCollapseAll])
+    );
+    assert_eq!(state.dispatch(menu[1].1), Effect::Changed);
+    let all = state.model().editor.document.unwrap();
+    assert_eq!(
+        all.folding
+            .as_ref()
+            .unwrap()
+            .projection
+            .effective_regions()
+            .count(),
+        2
+    );
+    assert!(commands(&state.editor_popup_entries(&all, owner, false, None)).is_empty());
+    assert!(all.document.text.same_identity(&document.document.text));
+    assert!(state.next_save(Instant::now(), true).0.is_none());
 }
