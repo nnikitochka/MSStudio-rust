@@ -9,8 +9,9 @@ use std::{
 
 use eframe::egui::{Context, CursorIcon, Event, Id, PointerButton, Pos2, Rect, Shape, Ui, pos2};
 
+use msstudio::editor_engine::{Revision, Selection};
+
 use crate::{
-    editor_engine::{Revision, Selection},
     presentation::{Action, EditorBatch, EditorDocument, EditorInput},
     theme::metrics,
     workspace::TextSource,
@@ -390,4 +391,50 @@ pub(super) fn jump(
             select: false,
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::editor::test_fixture;
+
+    #[test]
+    fn selection_occurrences_drop_completed_stale_work_before_new_selection() {
+        let context = Context::default();
+        let (mut workspace, mut document) =
+            test_fixture::editor("alpha alpha beta beta", "readme.txt", true);
+        let owner = Id::unique("selection-occurrence-stale-fixture");
+        let revision = document.editor_buffer.as_ref().unwrap().revision;
+        let old = Key {
+            selection: SelectionKey {
+                owner,
+                revision,
+                range: Selection { anchor: 0, head: 5 },
+            },
+            options: find::Options::default(),
+        };
+        let (send, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state(&context, true).unwrap().lock().unwrap().pending = Some(Pending {
+            key: old,
+            cancel: cancel.clone(),
+            result,
+        });
+        test_fixture::select(
+            &mut workspace,
+            &mut document,
+            Selection {
+                anchor: 12,
+                head: 16,
+            },
+        );
+        let find = find::EditorFind::default();
+        assert!(prepare(&context, &document, owner, true, &find).is_none());
+        assert!(cancel.load(Relaxed));
+        send.send(Some(vec![6..11])).unwrap();
+        let fresh = prepare(&context, &document, owner, true, &find).unwrap();
+        assert_eq!(fresh.ranges.as_ref(), &[17..21]);
+        document.editor_buffer.as_mut().unwrap().caret_count = 2;
+        assert!(prepare(&context, &document, owner, true, &find).is_none());
+    }
 }

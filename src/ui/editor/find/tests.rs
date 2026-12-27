@@ -740,7 +740,32 @@ fn selection_occurrences_mark_click_centers_offscreen_line() {
     );
     let marks = occurrence_stripes(&mut h);
     assert_eq!(marks.len(), 1);
-    let at = pos2(marks[0].left() + 2., marks[0].center().y);
+    // Правая половина делит область со штатным бегунком. Возврат
+    // указателя на исходную метку после drag не должен превратиться в клик.
+    let at = pos2(marks[0].right() - 3., marks[0].center().y);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(at)], Modifiers::NONE);
+    h.frame(vec![button(true)], Modifiers::NONE);
+    let pressed_offset = h.doc.scroll.unwrap();
+    h.frame(
+        vec![Event::PointerMoved(at + eframe::egui::vec2(0., 40.))],
+        Modifiers::NONE,
+    );
+    assert_ne!(
+        h.doc.scroll.unwrap()[1],
+        pressed_offset[1],
+        "штатный drag бегунка"
+    );
+    h.frame(vec![Event::PointerMoved(at)], Modifiers::NONE);
+    h.frame(vec![button(false)], Modifiers::NONE);
+    assert_eq!(h.doc.editor_buffer.as_ref().unwrap().primary.range(), 6..12);
+    assert_eq!(h.doc.scroll.unwrap()[0], 0);
+
     h.click(at.x, at.y);
     let expected = source.rfind("needle").unwrap();
     assert_eq!(
