@@ -748,10 +748,10 @@ impl Session {
         if self.shared.mail.view_pending.load(Ordering::Acquire) {
             return SelectionText::Busy;
         }
-        match term.selection_to_string() {
-            Some(text) if text.len() > MAX_INPUT => SelectionText::TooLarge,
-            Some(text) if !text.is_empty() => SelectionText::Text(text),
-            _ => SelectionText::Empty,
+        match term.selection_to_string_limited(MAX_INPUT) {
+            Err(_) => SelectionText::TooLarge,
+            Ok(Some(text)) if !text.is_empty() => SelectionText::Text(text),
+            Ok(_) => SelectionText::Empty,
         }
     }
     /// Просит принадлежащий нам дочерний процесс завершиться штатно,
