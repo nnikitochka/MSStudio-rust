@@ -26,7 +26,7 @@ use super::{
 mod batch;
 pub use batch::{
     BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
-    TreeBatchIntent, TreeBatchSeed,
+    TreeBatchDragProof, TreeBatchIntent, TreeBatchSeed,
 };
 mod deletion;
 mod large_text;
@@ -1144,6 +1144,21 @@ impl Presentation {
         if matches!(completion, ProjectCompletion::Failed) {
             self.notify_error(NotificationSource::Worker, Key::ProjectIoError);
         }
+        self.invalidate_batch_clipboard_for_completion(&completion);
+        if matches!(completion, ProjectCompletion::Failed)
+            && matches!(
+                busy,
+                Key::ProjectMoveMoving
+                    | Key::ProjectDeleteMoving
+                    | Key::ProjectNameRunning
+                    | Key::ProjectUndoRunning
+                    | Key::ProjectCopyPasting
+                    | Key::ProjectImporting
+            )
+        {
+            self.clear_batch_clipboard();
+        }
+
         let completion = match completion {
             ProjectCompletion::NamePrepared { task, result } => {
                 return self.complete_name_prepare(*task, result);
@@ -1207,7 +1222,12 @@ impl Presentation {
         };
         if barrier {
             self.undo_barrier();
-            self.clear_batch_clipboard();
+            if !matches!(
+                &completion,
+                ProjectCompletion::Imported { result: Ok(_), .. }
+            ) {
+                self.clear_batch_clipboard();
+            }
         }
         let completion = match completion {
             ProjectCompletion::Undone(update) => return self.complete_undo(update),

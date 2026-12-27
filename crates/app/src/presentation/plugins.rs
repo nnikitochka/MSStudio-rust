@@ -342,17 +342,22 @@ impl Presentation {
         let root = self.workspace.active_root()?;
         self.workspace
             .tree_selection_lead(crate::workspace::TreePanel::Plugins)?;
-        self.plugins_model()
-            .rows
-            .into_iter()
-            .find_map(|entry| match entry {
-                PluginRow::Tree { row, .. } if row.lead => Some(PluginTarget {
-                    root,
-                    epoch: self.workspace.epoch(),
-                    node: row.id,
-                }),
-                _ => None,
-            })
+        let rows = self.plugins_model().rows;
+        let member = rows.iter().filter_map(|entry| match entry {
+            PluginRow::Tree { row, .. } if row.selected => Some(row),
+            _ => None,
+        });
+        // Если lead исчез из проекции, полный batch всё равно проверит
+        // соответствие видимых строк набору и явно откажется.
+        let row = member
+            .clone()
+            .find(|row| row.lead)
+            .or_else(|| member.into_iter().next())?;
+        Some(PluginTarget {
+            root,
+            epoch: self.workspace.epoch(),
+            node: row.id,
+        })
     }
 
     pub(super) fn selected_plugin_node(&self) -> Option<TreeId> {

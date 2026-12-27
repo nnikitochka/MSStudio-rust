@@ -186,6 +186,21 @@ impl Presentation {
         )));
     }
 
+    pub(super) fn group_undo_top(&self) -> Option<super::batch::BatchReceipts> {
+        match self.projects.undo_history.last()? {
+            UndoHistoryEntry::Group(receipts) => Some(receipts.clone()),
+            UndoHistoryEntry::Single(_) => None,
+        }
+    }
+
+    pub(super) fn forget_group_undo(&mut self, expected: &super::batch::BatchReceipts) -> bool {
+        if self.group_undo_top().as_ref() != Some(expected) {
+            return false;
+        }
+        self.projects.undo_history.pop();
+        true
+    }
+
     pub(super) fn finish_group_undo(
         &mut self,
         count: usize,

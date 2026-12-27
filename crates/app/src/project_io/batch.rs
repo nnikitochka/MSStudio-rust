@@ -42,10 +42,10 @@ pub(super) fn execute(
     trash: Result<TrashRepository, ProjectError>,
     work: Box<BatchWork>,
 ) -> ProjectCompletion {
-    let (Ok(repository), Ok(recovery), Ok(trash)) = (repository, recovery, trash) else {
+    let (Ok(repository), Ok(recovery)) = (repository, recovery) else {
         return ProjectCompletion::Failed;
     };
-    let service = TreeBatch::new(&repository, &recovery, &trash);
+    let service = TreeBatch::with_optional_trash(&repository, &recovery, trash.as_ref().ok());
     let completion = match *work {
         BatchWork::Clipboard {
             owner,

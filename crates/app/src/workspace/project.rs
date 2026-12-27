@@ -103,7 +103,13 @@ impl Workspace {
             .chain(self.folders.values())
         {
             for path in source.relative_path().ancestors() {
-                if path.file_name().is_some_and(|name| names.contains(name)) {
+                if path.file_name().is_some_and(|name| {
+                    names.contains(name)
+                        || (cfg!(windows)
+                            && names.iter().any(|candidate| {
+                                crate::domain::projects::same_entry_name(name, candidate)
+                            }))
+                }) {
                     candidates.insert(ProjectFileId::new(source.root_id(), path.to_path_buf()));
                     if candidates.len() > crate::domain::projects::MAX_DELETE_ALIAS_CANDIDATES {
                         return None;
@@ -481,14 +487,46 @@ impl Workspace {
         {
             self.set_active(Some(id));
         }
-        // Один reveal обновляет lead только инициировавшей панели; не
-        // создаём N отдельных прокруток в одном batch.
-        let mut first = true;
+        // Обновляем результат единственным состоянием выбора. Все reveal
+        // выполняются до следующего кадра, прокрутка следует только к lead.
+        let mut visible_destinations = Vec::new();
+        let destination_root = destinations.first().map(ProjectFileId::root_id);
         for destination in destinations {
-            if first {
-                complete &= self.reveal_named_entry(destination, panel);
-                first = false;
+            complete &= self.reveal_named_entry(destination, panel);
+            if Some(destination.root_id()) != destination_root {
+                continue;
             }
+            let file = self.file_order.iter().copied().find(|id| {
+                self.files.get(id).and_then(|meta| meta.source.as_ref()) == Some(destination)
+            });
+            let folder = self
+                .folders
+                .iter()
+                .find_map(|(&id, source)| (source == destination).then_some(id));
+            let id = file.map(TreeId::File).or(folder.map(TreeId::Folder));
+            if let Some(id) = id {
+                let shown = panel == TreePanel::Files
+                    || (destination.relative_path().starts_with("plugins")
+                        && destination.relative_path().components().count()
+                            >= if file.is_some() { 3 } else { 2 });
+                if shown {
+                    visible_destinations.push(id);
+                }
+            }
+        }
+        if include_exact
+            && let Some(root) = destination_root
+            && let Some(&first) = visible_destinations.first()
+        {
+            let selection = match (panel, self.active_root == Some(root)) {
+                (TreePanel::Files, true) => &mut self.tree_selection,
+                (TreePanel::Plugins, true) => &mut self.plugin_selection,
+                (TreePanel::Files, false) => self.inactive_files_selection.entry(root).or_default(),
+                (TreePanel::Plugins, false) => {
+                    self.inactive_plugins_selection.entry(root).or_default()
+                }
+            };
+            selection.restore(visible_destinations, Some(first), Some(first));
         }
         complete
     }

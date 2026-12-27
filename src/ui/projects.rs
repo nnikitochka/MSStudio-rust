@@ -219,6 +219,11 @@ impl Studio {
                     if close {
                         action = Some(Action::ResolveTreeBatch(false));
                     }
+                    if let Some(forget) = model.forget
+                        && primary.secondary_button(ui, t.text(forget), true)
+                    {
+                        action = Some(Action::ForgetTreeBatchUndo);
+                    }
                     if let Some(confirm) = model.confirm {
                         let clicked = if model.destructive {
                             primary.destructive_button(ui, t.text(confirm), true)

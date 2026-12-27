@@ -2,8 +2,8 @@
 use super::interaction::TreeDropAreas;
 use crate::{
     presentation::{
-        Action, Presentation, ProjectRow, TreeBatchIntent, TreeBatchSeed, TreeItem, TreeMoveIntent,
-        TreeMoveSeed,
+        Action, Presentation, ProjectRow, TreeBatchDragProof, TreeBatchIntent, TreeBatchSeed,
+        TreeItem, TreeMoveIntent, TreeMoveSeed,
     },
     workspace::{FolderId, TreeId, TreePanel},
 };
@@ -15,10 +15,10 @@ const EXPAND_DELAY: f64 = 0.6;
 const EDGE: f32 = 28.;
 const KEY: &str = "project-tree-internal-drag";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DragSeed {
     File(TreeMoveSeed),
-    Batch(TreeBatchSeed),
+    Batch(TreeBatchSeed, Option<Arc<TreeBatchDragProof>>),
 }
 
 impl DragSeed {
@@ -28,46 +28,60 @@ impl DragSeed {
         {
             presentation.tree_move_seed_in(panel, file).map(Self::File)
         } else {
-            presentation.tree_batch_seed(panel, node).map(Self::Batch)
+            let seed = presentation.tree_batch_seed(panel, node)?;
+            Some(Self::Batch(seed, presentation.tree_batch_drag_proof(seed)))
         }
     }
 
-    fn current(self, presentation: &Presentation, panel: TreePanel) -> bool {
+    fn current(&self, presentation: &Presentation, panel: TreePanel) -> bool {
         match self {
             Self::File(seed) => {
                 seed.panel == panel
-                    && presentation.tree_move_seed_in(panel, seed.file) == Some(seed)
+                    && presentation.tree_move_seed_in(panel, seed.file) == Some(*seed)
             }
-            Self::Batch(seed) => seed.panel == panel && presentation.tree_batch_seed_current(seed),
+            Self::Batch(seed, _) => {
+                seed.panel == panel && presentation.tree_batch_seed_current(*seed)
+            }
         }
     }
 
-    fn target_valid(self, presentation: &Presentation, folder: Option<FolderId>) -> bool {
+    fn target_valid(&self, presentation: &Presentation, folder: Option<FolderId>) -> bool {
         match self {
-            Self::File(seed) => {
-                presentation.tree_move_target_valid(TreeMoveIntent { seed, folder })
-            }
-            Self::Batch(seed) => {
-                presentation.tree_batch_target_valid(TreeBatchIntent { seed, folder })
-            }
+            Self::File(seed) => presentation.tree_move_target_valid(TreeMoveIntent {
+                seed: *seed,
+                folder,
+            }),
+            Self::Batch(_, proof) => proof
+                .as_ref()
+                .is_some_and(|proof| presentation.tree_batch_drag_target_valid(proof, folder)),
         }
     }
 
-    fn drop_action(self, folder: Option<FolderId>) -> Action {
+    fn invalid_snapshot(&self) -> bool {
+        matches!(self, Self::Batch(_, None))
+    }
+
+    fn drop_action(&self, folder: Option<FolderId>) -> Action {
         match self {
-            Self::File(seed) => Action::PrepareMove(TreeMoveIntent { seed, folder }),
-            Self::Batch(seed) => Action::MoveTreeBatch(TreeBatchIntent { seed, folder }),
+            Self::File(seed) => Action::PrepareMove(TreeMoveIntent {
+                seed: *seed,
+                folder,
+            }),
+            Self::Batch(seed, _) => Action::MoveTreeBatch(TreeBatchIntent {
+                seed: *seed,
+                folder,
+            }),
         }
     }
 
-    fn expand_action(self, folder: FolderId) -> Action {
+    fn expand_action(&self, folder: FolderId) -> Action {
         match self {
             Self::File(seed) => Action::ExpandTreeDropFolder(TreeMoveIntent {
-                seed,
+                seed: *seed,
                 folder: Some(folder),
             }),
-            Self::Batch(seed) => Action::ExpandBatchDropFolder(TreeBatchIntent {
-                seed,
+            Self::Batch(seed, _) => Action::ExpandBatchDropFolder(TreeBatchIntent {
+                seed: *seed,
                 folder: Some(folder),
             }),
         }
@@ -237,8 +251,10 @@ pub(in crate::ui) fn frame(
                     && let Some((node, label)) = source_at(rows, areas.viewport, pos)
                     && let Some(seed) = DragSeed::new(presentation, areas.panel, node)
                 {
-                    let label = match seed {
-                        DragSeed::Batch(batch) => presentation.tree_batch_drag_label(batch, label),
+                    let label = match &seed {
+                        DragSeed::Batch(batch, _) => {
+                            presentation.tree_batch_drag_label(*batch, label)
+                        }
                         DragSeed::File(_) => label,
                     };
                     state.held = Some(Held {
@@ -268,7 +284,9 @@ pub(in crate::ui) fn frame(
                     if unobscured(pos)
                         && let Some((folder, _, _)) = folder_at(rows, areas, pos)
                     {
-                        if held.seed.target_valid(presentation, folder) {
+                        if held.seed.target_valid(presentation, folder)
+                            || held.seed.invalid_snapshot()
+                        {
                             actions.push(held.seed.drop_action(folder));
                         }
                     }

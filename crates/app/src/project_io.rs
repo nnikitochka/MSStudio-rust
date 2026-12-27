@@ -3154,6 +3154,18 @@ mod tests {
                 TreeSelectionMode::Replace,
             ),
         );
+        // A conflict on the second member refuses the whole preparation.
+        fs::write(server.join("plugins/Target/a.yml"), "occupied").unwrap();
+        action(&mut restored, &repo, Action::PasteTreeFile(Some(target)));
+        assert!(restored.batch_dialog_model().is_none());
+        assert!(restored.has_tree_cut());
+        assert!(server.join("plugins/Alpha/nested/config.yml").is_file());
+        assert_eq!(
+            fs::read_to_string(server.join("plugins/Target/a.yml")).unwrap(),
+            "occupied"
+        );
+        assert!(!server.join("plugins/Target/Alpha").exists());
+        fs::remove_file(server.join("plugins/Target/a.yml")).unwrap();
         action(&mut restored, &repo, Action::PasteTreeFile(Some(target)));
         assert_eq!(restored.batch_dialog_model().unwrap().paths.len(), 2);
         action(&mut restored, &repo, Action::ResolveTreeBatch(false));
@@ -3171,6 +3183,7 @@ mod tests {
         );
         assert!(!server.join("plugins/Alpha").exists());
         assert!(!restored.has_tree_cut());
+        assert!(plugins(&restored, "Alpha").selected && plugins(&restored, "a.yml").selected);
         action(&mut restored, &repo, Action::UndoTreeFile);
         assert!(restored.batch_dialog_model().is_some());
         action(&mut restored, &repo, Action::ResolveTreeBatch(true));
@@ -3223,6 +3236,58 @@ mod tests {
             cut,
             Action::PrepareTreeBatch(_, BatchCommand::Cut)
         ));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn tree_select_all_is_not_the_mutation_limit() {
+        use crate::workspace::TreePanel;
+        let area = Sandbox::new();
+        let server = area.0.join("game");
+        fs::create_dir(&server).unwrap();
+        for index in 0..70 {
+            fs::write(server.join(format!("row-{index:03}.txt")), "unchanged").unwrap();
+        }
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("test").unwrap().id();
+        let root = repo.add_root(&project, "game", &server).unwrap().roots()[0].id();
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(project));
+        let epoch = state.model().project.unwrap().epoch;
+        action(
+            &mut state,
+            &repo,
+            Action::SelectAllTree(TreePanel::Files, root, epoch),
+        );
+        assert_eq!(
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .filter(|row| row.selected)
+                .count(),
+            70
+        );
+        // Select-all is cheap; a mutation refuses rather than trimming the group.
+        let commands = state.tree_context_shortcuts(false, true);
+        let [delete] = commands.as_slice() else {
+            panic!("expected batch delete");
+        };
+        assert_eq!(state.dispatch(*delete), Effect::Changed);
+        assert!(matches!(
+            state.project_status(),
+            Some((Key::ProjectBatchLimit, true))
+        ));
+        assert!(state.batch_dialog_model().is_none());
+        for index in 0..70 {
+            assert_eq!(
+                fs::read_to_string(server.join(format!("row-{index:03}.txt"))).unwrap(),
+                "unchanged"
+            );
+        }
     }
 
     #[test]
@@ -7280,7 +7345,7 @@ mod tests {
             .iter()
             .find(|row| matches!(row.id, TreeId::Folder(_)))
             .unwrap();
-        assert!(!project_row_menu(&state, folder).iter().any(|entry| matches!(entry, ProjectMenuEntry::Command(c) if matches!(c.action, Action::PrepareDelete(_)))));
+        assert!(project_row_menu(&state, folder).iter().any(|entry| matches!(entry, ProjectMenuEntry::Command(c) if matches!(c.action, Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Delete)))));
         let TreeId::File(first) = panel
             .rows
             .iter()

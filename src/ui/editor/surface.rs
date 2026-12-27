@@ -254,6 +254,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ExpandTreeDropFolder(_)
         | Action::ExpandBatchDropFolder(_)
         | Action::ResolveTreeBatch(_)
+        | Action::ForgetTreeBatchUndo
         | Action::CancelTreeCut
         | Action::TreePasteAmbiguous
         | Action::SetEditorScroll(..)

@@ -55,7 +55,7 @@ pub use projects::display_native_path;
 pub use projects::{ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab};
 pub use projects::{
     BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
-    TreeBatchIntent, TreeBatchSeed,
+    TreeBatchDragProof, TreeBatchIntent, TreeBatchSeed,
 };
 pub use projects::{
     CopyTask, DeleteDecision, DeleteDialogModel, DeleteTask, DeleteUncertainModel, DeleteUpdate,
@@ -304,6 +304,7 @@ pub enum Action {
     MoveTreeBatch(TreeBatchIntent),
     ExpandBatchDropFolder(TreeBatchIntent),
     ResolveTreeBatch(bool),
+    ForgetTreeBatchUndo,
     CancelTreeCut,
     TreePasteAmbiguous,
     SelectAllTree(TreePanel, ServerRootId, u64),
@@ -1041,7 +1042,11 @@ third: value
                 Effect::None
             };
         }
-        if self.batch_active() && !matches!(action, Action::ResolveTreeBatch(_) | Action::Window(_))
+        if self.batch_active()
+            && !matches!(
+                action,
+                Action::ResolveTreeBatch(_) | Action::ForgetTreeBatchUndo | Action::Window(_)
+            )
         {
             return if action == Action::Escape {
                 self.resolve_batch(false)
@@ -1358,6 +1363,7 @@ third: value
                         .is_some_and(|folder| self.workspace.expand_folder(folder))
             }
             Action::ResolveTreeBatch(confirm) => return self.resolve_batch(confirm),
+            Action::ForgetTreeBatchUndo => return self.forget_batch_undo(),
             Action::CancelTreeCut => return self.cancel_tree_cut(),
             Action::TreePasteAmbiguous => return self.ambiguous_batch_paste(),
             Action::SelectAllTree(panel, root, epoch) => {

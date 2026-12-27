@@ -26,6 +26,14 @@ pub struct TreeBatchSeed {
     selection_revision: u64,
 }
 
+/// Однократная нормализация при начале жеста. Путь/identity остаются
+/// внутри модели, UI держит ограниченный непрозрачный снимок.
+#[derive(Debug)]
+pub struct TreeBatchDragProof {
+    seed: TreeBatchSeed,
+    operands: Vec<EntryOperand>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeBatchIntent {
     pub seed: TreeBatchSeed,
@@ -159,6 +167,7 @@ pub(super) enum BatchState {
         owner: BatchOwner,
         operation: TreeOperation,
         clipboard: bool,
+        items: Vec<crate::domain::projects::BatchItem>,
         paths: Vec<String>,
     },
     UndoConfirming {
@@ -173,6 +182,7 @@ pub(super) enum BatchState {
         title: Key,
         body: Key,
         paths: Vec<String>,
+        forget: Option<BatchReceipts>,
     },
 }
 
@@ -183,6 +193,7 @@ pub struct BatchDialogModel {
     pub confirm: Option<Key>,
     pub cancel: Key,
     pub destructive: bool,
+    pub forget: Option<Key>,
 }
 
 impl Presentation {
@@ -388,7 +399,125 @@ impl Presentation {
             .is_some_and(|clipboard| clipboard.prepared.operation() == TreeOperation::Move)
     }
 
-    pub(super) fn cancel_tree_cut(&mut self) -> Effect {
+    /// Явно изменённый путь не должен оставаться отметкой старого
+    /// физического объекта после регистрации новой записи по тому же имени.
+    pub(super) fn invalidate_batch_clipboard<'a>(
+        &mut self,
+        changed: impl IntoIterator<Item = &'a ProjectFileId>,
+    ) {
+        let affected = self
+            .projects
+            .batch_clipboard
+            .as_ref()
+            .is_some_and(|clipboard| {
+                changed.into_iter().any(|prefix| {
+                    clipboard.prepared.request().sources.iter().any(|entry| {
+                        entry.id.root_id() == prefix.root_id()
+                            && (entry.id.relative_path().starts_with(prefix.relative_path())
+                                || (entry.kind == EntryKind::Directory
+                                    && prefix
+                                        .relative_path()
+                                        .starts_with(entry.id.relative_path())))
+                    })
+                })
+            });
+        if affected {
+            self.clear_batch_clipboard();
+        }
+    }
+
+    pub(super) fn invalidate_batch_clipboard_for_completion(
+        &mut self,
+        completion: &ProjectCompletion,
+    ) {
+        use crate::domain::projects::{DeleteFailure, MoveFailure, NameChange, NameFailure};
+        if self.projects.batch_clipboard.is_none() {
+            return;
+        }
+        match completion {
+            ProjectCompletion::Moved(update) => match &update.result {
+                Ok(aliases) => self.invalidate_batch_clipboard(
+                    aliases
+                        .source_aliases
+                        .iter()
+                        .chain(&aliases.destination_aliases),
+                ),
+                Err(MoveFailure::Uncertain) => self.clear_batch_clipboard(),
+                Err(MoveFailure::Refused(
+                    ProjectError::MoveChanged | ProjectError::RootBindingChanged,
+                )) => self.invalidate_batch_clipboard(
+                    update
+                        .prepared_aliases
+                        .source_aliases
+                        .iter()
+                        .chain(&update.prepared_aliases.destination_aliases),
+                ),
+                _ => {}
+            },
+            ProjectCompletion::Deleted(update) => match &update.result {
+                Ok(aliases) => self.invalidate_batch_clipboard(aliases),
+                Err(DeleteFailure::Uncertain { .. } | DeleteFailure::Unknown) => {
+                    self.clear_batch_clipboard()
+                }
+                Err(DeleteFailure::Refused(
+                    ProjectError::DeleteChanged | ProjectError::RootBindingChanged,
+                )) => self.invalidate_batch_clipboard(&update.aliases),
+                _ => {}
+            },
+            ProjectCompletion::Named(update) => match &update.result {
+                Ok(entry) => match &entry.change {
+                    NameChange::RenamedFile(aliases) => self.invalidate_batch_clipboard(
+                        aliases
+                            .source_aliases
+                            .iter()
+                            .chain(&aliases.destination_aliases),
+                    ),
+                    NameChange::Prefixes(prefixes) => {
+                        self.invalidate_batch_clipboard(prefixes.iter().flat_map(|prefix| {
+                            prefix
+                                .source
+                                .iter()
+                                .chain(std::iter::once(&prefix.destination))
+                        }))
+                    }
+                },
+                Err(NameFailure::Uncertain) => self.clear_batch_clipboard(),
+                _ => {}
+            },
+            ProjectCompletion::Pasted(update) => match &update.result {
+                Ok(copied) => self.invalidate_batch_clipboard(&copied.aliases),
+                Err(ProjectError::ImportRollbackFailed) => self.clear_batch_clipboard(),
+                _ => {}
+            },
+            ProjectCompletion::Undone(update) => match &update.result {
+                Ok(outcome) => match &outcome.change {
+                    UndoChange::Moved { aliases, .. }
+                    | UndoChange::MovedDirectory { aliases, .. } => self
+                        .invalidate_batch_clipboard(
+                            aliases
+                                .source_aliases
+                                .iter()
+                                .chain(&aliases.destination_aliases),
+                        ),
+                    UndoChange::Restored { aliases, .. } | UndoChange::Removed(aliases) => {
+                        self.invalidate_batch_clipboard(aliases)
+                    }
+                },
+                Err(UndoFailure::Uncertain { .. }) => self.clear_batch_clipboard(),
+                _ => {}
+            },
+            ProjectCompletion::Imported {
+                result: Ok(files), ..
+            } => self.invalidate_batch_clipboard(files),
+            ProjectCompletion::Imported {
+                result: Err(ProjectError::ImportRollbackFailed),
+                ..
+            } => self.clear_batch_clipboard(),
+            _ => {}
+        }
+    }
+
+    pub(in crate::presentation) fn cancel_tree_cut(&mut self) -> Effect {
         if !self.has_tree_cut() {
             return Effect::None;
         }
@@ -397,7 +526,7 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(super) fn ambiguous_batch_paste(&mut self) -> Effect {
+    pub(in crate::presentation) fn ambiguous_batch_paste(&mut self) -> Effect {
         self.batch_error(Key::ProjectBatchChooseDestination)
     }
 
@@ -405,7 +534,7 @@ impl Presentation {
         self.projects.batch_clipboard = None;
     }
 
-    pub(super) fn request_tree_batch(
+    pub(in crate::presentation) fn request_tree_batch(
         &mut self,
         seed: TreeBatchSeed,
         command: BatchCommand,
@@ -455,56 +584,65 @@ impl Presentation {
         }
     }
 
-    pub fn tree_batch_target_valid(&self, intent: TreeBatchIntent) -> bool {
-        if !self.tree_batch_seed_current(intent.seed) {
+    pub fn tree_batch_drag_proof(&self, seed: TreeBatchSeed) -> Option<Arc<TreeBatchDragProof>> {
+        Some(Arc::new(TreeBatchDragProof {
+            seed,
+            operands: self.selected_operands(seed).ok()?,
+        }))
+    }
+
+    pub fn tree_batch_drag_target_valid(
+        &self,
+        proof: &TreeBatchDragProof,
+        folder: Option<FolderId>,
+    ) -> bool {
+        self.batch_target_for_operands(proof.seed, &proof.operands, folder)
+    }
+
+    fn batch_target_for_operands(
+        &self,
+        seed: TreeBatchSeed,
+        operands: &[EntryOperand],
+        folder: Option<FolderId>,
+    ) -> bool {
+        if !self.tree_batch_seed_current(seed) {
             return false;
         }
-        let parent = match intent.folder {
-            Some(folder) => match self.workspace.folder_path(intent.seed.root, folder) {
+        let parent = match folder {
+            Some(folder) => match self.workspace.folder_path(seed.root, folder) {
                 Some(path) => path,
                 None => return false,
             },
-            None if intent.seed.panel == TreePanel::Files => PathBuf::new(),
+            None if seed.panel == TreePanel::Files => PathBuf::new(),
             None => return false,
         };
-        if intent.seed.panel == TreePanel::Plugins && !parent.starts_with("plugins") {
+        if seed.panel == TreePanel::Plugins && !parent.starts_with("plugins") {
             return false;
         }
-        let valid = |id| {
-            self.workspace.tree_entry(id).is_some_and(|(source, kind)| {
-                if kind == EntryKind::Directory && parent.starts_with(source.relative_path()) {
-                    return false;
-                }
-                source.relative_path().parent() != Some(parent.as_path())
-            })
-        };
-        if intent.seed.group {
-            // Реальный preflight проверит весь полный нормализованный набор.
-            // Здесь только дешёвая проверка наведения, без обхода дерева.
-            !self
-                .workspace
-                .selection_members(intent.seed.panel)
-                .any(|node| {
-                    self.workspace
-                        .tree_entry(node)
-                        .is_some_and(|(source, kind)| {
-                            kind == EntryKind::Directory
-                                && parent.starts_with(source.relative_path())
-                        })
-                })
-        } else {
-            valid(intent.seed.anchor)
-        }
+        operands.iter().all(|operand| {
+            let path = operand.id.relative_path();
+            path.parent() != Some(parent.as_path())
+                && (operand.kind != EntryKind::Directory || !parent.starts_with(path))
+        })
     }
 
-    pub(super) fn request_batch_move(&mut self, intent: TreeBatchIntent) -> Effect {
-        if !self.tree_batch_target_valid(intent) {
-            return self.batch_error(Key::ProjectBatchChanged);
-        }
+    pub fn tree_batch_target_valid(&self, intent: TreeBatchIntent) -> bool {
+        self.selected_operands(intent.seed).is_ok_and(|operands| {
+            self.batch_target_for_operands(intent.seed, &operands, intent.folder)
+        })
+    }
+
+    pub(in crate::presentation) fn request_batch_move(
+        &mut self,
+        intent: TreeBatchIntent,
+    ) -> Effect {
         let request = match self.batch_request(intent.seed, TreeOperation::Move) {
             Ok(request) => request,
             Err(key) => return self.batch_error(key),
         };
+        if !self.batch_target_for_operands(intent.seed, &request.sources, intent.folder) {
+            return self.batch_error(Key::ProjectBatchChanged);
+        }
         let folder = intent
             .folder
             .and_then(|folder| self.workspace.folder_path(intent.seed.root, folder));
@@ -585,7 +723,7 @@ impl Presentation {
             })))
     }
 
-    pub(super) fn batch_active(&self) -> bool {
+    pub(in crate::presentation) fn batch_active(&self) -> bool {
         !matches!(self.projects.batch, BatchState::Idle)
     }
 
@@ -605,6 +743,35 @@ impl Presentation {
         }
     }
 
+    fn batch_display_path(&self, file: &ProjectFileId) -> String {
+        let path = display_path(file.relative_path());
+        self.projects
+            .active_project()
+            .and_then(|project| {
+                project
+                    .roots()
+                    .iter()
+                    .find(|root| root.id() == file.root_id())
+            })
+            .map_or(path.clone(), |root| format!("{}: {path}", root.name()))
+    }
+
+    fn batch_item_path(&self, item: &crate::domain::projects::BatchItem) -> String {
+        let source = self.batch_display_path(&item.source.id);
+        item.destination
+            .as_ref()
+            .map_or(source.clone(), |destination| {
+                format!("{source} → {}", self.batch_display_path(destination))
+            })
+    }
+
+    fn batch_receipt_path(&self, receipt: &UndoReceipt) -> String {
+        let source = self.batch_display_path(receipt.file());
+        receipt.original().map_or(source.clone(), |destination| {
+            format!("{source} → {}", self.batch_display_path(destination))
+        })
+    }
+
     pub fn batch_dialog_model(&self) -> Option<BatchDialogModel> {
         let mut model = BatchDialogModel {
             title: Key::ProjectBatchTitle,
@@ -613,6 +780,7 @@ impl Presentation {
             confirm: Some(Key::ProjectBatchConfirm),
             cancel: Key::ProjectImportCancel,
             destructive: false,
+            forget: None,
         };
         match &self.projects.batch {
             BatchState::Confirming { prepared, .. } => {
@@ -630,14 +798,7 @@ impl Presentation {
                 model.paths = prepared
                     .items()
                     .iter()
-                    .map(|item| {
-                        let source = display_path(item.source.id.relative_path());
-                        if let Some(dest) = &item.destination {
-                            format!("{source} → {}", display_path(dest.relative_path()))
-                        } else {
-                            source
-                        }
-                    })
+                    .map(|item| self.batch_item_path(item))
                     .collect();
             }
             BatchState::UndoConfirming { receipts, .. } => {
@@ -647,22 +808,28 @@ impl Presentation {
                     .0
                     .iter()
                     .rev()
-                    .map(|receipt| display_path(receipt.file().relative_path()))
+                    .map(|receipt| self.batch_receipt_path(receipt))
                     .collect();
             }
-            BatchState::Result { title, body, paths } => {
+            BatchState::Result {
+                title,
+                body,
+                paths,
+                forget,
+            } => {
                 model.title = *title;
                 model.body = *body;
                 model.paths = paths.clone();
                 model.confirm = None;
                 model.cancel = Key::ProjectBatchClose;
+                model.forget = forget.as_ref().map(|_| Key::ProjectUndoForget);
             }
             _ => return None,
         }
         Some(model)
     }
 
-    pub(super) fn resolve_batch(&mut self, confirm: bool) -> Effect {
+    pub(in crate::presentation) fn resolve_batch(&mut self, confirm: bool) -> Effect {
         let state = std::mem::take(&mut self.projects.batch);
         match state {
             BatchState::Confirming {
@@ -679,12 +846,13 @@ impl Presentation {
                 let paths = prepared
                     .items()
                     .iter()
-                    .map(|item| display_path(item.source.id.relative_path()))
+                    .map(|item| self.batch_item_path(item))
                     .collect();
                 self.projects.batch = BatchState::Committing {
                     owner,
                     operation: prepared.operation(),
                     clipboard,
+                    items: prepared.items().to_vec(),
                     paths,
                 };
                 self.projects
@@ -710,7 +878,7 @@ impl Presentation {
                     paths: receipts
                         .0
                         .iter()
-                        .map(|receipt| display_path(receipt.file().relative_path()))
+                        .map(|receipt| self.batch_receipt_path(receipt))
                         .collect(),
                 };
                 self.projects
@@ -797,7 +965,12 @@ impl Presentation {
                         };
                         Effect::Changed
                     }
-                    Err(error) => self.batch_error(batch_error_key(error)),
+                    Err(error) => {
+                        if from_clipboard && invalidates_clipboard(error) {
+                            self.clear_batch_clipboard();
+                        }
+                        self.batch_error(batch_error_key(error))
+                    }
                 }
             }
             (
@@ -805,6 +978,7 @@ impl Presentation {
                     owner,
                     operation,
                     clipboard,
+                    items,
                     paths,
                 },
                 BatchCompletion::Committed(actual, outcome, trees, scan_failed),
@@ -812,10 +986,8 @@ impl Presentation {
                 owner,
                 operation,
                 clipboard,
-                paths,
-                outcome,
-                trees,
-                scan_failed,
+                (items, paths),
+                (outcome, trees, scan_failed),
             ),
             (
                 BatchState::Undoing { owner, paths },
@@ -836,11 +1008,11 @@ impl Presentation {
         owner: BatchOwner,
         operation: TreeOperation,
         clipboard: bool,
-        paths: Vec<String>,
-        outcome: BatchOutcome,
-        trees: Trees,
-        scan_failed: bool,
+        plan: (Vec<crate::domain::projects::BatchItem>, Vec<String>),
+        report: (BatchOutcome, Trees, bool),
     ) -> Effect {
+        let (outcome, trees, scan_failed) = report;
+        let (items, paths) = plan;
         let mut moves = Vec::new();
         let mut invalidated = Vec::new();
         let mut destinations = Vec::new();
@@ -911,33 +1083,42 @@ impl Presentation {
         if receipt_missing {
             self.notify_error(NotificationSource::Files, Key::ProjectBatchUndoIncomplete);
         }
+        let completed_count = completed.len();
+        let binding_changed = outcome.failure.as_ref().is_some_and(|failure| {
+            matches!(
+                failure.error,
+                BatchError::Refused(
+                    ProjectError::RootBindingChanged
+                        | ProjectError::RootNotFound
+                        | ProjectError::ProjectNotFound
+                        | ProjectError::RootUnavailable(_)
+                )
+            )
+        });
         if clipboard && operation == TreeOperation::Move {
+            if let Some(failure) = &outcome.failure
+                && matches!(failure.error, BatchError::Refused(error) if invalidates_clipboard(error))
+            {
+                completed.push(failure.item.source.id.clone());
+            }
             let remaining = self
                 .projects
                 .batch_clipboard
                 .take()
                 .and_then(|current| current.prepared.remaining(&completed));
-            if !uncertain && let Some(remaining) = remaining {
+            if !uncertain
+                && !binding_changed
+                && let Some(remaining) = remaining
+            {
                 self.projects.batch_clipboard =
                     Some(BatchClipboard::new(owner.epoch, Arc::new(remaining)));
             }
-        } else if uncertain
-            || self
-                .projects
-                .batch_clipboard
-                .as_ref()
-                .is_some_and(|clipboard| {
-                    clipboard.marks.iter().any(|marked| {
-                        invalidated.iter().any(|prefix| {
-                            marked.root_id() == prefix.root_id()
-                                && marked.relative_path().starts_with(prefix.relative_path())
-                        })
-                    })
-                })
-        {
+        } else if uncertain {
             self.clear_batch_clipboard();
         }
+        self.invalidate_batch_clipboard(&invalidated);
         if let Some(failure) = outcome.failure {
+            let failed = items.iter().position(|item| item == &failure.item);
             let (body, extra) = match failure.error {
                 BatchError::Refused(error) => (batch_error_key(error), Vec::new()),
                 BatchError::Uncertain { paths } => (
@@ -945,7 +1126,7 @@ impl Presentation {
                     paths.iter().map(|path| display_path(path)).collect(),
                 ),
             };
-            self.batch_result(body, &paths, completed.len(), extra);
+            self.batch_result(body, &paths, completed_count, failed, extra, None);
         } else {
             self.projects.notice = Some(Key::ProjectBatchDone);
         }
@@ -1031,7 +1212,20 @@ impl Presentation {
             &trees,
             scan_failed || uncertain,
         );
+        self.invalidate_batch_clipboard(&invalidated);
         if let Some(failure) = outcome.failure {
+            let failed = paths.len().checked_sub(failure.index + 1);
+            let forget = if uncertain {
+                None
+            } else {
+                self.group_undo_top()
+            };
+            if matches!(
+                failure.error,
+                UndoFailure::Refused(ProjectError::UndoChanged | ProjectError::RootBindingChanged)
+            ) {
+                self.clear_batch_clipboard();
+            }
             let (body, extra) = match failure.error {
                 UndoFailure::Refused(error) => (batch_error_key(error), Vec::new()),
                 UndoFailure::Uncertain { additional } => (
@@ -1040,7 +1234,7 @@ impl Presentation {
                 ),
             };
             let reverse: Vec<_> = paths.into_iter().rev().collect();
-            self.batch_result(body, &reverse, count, extra);
+            self.batch_result(body, &reverse, count, failed, extra, forget);
         } else {
             self.projects.notice = Some(Key::ProjectBatchDone);
         }
@@ -1058,7 +1252,16 @@ impl Presentation {
     ) {
         if incomplete {
             for root in self.workspace.loaded_root_ids() {
-                self.workspace.refresh_import_root(root);
+                if trees.iter().any(|(id, tree)| *id == root && tree.is_ok()) {
+                    self.workspace.refresh_import_root(root);
+                } else {
+                    // После неоднозначной записи без проверенного снимка
+                    // не используем старое дерево для следующей операции.
+                    self.workspace.apply_root_failure(
+                        root,
+                        ProjectError::RootUnavailable(std::io::ErrorKind::Other),
+                    );
+                }
             }
         }
         if !moves.is_empty() || !invalidated.is_empty() || !trees.is_empty() {
@@ -1078,13 +1281,30 @@ impl Presentation {
         }
     }
 
-    fn batch_result(&mut self, body: Key, paths: &[String], count: usize, mut extra: Vec<String>) {
+    fn batch_result(
+        &mut self,
+        body: Key,
+        paths: &[String],
+        count: usize,
+        failed: Option<usize>,
+        mut extra: Vec<String>,
+        forget: Option<BatchReceipts>,
+    ) {
+        let uncertain = body == Key::ProjectBatchUncertain;
         let mut lines: Vec<_> = paths
             .iter()
             .enumerate()
             .map(|(index, path)| {
                 let key = if index < count {
                     Key::ProjectBatchCompletedEntry
+                } else if failed == Some(index) {
+                    if uncertain {
+                        Key::ProjectBatchUnknownEntry
+                    } else {
+                        Key::ProjectBatchFailedEntry
+                    }
+                } else if uncertain && failed.is_none() {
+                    Key::ProjectBatchUnknownEntry
                 } else {
                     Key::ProjectBatchRemainingEntry
                 };
@@ -1097,7 +1317,27 @@ impl Presentation {
             title: Key::ProjectBatchPartial,
             body,
             paths: lines,
+            forget,
         };
+    }
+
+    pub(in crate::presentation) fn forget_batch_undo(&mut self) -> Effect {
+        let state = std::mem::take(&mut self.projects.batch);
+        match state {
+            BatchState::Result {
+                forget: Some(expected),
+                ..
+            } => {
+                if self.forget_group_undo(&expected) {
+                    self.projects.notice = Some(Key::ProjectUndoForgotten);
+                }
+                Effect::Changed
+            }
+            other => {
+                self.projects.batch = other;
+                Effect::None
+            }
+        }
     }
 
     pub(super) fn batch_worker_failed(&mut self) -> bool {
@@ -1111,9 +1351,20 @@ impl Presentation {
                 self.undo_barrier();
                 self.clear_batch_clipboard();
                 for root in self.workspace.loaded_root_ids() {
-                    self.workspace.refresh_import_root(root);
+                    self.workspace.apply_root_failure(
+                        root,
+                        ProjectError::RootUnavailable(std::io::ErrorKind::Other),
+                    );
                 }
-                self.batch_result(Key::ProjectBatchUncertain, &paths, 0, Vec::new());
+                self.session_changed();
+                self.batch_result(
+                    Key::ProjectBatchUncertain,
+                    &paths,
+                    0,
+                    None,
+                    Vec::new(),
+                    None,
+                );
                 true
             }
             other => {
@@ -1129,4 +1380,17 @@ fn batch_error_key(error: ProjectError) -> Key {
         ProjectError::BatchLimit | ProjectError::DeleteAliasLimit => Key::ProjectBatchLimit,
         _ => error_key(error),
     }
+}
+
+fn invalidates_clipboard(error: ProjectError) -> bool {
+    matches!(
+        error,
+        ProjectError::MoveChanged
+            | ProjectError::CopyChanged
+            | ProjectError::DeleteChanged
+            | ProjectError::RootBindingChanged
+            | ProjectError::RootNotFound
+            | ProjectError::ProjectNotFound
+            | ProjectError::RootUnavailable(_)
+    )
 }
