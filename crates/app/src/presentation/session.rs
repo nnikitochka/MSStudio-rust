@@ -4,14 +4,13 @@
 use crate::domain::{
     projects::ProjectId,
     session::{
-        MAX_PROJECTS, PanelState, ProjectSessionState, SessionPanel, SessionState, TreeSelection,
-        WindowState,
+        MAX_PROJECTS, PanelState, ProjectSessionState, SessionPanel, SessionState, WindowState,
     },
 };
 
 use crate::{
     localization::Key,
-    workspace::{ROOT_SCROLL_METADATA_COST, session_path_cost},
+    workspace::{ROOT_SCROLL_METADATA_COST, session_path_cost, tree_selection_cost},
 };
 
 const HISTORY_BUDGET: usize = 1024 * 1024;
@@ -49,15 +48,17 @@ impl Action {
                 | Self::NavigateDiagnostic(_, _)
                 | Self::NavigateDiagnosticAt(_, _, _, _)
                 | Self::SetTreeScroll(_, _, _)
+                | Self::SetPluginsScroll(_, _, _)
+                | Self::ClearTreeSelection(..)
                 | Self::SelectRoot(_)
                 | Self::SetEditorScroll(_, _, _)
                 | Self::Escape
-                | Self::SelectTreeRoot
                 | Self::SelectTreeNode(_)
                 | Self::ActivateTreeNode(_)
                 | Self::ActivateSelectedTreeNode
                 | Self::MoveTreeSelection(_)
                 | Self::ToggleFolder(_)
+                | Self::ExpandTreeDropFolder(_)
                 | Self::SelectPluginNode(_)
                 | Self::ActivatePluginNode(_)
                 | Self::TogglePluginFolder(_)
@@ -293,6 +294,18 @@ impl Presentation {
 
 fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
     1024 + state.tree_scroll_by_root.len() * ROOT_SCROLL_METADATA_COST
+        + state
+            .tree_selection_by_root
+            .values()
+            .map(|saved| ROOT_SCROLL_METADATA_COST + tree_selection_cost(saved))
+            .sum::<usize>()
+        + state
+            .plugins_by_root
+            .values()
+            .map(|saved| {
+                ROOT_SCROLL_METADATA_COST + saved.selected.as_ref().map_or(0, tree_selection_cost)
+            })
+            .sum::<usize>()
         + state.expanded.iter().map(session_path_cost).sum::<usize>()
         + state
             .tabs
@@ -300,15 +313,7 @@ fn project_snapshot_cost(state: &ProjectSessionState) -> usize {
             .map(|tab| 128 + session_path_cost(&tab.file))
             .sum::<usize>()
         + state.active.as_ref().map_or(0, session_path_cost)
-        + state
-            .selected
-            .as_ref()
-            .map_or(0, |selected| match selected {
-                TreeSelection::ProjectRoot => 0,
-                TreeSelection::Directory(path) | TreeSelection::File(path) => {
-                    session_path_cost(path)
-                }
-            })
+        + state.selected.as_ref().map_or(0, tree_selection_cost)
 }
 
 fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {

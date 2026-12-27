@@ -4,7 +4,7 @@ use crate::domain::projects::{
     EntryKind, NameChange, NameFailure, NameInput, NameIntent, NameRequest, NamedEntry,
     PreparedName, valid_entry_name,
 };
-use crate::workspace::TreeId;
+use crate::workspace::{TreeId, TreePanel};
 use std::ffi::OsStr;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,6 +12,7 @@ pub struct NameTask {
     pub(crate) loaded_roots: Vec<ServerRootId>,
     pub epoch: u64,
     pub request: NameRequest,
+    pub(crate) panel: TreePanel,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,6 +160,7 @@ impl Presentation {
             loaded_roots: self.workspace.loaded_root_ids(),
             epoch: self.workspace.epoch(),
             request,
+            panel: self.tree_operation_panel(),
         };
         self.close_search();
         self.switcher = None;
@@ -386,14 +388,17 @@ impl Presentation {
                 let undoable = entry.receipt.is_some();
                 self.record_undo(entry.receipt);
                 let ok = match &entry.change {
-                    NameChange::RenamedFile(aliases) => {
-                        self.workspace
-                            .apply_moved_file(&entry.destination, aliases, &update.trees)
-                    }
+                    NameChange::RenamedFile(aliases) => self.workspace.apply_moved_file(
+                        &entry.destination,
+                        aliases,
+                        &update.trees,
+                        run.task.panel,
+                    ),
                     NameChange::Prefixes(aliases) => self.workspace.apply_named_prefixes(
                         &entry.destination,
                         aliases,
                         &update.trees,
+                        run.task.panel,
                     ),
                 };
                 self.close_search();

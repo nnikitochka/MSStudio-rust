@@ -60,7 +60,7 @@ struct State {
     api: Api,
     callback_data: *mut c_void,
     surface: Proxy,
-    area: Option<Rect>,
+    areas: Vec<Rect>,
     registry: Option<Proxy>,
     manager: Option<(u32, Proxy)>,
     seats: HashMap<u32, Proxy>,
@@ -123,7 +123,7 @@ impl WaylandDrop {
             api,
             callback_data: std::ptr::null_mut(),
             surface,
-            area: None,
+            areas: Vec::new(),
             registry: Some(registry),
             manager: None,
             seats: HashMap::new(),
@@ -166,14 +166,14 @@ impl WaylandDrop {
         std::mem::take(&mut state.events)
     }
 
-    pub(crate) fn set_area(&mut self, area: Option<Rect>) {
+    pub(crate) fn set_areas(&mut self, areas: Vec<Rect>) {
         // SAFETY: как в take_events; меняем только собственное состояние
         // и отправляем accept без повторного входа в event loop.
         let state = unsafe { &mut *self.0.as_ptr() };
-        if state.area != area {
-            state.area = area;
+        if state.areas != areas {
+            state.areas = areas;
             for hover in state.current.values_mut() {
-                update_acceptance(&state.api, area, hover);
+                update_acceptance(&state.api, &state.areas, hover);
             }
         }
     }
@@ -496,8 +496,8 @@ unsafe extern "C" fn offer_event(
     0
 }
 
-fn update_acceptance(api: &Api, area: Option<Rect>, hover: &mut Hover) {
-    let accepted = area.is_some_and(|rect| rect.contains(hover.position));
+fn update_acceptance(api: &Api, areas: &[Rect], hover: &mut Hover) {
+    let accepted = areas.iter().any(|rect| rect.contains(hover.position));
     if hover.accepted != accepted {
         hover.accepted = accepted;
         let mime = if accepted {
@@ -591,7 +591,7 @@ unsafe extern "C" fn device_event(
             };
             // При Enter сообщаем MIME или явный отказ, затем меняем
             // его в Motion, если пересекли границу дерева.
-            hover.accepted = state.area.is_some_and(|rect| rect.contains(hover.position));
+            hover.accepted = state.areas.iter().any(|rect| rect.contains(hover.position));
             let mime = if hover.accepted {
                 URI_LIST.as_ptr()
             } else {
@@ -608,7 +608,7 @@ unsafe extern "C" fn device_event(
         wl_data_device::EVT_MOTION_OPCODE => {
             if let Some(hover) = state.current.get_mut(&device) {
                 hover.position = unsafe { point((*args.add(1)).f, (*args.add(2)).f) };
-                update_acceptance(&state.api, state.area, hover);
+                update_acceptance(&state.api, &state.areas, hover);
                 state.repaint.request_repaint();
             }
         }

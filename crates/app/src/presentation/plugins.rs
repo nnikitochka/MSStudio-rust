@@ -6,7 +6,7 @@ use super::{
 use crate::domain::projects::{PluginJar, ServerRootId};
 use crate::{
     localization::Key,
-    workspace::{FolderId, Node, TreeId, TreeMovement},
+    workspace::{FolderId, Node, TreeId, TreeMovement, TreeScrollRestore},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -35,6 +35,11 @@ pub enum PluginRow {
 pub struct PluginsModel {
     pub root: Option<ServerRootId>,
     pub epoch: u64,
+    pub root_revision: u64,
+    pub folder: Option<FolderId>,
+    pub ready: bool,
+    pub scroll: Option<[u32; 2]>,
+    pub restore_scroll: Option<TreeScrollRestore>,
     pub active: bool,
     pub rows: Vec<PluginRow>,
     pub hide: Control,
@@ -120,6 +125,13 @@ impl Presentation {
         let mut model = PluginsModel {
             root,
             epoch,
+            root_revision: root
+                .and_then(|id| self.workspace.root_binding(id))
+                .map_or(0, |binding| binding.revision()),
+            folder: None,
+            ready: false,
+            scroll: self.workspace.plugins_scroll(),
+            restore_scroll: self.workspace.restore_plugins_scroll(),
             active: self.focus == FocusTarget::Panel(PanelId::Plugins),
             rows: Vec::new(),
             hide: Control::new(
@@ -150,6 +162,8 @@ impl Presentation {
             model.notice = Some(Key::PluginsInspecting);
             return model;
         };
+        model.ready = true;
+        model.folder = self.plugin_root_folder();
         model.notice = match self.build_notice(root) {
             Some(Key::BuildWatchUnavailable) => Some(Key::PluginsWatchUnavailable),
             Some(_) => Some(Key::PluginsIncomplete),
@@ -162,10 +176,11 @@ impl Presentation {
         let mut identified = Vec::new();
         let mut unknown = Vec::new();
         // Только настоящий каталог plugins в корне выбранной сборки.
-        if let Some(Node::Folder { children, .. }) =
-            self.workspace.nodes().iter().find(
-                |node| matches!(node, Node::Folder { name, .. } if name.as_ref() == "plugins"),
-            )
+        if let Some(Node::Folder { children, .. }) = self
+            .workspace
+            .nodes()
+            .iter()
+            .find(|node| matches!(node, Node::Folder { id, .. } if Some(*id) == model.folder))
         {
             for node in children {
                 let Node::Folder { id, .. } = node else {
@@ -265,7 +280,7 @@ impl Presentation {
                 depth,
                 parent,
                 item,
-                selected: self.plugin_selection == Some(target),
+                selected: self.workspace.is_plugin_selected(root, id),
                 select_action: Action::SelectPluginNode(target),
                 activate_action: Action::ActivatePluginNode(target),
                 disclosure_action: disclosure.then_some(Action::TogglePluginFolder(target)),
@@ -281,6 +296,29 @@ impl Presentation {
         }
     }
 
+    pub(super) fn plugin_root_folder(&self) -> Option<FolderId> {
+        let root = self.workspace.active_root()?;
+        if self
+            .workspace
+            .root_health(root)
+            .is_none_or(|health| !health.indexed())
+        {
+            return None;
+        }
+        self.workspace.nodes().iter().find_map(|node| match node {
+            Node::Folder { id, name, .. }
+                if name.as_ref() == "plugins"
+                    && self
+                        .workspace
+                        .folder_path(root, *id)
+                        .is_some_and(|path| path == std::path::Path::new("plugins")) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+    }
+
     fn plugin_target_visible(&self, target: PluginTarget) -> bool {
         self.panel_visible(PanelId::Plugins)
             && self.workspace.active_root() == Some(target.root)
@@ -293,10 +331,27 @@ impl Presentation {
     }
 
     /// Клавиатурные файловые команды адресуются только видимой строке своей панели.
+    pub(super) fn selected_plugin_target(&self) -> Option<PluginTarget> {
+        if !self.panel_visible(PanelId::Plugins) {
+            return None;
+        }
+        let root = self.workspace.active_root()?;
+        self.workspace.plugin_selection(root)?;
+        self.plugins_model()
+            .rows
+            .into_iter()
+            .find_map(|entry| match entry {
+                PluginRow::Tree { row, .. } if row.selected => Some(PluginTarget {
+                    root,
+                    epoch: self.workspace.epoch(),
+                    node: row.id,
+                }),
+                _ => None,
+            })
+    }
+
     pub(super) fn selected_plugin_node(&self) -> Option<TreeId> {
-        self.plugin_selection
-            .filter(|&target| self.plugin_target_visible(target))
-            .map(|target| target.node)
+        self.selected_plugin_target().map(|target| target.node)
     }
 
     pub(super) fn focused_tree_node(&self) -> Option<TreeId> {
@@ -311,8 +366,7 @@ impl Presentation {
         if !self.plugin_target_visible(target) {
             return false;
         }
-        let changed = self.plugin_selection != Some(target);
-        self.plugin_selection = Some(target);
+        let changed = self.workspace.select_plugin_row(target.root, target.node);
         self.focus_panel(PanelId::Plugins) || changed
     }
 

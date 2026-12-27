@@ -1,4 +1,5 @@
 //! Только геометрия и жизненный цикл жеста. Никаких путей/FS в UI.
+use super::interaction::TreeDropAreas;
 use crate::{
     presentation::{Action, Presentation, ProjectRow, TreeItem, TreeMoveIntent, TreeMoveSeed},
     workspace::{FileId, FolderId, TreeId},
@@ -86,36 +87,25 @@ pub(in crate::ui) fn scroll_delta(ctx: &Context, body: Rect) -> f32 {
 
 fn folder_at(
     rows: &[HitRow<'_>],
-    body: Rect,
+    areas: &TreeDropAreas,
     position: Pos2,
-) -> Option<(Option<FolderId>, Option<Rect>, Option<FolderId>)> {
-    if !body.contains(position) {
-        return None;
-    }
-    let hit = rows
+) -> Option<(Option<FolderId>, Rect, Option<FolderId>)> {
+    let (bounds, folder) = areas.at(position)?;
+    let target = folder
+        .and_then(|id| rows.iter().find(|row| row.row.id == TreeId::Folder(id)))
+        .map_or(bounds, |hit| hit.rect.intersect(areas.viewport));
+    let expand = rows
         .iter()
-        .find(|row| row.rect.intersect(body).contains(position));
-    let folder = hit.and_then(|hit| match hit.row.id {
-        TreeId::Folder(id) => Some(id),
-        TreeId::File(_) => hit.row.parent,
-    });
-    let target = match folder {
-        Some(id) => rows
-            .iter()
-            .find(|row| row.row.id == TreeId::Folder(id))
-            .map(|hit| hit.rect.intersect(body))
-            .or_else(|| hit.map(|hit| hit.rect.intersect(body))),
-        None => Some(body),
-    };
-    let expand = hit.and_then(|hit| match (hit.row.id, hit.row.item) {
-        (
-            TreeId::Folder(id),
-            TreeItem::Folder {
-                expanded: false, ..
-            },
-        ) if hit.row.disclosure_action.is_some() => Some(id),
-        _ => None,
-    });
+        .find(|row| row.rect.intersect(areas.viewport).contains(position))
+        .and_then(|hit| match (hit.row.id, hit.row.item) {
+            (
+                TreeId::Folder(id),
+                TreeItem::Folder {
+                    expanded: false, ..
+                },
+            ) => hit.row.disclosure_action.map(|_| id),
+            _ => None,
+        });
     Some((folder, target, expand))
 }
 
@@ -132,7 +122,7 @@ fn source_at(rows: &[HitRow<'_>], body: Rect, position: Pos2) -> Option<(FileId,
 pub(in crate::ui) fn frame(
     ctx: &Context,
     presentation: &Presentation,
-    body: Rect,
+    areas: &TreeDropAreas,
     rows: &[HitRow<'_>],
     layer: egui::LayerId,
     allowed: bool,
@@ -143,10 +133,10 @@ pub(in crate::ui) fn frame(
     if !allowed
         || egui::Popup::is_any_open(ctx)
         || !ctx.input(|i| i.focused)
-        || state
-            .held
-            .as_ref()
-            .is_some_and(|held| presentation.tree_move_seed(held.seed.file) != Some(held.seed))
+        || state.held.as_ref().is_some_and(|held| {
+            held.seed.panel != areas.panel
+                || presentation.tree_move_seed_in(areas.panel, held.seed.file) != Some(held.seed)
+        })
     {
         cancel(ctx);
         return None;
@@ -185,8 +175,8 @@ pub(in crate::ui) fn frame(
                     state.consumed_frame = Some(frame);
                 } else if modifiers.is_none()
                     && unobscured(pos)
-                    && let Some((file, label)) = source_at(rows, body, pos)
-                    && let Some(seed) = presentation.tree_move_seed(file)
+                    && let Some((file, label)) = source_at(rows, areas.viewport, pos)
+                    && let Some(seed) = presentation.tree_move_seed_in(areas.panel, file)
                 {
                     state.held = Some(Held {
                         seed,
@@ -213,7 +203,7 @@ pub(in crate::ui) fn frame(
                 {
                     state.consumed_frame = Some(frame);
                     if unobscured(pos)
-                        && let Some((folder, _, _)) = folder_at(rows, body, pos)
+                        && let Some((folder, _, _)) = folder_at(rows, areas, pos)
                     {
                         let intent = TreeMoveIntent {
                             seed: held.seed,
@@ -245,7 +235,7 @@ pub(in crate::ui) fn frame(
     let visual = if let Some(held) = state.held.as_mut().filter(|held| held.dragging)
         && let Some(position) = pos
     {
-        let target = folder_at(rows, body, position)
+        let target = folder_at(rows, areas, position)
             .filter(|_| unobscured(position))
             .filter(|(folder, _, _)| {
                 presentation.tree_move_target_valid(TreeMoveIntent {
@@ -260,7 +250,10 @@ pub(in crate::ui) fn frame(
                 .map_or(now, |(_, since)| since);
             held.hover = Some((folder, since));
             if now - since >= EXPAND_DELAY {
-                actions.push(Action::ToggleFolder(folder));
+                actions.push(Action::ExpandTreeDropFolder(TreeMoveIntent {
+                    seed: held.seed,
+                    folder: Some(folder),
+                }));
                 held.hover = Some((folder, now + 60.));
                 ctx.request_repaint();
             } else if since <= now {
@@ -272,7 +265,7 @@ pub(in crate::ui) fn frame(
         Some(Visual {
             label: held.label.clone(),
             position,
-            destination: target.and_then(|(_, rect, _)| rect),
+            destination: target.map(|(_, rect, _)| rect),
         })
     } else {
         None
@@ -288,8 +281,22 @@ mod tests {
     use crate::ui::test_support::HeadlessContextExt;
     use crate::{
         presentation::{FileKind, FolderKind},
-        workspace::FolderId,
+        workspace::{FolderId, TreePanel},
     };
+
+    fn test_areas(body: Rect, blank: Rect, rows: &[HitRow<'_>]) -> TreeDropAreas {
+        let mut areas = TreeDropAreas::new(TreePanel::Files, body, Some((blank, None)));
+        for row in rows {
+            areas.row(
+                row.rect,
+                match row.row.id {
+                    TreeId::Folder(id) => Some(id),
+                    TreeId::File(_) => row.row.parent,
+                },
+            );
+        }
+        areas
+    }
 
     #[test]
     fn exact_clipped_hit_targets_file_parent_folder_and_root_never_outside() {
@@ -331,17 +338,22 @@ mod tests {
                 rect: Rect::from_min_max(egui::pos2(0., 30.), egui::pos2(100., 50.)),
             },
         ];
-        assert!(folder_at(&rows, root, egui::pos2(5., 5.)).is_none());
+        let areas = test_areas(root, root.with_min_y(65.), &rows);
+        assert!(folder_at(&rows, &areas, egui::pos2(5., 5.)).is_none());
+        assert!(folder_at(&rows, &areas, egui::pos2(5., 55.)).is_none());
         assert_eq!(
-            folder_at(&rows, root, egui::pos2(5., 20.)).unwrap().0,
+            folder_at(&rows, &areas, egui::pos2(5., 20.)).unwrap().0,
             Some(folder)
         );
         assert_eq!(
-            folder_at(&rows, root, egui::pos2(5., 40.)).unwrap().0,
+            folder_at(&rows, &areas, egui::pos2(5., 40.)).unwrap().0,
             Some(folder)
         );
-        assert_eq!(folder_at(&rows, root, egui::pos2(5., 70.)).unwrap().0, None);
-        assert!(folder_at(&rows, root, egui::pos2(105., 40.)).is_none());
+        assert_eq!(
+            folder_at(&rows, &areas, egui::pos2(5., 70.)).unwrap().0,
+            None
+        );
+        assert!(folder_at(&rows, &areas, egui::pos2(105., 40.)).is_none());
     }
     #[cfg(any(target_os = "linux", windows))]
     #[test]
@@ -447,6 +459,7 @@ mod tests {
             let mut step = |events: Vec<Event>, owned: bool, source_visible: bool| {
                 time += 0.18;
                 let rows = hit_rows(owned, source_visible);
+                let areas = test_areas(body, body.with_min_y(75.), &rows);
                 let mut actions = Vec::new();
                 let out = ctx.run_headless_ui(
                     egui::RawInput {
@@ -460,7 +473,7 @@ mod tests {
                         let _ = frame(
                             ui.ctx(),
                             &state,
-                            body,
+                            &areas,
                             &rows,
                             ui.layer_id(),
                             true,
@@ -471,7 +484,7 @@ mod tests {
                                 panel.epoch,
                                 seed.root,
                                 seed.revision,
-                                body,
+                                test_areas(body, body, &rows),
                             )
                             .show(ui.ctx());
                             assert!(

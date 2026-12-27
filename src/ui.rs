@@ -1169,10 +1169,21 @@ impl Studio {
             actions.retain(|action| {
                 matches!(
                     action,
-                    Action::PrepareMove(_) | Action::ToggleFolder(_) | Action::SetTreeScroll(..)
+                    Action::PrepareMove(_)
+                        | Action::ExpandTreeDropFolder(_)
+                        | Action::SetTreeScroll(..)
+                        | Action::SetPluginsScroll(..)
                 )
             });
         }
+        let passive_action = |action: &Action| {
+            matches!(
+                action,
+                Action::SetEditorScroll(..)
+                    | Action::SetTreeScroll(..)
+                    | Action::SetPluginsScroll(..)
+            )
+        };
         let terminal_ambiguity = ui.ctx().input(|i| {
             i.raw.events.iter().any(|e| {
                 matches!(
@@ -1183,7 +1194,7 @@ impl Studio {
             })
         }) || actions.iter().any(|a| {
             !matches!(a, Action::FocusPanel(panel) if Some(*panel) == self.presentation.console_panel())
-                && !matches!(a, Action::SetEditorScroll(..) | Action::SetTreeScroll(..))
+                && !passive_action(a)
         });
         self.terminal.keyboard(
             ui.ctx(),
@@ -1195,8 +1206,7 @@ impl Studio {
         // tied to an explicit, stable tab id.
         let console = self.presentation.console_panel();
         let terminal_action_safe = actions.iter().all(|a| {
-            matches!(a, Action::FocusPanel(panel) if Some(*panel) == console)
-                || matches!(a, Action::SetEditorScroll(..) | Action::SetTreeScroll(..))
+            matches!(a, Action::FocusPanel(panel) if Some(*panel) == console) || passive_action(a)
         });
         if let Some(request) = self.terminal.take_request()
             && terminal_action_safe
@@ -1339,11 +1349,10 @@ impl Studio {
         }
         if let (Some(rect), Some(panel)) = (layout.project, &model.project) {
             self.project_panel(ui, rect, panel, actions);
+        } else if let (Some(rect), Some(panel)) = (layout.project, &model.plugins) {
+            self.plugins_panel(ui, rect, panel, actions);
         } else {
             project::drag::cancel(ui.ctx());
-            if let (Some(rect), Some(panel)) = (layout.project, &model.plugins) {
-                self.plugins_panel(ui, rect, panel, actions);
-            }
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, log_queries);
@@ -1560,12 +1569,12 @@ impl eframe::App for Studio {
             self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {
-                let area = self
-                    .pending_edit_exit
-                    .is_none()
-                    .then(|| file_drop::DropView::surface_area(ui.ctx()))
-                    .flatten();
-                drop.set_area(area);
+                let areas = if self.pending_edit_exit.is_none() {
+                    file_drop::DropView::surface_areas(ui.ctx())
+                } else {
+                    Vec::new()
+                };
+                drop.set_areas(areas);
             }
             // eframe принимает нативный запрос закрытия после UI. В том же
             // наборе событий мог прийти последний ввод в редактор.
