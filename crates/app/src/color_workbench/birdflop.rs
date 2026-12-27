@@ -1,6 +1,7 @@
 //! Чтение совместимых параметров ссылок Birdflop, без хранения пресетов.
 use super::*;
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 const REFERENCE_SPACES: [&str; 6] = ["rgb", "hsl", "oklab", "oklch", "cielab", "luvLch"];
 
 fn num(v: &Value) -> Option<usize> {
