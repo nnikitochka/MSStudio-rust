@@ -1606,6 +1606,59 @@ mod tests {
     };
     use std::fs;
 
+    #[test]
+    fn preflight_worker_rejects_replaced_catalog_settings_and_preserves_request_id() {
+        use crate::domain::projects::{ServerCore, ServerRunSettings};
+        use std::time::Duration;
+
+        let area = Sandbox::new();
+        let root = area.0.join("server");
+        fs::create_dir(&root).unwrap();
+        let repo = ProjectRepository::new(area.0.join("metadata"));
+        let project = repo.create("test").unwrap();
+        let project = repo.add_root(&project.id(), "server", &root).unwrap();
+        let binding = project.roots()[0].binding();
+        let core: ServerCore = serde_json::from_value(serde_json::json!({
+            "kind":"forge","evidence":"launcher","jar":"fixture.jar"
+        }))
+        .unwrap();
+        let launch = |settings| {
+            ServerLaunch::new(
+                project.id(),
+                binding.clone(),
+                &core,
+                "fixture".into(),
+                settings,
+            )
+            .unwrap()
+        };
+        let older = launch(None);
+        let settings = ServerRunSettings::default();
+        repo.save_run_settings(project.id(), &binding, None, settings.clone())
+            .unwrap();
+        let (wake, completions) = mpsc::channel();
+        let host = IoHost {
+            wake: Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            ..IoHost::headless()
+        };
+        let mut io = ProjectIo::new(Ok(repo));
+        assert!(io.submit_server_preflight(&host, 19, older.clone()));
+        assert!(!io.submit_server_preflight(&host, 20, older));
+        completions.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            io.take_server_preflight(),
+            Some((19, Err(ProjectError::RunSettingsChanged)))
+        );
+        assert!(io.submit_server_preflight(&host, 21, launch(Some(settings))));
+        completions.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            io.take_server_preflight(),
+            Some((21, Ok(ServerPreflight::default())))
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn lazy_open_preserves_session_and_recovery_then_indexes_on_explicit_search() {
