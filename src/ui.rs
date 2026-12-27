@@ -62,6 +62,14 @@ mod window;
 use layout::WorkbenchLayout;
 use widgets::{color, configure_theme, island};
 
+/// Непосредственный ввод панелей, который не вмещается в Copy Action.
+#[derive(Default)]
+struct WorkbenchInputs {
+    log_queries: Vec<crate::presentation::LogQueryEdit>,
+    configuration_secrets: Vec<crate::presentation::ConfigurationSecretInput>,
+    color_actions: Vec<msstudio_app::color_workbench::Action>,
+}
+
 pub(crate) struct Studio {
     localization: Localization,
     presentation: Presentation,
@@ -1218,18 +1226,8 @@ impl Studio {
             model.colors.as_ref().map(|panel| &panel.content),
             self.color_preview.loaded_bundle(),
         );
-        let mut log_queries = Vec::new();
-        let mut configuration_secrets = Vec::new();
-        let mut color_actions = Vec::new();
-        let update = self.draw_workbench(
-            ui,
-            &layout,
-            &model,
-            &mut actions,
-            &mut log_queries,
-            &mut configuration_secrets,
-            &mut color_actions,
-        );
+        let mut inputs = WorkbenchInputs::default();
+        let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut inputs);
         let has_other_tabs = model.editor.tabs.len() > 1;
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
@@ -1354,7 +1352,7 @@ impl Studio {
             }
         }
         if !project::drag::captured(ui.ctx()) {
-            for edit in log_queries {
+            for edit in inputs.log_queries {
                 if self.presentation.edit_log_query(edit) {
                     ui.ctx().request_repaint();
                 }
@@ -1368,14 +1366,14 @@ impl Studio {
             && !self.server_preflight.has_conflict()
             && !self.color_preview.progress.opened()
         {
-            for edit in configuration_secrets {
+            for edit in inputs.configuration_secrets {
                 let effect = self.presentation.dispatch_configuration_secret(edit);
                 self.apply_effect(ui.ctx(), effect);
             }
         } else {
             self.presentation.dismiss_configuration_context();
         }
-        for action in color_actions {
+        for action in inputs.color_actions {
             let effect = self.presentation.dispatch_colors(action);
             self.apply_effect(ui.ctx(), effect);
         }
@@ -1448,9 +1446,7 @@ impl Studio {
                 layout,
                 model,
                 &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
+                &mut WorkbenchInputs::default(),
             );
         });
     }
@@ -1461,9 +1457,7 @@ impl Studio {
         layout: &WorkbenchLayout,
         model: &WorkbenchModel,
         actions: &mut Vec<Action>,
-        log_queries: &mut Vec<crate::presentation::LogQueryEdit>,
-        configuration_secrets: &mut Vec<crate::presentation::ConfigurationSecretInput>,
-        color_actions: &mut Vec<msstudio_app::color_workbench::Action>,
+        inputs: &mut WorkbenchInputs,
     ) -> Option<editor::DocumentUpdate> {
         #[cfg(test)]
         {
@@ -1505,10 +1499,10 @@ impl Studio {
             project::drag::cancel(ui.ctx());
         }
         if let (Some(rect), Some(panel)) = (layout.configuration, &model.configuration) {
-            self.configuration_panel(ui, rect, panel, actions, configuration_secrets);
+            self.configuration_panel(ui, rect, panel, actions, &mut inputs.configuration_secrets);
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
-            self.logs_panel(ui, rect, panel, actions, log_queries);
+            self.logs_panel(ui, rect, panel, actions, &mut inputs.log_queries);
         }
         if let (Some(rect), Some(panel)) = (layout.notifications, &model.notifications) {
             self.notifications_panel(ui, rect, panel, actions);
@@ -1523,7 +1517,7 @@ impl Studio {
             self.editor(ui, layout.editor, &model.editor, actions)
         };
         if let (Some(rect), Some(panel)) = (layout.colors, &model.colors) {
-            self.colors_panel(ui, rect, panel, actions, color_actions);
+            self.colors_panel(ui, rect, panel, actions, &mut inputs.color_actions);
         }
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);

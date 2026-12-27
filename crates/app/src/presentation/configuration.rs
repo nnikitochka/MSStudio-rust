@@ -902,17 +902,16 @@ impl Presentation {
                     return Effect::Changed;
                 }
                 if matches!(intent, ConfigurationIntent::Reveal) {
-                    if self.configuration_selected_group() == Some(ConfigurationGroup::Security) {
-                        if let Some(value) =
+                    if self.configuration_selected_group() == Some(ConfigurationGroup::Security)
+                        && let Some(value) =
                             projection.snapshot.secret(&document.preview.text, field)
-                        {
-                            self.configuration.secret = Some(SecretState {
-                                target,
-                                field,
-                                revealed: Some(value.into()),
-                                draft: None,
-                            });
-                        }
+                    {
+                        self.configuration.secret = Some(SecretState {
+                            target,
+                            field,
+                            revealed: Some(value.into()),
+                            draft: None,
+                        });
                     }
                     return Effect::Changed;
                 }
