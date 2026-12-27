@@ -26,9 +26,41 @@ pub struct ConfigurationTarget {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConfigurationChange {
     pub target: ConfigurationTarget,
-    pub field: u8,
-    pub value: ConfigurationValue,
+    edit: ConfigurationEdit,
 }
+
+/// Индекс поля и его типизированное значение — одна компактная операция.
+/// Не увеличиваем размер общего Action/строк деревьев из-за редкой формы.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ConfigurationEdit {
+    Bool { field: u8, value: bool },
+    Integer { field: u8, value: i32 },
+    Choice { field: u8, value: u8 },
+}
+
+impl ConfigurationChange {
+    pub fn new(target: ConfigurationTarget, field: u8, value: ConfigurationValue) -> Self {
+        let edit = match value {
+            ConfigurationValue::Bool(value) => ConfigurationEdit::Bool { field, value },
+            ConfigurationValue::Integer(value) => ConfigurationEdit::Integer { field, value },
+            ConfigurationValue::Choice(value) => ConfigurationEdit::Choice { field, value },
+        };
+        Self { target, edit }
+    }
+}
+
+impl ConfigurationEdit {
+    fn field_and_value(self) -> (u8, ConfigurationValue) {
+        match self {
+            Self::Bool { field, value } => (field, ConfigurationValue::Bool(value)),
+            Self::Integer { field, value } => (field, ConfigurationValue::Integer(value)),
+            Self::Choice { field, value } => (field, ConfigurationValue::Choice(value)),
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ConfigurationChange>() <= 48);
 
 pub struct ConfigurationFileRow {
     pub kind: ConfigurationFile,
@@ -254,18 +286,15 @@ impl Presentation {
         let Some(snapshot) = document.configuration() else {
             return Effect::None;
         };
-        let Some(field) = snapshot
-            .fields
-            .iter()
-            .find(|field| field.index == change.field)
-        else {
+        let (index, value) = change.edit.field_and_value();
+        let Some(field) = snapshot.fields.iter().find(|field| field.index == index) else {
             return Effect::None;
         };
         let spec = &snapshot.file.fields()[usize::from(field.index)];
-        let Some(text) = spec.kind.encode(change.value) else {
+        let Some(text) = spec.kind.encode(value) else {
             return Effect::None;
         };
-        if change.value == field.value
+        if value == field.value
             || !self.configuration_field_supported(target.file, &document, snapshot, field)
             || document
                 .text

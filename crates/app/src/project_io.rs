@@ -3807,20 +3807,20 @@ mod tests {
         assert_eq!(model.files.len(), 1);
         let doc = model.document.unwrap();
         assert_eq!(doc.fields.len(), 2);
-        let first = Action::SetConfiguration(ConfigurationChange {
-            target: doc.target.unwrap(),
-            field: 0,
-            value: V::Integer(120),
-        });
+        let first = Action::SetConfiguration(ConfigurationChange::new(
+            doc.target.unwrap(),
+            0,
+            V::Integer(120),
+        ));
         assert_eq!(f.state.dispatch(first), Effect::Changed);
         assert_eq!(f.state.dispatch(first), Effect::None);
         let doc = f.state.model().configuration.unwrap().document.unwrap();
         assert_eq!(doc.fields[0].value, V::Integer(120));
-        let second = Action::SetConfiguration(ConfigurationChange {
-            target: doc.target.unwrap(),
-            field: 6,
-            value: V::Bool(false),
-        });
+        let second = Action::SetConfiguration(ConfigurationChange::new(
+            doc.target.unwrap(),
+            6,
+            V::Bool(false),
+        ));
         assert_eq!(f.state.dispatch(second), Effect::Changed);
         assert_eq!(
             f.state
@@ -3853,11 +3853,11 @@ mod tests {
         f.save(commit).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         let doc = f.state.model().configuration.unwrap().document.unwrap();
-        let third = Action::SetConfiguration(ConfigurationChange {
-            target: doc.target.unwrap(),
-            field: 0,
-            value: V::Integer(42),
-        });
+        let third = Action::SetConfiguration(ConfigurationChange::new(
+            doc.target.unwrap(),
+            0,
+            V::Integer(42),
+        ));
         assert_eq!(f.state.dispatch(third), Effect::Changed);
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();
@@ -3930,11 +3930,11 @@ mod tests {
             .unwrap();
         action(&mut state, &repo, Action::SelectRoot(second));
         assert_eq!(
-            state.dispatch(Action::SetConfiguration(ConfigurationChange {
-                target: old,
-                field: 0,
-                value: V::Integer(999)
-            })),
+            state.dispatch(Action::SetConfiguration(ConfigurationChange::new(
+                old,
+                0,
+                V::Integer(999)
+            ))),
             Effect::None
         );
         let pane = state.model().configuration.unwrap();

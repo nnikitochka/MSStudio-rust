@@ -187,11 +187,11 @@ impl Studio {
                     actions.push(Action::FocusPanel(PanelId::Configuration));
                 }
                 if let (Some(target), Some(value)) = (document.target, next) {
-                    actions.push(Action::SetConfiguration(ConfigurationChange {
+                    actions.push(Action::SetConfiguration(ConfigurationChange::new(
                         target,
-                        field: field.index,
+                        field.index,
                         value,
-                    }));
+                    )));
                 }
             });
         }
