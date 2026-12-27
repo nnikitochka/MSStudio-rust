@@ -34,15 +34,7 @@ struct Collector<'a> {
 
 impl Collector<'_> {
     fn range(&self, line: usize) -> Range<usize> {
-        let start = self.starts[line] as usize;
-        let mut end = self
-            .starts
-            .get(line + 1)
-            .map_or(self.source.len(), |&start| start as usize - 1);
-        if end > start && self.source.as_bytes().get(end - 1) == Some(&b'\r') {
-            end -= 1;
-        }
-        start..end
+        super::line_range(self.source, self.starts, line)
     }
     fn text(&self, line: usize) -> &str {
         &self.source[self.range(line)]

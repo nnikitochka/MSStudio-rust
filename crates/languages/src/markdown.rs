@@ -6,6 +6,8 @@ use crate::folding::FoldIndex;
 use std::{ops::Range, path::Path, sync::Arc};
 
 mod folds;
+mod tables;
+use tables::{cells, recognize_tables};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 25_000;
@@ -139,10 +141,9 @@ impl Document {
             table_bytes: 0,
             folds: FoldIndex::default(),
         };
-        let has_frontmatter = source
-            .lines()
-            .skip(1)
-            .any(|s| matches!(s.trim_end(), "---" | "..."));
+        let mut lines = source.lines();
+        let has_frontmatter = lines.next().is_some_and(|s| s.trim_end() == "---")
+            && lines.any(|s| matches!(s.trim_end(), "---" | "..."));
         let mut fence = None;
         let mut opening = None;
         let mut frontmatter = false;
@@ -207,18 +208,8 @@ impl Document {
         if let Some(first) = opening {
             result.lines[first].fence_lines = Some(first as u32..result.lines.len() as u32);
         }
-        recognize_tables(source, &mut result);
+        recognize_tables(source, &starts, &mut result);
         result.folds = folds::collect(source, &result, &starts, frontmatter_end);
-        result.table_bytes = result
-            .lines
-            .iter()
-            .filter_map(|l| l.table.as_deref())
-            .map(|t| {
-                size_of::<TableRow>()
-                    + t.cells.capacity() * size_of::<Range<usize>>()
-                    + std::mem::size_of_val(t.columns.as_ref())
-            })
-            .sum();
         Some(Self {
             base: Arc::new(result),
             edits: Vec::new(),
@@ -257,7 +248,8 @@ impl Document {
             .filter(|b| **b == b'\n')
             .count();
         let old = self.line(index)?.0.block;
-        let source = after.get(start..new_end)?;
+        let physical = after.get(start..new_end)?;
+        let source = physical.strip_suffix('\r').unwrap_or(physical);
         if source.len() > MAX_INLINE
             || matches!(
                 old,
@@ -355,6 +347,17 @@ impl Document {
                 .map(|(_, _, s)| s.capacity() * size_of::<Span>())
                 .sum::<usize>()
     }
+}
+
+fn line_range(source: &str, starts: &[u32], line: usize) -> Range<usize> {
+    let start = starts[line] as usize;
+    let mut end = starts
+        .get(line + 1)
+        .map_or(source.len(), |&start| start as usize - 1);
+    if end > start && source.as_bytes().get(end - 1) == Some(&b'\r') {
+        end -= 1;
+    }
+    start..end
 }
 
 fn add(spans: &mut Vec<Span>, range: Range<usize>, style: Style, display: Display) {
@@ -514,181 +517,6 @@ fn parse_line(source: &str, fence: &mut Option<(u8, usize)>, spans: &mut Vec<Spa
         grouped(spans, tail, indent..source.len());
     }
     block
-}
-
-fn cells(source: &str) -> Option<Vec<Range<usize>>> {
-    if source.len() > MAX_INLINE
-        || (!source.trim_start().starts_with('|') && !source.contains(" | "))
-        || source.contains(['\\', '`', '<'])
-        || source.contains("[[")
-    {
-        return None;
-    }
-    let first = source.len() - source.trim_start().len();
-    let last = source.trim_end().len();
-    let start = first + usize::from(source.as_bytes().get(first) == Some(&b'|'));
-    let end = last.saturating_sub(usize::from(
-        last > 0 && source.as_bytes().get(last - 1) == Some(&b'|'),
-    ));
-    if start > end {
-        return None;
-    }
-    let mut result = Vec::new();
-    let mut at = start;
-    for bound in source[start..end]
-        .match_indices('|')
-        .map(|(i, _)| start + i)
-        .chain([end])
-    {
-        let raw = &source[at..bound];
-        let left = at + raw.len() - raw.trim_start().len();
-        let right = (at + raw.trim_end().len()).max(left);
-        result.push(left..right);
-        if result.len() > 12 {
-            return None;
-        }
-        at = bound + 1;
-    }
-    (result.len() >= 2).then_some(result)
-}
-fn alignment(text: &str) -> Option<Alignment> {
-    let left = text.starts_with(':');
-    let right = text.ends_with(':');
-    let body = text.trim_matches(':');
-    if body.len() < 3
-        || !body.bytes().all(|b| b == b'-')
-        || text.len() != body.len() + usize::from(left) + usize::from(right)
-    {
-        return None;
-    }
-    Some(match (left, right) {
-        (true, true) => Alignment::Center,
-        (_, true) => Alignment::Right,
-        _ => Alignment::Left,
-    })
-}
-fn recognize_tables(source: &str, base: &mut Base) {
-    let lines: Vec<_> = source
-        .split('\n')
-        .map(|s| s.strip_suffix('\r').unwrap_or(s))
-        .collect();
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        if base.lines[i].block != Block::TableCandidate
-            || base.lines[i + 1].block != Block::TableCandidate
-        {
-            i += 1;
-            continue;
-        }
-        let Some(header) = cells(lines[i]) else {
-            i += 1;
-            continue;
-        };
-        let Some(rule) = cells(lines[i + 1]) else {
-            i += 1;
-            continue;
-        };
-        let Some(mut spec) = rule
-            .iter()
-            .map(|r| {
-                alignment(&lines[i + 1][r.clone()]).map(|alignment| Column {
-                    units: 6,
-                    alignment,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            i += 1;
-            continue;
-        };
-        if spec.len() != header.len() {
-            i += 1;
-            continue;
-        }
-        let mut rows = vec![header, rule];
-        let mut end = i + 2;
-        while end < lines.len() && base.lines[end].block == Block::TableCandidate {
-            let Some(row) = cells(lines[end]).filter(|r| r.len() == spec.len()) else {
-                break;
-            };
-            rows.push(row);
-            end += 1;
-            if rows.len() > 512 {
-                break;
-            }
-        }
-        if rows.len() > 512 || rows.len() * spec.len() > 4096 {
-            i = end;
-            continue;
-        }
-        let mut valid = true;
-        for (row, ranges) in rows.iter().enumerate().filter(|(row, _)| *row != 1) {
-            for (column, r) in ranges.iter().enumerate() {
-                let units: usize = lines[i + row][r.clone()]
-                    .chars()
-                    .map(|c| if c.is_ascii() { 1 } else { 2 })
-                    .sum();
-                if units > 80 {
-                    valid = false;
-                    break;
-                }
-                spec[column].units = spec[column].units.max(units as u16);
-            }
-        }
-        if !valid {
-            i = end;
-            continue;
-        }
-        // Stage all table spans first, so budget refusal cannot leave a
-        // partially transformed block.
-        let mut table_spans = Vec::new();
-        let spec: Arc<[Column]> = spec.into();
-        let mut staged = Vec::new();
-        for (row, ranges) in rows.into_iter().enumerate() {
-            let start = table_spans.len();
-            if row != 1 {
-                for r in &ranges {
-                    let mut budget = 128;
-                    let before = table_spans.len();
-                    inline(
-                        lines[i + row],
-                        r.clone(),
-                        if row == 0 {
-                            Style::BOLD
-                        } else {
-                            Style::default()
-                        },
-                        0,
-                        &mut budget,
-                        &mut table_spans,
-                    );
-                    if budget == 0 {
-                        table_spans.truncate(before);
-                    }
-                }
-            }
-            staged.push((start..table_spans.len(), ranges));
-        }
-        if base.spans.len() + table_spans.len() > MAX_SPANS {
-            return;
-        }
-        let start = base.spans.len();
-        base.spans.extend(table_spans);
-        for (row, (spans, ranges)) in staged.into_iter().enumerate() {
-            let line = &mut base.lines[i + row];
-            line.block = match row {
-                0 => Block::TableHeader,
-                1 => Block::TableRule,
-                _ => Block::TableBody,
-            };
-            line.spans = (start + spans.start) as u32..(start + spans.end) as u32;
-            line.table = Some(Box::new(TableRow {
-                columns: spec.clone(),
-                cells: ranges,
-            }));
-        }
-        i = end;
-    }
 }
 
 fn escaped(source: &str, at: usize) -> bool {
@@ -986,6 +814,19 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn crlf_preview_after_typing_has_the_same_columns_and_ranges_as_reopening() {
+        let before = "# Heading\r\n**Привет** and *world*\r\nfin\r\n";
+        let after = before.replace("Привет", "Привет!");
+        let original = Document::parse(before).unwrap();
+        let projected = original.edited_line(before, &after).unwrap();
+        let exact = Document::parse(&after).unwrap();
+        let (actual, actual_spans) = projected.line(1).unwrap();
+        let (expected, expected_spans) = exact.line(1).unwrap();
+        assert_eq!(actual.columns, expected.columns);
+        assert_eq!(actual_spans, expected_spans);
+    }
+
     #[test]
     fn limits_and_malformed_input_stay_literal() {
         assert!(Document::parse(&"x".repeat(MAX_BYTES + 1)).is_none());
