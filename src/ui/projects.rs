@@ -1,12 +1,13 @@
 //! Диалог выбора проекта поверх существующего рабочего экрана.
 
 use eframe::egui::{
-    Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, RichText, ScrollArea,
-    Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, pos2, vec2,
+    Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, pos2, vec2,
 };
+use msstudio::projects::ServerRootId;
 
 use crate::{
-    localization::Key,
+    localization::{Key, Localization},
     presentation::{
         Action, BatchDialogModel, DeleteDialogModel, DeleteUncertainModel, ImportConflictModel,
         MoveDialogModel, MoveUncertainModel, ProjectAction, ProjectManagerModel, RootControls,
@@ -19,7 +20,7 @@ use super::{
     Studio,
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
-    widgets::color,
+    widgets::{color, section},
     window::modal_chrome_contains,
 };
 
@@ -46,6 +47,74 @@ fn project_field(ui: &mut Ui, edit: TextEdit<'_>, width: f32) -> bool {
 
 fn field_width(ui: &Ui) -> f32 {
     (ui.available_width() - metrics::DIALOG_BUTTON_WIDTH - ui.spacing().item_spacing.x).max(0.)
+}
+
+/// Сначала упаковываем целые кнопки, затем рисуем их в ограниченных ячейках.
+/// Метка не может расширить прокрутку или модальное окно.
+fn project_button_rows(ui: &Ui, labels: [&str; 4], width: f32) -> ([Rect; 4], f32) {
+    let spacing = ui.spacing().item_spacing;
+    let padding = ui.spacing().button_padding;
+    let font = TextStyle::Button.resolve(ui.style());
+    let height = metrics::DIALOG_CONTROL_HEIGHT;
+    let mut x = 0.;
+    let mut y = 0.;
+    let rects = labels.map(|label| {
+        let needed = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), eframe::egui::Color32::WHITE)
+            .size()
+            .x
+            + 2. * padding.x;
+        let button_width = needed.ceil().max(ui.spacing().interact_size.x).min(width);
+        if x > 0. && x + button_width > width {
+            x = 0.;
+            y += height + spacing.y;
+        }
+        let rect = Rect::from_min_size(pos2(x, y), vec2(button_width, height));
+        x = rect.right() + spacing.x;
+        rect
+    });
+    (rects, y + height)
+}
+
+fn root_action_buttons(
+    ui: &mut Ui,
+    primary: &mut modal_action::Primary,
+    localization: Localization,
+    root: ServerRootId,
+    actions: &mut Vec<ProjectAction>,
+) {
+    let items = [
+        (
+            Key::ProjectRootRelink,
+            ProjectAction::ManageRoot(root, false),
+        ),
+        (Key::ProjectRootRetry, ProjectAction::CheckRoot(root)),
+        (Key::MaterialsOpen, ProjectAction::Materials(root)),
+        (
+            Key::ProjectRootRemove,
+            ProjectAction::ManageRoot(root, true),
+        ),
+    ];
+    let labels = items.each_ref().map(|(key, _)| localization.text(*key));
+    let width = ui.available_width().max(0.);
+    let (slots, height) = project_button_rows(ui, labels, width);
+    let (rows, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    for (((key, action), label), slot) in items.into_iter().zip(labels).zip(slots) {
+        let slot = slot.translate(rows.min.to_vec2());
+        let mut cell = section(
+            ui,
+            (root, key as u32),
+            slot,
+            Layout::left_to_right(Align::Center),
+        );
+        let button = Button::new(label).min_size(slot.size()).truncate();
+        let (response, clicked) = primary.secondary(&mut cell, label, true, button);
+        response.on_hover_text(label);
+        if clicked {
+            actions.push(action);
+        }
+    }
 }
 
 impl Studio {
@@ -631,8 +700,11 @@ impl Studio {
                                     actions
                                         .push(ProjectAction::EditProjectName(project_name.clone()));
                                 }
-                                if primary.secondary_button(ui, localization.text(Key::ProjectCreate), !project_name.trim().is_empty())
-                                {
+                                if primary.secondary_button(
+                                    ui,
+                                    localization.text(Key::ProjectCreate),
+                                    !project_name.trim().is_empty(),
+                                ) {
                                     actions.push(ProjectAction::Create);
                                 }
                             });
@@ -663,46 +735,24 @@ impl Studio {
                                             ui.add_enabled_ui(
                                                 model.root_management_enabled,
                                                 |ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        let row_width = ui.available_width();
-                                                        for (key, action) in [
-                                                            (Key::ProjectRootRelink, ProjectAction::ManageRoot(root.id(), false)),
-                                                            (Key::ProjectRootRetry, ProjectAction::CheckRoot(root.id())),
-                                                            (Key::MaterialsOpen, ProjectAction::Materials(root.id())),
-                                                            (Key::ProjectRootRemove, ProjectAction::ManageRoot(root.id(), true)),
-                                                        ] {
-                                                            let label = localization.text(key);
-                                                            let clicked = ui.push_id((root.id(), key as u32), |ui| {
-                                                                let font = eframe::egui::TextStyle::Button.resolve(ui.style());
-                                                                let label_width = ui.fonts_mut(|fonts| {
-                                                                    fonts.layout_no_wrap(label.to_owned(), font, eframe::egui::Color32::WHITE).size().x
-                                                                });
-                                                                // Измеряем целый пункт перед переносом строки,
-                                                                // а не разрываем надпись в оставшихся пикселях.
-                                                                let mode = if label_width + 2. * ui.spacing().button_padding.x <= row_width {
-                                                                    TextWrapMode::Extend
-                                                                } else {
-                                                                    TextWrapMode::Truncate
-                                                                };
-                                                                let (response, clicked) = primary.secondary(ui, label, true, Button::new(label).wrap_mode(mode));
-                                                                if mode == TextWrapMode::Truncate {
-                                                                    response.on_hover_text(label);
-                                                                }
-                                                                clicked
-                                                            }).inner;
-                                                            if clicked {
-                                                                actions.push(action);
-                                                            }
-                                                        }
-                                                    });
+                                                    root_action_buttons(
+                                                        ui,
+                                                        primary,
+                                                        localization,
+                                                        root.id(),
+                                                        &mut actions,
+                                                    );
                                                 },
                                             );
                                         }
                                     });
                                 ui.separator();
                                 let enabled = self.root_form(ui, &model, primary, &mut actions);
-                                if primary.secondary_button(ui, localization.text(Key::ProjectAddRoot), enabled)
-                                {
+                                if primary.secondary_button(
+                                    ui,
+                                    localization.text(Key::ProjectAddRoot),
+                                    enabled,
+                                ) {
                                     actions.push(ProjectAction::AddRoot);
                                 }
                             }
@@ -864,5 +914,49 @@ impl Studio {
                     });
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
+    use eframe::egui::{Context, RawInput};
+
+    #[test]
+    fn project_actions_wrap_whole_buttons_without_expanding_dialog_width() {
+        let ctx = Context::default();
+        crate::ui::widgets::configure_theme(&ctx, &crate::theme::ISLAND_DARK);
+        let l = Localization::russian();
+        let labels = [
+            Key::ProjectRootRelink,
+            Key::ProjectRootRetry,
+            Key::MaterialsOpen,
+            Key::ProjectRootRemove,
+        ]
+        .map(|key| l.text(key));
+        ctx.run_headless_ui(RawInput::default(), |ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            ui.spacing_mut().button_padding = vec2(10., 4.);
+            for width in [448., 320., 210., 90.] {
+                let (slots, height) = project_button_rows(ui, labels, width);
+                let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, height));
+                for (i, slot) in slots.iter().enumerate() {
+                    assert!(bounds.contains_rect(*slot), "{width}: {slot:?}");
+                    assert_eq!(slot.height(), metrics::DIALOG_CONTROL_HEIGHT);
+                    assert!(slots[i + 1..].iter().all(|other| !slot.intersects(*other)));
+                }
+                assert!(height > metrics::DIALOG_CONTROL_HEIGHT);
+                let font = TextStyle::Button.resolve(ui.style());
+                let full_remove = ui
+                    .painter()
+                    .layout_no_wrap(labels[3].to_owned(), font, eframe::egui::Color32::WHITE)
+                    .size()
+                    .x
+                    + 2. * ui.spacing().button_padding.x;
+                assert_eq!(slots[3].width(), full_remove.ceil().min(width));
+            }
+        })
+        .drop_without_applying_deltas();
     }
 }
