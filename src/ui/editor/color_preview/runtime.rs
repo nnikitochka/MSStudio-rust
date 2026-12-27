@@ -633,6 +633,178 @@ mod tests {
         }
     }
     #[test]
+    fn color_click_preserves_press_geometry_until_release_and_ignores_jitter() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use crate::ui::{
+            Studio,
+            editor::{folding, test_fixture, viewport::Viewport},
+        };
+        use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+        use msstudio::editor_engine::Selection;
+        let source = "motd: '&aHello &cПривет' # comment\nother: plain";
+        let ctx = Context::default();
+        let studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
+        let area = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
+        let target = source.find("ривет").unwrap();
+        let mut point = pos2(0., 0.);
+        let mut drag_point = pos2(0., 0.);
+        let mut key_point = pos2(0., 0.);
+        set_config(
+            &ctx,
+            FrameConfig {
+                generation: 1,
+                enabled: true,
+                mode: PreviewMode::Ide,
+                include_plain: false,
+            },
+        );
+        let mut frame = |events: Vec<Event>, seed: bool| {
+            let mut shown = String::new();
+            ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(area),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if seed {
+                        super::super::begin(&ctx, &active, None);
+                        super::super::request(&ctx, &active, 0);
+                        let batch = take_request(&ctx).unwrap();
+                        let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
+                        publish(
+                            &ctx,
+                            &batch,
+                            vec![(
+                                0,
+                                Row {
+                                    raw: active.document.line(0).to_owned(),
+                                    values: vec![Value {
+                                        range: prepared.range,
+                                        interior: prepared.interior,
+                                        styled: prepared.styled,
+                                        boundaries: prepared.boundaries,
+                                        bitmap: None,
+                                    }],
+                                },
+                            )],
+                        );
+                    }
+                    let mut actions = Vec::new();
+                    let update = studio.virtual_document(ui, area, &active, true, &mut actions);
+                    let visual = folding::layout(
+                        ui.painter(),
+                        &active,
+                        0,
+                        None,
+                        None,
+                        &ISLAND_DARK.editor,
+                        Localization::russian(),
+                    );
+                    shown = visual.galley.text().to_owned();
+                    if seed {
+                        let viewport = Viewport::new(
+                            ui,
+                            area,
+                            active.document.line_count(),
+                            &ISLAND_DARK.editor,
+                        );
+                        let rect = Rect::from_min_size(
+                            pos2(viewport.gutter.content().left(), 6.),
+                            vec2(400., visual.height()),
+                        );
+                        let origin = visual.origin(rect, viewport.cell_width);
+                        point = pos2(origin.x + visual.local_x(target).unwrap(), rect.center().y);
+                        key_point = pos2(origin.x + visual.local_x(1).unwrap(), rect.center().y);
+                        drag_point = pos2(
+                            origin.x + visual.local_x(source.find("Hello").unwrap() + 1).unwrap(),
+                            rect.center().y,
+                        );
+                    }
+                    test_fixture::apply(&ctx, &mut workspace, &mut active, update, actions);
+                },
+            )
+            .drop_without_applying_deltas();
+            (
+                shown,
+                active.editor_buffer.as_ref().unwrap().primary,
+                point,
+                drag_point,
+                key_point,
+            )
+        };
+        let (shown, _, at, drag_to, key) = frame(vec![], true);
+        assert!(shown.contains("Hello Привет") && !shown.contains("&a"));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(at)], false);
+        let (_, selected, _, _, _) = frame(vec![button(at, true)], false);
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        // Небольшое движение между кадрами не выделяет исходные коды.
+        let shifted = at + vec2(2., 1.);
+        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(shifted)], false);
+        assert!(
+            !shown.contains("&a"),
+            "проекция должна оставаться стабильной до release"
+        );
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        frame(vec![button(shifted, false)], false);
+        let (shown, selected, _, _, _) = frame(vec![Event::PointerMoved(pos2(400., 100.))], false);
+        assert!(shown.contains("&aHello &cПривет"));
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: target
+            }
+        );
+        // Сначала возвращаемся к началу ключа и повторно видим цветное значение.
+        frame(vec![Event::PointerMoved(key)], false);
+        frame(vec![button(key, true)], false);
+        frame(vec![button(key, false)], false);
+        let (shown, _, _, _, _) = frame(vec![], false);
+        assert!(!shown.contains("&a"));
+        // Реальное перетаскивание использует исходные координаты проекции.
+        frame(vec![Event::PointerMoved(at)], false);
+        frame(vec![button(at, true)], false);
+        let (_, selected, _, _, _) = frame(vec![Event::PointerMoved(drag_to)], false);
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: source.find("Hello").unwrap() + 1
+            }
+        );
+        frame(vec![button(drag_to, false)], false);
+        let (_, selected, _, _, _) = frame(vec![], false);
+        assert_eq!(
+            selected,
+            Selection {
+                anchor: target,
+                head: source.find("Hello").unwrap() + 1
+            }
+        );
+        assert_eq!(&*active.document.text, source);
+    }
+
+    #[test]
     fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         use crate::ui::test_support::HeadlessContextExt;
         use crate::{
@@ -659,7 +831,7 @@ mod tests {
                     include_plain: false,
                 },
             );
-            super::super::begin(&ctx, &active);
+            super::super::begin(&ctx, &active, None);
             super::super::request(&ctx, &active, 0);
             let batch = take_request(&ctx).unwrap();
             let prepared = prepare_row(&batch.document, 0, false);
@@ -719,6 +891,7 @@ mod tests {
                     head: caret,
                 },
             );
+            super::super::begin(&ctx, &active, None);
             assert_eq!(layout(&active).galley.text(), active.document.line(0));
             let outside = source.find("other").unwrap();
             test_fixture::select(
@@ -729,6 +902,7 @@ mod tests {
                     head: outside,
                 },
             );
+            super::super::begin(&ctx, &active, None);
             assert!(layout(&active).galley.text().contains("Hello Привет"));
             assert_eq!(&*active.document.text, source);
         });

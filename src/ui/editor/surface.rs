@@ -877,6 +877,10 @@ impl<'a> Surface<'a> {
         })
     }
 
+    pub(super) fn color_preview_selection(&self) -> Option<msstudio::editor_engine::Selection> {
+        self.state.gesture.preview_selection()
+    }
+
     pub(super) fn has_focus(&self) -> bool {
         self.focused
     }
@@ -1782,6 +1786,12 @@ impl<'a> Surface<'a> {
                     .iter()
                     .any(|e| selection_event_is_ambiguous(e, self.state.owns_composition))
             });
+            let freeze_preview = self
+                .pointer
+                .iter()
+                .any(|hit| hit.kind == PointerKind::Press && hit.target.is_some())
+                && super::color_preview::enabled_for(ui.ctx(), self.active);
+            let mut reveal_color_preview = false;
             ui.input_mut(|input| {
                 input.events.retain_mut(|event| {
                     let hit = |pos, kind| {
@@ -1828,6 +1838,9 @@ impl<'a> Surface<'a> {
                                     modifiers.shift,
                                     modifiers.is_none(),
                                 );
+                                self.state
+                                    .gesture
+                                    .set_preview_selection(freeze_preview.then_some(model.primary));
                                 if let Some(bounds) = self.scroll_bounds {
                                     self.state.gesture.set_viewport(bounds.viewport);
                                 }
@@ -1837,7 +1850,9 @@ impl<'a> Surface<'a> {
                                 was_focused.then_some(EditorInput::EndTyping)
                             }
                         }
-                        Event::PointerMoved(pos) if self.state.gesture.dragging() => {
+                        Event::PointerMoved(pos)
+                            if self.state.gesture.has_drag_movement(*pos, distance) =>
+                        {
                             let scrolling = timer_input
                                 && self.scroll_bounds.is_some_and(|bounds| {
                                     self.state.gesture.scroll_moved(
@@ -1870,11 +1885,16 @@ impl<'a> Surface<'a> {
                             let command = hit(*pos, PointerKind::Release)
                                 .filter(|_| {
                                     !preserve
-                                        && self.state.gesture.release_needs_move(*pos, distance)
+                                        && self.state.gesture.has_drag_movement(*pos, distance)
                                 })
                                 .and_then(|target| {
                                     self.state.gesture.move_to(target, *pos, distance)
                                 });
+                            reveal_color_preview |= self
+                                .state
+                                .gesture
+                                .preview_selection()
+                                .is_some_and(|selection| selection != model.primary);
                             publish |= self.state.gesture.release(*pos, time, distance);
                             command
                         }
@@ -2081,6 +2101,9 @@ impl<'a> Surface<'a> {
                     matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_))
                 });
             });
+            if reveal_color_preview {
+                ui.ctx().request_repaint();
+            }
             if focused
                 && self.state.gesture.timer_active()
                 && let Some(bounds) = self.scroll_bounds

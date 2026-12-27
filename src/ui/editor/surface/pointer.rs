@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use eframe::egui::{Pos2, Rect};
-use msstudio::editor_engine::Revision;
+use msstudio::editor_engine::{Revision, Selection};
 
 use crate::{
     presentation::EditorInput,
@@ -341,6 +341,8 @@ struct Drag {
     time: f64,
     count: u8,
     granularity: Granularity,
+    // Выбор в момент нажатия фиксирует геометрию цветной проекции до release.
+    preview_selection: Option<Selection>,
     moved: bool,
     lead: usize,
     viewport: Option<Rect>,
@@ -422,6 +424,7 @@ impl Gesture {
             time,
             count: if count_click && !hit.gutter { count } else { 0 },
             granularity,
+            preview_selection: None,
             moved: false,
             lead: command_lead(&command),
             viewport: None,
@@ -432,9 +435,22 @@ impl Gesture {
         command
     }
 
+    pub fn set_preview_selection(&mut self, selection: Option<Selection>) {
+        if let Some(drag) = &mut self.drag {
+            drag.preview_selection = selection;
+        }
+    }
+
+    pub fn preview_selection(&self) -> Option<Selection> {
+        self.drag.as_ref().and_then(|drag| drag.preview_selection)
+    }
+
     pub fn move_to(&mut self, hit: &Hit, at: Pos2, distance: f32) -> Option<EditorInput> {
         let drag = self.drag.as_mut()?;
-        drag.moved |= drag.at.distance(at) > distance;
+        if !drag.moved && drag.at.distance(at) <= distance {
+            return None;
+        }
+        drag.moved = true;
         let command = match &drag.granularity {
             Granularity::Caret => EditorInput::SetCaret {
                 byte: hit.byte,
@@ -571,7 +587,7 @@ impl Gesture {
             .map_or_else(Default::default, |drag| drag.timer.tick(now, allow_step))
     }
 
-    pub fn release_needs_move(&self, at: Pos2, distance: f32) -> bool {
+    pub fn has_drag_movement(&self, at: Pos2, distance: f32) -> bool {
         self.drag
             .as_ref()
             .is_some_and(|drag| drag.moved || drag.at.distance(at) > distance)
@@ -625,6 +641,40 @@ mod tests {
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
+
+    #[test]
+    fn jitter_after_press_does_not_extend_but_real_drag_does() {
+        let mut gesture = Gesture::default();
+        let at = pos2(100., 110.);
+        let jitter = pos2(102., 111.);
+        let moved = pos2(110., 110.);
+        // Повторная раскладка может вернуть другой байт даже под той же точкой.
+        gesture.press(&Hit::test_at(7), at, 1., (0.5, 6.), false, true);
+        assert!(gesture.move_to(&Hit::test_at(1), jitter, 6.).is_none());
+        assert_eq!(gesture.lead(), Some(7));
+        assert!(!gesture.has_drag_movement(jitter, 6.));
+        assert!(gesture.release(jitter, 1.1, 6.));
+        assert!(!gesture.dragging());
+        assert!(gesture.move_to(&Hit::test_at(2), moved, 6.).is_none());
+
+        gesture.press(&Hit::test_at(7), at, 2., (0.5, 6.), false, true);
+        assert!(matches!(
+            gesture.move_to(&Hit::test_at(9), moved, 6.),
+            Some(EditorInput::SetCaret {
+                byte: 9,
+                extend: true
+            })
+        ));
+        // После настоящего drag возвращение мыши к исходной точке тоже выделяет.
+        assert!(matches!(
+            gesture.move_to(&Hit::test_at(7), at, 6.),
+            Some(EditorInput::SetCaret {
+                byte: 7,
+                extend: true
+            })
+        ));
+        assert!(gesture.release(at, 2.1, 6.));
+    }
 
     #[test]
     fn captured_timer_preserves_lead_and_release_at_edge() {
@@ -989,7 +1039,7 @@ mod tests {
                 head: 17
             })
         ));
-        assert!(gesture.release_needs_move(pos2(20., 80.), 6.));
+        assert!(gesture.has_drag_movement(pos2(20., 80.), 6.));
         assert!(gesture.release(pos2(20., 80.), 0.4, 6.));
         assert!(matches!(
             gesture.press(&first, at, 0.45, timings, false, true),
