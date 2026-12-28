@@ -66,6 +66,7 @@ impl Studio {
         };
         const COMBO: &str = "run-settings-java";
         let cursor = ui.make_persistent_id((COMBO, "popup-cursor"));
+        let prior_actions = actions.len();
         let response = ComboBox::from_id_salt(COMBO)
             .width(ui.available_width())
             .height(238.)
@@ -76,6 +77,12 @@ impl Studio {
             });
         if response.inner.is_none() {
             ui.ctx().data_mut(|data| data.remove::<usize>(cursor));
+        }
+        if actions[prior_actions..]
+            .iter()
+            .any(|action| matches!(action, RunSettingsAction::SelectJava(_)))
+        {
+            response.response.request_focus();
         }
         #[cfg(test)]
         crate::ui::test_support::ui_lab::observe::scroll_response(
@@ -347,7 +354,13 @@ fn java_row(
     });
     ui.add_sized(
         vec2(ui.available_width(), metrics::TREE_ROW_HEIGHT),
-        Button::selectable(selected, (icon, egui::WidgetText::from(label))).truncate(),
+        // The trailing grow atom places short and long descriptions at
+        // the same left edge without narrowing the row's click target.
+        Button::selectable(
+            selected,
+            (icon, egui::WidgetText::from(label), egui::Atom::grow()),
+        )
+        .truncate(),
     )
     .on_hover_text(tooltip)
 }
