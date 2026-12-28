@@ -52,11 +52,13 @@ pub(super) fn execute(
             task,
             kind,
             feature,
+            force,
             signal,
         } => {
-            let result = crate::domain::java_download::load_java_catalog(
+            let result = crate::domain::java_download::load_java_catalog_with_policy(
                 kind,
                 feature,
+                force,
                 signal.cancel_token(),
             )
             .map(Box::new);

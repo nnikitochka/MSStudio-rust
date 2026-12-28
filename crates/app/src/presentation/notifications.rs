@@ -277,6 +277,16 @@ impl Presentation {
         );
     }
 
+    pub(super) fn notify_warning(&mut self, source: NotificationSource, detail: Key) {
+        self.notifications.push(
+            source,
+            NotificationSeverity::Warning,
+            detail,
+            SystemTime::now(),
+            Instant::now(),
+        );
+    }
+
     pub(super) fn notify_info(&mut self, source: NotificationSource, detail: Key) {
         self.notifications.push(
             source,

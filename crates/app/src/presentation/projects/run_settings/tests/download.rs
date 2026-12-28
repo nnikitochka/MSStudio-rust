@@ -19,6 +19,7 @@ fn java_download_requires_explicit_form_and_cancel_does_not_change_runtime() {
         task: requested,
         kind,
         feature,
+        force,
         signal,
     }) = state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Open))
     else {
@@ -27,6 +28,7 @@ fn java_download_requires_explicit_form_and_cancel_does_not_change_runtime() {
     assert_eq!(requested, task);
     assert_eq!(kind, JavaKind::Jdk);
     assert_eq!(feature, None);
+    assert!(!force);
     assert!(
         state
             .run_settings_model()
@@ -74,7 +76,7 @@ fn java_catalog_error_notifies_and_retries_without_download() {
     );
     assert!(matches!(
         state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Retry)),
-        Effect::Project(ProjectOperation::LoadJavaCatalog { task: current, .. }) if current == task
+        Effect::Project(ProjectOperation::LoadJavaCatalog { task: current, force: true, .. }) if current == task
     ));
     assert_eq!(
         state.run_settings_model().unwrap().draft.java,

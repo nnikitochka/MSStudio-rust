@@ -1,7 +1,9 @@
 //! Типизированные модели фактических публичных каталогов IDEA и Adoptium.
 use super::{
-    ArchiveFormat, JavaCatalog, JavaDownloadError as Error, JavaKind, JavaPackage,
-    JavaVersionGroup, MAX_ARCHIVE, MAX_UNPACKED, check_cancel,
+    ArchiveFormat, JavaCatalog, JavaCatalogFreshness as Freshness, JavaDownloadError as Error,
+    JavaKind, JavaPackage, JavaVersionGroup, MAX_ARCHIVE, MAX_UNPACKED,
+    cache::{Cache, FRESH, Key as CacheKey, NEGATIVE},
+    check_cancel,
     transfer::{ADOPTIUM_HOSTS, CATALOG_TIME, JETBRAINS_HOSTS, Transfer, valid_archive_url},
 };
 use serde::Deserialize;
@@ -11,6 +13,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
+    time::SystemTime,
 };
 
 const JDK_FEED: &str = "https://download.jetbrains.com/jdk/feed/v1/jdks.json";
@@ -460,85 +463,188 @@ fn occupied(base: Option<&Path>) -> Vec<String> {
         .collect()
 }
 
+/// Разделяем выбор проверенного снимка и сетевой запрос: один и тот же
+/// парсер обрабатывает свежий ответ и локальные байты, включая отрицательный
+/// ответ JRE. Только временная сетевая ошибка допускает старый снимок.
+struct CatalogFetch<'a> {
+    cache: &'a Cache,
+    force: bool,
+    now: SystemTime,
+    cancel: &'a AtomicBool,
+}
+
+impl CatalogFetch<'_> {
+    fn get<T>(
+        &self,
+        key: CacheKey,
+        max: u64,
+        parse: impl Fn(&[u8]) -> Result<T, Error>,
+        negative: impl Fn(&T) -> bool,
+        fetch: impl FnOnce() -> Result<Vec<u8>, Error>,
+    ) -> Result<(T, Freshness), Error> {
+        check_cancel(self.cancel)?;
+        let cached = self.cache.read(key, max, self.now).and_then(|entry| {
+            let value = parse(&entry.payload).ok()?;
+            Some((value, entry.age))
+        });
+        check_cancel(self.cancel)?;
+        if !self.force
+            && cached
+                .as_ref()
+                .is_some_and(|(value, age)| *age < if negative(value) { NEGATIVE } else { FRESH })
+        {
+            return Ok((cached.unwrap().0, Freshness::Cached));
+        }
+        match fetch() {
+            Ok(bytes) => {
+                check_cancel(self.cancel)?;
+                if bytes.len() as u64 > max {
+                    return Err(Error::Limit);
+                }
+                let value = parse(&bytes)?;
+                check_cancel(self.cancel)?;
+                self.cache.write(key, &bytes, max, self.now);
+                Ok((value, Freshness::Live))
+            }
+            Err(error) => {
+                check_cancel(self.cancel)?;
+                if error.is_transient()
+                    && let Some((value, _)) = cached
+                {
+                    return Ok((value, Freshness::Stale(error)));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn combined(a: Freshness, b: Freshness) -> Freshness {
+    match (a, b) {
+        (_, Freshness::Stale(error)) | (Freshness::Stale(error), _) => Freshness::Stale(error),
+        (Freshness::Cached, _) | (_, Freshness::Cached) => Freshness::Cached,
+        (Freshness::Live, Freshness::Live) => Freshness::Live,
+    }
+}
+
+fn parse_jre_features(data: &[u8]) -> Result<JreFeatures, Error> {
+    let mut releases: JreFeatures = serde_json::from_slice(data).map_err(|_| Error::Catalog)?;
+    if releases.available_releases.len() > 100 {
+        return Err(Error::Limit);
+    }
+    releases
+        .available_releases
+        .retain(|version| (1..=99).contains(version));
+    if releases.available_releases.is_empty() {
+        return Err(Error::Catalog);
+    }
+    Ok(releases)
+}
+
 pub(super) fn load(
     kind: JavaKind,
     feature: Option<u32>,
+    force: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<JavaCatalog, Error> {
     let platform = Platform::current()?;
-    let transfer = Transfer::new(cancel, CATALOG_TIME);
-    let (packages, mut features, default_feature, default_package, recommended) = match kind {
-        JavaKind::Jdk => {
-            let data = transfer.metadata(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false)?;
-            let (packages, recommended) = parse_jdk_feed(&data, platform)?;
-            let latest = packages
-                .iter()
-                .filter(|package| !package.preview)
-                .map(|package| package.feature)
-                .max();
-            let default = recommended
-                .iter()
-                .copied()
-                .filter(|&index| !packages[index].preview)
-                .max_by_key(|&index| packages[index].feature)
-                .or_else(|| {
-                    packages
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, package)| Some(package.feature) == latest && !package.preview)
-                        .min_by_key(|(_, package)| package.archive_size)
-                        .map(|(index, _)| index)
-                })
-                .or_else(|| (!packages.is_empty()).then_some(0));
-            let features = packages
-                .iter()
-                .map(|package| package.feature)
-                .collect::<Vec<_>>();
-            let default_feature = default.map(|index| packages[index].feature);
-            (packages, features, default_feature, default, recommended)
-        }
-        JavaKind::Jre => {
-            let data = transfer.metadata(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false)?;
-            let mut releases: JreFeatures =
-                serde_json::from_slice(&data).map_err(|_| Error::Catalog)?;
-            releases
-                .available_releases
-                .retain(|version| (1..=99).contains(version));
-            if releases.available_releases.len() > 100 {
-                return Err(Error::Limit);
-            }
-            let selected = feature
-                .filter(|version| releases.available_releases.contains(version))
-                .or_else(|| {
-                    releases
-                        .available_releases
-                        .contains(&releases.most_recent_lts)
-                        .then_some(releases.most_recent_lts)
-                })
-                .or_else(|| releases.available_releases.iter().copied().max());
-            let packages = if let Some(version) = selected {
-                let url = format!(
-                    "https://api.adoptium.net/v3/assets/feature_releases/{version}/ga?architecture={}&image_type=jre&jvm_impl=hotspot&os={}&page=0&page_size=20&project=jdk&sort_method=DATE&sort_order=DESC&vendor=eclipse",
-                    platform.jre_arch, platform.jre_os
-                );
-                parse_jre(
-                    &transfer.metadata(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true)?,
-                    version,
-                    platform,
-                )?
-            } else {
-                Vec::new()
-            };
-            let default = (!packages.is_empty()).then_some(0);
-            (
-                packages,
-                releases.available_releases,
-                selected,
-                default,
-                Vec::new(),
-            )
-        }
+    let cache = Cache::new(platform.jdk_os, platform.jdk_arch);
+    let request = CatalogFetch {
+        cache: &cache,
+        force,
+        now: SystemTime::now(),
+        cancel,
     };
+    // Создаём транспорт только по запросу; при свежем кэше нет HTTP/DNS.
+    let transfer = Transfer::new(cancel, CATALOG_TIME);
+    let (packages, mut features, default_feature, default_package, recommended, freshness) =
+        match kind {
+            JavaKind::Jdk => {
+                let ((packages, recommended), freshness) = request.get(
+                    CacheKey::Jdk,
+                    FEED_LIMIT,
+                    |bytes| parse_jdk_feed(bytes, platform),
+                    |(packages, _)| packages.is_empty(),
+                    || transfer.metadata(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false),
+                )?;
+                let latest = packages
+                    .iter()
+                    .filter(|package| !package.preview)
+                    .map(|package| package.feature)
+                    .max();
+                let default = recommended
+                    .iter()
+                    .copied()
+                    .filter(|&index| !packages[index].preview)
+                    .max_by_key(|&index| packages[index].feature)
+                    .or_else(|| {
+                        packages
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, package)| {
+                                Some(package.feature) == latest && !package.preview
+                            })
+                            .min_by_key(|(_, package)| package.archive_size)
+                            .map(|(index, _)| index)
+                    })
+                    .or_else(|| (!packages.is_empty()).then_some(0));
+                let features = packages
+                    .iter()
+                    .map(|package| package.feature)
+                    .collect::<Vec<_>>();
+                let default_feature = default.map(|index| packages[index].feature);
+                (
+                    packages,
+                    features,
+                    default_feature,
+                    default,
+                    recommended,
+                    freshness,
+                )
+            }
+            JavaKind::Jre => {
+                let (releases, releases_freshness) = request.get(
+                    CacheKey::JreFeatures,
+                    INFO_LIMIT,
+                    parse_jre_features,
+                    |_| false,
+                    || transfer.metadata(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false),
+                )?;
+                let selected = feature
+                    .filter(|version| releases.available_releases.contains(version))
+                    .or_else(|| {
+                        releases
+                            .available_releases
+                            .contains(&releases.most_recent_lts)
+                            .then_some(releases.most_recent_lts)
+                    })
+                    .or_else(|| releases.available_releases.iter().copied().max());
+                let (packages, packages_freshness) = if let Some(version) = selected {
+                    let url = format!(
+                        "https://api.adoptium.net/v3/assets/feature_releases/{version}/ga?architecture={}&image_type=jre&jvm_impl=hotspot&os={}&page=0&page_size=20&project=jdk&sort_method=DATE&sort_order=DESC&vendor=eclipse",
+                        platform.jre_arch, platform.jre_os
+                    );
+                    request.get(
+                        CacheKey::Jre(version),
+                        FEED_LIMIT,
+                        |bytes| parse_jre(bytes, version, platform),
+                        Vec::is_empty,
+                        || transfer.metadata(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true),
+                    )?
+                } else {
+                    (Vec::new(), Freshness::Live)
+                };
+                let default = (!packages.is_empty()).then_some(0);
+                (
+                    packages,
+                    releases.available_releases,
+                    selected,
+                    default,
+                    Vec::new(),
+                    combined(releases_freshness, packages_freshness),
+                )
+            }
+        };
     check_cancel(cancel)?;
     features.sort_unstable_by(|a, b| b.cmp(a));
     features.dedup();
@@ -548,6 +654,7 @@ pub(super) fn load(
     check_cancel(cancel)?;
     Ok(JavaCatalog {
         kind,
+        freshness,
         packages,
         features,
         default_feature,

@@ -120,6 +120,7 @@ pub enum ProjectOperation {
         task: RunSettingsTask,
         kind: crate::domain::java_download::JavaKind,
         feature: Option<u32>,
+        force: bool,
         signal: JavaDownloadSignal,
     },
     ChooseJavaInstallLocation {

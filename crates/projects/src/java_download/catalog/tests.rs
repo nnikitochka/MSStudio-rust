@@ -61,6 +61,7 @@ fn default_destination_keeps_occupied_installations_without_filesystem_in_ui() {
     let base = PathBuf::from("fixture-home/.jdks");
     let catalog = JavaCatalog {
         kind: JavaKind::Jdk,
+        freshness: Freshness::Live,
         groups: groups(&packages, &[27], &recommended),
         packages,
         features: vec![27],
@@ -72,5 +73,168 @@ fn default_destination_keeps_occupied_installations_without_filesystem_in_ui() {
     assert_eq!(
         catalog.suggested_path(&catalog.packages[0]),
         Some(base.join("jdk-27-2"))
+    );
+}
+
+#[test]
+fn verified_cache_prevents_http_on_restart_retries_only_stale_and_falls_back_only_transient() {
+    use std::{
+        cell::Cell,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let area = tempfile::tempdir().unwrap();
+    let base = Some(area.path().join("data"));
+    let cache = Cache::at(base.clone(), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let calls = Cell::new(0);
+    let parse =
+        |bytes: &[u8]| serde_json::from_slice::<Vec<u32>>(bytes).map_err(|_| Error::Catalog);
+    let fetch = || {
+        calls.set(calls.get() + 1);
+        Ok(b"[21,25]".to_vec())
+    };
+    let request = CatalogFetch {
+        cache: &cache,
+        now,
+        force: false,
+        cancel: &cancel,
+    };
+    let (value, status) = request
+        .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, fetch)
+        .unwrap();
+    assert_eq!(value, vec![21, 25]);
+    assert_eq!(status, Freshness::Live);
+    let reopened = Cache::at(base, "linux", "x86_64");
+    let fresh = CatalogFetch {
+        cache: &reopened,
+        now: now + FRESH - Duration::from_secs(1),
+        force: false,
+        cancel: &cancel,
+    };
+    assert_eq!(
+        fresh
+            .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || panic!(
+                "fresh snapshot contacted provider"
+            ))
+            .unwrap()
+            .1,
+        Freshness::Cached
+    );
+    assert_eq!(calls.get(), 1);
+    let force = CatalogFetch {
+        force: true,
+        ..fresh
+    };
+    let (value, status) = force
+        .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || {
+            Err(Error::Dns)
+        })
+        .unwrap();
+    assert_eq!(value, vec![21, 25]);
+    assert_eq!(status, Freshness::Stale(Error::Dns));
+    assert_eq!(
+        force.get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || Err(
+            Error::Tls
+        )),
+        Err(Error::Tls)
+    );
+    assert_eq!(
+        force.get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || Ok(
+            b"invalid".to_vec()
+        )),
+        Err(Error::Catalog)
+    );
+    let expired = CatalogFetch {
+        now: now + FRESH,
+        force: false,
+        ..force
+    };
+    let (value, status) = expired
+        .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || {
+            Err(Error::Timeout)
+        })
+        .unwrap();
+    assert_eq!(value, vec![21, 25]);
+    assert_eq!(status, Freshness::Stale(Error::Timeout));
+    let (value, status) = expired
+        .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || {
+            Ok(b"[27]".to_vec())
+        })
+        .unwrap();
+    assert_eq!(value, vec![27]);
+    assert_eq!(status, Freshness::Live);
+    assert_eq!(
+        expired
+            .get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || panic!(
+                "successful refresh not stored"
+            ))
+            .unwrap()
+            .0,
+        vec![27]
+    );
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        expired.get(CacheKey::JreFeatures, 100, parse, Vec::is_empty, || panic!(
+            "cancelled request contacted provider"
+        )),
+        Err(Error::Cancelled)
+    );
+}
+
+#[test]
+fn negative_jre_cache_is_version_scoped_and_expires_after_one_hour() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let area = tempfile::tempdir().unwrap();
+    let cache = Cache::at(Some(area.path().join("data")), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let request = CatalogFetch {
+        cache: &cache,
+        now,
+        force: false,
+        cancel: &cancel,
+    };
+    let parse = |bytes: &[u8]| parse_jre(bytes, 21, linux());
+    assert!(
+        request
+            .get(CacheKey::Jre(21), 100, parse, Vec::is_empty, || Ok(
+                Vec::new()
+            ))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let fresh = CatalogFetch {
+        now: now + NEGATIVE - Duration::from_secs(1),
+        ..request
+    };
+    assert_eq!(
+        fresh
+            .get(CacheKey::Jre(21), 100, parse, Vec::is_empty, || panic!(
+                "fresh negative contacted provider"
+            ))
+            .unwrap()
+            .1,
+        Freshness::Cached
+    );
+    assert_eq!(
+        fresh.get(CacheKey::Jre(17), 100, parse, Vec::is_empty, || Err(
+            Error::Dns
+        )),
+        Err(Error::Dns)
+    );
+    let expired = CatalogFetch {
+        now: now + NEGATIVE,
+        ..fresh
+    };
+    assert_eq!(
+        expired
+            .get(CacheKey::Jre(21), 100, parse, Vec::is_empty, || Ok(
+                Vec::new()
+            ))
+            .unwrap()
+            .1,
+        Freshness::Live
     );
 }

@@ -10,6 +10,7 @@ use std::{
 
 use crate::projects::JavaCandidate;
 
+mod cache;
 mod catalog;
 mod install;
 mod transfer;
@@ -30,6 +31,14 @@ pub enum ArchiveFormat {
 pub enum JavaDownloadError {
     Cancelled,
     Network,
+    Dns,
+    Timeout,
+    Connection,
+    Tls,
+    Http,
+    Server,
+    RateLimited,
+    UnsafeResponse,
     Catalog,
     Integrity,
     Unsupported,
@@ -38,6 +47,27 @@ pub enum JavaDownloadError {
     Destination,
     Archive,
     Java,
+}
+
+impl JavaDownloadError {
+    pub(super) fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::Network
+                | Self::Dns
+                | Self::Timeout
+                | Self::Connection
+                | Self::Server
+                | Self::RateLimited
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JavaCatalogFreshness {
+    Live,
+    Cached,
+    Stale(JavaDownloadError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +126,7 @@ pub struct JavaVersionGroup {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JavaCatalog {
     pub kind: JavaKind,
+    pub freshness: JavaCatalogFreshness,
     pub packages: Vec<JavaPackage>,
     pub features: Vec<u32>,
     pub default_feature: Option<u32>,
@@ -150,7 +181,18 @@ pub fn load_java_catalog(
     feature: Option<u32>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<JavaCatalog, JavaDownloadError> {
-    catalog::load(kind, feature, cancel)
+    load_java_catalog_with_policy(kind, feature, false, cancel)
+}
+
+/// Повтор по явной команде игнорирует свежий снимок, но может сохранить
+/// последний проверенный результат при временной недоступности сервера.
+pub fn load_java_catalog_with_policy(
+    kind: JavaKind,
+    feature: Option<u32>,
+    force: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<JavaCatalog, JavaDownloadError> {
+    catalog::load(kind, feature, force, cancel)
 }
 
 /// Только явная команда пользователя. Размер и SHA-256 проверяет установщик
