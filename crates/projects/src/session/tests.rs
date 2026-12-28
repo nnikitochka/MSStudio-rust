@@ -697,8 +697,19 @@ fn full_dialog_geometries_are_global_independent_and_legacy_safe() {
         state.dialog_windows.get(DialogWindowKind::Materials),
         DialogWindowKind::Materials.default_geometry()
     );
+    let child = DialogWindowKind::JavaDownload;
+    let child_geometry = DialogWindowState {
+        size: SettingsWindowSize::from_points([510, 318]).unwrap(),
+        position: SettingsWindowPosition::from_basis_points([None, Some(3250)]).unwrap(),
+    };
+    assert!(state.dialog_windows.set(child, child_geometry));
+    assert_eq!(state.dialog_windows.get(kind), geometry);
     repo.save(&state).unwrap();
     assert_eq!(repo.load().unwrap(), state);
+    assert_eq!(
+        repo.load().unwrap().dialog_windows.get(child),
+        child_geometry
+    );
     let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for invalid in [
         serde_json::json!({"run_settings": {"size": [100, 100]}}),
@@ -711,6 +722,8 @@ fn full_dialog_geometries_are_global_independent_and_legacy_safe() {
         assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
     }
     assert!(state.dialog_windows.set(kind, kind.default_geometry()));
+    assert_eq!(state.dialog_windows.get(child), child_geometry);
+    assert!(state.dialog_windows.set(child, child.default_geometry()));
     repo.save(&state).unwrap();
     let reset: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(reset["state"].get("dialog_windows").is_none());

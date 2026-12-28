@@ -35,6 +35,7 @@ struct Seen {
     composing: bool,
 }
 
+#[derive(Default)]
 pub(super) struct Primary {
     target: Option<ButtonState>,
     raw_enter: bool,
@@ -126,13 +127,7 @@ pub(super) fn show<T>(
     fields: Fields,
     content: impl FnOnce(&mut Ui, &mut Primary) -> T,
 ) -> ModalResponse<T> {
-    let mut primary = Primary {
-        target: None,
-        raw_enter: false,
-        buttons: Vec::new(),
-        #[cfg(test)]
-        rects: Vec::new(),
-    };
+    let mut primary = Primary::default();
     let frame = ctx.cumulative_frame_nr();
     let layer = modal.area.layer();
     let (top, focus) = ctx.memory(|m| (m.top_modal_layer(), m.focused()));
@@ -230,6 +225,26 @@ pub(super) fn show<T>(
         );
     });
     response
+}
+
+/// Рисуем родительский диалог под дочерней модалью, не занимая обработку
+/// Enter и не меняя историю фокуса активного окна. Вызывающий не
+/// обрабатывает действия неинтерактивного родительского слоя.
+pub(super) fn show_frozen<T>(
+    mut modal: Modal,
+    ctx: &Context,
+    content: impl FnOnce(&mut Ui, &mut Primary) -> T,
+) -> ModalResponse<T> {
+    modal.area = modal.area.interactable(false);
+    let layer = modal.area.layer();
+    let focus = ctx.memory(|memory| memory.focused());
+    if let Some(focus) = focus
+        && focus_owner(ctx, layer, Some(focus)).0
+    {
+        ctx.memory_mut(|memory| memory.surrender_focus(focus));
+    }
+    let mut primary = Primary::default();
+    modal.show(ctx, |ui| content(ui, &mut primary))
 }
 
 /// Compact IDEA-style modal controls. Keep the existing modal action routing.
@@ -517,6 +532,86 @@ mod tests {
         assert_eq!(run(next, false, vec![event(false), release()]), 2);
         assert_eq!(run(next, true, vec![event(false), release()]), 2);
         assert_eq!(run(next, true, vec![event(false), release()]), 3);
+    }
+
+    #[test]
+    fn frozen_parent_preserves_nested_modal_enter_and_layer_ownership() {
+        let ctx = Context::default();
+        let parent = Id::unique("nested-parent");
+        let child = Id::unique("nested-child");
+        let mut parent_clicks = 0;
+        let mut child_clicks = 0;
+        let mut run = |nested: bool, events: Vec<Event>| {
+            let mut child_rect = None;
+            let _ = ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_max(pos2(0., 0.), pos2(800., 600.))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let parent_content = |ui: &mut Ui, primary: &mut Primary| {
+                        primary.footer_button(ui, "Parent", true)
+                    };
+                    if nested {
+                        let parent_response =
+                            show_frozen(Modal::new(parent), ui.ctx(), parent_content);
+                        assert!(!parent_response.inner);
+                        let response = show(
+                            Modal::new(child),
+                            ui.ctx(),
+                            Some(child),
+                            Fields::Preserve,
+                            |ui, primary| primary.footer_button(ui, "Child", true),
+                        );
+                        // Первый sizing pass законно невидим. Как только
+                        // слой опубликован, он обязан быть поверх родителя.
+                        if eframe::egui::AreaState::load(&ctx, child)
+                            .is_some_and(|state| state.interactable)
+                        {
+                            child_rect = Some(response.response.rect);
+                        }
+                        child_clicks += usize::from(response.inner);
+                    } else {
+                        let response = show(
+                            Modal::new(parent),
+                            ui.ctx(),
+                            Some(parent),
+                            Fields::Preserve,
+                            parent_content,
+                        );
+                        parent_clicks += usize::from(response.inner);
+                    }
+                },
+            );
+            if let Some(rect) = child_rect {
+                assert_eq!(
+                    ctx.layer_id_at(rect.center()).map(|layer| layer.id),
+                    Some(child)
+                );
+            }
+            (parent_clicks, child_clicks)
+        };
+        for _ in 0..3 {
+            assert_eq!(run(false, vec![]), (0, 0));
+        }
+        assert_eq!(run(false, vec![event(false), release()]), (1, 0));
+        // Первый кадр — sizing pass, следующий передаёт top_modal_layer;
+        // подтверждение допустимо только после уже видимого активного кадра.
+        assert_eq!(run(true, vec![event(false), release()]), (1, 0));
+        for _ in 0..3 {
+            assert_eq!(run(true, vec![]), (1, 0));
+        }
+        assert_eq!(run(true, vec![event(false), release()]), (1, 1));
+        for _ in 0..3 {
+            assert_eq!(run(false, vec![]), (1, 1));
+        }
+        assert_eq!(run(false, vec![event(false), release()]), (2, 1));
+        for _ in 0..4 {
+            assert_eq!(run(true, vec![]), (2, 1));
+        }
+        assert_eq!(run(true, vec![event(false), release()]), (2, 2));
     }
 
     #[test]

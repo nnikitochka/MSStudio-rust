@@ -29,10 +29,13 @@ impl Studio {
     pub(super) fn run_settings_modal(
         &self,
         ui: &mut Ui,
-        model: RunSettingsModel<'_>,
+        mut model: RunSettingsModel<'_>,
     ) -> DialogResult<RunSettingsAction> {
-        if let Some(download) = &model.download {
-            return self.java_download_modal(ui, download);
+        let frozen = model.download.is_some();
+        if frozen {
+            // Состояния каталога/установки принадлежат дочернему окну.
+            // При их смене форма параметров запуска не перестраивается.
+            model.busy = None;
         }
         let mut actions = Vec::new();
         let t = self.localization;
@@ -64,199 +67,200 @@ impl Studio {
             None,
             frame.total_margin().sum(),
         );
-        geometry.suppress_confirmation(ctx);
-        let response = modal_action::show(
-            Modal::new(id).area(geometry.area(id)).frame(frame),
-            ctx,
-            Some(stage),
-            Fields::Preserve,
-            |ui, primary| {
-                let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
-                let outer = frame.outer_rect(rect);
-                ui.set_clip_rect(ui.clip_rect().intersect(outer));
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::region(ui, "run.window", rect);
-                let stacked = rect.width() - 32. < 3. * metrics::DIALOG_BUTTON_WIDTH + 16.;
-                let footer_height = 20.
-                    + metrics::DIALOG_CONTROL_HEIGHT
-                    + if stacked {
-                        metrics::DIALOG_CONTROL_HEIGHT + 8.
-                    } else {
-                        0.
-                    };
-                let layout = dialog_geometry::chrome(ui, rect, footer_height, &self.palette);
-                let mut header_ui = section(
-                    ui,
-                    id.with("header"),
-                    layout
-                        .header
-                        .shrink2(vec2(16., 0.).min(layout.header.size() / 4.)),
-                    Layout::left_to_right(Align::Center),
-                );
-                let badge = header::title_with_build(
-                    &mut header_ui,
-                    t.text(Key::RunSettingsTitle),
-                    model.name,
-                    &self.palette,
-                );
+        if !frozen {
+            geometry.suppress_confirmation(ctx);
+        }
+        let modal = Modal::new(id).area(geometry.area(id)).frame(frame);
+        let content = |ui: &mut Ui, primary: &mut modal_action::Primary| {
+            let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+            let outer = frame.outer_rect(rect);
+            ui.set_clip_rect(ui.clip_rect().intersect(outer));
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::region(ui, "run.window", rect);
+            let stacked = rect.width() - 32. < 3. * metrics::DIALOG_BUTTON_WIDTH + 16.;
+            let footer_height = 20.
+                + metrics::DIALOG_CONTROL_HEIGHT
+                + if stacked {
+                    metrics::DIALOG_CONTROL_HEIGHT + 8.
+                } else {
+                    0.
+                };
+            let layout = dialog_geometry::chrome(ui, rect, footer_height, &self.palette);
+            let mut header_ui = section(
+                ui,
+                id.with("header"),
+                layout
+                    .header
+                    .shrink2(vec2(16., 0.).min(layout.header.size() / 4.)),
+                Layout::left_to_right(Align::Center),
+            );
+            let badge = header::title_with_build(
+                &mut header_ui,
+                t.text(Key::RunSettingsTitle),
+                model.name,
+                &self.palette,
+            );
 
-                let body_rect = layout
-                    .body
-                    .shrink2(vec2(16., 8.).min(layout.body.size() / 4.));
-                let mut body =
-                    section(ui, id.with("body"), body_rect, Layout::top_down(Align::Min));
-                modal_action::dialog_style(&mut body);
-                let content_width = (body_rect.width() - metrics::SCROLLBAR_WIDTH - 5.).max(1.);
-                let scroll = ScrollArea::vertical()
-                    .id_salt(id.with(("body-scroll", model.tab as u8)))
-                    .max_height(body_rect.height())
-                    .min_scrolled_height(0.)
-                    .auto_shrink([false, false])
-                    .show_island(&mut body, |ui| {
-                        ui.set_width(content_width);
-                        if let Some(key) = model.notice {
-                            ui.colored_label(color(self.palette.danger), t.text(key));
-                        }
-                        if let Some(key) = model.busy.filter(|_| !discovering) {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(t.text(key));
-                            });
-                        }
-                        ui.add_enabled_ui(editable, |ui| {
-                            // Завершить ввод текущей вкладки до перехода на другую.
-                            let mut tab_action = None;
-                            ui.horizontal_wrapped(|ui| {
-                                for (tab, key) in [
-                                    (RunSettingsTab::Jvm, Key::RunSettingsJvm),
-                                    (RunSettingsTab::Program, Key::RunSettingsProgram),
-                                    (RunSettingsTab::Java, Key::RunSettingsJava),
-                                ] {
-                                    if ui.selectable_label(model.tab == tab, t.text(key)).clicked()
-                                        && model.tab != tab
-                                    {
-                                        tab_action = Some(RunSettingsAction::Tab(tab));
-                                    }
+            let body_rect = layout
+                .body
+                .shrink2(vec2(16., 8.).min(layout.body.size() / 4.));
+            let mut body = section(ui, id.with("body"), body_rect, Layout::top_down(Align::Min));
+            modal_action::dialog_style(&mut body);
+            let content_width = (body_rect.width() - metrics::SCROLLBAR_WIDTH - 5.).max(1.);
+            let scroll = ScrollArea::vertical()
+                .id_salt(id.with(("body-scroll", model.tab as u8)))
+                .max_height(body_rect.height())
+                .min_scrolled_height(0.)
+                .auto_shrink([false, false])
+                .show_island(&mut body, |ui| {
+                    ui.set_width(content_width);
+                    if let Some(key) = model.notice {
+                        ui.colored_label(color(self.palette.danger), t.text(key));
+                    }
+                    if let Some(key) = model.busy.filter(|_| !discovering) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t.text(key));
+                        });
+                    }
+                    ui.add_enabled_ui(editable, |ui| {
+                        // Завершить ввод текущей вкладки до перехода на другую.
+                        let mut tab_action = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (tab, key) in [
+                                (RunSettingsTab::Jvm, Key::RunSettingsJvm),
+                                (RunSettingsTab::Program, Key::RunSettingsProgram),
+                                (RunSettingsTab::Java, Key::RunSettingsJava),
+                            ] {
+                                if ui.selectable_label(model.tab == tab, t.text(key)).clicked()
+                                    && model.tab != tab
+                                {
+                                    tab_action = Some(RunSettingsAction::Tab(tab));
                                 }
-                            });
-                            ui.separator();
-                            match model.tab {
-                                RunSettingsTab::Jvm => {
-                                    ui.weak(t.text(Key::RunSettingsMemory));
-                                    self.heap_adjuster(
-                                        ui,
-                                        HeapKind::Initial,
-                                        model.draft.initial,
-                                        Key::RunSettingsInitial,
-                                        primary,
-                                        &mut actions,
-                                    );
-                                    self.heap_adjuster(
-                                        ui,
-                                        HeapKind::Maximum,
-                                        model.draft.maximum,
-                                        Key::RunSettingsMaximum,
-                                        primary,
-                                        &mut actions,
-                                    );
-                                    self.arguments_table(
-                                        ui,
-                                        ArgumentTable::Jvm,
-                                        &model,
-                                        body_rect.height(),
-                                        primary,
-                                        &mut actions,
-                                    );
-                                }
-                                RunSettingsTab::Program => self.arguments_table(
+                            }
+                        });
+                        ui.separator();
+                        match model.tab {
+                            RunSettingsTab::Jvm => {
+                                ui.weak(t.text(Key::RunSettingsMemory));
+                                self.heap_adjuster(
                                     ui,
-                                    ArgumentTable::Program,
+                                    HeapKind::Initial,
+                                    model.draft.initial,
+                                    Key::RunSettingsInitial,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.heap_adjuster(
+                                    ui,
+                                    HeapKind::Maximum,
+                                    model.draft.maximum,
+                                    Key::RunSettingsMaximum,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.arguments_table(
+                                    ui,
+                                    ArgumentTable::Jvm,
                                     &model,
                                     body_rect.height(),
                                     primary,
                                     &mut actions,
-                                ),
-                                RunSettingsTab::Java => {
-                                    self.run_java_settings(ui, &model, primary, &mut actions)
-                                }
+                                );
                             }
-                            if let Some(action) = tab_action {
-                                actions.push(action);
+                            RunSettingsTab::Program => self.arguments_table(
+                                ui,
+                                ArgumentTable::Program,
+                                &model,
+                                body_rect.height(),
+                                primary,
+                                &mut actions,
+                            ),
+                            RunSettingsTab::Java => {
+                                self.run_java_settings(ui, &model, primary, &mut actions)
                             }
-                        });
-                        ui.weak(t.text(Key::RunSettingsHint));
+                        }
+                        if let Some(action) = tab_action {
+                            actions.push(action);
+                        }
                     });
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::scroll(&body, "run.scroll.viewport", &scroll);
-                let _ = scroll;
+                    ui.weak(t.text(Key::RunSettingsHint));
+                });
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::scroll(&body, "run.scroll.viewport", &scroll);
+            let _ = scroll;
 
-                let footer_rect = layout
-                    .footer
-                    .shrink2(vec2(16., 10.).min(layout.footer.size() / 4.));
-                let mut footer = section(
-                    ui,
-                    id.with("footer"),
-                    footer_rect,
-                    Layout::top_down(Align::Min),
-                );
-                modal_action::dialog_style(&mut footer);
-                let reset = t.text(Key::RunSettingsReset);
-                let cancel = t.text(Key::RunSettingsCancel);
-                let draw_end =
-                    |ui: &mut Ui,
-                     primary: &mut modal_action::Primary,
-                     actions: &mut Vec<RunSettingsAction>| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (_cancel_response, cancel_clicked) =
-                                primary.secondary(ui, cancel, !saving, run_button(cancel));
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::response(
-                                ui,
-                                "run.footer.cancel",
-                                &_cancel_response,
-                            );
-                            if cancel_clicked {
-                                actions.push(RunSettingsAction::Cancel);
-                            }
-                            if primary.footer_button(
-                                ui,
-                                t.text(Key::RunSettingsOk),
-                                editable && !discovering && model.can_save,
-                            ) {
-                                actions.push(RunSettingsAction::Save);
-                            }
-                        });
-                    };
-                if stacked {
-                    if primary
-                        .secondary(&mut footer, reset, editable, run_button(reset))
-                        .1
-                    {
+            let footer_rect = layout
+                .footer
+                .shrink2(vec2(16., 10.).min(layout.footer.size() / 4.));
+            let mut footer = section(
+                ui,
+                id.with("footer"),
+                footer_rect,
+                Layout::top_down(Align::Min),
+            );
+            modal_action::dialog_style(&mut footer);
+            let reset = t.text(Key::RunSettingsReset);
+            let cancel = t.text(Key::RunSettingsCancel);
+            let draw_end = |ui: &mut Ui,
+                            primary: &mut modal_action::Primary,
+                            actions: &mut Vec<RunSettingsAction>| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (_cancel_response, cancel_clicked) =
+                        primary.secondary(ui, cancel, !saving, run_button(cancel));
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::response(
+                        ui,
+                        "run.footer.cancel",
+                        &_cancel_response,
+                    );
+                    if cancel_clicked {
+                        actions.push(RunSettingsAction::Cancel);
+                    }
+                    if primary.footer_button(
+                        ui,
+                        t.text(Key::RunSettingsOk),
+                        editable && !discovering && model.can_save,
+                    ) {
+                        actions.push(RunSettingsAction::Save);
+                    }
+                });
+            };
+            if stacked {
+                if primary
+                    .secondary(&mut footer, reset, editable, run_button(reset))
+                    .1
+                {
+                    actions.push(RunSettingsAction::Reset);
+                }
+                draw_end(&mut footer, primary, &mut actions);
+            } else {
+                footer.horizontal(|ui| {
+                    if primary.secondary(ui, reset, editable, run_button(reset)).1 {
                         actions.push(RunSettingsAction::Reset);
                     }
-                    draw_end(&mut footer, primary, &mut actions);
-                } else {
-                    footer.horizontal(|ui| {
-                        if primary.secondary(ui, reset, editable, run_button(reset)).1 {
-                            actions.push(RunSettingsAction::Reset);
-                        }
-                        draw_end(ui, primary, &mut actions);
-                    });
-                }
-                // Заголовок целиком владеет перетаскиванием, поэтому
-                // подсказка плашки привязана к этому же владельцу ввода.
-                if let (Some(badge), Some(grip)) =
+                    draw_end(ui, primary, &mut actions);
+                });
+            }
+            // Заголовок целиком владеет перетаскиванием, поэтому
+            // подсказка плашки привязана к этому же владельцу ввода.
+            if !frozen
+                && let (Some(badge), Some(grip)) =
                     (badge, geometry.handles(ui, id, outer, layout.header, None))
-                    && grip.hovered()
-                    && ui
-                        .ctx()
-                        .pointer_hover_pos()
-                        .is_some_and(|pointer| badge.contains(pointer))
-                {
-                    grip.on_hover_text_at_pointer(model.name);
-                }
-            },
-        );
+                && grip.hovered()
+                && ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|pointer| badge.contains(pointer))
+            {
+                grip.on_hover_text_at_pointer(model.name);
+            }
+        };
+        if let Some(download) = &model.download {
+            modal_action::show_frozen(modal, ctx, content);
+            return self.java_download_modal(ui, download);
+        }
+        let response = modal_action::show(modal, ctx, Some(stage), Fields::Preserve, content);
         if !saving
             && response.is_top_modal
             && !response.any_popup_open

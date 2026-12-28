@@ -284,12 +284,14 @@ impl Studio {
         }
         if let Some(settings) = self.presentation.run_settings_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
+            let kind = if settings.download.is_some() {
+                msstudio::session::DialogWindowKind::JavaDownload
+            } else {
+                msstudio::session::DialogWindowKind::RunSettings
+            };
             let result = self.run_settings_modal(ui, settings);
             if let Some(geometry) = result.geometry {
-                let effect = self.presentation.set_dialog_window_geometry(
-                    msstudio::session::DialogWindowKind::RunSettings,
-                    geometry,
-                );
+                let effect = self.presentation.set_dialog_window_geometry(kind, geometry);
                 self.apply_effect(ui.ctx(), effect);
             }
             for action in result.actions {

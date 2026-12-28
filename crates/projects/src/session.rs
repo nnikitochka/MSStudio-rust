@@ -141,6 +141,7 @@ impl SettingsSidebarWidth {
 pub enum DialogWindowKind {
     Settings,
     RunSettings,
+    JavaDownload,
     Projects,
     Materials,
 }
@@ -161,6 +162,7 @@ impl DialogWindowKind {
         let points = match self {
             Self::Settings => [700, 370],
             Self::RunSettings => [590, 436],
+            Self::JavaDownload => [486, 320],
             Self::Projects => [508, 410],
             Self::Materials => [572, 500],
         };

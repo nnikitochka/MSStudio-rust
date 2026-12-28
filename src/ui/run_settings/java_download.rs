@@ -1,7 +1,8 @@
 //! Форма загрузки Java по эталону IDEA: версия, поставщик и путь.
 use super::{
-    DialogResult, Studio, color,
+    DialogResult, Geometry, Preferences, Studio, color, dialog_geometry,
     modal_action::{self, Fields},
+    section,
 };
 use crate::ui::scroll::IslandScrollArea;
 use crate::{
@@ -10,12 +11,13 @@ use crate::{
     theme::metrics,
 };
 use eframe::egui::{
-    self, Align, Button, ComboBox, Frame, Layout, Modal, ProgressBar, ScrollArea, TextEdit,
+    self, Align, Button, ComboBox, Frame, Layout, Modal, ProgressBar, ScrollArea, Sense, TextEdit,
     TextFormat, Ui, WidgetText, vec2,
 };
 use msstudio::{
     java_download::{JavaKind, JavaPackage, JavaProgressStage},
     projects::MAX_RUN_ROW_BYTES,
+    session::DialogWindowKind,
 };
 
 impl Studio {
@@ -26,27 +28,67 @@ impl Studio {
     ) -> DialogResult<RunSettingsAction> {
         let t = self.localization;
         let ctx = parent.ctx();
-        let id = egui::Id::unique("run-settings-java-download");
-        let width = (ctx.content_rect().width() - 48.).clamp(120., 462.);
+        let kind = DialogWindowKind::JavaDownload;
+        let id = dialog_geometry::dialog_id(kind);
+        let frame = Frame::popup(parent.style()).inner_margin(0);
+        let preferred = self.presentation.dialog_window_geometry(kind);
+        let geometry = Geometry::prepare(
+            ctx,
+            id,
+            Preferences {
+                size: preferred.size,
+                position: preferred.position,
+                sidebar: None,
+            },
+            None,
+            frame.total_margin().sum(),
+        );
+        geometry.suppress_confirmation(ctx);
         let mut actions = Vec::new();
         let busy = model.loading || model.installing || model.browsing;
         let response = modal_action::show(
-            Modal::new(id).frame(Frame::popup(parent.style()).inner_margin(12)),
+            Modal::new(id).area(geometry.area(id)).frame(frame),
             ctx,
             Some(id.with((model.kind as u8, model.loading, model.installing))),
             Fields::Preserve,
             |ui, primary| {
-                modal_action::dialog_style(ui);
-                ui.set_width(width);
-                modal_action::title(ui, t.text(Key::JavaDownloadTitle));
-                ui.separator();
-                let height = (ctx.content_rect().height() - 155.).max(60.);
+                let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+                let outer = frame.outer_rect(rect);
+                ui.set_clip_rect(ui.clip_rect().intersect(outer));
+                #[cfg(test)]
+                crate::ui::test_support::ui_lab::observe::region(ui, "java-download.window", rect);
+                let stacked = rect.width() - 32. < 2. * metrics::DIALOG_BUTTON_WIDTH + 8.;
+                let footer_height = 20.
+                    + metrics::DIALOG_CONTROL_HEIGHT
+                    + if stacked {
+                        metrics::DIALOG_CONTROL_HEIGHT + 8.
+                    } else {
+                        0.
+                    };
+                let layout = dialog_geometry::chrome(ui, rect, footer_height, &self.palette);
+                let mut header = section(
+                    ui,
+                    id.with("header"),
+                    layout
+                        .header
+                        .shrink2(vec2(16., 0.).min(layout.header.size() / 4.)),
+                    Layout::left_to_right(Align::Center),
+                );
+                modal_action::title(&mut header, t.text(Key::JavaDownloadTitle));
+                let body_rect = layout
+                    .body
+                    .shrink2(vec2(16., 8.).min(layout.body.size() / 4.));
+                let mut body =
+                    section(ui, id.with("body"), body_rect, Layout::top_down(Align::Min));
+                modal_action::dialog_style(&mut body);
+                let content_width = (body_rect.width() - metrics::SCROLLBAR_WIDTH - 5.).max(1.);
                 ScrollArea::vertical()
                     .id_salt(id.with("form"))
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show_island(ui, |ui| {
-                        ui.set_width(width - metrics::SCROLLBAR_WIDTH - 5.);
+                    .max_height(body_rect.height())
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, false])
+                    .show_island(&mut body, |ui| {
+                        ui.set_width(content_width);
                         if let Some(key) = model.notice {
                             ui.colored_label(color(self.palette.danger), t.text(key));
                         }
@@ -69,39 +111,55 @@ impl Studio {
                             self.java_download_progress(ui, model);
                         }
                     });
-                modal_action::footer(ui, |ui| {
-                    let cancel = t.text(if model.cancelled {
-                        Key::JavaDownloadCancelling
-                    } else {
-                        Key::RunSettingsCancel
-                    });
+                let footer_rect = layout
+                    .footer
+                    .shrink2(vec2(16., 10.).min(layout.footer.size() / 4.));
+                let mut footer = section(
+                    ui,
+                    id.with("footer"),
+                    footer_rect,
+                    Layout::top_down(Align::Min),
+                );
+                modal_action::dialog_style(&mut footer);
+                let cancel = t.text(if model.cancelled {
+                    Key::JavaDownloadCancelling
+                } else {
+                    Key::RunSettingsCancel
+                });
+                // Обе кнопки занимают фиксированное место независимо от
+                // состояния worker; на тесном экране размещаем их столбцом.
+                let retry = model.selected.is_none() && model.notice.is_some();
+                let key = if retry {
+                    Key::JavaDownloadRetry
+                } else {
+                    Key::JavaDownloadButton
+                };
+                let footer_layout = if stacked {
+                    Layout::top_down(Align::Max)
+                } else {
+                    Layout::right_to_left(Align::Center)
+                };
+                footer.with_layout(footer_layout, |ui| {
                     if primary
                         .secondary(
                             ui,
                             cancel,
                             !model.cancelled && !model.browsing,
-                            modal_action::dialog_button(cancel),
+                            modal_action::dialog_button(cancel).truncate(),
                         )
                         .1
                     {
                         actions.push(RunSettingsAction::Download(JavaDownloadAction::Cancel));
                     }
-                    if !busy {
-                        let retry = model.selected.is_none() && model.notice.is_some();
-                        let key = if retry {
-                            Key::JavaDownloadRetry
+                    if primary.footer_button(ui, t.text(key), !busy && (retry || model.can_start)) {
+                        actions.push(RunSettingsAction::Download(if retry {
+                            JavaDownloadAction::Retry
                         } else {
-                            Key::JavaDownloadButton
-                        };
-                        if primary.footer_button(ui, t.text(key), retry || model.can_start) {
-                            actions.push(RunSettingsAction::Download(if retry {
-                                JavaDownloadAction::Retry
-                            } else {
-                                JavaDownloadAction::Start
-                            }));
-                        }
+                            JavaDownloadAction::Start
+                        }));
                     }
                 });
+                geometry.handles(ui, id, outer, layout.header, None);
             },
         );
         if response.is_top_modal
@@ -115,7 +173,7 @@ impl Studio {
         }
         DialogResult {
             actions,
-            geometry: None,
+            geometry: geometry.window_commit(),
         }
     }
 
