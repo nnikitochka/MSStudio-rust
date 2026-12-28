@@ -64,7 +64,9 @@ pub use logs::{
     LogIdentity, LogListing, LogPage, LogScope, LogSearchResult, LogSeverityCounts, LogWindow,
     LogsRepository, MAX_QUERY_CHARS, OpenLog,
 };
-pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
+pub use materials::{
+    CatalogKind, MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind,
+};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use naming::{
     EntryKind, NameChange, NameEditing, NameFailure, NameInput, NameIntent, NameRequest,
