@@ -57,6 +57,7 @@ impl Fixture {
             package,
             &self.destination,
             &self.server,
+            &[],
             cancel,
             progress,
             |out| out.write_all(archive).map_err(|_| Error::Network),
@@ -287,6 +288,7 @@ fn existing_folder_and_server_descendants_are_rejected_before_fetch() {
             &package,
             destination,
             &fixture.server,
+            &[],
             &AtomicBool::new(false),
             &|_| {},
             |_| panic!("unexpected fetch"),
@@ -475,6 +477,87 @@ fn replacing_validated_source_cannot_publish_new_directory_at_the_same_name() {
             fs::create_dir(&old).unwrap();
             fs::write(old.join("foreign"), b"must not be published").unwrap();
         }),
+        Err(Error::Destination)
+    );
+    fixture.assert_clean(false);
+}
+
+#[test]
+fn rejects_another_registered_server_before_creating_ancestors_or_fetching() {
+    let fixture = Fixture::new();
+    let foreign = fixture.server.with_file_name("Another-Server");
+    fs::create_dir(&foreign).unwrap();
+    let archive = gzip(base_tar(JavaKind::Jre), &[]);
+    let package = package(&archive, ArchiveFormat::TarGz, JavaKind::Jre);
+    let cancel = AtomicBool::new(false);
+    let run = |destination: &Path| {
+        install(
+            &package,
+            destination,
+            &fixture.server,
+            std::slice::from_ref(&foreign),
+            &cancel,
+            &|_| {},
+            |_| panic!("unexpected fetch"),
+        )
+    };
+    assert_eq!(run(&foreign.join("nested/jdk")), Err(Error::Destination));
+    #[cfg(windows)]
+    {
+        let alias = foreign.with_file_name("another-server");
+        assert_eq!(run(&alias.join("nested/jdk")), Err(Error::Destination));
+    }
+    assert!(fs::read_dir(&foreign).unwrap().next().is_none());
+    fixture.assert_clean(false);
+}
+
+#[test]
+fn absent_protected_root_does_not_block_install_in_disjoint_directory() {
+    let fixture = Fixture::new();
+    let volume = fixture.server.with_file_name("another-volume");
+    fs::create_dir(&volume).unwrap();
+    let absent = volume.join("absent-server");
+    let archive = gzip(base_tar(JavaKind::Jre), &[]);
+    let package = package(&archive, ArchiveFormat::TarGz, JavaKind::Jre);
+    let cancel = AtomicBool::new(false);
+
+    let run = |destination: &Path| {
+        install(
+            &package,
+            destination,
+            &fixture.server,
+            std::slice::from_ref(&absent),
+            &cancel,
+            &|_| {},
+            |out| out.write_all(&archive).map_err(|_| Error::Network),
+        )
+    };
+    assert_eq!(run(&absent.join("nested/jdk")), Err(Error::Destination));
+    // Не угадываем коллизию отсутствующего имени через иной регистр тома.
+    assert_eq!(run(&volume.join("ABSENT-SERVER")), Err(Error::Destination));
+    run(&fixture.destination).unwrap();
+    assert!(fs::read_dir(&volume).unwrap().next().is_none());
+    fixture.assert_clean(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_protected_root_is_not_treated_as_missing() {
+    let fixture = Fixture::new();
+    let foreign = fixture.server.with_file_name("Another-Server");
+    std::os::unix::fs::symlink("not-present", &foreign).unwrap();
+    let archive = gzip(base_tar(JavaKind::Jre), &[]);
+    let package = package(&archive, ArchiveFormat::TarGz, JavaKind::Jre);
+    assert_eq!(
+        install(
+            &package,
+            &fixture.destination,
+            &fixture.server,
+            std::slice::from_ref(&foreign),
+            &AtomicBool::new(false),
+            &|_| {},
+            |_| panic!("unexpected fetch")
+        ),
         Err(Error::Destination)
     );
     fixture.assert_clean(false);

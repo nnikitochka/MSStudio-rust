@@ -49,6 +49,7 @@ pub(super) fn install(
     package: &JavaPackage,
     destination: &Path,
     server_root: &Path,
+    protected_roots: &[PathBuf],
     cancel: &AtomicBool,
     report: &dyn Fn(JavaProgress),
     fetch: impl FnOnce(&mut dyn Write) -> Result<(), Error>,
@@ -68,7 +69,7 @@ pub(super) fn install(
     // каталога: относительные префиксы валидируются отдельно от назначения.
     let package_root = prefix(package.package_root_prefix.as_deref())?;
     let java_home = prefix(package.package_to_java_home_prefix.as_deref())?;
-    let target = destination::Target::prepare(destination, server_root)?;
+    let target = destination::Target::prepare(destination, server_root, protected_roots)?;
     let server_root = target.server_root();
     let stage = stage::Stage::create(&target)?;
     let mut stream = stage.archive()?;
