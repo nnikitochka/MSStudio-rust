@@ -119,6 +119,14 @@ fn executable_path(input: &Path, root: &Path) -> Result<PathBuf, RunSettingsErro
 }
 
 fn candidate_executable(path: &Path, root: &Path) -> Result<PathBuf, RunSettingsError> {
+    candidate_with_layout(path, root, cfg!(target_os = "macos"))
+}
+
+fn candidate_with_layout(
+    path: &Path,
+    root: &Path,
+    mac_bundles: bool,
+) -> Result<PathBuf, RunSettingsError> {
     if !admissible(path) || path.starts_with(root) {
         return Err(RunSettingsError::Java);
     }
@@ -127,7 +135,7 @@ fn candidate_executable(path: &Path, root: &Path) -> Result<PathBuf, RunSettings
     {
         return Ok(java);
     }
-    resolve_java_home(path, root, cfg!(target_os = "macos"))
+    resolve_java_home(path, root, mac_bundles)
 }
 
 fn resolve_java_home(
@@ -150,11 +158,7 @@ fn describe(java: PathBuf, legacy_budget: &mut u64) -> JavaCandidate {
     let home = java.parent().and_then(Path::parent);
     let release = home.and_then(|home| metadata::read(home, legacy_budget));
     let label = match &release {
-        Some(release) => format!(
-            "{} {}",
-            release.vendor.as_deref().unwrap_or("Java"),
-            release.version
-        ),
+        Some(release) => release.display_label(),
         None => {
             let name = home
                 .and_then(Path::file_name)
@@ -191,7 +195,7 @@ pub fn sort_java_candidates(candidates: &mut [JavaCandidate]) {
 
 /// Ограниченный обход известных путей на существующем файловом worker.
 pub fn discover_java(root: &Path) -> Vec<JavaCandidate> {
-    discover(locations::current(), root)
+    discover(locations::current(root), root)
 }
 
 fn discover(locations: locations::Locations, root: &Path) -> Vec<JavaCandidate> {
@@ -201,6 +205,7 @@ fn discover(locations: locations::Locations, root: &Path) -> Vec<JavaCandidate> 
         seen: HashSet::new(),
         entries: MAX_ENTRIES,
         legacy_budget: MAX_LEGACY_READ,
+        mac_bundles: cfg!(target_os = "macos"),
     };
     for path in locations.exact {
         scan.add(&path);
@@ -228,6 +233,7 @@ struct Scan<'a> {
     seen: HashSet<PathBuf>,
     entries: usize,
     legacy_budget: u64,
+    mac_bundles: bool,
 }
 
 impl Scan<'_> {
@@ -239,11 +245,23 @@ impl Scan<'_> {
         if self.found.len() >= MAX_CANDIDATES {
             return false;
         }
-        let Ok(java) = candidate_executable(input, self.root) else {
+        let Ok(java) = candidate_with_layout(input, self.root, self.mac_bundles) else {
             return false;
+        };
+        let java = if self.mac_bundles {
+            mac_release_home(&java, self.root).unwrap_or(java)
+        } else {
+            java
         };
         if !self.seen.insert(java.clone()) {
             return self.found.iter().any(|candidate| candidate.path == java);
+        }
+        if !java
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|home| runtime_layout(home, self.root, self.mac_bundles))
+        {
+            return false;
         }
         let candidate = describe(java, &mut self.legacy_budget);
         // PATH is allowed to be a shim; it remains a separate launch choice.
@@ -255,19 +273,8 @@ impl Scan<'_> {
         true
     }
 
-    fn checked_directory(&self, path: &Path) -> Option<PathBuf> {
-        if !admissible(path) || path.starts_with(self.root) {
-            return None;
-        }
-        // Preserve the registered-drive/no-reparse enumeration policy on Windows.
-        #[cfg(windows)]
-        let _pinned = crate::project_files::safe_open::windows::PinnedDir::open(path).ok()?;
-        let real = path.canonicalize().ok()?;
-        (admissible(&real) && !real.starts_with(self.root)).then_some(real)
-    }
-
     fn installations(&mut self, path: &Path) {
-        let Some(path) = self.checked_directory(path) else {
+        let Some(path) = checked_directory(path, self.root) else {
             return;
         };
         if self.add(&path) {
@@ -325,16 +332,82 @@ impl Scan<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, not(windows))))]
     fn brew(&mut self, path: &Path) {
-        let Some(path) = self.checked_directory(path) else {
+        let Some(path) = checked_directory(path, self.root) else {
             return;
         };
         self.directories(&path, |scan, child| {
-            let name = child.file_name().and_then(OsStr::to_str);
-            if name.is_some_and(|name| name == "openjdk" || name.starts_with("openjdk@")) {
-                scan.installations(&child.join("libexec"));
-            }
+            // brew formulas are not limited to names starting with openjdk.
+            scan.installations(&child.join("libexec"));
         });
     }
+}
+
+fn checked_directory(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !admissible(path) || path.starts_with(root) {
+        return None;
+    }
+    #[cfg(windows)]
+    let _pinned = crate::project_files::safe_open::windows::PinnedDir::open(path).ok()?;
+    let real = path.canonicalize().ok()?;
+    (admissible(&real) && !real.starts_with(root) && real.is_dir()).then_some(real)
+}
+
+fn runtime_layout(home: &Path, root: &Path, mac_bundles: bool) -> bool {
+    use crate::project_files::safe_open::open_regular_file;
+    // IDEA требует структуру JDK; MS Studio запускает и обычный JRE, и jlink.
+    [
+        "lib/modules",
+        "lib/jrt-fs.jar",
+        "jre/lib/rt.jar",
+        "lib/rt.jar",
+        "jre/lib/vm.jar",
+    ]
+    .into_iter()
+    .any(|relative| open_regular_file(home, Path::new(relative)).is_ok())
+        || ["modules/java.base", "classes"]
+            .into_iter()
+            .any(|relative| {
+                checked_directory(&home.join(relative), root)
+                    .is_some_and(|real| real.starts_with(home))
+            })
+        || (mac_bundles
+            && home
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Home"))
+            && home.parent().is_some_and(|parent| {
+                checked_directory(parent, root).is_some()
+                    && open_regular_file(parent, Path::new("Classes/classes.jar")).is_ok()
+            }))
+}
+
+// Некоторые SDKMAN Zulu на macOS имеют фасадный home с release-ссылкой.
+// Разрешаем только настоящий разрешённый home с файлом release и launcher,
+// не читаем произвольный файл и не подменяем явный ручной выбор.
+#[cfg(not(windows))]
+fn mac_release_home(java: &Path, root: &Path) -> Option<PathBuf> {
+    let home = java.parent()?.parent()?;
+    let release = home.join("release");
+    if !fs::symlink_metadata(&release)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let target = release.canonicalize().ok()?;
+    if target.file_name()? != OsStr::new("release") {
+        return None;
+    }
+    let real_home = checked_directory(target.parent()?, root)?;
+    crate::project_files::safe_open::open_regular_file(&real_home, Path::new("release")).ok()?;
+    let launcher = resolve_java_home(&real_home, root, true).ok()?;
+    (launcher.parent()?.parent()? == real_home && runtime_layout(&real_home, root, true))
+        .then_some(launcher)
+}
+
+#[cfg(windows)]
+fn mac_release_home(_java: &Path, _root: &Path) -> Option<PathBuf> {
+    None
 }

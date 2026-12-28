@@ -607,7 +607,7 @@ fn run_settings_java_is_explicit_local_executable_and_reads_bounded_release() {
     .unwrap();
     let candidate = validate_local_java(&home, &root).unwrap();
     assert_eq!(candidate.path, java);
-    assert_eq!(candidate.label, "Test Vendor 21.0.4");
+    assert_eq!(candidate.label, "Java 21.0.4");
     fs::write(home.join("release"), vec![b'x'; 17 * 1024]).unwrap();
     assert_eq!(validate_local_java(&java, &root).unwrap().label, "jdk (?)");
     assert_eq!(

@@ -295,10 +295,7 @@ mod tests {
         )
         .unwrap();
         let root = area.dir("server");
-        assert_eq!(
-            validate_local_java(&java, &root).unwrap().label,
-            "Fixture 25"
-        );
+        assert_eq!(validate_local_java(&java, &root).unwrap().label, "Java 25");
         fs::create_dir(root.join("bin")).unwrap();
         let untrusted = root.join("bin/java.exe");
         fs::write(&untrusted, b"not executed").unwrap();

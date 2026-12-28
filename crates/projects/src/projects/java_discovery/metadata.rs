@@ -19,14 +19,16 @@ pub struct JavaRelease {
     pub version: String,
     pub vendor: Option<String>,
     pub architecture: Option<String>,
+    variant: Option<&'static str>,
+    graal_version: Option<String>,
     order: VersionOrder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct VersionOrder {
-    numbers: [u32; 4],
-    stable: bool,
+    numbers: [u32; 3],
     build: u32,
+    stable: bool,
 }
 
 impl VersionOrder {
@@ -43,7 +45,7 @@ impl VersionOrder {
         let base = &value[..base_end];
         let tail = &value[base_end..];
         let legacy = base.strip_prefix("1.");
-        let mut numbers = [0; 4];
+        let mut numbers = [0; 3];
         let mut components = legacy.unwrap_or(base).split(['.', '_']);
         for number in &mut numbers {
             let Some(part) = components.next() else {
@@ -51,34 +53,80 @@ impl VersionOrder {
             };
             *number = part.parse().ok()?;
         }
-        if numbers[0] == 0 || components.next().is_some() {
+        // IDEA JavaVersion игнорирует четвертый downstream-компонент в
+        // представлении и сравнении; полное исходное значение хранится отдельно.
+        if numbers[0] == 0
+            || components
+                .next()
+                .is_some_and(|part| part.parse::<u32>().is_err())
+            || components.next().is_some()
+        {
             return None;
         }
-        // Java 8: 1.8.0_502 and 1.8.0_502-b08. Early access precedes
-        // the corresponding GA even if the build number is higher.
+        // JavaVersion учитывает номер сборки перед признаком EA;
+        // обычные суффиксы поставщика (например LTS) не являются EA.
         let (pre, modern_build) = tail
             .split_once('+')
             .map_or((tail, None), |(pre, build)| (pre, Some(build)));
         if pre == "-" {
             return None;
         }
-        let legacy_build = legacy.is_some()
-            && pre.strip_prefix("-b").is_some_and(|build| {
-                !build.is_empty() && build.bytes().all(|byte| byte.is_ascii_digit())
-            });
+        let early_access = ["-ea", "-internal"].into_iter().any(|prefix| {
+            pre.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        });
+        let legacy_build = legacy
+            .and_then(|_| pre.rsplit_once("-b"))
+            .map(|(_, digits)| digits)
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
         let build = if let Some(build) = modern_build {
             let digits = build.split('-').next()?;
             digits.parse().ok()?
-        } else if legacy_build {
-            pre[2..].parse().ok()?
+        } else if let Some(digits) = legacy_build {
+            digits.parse().ok()?
         } else {
             0
         };
         Some(Self {
             numbers,
-            stable: legacy_build || !tail.starts_with('-'),
+            stable: !early_access,
             build,
         })
+    }
+
+    fn display(self) -> String {
+        let [feature, minor, update] = self.numbers;
+        let mut result = if feature <= 8 {
+            format!("1.{feature}")
+        } else {
+            feature.to_string()
+        };
+        if feature <= 8 {
+            if minor > 0 || update > 0 || !self.stable || self.build > 0 {
+                result.push_str(&format!(".{minor}"));
+            }
+            if update > 0 {
+                result.push_str(&format!("_{update}"));
+            }
+        } else {
+            if minor > 0 || update > 0 {
+                result.push_str(&format!(".{minor}"));
+            }
+            if update > 0 {
+                result.push_str(&format!(".{update}"));
+            }
+        }
+        if !self.stable {
+            result.push_str("-ea");
+        }
+        if self.build > 0 {
+            result.push_str(&format!(
+                "{}{build}",
+                if feature <= 8 { "-b" } else { "+" },
+                build = self.build
+            ));
+        }
+        result
     }
 }
 
@@ -87,16 +135,35 @@ impl JavaRelease {
         self.order
     }
 
+    pub(super) fn display_label(&self) -> String {
+        let mut label = format!(
+            "{} {}",
+            self.variant.unwrap_or("Java"),
+            self.order.display()
+        );
+        if let Some(graal) = &self.graal_version {
+            label.push_str(" - VM ");
+            label.push_str(graal);
+        }
+        if matches!(self.architecture.as_deref(), Some("arm64" | "aarch64")) {
+            label.push_str(" - aarch64");
+        }
+        label
+    }
+
     fn from_fields(
         version: &str,
         vendor: Option<String>,
         architecture: Option<String>,
     ) -> Option<Self> {
+        let variant = vendor.as_deref().and_then(vendor_variant);
         Some(Self {
             order: VersionOrder::parse(version)?,
             version: version.to_owned(),
             vendor,
             architecture,
+            variant,
+            graal_version: None,
         })
     }
 }
@@ -137,17 +204,88 @@ fn property<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     matching.next().is_none().then_some(value)
 }
 
-fn parse_release(content: &str) -> Option<JavaRelease> {
-    ["JAVA_FULL_VERSION", "JAVA_VERSION"]
+// Классификация дистрибутива по метаданным: семантика IDEA
+// JdkVersionDetectorImpl, отдельная от необработанного имени поставщика.
+fn vendor_variant(vendor: &str) -> Option<&'static str> {
+    [
+        ("Alibaba", "Alibaba Dragonwell"),
+        ("Amazon", "Amazon Corretto"),
+        ("Azul", "Azul Zulu"),
+        ("BellSoft", "BellSoft Liberica"),
+        ("BiSheng", "BiSheng JDK"),
+        ("Eclipse", "Eclipse Temurin"),
+        ("IBM", "IBM JDK"),
+        ("International Business", "IBM Semeru"),
+        ("JetBrains", "JetBrains Runtime"),
+        ("Microsoft", "Microsoft OpenJDK"),
+        ("ojdkbuild", "ojdkbuild"),
+        ("Oracle", "Oracle OpenJDK"),
+        ("Red Hat", "Red Hat OpenJDK"),
+        ("SAP", "SAP SapMachine"),
+        ("Tencent", "Tencent Kona"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, name)| vendor.starts_with(prefix).then_some(name))
+}
+
+fn distribution(content: &str, vendor: Option<&str>, graal: bool) -> Option<&'static str> {
+    let adopt = || {
+        if property(content, "JVM_VARIANT")
+            .is_some_and(|value| value.eq_ignore_ascii_case("OpenJ9"))
+        {
+            "AdoptOpenJDK (OpenJ9)"
+        } else {
+            "AdoptOpenJDK (HotSpot)"
+        }
+    };
+    if let Some(implementation) = property(content, "IMPLEMENTOR_VERSION") {
+        if implementation.starts_with("AdoptOpenJDK") {
+            return Some(adopt());
+        }
+        if implementation.starts_with("Corretto") {
+            return Some("Amazon Corretto");
+        }
+        if implementation.ends_with("-IBM") {
+            return Some("IBM JDK");
+        }
+        if let Some(variant) = [
+            ("JBR-", "JetBrains Runtime"),
+            ("SapMachine", "SAP SapMachine"),
+            ("Zulu", "Azul Zulu"),
+            ("Homebrew", "Homebrew OpenJDK"),
+        ]
         .into_iter()
-        .filter_map(|key| property(content, key))
-        .find_map(|version| {
-            JavaRelease::from_fields(
-                version,
-                label_field(property(content, "IMPLEMENTOR")),
-                label_field(property(content, "OS_ARCH")),
-            )
-        })
+        .find_map(|(prefix, name)| implementation.starts_with(prefix).then_some(name))
+        {
+            return Some(variant);
+        }
+    }
+    if vendor.is_some_and(|name| name.starts_with("AdoptOpenJDK")) {
+        return Some(adopt());
+    }
+    if graal {
+        return Some(if vendor.is_some_and(|name| name.starts_with("GraalVM")) {
+            "GraalVM CE"
+        } else {
+            "GraalVM"
+        });
+    }
+    vendor.and_then(vendor_variant)
+}
+
+fn parse_release(content: &str) -> Option<JavaRelease> {
+    let version =
+        property(content, "JAVA_FULL_VERSION").or_else(|| property(content, "JAVA_VERSION"))?;
+    let vendor = property(content, "IMPLEMENTOR");
+    let mut release = JavaRelease::from_fields(
+        version,
+        label_field(vendor),
+        label_field(property(content, "OS_ARCH")),
+    )?;
+    let graal = property(content, "GRAALVM_VERSION");
+    release.variant = distribution(content, vendor, graal.is_some());
+    release.graal_version = label_field(graal);
+    Some(release)
 }
 
 fn parse_manifest(content: &str) -> Option<JavaRelease> {
@@ -267,10 +405,13 @@ pub(super) fn read(home: &Path, legacy_budget: &mut u64) -> Option<JavaRelease> 
     })();
     if let Some(release) = &mut release {
         if release.order.numbers[0] < 9
-            && release.vendor.is_none()
+            && release.variant.is_none()
             && let Some(legacy) = legacy_release(home, legacy_budget)
         {
-            release.vendor = legacy.vendor;
+            release.variant = legacy.variant;
+            if release.vendor.is_none() {
+                release.vendor = legacy.vendor;
+            }
         }
     } else {
         release = legacy_release(home, legacy_budget);
