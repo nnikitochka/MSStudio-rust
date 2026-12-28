@@ -470,11 +470,37 @@ pub(super) fn show(
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
     if response.hovered() {
-        let delta = ui.input(|input| input.raw_scroll_delta.y);
-        if delta != 0.
+        // То же преобразование единиц нативного колеса, что у просмотра
+        // изображений: шаги не зависят от Wayland/X11 и единиц тачпада.
+        let steps = ui.input_mut(|input| {
+            let mut steps = 0_f32;
+            let mut consumed = false;
+            input.events.retain(|event| {
+                if let eframe::egui::Event::MouseWheel { unit, delta, .. } = event {
+                    let axis = if delta.y == 0. { delta.x } else { delta.y };
+                    let delta = match unit {
+                        eframe::egui::MouseWheelUnit::Point => axis / 40.,
+                        eframe::egui::MouseWheelUnit::Line => axis,
+                        eframe::egui::MouseWheelUnit::Page => axis * 3.,
+                    };
+                    if delta.is_finite() {
+                        steps += delta.clamp(-32., 32.);
+                    }
+                    consumed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if consumed {
+                input.smooth_scroll_delta = Vec2::ZERO;
+            }
+            steps.clamp(-32., 32.)
+        });
+        if steps != 0.
             && let Some(pointer) = response.hover_pos()
         {
-            camera.zoom_at(view, pointer, (delta * 0.0018).exp());
+            camera.zoom_at(view, pointer, (steps * 0.2).exp());
         }
     }
     let hover = if response.dragged() {
