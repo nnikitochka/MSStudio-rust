@@ -48,7 +48,13 @@ pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompl
     if line.content < line.end
         && let Some(key) = pair_at(root, &original, line.content)
     {
-        let (pair, range) = key;
+        let (pair, mut range) = key;
+        // В уже доказанном строковом ключе сохраняем существующие
+        // кавычки; namespaced ID внутри них не требует экранирования.
+        if source.get(range.clone())?.starts_with(['\'', '"']) {
+            range.start += 1;
+            range.end = range.end.checked_sub(1)?;
+        }
         if range.start <= caret && caret <= range.end {
             let path = mapping_path(root, pair, &original, None, deadline)?;
             return Some(YamlKeyCompletionContext {
@@ -71,7 +77,8 @@ pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompl
         let fragment = line.content..line.end;
         if caret < fragment.start
             || caret > fragment.end
-            || !plain_fragment(source.get(fragment.clone())?)
+            || !(plain_fragment(source.get(fragment.clone())?)
+                || msstudio_extensions::resource_id_prefix(source.get(fragment.clone())?))
         {
             return None;
         }
@@ -235,6 +242,7 @@ pub fn value_completion_context(source: &str, caret: usize) -> Option<YamlValueC
                 source.get(range.clone())?,
                 caret.checked_sub(range.start)?,
                 false,
+                false,
             )?;
             let mut path = Vec::new();
             if !value_ancestry(node, &input, source, deadline, Some(&mut path)) {
@@ -257,10 +265,16 @@ pub fn value_completion_context(source: &str, caret: usize) -> Option<YamlValueC
 /// Новый Ctrl+Space заново подтверждает CST. Без разбора всего буфера
 /// при каждом символе и без ложного переноса пути на другой ключ.
 pub fn value_completion_prefix(raw: &str, caret: usize) -> Option<String> {
-    scalar_prefix(raw, caret, true)
+    scalar_prefix(raw, caret, true, false)
 }
 
-fn scalar_prefix(raw: &str, caret: usize, editing: bool) -> Option<String> {
+/// Живой префикс ресурса: без смены YAML-роли при вводе ':'/'.'/'/'.
+pub fn resource_value_completion_prefix(raw: &str, caret: usize) -> Option<String> {
+    let prefix = scalar_prefix(raw, caret, true, true)?;
+    msstudio_extensions::resource_id_prefix(&prefix).then_some(prefix)
+}
+
+fn scalar_prefix(raw: &str, caret: usize, editing: bool, resource: bool) -> Option<String> {
     // 256 байт строка SDK + удвоенные кавычки/JSON escape и обрамление.
     if raw.len() > 1540 || !raw.is_char_boundary(caret) || raw.chars().any(char::is_control) {
         return None;
@@ -292,9 +306,12 @@ fn scalar_prefix(raw: &str, caret: usize, editing: bool) -> Option<String> {
         return serde_json::from_str(&format!("\"{prefix}\"")).ok();
     }
     if editing
-        && !raw
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '+'))
+        && !(if resource {
+            msstudio_extensions::resource_id_prefix(raw)
+        } else {
+            raw.chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '+'))
+        })
     {
         return None;
     }
@@ -656,7 +673,12 @@ fn plain_key<'tree, 'source>(
     if pair.kind() != "block_mapping_pair" {
         return None;
     }
-    simple_pair_key(pair, input, false)
+    simple_pair_key(pair, input, false).or_else(|| {
+        // Дополнительная безопасная форма только для полного
+        // namespaced ID; произвольные quoted/escape ключи не угадываем.
+        simple_pair_key(pair, input, true)
+            .filter(|(_, text)| msstudio_extensions::canonical_resource_id(text))
+    })
 }
 
 fn pair_at<'tree>(

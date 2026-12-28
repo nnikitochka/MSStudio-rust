@@ -20,7 +20,6 @@ pub(crate) use repository::{
 };
 pub use repository::{SoundCacheSnapshot, SoundPreloadProgress, SoundRepository};
 
-const MAX_ID_BYTES: usize = 192;
 const MAX_EVENTS: usize = 10_000;
 const MAX_VARIANTS: usize = 256;
 const MAX_TOTAL_VARIANTS: usize = 64_000;
@@ -31,25 +30,7 @@ const MAX_EFFECT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DEFINITIONS_BYTES: u64 = 2 * 1024 * 1024;
 const SOUND_DEFINITIONS: &str = "minecraft/sounds.json";
 
-/// Канонический Minecraft ID без двусмысленных/внешних путей.
-fn resource_id(raw: &str) -> Option<String> {
-    let (namespace, path) = raw.split_once(':').unwrap_or(("minecraft", raw));
-    let valid_component = |text: &str| {
-        !text.is_empty()
-            && text != "."
-            && text != ".."
-            && text.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
-            })
-    };
-    if !valid_component(namespace)
-        || !path.split('/').all(valid_component)
-        || namespace.len() + 1 + path.len() > MAX_ID_BYTES
-    {
-        return None;
-    }
-    Some(format!("{namespace}:{path}"))
-}
+use msstudio_extensions::resource_id;
 
 /// Проверка общего избранного при записи и чтении сеанса, без путей.
 pub fn valid_favorite_ids(values: &[String]) -> bool {

@@ -1,12 +1,15 @@
 //! Декларативный API v1. Не содержит загрузчика JVM, файлового или UI API.
+mod catalog_id;
 mod manifest;
 mod preferences;
 mod required;
 mod validation;
 
+pub use catalog_id::{canonical_resource_id, resource_id, resource_id_prefix};
 pub use manifest::{
-    Constraint, KeyCompletion, KeyCompletionSource, MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest,
-    Registry, Rule, ScalarSuggestion,
+    CatalogSource, CatalogValueFilter, Constraint, KeyCompletion, KeyCompletionSource,
+    MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest, Registry, Rule, ScalarSuggestion,
+    ValueSuggestions,
 };
 pub use preferences::DisabledExtensions;
 pub use validation::{Finding, Reason, validate};

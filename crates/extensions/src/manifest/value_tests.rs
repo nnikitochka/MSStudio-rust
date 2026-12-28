@@ -117,6 +117,9 @@ fn inserted_yaml_literals_parse_as_the_exact_declared_type_and_value() {
     use saphyr::{LoadableYamlNode, Yaml};
     let manifest = parse(&descriptor()).unwrap();
     for completion in &manifest.value_completions {
+        let ValueCompletion::Static(completion) = completion else {
+            panic!("expected static test fixture")
+        };
         for value in &completion.values {
             let literal = value.yaml_literal();
             // In both block and flow shape the exact typed scalar survives,

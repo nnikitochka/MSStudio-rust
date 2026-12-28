@@ -122,7 +122,8 @@ pub(super) fn simple_pair_key<'tree, 'source>(
     allow_quotes: bool,
 ) -> Option<(Node<'tree>, &'source str)> {
     let (key, text) = scalar_pair_key(pair, input, allow_quotes)?;
-    plain_fragment(text).then_some((key, text))
+    (plain_fragment(text) || msstudio_extensions::canonical_resource_id(text))
+        .then_some((key, text))
 }
 
 /// Буквальный скаляр ключа до ограничения алфавита идентификатора.
