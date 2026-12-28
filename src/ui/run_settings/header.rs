@@ -1,7 +1,7 @@
 //! Заголовок параметров запуска с плашкой текущей сборки.
 use eframe::egui::{
-    Align, FontFamily, FontId, Label, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    self, Align, FontFamily, FontId, Label, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
 use crate::{
