@@ -37,7 +37,8 @@ impl Studio {
         let mut actions = Vec::new();
         let t = self.localization;
         let saving = matches!(model.busy, Some(Key::RunSettingsSaving));
-        let editable = model.loaded && model.busy.is_none();
+        let discovering = model.busy == Some(Key::RunSettingsDiscovering);
+        let editable = model.loaded && (model.busy.is_none() || discovering);
         let kind = DialogWindowKind::RunSettings;
         let id = dialog_geometry::dialog_id(kind);
         let target = model.target;
@@ -116,15 +117,14 @@ impl Studio {
                         if let Some(key) = model.notice {
                             ui.colored_label(color(self.palette.danger), t.text(key));
                         }
-                        if let Some(key) = model.busy {
+                        if let Some(key) = model.busy.filter(|_| !discovering) {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(t.text(key));
                             });
                         }
                         ui.add_enabled_ui(editable, |ui| {
-                            // Завершить ввод текущей вкладки до перехода на Java:
-                            // её async discovery блокирует следующие действия.
+                            // Завершить ввод текущей вкладки до перехода на другую.
                             let mut tab_action = None;
                             ui.horizontal_wrapped(|ui| {
                                 for (tab, key) in [
@@ -221,7 +221,7 @@ impl Studio {
                             if primary.footer_button(
                                 ui,
                                 t.text(Key::RunSettingsOk),
-                                editable && model.can_save,
+                                editable && !discovering && model.can_save,
                             ) {
                                 actions.push(RunSettingsAction::Save);
                             }

@@ -424,7 +424,6 @@ keys! {
     RunSettingsJavaAlias => "run.settings.java_alias",
     RunSettingsJavaSavedUnknown => "run.settings.java_saved_unknown",
     RunSettingsJavaNotFound => "run.settings.java_not_found",
-    RunSettingsRefreshJava => "run.settings.refresh_java",
     RunSettingsAddJava => "run.settings.add_java",
     RunSettingsEmpty => "run.settings.empty",
     RunSettingsHint => "run.settings.hint",

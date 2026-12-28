@@ -14,6 +14,8 @@ use crate::{
     theme::metrics,
 };
 
+const JAVA_POPUP_HEIGHT: f32 = 238.;
+
 impl Studio {
     pub(super) fn run_java_settings(
         &self,
@@ -24,7 +26,7 @@ impl Studio {
     ) {
         let t = self.localization;
         ui.label(t.text(Key::RunSettingsJavaHint));
-        self.java_choices(ui, model, primary, actions);
+        self.java_choices(ui, model, actions);
         if let Some(path) = model.draft.java.path() {
             let path = display_native_path(path);
             ui.add(egui::Label::new(&path).truncate())
@@ -37,7 +39,6 @@ impl Studio {
         &self,
         ui: &mut Ui,
         model: &RunSettingsModel<'_>,
-        primary: &mut modal_action::Primary,
         actions: &mut Vec<RunSettingsAction>,
     ) {
         let t = self.localization;
@@ -53,7 +54,7 @@ impl Studio {
         let single_line = label.replace(['\r', '\n', '\t'], " ");
         const COMBO: &str = "run-settings-java";
         let cursor = ui.make_persistent_id((COMBO, "popup-cursor"));
-        let [combo_rect, refresh_rect] = java_choice_rects(ui);
+        let combo_rect = java_choice_rect(ui);
         let mut combo_ui = section(
             ui,
             "java-selection",
@@ -61,16 +62,24 @@ impl Studio {
             Layout::left_to_right(Align::Center),
         );
         let prior_actions = actions.len();
-        let response = ComboBox::from_id_salt(COMBO)
+        let salt = (COMBO, model.target.serial);
+        if !ComboBox::is_open(
+            ui.ctx(),
+            combo_ui.make_persistent_id(egui::IdSalt::new(salt)),
+        ) {
+            close_tracked_java_choices(ui.ctx(), cursor, model.target.serial, actions);
+        }
+        let owner_layer = combo_ui.layer_id();
+        let response = ComboBox::from_id_salt(salt)
             .width(combo_rect.width())
-            .height(238.)
+            .height(JAVA_POPUP_HEIGHT)
             .truncate()
             .selected_text(&single_line)
             .show_ui(&mut combo_ui, |ui| {
-                self.java_popup(ui, model, detected, cursor, actions);
+                self.java_popup(ui, model, detected, cursor, owner_layer, actions);
             });
         if response.inner.is_none() {
-            ui.ctx().data_mut(|data| data.remove::<usize>(cursor));
+            close_tracked_java_choices(ui.ctx(), cursor, model.target.serial, actions);
         }
         let response = response.response.on_hover_text(&label);
         if actions[prior_actions..]
@@ -81,32 +90,6 @@ impl Studio {
         }
         #[cfg(test)]
         crate::ui::test_support::ui_lab::observe::scroll_response(ui, "run.java.combo", &response);
-
-        let refresh = t.text(Key::RunSettingsRefreshJava);
-        let mut refresh_ui = section(
-            ui,
-            "java-refresh",
-            refresh_rect,
-            Layout::left_to_right(Align::Center),
-        );
-        let palette = self.palette;
-        let (response, clicked) = refresh_button(
-            &mut refresh_ui,
-            primary,
-            refresh,
-            palette,
-            refresh_rect.size(),
-        );
-        #[cfg(test)]
-        crate::ui::test_support::ui_lab::observe::scroll_response(
-            ui,
-            "run.java.refresh",
-            &response,
-        );
-        let _ = response;
-        if clicked {
-            actions.push(RunSettingsAction::RefreshJava);
-        }
     }
 
     fn java_popup(
@@ -115,6 +98,7 @@ impl Studio {
         model: &RunSettingsModel<'_>,
         detected: &[JavaCandidate],
         cursor_id: egui::Id,
+        owner_layer: egui::LayerId,
         actions: &mut Vec<RunSettingsAction>,
     ) {
         let t = self.localization;
@@ -127,37 +111,52 @@ impl Studio {
                     .any(|row| row.path == candidate.path && row.alias == candidate.alias)
             })
             .collect();
-        let installations = || detected.iter().chain(manual.iter().copied());
-        let last = detected.len() + manual.len(); // Строка 0 — PATH.
-        let saved = ui.ctx().data(|data| data.get_temp::<usize>(cursor_id));
-        let current = match &model.draft.java {
-            JavaRuntime::Path => 0,
-            selection => installations()
-                .position(|candidate| selection.matches_candidate(candidate))
-                .map_or(0, |index| index + 1),
+        let rows = JavaRows {
+            detected,
+            manual: &manual,
         };
-        let mut cursor = saved.unwrap_or(current).min(last);
-        let mut reveal = saved.is_none();
+        let saved = ui
+            .ctx()
+            .data(|data| data.get_temp::<JavaPopupCursor>(cursor_id))
+            .filter(|cursor| cursor.dialog == model.target.serial);
+        let opening = saved.is_none();
+        if opening {
+            actions.push(RunSettingsAction::OpenJavaChoices);
+        }
+        prepare_java_popup_layout(
+            ui,
+            owner_layer,
+            opening || model.busy == Some(Key::RunSettingsDiscovering),
+        );
+        let mut cursor = saved.unwrap_or_else(|| JavaPopupCursor {
+            dialog: model.target.serial,
+            selection: Some(model.draft.java.clone()),
+            index: None,
+        });
+        let mut reveal = cursor.synchronize(&rows);
         let enter = ui.input_mut(|input| {
-            for (key, next) in [
-                (egui::Key::ArrowUp, cursor.saturating_sub(1)),
-                (egui::Key::ArrowDown, (cursor + 1).min(last)),
-                (egui::Key::Home, 0),
-                (egui::Key::End, last),
+            for key in [
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+                egui::Key::Home,
+                egui::Key::End,
             ] {
                 if input.consume_key(egui::Modifiers::NONE, key) {
-                    cursor = next;
+                    cursor.move_to(key, &rows);
                     reveal = true;
                 }
             }
-            // Enter, открывший ComboBox, не должен тут же выбрать строку.
-            saved.is_some() && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            // Enter/Space, открывшие ComboBox, не выбирают строку.
+            // Обе клавиши активируют только логический курсор, даже если
+            // старая строка уже исчезла и egui перевёл физический фокус.
+            let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let space = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            !opening && (enter || space)
         });
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(cursor_id, cursor));
-        let path =
-            ui.add(Button::selectable(cursor == 0, t.text(Key::RunSettingsJavaNone)).truncate());
-        if cursor == 0 && reveal {
+        let index = cursor.index;
+        let path = ui
+            .add(Button::selectable(index == Some(0), t.text(Key::RunSettingsJavaNone)).truncate());
+        if index == Some(0) && reveal {
             reveal_java_row(&path);
         }
         let mut choice = path.clicked().then_some(JavaRuntime::Path);
@@ -167,10 +166,19 @@ impl Studio {
         };
         ui.separator();
         ui.weak(t.text(Key::RunSettingsJavaDetected));
-        if detected.is_empty() {
+        if model.candidates.is_none() {
+            // До первого результата не объявляем систему пустой. После
+            // ошибки не оставляем фиктивный бесконечный статус поиска.
+            let key =
+                if !opening && model.busy.is_none() && model.notice == Some(Key::ProjectIoError) {
+                    Key::ProjectIoError
+                } else {
+                    Key::RunSettingsDiscovering
+                };
+            ui.add(egui::Label::new(t.text(key)).truncate());
+        } else if detected.is_empty() {
             ui.add(egui::Label::new(t.text(Key::RunSettingsJavaNotFound)).truncate());
-        } else if let Some(selection) =
-            show_java_rows(ui, detected.iter(), 1, cursor, reveal, style)
+        } else if let Some(selection) = show_java_rows(ui, detected.iter(), 1, index, reveal, style)
         {
             choice = Some(selection);
         }
@@ -181,7 +189,7 @@ impl Studio {
                 ui,
                 manual.iter().copied(),
                 detected.len() + 1,
-                cursor,
+                index,
                 reveal,
                 style,
             ) {
@@ -189,14 +197,15 @@ impl Studio {
             }
         }
         if enter && choice.is_none() {
-            choice = if let Some(index) = cursor.checked_sub(1) {
-                installations().nth(index).map(JavaRuntime::for_candidate)
-            } else {
-                Some(JavaRuntime::Path)
-            };
+            choice = cursor.index.and_then(|index| rows.selection(index));
         }
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(cursor_id, cursor));
         if let Some(selection) = choice {
             actions.push(RunSettingsAction::SelectJava(selection));
+            actions.push(RunSettingsAction::CloseJavaChoices);
+            ui.ctx()
+                .data_mut(|data| data.remove::<JavaPopupCursor>(cursor_id));
             ui.close();
         }
     }
@@ -257,7 +266,7 @@ impl Studio {
         let (_response, clicked) = primary.secondary(
             &mut add_ui,
             add,
-            path_is_absolute,
+            path_is_absolute && model.busy.is_none(),
             Button::new(add).min_size(add_rect.size()).truncate(),
         );
         #[cfg(test)]
@@ -274,7 +283,7 @@ impl Studio {
         let (_response, clicked) = primary.secondary(
             &mut browse_ui,
             browse,
-            true,
+            model.busy.is_none(),
             Button::new(browse).min_size(browse_rect.size()).truncate(),
         );
         #[cfg(test)]
@@ -291,48 +300,113 @@ impl Studio {
     }
 }
 
-fn java_choice_rects(ui: &mut Ui) -> [egui::Rect; 2] {
-    let width = ui.available_width().max(0.);
-    let height = ui.spacing().interact_size.y;
-    let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    // Отдельная квадратная колонка защищает кнопку от ширины выбранного
-    // пути, не меняет высоту ComboBox и не сдвигает следующие поля.
-    let side = height.min(width);
-    let gap = ui.spacing().item_spacing.x.min((width - side).max(0.));
-    let refresh = row.with_min_x(row.right() - side);
-    let combo = row.with_max_x(refresh.left() - gap);
-    [combo, refresh]
+fn close_tracked_java_choices(
+    context: &egui::Context,
+    cursor: egui::Id,
+    dialog: u64,
+    actions: &mut Vec<RunSettingsAction>,
+) {
+    let closed = context.data_mut(|data| {
+        let closed = data
+            .get_temp::<JavaPopupCursor>(cursor)
+            .is_some_and(|previous| previous.dialog == dialog);
+        data.remove::<JavaPopupCursor>(cursor);
+        closed
+    });
+    if closed {
+        actions.push(RunSettingsAction::CloseJavaChoices);
+    }
 }
 
-fn refresh_button(
-    ui: &mut Ui,
-    primary: &mut modal_action::Primary,
-    label: &str,
-    palette: &crate::theme::Palette,
-    size: egui::Vec2,
-) -> (egui::Response, bool) {
-    // Общий нативный значок круговой стрелки и обычная кнопка:
-    // те же рамка, подсветка, фокус и disabled, что у ComboBox.
-    let icon_color = if ui.is_enabled() {
-        palette.icon
-    } else {
-        palette.muted
-    };
-    let icon = egui::Atom::paint(vec2(16., 16.), move |ui, args| {
-        icons::glyph(
-            ui.painter(),
-            Icon::Rerun,
-            args.rect.center(),
-            16.,
-            icon_color,
-        );
-    });
-    ui.spacing_mut().button_padding = vec2(0., 0.);
-    let (response, clicked) = primary.secondary(ui, label, true, Button::new(icon).min_size(size));
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
-    let response = response.on_hover_text(label).on_disabled_hover_text(label);
-    (response, clicked)
+fn prepare_java_popup_layout(ui: &mut Ui, owner_layer: egui::LayerId, refreshing: bool) {
+    // Диалог и меню ComboBox используют один Foreground order. Вложенное
+    // меню должно принадлежать слою диалога, даже если его ранее подняли
+    // поверх закрытого меню при переходе на другую вкладку.
+    ui.ctx().set_sublayer(owner_layer, ui.layer_id());
+
+    // ComboBox использует ScrollArea с auto_shrink: высота короткого
+    // содержимого становится доступной высотой следующего кадра. Пока
+    // поиск может добавить строки, резервируем ограниченный самим ComboBox
+    // viewport. После результата egui снова подбирает высоту по содержимому.
+    if refreshing {
+        ui.take_available_height();
+    }
+}
+
+fn java_choice_rect(ui: &mut Ui) -> egui::Rect {
+    let width = ui.available_width().max(0.);
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_exact_size(vec2(width, height), Sense::hover())
+        .0
+}
+
+struct JavaRows<'a> {
+    detected: &'a [JavaCandidate],
+    manual: &'a [&'a JavaCandidate],
+}
+
+impl JavaRows<'_> {
+    fn installations(&self) -> impl Iterator<Item = &JavaCandidate> {
+        self.detected.iter().chain(self.manual.iter().copied())
+    }
+
+    fn last(&self) -> usize {
+        self.detected.len() + self.manual.len()
+    }
+
+    fn index(&self, selection: &JavaRuntime) -> Option<usize> {
+        match selection {
+            JavaRuntime::Path => Some(0),
+            selection => self
+                .installations()
+                .position(|candidate| selection.matches_candidate(candidate))
+                .map(|index| index + 1),
+        }
+    }
+
+    fn selection(&self, index: usize) -> Option<JavaRuntime> {
+        if let Some(index) = index.checked_sub(1) {
+            self.installations()
+                .nth(index)
+                .map(JavaRuntime::for_candidate)
+        } else {
+            Some(JavaRuntime::Path)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct JavaPopupCursor {
+    dialog: u64,
+    selection: Option<JavaRuntime>,
+    index: Option<usize>,
+}
+
+impl JavaPopupCursor {
+    fn synchronize(&mut self, rows: &JavaRows<'_>) -> bool {
+        let index = self
+            .selection
+            .as_ref()
+            .and_then(|selection| rows.index(selection));
+        // Если строка исчезла, Enter не должен выбирать соседа или PATH.
+        // Храним её идентичность, пока пользователь сам не перемещает курсор.
+        let moved = self.index != index;
+        self.index = index;
+        moved
+    }
+
+    fn move_to(&mut self, key: egui::Key, rows: &JavaRows<'_>) {
+        let last = rows.last();
+        let index = match key {
+            egui::Key::ArrowUp => self.index.map_or(last, |index| index.saturating_sub(1)),
+            egui::Key::ArrowDown => self.index.map_or(0, |index| (index + 1).min(last)),
+            egui::Key::Home => 0,
+            egui::Key::End => last,
+            _ => return,
+        };
+        self.selection = rows.selection(index);
+        self.index = Some(index);
+    }
 }
 
 fn reveal_java_row(response: &egui::Response) {
@@ -350,7 +424,7 @@ fn show_java_rows<'a>(
     ui: &mut Ui,
     candidates: impl Iterator<Item = &'a JavaCandidate>,
     first: usize,
-    cursor: usize,
+    cursor: Option<usize>,
     reveal: bool,
     style: JavaRowStyle<'_>,
 ) -> Option<JavaRuntime> {
@@ -359,8 +433,12 @@ fn show_java_rows<'a>(
         ui.spacing_mut().button_padding.y = 2.;
         let mut chosen = None;
         for (index, candidate) in candidates.enumerate() {
-            let selected = first + index == cursor;
-            let response = java_row(ui, candidate, selected, style);
+            let selected = Some(first + index) == cursor;
+            let response = ui
+                .push_id((candidate.alias, &candidate.path), |ui| {
+                    java_row(ui, candidate, selected, style)
+                })
+                .inner;
             if selected && reveal {
                 reveal_java_row(&response);
             }
@@ -444,7 +522,7 @@ mod tests {
     use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
-    fn refresh_keeps_its_own_column_when_java_label_is_long() {
+    fn selector_keeps_full_width_when_java_label_is_long() {
         for size in [[560., 500.], [280., 250.], [120., 250.]] {
             let context = egui::Context::default();
             let _ = context.run_headless_ui(
@@ -461,7 +539,7 @@ mod tests {
                     let width = ui.available_width();
                     let right = ui.available_rect_before_wrap().right();
                     let before = ui.label("Java");
-                    let [combo, refresh] = java_choice_rects(ui);
+                    let combo = java_choice_rect(ui);
                     let mut combo_ui = section(
                         ui,
                         "test-combo",
@@ -475,19 +553,13 @@ mod tests {
                         .show_ui(&mut combo_ui, |_| {})
                         .response;
                     let after = ui.label("Абсолютный путь");
-                    assert!((right - refresh.right()).abs() < 1.);
-                    assert!((combo.height() - refresh.height()).abs() < 1.);
-                    assert!((refresh.width() - refresh.height()).abs() < 1.);
-                    assert!(
-                        (combo.width() + refresh.width() + ui.spacing().item_spacing.x - width)
-                            .abs()
-                            < 1.
-                    );
-                    assert!(response.rect.right() <= refresh.left() + 0.1);
-                    assert!((response.rect.top() - refresh.top()).abs() < 0.1);
-                    assert!((response.rect.bottom() - refresh.bottom()).abs() < 0.1);
+                    assert!((right - combo.right()).abs() < 1.);
+                    assert!((combo.width() - width).abs() < 1.);
+                    assert!(response.rect.right() <= combo.right() + 0.1);
+                    assert!((response.rect.top() - combo.top()).abs() < 0.1);
+                    assert!((response.rect.bottom() - combo.bottom()).abs() < 0.1);
                     assert!(before.rect.bottom() <= combo.top());
-                    assert!(refresh.bottom() <= after.rect.top());
+                    assert!(combo.bottom() <= after.rect.top());
                     assert!(
                         after.rect.top() - before.rect.bottom()
                             < 2. * metrics::DIALOG_CONTROL_HEIGHT
@@ -495,5 +567,191 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn popup_fits_async_results_without_reopening_and_shrinks_when_finished() {
+        for screen_height in [760., 180.] {
+            let context = egui::Context::default();
+            // ComboBox — реальный контейнер egui, включая первый sizing pass.
+            // Прямое открытие через API Popup делает порядок кадров воспроизводимым.
+            let frame = |open, refreshing, count| {
+                let mut geometry = None;
+                let _ = context.run_headless_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            pos2(0., 0.),
+                            vec2(320., screen_height),
+                        )),
+                        ..Default::default()
+                    },
+                    |_| {
+                        egui::Modal::new(egui::Id::unique("java-dialog")).show(&context, |ui| {
+                            let owner_layer = ui.layer_id();
+                            let id = ui.make_persistent_id(egui::IdSalt::new("async-java"));
+                            let popup = id.with("popup");
+                            if open {
+                                egui::Popup::open_id(ui.ctx(), popup);
+                            }
+                            let response = ComboBox::from_id_salt("async-java")
+                                .width(240.)
+                                .height(JAVA_POPUP_HEIGHT)
+                                .selected_text("Java")
+                                .show_ui(ui, |ui| {
+                                    prepare_java_popup_layout(ui, owner_layer, refreshing);
+                                    ui.label("PATH");
+                                    ui.label("Найденные установки");
+                                    if count == 0 {
+                                        ui.label("Нет установок");
+                                    }
+                                    for index in 0..count {
+                                        ui.add_sized(
+                                            vec2(ui.available_width(), 24.),
+                                            Button::new(index.to_string()),
+                                        );
+                                    }
+                                });
+                            assert!(response.inner.is_some());
+                            geometry = context.memory(|memory| memory.area_rect(popup));
+                        });
+                    },
+                );
+                geometry.unwrap()
+            };
+            let loading = frame(true, true, 0);
+            let loading = frame(false, true, 0).height().max(loading.height());
+            let loaded = frame(false, false, 20);
+            let settled = frame(false, false, 20);
+            assert!((loaded.height() - settled.height()).abs() < 1.);
+            assert!((loading - settled.height()).abs() < 1.);
+            assert!(settled.height() > 0. && settled.height() <= screen_height + 1.);
+            if screen_height > JAVA_POPUP_HEIGHT {
+                assert!(settled.height() >= JAVA_POPUP_HEIGHT);
+            }
+            // Без незавершённых запросов пустой или короткий список не
+            // должен оставлять постоянную пустую область максимальной высоты.
+            let one = frame(false, false, 1);
+            let empty = frame(false, false, 0);
+            assert!(one.height() < settled.height());
+            assert!(empty.height() <= one.height());
+        }
+    }
+
+    #[test]
+    fn reopened_java_popup_is_a_sublayer_of_its_dialog_even_after_tab_switch() {
+        let context = egui::Context::default();
+        let modal_id = egui::Id::unique("java-dialog-layer");
+        let frame = |show_java: bool, open: bool| {
+            let mut popup_geometry = None;
+            let _ = context.run_headless_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |_| {
+                    egui::Modal::new(modal_id).show(&context, |ui| {
+                        let owner_layer = ui.layer_id();
+                        // Нажатие на вкладку/стрелку поднимает Area диалога.
+                        if !show_java || open {
+                            context.move_to_top(owner_layer);
+                        }
+                        if !show_java {
+                            egui::Popup::close_all(&context);
+                            ui.label("JVM");
+                            return;
+                        }
+                        let id = ui.make_persistent_id(egui::IdSalt::new("layer-java"));
+                        let popup = id.with("popup");
+                        if open {
+                            egui::Popup::open_id(ui.ctx(), popup);
+                        }
+                        let mut popup_layer = None;
+                        let response = ComboBox::from_id_salt("layer-java")
+                            .width(240.)
+                            .height(JAVA_POPUP_HEIGHT)
+                            .selected_text("Java")
+                            .show_ui(ui, |ui| {
+                                prepare_java_popup_layout(ui, owner_layer, open);
+                                popup_layer = Some(ui.layer_id());
+                                ui.label("PATH");
+                                ui.label("JDK 21");
+                            });
+                        assert!(response.inner.is_some());
+                        popup_geometry = popup_layer.zip(context.memory(|m| m.area_rect(popup)));
+                    });
+                },
+            );
+            popup_geometry
+        };
+        frame(true, true);
+        let (layer, rect) = frame(true, false).unwrap();
+        assert_eq!(context.layer_id_at(rect.center()), Some(layer));
+        frame(false, false);
+        frame(false, false);
+        frame(true, true);
+        let (layer, rect) = frame(true, false).unwrap();
+        assert_eq!(context.layer_id_at(rect.center()), Some(layer));
+        assert_ne!(layer.id, modal_id);
+    }
+
+    #[test]
+    fn popup_cursor_follows_typed_identity_and_does_not_choose_new_neighbor_after_removal() {
+        let candidate = |path: &str, alias| JavaCandidate {
+            path: path.into(),
+            alias,
+            label: String::new(),
+            release: None,
+        };
+        let local = candidate("/jdk/bin/java", false);
+        let alias = candidate("/jdk/current/bin/java", true);
+        let newer = candidate("/new/bin/java", false);
+        let selection = JavaRuntime::for_candidate(&alias);
+        let original = [local.clone(), alias.clone()];
+        let mut cursor = JavaPopupCursor {
+            dialog: 1,
+            selection: Some(selection.clone()),
+            index: None,
+        };
+        assert!(cursor.synchronize(&JavaRows {
+            detected: &original,
+            manual: &[]
+        }));
+        assert_eq!(cursor.index, Some(2));
+
+        let refreshed = [newer, alias.clone(), local.clone()];
+        let rows = JavaRows {
+            detected: &refreshed,
+            manual: &[],
+        };
+        assert!(!cursor.synchronize(&rows));
+        assert_eq!(
+            cursor.index.and_then(|index| rows.selection(index)),
+            Some(selection.clone())
+        );
+        let moved = [alias.clone(), local.clone()];
+        let rows = JavaRows {
+            detected: &moved,
+            manual: &[],
+        };
+        assert!(cursor.synchronize(&rows));
+        assert_eq!(
+            cursor.index.and_then(|index| rows.selection(index)),
+            Some(selection.clone())
+        );
+
+        // То же имя больше не является alias: это другая логическая строка.
+        let replaced = [candidate("/jdk/current/bin/java", false), local];
+        let rows = JavaRows {
+            detected: &replaced,
+            manual: &[],
+        };
+        assert!(cursor.synchronize(&rows));
+        assert_eq!(cursor.index.and_then(|index| rows.selection(index)), None);
+        assert_eq!(cursor.selection, Some(selection));
+        cursor.move_to(egui::Key::Home, &rows);
+        assert_eq!(cursor.selection, Some(JavaRuntime::Path));
+
+        cursor.move_to(egui::Key::End, &rows);
+        assert_eq!(cursor.index, Some(2));
     }
 }

@@ -465,6 +465,12 @@ impl Projects {
         self.active.as_ref()
     }
 
+    /// Явное добавление Java или установка новой JVM делает снимок поиска устаревшим.
+    /// Видимый список не очищаем: очередное раскрытие обновит его атомарно.
+    pub(super) fn invalidate_java_discovery(&mut self) {
+        self.java_cache = None;
+    }
+
     pub(super) fn invalidate_build_artifacts(
         &mut self,
         scope: &crate::domain::projects::WatchScope,
