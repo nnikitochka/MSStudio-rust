@@ -469,6 +469,7 @@ pub(super) fn dialog_id(kind: DialogWindowKind) -> Id {
     Id::unique(match kind {
         DialogWindowKind::Settings => "application-settings",
         DialogWindowKind::RunSettings => "server-run-settings",
+        DialogWindowKind::JavaDownload => "server-java-download",
         DialogWindowKind::Projects => "project-manager",
         DialogWindowKind::Materials => "material-catalog",
     })

@@ -114,8 +114,12 @@ impl Presentation {
     pub fn visible_dialog_window_kind(&self) -> Option<DialogWindowKind> {
         if self.settings_open() {
             Some(DialogWindowKind::Settings)
-        } else if self.projects.run_settings.is_some() {
-            Some(DialogWindowKind::RunSettings)
+        } else if let Some(dialog) = &self.projects.run_settings {
+            Some(if dialog.download_open() {
+                DialogWindowKind::JavaDownload
+            } else {
+                DialogWindowKind::RunSettings
+            })
         } else if self.projects.materials.is_some() {
             Some(DialogWindowKind::Materials)
         } else if self

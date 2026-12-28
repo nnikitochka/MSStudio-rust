@@ -82,9 +82,21 @@ impl Studio {
             close_tracked_java_choices(ui.ctx(), cursor, model.target.serial, actions);
         }
         let response = response.response.on_hover_text(&label);
-        if actions[prior_actions..]
-            .iter()
-            .any(|action| matches!(action, RunSettingsAction::SelectJava(_)))
+        let owner = cursor.with("download-focus-return");
+        let restore_focus = ui.ctx().data_mut(|data| {
+            if model.download.is_some() {
+                data.insert_temp(owner, model.target.serial);
+                false
+            } else {
+                let same_dialog = data.get_temp::<u64>(owner) == Some(model.target.serial);
+                data.remove::<u64>(owner);
+                same_dialog
+            }
+        });
+        if restore_focus
+            || actions[prior_actions..]
+                .iter()
+                .any(|action| matches!(action, RunSettingsAction::SelectJava(_)))
         {
             response.request_focus();
         }

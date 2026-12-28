@@ -119,6 +119,10 @@ fn index(table: ArgumentTable) -> usize {
     }
 }
 impl RunSettingsDialog {
+    pub(crate) fn download_open(&self) -> bool {
+        self.download.is_some()
+    }
+
     fn rows(&mut self, table: ArgumentTable) -> &mut Vec<String> {
         match table {
             ArgumentTable::Jvm => &mut self.draft.jvm,
