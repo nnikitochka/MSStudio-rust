@@ -12,13 +12,13 @@ pub use focus::FocusedBoard;
 pub mod layout;
 mod model;
 mod projection;
-pub use projection::{GraphProjection, OverviewMode};
+pub use projection::GraphProjection;
 mod reduction;
 mod trace;
 
 pub use trace::DependencyTrace;
 
-use layout::{BoardLayout, LayoutEdge, LayoutError};
+use layout::{LayoutEdge, LayoutError};
 pub use model::{
     Declaration, DependencyGraph, GraphIssue, GraphIssueKind, GraphNode, GraphRelation,
     GraphSignature, LaunchIssue, NodeStatus, PluginIssueReport, RelationKind, Strength,
@@ -36,7 +36,7 @@ pub enum GraphError {
 pub struct GraphBoard {
     pub signature: GraphSignature,
     pub graph: DependencyGraph,
-    pub layout: Result<BoardLayout, LayoutError>,
+    pub overview: GraphProjection,
     pub cache_hit: bool,
 }
 
@@ -84,14 +84,12 @@ impl ProjectRepository {
         if !current() {
             return Err(GraphError::StaleScope);
         }
-        if !board.cache_hit
-            && let Ok(layout) = &board.layout
-        {
+        if !board.cache_hit && board.overview.layout.is_ok() {
             cache::store(
                 self.storage_path(),
                 board.signature,
                 &board.graph,
-                layout,
+                &board.overview,
                 cancelled,
             );
         }
@@ -111,24 +109,29 @@ fn prepare_board<F: Fn() -> bool>(
     if cancelled() {
         return Err(GraphError::Cancelled);
     }
-    if let Some((graph, layout)) = cache::load(storage, signature, &cancelled) {
+    if let Some((graph, overview)) = cache::load(storage, signature, &cancelled) {
         return Ok(GraphBoard {
             signature,
             graph,
-            layout: Ok(layout),
+            overview,
             cache_hit: true,
         });
     }
     let graph = build_graph(artifacts, &cancelled)?;
-    let edges = graph.layout_edges();
-    let result = layout::layout(graph.nodes.len(), &edges, &cancelled);
-    if matches!(result, Err(LayoutError::Cancelled)) || cancelled() {
+    let overview = graph
+        .installed_projection(&cancelled)
+        .map_err(|error| match error {
+            LayoutError::Cancelled => GraphError::Cancelled,
+            LayoutError::TooLarge => GraphError::TooLarge,
+            LayoutError::InvalidInput => GraphError::InvalidInput,
+        })?;
+    if cancelled() {
         return Err(GraphError::Cancelled);
     }
     Ok(GraphBoard {
         signature,
         graph,
-        layout: result,
+        overview,
         cache_hit: false,
     })
 }

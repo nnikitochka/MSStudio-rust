@@ -418,19 +418,55 @@ fn persistent_cache_hits_without_rewrite_and_never_uses_stale_scope_or_corrupt_r
     };
     let artifact = artifacts(
         ServerCoreKind::Spigot,
-        vec![jar("A", &[("B", true)]), jar("B", &[])],
+        vec![
+            jar("A", &[("B", true), ("AbsentOptional", false)]),
+            jar("B", &[]),
+        ],
         true,
     );
     let cancel = AtomicBool::new(false);
     let first = repo.plugin_graph_board(&scope, &artifact, &cancel).unwrap();
-    assert!(!first.cache_hit && first.layout.is_ok());
+    assert!(!first.cache_hit && first.overview.layout.is_ok());
     let file = storage.join("plugin-graph.json");
     let bytes = fs::read(&file).unwrap();
+    // Канонический индекс хранится полностью, а геометрия только для
+    // установленных карточек и отсутствующих обязательных зависимостей.
+    assert_eq!(first.graph.nodes.len(), 3);
+    assert_eq!(first.overview.nodes.len(), 2);
+    assert_eq!(first.overview.relations.len(), 1);
+    let cached: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(cached["version"], 2);
+    assert_eq!(
+        cached["records"][0]["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        cached["records"][0]["layout"]["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let second = repo.plugin_graph_board(&scope, &artifact, &cancel).unwrap();
     assert!(second.cache_hit);
     assert_eq!(second.graph, first.graph);
-    assert_eq!(second.layout, first.layout);
+    assert_eq!(second.overview, first.overview);
     assert_eq!(fs::read(&file).unwrap(), bytes);
+    // Даже запись с корректным ключом предыдущего формата не должна
+    // приниматься за геометрию установленной проекции.
+    let mut previous = cached;
+    previous["version"] = 1.into();
+    fs::write(&file, serde_json::to_vec(&previous).unwrap()).unwrap();
+    let migrated = repo.plugin_graph_board(&scope, &artifact, &cancel).unwrap();
+    assert!(!migrated.cache_hit);
+    assert_eq!(migrated.overview, first.overview);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap()["version"],
+        2
+    );
     let changed = artifacts(
         ServerCoreKind::Spigot,
         vec![jar("A", &[("B", false)]), jar("B", &[])],
@@ -482,13 +518,7 @@ fn cache_is_bounded_and_linked_file_is_not_followed() {
             true,
         );
         let board = prepare_board(root, &a, cancel).unwrap();
-        cache::store(
-            root,
-            board.signature,
-            &board.graph,
-            &board.layout.unwrap(),
-            cancel,
-        );
+        cache::store(root, board.signature, &board.graph, &board.overview, cancel);
     }
     let file = root.join("plugin-graph.json");
     let content = fs::read(&file).unwrap();
@@ -505,13 +535,7 @@ fn cache_is_bounded_and_linked_file_is_not_followed() {
         fs::write(&external, b"do not replace").unwrap();
         std::os::unix::fs::symlink(&external, &file).unwrap();
         let board = prepare_board(root, &a, cancel).unwrap();
-        cache::store(
-            root,
-            board.signature,
-            &board.graph,
-            &board.layout.unwrap(),
-            cancel,
-        );
+        cache::store(root, board.signature, &board.graph, &board.overview, cancel);
         assert!(
             fs::symlink_metadata(&file)
                 .unwrap()
@@ -524,19 +548,15 @@ fn cache_is_bounded_and_linked_file_is_not_followed() {
 
 #[test]
 fn focused_board_follows_outgoing_chain_but_keeps_direct_context() {
-    let board = GraphBoard {
-        signature: GraphSignature([0; 32]),
-        graph: build(vec![
-            jar("A", &[("B", true), ("D", true)]),
-            jar("B", &[("C", false)]),
-            jar("C", &[]),
-            jar("D", &[]),
-            jar("X", &[("A", true), ("Z", true)]),
-            jar("Z", &[]),
-        ]),
-        layout: Err(LayoutError::TooLarge),
-        cache_hit: false,
-    };
+    let mut board = laid_out_board(build(vec![
+        jar("A", &[("B", true), ("D", true)]),
+        jar("B", &[("C", false)]),
+        jar("C", &[]),
+        jar("D", &[]),
+        jar("X", &[("A", true), ("Z", true)]),
+        jar("Z", &[]),
+    ]));
+    board.overview.layout = Err(LayoutError::TooLarge);
     let id = |name| {
         board
             .graph
@@ -573,12 +593,9 @@ fn oversized_dependency_chain_falls_back_to_direct_without_a_false_leaf() {
             }
         })
         .collect();
-    let board = GraphBoard {
-        signature: GraphSignature([0; 32]),
-        graph: build(jars),
-        layout: Err(LayoutError::TooLarge),
-        cache_hit: false,
-    };
+    let board = laid_out_board(build(jars));
+    assert!(matches!(board.overview.layout, Err(LayoutError::TooLarge)));
+    assert_eq!(board.overview.nodes.len(), 770);
     let focus = board.focus(0, || false).unwrap();
     assert!(focus.direct_only);
     assert_eq!(focus.nodes, [0, 1]);
@@ -594,11 +611,11 @@ fn oversized_dependency_chain_falls_back_to_direct_without_a_false_leaf() {
 }
 
 fn laid_out_board(graph: DependencyGraph) -> GraphBoard {
-    let layout = layout::layout(graph.nodes.len(), &graph.layout_edges(), || false);
+    let overview = graph.installed_projection(|| false).unwrap();
     GraphBoard {
         signature: GraphSignature([0; 32]),
         graph,
-        layout,
+        overview,
         cache_hit: false,
     }
 }
@@ -636,58 +653,41 @@ fn overview_keeps_real_jars_and_required_problems_without_optional_placeholders(
     let board = laid_out_board(build(input.clone()));
     let g = board.graph.clone();
     let id = |name| g.nodes.iter().position(|node| node.name == name).unwrap();
-    let required = board.overview(OverviewMode::Required, || false).unwrap();
-    let installed = board.overview(OverviewMode::Installed, || false).unwrap();
-    let full = board.overview(OverviewMode::All, || false).unwrap();
-    assert_eq!(full.nodes.len(), g.nodes.len());
-    assert_eq!(full.relations, g.displayed);
-    assert_eq!(&full.layout, board.layout.as_ref().unwrap());
+    let installed = &board.overview;
     assert!(
         g.nodes
             .iter()
             .enumerate()
-            .all(|(i, node)| node.jar.is_none() || required.nodes.contains(&i))
+            .all(|(i, node)| node.jar.is_none() || installed.nodes.contains(&i))
     );
     for name in ["Isolated", "RequiredAbsent", "Unavailable", "Duplicate"] {
-        assert!(required.nodes.contains(&id(name)), "{name}");
+        assert!(installed.nodes.contains(&id(name)), "{name}");
     }
-    assert!(!required.nodes.contains(&id("OptionalAbsent")));
     assert!(!installed.nodes.contains(&id("OptionalAbsent")));
-    let includes = |p: &GraphProjection, a, b| p.relations.contains(&relation(&g, a, b));
-    assert!(includes(&required, "A", "B") && includes(&required, "B", "C"));
-    assert!(!includes(&required, "A", "C")); // Свидетель обязательной связи остался.
-    assert!(!includes(&required, "A", "Optional"));
-    assert!(includes(&installed, "A", "Optional"));
-    assert!(!includes(&installed, "A", "OptionalAbsent"));
-    assert!(includes(&full, "A", "OptionalAbsent"));
-    for projected in [&required, &installed, &full] {
-        assert_eq!(projected.layout.cards.len(), projected.nodes.len());
-        assert_eq!(projected.layout.routes.len(), projected.relations.len());
-        let mapped: Vec<_> = projected
-            .relations
-            .iter()
-            .map(|&i| {
-                let r = &g.relations[i];
-                LayoutEdge {
-                    source: projected.nodes.binary_search(&r.source).unwrap(),
-                    target: projected.nodes.binary_search(&r.target).unwrap(),
-                }
-            })
-            .collect();
-        assert!(projected.layout.validate(projected.nodes.len(), &mapped));
-        assert!(projected.nodes.windows(2).all(|w| w[0] < w[1]));
-        assert!(projected.relations.windows(2).all(|w| w[0] < w[1]));
-    }
+    let includes = |a, b| installed.relations.contains(&relation(&g, a, b));
+    assert!(includes("A", "B") && includes("B", "C"));
+    assert!(!includes("A", "C")); // Свидетель обязательной связи остался.
+    assert!(includes("A", "Optional"));
+    assert!(!includes("A", "OptionalAbsent"));
+    // Исходная декларация не исчезла из индекса и инспектора.
+    assert!(g.displayed.contains(&relation(&g, "A", "OptionalAbsent")));
+    let layout = installed.layout.as_ref().unwrap();
+    assert_eq!(layout.cards.len(), installed.nodes.len());
+    assert_eq!(layout.routes.len(), installed.relations.len());
+    let mapped = super::projection::projected_edges(&g, &installed.nodes, &installed.relations);
+    assert!(layout.validate(installed.nodes.len(), &mapped));
+    assert!(installed.nodes.windows(2).all(|w| w[0] < w[1]));
+    assert!(installed.relations.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(g, board.graph);
     assert!(matches!(
-        board.overview(OverviewMode::Required, || true),
+        board.graph.installed_projection(|| true),
         Err(LayoutError::Cancelled)
     ));
 
     let unknown = laid_out_board(
         build_graph(&artifacts(ServerCoreKind::Spigot, input, false), || false).unwrap(),
     );
-    let p = unknown.overview(OverviewMode::Required, || false).unwrap();
+    let p = &unknown.overview;
     let unknown_id = unknown
         .graph
         .nodes
@@ -727,18 +727,11 @@ fn diagnosed_bootstrap_relation_is_not_lost_by_reduction_and_overview() {
     assert!(issue.is_some());
     // Транзитивный свидетель A→B→C не делает ошибку A→C безопасной.
     assert!(g.displayed.contains(&direct));
-    for mode in [
-        OverviewMode::Required,
-        OverviewMode::Installed,
-        OverviewMode::All,
-    ] {
-        let p = board.overview(mode, || false).unwrap();
-        assert!(p.relations.contains(&direct));
-    }
+    assert!(board.overview.relations.contains(&direct));
 }
 
 #[test]
-fn optional_order_cycle_and_reciprocal_risk_remain_visible_in_required_overview() {
+fn optional_order_cycle_and_reciprocal_risk_remain_visible_in_installed_overview() {
     let optional = |name| PluginDependency {
         required: Some(false),
         ..pd(name, PluginLoadPhase::Server, PluginLoadOrder::Before)
@@ -761,7 +754,7 @@ fn optional_order_cycle_and_reciprocal_risk_remain_visible_in_required_overview(
         .unwrap(),
     );
     let g = &board.graph;
-    let p = board.overview(OverviewMode::Required, || false).unwrap();
+    let p = &board.overview;
     assert!(p.relations.contains(&relation(g, "A", "B")));
     assert!(p.relations.contains(&relation(g, "B", "A")));
     let c = relation(g, "C", "D");
@@ -775,11 +768,20 @@ fn optional_order_cycle_and_reciprocal_risk_remain_visible_in_required_overview(
 }
 
 #[test]
-fn chain_contains_all_outgoing_dependencies_but_no_unrelated_incoming_edges() {
+fn chain_contains_installed_outgoing_dependencies_and_required_missing_but_no_unrelated_edges() {
     let board = laid_out_board(build(vec![
-        jar("A", &[("B", true), ("C", true), ("ShortAbsent", false)]),
+        jar(
+            "A",
+            &[
+                ("B", true),
+                ("C", true),
+                ("ShortAbsent", false),
+                ("RequiredAbsent", true),
+            ],
+        ),
         jar("B", &[("C", true)]),
-        jar("C", &[("LongAbsent", false)]),
+        jar("C", &[("LongAbsent", false), ("D", false)]),
+        jar("D", &[]),
         jar("Incoming", &[("A", true), ("Other", true)]),
         jar("Other", &[]),
         jar("Isolated", &[]),
@@ -795,8 +797,15 @@ fn chain_contains_all_outgoing_dependencies_but_no_unrelated_incoming_edges() {
     assert!(!chain.nodes.contains(&id("Incoming")) && !chain.nodes.contains(&id("Other")));
     assert_eq!(chain.trace.level(id("A")), Some(0.));
     assert_eq!(chain.trace.level(id("C")), Some(2. / 3.));
-    assert_eq!(chain.trace.level(id("ShortAbsent")), Some(1.));
-    assert_eq!(chain.trace.level(id("LongAbsent")), Some(1.));
+    assert_eq!(chain.trace.level(id("D")), Some(1.));
+    assert_eq!(chain.trace.level(id("RequiredAbsent")), Some(1.));
+    assert!(chain.trace.level(id("ShortAbsent")).is_none());
+    assert!(chain.trace.level(id("LongAbsent")).is_none());
+    assert!(!chain.nodes.contains(&id("ShortAbsent")) && !chain.nodes.contains(&id("LongAbsent")));
+    assert!(matches!(
+        board.dependency_chain(id("ShortAbsent"), || false),
+        Err(LayoutError::InvalidInput)
+    ));
     let cycle = board.dependency_chain(id("CycleB"), || false).unwrap();
     assert_eq!(cycle.nodes.len(), 2);
     assert_eq!(cycle.relations.len(), 1);
@@ -808,4 +817,39 @@ fn chain_contains_all_outgoing_dependencies_but_no_unrelated_incoming_edges() {
         board.dependency_chain(id("A"), || true),
         Err(LayoutError::Cancelled)
     ));
+}
+
+#[test]
+fn absent_optional_edge_stays_hidden_even_when_another_plugin_requires_its_target() {
+    let board = laid_out_board(build(vec![
+        jar("A", &[("Missing", false)]),
+        jar("B", &[("Missing", true)]),
+    ]));
+    let graph = &board.graph;
+    let id = |name| {
+        graph
+            .nodes
+            .iter()
+            .position(|node| node.name == name)
+            .unwrap()
+    };
+    assert!(board.overview.nodes.contains(&id("Missing")));
+    assert!(
+        !board
+            .overview
+            .relations
+            .contains(&relation(graph, "A", "Missing"))
+    );
+    assert!(
+        board
+            .overview
+            .relations
+            .contains(&relation(graph, "B", "Missing"))
+    );
+    let a = board.dependency_chain(id("A"), || false).unwrap();
+    assert_eq!(a.nodes, vec![id("A")]);
+    assert!(a.trace.level(id("Missing")).is_none());
+    let b = board.dependency_chain(id("B"), || false).unwrap();
+    assert!(b.nodes.contains(&id("Missing")));
+    assert_eq!(b.trace.level(id("Missing")), Some(1.));
 }

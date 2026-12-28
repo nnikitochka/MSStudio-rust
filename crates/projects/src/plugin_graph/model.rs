@@ -678,7 +678,7 @@ pub fn graph_signature(artifacts: &BuildArtifacts) -> GraphSignature {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    chunk(b"msstudio-plugin-graph-11");
+    chunk(b"msstudio-plugin-graph-12");
     chunk(&[u8::from(artifacts.plugins_complete())]);
     chunk(&serde_json::to_vec(artifacts.core()).expect("validated core metadata"));
     let mut jars: Vec<_> = artifacts.plugins().iter().collect();

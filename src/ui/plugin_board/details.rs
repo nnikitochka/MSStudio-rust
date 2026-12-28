@@ -149,6 +149,7 @@ pub(super) fn inspector(
     graph: &DependencyGraph,
     selected: usize,
     incident: &[usize],
+    visible: &[usize],
     marks: &Marks,
     t: Localization,
     palette: &Palette,
@@ -181,7 +182,11 @@ pub(super) fn inspector(
                     || relation
                         .reciprocal
                         .is_some_and(|reverse| graph.displayed.binary_search(&reverse).is_ok());
-                let hidden = relation.kind == RelationKind::Dependency && !shown;
+                let visible_on_map = visible.binary_search(&index).is_ok()
+                    || relation
+                        .reciprocal
+                        .is_some_and(|reverse| visible.binary_search(&reverse).is_ok());
+                let hidden = relation.kind == RelationKind::Dependency && !visible_on_map;
                 let marker = if hidden { " · …" } else { "" };
                 let label = format!(
                     "{} · {}{marker}",
@@ -199,7 +204,11 @@ pub(super) fn inspector(
                     .on_hover_ui(|ui| {
                         edge_tip(ui, graph, index, marks, t, palette);
                         if hidden {
-                            ui.weak(t.text(Key::PluginBoardIndirect));
+                            ui.weak(t.text(if shown {
+                                Key::PluginBoardNotInstalled
+                            } else {
+                                Key::PluginBoardIndirect
+                            }));
                         }
                     });
             }

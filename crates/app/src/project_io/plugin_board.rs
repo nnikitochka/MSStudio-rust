@@ -20,7 +20,6 @@ pub(super) struct Job {
 fn failed(work: &BoardWork) -> BoardOutcome {
     match work {
         BoardWork::Full { .. } => BoardOutcome::Full(Err(GraphError::InvalidInput)),
-        BoardWork::Overview { .. } => BoardOutcome::Overview(Err(LayoutError::InvalidInput)),
         BoardWork::Focus { .. } => BoardOutcome::Focus(Err(LayoutError::InvalidInput)),
     }
 }
@@ -65,9 +64,6 @@ impl ProjectIo {
                                 .map(ReadyBoard::new)
                         };
                         BoardOutcome::Full(outcome)
-                    }
-                    BoardWork::Overview { board, mode } => {
-                        BoardOutcome::Overview(board.overview(*mode, cancelled).map(Arc::new))
                     }
                     BoardWork::Focus { board, center } => BoardOutcome::Focus(
                         board.dependency_chain(*center, cancelled).map(Arc::new),

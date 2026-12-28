@@ -1,7 +1,8 @@
-//! Подсветка исходящих зависимостей без добавления рёбер на карту.
+//! Подсветка исходящих установленных зависимостей без добавления рёбер на карту.
 
 use super::{
-    DependencyGraph, GraphError, GraphRelation, RelationKind, Strength, reduction::Components,
+    DependencyGraph, GraphError, GraphRelation, RelationKind, Strength,
+    projection::InstalledVisibility, reduction::Components,
 };
 
 #[derive(Debug)]
@@ -24,12 +25,21 @@ impl DependencyTrace {
         if root >= graph.nodes.len() {
             return Err(GraphError::InvalidInput);
         }
+        if cancelled() {
+            return Err(GraphError::Cancelled);
+        }
+        let visible = InstalledVisibility::new(graph);
+        let mut root_visible = graph.nodes[root].jar.is_some();
         let mut edges = Vec::new();
         for (i, r) in graph.relations.iter().enumerate() {
             Self::check(i, cancelled)?;
-            if Self::is_dependency(r) {
+            if visible.relation(i, r) {
+                root_visible |= r.source == root || r.target == root;
                 edges.push((r.source, r.target));
             }
+        }
+        if !root_visible {
+            return Err(GraphError::InvalidInput);
         }
         Self::from_edges(graph.nodes.len(), root, &edges, cancelled)
     }
@@ -107,12 +117,13 @@ impl DependencyTrace {
         Ok(Self { levels })
     }
 
-    /// Доля пути от выбранного плагина (0) до конечной зависимости (1).
+    /// Доля пути от выбранного плагина (0) до конечной установленной зависимости (1).
     /// Ветви разной длины достигают конечного цвета независимо.
     pub fn level(&self, node: usize) -> Option<f32> {
         self.levels.get(node).copied().filter(|&t| t >= 0.)
     }
 
+    /// Вызывается для связи, допущенной проекцией карты.
     /// Оба узла могут входить в путь и при чистом loadbefore между ними:
     /// такое ребро всё равно не обозначает зависимость.
     pub fn edge_levels(&self, relation: &GraphRelation) -> Option<(f32, f32)> {
@@ -202,13 +213,15 @@ mod tests {
     }
 
     #[test]
-    fn traces_declared_hard_and_soft_edges_but_not_incoming_or_order_only() {
+    fn traces_installed_hard_and_soft_edges_but_not_absent_optional_or_order_only() {
         let graph = DependencyGraph {
             nodes: [
                 NodeStatus::Present,
                 NodeStatus::Present,
-                NodeStatus::Missing,
                 NodeStatus::Present,
+                NodeStatus::Present,
+                NodeStatus::Missing,
+                NodeStatus::Missing,
             ]
             .into_iter()
             .enumerate()
@@ -217,7 +230,7 @@ mod tests {
                 version: None,
                 status,
                 aliases: vec![],
-                jar: None,
+                jar: (status == NodeStatus::Present).then(|| format!("{i}.jar").into()),
                 platforms: vec![],
                 candidates: vec![],
                 bootstrapper: false,
@@ -229,8 +242,10 @@ mod tests {
                 relation(0, 2, Strength::OrderOnly),
                 relation(0, 3, Strength::OrderOnly),
                 relation(3, 0, Strength::Soft),
+                relation(1, 4, Strength::Soft),
+                relation(1, 5, Strength::Hard),
             ],
-            displayed: vec![0, 1, 2, 3, 4],
+            displayed: vec![0, 1, 4, 5, 6],
             complete: true,
             runtime_known: true,
             paper_loader: false,
@@ -240,12 +255,15 @@ mod tests {
         assert_eq!(t.edge_levels(&graph.relations[0]), Some((0., 0.5)));
         assert_eq!(t.edge_levels(&graph.relations[1]), Some((0.5, 1.)));
         assert!(
-            graph.relations[2..]
+            graph.relations[2..6]
                 .iter()
                 .all(|r| t.edge_levels(r).is_none())
         );
         assert!(t.level(3).is_none());
+        assert!(t.level(4).is_none());
+        assert_eq!(t.level(5), Some(1.));
         assert!(DependencyTrace::new(&graph, 4).is_none());
+        assert!(DependencyTrace::new(&graph, 6).is_none());
         assert!(matches!(
             DependencyTrace::with_cancel(&graph, 0, &|| true),
             Err(GraphError::Cancelled)

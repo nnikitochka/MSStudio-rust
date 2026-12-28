@@ -23,8 +23,8 @@ impl GraphBoard {
         self.focus_impl(center, true, &cancelled)
     }
 
-    /// Отдельный вид цепочки: только реальные исходящие зависимости.
-    /// Уровни рассчитаны по всем декларациям, независимо от фильтра обзора.
+    /// Цепочка установленных исходящих зависимостей, включая обязательные ошибки.
+    /// Уровни учитывают все допустимые декларации, а не только нарисованные связи.
     pub fn dependency_chain<F: Fn() -> bool>(
         &self,
         center: usize,
@@ -42,6 +42,9 @@ impl GraphBoard {
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
+        if self.overview.nodes.binary_search(&center).is_err() {
+            return Err(LayoutError::InvalidInput);
+        }
         let trace =
             DependencyTrace::with_cancel(&self.graph, center, cancelled).map_err(|error| {
                 match error {
@@ -57,8 +60,8 @@ impl GraphBoard {
                     && (include_incoming || relation.reciprocal.is_some()))
         };
         let mut relations: Vec<_> = self
-            .graph
-            .displayed
+            .overview
+            .relations
             .iter()
             .copied()
             .filter(|&index| {

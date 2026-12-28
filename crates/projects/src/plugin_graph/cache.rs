@@ -1,5 +1,8 @@
 //! Производный глобальный кэш: только по явному открытию доски, без чтения JAR.
-use super::{DependencyGraph, GraphSignature, layout::BoardLayout};
+use super::{
+    DependencyGraph, GraphProjection, GraphSignature, layout::BoardLayout,
+    projection::projected_edges,
+};
 use crate::{local_metadata, project_files::safe_open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +15,7 @@ use std::{
 
 const FILE: &str = "plugin-graph.json";
 const LOCK: &str = "plugin-graph.lock";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_RECORDS: usize = 8;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -144,11 +147,26 @@ fn read(storage: &Path) -> io::Result<Vec<Record>> {
     Ok(cache.records)
 }
 
+/// Геометрия дисковой записи относится только к видимой проекции.
+/// Индексы восстанавливаются из проверенного исходного графа, а не доверяются кэшу.
+fn validated_indices(
+    graph: &DependencyGraph,
+    layout: &BoardLayout,
+    cancelled: &impl Fn() -> bool,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let (nodes, relations) = graph.installed_indices(cancelled).ok()?;
+    let edges = projected_edges(graph, &nodes, &relations);
+    if cancelled() || !layout.validate(nodes.len(), &edges) || cancelled() {
+        return None;
+    }
+    Some((nodes, relations))
+}
+
 pub(super) fn load<F: Fn() -> bool>(
     storage: &Path,
     signature: GraphSignature,
     cancelled: F,
-) -> Option<(DependencyGraph, BoardLayout)> {
+) -> Option<(DependencyGraph, GraphProjection)> {
     if cancelled() || !safe_storage(storage) {
         return None;
     }
@@ -157,30 +175,35 @@ pub(super) fn load<F: Fn() -> bool>(
         .ok()?
         .into_iter()
         .find(|r| r.signature == signature)?;
-    if cancelled()
-        || !record.valid()
-        || !record
-            .layout
-            .validate(record.graph.nodes.len(), &record.graph.layout_edges())
-        || cancelled()
-    {
+    if cancelled() || !record.valid() {
         return None;
     }
-    Some((record.graph, record.layout))
+    let (nodes, relations) = validated_indices(&record.graph, &record.layout, &cancelled)?;
+    Some((
+        record.graph,
+        GraphProjection {
+            nodes,
+            relations,
+            layout: Ok(record.layout),
+        },
+    ))
 }
 
 pub(super) fn store<F: Fn() -> bool>(
     storage: &Path,
     signature: GraphSignature,
     graph: &DependencyGraph,
-    layout: &BoardLayout,
+    overview: &GraphProjection,
     cancelled: F,
 ) {
-    if cancelled()
-        || !safe_storage(storage)
-        || !graph.valid()
-        || !layout.validate(graph.nodes.len(), &graph.layout_edges())
-    {
+    let Ok(layout) = &overview.layout else { return };
+    if cancelled() || !safe_storage(storage) || !graph.valid() {
+        return;
+    }
+    let Some((nodes, relations)) = validated_indices(graph, layout, &cancelled) else {
+        return;
+    };
+    if nodes != overview.nodes || relations != overview.relations {
         return;
     }
     let Ok(Some(_lock)) = local_metadata::try_cache_lock(storage, LOCK, true) else {
@@ -200,8 +223,7 @@ pub(super) fn store<F: Fn() -> bool>(
     if records.iter().any(|r| {
         r.signature == signature
             && r.valid()
-            && r.layout
-                .validate(r.graph.nodes.len(), &r.graph.layout_edges())
+            && validated_indices(&r.graph, &r.layout, &cancelled).is_some()
     }) {
         return;
     }

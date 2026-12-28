@@ -18,11 +18,11 @@ use eframe::egui::{
     TextWrapMode, Ui, Vec2, vec2,
 };
 use msstudio::projects::ServerRootId;
-use msstudio_projects::plugin_graph::{DependencyGraph, GraphSignature, OverviewMode};
+use msstudio_projects::plugin_graph::{DependencyGraph, GraphSignature};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ViewScope {
-    Overview(OverviewMode),
+    Overview,
     Chain(usize),
 }
 
@@ -30,7 +30,7 @@ enum ViewScope {
 pub(super) struct View {
     signature: Option<GraphSignature>,
     scope: Option<ViewScope>,
-    overview_camera: Option<(OverviewMode, Camera)>,
+    overview_camera: Option<Camera>,
     camera: Camera,
     filter: String,
     matches: Vec<usize>,
@@ -47,7 +47,7 @@ impl View {
     }
 
     pub(super) fn suspend(&mut self) {
-        // Камера, выбор режима и исходная геометрия принадлежат вкладке.
+        // Камера, выбор плагина и исходная геометрия принадлежат вкладке.
         // Невидимому инспектору не нужен массив связей выбранного узла.
         self.selected = None;
         self.incident.clear();
@@ -60,7 +60,7 @@ impl View {
         let scope = model
             .selected
             .filter(|_| model.chain_active)
-            .map_or(ViewScope::Overview(model.overview_mode), ViewScope::Chain);
+            .map_or(ViewScope::Overview, ViewScope::Chain);
         let changed = self.signature != Some(board.signature);
         if changed {
             self.signature = Some(board.signature);
@@ -69,17 +69,13 @@ impl View {
             self.camera = Camera::default();
             self.filter.clear();
             self.details_open = false;
-            self.filter_graph(&board.graph);
+            self.filter_graph(&board.graph, &board.overview.nodes);
         } else if self.scope != Some(scope) {
-            if let Some(ViewScope::Overview(mode)) = self.scope {
-                self.overview_camera = Some((mode, self.camera));
+            if self.scope == Some(ViewScope::Overview) {
+                self.overview_camera = Some(self.camera);
             }
             self.camera = match scope {
-                ViewScope::Overview(mode) => self
-                    .overview_camera
-                    .take()
-                    .filter(|(previous, _)| *previous == mode)
-                    .map_or_else(Camera::default, |(_, camera)| camera),
+                ViewScope::Overview => self.overview_camera.take().unwrap_or_default(),
                 ViewScope::Chain(_) => Camera::default(),
             };
             self.scope = Some(scope);
@@ -102,17 +98,15 @@ impl View {
         }
     }
 
-    fn filter_graph(&mut self, graph: &DependencyGraph) {
+    fn filter_graph(&mut self, graph: &DependencyGraph, visible: &[usize]) {
         self.matches.clear();
         let needle = self.filter.to_lowercase();
-        self.matches.extend(
-            graph
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| needle.is_empty() || node.name.to_lowercase().contains(&needle))
-                .map(|(index, _)| index),
-        );
+        self.matches
+            .extend(visible.iter().copied().filter(|&index| {
+                graph.nodes.get(index).is_some_and(|node| {
+                    needle.is_empty() || node.name.to_lowercase().contains(&needle)
+                })
+            }));
     }
 }
 
@@ -127,25 +121,17 @@ fn scene(model: &PluginBoardModel) -> Option<Scene<'_>> {
             relations: &focus.relations,
         });
     }
-    if model.overview_mode == OverviewMode::All {
-        return Some(Scene {
-            graph: &board.graph,
-            layout: board.layout.as_ref().ok()?,
-            nodes: None,
-            relations: &board.graph.displayed,
-        });
-    }
-    let overview = model.overview.as_ref()?.as_ref().ok()?;
+    let overview = &board.overview;
     Some(Scene {
         graph: &board.graph,
-        layout: &overview.layout,
+        layout: overview.layout.as_ref().ok()?,
         nodes: Some(&overview.nodes),
         relations: &overview.relations,
     })
 }
 
 struct BodyRects {
-    scope: Rect,
+    back: Option<Rect>,
     toolbar: Rect,
     status: Rect,
     canvas: Option<Rect>,
@@ -154,19 +140,17 @@ struct BodyRects {
 
 /// Карта занимает всю рабочую область. Инспектор появляется только по
 /// явной команде; в узком редакторе заменяет карту вместо её сжатия.
-fn body_rects(body: Rect, compact: bool, details: bool) -> BodyRects {
+fn body_rects(body: Rect, compact: bool, details: bool, chain: bool) -> BodyRects {
     let toolbar_height = metrics::DIALOG_CONTROL_HEIGHT.min(body.height() / 5.);
     let status_height = (if compact { 18. } else { 22_f32 }).min(body.height() / 5.);
     let row = body.with_max_y(body.top() + toolbar_height);
-    let (scope, toolbar) = if body.width() >= 540. {
-        let scope = row.with_max_x(row.left() + 230.);
-        let toolbar = row.with_min_x(scope.right() + 8.);
-        (scope, toolbar)
+    let (back, toolbar) = if chain {
+        let back_width: f32 = if body.width() < 460. { 30. } else { 100. };
+        let back = row.with_max_x(row.left() + back_width.min(row.width() / 3.));
+        let toolbar = row.with_min_x((back.right() + 6.).min(row.right()));
+        (Some(back), toolbar)
     } else {
-        let toolbar = body
-            .with_min_y(row.bottom())
-            .with_max_y(row.bottom() + toolbar_height);
-        (row, toolbar)
+        (None, row)
     };
     let status = body
         .with_min_y(toolbar.bottom())
@@ -174,7 +158,7 @@ fn body_rects(body: Rect, compact: bool, details: bool) -> BodyRects {
     let main = body.with_min_y(status.bottom());
     if compact || !details {
         return BodyRects {
-            scope,
+            back,
             toolbar,
             status,
             canvas: (!details).then_some(main),
@@ -190,7 +174,7 @@ fn body_rects(body: Rect, compact: bool, details: bool) -> BodyRects {
         (main.with_max_y(split - gap), main.with_min_y(split))
     };
     BodyRects {
-        scope,
+        back,
         toolbar,
         status,
         canvas: Some(canvas),
@@ -202,6 +186,7 @@ fn picker(
     ui: &mut Ui,
     view: &mut View,
     graph: &DependencyGraph,
+    visible: &[usize],
     selected: Option<usize>,
     enabled: bool,
     t: Localization,
@@ -227,7 +212,7 @@ fn picker(
                     )
                     .changed()
                 {
-                    view.filter_graph(graph);
+                    view.filter_graph(graph, visible);
                 }
                 if ui
                     .selectable_label(selected.is_none(), t.text(Key::PluginBoardNone))
@@ -267,104 +252,27 @@ fn picker(
     result.inner
 }
 
-fn mode_key(mode: OverviewMode) -> Key {
-    match mode {
-        OverviewMode::Required => Key::PluginBoardModeRequired,
-        OverviewMode::Installed => Key::PluginBoardModeInstalled,
-        OverviewMode::All => Key::PluginBoardModeAll,
-    }
-}
-
-fn mode_hint(mode: OverviewMode) -> Key {
-    match mode {
-        OverviewMode::Required => Key::PluginBoardModeRequiredHint,
-        OverviewMode::Installed => Key::PluginBoardModeInstalledHint,
-        OverviewMode::All => Key::PluginBoardModeAllHint,
-    }
-}
-
-fn scope_toolbar(
-    ui: &mut Ui,
-    rect: Rect,
-    model: &PluginBoardModel,
-    t: Localization,
-    actions: &mut Vec<PluginBoardAction>,
-) {
+fn back_toolbar(ui: &mut Ui, rect: Rect, t: Localization, actions: &mut Vec<PluginBoardAction>) {
     if !rect.is_positive() {
         return;
     }
-    let back_width: f32 = if model.chain_active {
-        if rect.width() < 220. { 30. } else { 100. }
-    } else {
-        0.
-    };
-    let back_width = back_width.min(rect.width() / 3.);
-    let back_rect = rect.with_min_x(rect.right() - back_width);
-    let mode_rect = rect
-        .with_max_x((back_rect.left() - if back_width > 0. { 6. } else { 0. }).max(rect.left()));
-    let mut mode = section(
+    let mut back = section(
         ui,
-        "plugin-board-mode",
-        mode_rect,
+        "plugin-board-back",
+        rect,
         Layout::left_to_right(Align::Center),
     );
-    let label = t.text(if model.chain_active {
-        Key::PluginBoardModeChain
-    } else {
-        mode_key(model.overview_mode)
-    });
-    let enabled = model.board.is_some() && !model.updating && model.failure.is_none();
-    mode.add_enabled_ui(enabled, |ui| {
-        ComboBox::from_id_salt("dependency-overview-mode")
-            .selected_text(label)
-            .width(ui.available_width().min(190.))
-            .wrap_mode(TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(170.);
-                for choice in [
-                    OverviewMode::Required,
-                    OverviewMode::Installed,
-                    OverviewMode::All,
-                ] {
-                    if ui
-                        .selectable_label(
-                            !model.chain_active && model.overview_mode == choice,
-                            t.text(mode_key(choice)),
-                        )
-                        .on_hover_text(t.text(mode_hint(choice)))
-                        .clicked()
-                    {
-                        actions.push(PluginBoardAction::SetOverviewMode(choice));
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text(t.text(if model.chain_active {
-                Key::PluginBoardChainHint
-            } else {
-                mode_hint(model.overview_mode)
-            }));
-    });
-    if back_width > 0. {
-        let mut back = section(
-            ui,
-            "plugin-board-back",
-            back_rect,
-            Layout::right_to_left(Align::Center),
-        );
-        let title = t.text(Key::PluginBoardBackOverview);
-        if back
-            .add(
-                Button::new(if back_width < 70. { "←" } else { title })
-                    .truncate()
-                    .min_size(vec2(back_width, rect.height().min(24.))),
-            )
-            .on_hover_text(title)
-            .clicked()
-        {
-            actions.push(PluginBoardAction::BackToOverview);
-        }
+    let title = t.text(Key::PluginBoardBackOverview);
+    if back
+        .add(
+            Button::new(if rect.width() < 70. { "←" } else { title })
+                .truncate()
+                .min_size(vec2(rect.width(), rect.height().min(24.))),
+        )
+        .on_hover_text(title)
+        .clicked()
+    {
+        actions.push(PluginBoardAction::BackToOverview);
     }
 }
 
@@ -411,6 +319,7 @@ fn toolbar(
             &mut chooser,
             view,
             &board.graph,
+            &board.overview.nodes,
             model.selected.filter(|_| model.chain_active),
             !model.updating && model.failure.is_none(),
             t,
@@ -444,6 +353,7 @@ fn toolbar(
                         ui,
                         view,
                         &board.graph,
+                        &board.overview.nodes,
                         model.selected.filter(|_| model.chain_active),
                         !model.updating && model.failure.is_none(),
                         t,
@@ -563,10 +473,8 @@ fn status_text(
     let Some(scene) = scene else {
         let failed = if model.chain_active {
             model.focused.as_ref().is_some_and(Result::is_err)
-        } else if model.overview_mode == OverviewMode::All {
-            board.layout.is_err()
         } else {
-            model.overview.as_ref().is_some_and(Result::is_err)
+            board.overview.layout.is_err()
         };
         return t
             .text(if failed {
@@ -582,16 +490,24 @@ fn status_text(
     };
     let cards = scene.layout.cards.len();
     let links = scene.relations.len();
-    let total_cards = board.graph.nodes.len();
-    let total_links = board.graph.displayed.len();
-    let counts = if compact {
-        format!("{cards}/{total_cards} · {links}/{total_links}")
+    let total_cards = board.overview.nodes.len();
+    let total_links = board.overview.relations.len();
+    let counts = if model.chain_active {
+        if compact {
+            format!("{cards}/{total_cards} · {links}/{total_links}")
+        } else {
+            t.text(Key::PluginBoardVisibleCount)
+                .replace("{plugins}", &cards.to_string())
+                .replace("{total_plugins}", &total_cards.to_string())
+                .replace("{edges}", &links.to_string())
+                .replace("{total_edges}", &total_links.to_string())
+        }
+    } else if compact {
+        format!("{cards} · {links}")
     } else {
-        t.text(Key::PluginBoardVisibleCount)
+        t.text(Key::PluginBoardCount)
             .replace("{plugins}", &cards.to_string())
-            .replace("{total_plugins}", &total_cards.to_string())
             .replace("{edges}", &links.to_string())
-            .replace("{total_edges}", &total_links.to_string())
     };
     let mut message = if model.chain_active && !compact {
         let name = model
@@ -753,6 +669,7 @@ impl Studio {
             outer.with_max_y(footer_rect.top()),
             compact,
             view.details_open,
+            model.chain_active,
         );
         let scene = scene(model);
         if let (Some(scene), Some(canvas)) = (scene, body.canvas) {
@@ -761,7 +678,9 @@ impl Studio {
             });
         }
         let mut board_actions = Vec::new();
-        scope_toolbar(ui, body.scope, model, t, &mut board_actions);
+        if let Some(back) = body.back {
+            back_toolbar(ui, back, t, &mut board_actions);
+        }
         toolbar(
             ui,
             body.toolbar,
@@ -815,14 +734,25 @@ impl Studio {
             response.on_hover_ui(|ui| {
                 details::edge_tip(ui, graph, edge, marks, t, palette);
                 ui.weak(&full_status);
+                ui.weak(t.text(if model.chain_active {
+                    Key::PluginBoardChainHint
+                } else {
+                    Key::PluginBoardInstalledHint
+                }));
                 ui.weak(t.text(Key::PluginBoardCanvasHint));
             });
         } else {
             response.on_hover_text(format!(
                 "{} · {}
+{}
 {}",
                 model.root_name,
                 full_status,
+                t.text(if model.chain_active {
+                    Key::PluginBoardChainHint
+                } else {
+                    Key::PluginBoardInstalledHint
+                }),
                 t.text(Key::PluginBoardCanvasHint)
             ));
         }
@@ -863,12 +793,10 @@ impl Studio {
                 } else if model.chain_active && model.focused.as_ref().is_some_and(Result::is_err) {
                     Key::PluginBoardFocusFailed
                 } else if !model.chain_active
-                    && (model.overview.as_ref().is_some_and(Result::is_err)
-                        || (model.overview_mode == OverviewMode::All
-                            && model
-                                .board
-                                .as_ref()
-                                .is_some_and(|board| board.layout.is_err())))
+                    && model
+                        .board
+                        .as_ref()
+                        .is_some_and(|board| board.overview.layout.is_err())
                 {
                     Key::PluginBoardFocusPrompt
                 } else {
@@ -896,6 +824,7 @@ impl Studio {
                     &board.graph,
                     selected,
                     &view.incident,
+                    &board.overview.relations,
                     marks,
                     t,
                     palette,
@@ -956,17 +885,21 @@ mod tests {
     use super::*;
     #[test]
     fn scope_restores_overview_camera_and_never_uses_wrong_geometry() {
-        use msstudio_projects::plugin_graph::{GraphBoard, GraphNode, NodeStatus, layout};
+        use msstudio_projects::plugin_graph::{GraphBoard, GraphNode, NodeStatus};
         use std::sync::Arc;
         let graph = DependencyGraph {
-            nodes: ["Alpha", "Beta"]
+            nodes: ["Alpha", "Beta", "OptionalMissing"]
                 .into_iter()
                 .map(|name| GraphNode {
                     name: name.into(),
                     version: None,
-                    status: NodeStatus::Present,
+                    status: if name == "OptionalMissing" {
+                        NodeStatus::Missing
+                    } else {
+                        NodeStatus::Present
+                    },
                     aliases: Vec::new(),
-                    jar: None,
+                    jar: (name != "OptionalMissing").then(|| format!("{name}.jar").into()),
                     platforms: Vec::new(),
                     candidates: Vec::new(),
                     bootstrapper: false,
@@ -979,10 +912,11 @@ mod tests {
             paper_loader: false,
             legacy_paper: false,
         };
+        let overview = graph.installed_projection(|| false).unwrap();
         let board = Arc::new(GraphBoard {
             signature: GraphSignature([1; 32]),
             graph,
-            layout: layout::layout(2, &[], || false),
+            overview,
             cache_hit: false,
         });
         let mut model = PluginBoardModel {
@@ -995,8 +929,6 @@ mod tests {
             selected_edge: None,
             focused: None,
             focus_pending: false,
-            overview_mode: OverviewMode::All,
-            overview: None,
             chain_active: false,
         };
         let mut view = View::default();
@@ -1022,20 +954,18 @@ mod tests {
         view.set_graph(&model);
         assert_eq!(view.camera.zoom, 1.7);
         assert!(scene(&model).is_some());
-        model.overview_mode = OverviewMode::Required;
-        view.set_graph(&model);
-        assert_eq!(view.camera.zoom, 1.);
-        assert!(scene(&model).is_none());
+        assert_eq!(view.matches, vec![0, 1]);
         let board = model.board.as_ref().unwrap();
-        model.overview = Some(
-            board
-                .overview(OverviewMode::Required, || false)
-                .map(Arc::new),
-        );
-        assert_eq!(scene(&model).unwrap().layout.cards.len(), 0);
+        view.filter = "optional".into();
+        view.filter_graph(&board.graph, &board.overview.nodes);
+        assert!(view.matches.is_empty());
+        assert_eq!(scene(&model).unwrap().layout.cards.len(), 2);
         let t = Localization::russian();
-        assert_eq!(status_text(&model, scene(&model), true, t), "0/2 · 0/0");
-        assert!(status_text(&model, scene(&model), false, t).contains("Карточки: 0/2"));
+        assert_eq!(status_text(&model, scene(&model), true, t), "2 · 0");
+        assert_eq!(
+            status_text(&model, scene(&model), false, t),
+            "2 карточек · 0 связей"
+        );
         view.clear();
         assert!(view.signature.is_none());
     }
@@ -1050,10 +980,11 @@ mod tests {
         ] {
             let outer = Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
             for compact in [false, true] {
-                for details in [false, true] {
-                    let r = body_rects(outer, compact, details);
+                for (details, chain) in [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let r = body_rects(outer, compact, details, chain);
                     let regions = [
-                        Some(r.scope),
+                        r.back,
                         Some(r.toolbar),
                         Some(r.status),
                         r.canvas,
