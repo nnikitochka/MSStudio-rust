@@ -105,7 +105,7 @@ fn config(ctx: &Context) -> FrameConfig {
         .unwrap_or_default()
 }
 fn supported(active: &EditorDocument) -> bool {
-    active.editable
+    active.document_editable
         && active.nbt_edit.is_none()
         && active.editor_buffer.is_some()
         && matches!(active.document.text, TextSource::Buffer(_))

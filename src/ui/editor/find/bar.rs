@@ -82,6 +82,7 @@ pub(super) struct Appearance<'a> {
     pub widget: Id,
     pub language: Localization,
     pub theme: &'a Palette,
+    pub document_editable: bool,
     pub editable: bool,
     pub composing: bool,
     pub loaded_scope: bool,
@@ -400,6 +401,7 @@ pub(super) fn render(
         widget,
         language,
         theme,
+        document_editable,
         editable,
         composing,
         loaded_scope,
@@ -429,7 +431,7 @@ pub(super) fn render(
         .map(|label| (text_width(ui.painter(), label, metrics::BODY_SIZE) + 20.).max(72.));
     let g = Geometry::new(
         body,
-        editable,
+        document_editable,
         replacing,
         state.field_width,
         status_width,
@@ -519,7 +521,7 @@ pub(super) fn render(
                 Glyph::Expand
             },
             &label,
-            !composing,
+            editable && !composing,
             false,
             theme,
         );
@@ -717,7 +719,7 @@ pub(super) fn render(
                     widget.with(name),
                     rect,
                     label,
-                    enabled && !composing,
+                    enabled && editable && !composing,
                     theme,
                 )
             {

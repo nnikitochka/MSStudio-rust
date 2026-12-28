@@ -479,6 +479,9 @@ pub struct EditorDocument {
     pub restore_scroll: bool,
     pub id: FileId,
     pub generation: u64,
+    /// Возможность редактировать сам документ, независимо от занятости проекта.
+    pub document_editable: bool,
+    /// Разрешение изменять документ в текущем кадре.
     pub editable: bool,
     pub editor_buffer: Option<super::BufferView>,
     pub nbt_edit: Option<EditorNbtEdit>,
@@ -993,13 +996,15 @@ impl WorkbenchModel {
                     })
                     .collect(),
                 document: current_file.and_then(|id| {
+                    let document_editable = state.workspace.can_edit(id);
                     Some(EditorDocument {
                         epoch: state.workspace.epoch(),
                         scroll: state.workspace.editor_scroll(id),
                         restore_scroll: state.workspace.restore_editor_scroll(id),
                         id,
                         generation: state.workspace.edit_generation(id),
-                        editable: state.workspace.can_edit(id) && !state.project_busy(),
+                        document_editable,
+                        editable: document_editable && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
                         nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
                             can_save: edit.can_save(),

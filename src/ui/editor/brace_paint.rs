@@ -215,6 +215,7 @@ mod tests {
             epoch: 1,
             id: FileId::Live(1),
             generation: 1,
+            document_editable: true,
             editable: true,
             editor_buffer: Some(crate::presentation::BufferView {
                 revision: buffer.revision(),
@@ -257,6 +258,7 @@ mod tests {
                     epoch: doc.epoch,
                     id: doc.id,
                     generation: doc.generation,
+                    document_editable: false,
                     editable: false,
                     editor_buffer: None,
                     document: doc.document.clone(),

@@ -206,6 +206,7 @@ mod tests {
                     epoch: 1,
                     id: FileId::Live(1),
                     generation: 1,
+                    document_editable: true,
                     editable: true,
                     editor_buffer: (!preview).then_some(crate::presentation::BufferView {
                         revision: buffer.revision(),

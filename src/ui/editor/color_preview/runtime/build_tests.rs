@@ -1,7 +1,10 @@
 //! Поздняя публикация сборки не становится новым открытием редактора.
 use super::*;
 use crate::{
-    presentation::{Action, PanelId, ProjectAction, ProjectCompletion, SettingsAction},
+    presentation::{
+        Action, Effect, JavaDownloadAction, PanelId, ProjectAction, ProjectCompletion,
+        ProjectOperation, RunSettingsAction, RunSettingsTab, SettingsAction,
+    },
     ui::{Studio, test_support::HeadlessContextExt},
     workspace::{LoadedDocument, LoadedFile, Workspace},
 };
@@ -60,7 +63,16 @@ fn render(ctx: &Context, studio: &Studio, state: &Presentation) -> String {
             ..Default::default()
         },
         |ui| {
-            studio.virtual_document(ui, rect, &document, true, &mut Vec::new());
+            if state.run_settings_model().is_some() {
+                // Тот же disabled scope, что draw_frozen_workbench: внешний
+                // диалог запрещает ввод, но оставляет содержимое читаемым.
+                ui.scope_builder(egui::UiBuilder::new().disabled(), |ui| {
+                    ui.set_opacity(1.);
+                    studio.virtual_document(ui, rect, &document, true, &mut Vec::new());
+                });
+            } else {
+                studio.virtual_document(ui, rect, &document, true, &mut Vec::new());
+            }
             release_unseen(ctx);
         },
     );
@@ -126,6 +138,7 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
 
     let project = repo.open(&project_id).unwrap();
     let root_binding = project.roots().first().unwrap();
+    let root_id = root_binding.id();
     let mut workspace = Workspace::for_project(&project);
     let tree = project.scan_root(&root_binding.id()).unwrap();
     workspace.append_root(root_binding, Ok(Some(&tree)), true);
@@ -226,13 +239,85 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
     assert_eq!(render(&ctx, &studio, &state), displayed);
     let replacement = take_request(&ctx).unwrap();
     assert_eq!(replacement.rows.iter().copied().collect::<Vec<_>>(), [0, 1]);
-    publish_prepared(&mut runtime, &ctx, &mut state, replacement);
-    assert!(render(&ctx, &studio, &state).contains("Unchanged neighbor"));
-    assert!(super::super::row(&ctx, &document, 1).is_some());
-    assert!(!Arc::ptr_eq(
+    // Получение параметров запуска блокирует редактирование, но не
+    // меняет адресата и не выбрасывает готовые строки/публикацию шрифта.
+    let Effect::Project(ProjectOperation::LoadRunSettings(task)) =
+        state.dispatch(Action::OpenRunSettings(root_id))
+    else {
+        panic!("не открылись параметры запуска");
+    };
+    let assert_frozen = |state: &Presentation| {
+        let active = state.model().editor.document.unwrap();
+        assert!(active.document_editable);
+        assert!(!active.editable);
+        assert_eq!(state.color_preview_target(), Some(target));
+        assert!(active.document.text.same_identity(&document.document.text));
+        assert_eq!(active.caret, document.caret);
+        assert_eq!(active.scroll, document.scroll);
+        let painted = render(&ctx, &studio, state);
+        assert!(
+            painted.contains("Green marker")
+                && painted.contains("Unchanged neighbor")
+                && !painted.contains("&aGreen"),
+            "{painted:?}"
+        );
+        painted
+    };
+    runtime.sync(&ctx, &mut state);
+    assert_eq!(assert_frozen(&state), displayed);
+    assert!(Arc::ptr_eq(
         &original,
         &super::super::row(&ctx, &document, 0).unwrap().0
     ));
+    assert!(accepts_batch(&ctx, &replacement));
+    publish_prepared(&mut runtime, &ctx, &mut state, replacement);
+    let ready = assert_frozen(&state);
+    assert!(super::super::row(&ctx, &document, 1).is_some());
+    let replacement_row = super::super::row(&ctx, &document, 0).unwrap().0;
+    assert!(!Arc::ptr_eq(&original, &replacement_row));
+    assert!(take_request(&ctx).is_none());
+
+    state.complete_project(ProjectCompletion::RunSettingsLoaded {
+        task: task.clone(),
+        result: Ok(None),
+        configured_java: None,
+    });
+    state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+    assert!(matches!(
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices),
+        Effect::Project(ProjectOperation::DiscoverRunJava(_))
+    ));
+    runtime.sync(&ctx, &mut state);
+    assert_eq!(assert_frozen(&state), ready);
+    assert!(Arc::ptr_eq(
+        &replacement_row,
+        &super::super::row(&ctx, &document, 0).unwrap().0
+    ));
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: task.clone(),
+        candidates: Vec::new(),
+    });
+    assert!(matches!(
+        state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Open)),
+        Effect::Project(ProjectOperation::LoadJavaCatalog { .. })
+    ));
+    runtime.sync(&ctx, &mut state);
+    assert_eq!(assert_frozen(&state), ready);
+    assert!(Arc::ptr_eq(
+        &replacement_row,
+        &super::super::row(&ctx, &document, 0).unwrap().0
+    ));
+    assert!(take_request(&ctx).is_none());
+    state.complete_project(ProjectCompletion::JavaCatalogLoaded {
+        task,
+        result: Err(msstudio::java_download::JavaDownloadError::Network),
+    });
+    state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Cancel));
+    state.dispatch_run_settings(RunSettingsAction::Cancel);
+    assert!(state.run_settings_model().is_none());
+    assert!(state.model().editor.document.unwrap().editable);
+    assert_eq!(render(&ctx, &studio, &state), ready);
+    assert_eq!(fs::read_to_string(root.join(file_name)).unwrap(), source);
 
     // Удаление подтверждённого ядра меняет настоящий источник шрифта.
     // Старое plain-оформление снимается только вместе с новой публикацией.
