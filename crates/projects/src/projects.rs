@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::project_files::{ProjectTree, safe_open};
 
-mod artifact_stamp;
+pub(crate) mod artifact_stamp;
 mod artifact_zip;
 mod deletion;
 mod directory_watch;
@@ -24,6 +24,7 @@ mod java_discovery;
 mod large_text;
 mod logger_profile;
 mod logs;
+pub(crate) use logs::{DURATION_CACHE_FILE, DURATION_CACHE_LIMIT, DURATION_CACHE_LOCK};
 mod materials;
 mod movement;
 mod naming;

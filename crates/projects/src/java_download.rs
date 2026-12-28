@@ -14,6 +14,12 @@ mod cache;
 mod catalog;
 mod install;
 mod transfer;
+pub(crate) use cache::{LOCK as CACHE_LOCK, owned_cache_name};
+pub(crate) use catalog::{cache_storage_platform, install_base as managed_install_base};
+pub(crate) const CACHE_TOTAL_LIMIT: u64 = (cache::MAX_JRE_ENTRIES as u64 + 1)
+    * (catalog::FEED_LIMIT + cache::HEADER_BYTES as u64)
+    + catalog::INFO_LIMIT
+    + cache::HEADER_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JavaKind {

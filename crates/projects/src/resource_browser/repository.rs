@@ -31,17 +31,18 @@ use super::{
     SoundPreview, catalog,
 };
 
-const CACHE_LOCK: &str = "sound-cache.lock";
+pub(crate) const CACHE_LOCK: &str = "sound-cache.lock";
 const CACHE_FORMAT: &str = "v1-";
 const CATALOG_LIMIT: u64 = 6 * 1024 * 1024;
-const CACHE_LIMIT: u64 = 512_000_000;
-const CACHE_ENTRIES: usize = 32_000;
+pub(crate) const CACHE_LIMIT: u64 = 512_000_000;
+pub(crate) const CACHE_ENTRIES: usize = 32_000;
 const STAGE_PREFIX: &str = ".sound-stage-";
 const STAGE_RANDOM_LEN: usize = 12;
 
 mod preload;
 mod quota;
 pub use preload::{SoundCacheSnapshot, SoundPreloadProgress};
+pub(crate) use quota::{PLAN_LOCK, audio_cache_name, metadata_cache_name, staging_name};
 
 #[derive(Clone, Debug)]
 pub struct SoundRepository {

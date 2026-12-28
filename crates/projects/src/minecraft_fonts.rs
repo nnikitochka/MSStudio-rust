@@ -6,6 +6,7 @@ mod repository;
 mod resources;
 
 pub use repository::FontRepository;
+pub(crate) use repository::{CACHE_ENTRY_LIMIT, CACHE_LOCK, CACHE_TOTAL_LIMIT, owned_cache_name};
 
 pub use crate::minecraft_resources::{DownloadProgress, DownloadStage};
 

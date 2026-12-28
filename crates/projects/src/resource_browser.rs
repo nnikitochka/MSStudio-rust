@@ -14,6 +14,10 @@ use serde::{
 
 mod repository;
 pub use crate::minecraft_resources::ResourceError as SoundError;
+pub(crate) use repository::{
+    CACHE_ENTRIES, CACHE_LIMIT, CACHE_LOCK, PLAN_LOCK, audio_cache_name, metadata_cache_name,
+    staging_name,
+};
 pub use repository::{SoundCacheSnapshot, SoundPreloadProgress, SoundRepository};
 
 const MAX_ID_BYTES: usize = 192;
