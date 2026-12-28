@@ -134,3 +134,34 @@ fn inserted_yaml_literals_parse_as_the_exact_declared_type_and_value() {
         }
     }
 }
+
+#[test]
+fn accepted_unicode_suggestions_roundtrip_without_normalization() {
+    use saphyr::{LoadableYamlNode, Yaml};
+    for character in [
+        '\u{feff}',
+        '\u{fffe}',
+        '\u{ffff}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{1fffe}',
+        '\u{10ffff}',
+        '\u{fdd0}',
+        '\u{00a0}',
+    ] {
+        let value = ScalarSuggestion::String(format!("a{character}b"));
+        let Some(expected) = value.scalar() else {
+            continue;
+        };
+        let literal = value.yaml_literal();
+        let source = format!("key: {literal}");
+        let documents = Yaml::load_from_str(&source)
+            .unwrap_or_else(|error| panic!("U+{:04X}: {error}", character as u32));
+        assert_eq!(
+            documents[0]["key"],
+            Yaml::Value(expected),
+            "U+{:04X}",
+            character as u32
+        );
+    }
+}
