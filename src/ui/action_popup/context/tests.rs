@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use super::*;
-use crate::{theme::ISLAND_DARK, ui::test_support::HeadlessContextExt};
+use crate::theme::ISLAND_DARK;
 
 struct MenuHarness {
     ctx: Context,
@@ -19,7 +19,7 @@ impl MenuHarness {
         Self {
             ctx,
             screen: Rect::from_min_size(Pos2::ZERO, vec2(430., height)),
-            owner: Id::new("context-menu-test-owner"),
+            owner: Id::unique("context-menu-test-owner"),
         }
     }
 
