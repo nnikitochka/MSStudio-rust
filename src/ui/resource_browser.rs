@@ -384,7 +384,9 @@ impl Studio {
                     });
                 }
                 if let Some(preload) = model.preload.as_ref().filter(|preload| {
-                    preload.phase != ResourcePreloadPhase::Idle || model.tab == ResourceTab::Sounds
+                    model.catalog_ready
+                        && (preload.phase != ResourcePreloadPhase::Idle
+                            || model.tab == ResourceTab::Sounds)
                 }) && let Some((response, action)) = resource_preload_controls(
                     controls,
                     preload,
