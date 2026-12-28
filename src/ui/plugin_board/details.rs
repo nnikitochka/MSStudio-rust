@@ -50,7 +50,7 @@ pub(super) fn node_color(
     }
 }
 
-fn label(graph: &DependencyGraph, relation: &GraphRelation) -> String {
+pub(super) fn label(graph: &DependencyGraph, relation: &GraphRelation) -> String {
     let arrow = if relation.reciprocal.is_some() {
         "↔"
     } else {

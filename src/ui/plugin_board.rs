@@ -228,6 +228,7 @@ fn toolbar(
     model: &PluginBoardModel,
     scene: Option<Scene<'_>>,
     show_zoom: bool,
+    focus_rect: Rect,
     t: Localization,
     actions: &mut Vec<PluginBoardAction>,
 ) {
@@ -274,7 +275,7 @@ fn toolbar(
             && scene.nodes.is_none()
             && let Some(card) = scene.layout.cards.get(node)
         {
-            view.camera.center_card(*card);
+            view.camera.center_card(*card, focus_rect);
         }
         actions.push(PluginBoardAction::Select(choice));
     }
@@ -314,7 +315,7 @@ fn toolbar(
                         && scene.nodes.is_none()
                         && let Some(card) = scene.layout.cards.get(node)
                     {
-                        view.camera.center_card(*card);
+                        view.camera.center_card(*card, focus_rect);
                     }
                     actions.push(PluginBoardAction::Select(choice));
                 }
@@ -572,6 +573,7 @@ impl Studio {
             model,
             scene,
             body.canvas.is_some(),
+            body.canvas.or(body.inspector).unwrap_or(body.toolbar),
             t,
             &mut board_actions,
         );
@@ -591,20 +593,35 @@ impl Studio {
             message.push_str(" · ");
             message.push_str(t.text(Key::PluginBoardOverview));
         }
+        let selected = model.board.as_ref().and_then(|board| {
+            let edge = model.selected_edge?;
+            Some((&board.graph, edge, board.graph.relations.get(edge)?))
+        });
+        if let Some((graph, _, relation)) = selected {
+            message = format!("{} · {message}", details::label(graph, relation));
+        }
         let ink = if model.failure.is_some() {
             palette.danger
+        } else if selected.is_some() {
+            palette.success
         } else {
             palette.muted
         };
-        status
-            .add(Label::new(RichText::new(&message).color(color(ink))).truncate())
-            .on_hover_text(format!(
+        let response = status.add(Label::new(RichText::new(&message).color(color(ink))).truncate());
+        if let Some((graph, edge, _)) = selected {
+            response.on_hover_ui(|ui| {
+                details::edge_tip(ui, graph, edge, marks, t, palette);
+                ui.weak(t.text(Key::PluginBoardCanvasHint));
+            });
+        } else {
+            response.on_hover_text(format!(
                 "{} · {}
 {}",
                 model.root_name,
                 message,
                 t.text(Key::PluginBoardCanvasHint)
             ));
+        }
         if let Some(canvas_rect) = body.canvas {
             if let Some(scene) = scene {
                 if scene.graph.nodes.is_empty() {
