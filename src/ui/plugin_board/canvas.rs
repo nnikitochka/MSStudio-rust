@@ -85,9 +85,39 @@ impl Camera {
             && self.zoom < 0.70
             && let Some(card) = layout.cards.iter().min_by_key(|card| (card.x, card.y))
         {
-            // В большой карте начинаем с читаемой карточки. Обзор всего
-            // графа остаётся явным действием «Вписать».
+            // В большой карте начинаем с читаемой карточки, но не
+            // центрируем край графа за счёт пустой половины холста.
             self.center_card(*card);
+            let inset = WORLD_INSET.min(view.size().min_elem() * 0.07);
+            let horizontal = ((view.width() - 2. * inset).max(1.) / card.width.max(1) as f32)
+                .clamp(MIN_ZOOM, MAX_ZOOM);
+            self.zoom = self.zoom.min(horizontal);
+            let half = view.size() / (2. * self.zoom);
+            let pad = inset / self.zoom;
+            let fit_axis = |value: f32, start: f32, extent: f32, half: f32| {
+                let margin = (half - pad).max(0.);
+                let low = start + margin;
+                let high = start + extent - margin;
+                if low <= high {
+                    value.clamp(low, high)
+                } else {
+                    start + extent * 0.5
+                }
+            };
+            self.center = pos2(
+                fit_axis(
+                    self.center.x,
+                    layout.bounds.x as f32,
+                    layout.bounds.width as f32,
+                    half.x,
+                ),
+                fit_axis(
+                    self.center.y,
+                    layout.bounds.y as f32,
+                    layout.bounds.height as f32,
+                    half.y,
+                ),
+            );
         }
     }
 
@@ -695,6 +725,15 @@ mod tests {
         camera.prepare_scene(view, &layout);
         assert!(camera.zoom >= 0.85);
         assert!(view.contains(camera.rect(view, layout.cards[0]).center()));
+        let origin = camera.screen(view, 0., 0.);
+        assert!((origin.x - view.left() - WORLD_INSET).abs() < 0.01);
+        assert!((origin.y - view.top() - WORLD_INSET).abs() < 0.01);
+        let mut compact = Camera::default();
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(140., 100.));
+        compact.prepare_scene(narrow, &layout);
+        let card = compact.rect(narrow, layout.cards[0]);
+        assert!(card.left() >= narrow.left() && card.right() <= narrow.right());
+        assert!(compact.zoom >= 0.42);
         camera.fit();
         camera.prepare_scene(view, &layout);
         assert!(camera.zoom < 0.2);
