@@ -290,7 +290,7 @@ fn namespaced_sound_keys_and_values_prove_exact_paths_and_separator() {
             true,
         ),
     ] {
-        check(input, path, token, prefix, colon);
+        accepts(input, path, token, prefix, colon);
     }
     for input in [
         "sounds:\n  minecraft:<caret>",
