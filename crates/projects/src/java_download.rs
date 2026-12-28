@@ -159,6 +159,7 @@ pub fn download_java(
     package: &JavaPackage,
     destination: &Path,
     server_root: &Path,
+    protected_roots: &[PathBuf],
     cancel: &Arc<AtomicBool>,
     report: &dyn Fn(JavaProgress),
 ) -> Result<JavaCandidate, JavaDownloadError> {

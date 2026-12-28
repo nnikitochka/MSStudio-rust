@@ -562,7 +562,7 @@ impl Presentation {
 #[cfg(test)]
 mod tests {
     mod download;
-    mod java;
+    pub(super) mod java;
 
     use super::*;
     use crate::domain::projects::ProjectRepository;

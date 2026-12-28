@@ -157,6 +157,7 @@ impl Studio {
             if let Some(kind) = choice(
                 ui,
                 "download-kind",
+                72.,
                 Some(model.kind),
                 name(model.kind).into(),
                 &kinds,
@@ -177,6 +178,7 @@ impl Studio {
             if let Some(feature) = choice(
                 ui,
                 "download-version",
+                210.,
                 model.feature,
                 label.into(),
                 features,
@@ -218,6 +220,7 @@ impl Studio {
             if let Some(index) = choice(
                 ui,
                 "download-vendor",
+                315.,
                 model.selected,
                 label,
                 &rows,
@@ -369,6 +372,7 @@ fn vendor_text(ui: &Ui, package: &JavaPackage) -> WidgetText {
 fn choice<T: Copy + PartialEq>(
     ui: &mut Ui,
     id: &str,
+    height: f32,
     current: Option<T>,
     label: WidgetText,
     items: &[T],
@@ -389,7 +393,7 @@ fn choice<T: Copy + PartialEq>(
     let owner = ui.layer_id();
     let response = ComboBox::from_id_salt(id)
         .width(ui.available_width())
-        .height(315.)
+        .height(height)
         .selected_text(label)
         .truncate()
         .show_ui(ui, |ui| {

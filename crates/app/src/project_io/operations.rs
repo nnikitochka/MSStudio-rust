@@ -80,23 +80,19 @@ pub(super) fn execute(
                 .and_then(|repo| {
                     repo.load_run_settings(task.project, &task.binding)
                         .map_err(|_| JavaDownloadError::Destination)?;
-                    // Не устанавливаем даже в другой зарегистрированный сервер
-                    // при выборе его каталога вместо папки Java.
+                    // Все зарегистрированные корни защищены и по имени, и по
+                    // физической идентичности в закреплённой цепочке назначения.
                     let projects = repo.list().map_err(|_| JavaDownloadError::Destination)?;
-                    if projects
+                    let protected_roots: Vec<_> = projects
                         .iter()
                         .flat_map(|project| project.roots())
-                        .any(|root| {
-                            destination.starts_with(root.path())
-                                || root.path().starts_with(&destination)
-                        })
-                    {
-                        return Err(JavaDownloadError::Destination);
-                    }
+                        .map(|root| root.path().to_path_buf())
+                        .collect();
                     download_java(
                         &package,
                         &destination,
                         task.binding.path(),
+                        &protected_roots,
                         signal.cancel_token(),
                         &|progress| {
                             if signal.record(progress) {

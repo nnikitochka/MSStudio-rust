@@ -406,7 +406,7 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(super) fn complete_java_catalog(
+    pub(in super::super) fn complete_java_catalog(
         &mut self,
         task: RunSettingsTask,
         result: Result<Box<JavaCatalog>, JavaDownloadError>,
@@ -444,7 +444,7 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(super) fn complete_java_location(
+    pub(in super::super) fn complete_java_location(
         &mut self,
         task: RunSettingsTask,
         result: Result<Option<PathBuf>, ()>,
@@ -484,7 +484,7 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(super) fn complete_java_install(
+    pub(in super::super) fn complete_java_install(
         &mut self,
         task: RunSettingsTask,
         result: Result<JavaCandidate, JavaDownloadError>,
@@ -499,13 +499,22 @@ impl Presentation {
                 let Some(settings) = &mut self.projects.run_settings else {
                     return Effect::Changed;
                 };
-                if settings
-                    .download
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.job == Some(Job::Install))
+                if let Some(dialog) = &settings.download
+                    && dialog.job == Some(Job::Install)
                 {
+                    let cancelled = dialog
+                        .signal
+                        .as_ref()
+                        .is_some_and(JavaDownloadSignal::cancelled);
                     settings.download = None;
-                    self.complete_run_java_pick(task, Ok(Some(candidate)));
+                    // Отмена после атомарной публикации не удаляет готовую Java,
+                    // но и не подменяет ранее выбранную среду в черновике.
+                    if !cancelled {
+                        self.complete_run_java_pick(task.clone(), Ok(Some(candidate)));
+                        return self
+                            .projects
+                            .request(ProjectOperation::DiscoverRunJava(task));
+                    }
                 }
             }
             return Effect::Changed;
@@ -536,7 +545,7 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(super) fn java_download_worker_failed(&mut self) -> Effect {
+    pub(in super::super) fn java_download_worker_failed(&mut self) -> Effect {
         if let Some(dialog) = self
             .projects
             .run_settings
@@ -548,5 +557,65 @@ impl Presentation {
             dialog.notice = Some(Key::ProjectIoError);
         }
         Effect::Changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        RunSettingsTab,
+        tests::java::{TestArea, found, open, setup},
+    };
+    use super::*;
+    use crate::{domain::projects::JavaRuntime, presentation::ProjectCompletion};
+
+    #[test]
+    fn java_install_success_selects_only_draft_unless_cancel_raced_publication() {
+        for cancelled in [false, true] {
+            let area = TestArea::new();
+            let (mut state, root) = setup(area.path());
+            let task = open(&mut state, root);
+            let settings = state.projects.run_settings.as_mut().unwrap();
+            settings.tab = RunSettingsTab::Java;
+            let signal = JavaDownloadSignal::new(JavaProgressStage::Publish);
+            let mut download = JavaDownloadDialog::new();
+            download.job = Some(Job::Install);
+            download.signal = Some(signal.clone());
+            settings.download = Some(download);
+            state.projects.busy = Some(Key::JavaDownloadInstalling);
+            if cancelled {
+                signal.cancel();
+            }
+            let candidate = found(area.path().join("installed/bin/java"), "Java 21");
+            let effect = state.complete_project(ProjectCompletion::JavaInstalled {
+                task: task.clone(),
+                result: Ok(candidate.clone()),
+            });
+            let model = state.run_settings_model().unwrap();
+            assert!(model.download.is_none());
+            if cancelled {
+                assert!(matches!(effect, Effect::Changed));
+                assert_eq!(model.draft.java, JavaRuntime::Path);
+                assert!(model.manually_added.is_empty());
+            } else {
+                assert!(
+                    matches!(effect, Effect::Project(ProjectOperation::DiscoverRunJava(current)) if current == task)
+                );
+                assert_eq!(model.draft.java, JavaRuntime::Local(candidate.path.clone()));
+                assert_eq!(model.manually_added, std::slice::from_ref(&candidate));
+            }
+            assert!(
+                state.projects.active.as_ref().unwrap().roots()[0]
+                    .run_settings()
+                    .is_none()
+            );
+            assert!(
+                state
+                    .notifications
+                    .model(false)
+                    .entries()
+                    .any(|entry| entry.detail == Key::JavaDownloadInstalled)
+            );
+        }
     }
 }

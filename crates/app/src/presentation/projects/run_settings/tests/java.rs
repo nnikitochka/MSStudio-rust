@@ -9,10 +9,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(super) struct TestArea(PathBuf);
+pub(in super::super) struct TestArea(PathBuf);
 
 impl TestArea {
-    pub(super) fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "msstudio-java-dialog-{}-{}",
@@ -23,7 +23,7 @@ impl TestArea {
         Self(path)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(in super::super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -34,7 +34,7 @@ impl Drop for TestArea {
     }
 }
 
-pub(super) fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
+pub(in super::super) fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
     let server = area.join("server");
     fs::create_dir(&server).unwrap();
     let repo = ProjectRepository::new(area.join("metadata"));
@@ -52,7 +52,7 @@ pub(super) fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
     (state, root)
 }
 
-pub(super) fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsTask {
+pub(in super::super) fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsTask {
     let Effect::Project(ProjectOperation::LoadRunSettings(task)) =
         state.dispatch(Action::OpenRunSettings(root))
     else {
@@ -66,7 +66,7 @@ pub(super) fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsT
     task
 }
 
-fn found(path: PathBuf, label: &str) -> JavaCandidate {
+pub(in super::super) fn found(path: PathBuf, label: &str) -> JavaCandidate {
     JavaCandidate {
         path,
         label: label.to_owned(),
