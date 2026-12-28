@@ -228,6 +228,23 @@ fn ordered_plugin_check<T, W, P: PartialEq>(
     }
 }
 
+fn refresh_system_after_plugins<T, W, P>(
+    scanned: bool,
+    system: (Check<T>, Check<W>),
+    mut plugins: Check<P>,
+    probe: impl FnOnce() -> (Check<T>, Check<W>),
+) -> (Check<T>, Check<W>, Check<P>) {
+    let (tcp, world) = if scanned && !plugins.needs_input() {
+        probe()
+    } else {
+        system
+    };
+    if tcp.needs_input() || world.needs_input() {
+        plugins = Check::Skipped;
+    }
+    (tcp, world, plugins)
+}
+
 fn classify_plugins(mut report: PluginIssueReport) -> Check<Arc<PluginIssueReport>> {
     if !report.runtime_known {
         return Check::Unknown;
@@ -395,9 +412,9 @@ impl ProjectRepository {
                 approval.world.as_ref(),
             )
         };
-        let (mut tcp, mut world) = probe_system();
+        let (tcp, world) = probe_system();
         let mut scanned_plugins = false;
-        let mut plugins = ordered_plugin_check(&tcp, &world, approval.plugins.as_ref(), || {
+        let plugins = ordered_plugin_check(&tcp, &world, approval.plugins.as_ref(), || {
             if check_plugins && !cancelled() && settings::standard_plugin_directory(args, contract)
             {
                 scanned_plugins = true;
@@ -413,12 +430,8 @@ impl ProjectRepository {
         // ещё требуется ответ — запуска нет. Иначе перед передачей управления
         // повторяем порт и мир (без вторичного чтения JAR), чтобы не использовать
         // давнее наблюдение. Новое препятствие возвращает поток на ранний этап.
-        if scanned_plugins && !plugins.needs_input() {
-            (tcp, world) = probe_system();
-            if tcp.needs_input() || world.needs_input() {
-                plugins = Check::Skipped;
-            }
-        }
+        let (tcp, world, plugins) =
+            refresh_system_after_plugins(scanned_plugins, (tcp, world), plugins, probe_system);
         if cancelled() {
             return Err(ProjectError::Io(std::io::ErrorKind::Interrupted));
         }

@@ -59,7 +59,7 @@ impl<'a> Options<'a> {
     }
 }
 
-fn options_for_launch<'a>(args: &'a [String], contract: LaunchContract) -> Option<Options<'a>> {
+fn options_for_launch(args: &[String], contract: LaunchContract) -> Option<Options<'_>> {
     if contract == LaunchContract::VerifiedPaper {
         Options::parse(args)
     } else {

@@ -135,6 +135,33 @@ fn plugin_stage_does_not_read_manifests_before_both_other_checks() {
 }
 
 #[test]
+fn long_plugin_scan_requires_fresh_system_checks_when_ready_to_launch() {
+    let calls = Cell::new(0);
+    let probe = || {
+        calls.set(calls.get() + 1);
+        (Check::Conflict(123), Check::<i32>::Skipped)
+    };
+    let clear = || (Check::<i32>::NotObserved, Check::<i32>::NotObserved);
+    assert_eq!(
+        refresh_system_after_plugins(true, clear(), Check::Accepted("plugins"), probe),
+        (Check::Conflict(123), Check::Skipped, Check::Skipped)
+    );
+    assert_eq!(
+        refresh_system_after_plugins(true, clear(), Check::Possible("plugins"), probe),
+        (
+            Check::NotObserved,
+            Check::NotObserved,
+            Check::Possible("plugins")
+        )
+    );
+    assert_eq!(
+        refresh_system_after_plugins(false, clear(), Check::<&str>::Unknown, probe),
+        (Check::NotObserved, Check::NotObserved, Check::Unknown)
+    );
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
 fn plugin_report_is_advisory_and_acceptance_is_scoped_to_exact_evidence() {
     let diagnosed = Arc::new(report(GraphIssueKind::LegacyHardCycle, 1, true));
     let result = ServerPreflight {
