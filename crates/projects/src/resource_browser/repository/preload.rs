@@ -203,12 +203,13 @@ impl SoundRepository {
         }
         let mut refresh = Some(refresh);
         let mut trusted = catalog.verified_in_process;
-        let confirm = |refresh: &mut Option<_>| -> Result<(), SoundError> {
-            let current = refresh.take().ok_or(SoundError::Integrity)?(catalog.version())?;
+        let mut confirm = || -> Result<(), SoundError> {
+            let refresh = refresh.take().ok_or(SoundError::Integrity)?;
+            let current = refresh(catalog.version())?;
             confirmed_plan(catalog, &entries, &current)
         };
         if !trusted && ready.len() != entries.len() {
-            confirm(&mut refresh)?;
+            confirm()?;
             trusted = true;
         }
         let reserved = {
@@ -220,7 +221,7 @@ impl SoundRepository {
             None => {
                 // Пока проверяли локальный снимок, другая операция могла
                 // вытеснить запись. До сетевой выдачи подтверждаем карту.
-                confirm(&mut refresh)?;
+                confirm()?;
                 let _lock = lock(directory.path(), cancel)?;
                 quota::reserve_plan(
                     directory.path(),
