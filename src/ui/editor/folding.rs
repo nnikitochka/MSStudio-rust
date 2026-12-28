@@ -366,11 +366,12 @@ impl RowMap {
             mix(background.g(), foreground.g()),
             mix(background.b(), foreground.b()),
         );
-        for part in self
-            .parts
-            .iter()
-            .filter(|p| matches!(p.kind, PartKind::Preview { .. }))
-        {
+        for part in self.parts.iter().filter(|p| {
+            matches!(
+                p.kind,
+                PartKind::Preview { .. } | PartKind::GroupedNumber(_)
+            )
+        }) {
             for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
                 painter.rect_filled(
                     mark.with_min_y(row.top() + 2.)

@@ -177,6 +177,96 @@ fn grouped_number_hit_reveals_raw_and_setting_does_not_change_source() {
 }
 
 #[test]
+fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_projection() {
+    use crate::ui::{editor::test_fixture, test_support::HeadlessContextExt};
+    use egui::{Color32, CornerRadius, Shape, epaint::RectShape};
+    use msstudio::editor_engine::Selection;
+
+    fn gather(shape: &Shape, marks: &mut Vec<RectShape>) {
+        match shape {
+            // Существующий оттенок подложки текстового inlay Islands Dark.
+            Shape::Rect(rect) if rect.fill == Color32::from_rgb(38, 39, 41) => {
+                marks.push(rect.clone());
+            }
+            Shape::Vec(group) => group.iter().for_each(|shape| gather(shape, marks)),
+            _ => {}
+        }
+    }
+
+    let ctx = Context::default();
+    let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+    let source = "amount: 128000\nother: -9000000\n";
+    let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
+    let draw = |active: &EditorDocument, physical: usize| {
+        let mut expected = Vec::new();
+        let output = ctx.run_headless_ui(RawInput::default(), |ui| {
+            let line = layout(
+                ui.painter(),
+                active,
+                physical,
+                None,
+                None,
+                &ISLAND_DARK.editor,
+                Localization::russian(),
+            );
+            let row = Rect::from_min_size(egui::pos2(40., 80.), vec2(400., line.height()));
+            if let Some(map) = line.fold_map() {
+                for part in map
+                    .parts
+                    .iter()
+                    .filter(|part| matches!(part.kind, PartKind::GroupedNumber(_)))
+                {
+                    expected.extend(
+                        glyph_rects(&line.galley, part.glyphs.clone(), line.origin(row, 0.))
+                            .into_iter()
+                            .map(|rect| {
+                                rect.with_min_y(row.top() + 2.)
+                                    .with_max_y(row.bottom() - 2.)
+                            }),
+                    );
+                }
+            }
+            line.decorate(ui.painter(), row);
+        });
+        let mut marks = Vec::new();
+        for shape in &output.shapes {
+            gather(&shape.shape, &mut marks);
+        }
+        assert_eq!(
+            marks.iter().map(|mark| mark.rect).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            marks
+                .iter()
+                .all(|mark| mark.corner_radius == CornerRadius::same(4))
+        );
+        marks.len()
+    };
+    assert_eq!(draw(&active, 0), 1);
+    test_fixture::select(
+        &mut workspace,
+        &mut active,
+        Selection::caret(source.find("128000").unwrap() + 3),
+    );
+    active.editable = false;
+    assert_eq!(draw(&active, 0), 0);
+    assert_eq!(draw(&active, 1), 1);
+    test_fixture::select(&mut workspace, &mut active, Selection::caret(0));
+    assert_eq!(draw(&active, 0), 1);
+    crate::ui::widgets::apply_appearance(
+        &ctx,
+        msstudio::appearance::AppearanceSettings {
+            group_numeric_literals: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(draw(&active, 0), 0);
+    assert_eq!(draw(&active, 1), 0);
+    assert_eq!(active.document.text.as_ref(), source);
+}
+
+#[test]
 fn grouped_number_shares_folded_visible_source_without_touching_hidden_values() {
     let ctx = Context::default();
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
