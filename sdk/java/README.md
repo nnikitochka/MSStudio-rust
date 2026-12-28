@@ -5,8 +5,8 @@ SDK, его публичный пример и runtime-зависимости с
 использовать Java 8 или более новый JDK, а также Kotlin с JVM target 1.8.
 Версию JVM для запуска Gradle выбирайте по требованиям самого Gradle:
 например, Gradle 9.6.1 требует JDK 17 или новее, хотя создаёт байткод для Java 8.
-В Rust ничего писать не нужно. Декларативное расширение — JSON-описание,
-генерируемое SDK; установленная IDE не запускает JVM и не выполняет Java-код.
+В Rust ничего писать не нужно. Декларативное расширение — ZIP-пакет `.msse` с JSON-описанием,
+генерируемым SDK; установленная IDE не запускает JVM и не выполняет Java-код.
 
 ## Подключение к существующему проекту Minecraft-плагина
 
@@ -49,9 +49,11 @@ object MsStudioExtension {
 размещается в `src/msstudioExtension/java/`. При необходимости точку входа
 можно указать свойством Gradle `msstudioExtensionMainClass`.
 
-В обычном проекте выполните `gradle packageMsStudioExtension`. Готовый JAR
-лежит в `build/msstudio-extension/`, отдельно от серверных JAR `build/libs/`.
-Чтобы установить его, используйте задачу `installMsStudioExtension` с явно
+В обычном проекте выполните `gradle packageMsStudioExtension`. Готовый файл
+`<имя-проекта>-msstudio-extension.msse` лежит в `build/msstudio-extension/`,
+отдельно от серверных JAR `build/libs/`. Промежуточный JSON нужен только для
+сборки и остаётся в `build/generated/msstudioExtension/extension.json`.
+Чтобы установить пакет, используйте задачу `installMsStudioExtension` с явно
 указанным каталогом настроек MS Studio, например на Linux:
 
 ```sh
@@ -59,19 +61,28 @@ gradle installMsStudioExtension -PmsstudioExtensionsDir="$HOME/.config/msstudio/
 ```
 
 При XDG override укажите соответствующий каталог. Для установки или
-перечитывания расширения перезапустите MS Studio. Поддерживаются `.json` и
-JAR с `META-INF/msstudio-extension.json`; JAR до 1 МБ, описание до 64 КБ.
+перечитывания расширения перезапустите MS Studio. IDE принимает только `.msse`:
+обычный ZIP размером до 1 048 576 байт с единственным файлом `extension.json`
+в корне (до 65 536 байт после распаковки), без классов, каталогов и других
+записей. Описание можно упаковать вручную стандартным ZIP и изменить
+расширение файла на `.msse`; генератор и Gradle делают это автоматически.
+Старые `.json` и `.jar` больше не устанавливаются: пересоберите пакет и
+установите новый `.msse`. Старые файлы автоматически не удаляются.
 Регистр точного относительного пути конфига учитывается. Конфликт ID или пути
-запрещён, ошибки загрузки отображаются в уведомлениях. Код сервера и JAR
-расширения внутри IDE не исполняются.
+запрещён, ошибки загрузки отображаются в уведомлениях. Код сервера и расширения
+внутри IDE не исполняется.
 
 Синтетический [пример](examples/ExampleExtension.java) генерирует проверенный манифест,
 который распространяется отдельно от ядра MS Studio. Из каталога SDK: `gradle generateExample`.
-Готовый установочный JAR: `gradle packageExample`, файл `build/libs/example-msstudio-extension-0.1.0.jar`.
-Результат `build/example.json` можно сравнить с
-`../../extensions/example/extension.json`. Gson используется только автором
+Готовый установочный пакет: `gradle packageExample`, файл
+`build/msstudio-extension/example-msstudio-extension-0.1.0.msse`.
+В архиве один файл `extension.json`; промежуточный JSON из
+`build/generated/msstudioExample/extension.json` можно сравнить с
+`../../extensions/example/extension.json` (публичный пример исходного описания,
+не установочный файл). Gson используется только автором
 при сборке описания. `gradle check` проверяет в том числе совместимость
-обычных classfile SDK и всех разрешённых runtime-зависимостей с Java 8.
+обычных classfile SDK и всех разрешённых runtime-зависимостей с Java 8,
+а также точное содержимое установочного примера `.msse`.
 ### Контекстное дополнение ключей YAML
 
 В SDK доступен декларативный метод `materialKeys(lowercase, ...mappingPath)`:

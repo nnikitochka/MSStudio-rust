@@ -1,4 +1,6 @@
+import java.nio.file.Files
 import java.io.DataInputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 plugins {
@@ -78,21 +80,67 @@ val example = sourceSets.create("example") {
     runtimeClasspath += output + compileClasspath
 }
 
-val exampleManifest = layout.buildDirectory.file("example.json")
+val exampleManifest = layout.buildDirectory.file("generated/msstudioExample/extension.json")
 
 val generateExample = tasks.register<JavaExec>("generateExample") {
     dependsOn(tasks.named(example.classesTaskName))
     classpath = example.runtimeClasspath
     mainClass.set("ExampleExtension")
     args(exampleManifest.get().asFile.absolutePath)
+    outputs.file(exampleManifest)
+    doFirst {
+        // Невыведенный манифест не должен неявно переиспользовать старый.
+        Files.deleteIfExists(outputs.files.singleFile.toPath())
+    }
+    doLast {
+        check(outputs.files.singleFile.isFile) {
+            "Extension generator did not write extension.json"
+        }
+    }
 }
 
-// Установочный JAR содержит только декларативное описание, а не зависимость на JVM.
-tasks.register<Jar>("packageExample") {
+// Пакет IDE — ZIP с одним декларативным описанием, без JVM/классов.
+val packageExample = tasks.register<Zip>("packageExample") {
     dependsOn(generateExample)
+    destinationDirectory.set(layout.buildDirectory.dir("msstudio-extension"))
     archiveBaseName.set("example-msstudio-extension")
-    from(exampleManifest) {
-        into("META-INF")
-        rename { "msstudio-extension.json" }
+    archiveExtension.set("msse")
+    includeEmptyDirs = false
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    from(exampleManifest)
+    doFirst {
+        val manifest = inputs.files.singleFile
+        check(manifest.isFile && manifest.length() in 1L..65_536L) {
+            "Extension manifest must contain 1–65536 bytes"
+        }
     }
+}
+
+// Проверяем фактический установочный ZIP, отдельно от JVM-библиотеки SDK.
+val verifyExamplePackage = tasks.register("verifyExamplePackage") {
+    inputs.file(packageExample.flatMap { it.archiveFile })
+    inputs.file(layout.projectDirectory.file("../../extensions/example/extension.json"))
+    doLast {
+        val archive = inputs.files.files.single { it.extension == "msse" }
+        val expected = inputs.files.files.single { it.name == "extension.json" }
+        check(archive.length() in 1L..1_048_576L) {
+            "Extension package must contain 1–1048576 bytes"
+        }
+        ZipFile(archive).use { zip ->
+            val entry = zip.entries().asSequence().single()
+            check(entry.name == "extension.json" && !entry.isDirectory &&
+                entry.size in 1L..65_536L &&
+                entry.method in listOf(ZipEntry.STORED, ZipEntry.DEFLATED)) {
+                "Expected one root extension.json in MS Studio package"
+            }
+            check(zip.getInputStream(entry).use { it.readBytes() }.contentEquals(expected.readBytes())) {
+                "Packaged example differs from its public source manifest"
+            }
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(verifyExamplePackage)
 }
