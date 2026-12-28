@@ -5,8 +5,8 @@ fn image_tabs_release_pixels_and_restore_lazily_beside_text() {
     let sandbox = Sandbox::new();
     let root = sandbox.0.join("root");
     fs::create_dir(&root).unwrap();
-    let png = include_bytes!("../../codecs/src/image_preview/fixtures/alpha.png");
-    let jpeg = include_bytes!("../../codecs/src/image_preview/fixtures/solid.jpg");
+    let png = include_bytes!("../../../../codecs/src/image_preview/fixtures/alpha.png");
+    let jpeg = include_bytes!("../../../../codecs/src/image_preview/fixtures/solid.jpg");
     fs::write(root.join("texture"), png).unwrap();
     fs::write(root.join("photo.jpg"), jpeg).unwrap();
     fs::write(root.join("notes.png"), "BMобычный текст\n").unwrap();
@@ -730,7 +730,7 @@ fn image_classification_keeps_pending_text_recovery_conflict() {
     let sandbox = Sandbox::new();
     let root = sandbox.0.join("root");
     fs::create_dir(&root).unwrap();
-    let png = include_bytes!("../../codecs/src/image_preview/fixtures/alpha.png");
+    let png = include_bytes!("../../../../codecs/src/image_preview/fixtures/alpha.png");
     let repo = ProjectRepository::new(sandbox.0.join("metadata"));
     let project_id = repo.create("test").unwrap().id();
     let project = repo.add_root(&project_id, "root", &root).unwrap();
