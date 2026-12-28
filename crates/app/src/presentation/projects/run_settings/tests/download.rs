@@ -357,7 +357,7 @@ fn java_start_while_refreshing_captures_package_and_cancels_only_refresh() {
         dest.to_string_lossy().into_owned(),
     )));
     let Effect::Project(ProjectOperation::InstallDownloadedJava {
-        package,
+        package: selected_package,
         destination,
         signal,
         ..
@@ -366,7 +366,7 @@ fn java_start_while_refreshing_captures_package_and_cancels_only_refresh() {
         panic!("устаревший подтверждённый пакет должен устанавливаться по явной команде");
     };
     assert!(query.signal.cancelled());
-    assert_eq!(*package, chosen);
+    assert_eq!(*selected_package, chosen);
     assert_eq!(destination, dest);
     assert!(!signal.cancelled());
     let late = package(JavaKind::Jdk, 21, "Different", 8);
