@@ -48,6 +48,7 @@ mod markdown;
 mod nbt;
 mod numeric_preview;
 mod overlay_hit;
+mod overview_stripe;
 mod selection;
 mod selection_occurrences;
 mod sticky;
@@ -151,23 +152,24 @@ impl Studio {
             super::logs::selection::clear(ui.ctx());
             super::continuous_text::clear(ui.ctx());
         }
+        let text_document = model.document.as_ref().filter(|_| {
+            model.plugin_board.as_ref().is_none_or(|tab| !tab.selected)
+                && model.log.as_ref().is_none_or(|log| !log.active)
+                && model.large_text.is_none()
+                && model.image.is_none()
+                && nbt_model.is_none()
+                && model.deferred.is_none()
+        });
+        let owner = |document: &EditorDocument| {
+            surface::widget_id(document.epoch, document.id, document.generation)
+        };
         selection_occurrences::retain(
             ui.ctx(),
-            model
-                .document
-                .as_ref()
-                .filter(|document| {
-                    document.editor_buffer.is_some()
-                        && model.log.as_ref().is_none_or(|log| !log.active)
-                        && model.large_text.is_none()
-                        && model.image.is_none()
-                        && nbt_model.is_none()
-                        && model.deferred.is_none()
-                })
-                .map(|document| {
-                    surface::widget_id(document.epoch, document.id, document.generation)
-                }),
+            text_document
+                .filter(|doc| doc.editor_buffer.is_some())
+                .map(owner),
         );
+        overview_stripe::retain(ui.ctx(), text_document.map(owner));
         if model.document.is_none() || model.image.is_some() || model.deferred.is_some() {
             viewport::width::clear(ui.ctx());
         }

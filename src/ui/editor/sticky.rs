@@ -242,12 +242,18 @@ impl Layout {
         palette: &Palette,
         language: Localization,
         status: Option<Rect>,
+        overview: bool,
         actions: &mut Vec<Action>,
     ) -> bool {
         let Some(covered) = self.covered() else {
             return false;
         };
-        let strip = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+        let scrollbar = metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET;
+        let strip = if overview {
+            scrollbar.max(super::overview_stripe::MARK_WIDTH)
+        } else {
+            scrollbar
+        };
         // Полоса находится над закреплёнными строками и рисуется после них.
         // В её зоне не регистрируем навигационные цели.
         let right = covered.right();

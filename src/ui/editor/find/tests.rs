@@ -7,6 +7,7 @@ use msstudio::editor_engine::Selection;
 
 use super::*;
 use crate::{
+    presentation::Action,
     ui::Studio,
     workspace::{FileId, PreviewText, Workspace},
 };
@@ -23,19 +24,25 @@ struct Harness {
     studio: Studio,
     doc: EditorDocument,
     workspace: Workspace,
+    observed_actions: Vec<Action>,
 }
 
 impl Harness {
     fn new(text: &str, editable: bool) -> Self {
+        Self::with_path(text, "find.txt", editable)
+    }
+
+    fn with_path(text: &str, path: &str, editable: bool) -> Self {
         let context = Context::default();
         context.set_os(OperatingSystem::Nix);
         let studio = Studio::demo(&context, Localization::russian(), false, false, false);
-        let (workspace, doc) = test_fixture::editor(text, "find.txt", editable);
+        let (workspace, doc) = test_fixture::editor(text, path, editable);
         let mut harness = Self {
             context,
             studio,
             doc,
             workspace,
+            observed_actions: Vec::new(),
         };
         harness.frame(vec![], Modifiers::NONE);
         harness
@@ -69,6 +76,7 @@ impl Harness {
                 result = self
                     .studio
                     .virtual_document(ui, area, &self.doc, true, &mut actions);
+                self.observed_actions.extend(actions.iter().copied());
                 test_fixture::apply(
                     ui.ctx(),
                     &mut self.workspace,
@@ -878,4 +886,150 @@ fn selection_occurrences_mark_click_centers_offscreen_line() {
     );
     let offset = h.doc.scroll.unwrap()[1] as f32;
     assert!((91. * 22. - offset - AREA.height() * 0.5).abs() <= 4.);
+}
+
+fn diagnostic_stripes(h: &mut Harness) -> Vec<Rect> {
+    occurrence_rects(h.draw_frame(AREA, vec![], Modifiers::NONE), 0xD64D5B)
+        .into_iter()
+        .filter(|r| r.right() == AREA.right() && r.width() == 14. && r.height() >= 2.)
+        .collect()
+}
+
+#[test]
+fn diagnostic_stripe_independent_of_selection_find_and_occurrence_collision() {
+    let source = r#"{
+  "first": "needle",
+  "broken": "needle\q",
+  "last": "needle"
+}"#;
+    let mut h = Harness::with_path(source, "stripe.json", true);
+    let mark = diagnostic_stripes(&mut h);
+    assert_eq!(mark.len(), 1);
+    assert_eq!(mark[0].height(), 2.);
+    let start = source.find("needle").unwrap();
+    test_fixture::select(
+        &mut h.workspace,
+        &mut h.doc,
+        Selection {
+            anchor: start,
+            head: start + 6,
+        },
+    );
+    let green = occurrence_stripes(&mut h);
+    assert_eq!(green.len(), 2);
+    assert!(green.iter().any(|r| r.intersects(mark[0])));
+    assert_eq!(diagnostic_stripes(&mut h), mark);
+    h.key(KeyboardKey::F, CTRL);
+    assert!(occurrence_stripes(&mut h).is_empty());
+    assert_eq!(diagnostic_stripes(&mut h).len(), 1);
+    h.key(KeyboardKey::Escape, Modifiers::NONE);
+    let mark = diagnostic_stripes(&mut h)[0];
+    let byte = h
+        .doc
+        .document
+        .analysis()
+        .unwrap()
+        .diagnostics()
+        .find(|d| d.kind.is_error())
+        .unwrap()
+        .range
+        .start;
+    let revision = h.doc.editor_buffer.as_ref().unwrap().revision;
+    h.observed_actions.clear();
+    h.click(mark.left() + 2., mark.center().y);
+    assert!(h.observed_actions.contains(&Action::NavigateDiagnosticAt(
+        h.doc.id,
+        h.doc.generation,
+        Some(revision),
+        byte
+    )));
+}
+
+#[test]
+fn diagnostic_stripe_uses_folded_rows_and_does_not_navigate_projected_error() {
+    let source =
+        "{\n  \"before\": {\n    \"a\": 1,\n    \"b\": 2\n  },\n  \"broken\": ,\n  \"last\": 3\n}";
+    let mut h = Harness::with_path(source, "folded.json", true);
+    let mark = diagnostic_stripes(&mut h)[0];
+    let view = h.workspace.editor_folding(h.doc.id).unwrap();
+    let region = view
+        .index
+        .regions()
+        .iter()
+        .position(|r| r.range().start < source.find("broken").unwrap())
+        .unwrap();
+    assert!(h.workspace.toggle_editor_fold(
+        h.doc.id,
+        h.doc.epoch,
+        h.doc.generation,
+        view.revision,
+        view.index.token(),
+        region
+    ));
+    test_fixture::sync(&h.workspace, &mut h.doc);
+    let folded = diagnostic_stripes(&mut h)[0];
+    assert!(folded.top() < mark.top());
+    let at = pos2(folded.left() + 2., folded.center().y);
+    h.frame(vec![Event::PointerMoved(at)], Modifiers::NONE);
+    h.frame(
+        vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    h.observed_actions.clear();
+    // В промежуточном визуальном снимке нельзя принять старую ошибку за
+    // действительную цель; отпускание прежней отметки не должно прыгать.
+    h.doc.document = h
+        .doc
+        .document
+        .projected_for_test(source.replace("\"broken\": ,", "\"broken\": 0,").into());
+    assert!(diagnostic_stripes(&mut h).is_empty());
+    h.frame(
+        vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(
+        !h.observed_actions
+            .iter()
+            .any(|a| matches!(a, Action::NavigateDiagnosticAt(..)))
+    );
+}
+
+#[test]
+fn diagnostic_stripe_readonly_virtual_view_uses_current_action_without_caret_click() {
+    let mut h = Harness::with_path("key=\\uXYZQ\n", "probe.properties", false);
+    h.doc.editor_buffer = None;
+    let mark = diagnostic_stripes(&mut h)[0];
+    let byte = h
+        .doc
+        .document
+        .analysis()
+        .unwrap()
+        .diagnostics()
+        .find(|d| d.kind.is_error())
+        .unwrap()
+        .range
+        .start;
+    h.observed_actions.clear();
+    h.click(mark.left() + 2., mark.center().y);
+    assert!(h.observed_actions.contains(&Action::NavigateDiagnosticAt(
+        h.doc.id,
+        h.doc.generation,
+        None,
+        byte
+    )));
+    assert!(
+        !h.observed_actions
+            .iter()
+            .any(|a| matches!(a, Action::SetCaret(..)))
+    );
 }
