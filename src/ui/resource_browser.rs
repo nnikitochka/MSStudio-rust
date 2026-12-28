@@ -1,8 +1,8 @@
 //! Браузер ресурсов: типизированные действия, виртуализированные строки,
 //! общая геометрия боковых инструментов. Ни файлового I/O, ни аудиодекода.
 use eframe::egui::{
-    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, Rect, RichText,
-    ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
+    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, ProgressBar, Rect,
+    Response, RichText, ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
 };
 
 use super::{
@@ -12,11 +12,12 @@ use super::{
     widgets::{color, control_action, header_divider, section},
 };
 use crate::{
-    localization::Key,
+    localization::{Key, Localization},
     presentation::{
-        Action, Control, Icon, PanelId, ResourceAction, ResourceHandle, ResourceTab, ResourcesModel,
+        Action, Control, Icon, PanelId, ResourceAction, ResourceHandle, ResourcePreloadModel,
+        ResourcePreloadPhase, ResourceTab, ResourcesModel,
     },
-    theme::metrics,
+    theme::{Palette, metrics},
 };
 
 const ROW: f32 = 26.;
@@ -101,6 +102,119 @@ fn resource_volume_control(
         }
     });
     inline.unwrap_or_else(|| ui.horizontal(draw_slider).inner)
+}
+
+/// Предзагрузка — независима от проигрывателя. Статус и кнопки не занимают
+/// весь остров и не блокируют поиск, избранное или явное воспроизведение.
+fn resource_preload_controls(
+    ui: &mut Ui,
+    model: &ResourcePreloadModel,
+    t: Localization,
+    palette: &Palette,
+) -> Option<(Response, ResourceAction)> {
+    use ResourcePreloadPhase::{Downloading, Failed, Paused, PausedForPlayback, Preparing, Ready};
+    let (label, action) = match model.phase {
+        Preparing => (
+            Key::ResourcesPreloadPreparing,
+            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
+        ),
+        Downloading => (
+            Key::ResourcesPreloadDownloading,
+            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
+        ),
+        Paused => (
+            Key::ResourcesPreloadPaused,
+            Some((Key::ResourcesPreloadResume, ResourceAction::ResumePreload)),
+        ),
+        PausedForPlayback => (
+            Key::ResourcesPreloadPausedForPlayback,
+            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
+        ),
+        Ready => (Key::ResourcesPreloadReady, None),
+        Failed => (
+            Key::ResourcesPreloadFailed,
+            Some((Key::ResourcesPreloadRetry, ResourceAction::ResumePreload)),
+        ),
+    };
+    let progress = &model.progress;
+    let active = matches!(model.phase, Preparing | Downloading);
+    let known = progress.total > 0;
+    ui.horizontal_wrapped(|ui| {
+        // Нет периодической анимации в состоянии покоя или паузы.
+        if active && !known {
+            ui.spinner();
+        }
+        ui.label(
+            RichText::new(t.text(label)).color(color(if matches!(model.phase, Failed) {
+                palette.danger
+            } else {
+                palette.muted
+            })),
+        );
+    });
+    if let Some(error) = model.error {
+        ui.colored_label(color(palette.danger), t.text(error));
+    }
+    if known {
+        let count = t
+            .text(Key::ResourcesPreloadCount)
+            .replace(
+                "{completed}",
+                &progress.completed.min(progress.total).to_string(),
+            )
+            .replace("{total}", &progress.total.to_string());
+        // Пользовательские мегабайты десятичные. Считаем уже проверенные
+        // объекты, а не незафиксированные байты незавершённого запроса.
+        let bytes = t
+            .text(Key::ResourcesPreloadBytes)
+            .replace(
+                "{ready}",
+                &format!(
+                    "{:.2}",
+                    progress.ready_bytes.min(progress.total_bytes) as f64 / 1_000_000.
+                ),
+            )
+            .replace(
+                "{total}",
+                &format!("{:.2}", progress.total_bytes as f64 / 1_000_000.),
+            );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(count);
+            ui.label(bytes);
+        });
+        if !matches!(model.phase, Ready) {
+            let fraction = if progress.total_bytes > 0 {
+                progress.ready_bytes.min(progress.total_bytes) as f64 / progress.total_bytes as f64
+            } else {
+                progress.completed.min(progress.total) as f64 / progress.total as f64
+            };
+            let width = ui
+                .available_rect_before_wrap()
+                .intersect(ui.clip_rect())
+                .width()
+                .max(0.);
+            if width > 0. {
+                ui.add(
+                    ProgressBar::new(fraction as f32)
+                        .desired_width(width)
+                        .animate(false),
+                );
+            }
+        }
+    } else if matches!(model.phase, Ready) {
+        ui.label(t.text(Key::ResourcesPreloadEmpty));
+    }
+    action.map(|(key, action)| {
+        let label = t.text(key);
+        // Отдельная подписанная кнопка, а не та же пиктограмма Stop,
+        // которая управляет уже воспроизводимым звуком.
+        let response = ui
+            .push_id("resources-preload-action", |ui| {
+                ui.add(Button::new(label).wrap()).on_hover_text(label)
+            })
+            .inner;
+        (response, action)
+    })
 }
 
 impl Studio {
@@ -246,6 +360,13 @@ impl Studio {
                         ),
                         t.text(notice),
                     );
+                }
+                if let Some(preload) = &model.preload
+                    && let Some((response, action)) =
+                        resource_preload_controls(controls, preload, t, self.palette)
+                    && response.clicked()
+                {
+                    actions.push(Action::Resource(action));
                 }
                 let mut volume = model.volume;
                 if resource_volume_control(
@@ -575,6 +696,82 @@ mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, RawInput, pos2};
+
+    fn preload_fixture(phase: ResourcePreloadPhase) -> ResourcePreloadModel {
+        use msstudio_projects::resource_browser::SoundPreloadProgress;
+        let progress = if matches!(phase, ResourcePreloadPhase::Preparing) {
+            SoundPreloadProgress {
+                completed: 0,
+                total: 0,
+                ready_bytes: 0,
+                total_bytes: 0,
+            }
+        } else {
+            SoundPreloadProgress {
+                completed: 3,
+                total: 12,
+                ready_bytes: 900_000,
+                total_bytes: 4_000_000,
+            }
+        };
+        ResourcePreloadModel {
+            phase,
+            progress,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn preload_controls_fit_narrow_and_wide_panel_and_keep_distinct_actions() {
+        use ResourcePreloadPhase::{
+            Downloading, Failed, Paused, PausedForPlayback, Preparing, Ready,
+        };
+        let t = Localization::russian();
+        let cases = [
+            (Preparing, Some(ResourceAction::CancelPreload)),
+            (Downloading, Some(ResourceAction::CancelPreload)),
+            (Paused, Some(ResourceAction::ResumePreload)),
+            (PausedForPlayback, Some(ResourceAction::CancelPreload)),
+            (Ready, None),
+            (Failed, Some(ResourceAction::ResumePreload)),
+        ];
+        for width in [114., 198., 300.] {
+            for (phase, expected) in cases {
+                let ctx = Context::default();
+                let mut model = preload_fixture(phase);
+                if matches!(phase, Failed) {
+                    model.error = Some(Key::ResourcesErrorNetwork);
+                }
+                let _ = ctx.run_headless_ui(RawInput::default(), |root| {
+                    let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, 300.));
+                    let mut panel = section(
+                        root,
+                        "preload-fixture",
+                        bounds,
+                        Layout::top_down(Align::Min),
+                    );
+                    let control = resource_preload_controls(
+                        &mut panel,
+                        &model,
+                        t,
+                        &crate::theme::ISLAND_DARK,
+                    );
+                    assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
+                    assert!(
+                        panel.min_rect().right() <= bounds.right() + 0.1,
+                        "panel {:?}, bounds {:?}",
+                        panel.min_rect(),
+                        bounds
+                    );
+                    let following = panel.allocate_exact_size(vec2(1., ROW), Sense::hover()).0;
+                    if let Some((button, _)) = control {
+                        assert!(bounds.expand(0.1).contains_rect(button.rect));
+                        assert!(following.top() >= button.rect.bottom() - 0.1);
+                    }
+                });
+            }
+        }
+    }
 
     #[test]
     fn resource_volume_keeps_rail_and_numeric_field_inside_narrow_and_wide_panel() {
