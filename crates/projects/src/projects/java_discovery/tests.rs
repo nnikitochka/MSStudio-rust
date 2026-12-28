@@ -439,6 +439,10 @@ fn installation_aliases_keep_lexical_identity_and_validate_retargeting() {
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(installs.join("b"), &alias).unwrap();
     assert_eq!(resolve_alias_java(&lexical, &root), Ok(second));
+    let remembered = validate_alias_java(&lexical, &root).unwrap();
+    assert!(remembered.alias);
+    assert_eq!(remembered.path, lexical);
+    assert_eq!(remembered.label, "Java 21");
     assert_eq!(validate_local_java(&first, &root).unwrap().path, first);
     assert!(
         list()

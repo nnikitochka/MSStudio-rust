@@ -509,7 +509,7 @@ fn installation_alias(
 /// Повторно разрешаем только настоящий alias локальной Java за пределами
 /// сборки. На Windows прежняя гарантия no-reparse не допускает такие пути.
 #[cfg(not(windows))]
-pub fn resolve_alias_java(path: &Path, root: &Path) -> Result<PathBuf, RunSettingsError> {
+fn confirmed_alias(path: &Path, root: &Path) -> Result<(PathBuf, JavaRelease), RunSettingsError> {
     let java = executable_path(path, root)?;
     if !alias_home(path, &java, root) {
         return Err(RunSettingsError::Java);
@@ -522,11 +522,32 @@ pub fn resolve_alias_java(path: &Path, root: &Path) -> Result<PathBuf, RunSettin
         return Err(RunSettingsError::Java);
     }
     let mut budget = MAX_LEGACY_READ;
-    metadata::read(home, root, &mut budget).ok_or(RunSettingsError::Java)?;
-    Ok(java)
+    let release = metadata::read(home, root, &mut budget).ok_or(RunSettingsError::Java)?;
+    Ok((java, release))
+}
+
+#[cfg(not(windows))]
+pub fn resolve_alias_java(path: &Path, root: &Path) -> Result<PathBuf, RunSettingsError> {
+    confirmed_alias(path, root).map(|(target, _)| target)
+}
+
+#[cfg(not(windows))]
+pub fn validate_alias_java(path: &Path, root: &Path) -> Result<JavaCandidate, RunSettingsError> {
+    let (_, release) = confirmed_alias(path, root)?;
+    Ok(JavaCandidate {
+        path: path.to_path_buf(),
+        alias: true,
+        label: release.display_label(),
+        release: Some(release),
+    })
 }
 
 #[cfg(windows)]
 pub fn resolve_alias_java(_path: &Path, _root: &Path) -> Result<PathBuf, RunSettingsError> {
+    Err(RunSettingsError::Java)
+}
+
+#[cfg(windows)]
+pub fn validate_alias_java(_path: &Path, _root: &Path) -> Result<JavaCandidate, RunSettingsError> {
     Err(RunSettingsError::Java)
 }
