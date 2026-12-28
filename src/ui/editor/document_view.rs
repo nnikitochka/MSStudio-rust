@@ -282,9 +282,7 @@ impl Studio {
             let x = visual
                 .source_caret_x(caret_byte, column, cell_width)
                 .unwrap_or(0.);
-            let scroll_anchor = if let Some(buffer) = &active.editor_buffer
-                && selection_occurrences::take_center(ui.ctx(), owner, buffer.revision, caret_byte)
-            {
+            let scroll_anchor = if overview_stripe::take_center(ui.ctx(), owner, active) {
                 0.5
             } else {
                 0.4
@@ -372,6 +370,9 @@ impl Studio {
             .painter()
             .with_clip_rect(gutter.content().intersect(ui.clip_rect()));
         let mut stripe_layer = None;
+        // Переход по ссылке в виртуальном просмотре откладываем до hit-test
+        // полосы: точная отметка справа имеет приоритет над текстом под ней.
+        let mut preview_link = None;
         let mut opening = false;
         let mut popup_hit = None;
         let popup_ready = editor_surface
@@ -701,9 +702,20 @@ impl Studio {
                         .release
                         .and_then(|(position, _)| find_link(position))
                         .is_some_and(|hit| {
-                            links::matching_press(ui.ctx(), owner, &active.document.text, hit.range)
-                                .is_some()
-                                && links::open(ui.ctx(), &active.document.text, hit.range)
+                            if links::matching_press(
+                                ui.ctx(),
+                                owner,
+                                &active.document.text,
+                                hit.range,
+                            )
+                            .is_none()
+                            {
+                                return false;
+                            }
+                            let (_, column) = visual
+                                .hit(response.interact_pointer_pos().unwrap_or(origin), origin);
+                            preview_link = Some((hit.range.clone(), physical + 1, column));
+                            true
                         });
                 if let Some(surface) = &mut editor_surface {
                     surface.task_widget(content, &visual, origin, &response);
@@ -803,7 +815,11 @@ impl Studio {
                 status_occlusion,
                 actions,
             );
-            if occurrences.is_some() {
+            if occurrences.is_some()
+                || inspection_status
+                    .as_ref()
+                    .is_some_and(|status| !status.pending && status.errors > 0)
+            {
                 // Та же поверхность отрисовки — после строк, до бегунка ScrollArea.
                 stripe_layer = Some(stripe_painter.add(eframe::egui::Shape::Noop));
             }
@@ -860,6 +876,7 @@ impl Studio {
             actions.push(Action::SetEditorScroll(active.id, offset[0], offset[1]));
         }
         if opening {
+            overview_stripe::cancel_press(ui.ctx());
             surface::release_inactive_in_context(ui.ctx());
             overlay_hit::Layer::Sticky.remember(ui.ctx(), owner, None);
             return None;
@@ -877,6 +894,63 @@ impl Studio {
             inspection_caret,
             composing,
         );
+        let overview = stripe_layer.and_then(|layer| {
+            let geometry = geometry.as_ref().map(|g| g.lock().unwrap());
+            overview_stripe::Layout::paint(
+                (&stripe_painter, layer),
+                overview_stripe::Stripe {
+                    track: scrollbar_track.unwrap_or(output.inner_rect),
+                    inner: output.inner_rect,
+                    offset_y: output.state.clamped_offset().y,
+                    content_height: output.content_size.y,
+                },
+                active,
+                owner,
+                occurrences.as_ref(),
+                &palette.editor,
+                |byte| {
+                    let physical = active.document.line_index(byte);
+                    let row = if folding_active {
+                        folding::visual(active, physical)
+                    } else {
+                        physical
+                    };
+                    f32::from(viewport::CONTENT_TOP)
+                        + geometry.as_ref().map_or_else(
+                            || row as f32 * typography.line_height(),
+                            |geometry| geometry.top(row),
+                        )
+                },
+            )
+        });
+        if overview.is_none() {
+            overview_stripe::cancel_press(ui.ctx());
+        }
+        let obscured = |position| {
+            candidate_inspection_bounds.is_some_and(|bounds| bounds.contains(position))
+                || self
+                    .completion
+                    .bounds(owner)
+                    .into_iter()
+                    .flatten()
+                    .any(|bounds| bounds.contains(position))
+        };
+        if editor_surface.is_none() {
+            let target = overview
+                .as_ref()
+                .and_then(|layout| layout.interact(self, ui, active, obscured, None));
+            if let Some(target) = target {
+                // Не передаём клик одновременно строке просмотра и метке.
+                actions.retain(
+                    |action| !matches!(action, Action::SetCaret(id, ..) if *id == active.id),
+                );
+                let _ = overview_stripe::jump(ui, active, owner, target, actions);
+            } else if let Some((range, line, column)) = preview_link
+                && !links::open(ui.ctx(), &active.document.text, &range)
+            {
+                actions.push(Action::SetCaret(active.id, line, column));
+            }
+        }
         let update = editor_surface.and_then(|mut surface| {
             let tail_click = surface.collect_eof_press(
                 ui,
@@ -923,6 +997,7 @@ impl Studio {
             if let context_menu::Outcome::Captured(update) =
                 context_menu::show(self, ui, active, owner, popup_hit, actions)
             {
+                overview_stripe::cancel_press(ui.ctx());
                 return update;
             }
             surface.configure_scroll(ui, &output, cell_width);
@@ -931,38 +1006,9 @@ impl Studio {
             if let Some(bounds) = candidate_inspection_bounds {
                 surface.exclude_control_presses(bounds);
             }
-            let target = stripe_layer
-                .zip(occurrences.as_ref())
-                .and_then(|(layer, matches)| {
-                    let geometry = geometry.as_ref().map(|g| g.lock().unwrap());
-                    selection_occurrences::stripe(
-                        ui,
-                        (&stripe_painter, layer),
-                        selection_occurrences::Stripe {
-                            track: scrollbar_track.unwrap_or(output.inner_rect),
-                            inner: output.inner_rect,
-                            offset_y: output.state.clamped_offset().y,
-                            content_height: output.content_size.y,
-                            obscured: candidate_inspection_bounds,
-                        },
-                        matches,
-                        palette.editor.selection_occurrence_stripe,
-                        |byte| {
-                            let physical = active.document.line_index(byte);
-                            let row = if folding_active {
-                                folding::visual(active, physical)
-                            } else {
-                                physical
-                            };
-                            f32::from(viewport::CONTENT_TOP)
-                                + geometry.as_ref().map_or_else(
-                                    || row as f32 * typography.line_height(),
-                                    |geometry| geometry.top(row),
-                                )
-                        },
-                        &mut surface,
-                    )
-                });
+            let target = overview
+                .as_ref()
+                .and_then(|layout| layout.interact(self, ui, active, obscured, Some(&mut surface)));
             let input = surface.finish(ui, &palette.editor, actions, Some(&self.clipboard));
             if let Some(target) = target
                 && input.as_ref().is_none_or(|batch| {
@@ -972,9 +1018,10 @@ impl Studio {
                         })
                     })
                 })
-                && let Some(jump) = selection_occurrences::jump(ui, active, owner, target, actions)
             {
-                return Some(Ok(jump));
+                return overview_stripe::jump(ui, active, owner, target, actions)
+                    .map(Ok)
+                    .or(input);
             }
             surface::find_input::merge(active, search, input)
         });
