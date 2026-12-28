@@ -12,6 +12,9 @@ const ORDER: Order = Order::Foreground;
 const INSET: Vec2 = vec2(16., 20.);
 const EDGE: f32 = 6.;
 const CORNER: f32 = 12.;
+// Радиусы в логических пунктах; гистерезис не даёт дрожать у границы.
+const CENTER_CAPTURE: f32 = 8.;
+const CENTER_RELEASE: f32 = 14.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Side {
@@ -122,10 +125,14 @@ impl Limits {
         (Vec2::splat(f32::from(SettingsWindowSize::MAX)) + self.frame).min(self.bounds.size())
     }
 
+    fn centered_origin(self, size: Vec2) -> Pos2 {
+        (self.center - size / 2.).clamp(self.bounds.min, self.bounds.max - size)
+    }
+
     fn place(self, preferred: SettingsWindowSize, position: SettingsWindowPosition) -> Rect {
         let size = (points(preferred) + self.frame).min(self.maximum());
         let span = self.bounds.size() - size;
-        let mut origin = (self.center - size / 2.).clamp(self.bounds.min, self.bounds.max - size);
+        let mut origin = self.centered_origin(size);
         for (axis, preferred) in position.basis_points().into_iter().enumerate() {
             if let Some(value) = preferred {
                 origin[axis] = self.bounds.min[axis]
@@ -188,11 +195,66 @@ impl Gesture {
     }
 }
 
+/// Захват по каждой оси независимо. Положение мыши всегда отсчитываем
+/// от начала жеста, поэтому движение за пределы магнита освобождает окно.
+#[derive(Clone, Copy, Default)]
+struct CenterMagnet {
+    moved: bool,
+    snapped: [bool; 2],
+}
+
+impl CenterMagnet {
+    fn origin(&mut self, start: Rect, delta: Vec2, limits: Limits) -> Pos2 {
+        let raw = start.min + delta;
+        let rounded = vec2(delta.x.round(), delta.y.round());
+        let max = limits.bounds.max - start.size();
+        let mut origin = (start.min + rounded).clamp(limits.bounds.min, max);
+        if !self.moved && rounded == Vec2::ZERO {
+            // Обычное нажатие заголовка не меняет положение окна.
+            return origin;
+        }
+        let first = !self.moved;
+        self.moved = true;
+        let target = limits.centered_origin(start.size());
+        let ideal = limits.center - start.size() / 2.;
+        for (axis, snapped) in self.snapped.iter_mut().enumerate() {
+            // Если шапка или тесный viewport не позволяют достичь истинного
+            // центра, обычное ограничение остаётся единственным правилом.
+            let available =
+                max[axis] - limits.bounds.min[axis] >= 1. && ideal[axis] == target[axis];
+            let latched = *snapped || (first && start.min[axis] == target[axis]);
+            let radius = if latched {
+                CENTER_RELEASE
+            } else {
+                CENTER_CAPTURE
+            };
+            *snapped = available && (raw[axis] - target[axis]).abs() <= radius;
+            if *snapped {
+                origin[axis] = target[axis];
+            }
+        }
+        origin
+    }
+
+    fn committed(self, position: SettingsWindowPosition) -> SettingsWindowPosition {
+        let mut points = position.basis_points();
+        for (axis, snapped) in self.snapped.into_iter().enumerate() {
+            if snapped {
+                // None уже означает точное центрирование относительно IDE,
+                // независимо от размера и масштаба, а не округлённую долю.
+                points[axis] = None;
+            }
+        }
+        SettingsWindowPosition::from_basis_points(points).unwrap_or(position)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     gesture: Gesture,
     start_sidebar: Sidebar,
     current_sidebar: Sidebar,
+    magnet: CenterMagnet,
     start: Rect,
     pointer: Pos2,
     current: Rect,
@@ -204,19 +266,21 @@ impl Drag {
             gesture,
             start_sidebar,
             current_sidebar: start_sidebar,
+            magnet: CenterMagnet::default(),
             start,
             pointer,
             current: start,
         }
     }
 
-    fn moved(self, pointer: Pos2, limits: Limits) -> Rect {
+    fn moved(&mut self, pointer: Pos2, limits: Limits) -> Rect {
         let delta = pointer - self.pointer;
         let Gesture::Resize(edges) = self.gesture else {
             return if self.gesture == Gesture::Move {
-                let origin = (self.start.min + vec2(delta.x.round(), delta.y.round()))
-                    .clamp(limits.bounds.min, limits.bounds.max - self.start.size());
-                Rect::from_min_size(origin, self.start.size())
+                Rect::from_min_size(
+                    self.magnet.origin(self.start, delta, limits),
+                    self.start.size(),
+                )
             } else {
                 self.start
             };
@@ -245,6 +309,15 @@ impl Drag {
     fn sidebar(self, pointer: Pos2) -> Sidebar {
         self.start_sidebar
             .with_width(self.start_sidebar.width + (pointer.x - self.pointer.x).round())
+    }
+
+    fn committed_position(
+        self,
+        previous: SettingsWindowPosition,
+        limits: Limits,
+    ) -> SettingsWindowPosition {
+        let position = limits.committed_position(previous, self.start, self.current);
+        self.magnet.committed(position)
     }
 
     fn committed_size(self, preferred: SettingsWindowSize, frame: Vec2) -> SettingsWindowSize {
@@ -467,11 +540,7 @@ impl Geometry {
                             }
                         } else {
                             let size = drag.committed_size(preferred.size, frame);
-                            let position = limits.committed_position(
-                                preferred.position,
-                                drag.start,
-                                drag.current,
-                            );
+                            let position = drag.committed_position(preferred.position, limits);
                             if size != preferred.size || position != preferred.position {
                                 rect = limits.place(size, position);
                                 sidebar = sidebar_for(rect);
@@ -548,7 +617,7 @@ mod tests {
         let start = limits.place(SettingsWindowSize::default(), Default::default());
         for edges in Edges::ALL {
             let pointer = edges.hit(start).center();
-            let drag = Drag::new(
+            let mut drag = Drag::new(
                 Gesture::Resize(edges),
                 start,
                 pointer,
@@ -622,7 +691,7 @@ mod tests {
         );
         let size = SettingsWindowSize::default();
         let initial = limits.place(size, Default::default());
-        let drag = Drag::new(
+        let mut drag = Drag::new(
             Gesture::Move,
             initial,
             initial.center(),
@@ -648,6 +717,149 @@ mod tests {
             limits.bounds.right()
         );
         assert_eq!(limits.place(size, position), moved);
+    }
+
+    #[test]
+    fn center_magnet_captures_each_axis_releases_and_recaptures_without_drift() {
+        let limits = Limits::new(
+            Rect::from_min_size(pos2(20., 35.), vec2(1181., 761.)),
+            vec2(2., 2.),
+        );
+        let centered = limits.place(
+            SettingsWindowSize::from_points([820, 460]).unwrap(),
+            Default::default(),
+        );
+        let start = centered.translate(vec2(-70., 40.));
+        let pointer = start.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            start,
+            pointer,
+            Sidebar::new(820., 193., None),
+        );
+        let cases = [
+            (vec2(75., -10.), vec2(0., 30.)),
+            (vec2(80., -35.), vec2(0., 0.)),
+            (vec2(84., -53.), vec2(0., 0.)),
+            (vec2(85., -55.), vec2(15., -15.)),
+            // После выхода окно больше не удерживается в промежутке 8–14.
+            (vec2(80., -50.), vec2(10., -10.)),
+            (vec2(63., -20.), vec2(0., 20.)),
+            (vec2(70., -40.), Vec2::ZERO),
+        ];
+        for (delta, offset) in cases {
+            let actual = drag.moved(pointer + delta, limits);
+            assert_eq!(actual, centered.translate(offset), "{delta:?}");
+        }
+    }
+
+    #[test]
+    fn snap_uses_existing_center_preference_and_leaves_inaccessible_axes_intact() {
+        let limits = Limits::new(
+            Rect::from_min_size(Pos2::ZERO, vec2(1181., 761.)),
+            vec2(2., 2.),
+        );
+        let size = SettingsWindowSize::default();
+        let previous = SettingsWindowPosition::from_basis_points([Some(2200), Some(7400)]).unwrap();
+        let start = limits.place(size, previous);
+        let centered = limits.place(size, Default::default());
+        let pointer = start.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            start,
+            pointer,
+            Sidebar::new(700., 193., None),
+        );
+        let dx = centered.left() - start.left();
+        drag.current = drag.moved(pointer + vec2(dx + 5., 0.), limits);
+        let position = drag.committed_position(previous, limits);
+        assert_eq!(position.basis_points(), [None, Some(7400)]);
+        assert_eq!(limits.place(size, position), drag.current);
+        let shifted = Limits::new(
+            Rect::from_min_size(pos2(31., 17.), vec2(1445., 812.)),
+            limits.frame,
+        );
+        assert_eq!(shifted.place(size, position).center().x, shifted.center.x);
+
+        let dy = centered.top() - start.top();
+        drag.current = drag.moved(pointer + vec2(dx + 5., dy - 7.), limits);
+        let position = drag.committed_position(previous, limits);
+        assert_eq!(position, SettingsWindowPosition::default());
+        assert_eq!(limits.place(size, position), centered);
+        assert_eq!(shifted.place(size, position).center(), shifted.center);
+
+        let compact = Limits::new(
+            Rect::from_min_size(Pos2::ZERO, vec2(600., 590.)),
+            limits.frame,
+        );
+        let start = compact.place(size, previous);
+        let pointer = start.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            start,
+            pointer,
+            Sidebar::new(start.width(), 193., None),
+        );
+        let dy = compact.centered_origin(start.size()).y - start.top();
+        drag.current = drag.moved(pointer + vec2(100., dy + 3.), compact);
+        assert_eq!(
+            drag.committed_position(previous, compact).basis_points(),
+            [Some(2200), None]
+        );
+    }
+
+    #[test]
+    fn no_motion_no_magnet_and_unreachable_center_uses_only_bounds() {
+        let limits = Limits::new(
+            Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.)),
+            vec2(2., 2.),
+        );
+        let size = SettingsWindowSize::default();
+        let center = limits.place(size, Default::default());
+        let start = center.translate(vec2(5., -4.));
+        let pointer = start.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            start,
+            pointer,
+            Sidebar::new(700., 193., None),
+        );
+        assert_eq!(drag.moved(pointer, limits), start);
+        assert_eq!(drag.magnet.snapped, [false, false]);
+
+        let pointer = center.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            center,
+            pointer,
+            Sidebar::new(700., 193., None),
+        );
+        assert_eq!(drag.moved(pointer + vec2(12., -12.), limits), center);
+        assert_eq!(
+            drag.moved(pointer + vec2(15., -15.), limits),
+            center.translate(vec2(15., -15.))
+        );
+
+        let tight = Limits::new(
+            Rect::from_min_size(Pos2::ZERO, vec2(1180., 455.)),
+            limits.frame,
+        );
+        let preferred = SettingsWindowPosition::from_basis_points([None, Some(5000)]).unwrap();
+        let start = tight.place(size, preferred);
+        assert!(tight.centered_origin(start.size()).y > tight.center.y - start.height() / 2.);
+        let pointer = start.left_top() + vec2(80., 22.);
+        let mut drag = Drag::new(
+            Gesture::Move,
+            start,
+            pointer,
+            Sidebar::new(700., 193., None),
+        );
+        let near = drag.moved(pointer - vec2(0., 4.), tight);
+        assert_eq!(near.top(), start.top() - 4.);
+        assert!(!drag.magnet.snapped[1]);
+        let edge = drag.moved(pointer - vec2(0., 100.), tight);
+        assert_eq!(edge.top(), tight.bounds.top());
+        assert!(!drag.magnet.snapped[1]);
     }
 
     #[test]
@@ -781,6 +993,27 @@ mod tests {
             ))
         );
         assert_eq!(run(vec![]).1, committed.1);
+
+        // Перемещение чуть мимо центра защёлкивает обе оси только на время
+        // жеста; при отпускании сохраняется точное семантическое центрирование.
+        let start = committed.0.min + vec2(100., 22.);
+        let end = start + (initial.0.min - committed.0.min) + vec2(5., -6.);
+        run(vec![egui::Event::PointerMoved(start)]);
+        assert_eq!(run(vec![button(start, true)]).2, None);
+        let snapped = run(vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(snapped.0, initial.0);
+        assert_eq!(snapped.2, None);
+        let centered = run(vec![button(end, false)]);
+        assert_eq!(centered.0, initial.0);
+        assert_eq!(centered.1, committed.1);
+        assert_eq!(
+            centered.2,
+            Some(Commit::Window {
+                size: SettingsWindowSize::default(),
+                position: SettingsWindowPosition::default(),
+            })
+        );
+        assert_eq!(run(vec![]).0, initial.0);
     }
 
     #[test]
