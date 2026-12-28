@@ -322,7 +322,7 @@ mod tests {
         let [row] = problems.rows.as_slice() else {
             panic!("one missing field")
         };
-        assert_eq!(row.message, Key::ExtensionMissingRequired);
+        assert!(row.message == Key::ExtensionMissingRequired);
         assert_eq!(
             row.required_path.as_deref(),
             Some("items.STONE.attributes.damage")
