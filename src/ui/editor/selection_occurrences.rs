@@ -7,22 +7,16 @@ use std::{
     },
 };
 
-use eframe::egui::{Context, CursorIcon, Event, Id, PointerButton, Pos2, Rect, Shape, Ui, pos2};
+use eframe::egui::{Context, Id};
 
 use msstudio::editor_engine::{Revision, Selection};
 
-use crate::{
-    presentation::{Action, EditorBatch, EditorDocument, EditorInput},
-    workspace::TextSource,
-};
+use crate::{presentation::EditorDocument, workspace::TextSource};
 
-use super::{color, find, surface::Surface};
+use super::find;
 
 const INLINE_FILE_BYTES: usize = 16 * 1024;
 const INLINE_QUERY_BYTES: usize = 128;
-const MARK_WIDTH: f32 = 14.;
-const MARK_HEIGHT: f32 = 2.;
-const MARK_HIT_DISTANCE: f32 = 4.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SelectionKey {
@@ -32,7 +26,7 @@ struct SelectionKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Key {
+pub(super) struct Key {
     selection: SelectionKey,
     options: find::Options,
 }
@@ -54,8 +48,6 @@ struct State {
     pending: Option<Pending>,
     finished: Option<(Key, Arc<[Range<usize>]>)>,
     suppressed: Option<SelectionKey>,
-    pressed: Option<(Key, usize)>,
-    center: Option<(Id, Revision, usize)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -88,23 +80,14 @@ pub(super) fn retain(ctx: &Context, owner: Option<Id>) {
         {
             state.finished = None;
         }
-        if state
-            .pressed
-            .is_some_and(|(key, _)| Some(key.selection.owner) != owner)
-        {
-            state.pressed = None;
-        }
         if state.suppressed.is_some_and(|key| Some(key.owner) != owner) {
             state.suppressed = None;
-        }
-        if state.center.is_some_and(|(id, ..)| Some(id) != owner) {
-            state.center = None;
         }
     }
 }
 
 pub(super) struct Matches {
-    key: Key,
+    pub(super) key: Key,
     pub(super) ranges: Arc<[Range<usize>]>,
 }
 
@@ -174,9 +157,6 @@ pub(super) fn prepare(
     {
         state.finished = None;
     }
-    if state.pressed.is_some_and(|(old, _)| key != Some(old)) {
-        state.pressed = None;
-    }
     let key = key?;
     if let Some((_, ranges)) = &state.finished {
         return (!ranges.is_empty()).then(|| Matches {
@@ -224,172 +204,6 @@ fn start(ctx: &Context, text: TextSource, key: Key) -> Option<Pending> {
         key,
         cancel,
         result,
-    })
-}
-
-pub(super) fn take_center(ctx: &Context, owner: Id, revision: Revision, byte: usize) -> bool {
-    state(ctx, false)
-        .is_some_and(|state| state.lock().unwrap().center.take() == Some((owner, revision, byte)))
-}
-
-/// Метки по той же вертикальной шкале, что и полоска, без отдельной
-/// панели и без копии текста. На коротком документе масштаб не растягиваем.
-pub(super) struct Stripe {
-    pub(super) track: Rect,
-    pub(super) inner: Rect,
-    pub(super) offset_y: f32,
-    pub(super) content_height: f32,
-    pub(super) obscured: Option<Rect>,
-}
-
-struct Mark {
-    rect: Rect,
-    start: usize,
-    visible: bool,
-}
-
-impl Stripe {
-    fn mark(&self, y: f32, start: usize) -> Mark {
-        let height = self.track.height().min(MARK_HEIGHT);
-        let y = y * (self.track.height() / self.content_height.max(1.)).min(1.);
-        let y = y.round().clamp(0., self.track.height() - height);
-        // Полоса совпадений заканчивается у края трека редактора,
-        // независимо от собственного отступа плавающего бегунка.
-        let right = self.inner.right();
-        let rect = Rect::from_min_max(
-            pos2(
-                (right - MARK_WIDTH).max(self.inner.left()),
-                self.track.top() + y,
-            ),
-            pos2(right, self.track.top() + y + height),
-        );
-        Mark {
-            rect,
-            start,
-            visible: false,
-        }
-    }
-}
-
-pub(super) fn stripe(
-    ui: &Ui,
-    (painter, layer): (&eframe::egui::Painter, eframe::egui::layers::ShapeIdx),
-    stripe: Stripe,
-    matches: &Matches,
-    palette_color: u32,
-    row_y: impl Fn(usize) -> f32,
-    surface: &mut Surface<'_>,
-) -> Option<Range<usize>> {
-    let viewport_clip = ui.clip_rect();
-    if stripe.inner.width() <= 0. || stripe.track.height() <= 0. {
-        return None;
-    }
-    let mut marks = Vec::with_capacity(matches.ranges.len());
-    let mut shapes = Vec::with_capacity(matches.ranges.len());
-    for range in matches.ranges.iter() {
-        let row = row_y(range.start);
-        let mut mark = stripe.mark(row, range.start);
-        mark.visible = row >= stripe.offset_y && row < stripe.offset_y + stripe.inner.height();
-        if shapes.last().is_none_or(|(last, _)| *last != mark.rect) {
-            shapes.push((
-                mark.rect,
-                Shape::rect_filled(mark.rect, 0., color(palette_color)),
-            ));
-        }
-        marks.push(mark);
-    }
-    painter.set(
-        layer,
-        Shape::Vec(shapes.into_iter().map(|(_, shape)| shape).collect()),
-    );
-    let at = |pos: Pos2| -> Option<&Mark> {
-        if !viewport_clip.contains(pos)
-            || !stripe.track.contains(pos)
-            || stripe.obscured.is_some_and(|bounds| bounds.contains(pos))
-        {
-            return None;
-        }
-        marks
-            .iter()
-            .filter(|mark| mark.rect.x_range().contains(pos.x))
-            .map(|mark| (mark, (mark.rect.center().y - pos.y).abs()))
-            .filter(|(_, delta)| *delta <= MARK_HIT_DISTANCE)
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(mark, _)| mark)
-    };
-    let state = state(ui.ctx(), false)?;
-    let mut state = state.lock().unwrap();
-    if eframe::egui::Popup::is_any_open(ui.ctx()) {
-        state.pressed = None;
-        return None;
-    }
-    if ui
-        .input(|input| input.pointer.hover_pos())
-        .and_then(at)
-        .is_some_and(|mark| mark.visible)
-    {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    ui.input(|input| {
-        let mut target = None;
-        for event in &input.raw.events {
-            match event {
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers,
-                } => {
-                    let mark = modifiers.is_none().then(|| at(*pos)).flatten();
-                    if *pressed {
-                        state.pressed = mark.map(|mark| (matches.key, mark.start));
-                        if let Some(mark) = mark {
-                            // Область метки имеет приоритет над символами под ней,
-                            // но не меняет штатное перетаскивание бегунка ScrollArea.
-                            surface.exclude_control_presses(
-                                mark.rect.expand2(eframe::egui::vec2(0., MARK_HIT_DISTANCE)),
-                            );
-                        }
-                    } else if let Some((key, start)) = state.pressed.take()
-                        && key == matches.key
-                        && mark.is_some_and(|mark| mark.start == start)
-                        && input.pointer.button_clicked(PointerButton::Primary)
-                    {
-                        target = matches
-                            .ranges
-                            .iter()
-                            .find(|range| range.start == start)
-                            .cloned();
-                    }
-                }
-                Event::PointerGone | Event::WindowFocused(false) => state.pressed = None,
-                _ => {}
-            }
-        }
-        target
-    })
-}
-
-pub(super) fn jump(
-    ui: &Ui,
-    document: &EditorDocument,
-    owner: Id,
-    target: Range<usize>,
-    actions: &mut Vec<Action>,
-) -> Option<EditorBatch> {
-    let revision = document.editor_buffer.as_ref()?.revision;
-    state(ui.ctx(), false)?.lock().unwrap().center = Some((owner, revision, target.start));
-    ui.memory_mut(|memory| memory.request_focus(owner));
-    actions.push(Action::FocusEditor);
-    Some(EditorBatch {
-        id: document.id,
-        epoch: document.epoch,
-        generation: document.generation,
-        revision,
-        commands: vec![EditorInput::FindJump {
-            range: target,
-            select: false,
-        }],
     })
 }
 
