@@ -497,6 +497,14 @@ mod tests {
                 object('7'),
             ),
             ("minecraft/sounds/random/stream.ogg".into(), object('8')),
+            (
+                "minecraft/sounds/ui/toast/challenge_complete.ogg".into(),
+                object('9'),
+            ),
+            (
+                "minecraft/sounds/random/disguised_jingle.ogg".into(),
+                object('9'),
+            ),
         ]);
         let data = r#"{
             "entity.generic.eat":{"sounds":["random/eat1","random/eat2","random/eat1"]},
@@ -508,6 +516,8 @@ mod tests {
             "entity.lightning_bolt.thunder":{"sounds":["ambient/weather/thunder"]},
             "entity.cat.ambient":{"sounds":["mob/cat/stray_meow"]},
             "entity.example.stream":{"sounds":[{"name":"random/stream","stream":true}]},
+            "ui.toast.challenge_complete":{"sounds":["ui/toast/challenge_complete"]},
+            "entity.example.jingle_alias":{"sounds":["random/disguised_jingle"]},
             "entity.example.cycle":{"sounds":[{"name":"entity.example.cycle","type":"event"}]}
         }"#;
         let catalog = catalog("26.2", data, &objects, true).unwrap();
@@ -533,6 +543,8 @@ mod tests {
             "entity.fake",
             "entity.example.stream",
             "entity.example.cycle",
+            "ui.toast.challenge_complete",
+            "entity.example.jingle_alias",
         ] {
             let id = format!("minecraft:{id}");
             assert!(!catalog.event(&id).unwrap().available());
