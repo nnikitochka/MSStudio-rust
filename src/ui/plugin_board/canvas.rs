@@ -87,7 +87,7 @@ impl Camera {
         {
             // В большой карте начинаем с читаемой карточки, но не
             // центрируем край графа за счёт пустой половины холста.
-            self.center_card(*card);
+            self.center_card(*card, view);
             let inset = WORLD_INSET.min(view.size().min_elem() * 0.07);
             let horizontal = ((view.width() - 2. * inset).max(1.) / card.width.max(1) as f32)
                 .clamp(MIN_ZOOM, MAX_ZOOM);
@@ -121,14 +121,21 @@ impl Camera {
         }
     }
 
-    pub fn center_card(&mut self, card: WorldRect) {
-        self.zoom = self.zoom.max(0.85);
-        let header_center = (card.height as f32 / 2.).min(30.);
+    pub fn center_card(&mut self, card: WorldRect, view: Rect) {
+        // Поиск делает карточку читаемой. В тесном холсте не увеличиваем
+        // масштаб сверх того, что помещает карточку, если пользователь уже
+        // не выбрал больший масштаб. При большом масштабе виден её заголовок.
+        let inset = WORLD_INSET.min(view.size().min_elem() * 0.07);
+        let horizontal = ((view.width() - 2. * inset).max(1.) / card.width.max(1) as f32)
+            .clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = self.zoom.max(0.85_f32.min(horizontal));
+        let margin = ((view.size() / 2. - Vec2::splat(inset)) / self.zoom).max(Vec2::ZERO);
         self.center = pos2(
-            card.x as f32 + card.width as f32 / 2.,
-            card.y as f32 + header_center,
+            card.x as f32 + (card.width as f32 / 2.).min(margin.x),
+            card.y as f32 + (card.height as f32 / 2.).min(30.).min(margin.y),
         );
         self.fit = false;
+        self.initial = false;
     }
 
     pub fn screen(&self, view: Rect, x: f32, y: f32) -> Pos2 {
@@ -734,6 +741,14 @@ mod tests {
         let card = compact.rect(narrow, layout.cards[0]);
         assert!(card.left() >= narrow.left() && card.right() <= narrow.right());
         assert!(compact.zoom >= 0.42);
+        // Пользовательский большой масштаб при поиске не сбрасывается,
+        // но начало имени всё равно остаётся внутри видимой области.
+        compact.zoom = 2.;
+        compact.center_card(layout.cards[0], narrow);
+        assert_eq!(compact.zoom, 2.);
+        let card = compact.rect(narrow, layout.cards[0]);
+        assert!(card.left() >= narrow.left() && card.left() < narrow.right());
+        assert!(card.top() >= narrow.top() && card.top() < narrow.bottom());
         camera.fit();
         camera.prepare_scene(view, &layout);
         assert!(camera.zoom < 0.2);

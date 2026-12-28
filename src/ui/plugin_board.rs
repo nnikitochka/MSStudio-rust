@@ -228,6 +228,7 @@ fn toolbar(
     model: &PluginBoardModel,
     scene: Option<Scene<'_>>,
     show_zoom: bool,
+    focus_rect: Rect,
     t: Localization,
     actions: &mut Vec<PluginBoardAction>,
 ) {
@@ -274,7 +275,7 @@ fn toolbar(
             && scene.nodes.is_none()
             && let Some(card) = scene.layout.cards.get(node)
         {
-            view.camera.center_card(*card);
+            view.camera.center_card(*card, focus_rect);
         }
         actions.push(PluginBoardAction::Select(choice));
     }
@@ -314,7 +315,7 @@ fn toolbar(
                         && scene.nodes.is_none()
                         && let Some(card) = scene.layout.cards.get(node)
                     {
-                        view.camera.center_card(*card);
+                        view.camera.center_card(*card, focus_rect);
                     }
                     actions.push(PluginBoardAction::Select(choice));
                 }
@@ -572,6 +573,7 @@ impl Studio {
             model,
             scene,
             body.canvas.is_some(),
+            body.canvas.or(body.inspector).unwrap_or(body.toolbar),
             t,
             &mut board_actions,
         );
