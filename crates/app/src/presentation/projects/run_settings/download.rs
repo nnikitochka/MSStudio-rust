@@ -35,7 +35,7 @@ impl PartialEq for JavaDownloadSignal {
 }
 impl Eq for JavaDownloadSignal {}
 impl JavaDownloadSignal {
-    fn new(stage: JavaProgressStage) -> Self {
+    pub(crate) fn new(stage: JavaProgressStage) -> Self {
         Self(Arc::new(Signal {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Mutex::new((JavaProgress::stage(stage), Instant::now())),
@@ -44,7 +44,7 @@ impl JavaDownloadSignal {
     pub(crate) fn cancel_token(&self) -> &Arc<AtomicBool> {
         &self.0.cancel
     }
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.cancel.store(true, Ordering::Relaxed);
     }
     pub fn cancelled(&self) -> bool {
@@ -71,7 +71,7 @@ pub enum JavaDownloadAction {
     Open,
     Kind(JavaKind),
     Feature(u32),
-    Package(usize),
+    Package { index: usize, revision: u64 },
     Location(String),
     Browse(&'static str),
     Start,
@@ -79,9 +79,29 @@ pub enum JavaDownloadAction {
     Cancel,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JavaCatalogRequest {
+    pub task: RunSettingsTask,
+    pub kind: JavaKind,
+    pub feature: Option<u32>,
+    pub force: bool,
+    pub signal: JavaDownloadSignal,
+}
+
+#[derive(Debug)]
+pub enum JavaCatalogEvent {
+    Preview {
+        request: JavaCatalogRequest,
+        catalog: Box<JavaCatalog>,
+    },
+    Final {
+        request: JavaCatalogRequest,
+        result: Result<Box<JavaCatalog>, JavaDownloadError>,
+    },
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Job {
-    Catalog,
     Install,
     Browse,
 }
@@ -94,6 +114,9 @@ pub(super) struct JavaDownloadDialog {
     jre: Option<Box<JavaCatalog>>,
     remembered: BTreeMap<u32, PackageIdentity>,
     catalog_ready: bool,
+    catalog_revision: u64,
+    catalog_request: Option<JavaCatalogRequest>,
+    require_reselection: bool,
     location: String,
     original: Option<(String, PathBuf)>,
     custom: bool,
@@ -105,23 +128,31 @@ pub(super) struct JavaDownloadDialog {
 // Индексы каталога не являются идентичностью продукта при явном
 // обновлении: новый feed может изменить порядок или содержимое строки.
 struct PackageIdentity {
+    kind: JavaKind,
+    feature: u32,
     url: String,
     sha256: [u8; 32],
 }
 impl PackageIdentity {
     fn of(package: &JavaPackage) -> Self {
         Self {
+            kind: package.kind,
+            feature: package.feature,
             url: package.url.clone(),
             sha256: package.sha256,
         }
     }
     fn matches(&self, package: &JavaPackage) -> bool {
-        self.url == package.url && self.sha256 == package.sha256
+        self.kind == package.kind
+            && self.feature == package.feature
+            && self.url == package.url
+            && self.sha256 == package.sha256
     }
 }
 
 impl Drop for JavaDownloadDialog {
     fn drop(&mut self) {
+        self.cancel_catalog();
         if let Some(signal) = &self.signal {
             signal.cancel();
         }
@@ -134,7 +165,10 @@ pub struct JavaDownloadModel<'a> {
     pub selected: Option<usize>,
     pub catalog: Option<&'a JavaCatalog>,
     pub catalog_ready: bool,
+    pub catalog_revision: u64,
     pub catalog_stale: bool,
+    pub catalog_expired: bool,
+    pub refreshing: bool,
     pub location: &'a str,
     pub notice: Option<Key>,
     pub loading: bool,
@@ -178,6 +212,9 @@ impl JavaDownloadDialog {
             jre: None,
             remembered: BTreeMap::new(),
             catalog_ready: false,
+            catalog_revision: 0,
+            catalog_request: None,
+            require_reselection: false,
             location: String::new(),
             original: None,
             custom: false,
@@ -271,19 +308,47 @@ impl JavaDownloadDialog {
         self.selected = chosen;
         self.suggest();
     }
+    fn cancel_catalog(&mut self) {
+        if let Some(request) = self.catalog_request.take() {
+            request.signal.cancel();
+        }
+    }
+
+    fn advance_revision(&mut self) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+    }
+
+    fn selected_identity(&self) -> Option<PackageIdentity> {
+        self.catalog()?
+            .packages
+            .get(self.selected?)
+            .map(PackageIdentity::of)
+    }
+
     fn begin_catalog(
         &mut self,
         task: RunSettingsTask,
         feature: Option<u32>,
         force: bool,
+        keep_selection: bool,
     ) -> ProjectOperation {
-        self.job = Some(Job::Catalog);
-        self.catalog_ready = false;
+        self.cancel_catalog();
         self.notice = None;
-        self.selected = None;
-        self.feature = feature;
+        if !keep_selection {
+            self.catalog_ready = false;
+            self.selected = None;
+            self.require_reselection = false;
+            self.feature = feature;
+            self.advance_revision();
+        }
         let signal = JavaDownloadSignal::new(JavaProgressStage::Catalog);
-        self.signal = Some(signal.clone());
+        self.catalog_request = Some(JavaCatalogRequest {
+            task: task.clone(),
+            kind: self.kind,
+            feature,
+            force,
+            signal: signal.clone(),
+        });
         ProjectOperation::LoadJavaCatalog {
             task,
             kind: self.kind,
@@ -292,34 +357,76 @@ impl JavaDownloadDialog {
             signal,
         }
     }
-    fn load(&mut self, catalog: Box<JavaCatalog>) {
-        let feature = if catalog.kind == JavaKind::Jdk {
-            self.feature
-                .filter(|feature| catalog.features.contains(feature))
-                .or(catalog.default_feature)
-        } else {
-            catalog.default_feature
-        };
-        self.catalog_ready = true;
+
+    fn apply_catalog(&mut self, catalog: Box<JavaCatalog>) {
+        // Временный список только с версиями JRE не заменяет уже видимый
+        // полный, проверенный снимок того же запроса.
+        if self.catalog_ready && !catalog.packages_complete {
+            return;
+        }
+        let previous = self.selected_identity();
+        let feature = self.feature.or(catalog.default_feature);
+        let changed = self.catalog().is_none_or(|old| {
+            old.packages != catalog.packages
+                || old.features != catalog.features
+                || old.groups != catalog.groups
+        });
+        if changed {
+            self.advance_revision();
+        }
+        self.catalog_ready = catalog.packages_complete;
         match catalog.kind {
             JavaKind::Jdk => self.jdk = Some(catalog),
             JavaKind::Jre => self.jre = Some(catalog),
         }
         self.feature = feature;
         self.selected = None;
+        self.notice = None;
+        if !self.catalog_ready {
+            return;
+        }
         if let Some(feature) = feature {
-            self.select_default(feature);
+            if let Some(identity) = previous {
+                self.selected = self.catalog().and_then(|catalog| {
+                    catalog
+                        .group(feature)?
+                        .current
+                        .iter()
+                        .copied()
+                        .find(|&index| identity.matches(&catalog.packages[index]))
+                });
+                if self.selected.is_none() {
+                    self.require_reselection = true;
+                    if !self.custom {
+                        self.location.clear();
+                        self.original = None;
+                    }
+                }
+                // Для той же установки сохраняем и путь, даже если пользователь
+                // ещё не нажал Browse или не редактировал предложенное имя.
+            } else if !self.require_reselection {
+                self.select_default(feature);
+            }
         }
         if self.selected.is_none() {
-            self.notice = Some(Key::JavaDownloadUnavailable);
+            self.notice = Some(if self.require_reselection {
+                Key::JavaDownloadSelectionChanged
+            } else {
+                Key::JavaDownloadUnavailable
+            });
         }
     }
+
     fn stale(&self) -> bool {
-        self.catalog_ready
-            && self
-                .catalog()
-                .is_some_and(|catalog| matches!(catalog.freshness, JavaCatalogFreshness::Stale(_)))
+        self.catalog_request.is_none()
+            && self.catalog().is_some_and(|catalog| {
+                matches!(
+                    catalog.freshness,
+                    JavaCatalogFreshness::Stale(_) | JavaCatalogFreshness::Expired
+                )
+            })
     }
+
     pub(super) fn model(&self) -> JavaDownloadModel<'_> {
         JavaDownloadModel {
             kind: self.kind,
@@ -327,12 +434,31 @@ impl JavaDownloadDialog {
             selected: self.selected,
             catalog: self.catalog(),
             catalog_ready: self.catalog_ready,
+            catalog_revision: self.catalog_revision,
             catalog_stale: self.stale(),
+            catalog_expired: self.stale()
+                && self
+                    .catalog()
+                    .is_some_and(|catalog| catalog.freshness == JavaCatalogFreshness::Expired),
+            refreshing: self.catalog_request.is_some() && self.catalog_ready,
             location: &self.location,
             notice: self
                 .notice
-                .or(self.stale().then_some(Key::JavaDownloadCachedStale)),
-            loading: self.job == Some(Job::Catalog),
+                .or(self
+                    .require_reselection
+                    .then_some(Key::JavaDownloadSelectionChanged))
+                .or_else(|| {
+                    self.stale().then(|| {
+                        if self.catalog().is_some_and(|catalog| {
+                            catalog.freshness == JavaCatalogFreshness::Expired
+                        }) {
+                            Key::JavaDownloadCachedExpired
+                        } else {
+                            Key::JavaDownloadCachedStale
+                        }
+                    })
+                }),
+            loading: self.catalog_request.is_some() && !self.catalog_ready,
             installing: self.job == Some(Job::Install),
             browsing: self.job == Some(Job::Browse),
             cancelled: self
@@ -359,9 +485,9 @@ impl Presentation {
                 return Effect::None;
             }
             let mut dialog = JavaDownloadDialog::new();
-            let request = dialog.begin_catalog(settings.task.clone(), None, false);
+            let operation = dialog.begin_catalog(settings.task.clone(), None, false, false);
             settings.download = Some(dialog);
-            return self.projects.request(request);
+            return self.projects.request(operation);
         }
         let Some(dialog) = settings.download.as_mut() else {
             return Effect::None;
@@ -370,6 +496,7 @@ impl Presentation {
             if let Some(signal) = &dialog.signal {
                 signal.cancel();
             } else if dialog.job.is_none() {
+                // Закрываем форму немедленно; Drop отменяет оба этапа каталога.
                 settings.download = None;
             }
             return Effect::Changed;
@@ -377,32 +504,15 @@ impl Presentation {
         if self.projects.busy.is_some() || dialog.job.is_some() {
             return Effect::None;
         }
-        dialog.notice = None;
         let task = settings.task.clone();
         match action {
             JavaDownloadAction::Kind(kind) if kind != dialog.kind => {
+                dialog.cancel_catalog();
                 dialog.kind = kind;
-                dialog.catalog_ready = false;
-                dialog.selected = None;
                 dialog.remembered.clear();
                 let requested = dialog.feature;
-                if let Some(catalog) = dialog.catalog()
-                    && (kind == JavaKind::Jdk || catalog.default_feature == requested)
-                {
-                    let feature = requested
-                        .filter(|feature| catalog.group(*feature).is_some())
-                        .or(catalog.default_feature);
-                    dialog.catalog_ready = true;
-                    if let Some(feature) = feature {
-                        dialog.select_default(feature);
-                    } else {
-                        dialog.feature = None;
-                        dialog.selected = None;
-                    }
-                } else {
-                    let operation = dialog.begin_catalog(task, requested, false);
-                    return self.projects.request(operation);
-                }
+                let operation = dialog.begin_catalog(task, requested, false, false);
+                return self.projects.request(operation);
             }
             JavaDownloadAction::Feature(feature)
                 if dialog.feature != Some(feature)
@@ -410,18 +520,19 @@ impl Presentation {
                         .catalog()
                         .is_some_and(|catalog| catalog.features.contains(&feature)) =>
             {
-                if dialog.kind == JavaKind::Jre
-                    && dialog
-                        .catalog()
-                        .is_some_and(|catalog| catalog.default_feature != Some(feature))
-                {
-                    let operation = dialog.begin_catalog(task, Some(feature), false);
+                dialog.require_reselection = false;
+                dialog.notice = None;
+                if dialog.kind == JavaKind::Jre || !dialog.catalog_ready {
+                    let operation = dialog.begin_catalog(task, Some(feature), false, false);
                     return self.projects.request(operation);
                 }
-                dialog.catalog_ready = true;
+                // JDK feed уже содержит все версии. Не отменяем общий refresh.
+                dialog.advance_revision();
                 dialog.select_default(feature);
             }
-            JavaDownloadAction::Package(index) if dialog.catalog_ready => {
+            JavaDownloadAction::Package { index, revision }
+                if dialog.catalog_ready && revision == dialog.catalog_revision =>
+            {
                 if let Some((feature, identity)) = dialog
                     .catalog()
                     .and_then(|catalog| catalog.packages.get(index))
@@ -430,6 +541,8 @@ impl Presentation {
                     dialog.feature = Some(feature);
                     dialog.selected = Some(index);
                     dialog.remembered.insert(feature, identity);
+                    dialog.require_reselection = false;
+                    dialog.notice = None;
                     dialog.suggest();
                 }
             }
@@ -440,6 +553,9 @@ impl Presentation {
                 }
             }
             JavaDownloadAction::Browse(title) if dialog.package().is_some() => {
+                // Нативный выбор родителя привязан к уже выбранному пакету.
+                dialog.cancel_catalog();
+                dialog.notice = None;
                 dialog.job = Some(Job::Browse);
                 return self
                     .projects
@@ -448,9 +564,16 @@ impl Presentation {
             JavaDownloadAction::Start => {
                 let (Some(package), Some(destination)) = (dialog.package().cloned(), dialog.path())
                 else {
-                    dialog.notice = Some(Key::JavaDownloadDestinationError);
-                    return Effect::Changed;
+                    if dialog.catalog_ready {
+                        dialog.notice = Some(Key::JavaDownloadDestinationError);
+                        return Effect::Changed;
+                    }
+                    return Effect::None;
                 };
+                // Явная команда захватывает неизменяемые пакет и путь. Сетевой
+                // результат каталога больше не может подменить эту установку.
+                dialog.cancel_catalog();
+                dialog.notice = None;
                 let signal = JavaDownloadSignal::new(JavaProgressStage::Download);
                 dialog.job = Some(Job::Install);
                 dialog.signal = Some(signal.clone());
@@ -465,13 +588,7 @@ impl Presentation {
             }
             JavaDownloadAction::Retry => {
                 let feature = dialog.feature;
-                let previous = dialog
-                    .package()
-                    .map(|package| (package.feature, PackageIdentity::of(package)));
-                if let Some((feature, identity)) = previous {
-                    dialog.remembered.insert(feature, identity);
-                }
-                let operation = dialog.begin_catalog(task, feature, true);
+                let operation = dialog.begin_catalog(task, feature, true, true);
                 return self.projects.request(operation);
             }
             _ => {}
@@ -479,64 +596,73 @@ impl Presentation {
         Effect::Changed
     }
 
-    pub(in super::super) fn complete_java_catalog(
-        &mut self,
-        task: RunSettingsTask,
-        result: Result<Box<JavaCatalog>, JavaDownloadError>,
-    ) -> Effect {
-        if !self.accepts_run_settings(&task) {
-            return Effect::Changed;
-        }
-        let Some(settings) = &mut self.projects.run_settings else {
-            return Effect::Changed;
+    /// Каталог — отдельная фоновая операция; не снимает и не занимает
+    /// глобальную блокировку файловых/проектных операций.
+    pub fn complete_java_catalog_event(&mut self, event: JavaCatalogEvent) -> Effect {
+        let request = match &event {
+            JavaCatalogEvent::Preview { request, .. } | JavaCatalogEvent::Final { request, .. } => {
+                request
+            }
         };
-        let Some(dialog) = settings.download.as_mut() else {
-            return Effect::Changed;
+        if !self.accepts_run_settings(&request.task) || request.signal.cancelled() {
+            return Effect::None;
+        }
+        let Some(dialog) = self
+            .projects
+            .run_settings
+            .as_mut()
+            .and_then(|settings| settings.download.as_mut())
+        else {
+            return Effect::None;
         };
-        if dialog.job != Some(Job::Catalog) {
-            return Effect::Changed;
+        if dialog.catalog_request.as_ref() != Some(request) || dialog.kind != request.kind {
+            return Effect::None;
         }
-        let cancelled = dialog
-            .signal
-            .take()
-            .is_some_and(|signal| signal.cancelled());
-        dialog.job = None;
-        if cancelled || result.as_ref().err() == Some(&JavaDownloadError::Cancelled) {
-            settings.download = None;
-            return Effect::Changed;
-        }
-        match result {
-            Ok(catalog) if catalog.kind == dialog.kind => {
-                let freshness = catalog.freshness;
-                dialog.load(catalog);
-                if let JavaCatalogFreshness::Stale(error) = freshness {
-                    self.notify_warning(NotificationSource::Projects, error_key(error));
+        match event {
+            JavaCatalogEvent::Preview { catalog, .. } => {
+                if catalog.kind == dialog.kind {
+                    dialog.apply_catalog(catalog);
                 }
             }
-            Ok(_) => {
-                dialog.notice = Some(Key::JavaDownloadCatalogError);
-                self.notify_error(NotificationSource::Projects, Key::JavaDownloadCatalogError);
-            }
-            Err(error) => {
-                // Не показываем прежние пакеты этого же неуспешного каталога
-                // как проверенный свежий результат после ошибки TLS/формата.
-                // При смене версии JRE сохраняем список известных версий, но
-                // до успешного ответа другого запроса не активируем поставщика.
-                match dialog.kind {
-                    JavaKind::Jdk => dialog.jdk = None,
-                    JavaKind::Jre
-                        if dialog
-                            .jre
-                            .as_ref()
-                            .is_some_and(|catalog| catalog.default_feature == dialog.feature) =>
-                    {
-                        dialog.jre = None
+            JavaCatalogEvent::Final { result, .. } => {
+                dialog.catalog_request = None;
+                match result {
+                    Ok(catalog) if catalog.kind == dialog.kind => {
+                        let freshness = catalog.freshness;
+                        dialog.apply_catalog(catalog);
+                        if let JavaCatalogFreshness::Stale(error) = freshness {
+                            self.notify_warning(NotificationSource::Projects, error_key(error));
+                        }
                     }
-                    JavaKind::Jre => {}
+                    Ok(_) => {
+                        dialog.catalog_ready = false;
+                        dialog.notice = Some(Key::JavaDownloadCatalogError);
+                        self.notify_error(
+                            NotificationSource::Projects,
+                            Key::JavaDownloadCatalogError,
+                        );
+                    }
+                    Err(JavaDownloadError::Cancelled) => {}
+                    Err(error) => {
+                        if dialog.catalog_ready && error.is_transient() {
+                            let catalog = match dialog.kind {
+                                JavaKind::Jdk => dialog.jdk.as_mut(),
+                                JavaKind::Jre => dialog.jre.as_mut(),
+                            };
+                            if let Some(catalog) = catalog {
+                                catalog.freshness = JavaCatalogFreshness::Stale(error);
+                            }
+                            dialog.notice = None;
+                            self.notify_warning(NotificationSource::Projects, error_key(error));
+                        } else {
+                            // Данные могут оставаться видимыми, но при ошибке
+                            // доверия/формата не разрешаем новую установку из них.
+                            dialog.catalog_ready = false;
+                            dialog.notice = Some(error_key(error));
+                            self.notify_error(NotificationSource::Projects, error_key(error));
+                        }
+                    }
                 }
-                let key = error_key(error);
-                dialog.notice = Some(key);
-                self.notify_error(NotificationSource::Projects, key);
             }
         }
         Effect::Changed
