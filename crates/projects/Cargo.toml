@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 msstudio-extensions.workspace = true
 # Стандартные каталоги; явные overrides и отказ для изоляции проверяет приложение.
