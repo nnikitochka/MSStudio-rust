@@ -1,6 +1,5 @@
 //! Черновик диалога запуска; домен и worker не зависят от egui.
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
