@@ -96,7 +96,7 @@ pub use projects::{
 pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
     ResourceAction, ResourceCatalogRequest, ResourceHandle, ResourcePlayRequest, ResourceRow,
-    ResourceTab, ResourceVariantRow, ResourcesModel,
+    ResourceTab, ResourceVariantRow, ResourcesModel, resource_error_key,
 };
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,

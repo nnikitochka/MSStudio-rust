@@ -12,7 +12,10 @@ use std::{
 use eframe::egui::Context;
 use msstudio_projects::resource_browser::{SoundCatalog, SoundError, SoundRepository};
 
-use crate::presentation::{Presentation, ResourceCatalogRequest, ResourcePlayRequest};
+use crate::{
+    localization::Key,
+    presentation::{Presentation, ResourceCatalogRequest, ResourcePlayRequest, resource_error_key},
+};
 
 struct CatalogJob {
     request: ResourceCatalogRequest,
@@ -22,7 +25,7 @@ struct CatalogJob {
 #[derive(Clone, Copy)]
 enum PlayEvent {
     Started,
-    Finished(bool),
+    Finished(Option<Key>),
 }
 
 struct PlayJob {
@@ -83,7 +86,7 @@ impl Runtime {
                         break;
                     }
                     Err(TryRecvError::Disconnected) => {
-                        finished = Some(true);
+                        finished = Some(Some(Key::ResourcesPlaybackFailed));
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -160,24 +163,24 @@ impl Runtime {
             .name("msstudio-sound-preview".into())
             .spawn(move || {
                 let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let Ok(file) = SoundRepository::local()
+                    let file = match SoundRepository::local()
                         .ok_or(SoundError::Storage)
                         .and_then(|repository| {
                             repository
                                 .open_preview(worker_request.preview(), &worker_request.cancel)
-                        })
-                    else {
-                        return !worker_request.cancel.load(Ordering::Acquire);
+                        }) {
+                        Ok(file) => file,
+                        Err(error) => return resource_error_key(error),
                     };
                     if worker_request.cancel.load(Ordering::Acquire) {
-                        return false;
+                        return None;
                     }
                     play(file, &worker_request.cancel, &worker_volume, || {
                         let _ = sender.send(PlayEvent::Started);
                         wake.request_repaint();
                     })
                 }))
-                .unwrap_or(true);
+                .unwrap_or(Some(Key::ResourcesPlaybackFailed));
                 let _ = sender.send(PlayEvent::Finished(failed));
                 wake.request_repaint();
             })
@@ -189,13 +192,13 @@ impl Runtime {
                 receiver,
             });
         } else {
-            state.resource_finished(&request, true);
+            state.resource_finished(&request, Some(Key::ResourcesPlaybackFailed));
             ctx.request_repaint();
         }
     }
 }
 
-/// true = ошибка, false = естественное окончание или явная отмена.
+/// Ключ конкретной ошибки или None при EOF/явной отмене.
 /// Никакого сохранения декодированного образца; один поток Vorbis и
 /// ленивое системное устройство на время единственного preview.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -204,31 +207,31 @@ fn play(
     cancel: &AtomicBool,
     volume: &AtomicU8,
     started: impl FnOnce(),
-) -> bool {
+) -> Option<Key> {
     use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
     let Ok(source) = Decoder::new_vorbis(std::io::BufReader::new(file)) else {
-        return true;
+        return Some(Key::ResourcesErrorDecode);
     };
     if cancel.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     let Ok(mut output) = DeviceSinkBuilder::open_default_sink() else {
-        return true;
+        return Some(Key::ResourcesErrorDevice);
     };
     output.log_on_drop(false);
     if cancel.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     let player = Player::connect_new(output.mixer());
     let mut previous = volume.load(Ordering::Acquire);
     player.set_volume(previous as f32 / 100.);
     if cancel.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     player.append(source.take_duration(Duration::from_secs(30)));
     if cancel.load(Ordering::Acquire) {
         player.stop();
-        return false;
+        return None;
     }
     started();
     // Ограниченное ожидание только пока активна запись; после Stop/EOF
@@ -245,10 +248,10 @@ fn play(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    false
+    None
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn play(_: std::fs::File, _: &AtomicBool, _: &AtomicU8, _: impl FnOnce()) -> bool {
-    true
+fn play(_: std::fs::File, _: &AtomicBool, _: &AtomicU8, _: impl FnOnce()) -> Option<Key> {
+    Some(Key::ResourcesErrorDevice)
 }

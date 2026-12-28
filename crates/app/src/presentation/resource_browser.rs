@@ -16,6 +16,21 @@ use msstudio_projects::resource_browser::{
 
 pub use crate::domain::session::ResourceTab;
 
+/// Ошибки транспорта остаются различимы и в панели, и в уведомлениях.
+pub fn resource_error_key(error: SoundError) -> Option<Key> {
+    Some(match error {
+        SoundError::InvalidVersion => Key::ResourcesErrorVersion,
+        SoundError::VersionNotFound => Key::ResourcesErrorMissingVersion,
+        SoundError::Unsupported => Key::ResourcesErrorUnsupported,
+        SoundError::Network => Key::ResourcesErrorNetwork,
+        SoundError::Integrity => Key::ResourcesErrorIntegrity,
+        SoundError::Format => Key::ResourcesErrorFormat,
+        SoundError::Limit => Key::ResourcesErrorLimit,
+        SoundError::Storage => Key::ResourcesErrorStorage,
+        SoundError::Cancelled => return None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ResourceHandle {
     pub revision: u64,
@@ -536,10 +551,15 @@ impl Presentation {
                 state.reproject();
             }
             Ok(None) => state.notice = Some(Key::ResourcesNoAssets),
-            Err(SoundError::Cancelled) => {}
-            _ => {
-                state.notice = Some(Key::ResourcesLoadFailed);
-                self.notify_error(NotificationSource::Projects, Key::ResourcesLoadFailed);
+            failed => {
+                let error = match failed {
+                    Err(error) => resource_error_key(error),
+                    _ => Some(Key::ResourcesErrorIntegrity),
+                };
+                state.notice = error;
+                if let Some(error) = error {
+                    self.notify_error(NotificationSource::Projects, error);
+                }
             }
         }
     }
@@ -561,14 +581,14 @@ impl Presentation {
             playing.loading = false;
         }
     }
-    pub fn resource_finished(&mut self, request: &ResourcePlayRequest, failed: bool) {
+    pub fn resource_finished(&mut self, request: &ResourcePlayRequest, error: Option<Key>) {
         if !self.resource_play_current(request) {
             return;
         }
         self.resources.stop();
-        if failed {
-            self.resources.notice = Some(Key::ResourcesPlaybackFailed);
-            self.notify_error(NotificationSource::Projects, Key::ResourcesPlaybackFailed);
+        if let Some(error) = error {
+            self.resources.notice = Some(error);
+            self.notify_error(NotificationSource::Projects, error);
         }
     }
     pub fn resource_volume(&self) -> u8 {
@@ -639,7 +659,7 @@ mod tests {
         assert!(presentation.resources.play(b, 0));
         let current = presentation.take_resource_play_request().unwrap();
         assert!(presentation.resource_play_current(&current));
-        presentation.resource_finished(&old, true);
+        presentation.resource_finished(&old, Some(Key::ResourcesPlaybackFailed));
         assert!(presentation.resource_play_current(&current));
         presentation.resource_started(&current);
         assert!(!presentation.resources.playing.as_ref().unwrap().loading);
