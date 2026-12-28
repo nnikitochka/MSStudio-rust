@@ -48,8 +48,8 @@ impl<H, D> Default for Analysis<H, D> {
 }
 
 impl<H, D> Analysis<H, D> {
-    /// Точные fold ranges только полного семантического снимка. Проекция
-    /// подсветки создаётся с пустой структурой и не добавляет folding evidence.
+    /// Точные диапазоны сворачивания, включая независимо подтверждённые
+    /// участки неполного YAML. Проекция подсветки не создаёт таких диапазонов.
     pub fn folds(&self) -> &crate::folding::FoldIndex {
         self.structure.folds()
     }
@@ -77,6 +77,18 @@ impl<H, D> Analysis<H, D> {
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)
+    }
+
+    /// Независимое доказательство роли YAML-литерала. Не подтверждает
+    /// корректность всего документа и не открывает структурные операции.
+    pub fn yaml_literal_at(&self, offset: usize) -> Option<Range<usize>> {
+        self.structure.yaml_literal_at(offset)
+    }
+
+    /// Подтверждённые границы скаляров для визуальных YAML-направляющих,
+    /// в том числе в корректной части документа с локальной ошибкой.
+    pub fn yaml_visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.structure.yaml_visual_scalar_ranges()
     }
 
     /// Полная структура доступна только для полностью разобранного снимка.

@@ -466,9 +466,10 @@ fn indent_guides_survive_edit_and_exact_analysis_without_stale_semantics() {
     let commit = f.state.next_save(now, true).0.unwrap();
     f.save(commit).unwrap();
 
-    // Незакрытая кавычка влияет на последующие строки. Сохраняются
-    // только прежние подтверждённые отступы до границы, и в кадре
-    // exact диагностики эти отступы не исчезают.
+    // Пока проверка не завершена, сохраняются прежние визуальные
+    // отступы до возможной границы незакрытой строки. Точный частичный
+    // результат заменяет эту проекцию: ошибочная группа не считается
+    // доказанной, но независимая соседняя группа снова доступна.
     let current = f.state.model().editor.document.unwrap().document;
     let start = current.text.find("other: 2").unwrap() + "other: ".len();
     let input = editor_batch(
@@ -486,7 +487,9 @@ fn indent_guides_survive_edit_and_exact_analysis_without_stale_semantics() {
     f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
     let exact = f.state.model().editor.document.unwrap().document;
     assert!(exact.first_error().is_some() && exact.analysis().is_some());
-    assert_eq!(geometry(&f.state), partial);
+    let mut verified = vec![Vec::new(); 6];
+    verified[5] = vec![2];
+    assert_eq!(geometry(&f.state), verified);
     f.save(f.state.next_save(now, true).0.unwrap()).unwrap();
 
     let input = editor_batch(

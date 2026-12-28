@@ -85,6 +85,92 @@ fn yaml_compound_pairs_items_scalars_comments_and_multiple_documents() {
 }
 
 #[test]
+fn yaml_local_error_does_not_remove_proven_sibling_folds() {
+    let source = "before:\n  color: '&aBefore'\n  list:\n    - one\n    - two\nbroken:\n  msg: '&bFirst\n  continuation\n  last''s quote'\nafter:\n  color: '&cAfter'\n  list:\n    - red\n    - blue\ntail: value\n";
+    let analysis = crate::yaml::analyze(source);
+    assert!(!analysis.has_structure());
+    assert_eq!(analysis.diagnostics.len(), 1);
+    assert_eq!(
+        analysis.diagnostics[0].kind,
+        crate::yaml::YamlDiagnosticKind::Syntax
+    );
+    assert_eq!(
+        analysis.diagnostics[0].reason,
+        Some(crate::syntax::DiagnosticReason::Yaml(
+            crate::yaml::YamlDiagnosticReason::InvalidIndentation
+        ))
+    );
+    let before = source.find("broken:").unwrap();
+    let after = source.find("after:").unwrap();
+    let regions = analysis.folds().regions();
+    assert_eq!(regions.len(), 4);
+    assert!(regions.iter().all(|region| {
+        let range = region.range();
+        range.end <= before || range.start >= after
+    }));
+    assert_eq!(
+        regions.iter().map(|region| region.kind).collect::<Vec<_>>(),
+        [
+            FoldKind::Object,
+            FoldKind::Array,
+            FoldKind::Object,
+            FoldKind::Array
+        ]
+    );
+    assert_eq!(analysis.sticky_scopes().scopes().len(), 4);
+    assert!(analysis.protected_scalar_ranges().next().is_none());
+    assert!(analysis.adjacent_brace(0).is_none());
+
+    let corrected = source
+        .replace("\n  continuation", "\n    continuation")
+        .replace("\n  last", "\n    last");
+    let complete = crate::yaml::analyze(&corrected);
+    assert!(complete.has_structure());
+    assert!(complete.diagnostics.is_empty());
+    assert_eq!(complete.folds().regions().len(), 6);
+    for safe in regions {
+        assert!(has(
+            &corrected,
+            complete.folds(),
+            safe.kind,
+            &source[safe.range()]
+        ));
+    }
+}
+
+#[test]
+fn yaml_recovery_does_not_create_folds_inside_error_or_pair_regions_across_it() {
+    let source = "#region before\nfirst:\n  child:\n    - one\n    - two\n#endregion\n#region across\nbroken:\n  key: 'unterminated\n  next: yes\n#endregion\nafter:\n  - red\n  - blue\n";
+    let analysis = crate::yaml::analyze(source);
+    assert!(!analysis.has_structure());
+    assert!(!analysis.diagnostics.is_empty());
+    let broken = source.find("broken:").unwrap();
+    let after = source.find("after:").unwrap();
+    let regions = analysis.folds().regions();
+    assert!(regions.iter().any(|region| region.kind == FoldKind::Region));
+    assert_eq!(
+        regions
+            .iter()
+            .filter(|region| region.kind == FoldKind::Region)
+            .count(),
+        1
+    );
+    assert!(regions.iter().any(|region| region.range().start == after));
+    assert!(regions.iter().all(|region| {
+        let range = region.range();
+        range.end <= broken || range.start >= after
+    }));
+
+    // При ERROR вместо корня даже синтаксически похожие дети — лишь
+    // эвристика восстановления парсера. Такие группы не сворачиваем.
+    let no_reliable_root =
+        "before:\n  list: [one, two]\nbroken: { item: ] }\nafter:\n  list: [three, four]\n";
+    let analysis = crate::yaml::analyze(no_reliable_root);
+    assert!(!analysis.has_structure());
+    assert!(analysis.folds().regions().is_empty());
+}
+
+#[test]
 fn toml_preserves_header_and_folds_nonempty_inline_values_only() {
     let source = "[table]\na = [1, 2]\nb = { name = \"{x}\", items = [3] }\nc = []\nd = {}\n\n[[more]]\na = 4\n\n[empty]\n";
     let a = crate::toml::analyze(source);
