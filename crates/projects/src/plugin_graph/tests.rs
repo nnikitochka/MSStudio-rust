@@ -521,3 +521,68 @@ fn cache_is_bounded_and_linked_file_is_not_followed() {
         assert_eq!(fs::read(external).unwrap(), b"do not replace");
     }
 }
+
+#[test]
+fn focused_board_follows_outgoing_chain_but_keeps_direct_context() {
+    let board = GraphBoard {
+        signature: GraphSignature([0; 32]),
+        graph: build(vec![
+            jar("A", &[("B", true), ("D", true)]),
+            jar("B", &[("C", false)]),
+            jar("C", &[]),
+            jar("D", &[]),
+            jar("X", &[("A", true), ("Z", true)]),
+            jar("Z", &[]),
+        ]),
+        layout: Err(LayoutError::TooLarge),
+        cache_hit: false,
+    };
+    let id = |name| {
+        board
+            .graph
+            .nodes
+            .iter()
+            .position(|node| node.name == name)
+            .unwrap()
+    };
+    let focus = board.focus(id("A"), || false).unwrap();
+    assert!(!focus.direct_only);
+    assert_eq!(focus.nodes.len(), 5);
+    assert_eq!(focus.relations.len(), 4);
+    assert_eq!(focus.trace.level(id("A")), Some(0.));
+    assert_eq!(focus.trace.level(id("B")), Some(0.5));
+    assert_eq!(focus.trace.level(id("C")), Some(1.));
+    assert_eq!(focus.trace.level(id("D")), Some(1.));
+    assert!(focus.trace.level(id("X")).is_none());
+    assert!(!focus.nodes.contains(&id("Z")));
+    assert!(matches!(
+        board.focus(0, || true),
+        Err(LayoutError::Cancelled)
+    ));
+}
+
+#[test]
+fn oversized_dependency_chain_falls_back_to_direct_without_a_false_leaf() {
+    let jars = (0..770)
+        .map(|i| {
+            let name = format!("P{i:03}");
+            if i == 769 {
+                jar(&name, &[])
+            } else {
+                jar(&name, &[(&format!("P{:03}", i + 1), true)])
+            }
+        })
+        .collect();
+    let board = GraphBoard {
+        signature: GraphSignature([0; 32]),
+        graph: build(jars),
+        layout: Err(LayoutError::TooLarge),
+        cache_hit: false,
+    };
+    let focus = board.focus(0, || false).unwrap();
+    assert!(focus.direct_only);
+    assert_eq!(focus.nodes, [0, 1]);
+    assert_eq!(focus.relations.len(), 1);
+    assert!((0.0..1.0).contains(&focus.trace.level(1).unwrap()));
+    assert_eq!(focus.trace.level(769), Some(1.));
+}

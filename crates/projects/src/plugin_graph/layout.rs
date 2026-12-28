@@ -1,6 +1,8 @@
 //! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
 
+mod channels;
 mod layers;
+mod ordering;
 mod router;
 mod shortest;
 mod validation;
@@ -131,7 +133,8 @@ fn build_layout(
         }
         let size = router::place(component, topology, edges, &mut result);
         component_sizes.push(if shorten {
-            shortest::improve(component, &mut result, size, &mut budget, cancelled)?
+            let size = shortest::improve(component, &mut result, size, &mut budget, cancelled)?;
+            channels::tighten(component, &mut result, size)
         } else {
             size
         });

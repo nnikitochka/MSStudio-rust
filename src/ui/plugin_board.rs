@@ -18,7 +18,7 @@ use eframe::egui::{
     TextWrapMode, Ui, Vec2, vec2,
 };
 use msstudio::projects::ServerRootId;
-use msstudio_projects::plugin_graph::{DependencyGraph, GraphSignature};
+use msstudio_projects::plugin_graph::{DependencyGraph, DependencyTrace, GraphSignature};
 
 #[derive(Default)]
 pub(super) struct View {
@@ -29,6 +29,7 @@ pub(super) struct View {
     matches: Vec<usize>,
     selected: Option<usize>,
     incident: Vec<usize>,
+    trace: Option<DependencyTrace>,
     details_open: bool,
 }
 
@@ -36,6 +37,15 @@ impl View {
     pub fn clear(&mut self) {
         if self.signature.is_some() {
             *self = Self::default();
+        }
+    }
+
+    pub(super) fn suspend(&mut self) {
+        // Камера и выбор контроллера остаются. Массив уровней невидимой
+        // вкладке не нужен; восстановим его при следующем показе.
+        if self.trace.take().is_some() {
+            self.selected = None;
+            self.incident.clear();
         }
     }
 
@@ -62,6 +72,12 @@ impl View {
         }
         if changed || self.selected != model.selected {
             self.selected = model.selected;
+            // Пересчитываем путь по смене снимка или выбора, но не по кадрам.
+            // У отдельного вида большого графа уже есть путь рабочего запроса.
+            self.trace = model
+                .selected
+                .filter(|_| board.layout.is_ok())
+                .and_then(|root| DependencyTrace::new(&board.graph, root));
             self.incident.clear();
             if let Some(selected) = model.selected {
                 self.incident.extend(
@@ -421,6 +437,13 @@ fn status_text(model: &PluginBoardModel, t: Localization) -> String {
             .to_owned();
     }
     if let Some(board) = &model.board {
+        if model
+            .focused
+            .as_ref()
+            .is_some_and(|focus| focus.as_ref().is_ok_and(|f| f.direct_only))
+        {
+            return t.text(Key::PluginBoardDirectOnly).to_owned();
+        }
         if !board.graph.complete || !board.graph.runtime_known {
             return t.text(Key::PluginBoardIncomplete).to_owned();
         }
@@ -624,17 +647,27 @@ impl Studio {
         }
         if let Some(canvas_rect) = body.canvas {
             if let Some(scene) = scene {
+                let View { camera, trace, .. } = &mut *view;
+                let visible_trace = trace.as_ref().or_else(|| {
+                    model
+                        .focused
+                        .as_ref()?
+                        .as_ref()
+                        .ok()
+                        .map(|focus| &focus.trace)
+                });
                 if scene.graph.nodes.is_empty() {
                     info(ui, canvas_rect, t.text(Key::PluginBoardNoPlugins), palette);
                 } else if let Some(picked) = canvas::show(
                     ui,
                     canvas_rect,
                     scene,
-                    &mut view.camera,
+                    camera,
                     palette,
                     t,
                     model.selected,
                     model.selected_edge,
+                    visible_trace.filter(|_| model.selected_edge.is_none()),
                     marks,
                     !model.updating && model.failure.is_none(),
                 ) {
@@ -735,6 +768,66 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_trace_belongs_to_the_visible_tab_and_follows_selection() {
+        use msstudio_projects::plugin_graph::{GraphBoard, GraphNode, NodeStatus, layout};
+        use std::sync::Arc;
+        let graph = DependencyGraph {
+            nodes: ["Alpha", "Beta"]
+                .into_iter()
+                .map(|name| GraphNode {
+                    name: name.into(),
+                    version: None,
+                    status: NodeStatus::Present,
+                    aliases: Vec::new(),
+                    jar: None,
+                    platforms: Vec::new(),
+                    candidates: Vec::new(),
+                    bootstrapper: false,
+                })
+                .collect(),
+            relations: Vec::new(),
+            displayed: Vec::new(),
+            complete: true,
+            runtime_known: true,
+            paper_loader: false,
+            legacy_paper: false,
+        };
+        let board = Arc::new(GraphBoard {
+            signature: GraphSignature([1; 32]),
+            graph,
+            layout: layout::layout(2, &[], || false),
+            cache_hit: false,
+        });
+        let mut model = PluginBoardModel {
+            root_name: String::new(),
+            board: Some(board),
+            issues: None,
+            updating: false,
+            failure: None,
+            selected: Some(0),
+            selected_edge: None,
+            focused: None,
+            focus_pending: false,
+        };
+        let mut view = View::default();
+        view.set_graph(&model);
+        assert_eq!(view.trace.as_ref().unwrap().level(0), Some(0.));
+        view.suspend();
+        assert!(view.trace.is_none());
+        view.set_graph(&model);
+        assert_eq!(view.trace.as_ref().unwrap().level(0), Some(0.));
+        model.selected = Some(1);
+        view.set_graph(&model);
+        assert_eq!(view.trace.as_ref().unwrap().level(1), Some(0.));
+        assert!(view.trace.as_ref().unwrap().level(0).is_none());
+        model.selected = None;
+        view.set_graph(&model);
+        assert!(view.trace.is_none());
+        view.clear();
+        assert!(view.signature.is_none());
+    }
+
     #[test]
     fn board_regions_do_not_overlap_on_compact_or_full_editor() {
         for size in [vec2(400., 135.), vec2(980., 535.), vec2(290., 90.)] {

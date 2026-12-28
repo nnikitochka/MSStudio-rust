@@ -10,8 +10,8 @@ const CARD_GAP: i32 = 24;
 const PORT_PITCH: i32 = 12;
 const OUTGOING_OFFSET: i32 = PORT_PITCH / 2;
 const PORT_MARGIN: i32 = 12;
-const TRACK_PITCH: i32 = 12;
-const TRACK_MARGIN: i32 = 16;
+const TRACK_PITCH: i32 = 8;
+const TRACK_MARGIN: i32 = 12;
 const TRACK_REUSE_CLEARANCE: i32 = PORT_PITCH / 2;
 
 #[derive(Default)]
@@ -62,7 +62,7 @@ pub(super) fn place(
     edges: &[LayoutEdge],
     result: &mut BoardLayout,
 ) -> (i32, i32) {
-    let columns = topology.columns(component, edges);
+    let mut columns = topology.columns(component, edges);
     let mut routes = vec![RouteData::default(); component.edges.len()];
 
     // Длинные связи и циклы идут над карточками. Полосы можно делить только
@@ -90,7 +90,26 @@ pub(super) fn place(
     } else {
         (express_count as i32 + 1) * PORT_PITCH
     };
+    place_rows(&columns, topology, top, &mut result.cards);
+    super::ordering::improve(
+        &mut columns,
+        component,
+        topology,
+        edges,
+        &result.cards,
+        CARD_GAP,
+    );
     let height = place_rows(&columns, topology, top, &mut result.cards);
+    super::ordering::align(
+        &columns,
+        topology,
+        edges,
+        &mut result.cards,
+        top,
+        height,
+        CARD_GAP,
+        PORT_PITCH,
+    );
     place_ports(component, topology, edges, &result.cards, &mut routes);
 
     let mut gutters: Vec<_> = (0..=columns.len()).map(|_| Channel::default()).collect();

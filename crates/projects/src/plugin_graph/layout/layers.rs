@@ -166,15 +166,31 @@ fn assign_ranks(edges: &[LayoutEdge], strong: &[usize], count: usize) -> Vec<usi
             indegree[target] += 1;
         }
     }
+    let degree_in = indegree.clone();
+    let mut sorted = Vec::with_capacity(count);
     let mut ready: VecDeque<_> = (0..count).filter(|&id| indegree[id] == 0).collect();
     let mut rank = vec![0; count];
     while let Some(source) = ready.pop_front() {
+        sorted.push(source);
         for &target in &adjacency[source] {
             rank[target] = rank[target].max(rank[source] + 1);
             indegree[target] -= 1;
             if indegree[target] == 0 {
                 ready.push_back(target);
             }
+        }
+    }
+    // Источники не обязаны быть в самой левой колонке. Сдвиг всей сильной
+    // компоненты вправо на один ранг укорачивает все её исходящие связи
+    // и удлиняет входящие: двигаем только при строгом выигрыше, пока
+    // сохраняется направление всех внешних связей.
+    for &source in sorted.iter().rev() {
+        if adjacency[source].len() > degree_in[source] {
+            rank[source] = adjacency[source]
+                .iter()
+                .map(|&dst| rank[dst] - 1)
+                .min()
+                .unwrap_or(rank[source]);
         }
     }
     strong.iter().map(|&id| rank[id]).collect()

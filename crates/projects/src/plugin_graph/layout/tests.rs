@@ -213,3 +213,145 @@ fn short_routes_use_free_intermediate_channels_and_remove_empty_outer_bands() {
     assert_eq!(new, checked(48, &edges));
     assert_eq!(new.routes.len(), edges.len());
 }
+
+#[test]
+fn distant_sources_move_toward_their_dependencies_without_splitting_cycles() {
+    // Добавочный источник работает только с конечными сервисами длинной цепочки.
+    let edges = [
+        edge(0, 1),
+        edge(1, 2),
+        edge(2, 3),
+        edge(3, 4),
+        edge(4, 5),
+        edge(3, 6),
+        edge(7, 4),
+        edge(7, 5),
+        edge(7, 6),
+        edge(7, 8),
+        edge(8, 7),
+    ];
+    let board = checked(9, &edges);
+    assert_eq!(board.cards[7].x, board.cards[8].x);
+    assert_eq!(board.cards[7].x, board.cards[3].x);
+}
+
+#[test]
+fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards() {
+    // Обезличенная топология: хабы, дальние зависимости и отдельные компоненты.
+    // До уплотнения: суммарная длина 73946, 537 пересечений, P90 1414.
+    let edges = [
+        (1, 2),
+        (1, 3),
+        (1, 40),
+        (3, 2),
+        (3, 21),
+        (4, 27),
+        (5, 27),
+        (6, 45),
+        (6, 46),
+        (6, 47),
+        (6, 48),
+        (7, 2),
+        (7, 3),
+        (7, 38),
+        (8, 17),
+        (8, 38),
+        (9, 8),
+        (10, 11),
+        (10, 49),
+        (10, 50),
+        (11, 21),
+        (11, 49),
+        (11, 51),
+        (11, 52),
+        (12, 27),
+        (12, 41),
+        (12, 42),
+        (13, 21),
+        (13, 27),
+        (13, 35),
+        (13, 38),
+        (13, 44),
+        (14, 21),
+        (14, 38),
+        (14, 53),
+        (14, 54),
+        (14, 55),
+        (15, 14),
+        (15, 16),
+        (15, 27),
+        (17, 39),
+        (17, 56),
+        (18, 21),
+        (18, 38),
+        (19, 21),
+        (19, 42),
+        (19, 55),
+        (19, 57),
+        (20, 27),
+        (20, 44),
+        (22, 21),
+        (22, 38),
+        (24, 10),
+        (24, 17),
+        (24, 27),
+        (24, 41),
+        (24, 42),
+        (25, 21),
+        (25, 39),
+        (25, 49),
+        (25, 50),
+        (25, 58),
+        (25, 59),
+        (25, 60),
+        (25, 61),
+        (26, 17),
+        (26, 21),
+        (26, 38),
+        (26, 50),
+        (26, 62),
+        (26, 63),
+        (27, 21),
+        (28, 27),
+        (29, 13),
+        (29, 27),
+        (30, 17),
+        (30, 27),
+        (30, 38),
+        (31, 27),
+        (32, 27),
+        (32, 42),
+        (35, 44),
+        (36, 27),
+        (40, 2),
+        (41, 38),
+        (42, 41),
+        (43, 21),
+        (43, 25),
+        (43, 38),
+        (44, 39),
+        (44, 53),
+        (44, 59),
+        (44, 60),
+        (44, 61),
+        (44, 63),
+    ]
+    .map(|(s, t)| edge(s, t));
+    let board = checked(64, &edges);
+    assert!(board.cards.iter().all(|c| c.width == 208 && c.height >= 60));
+    assert!(total_length(&board) < 54_000);
+    assert!(crossing_count(&board) < 435);
+    let mut lengths: Vec<u32> = board
+        .routes
+        .iter()
+        .map(|route| {
+            route
+                .points
+                .windows(2)
+                .map(|p| p[0].x.abs_diff(p[1].x) + p[0].y.abs_diff(p[1].y))
+                .sum()
+        })
+        .collect();
+    lengths.sort_unstable();
+    assert!(lengths[85] < 1100);
+}

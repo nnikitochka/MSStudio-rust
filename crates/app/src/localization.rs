@@ -743,6 +743,7 @@ keys! {
     PluginBoardUnavailable => "plugin_board.unavailable",
     PluginBoardConfirmedProblems => "plugin_board.confirmed_problems",
     PluginBoardTooLarge => "plugin_board.too_large",
+    PluginBoardDirectOnly => "plugin_board.direct_only",
     PluginBoardFocusPrompt => "plugin_board.focus_prompt",
     PluginBoardFocusFailed => "plugin_board.focus_failed",
     PluginBoardNoPlugins => "plugin_board.no_plugins",
