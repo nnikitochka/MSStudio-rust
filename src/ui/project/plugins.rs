@@ -319,6 +319,14 @@ impl Studio {
                 let row_rect = bounds(index);
                 match entry {
                     PluginRow::Separator => {
+                        // egui ищет ближайшую кликабельную строку при отсутствии
+                        // прямого попадания. Разделитель владеет только своим
+                        // прямоугольником, не выбирает узел и не получает фокус.
+                        ui.interact(
+                            row_rect.intersect(ui.clip_rect()),
+                            scope.with(("separator", index)),
+                            Sense::CLICK,
+                        );
                         // Короткий внутренний разделитель групп, не граница заголовка.
                         let left = body.left() + metrics::TREE_HORIZONTAL_INSET;
                         let right = body.right() - metrics::TREE_HORIZONTAL_INSET;

@@ -420,3 +420,166 @@ fn long_label_highlight_reaches_renderer_and_preserves_leaf_alignment() {
     assert_eq!(file.selection.right(), file.label.x + 170. + 3. + 4.);
     assert_eq!(file.selection.left(), 12.);
 }
+
+#[test]
+fn plugin_dividers_do_not_select_adjacent_rows_or_accept_file_drops() {
+    use crate::{
+        localization::Localization,
+        presentation::{Control, PanelId, PluginRow, PluginsModel},
+        workspace::{FileId, TreeSelectionMode},
+    };
+    use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+    let context = Context::default();
+    let studio = Studio::demo(&context, Localization::russian(), false, false, false);
+    let root = serde_json::from_value(serde_json::json!(1)).unwrap();
+    let epoch = 52;
+    let first = TreeId::File(FileId::Live(0));
+    let second = TreeId::File(FileId::Live(1));
+    let entry = |id, label: &str| PluginRow::Tree {
+        row: ProjectRow {
+            id,
+            label: label.into(),
+            depth: 0,
+            item: TreeItem::File(FileKind::Text),
+            selected: false,
+            lead: false,
+            parent: None,
+            select_action: Action::SelectTreeNode(id),
+            activate_action: Action::ActivateTreeNode(id),
+            disclosure_action: None,
+        },
+        version: None,
+    };
+    let panel = PluginsModel {
+        root: Some(root),
+        epoch,
+        root_revision: 0,
+        folder: None,
+        ready: true,
+        scroll: Some([0, 0]),
+        restore_scroll: None,
+        active: true,
+        rows: vec![
+            entry(first, "Alpha"),
+            PluginRow::Separator,
+            entry(second, "Unknown"),
+            PluginRow::Separator,
+            PluginRow::Name {
+                name: "NoFolder".into(),
+                version: Some("1.2.3".into()),
+            },
+        ],
+        hide: Control {
+            label: Key::PluginsHide,
+            icon: Icon::HideToolWindow,
+            action: Action::HidePanel(PanelId::Plugins),
+            enabled: true,
+            selected: false,
+            active: false,
+        },
+        notice: None,
+    };
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(300., 400.));
+    let mut time = 0.;
+    let mut frame = |events| {
+        let mut actions = Vec::new();
+        time += 0.2;
+        let out = context.run_headless_ui(
+            RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| studio.plugins_panel(ui, rect, &panel, &mut actions),
+        );
+        // Координаты фактических нарисованных разделителей, не копия layout.
+        let dividers: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::LineSegment { points, stroke }
+                    if stroke.color == color(studio.palette.outline)
+                        && (points[1].x - points[0].x).abs() > 200.
+                        && points[1].y == points[0].y =>
+                {
+                    Some(points[0].lerp(points[1], 0.5))
+                }
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        actions.retain(|action| !matches!(action, Action::SetPluginsScroll(..)));
+        (actions, dividers)
+    };
+    frame(vec![]);
+    let (_, dividers) = frame(vec![]);
+    assert_eq!(dividers.len(), 2);
+    let neighbor_distance =
+        (metrics::TREE_ROW_HEIGHT + metrics::PLUGINS_GROUP_SEPARATOR_HEIGHT) / 2.;
+    let first_row = dividers[0] - vec2(0., neighbor_distance);
+    let second_row = dividers[0] + vec2(0., neighbor_distance);
+
+    // Разделители не становятся ни drop-целями, ни строками выбора.
+    #[cfg(target_os = "linux")]
+    {
+        let areas = crate::ui::file_drop::DropView::surface_areas(&context);
+        let zoom = context.zoom_factor();
+        let contained = |point: Pos2| {
+            let physical = pos2(point.x * zoom, point.y * zoom);
+            areas.iter().any(|area| area.contains(physical))
+        };
+        assert!(contained(first_row));
+        assert!(contained(second_row));
+        assert!(dividers.iter().all(|&point| !contained(point)));
+    }
+
+    let mut click = |point, button| {
+        let mut actions = frame(vec![Event::PointerMoved(point)]).0;
+        for pressed in [true, false] {
+            actions.extend(
+                frame(vec![Event::PointerButton {
+                    pos: point,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }])
+                .0,
+            );
+        }
+        actions
+    };
+    // Позитивные контроли: соседние настоящие строки всё ещё реагируют.
+    assert_eq!(
+        click(first_row, PointerButton::Primary),
+        [Action::SelectTreeMember(
+            TreePanel::Plugins,
+            root,
+            epoch,
+            first,
+            TreeSelectionMode::Replace,
+        )]
+    );
+    for center in dividers {
+        let inside = metrics::PLUGINS_GROUP_SEPARATOR_HEIGHT / 2. - 1.;
+        for dy in [-inside, 0., inside] {
+            for button in [PointerButton::Primary, PointerButton::Secondary] {
+                let point = center + vec2(0., dy);
+                assert!(click(point, button).is_empty(), "{point:?} {button:?}");
+                assert!(!drag::captured(&context));
+                assert!(!eframe::egui::Popup::is_any_open(&context));
+            }
+        }
+    }
+    assert_eq!(
+        click(second_row, PointerButton::Primary),
+        [Action::SelectTreeMember(
+            TreePanel::Plugins,
+            root,
+            epoch,
+            second,
+            TreeSelectionMode::Replace,
+        )]
+    );
+}
