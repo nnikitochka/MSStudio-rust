@@ -317,7 +317,7 @@ fn fresh_plugin_snapshot_gates_continue_and_optional_missing_is_not_a_warning() 
         "изолированный тест требует обычных аргументов JVM"
     );
     let cancel = AtomicBool::new(false);
-    let check = |approval, inspect_plugins| {
+    let check = |approval: &LaunchWarning, inspect_plugins: bool| {
         repo.probe_server_launch(&target, approval, inspect_plugins, &cancel)
             .unwrap()
     };
