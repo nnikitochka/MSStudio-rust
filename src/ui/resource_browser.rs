@@ -171,7 +171,7 @@ impl Studio {
                     TextEdit::singleline(&mut query)
                         .id_salt("resources-search")
                         .hint_text(t.text(Key::ResourcesSearch))
-                        .char_limit(256),
+                        .char_limit(192),
                 );
                 if search.changed() {
                     *query_edit = Some(query);
@@ -193,10 +193,7 @@ impl Studio {
                 } else if let Some(notice) = model.notice {
                     controls.colored_label(
                         color(
-                            if matches!(
-                                notice,
-                                Key::ResourcesLoadFailed | Key::ResourcesPlaybackFailed
-                            ) {
+                            if !matches!(notice, Key::ResourcesNoAssets | Key::ResourcesNoVersion) {
                                 self.palette.danger
                             } else {
                                 self.palette.muted
@@ -432,7 +429,7 @@ impl Studio {
                             Icon::Favorite,
                             ResourceAction::ToggleFavorite(row.handle),
                             row.favorite,
-                            row.favorite || row.available,
+                            true,
                         ),
                     ),
                 ] {
@@ -486,6 +483,8 @@ impl Studio {
             control(
                 if active {
                     Key::ResourcesStop
+                } else if model.loading {
+                    Key::ResourcesLoading
                 } else if variant.available {
                     Key::ResourcesPlay
                 } else {
@@ -498,7 +497,7 @@ impl Studio {
                     ResourceAction::Play(handle, variant.index)
                 },
                 active,
-                active || variant.available,
+                active || (variant.available && !model.loading),
             ),
             self.localization,
             self.palette,
