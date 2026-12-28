@@ -57,6 +57,7 @@ mod naming;
 mod nbt;
 mod operations;
 mod plugin_board;
+mod storage;
 mod undo;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -71,6 +72,7 @@ pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
     java_catalog: java_catalog::CatalogIo,
+    storage: storage::StorageIo,
     server_preflight_pending: Option<ServerPreflightJob>,
     completion_pending: Option<(
         crate::presentation::CompletionTarget,
@@ -155,6 +157,7 @@ impl ProjectIo {
             repository,
             pending: None,
             java_catalog: java_catalog::CatalogIo::default(),
+            storage: storage::StorageIo::default(),
             server_preflight_pending: None,
             completion_pending: None,
             large_pending: None,
@@ -317,6 +320,26 @@ impl ProjectIo {
         {
             (context.wake)();
         }
+    }
+
+    pub fn java_catalog_pending(&self) -> bool {
+        self.java_catalog.busy()
+    }
+
+    pub fn storage_pending(&self) -> bool {
+        self.storage.pending()
+    }
+
+    pub fn submit_storage(
+        &mut self,
+        context: &IoHost,
+        request: crate::presentation::StorageRequest,
+    ) {
+        self.storage.submit(context, request);
+    }
+
+    pub fn take_storage_completed(&mut self) -> Option<(u64, crate::presentation::StorageOutcome)> {
+        self.storage.take_completed()
     }
 
     pub fn take_java_catalog_completed(&mut self, context: &IoHost) -> Option<JavaCatalogEvent> {

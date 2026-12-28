@@ -151,6 +151,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
+        | Action::CancelStorageOperation(_)
         | Action::Notification(_)
         | Action::SearchLogs
         | Action::MeasureLogDurations(..)

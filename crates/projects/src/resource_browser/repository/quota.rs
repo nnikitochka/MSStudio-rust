@@ -19,7 +19,7 @@ use super::{
 use crate::minecraft_resources::policy::MAX_SOUND_INDEX_ENTRIES;
 
 const PLAN_FILE: &str = "preload-plan-v1.json";
-pub(super) const PLAN_LOCK: &str = "preload.lock";
+pub(crate) const PLAN_LOCK: &str = "preload.lock";
 const PLAN_LIMIT: usize = 2_000_000;
 
 #[derive(Serialize, Deserialize)]
@@ -74,20 +74,26 @@ struct Entry {
 
 type Inventory = BTreeMap<String, Entry>;
 
-fn staging_name(name: &str) -> bool {
+pub(crate) fn staging_name(name: &str) -> bool {
     name.strip_prefix(STAGE_PREFIX).is_some_and(|suffix| {
         suffix.len() == STAGE_RANDOM_LEN && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
 }
 
+/// Объекты и неактивный резерв: очистка не удаляет каталог звуковых ID.
+pub(crate) fn audio_cache_name(name: &str) -> bool {
+    name == PLAN_FILE || name.strip_suffix(".ogg").is_some_and(valid_hash)
+}
+
+/// Отдельно удаляемые метаданные подтверждённых версий.
+pub(crate) fn metadata_cache_name(name: &str) -> bool {
+    name.strip_prefix(CACHE_FORMAT)
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(valid_version)
+}
+
 fn owned_name(name: &str) -> bool {
-    name == PLAN_FILE
-        || staging_name(name)
-        || name.strip_suffix(".ogg").is_some_and(valid_hash)
-        || name
-            .strip_prefix(CACHE_FORMAT)
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(valid_version)
+    audio_cache_name(name) || metadata_cache_name(name) || staging_name(name)
 }
 
 fn inventory(directory: &Path, cancel: &AtomicBool) -> Result<Inventory, SoundError> {

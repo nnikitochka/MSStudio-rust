@@ -18,8 +18,8 @@ use std::{
 
 const JDK_FEED: &str = "https://download.jetbrains.com/jdk/feed/v1/jdks.json";
 const JRE_FEATURES: &str = "https://api.adoptium.net/v3/info/available_releases";
-const FEED_LIMIT: u64 = 2 * 1024 * 1024;
-const INFO_LIMIT: u64 = 16 * 1024;
+pub(crate) const FEED_LIMIT: u64 = 2 * 1024 * 1024;
+pub(crate) const INFO_LIMIT: u64 = 16 * 1024;
 const MAX_ITEMS: usize = 2048;
 
 #[derive(Clone, Copy)]
@@ -50,6 +50,11 @@ impl Platform {
             jre_arch,
         })
     }
+}
+
+pub(crate) fn cache_storage_platform() -> Option<String> {
+    let platform = Platform::current().ok()?;
+    Some(format!("{}-{}", platform.jdk_os, platform.jdk_arch))
 }
 
 #[derive(Deserialize)]
@@ -438,7 +443,7 @@ pub(super) fn groups(
         .collect()
 }
 
-fn install_base() -> Option<PathBuf> {
+pub(crate) fn install_base() -> Option<PathBuf> {
     let home = crate::user_paths::absolute_home_override()?;
     Some(home.join(if cfg!(target_os = "macos") {
         "Library/Java/JavaVirtualMachines"

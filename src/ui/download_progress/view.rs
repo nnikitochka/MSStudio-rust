@@ -7,6 +7,7 @@ use crate::{
     localization::Key,
     presentation::{
         ResourceAction, ResourcePreloadModel, ResourcePreloadPhase, ResourceProgressModel,
+        StoragePhase, StorageProgressModel,
     },
 };
 use msstudio::minecraft_fonts::FontError;
@@ -31,12 +32,14 @@ pub(super) enum TaskDetail {
     Catalog(u64),
     Cache,
     Preload(u64, ResourcePreloadModel, bool),
+    Storage(StorageProgressModel),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Cancel {
     Font,
     Resource(ResourceAction),
+    Storage(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -55,13 +58,14 @@ impl Task<'_> {
             TaskDetail::Catalog(operation) => ("resource-catalog", operation),
             TaskDetail::Cache => ("resource-cache", 0),
             TaskDetail::Preload(operation, _, _) => ("resource-preload", operation),
+            TaskDetail::Storage(model) => ("storage", model.operation),
         }
     }
 
     pub fn active(self) -> bool {
         match self.detail {
             TaskDetail::Font(snapshot) => snapshot.outcome.active(),
-            TaskDetail::Catalog(_) | TaskDetail::Cache => true,
+            TaskDetail::Catalog(_) | TaskDetail::Cache | TaskDetail::Storage(_) => true,
             TaskDetail::Preload(_, model, _) => matches!(
                 model.phase,
                 ResourcePreloadPhase::Preparing
@@ -75,6 +79,9 @@ impl Task<'_> {
         match self.detail {
             TaskDetail::Font(snapshot) if snapshot.outcome == Outcome::Running => {
                 Some(Cancel::Font)
+            }
+            TaskDetail::Storage(model) if !model.cancelling => {
+                Some(Cancel::Storage(model.operation))
             }
             TaskDetail::Catalog(operation) => Some(Cancel::Resource(
                 ResourceAction::CancelCatalogOperation(operation),
@@ -153,6 +160,25 @@ fn preload_bar(model: ResourcePreloadModel) -> Bar {
             fraction: Some(fraction.unwrap_or(0.)),
             tone: Tone::Paused,
         },
+    }
+}
+
+pub(super) fn storage_task(model: StorageProgressModel) -> Task<'static> {
+    Task {
+        version: "",
+        title: Key::SettingsStorage,
+        caption: if model.cancelling {
+            Key::SettingsStorageCancelling
+        } else if model.phase == StoragePhase::Clearing {
+            Key::SettingsStorageClearing
+        } else {
+            Key::SettingsStorageScanning
+        },
+        bar: Bar {
+            fraction: None,
+            tone: Tone::Running,
+        },
+        detail: TaskDetail::Storage(model),
     }
 }
 

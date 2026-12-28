@@ -22,6 +22,10 @@ use std::fs;
 
 mod duration;
 mod duration_cache;
+pub(crate) use duration_cache::{
+    CACHE_FILE as DURATION_CACHE_FILE, LOCK_FILE as DURATION_CACHE_LOCK,
+    MAX_BYTES as DURATION_CACHE_LIMIT,
+};
 mod listing;
 mod search;
 pub use super::directory_watch::WatchScope as LogScope;

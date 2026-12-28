@@ -473,6 +473,24 @@ impl JavaDownloadDialog {
 
 impl Presentation {
     pub(super) fn dispatch_java_download(&mut self, action: JavaDownloadAction) -> Effect {
+        if self.storage_clearing(msstudio_projects::cache_storage::CacheKind::JavaCatalog)
+            && matches!(
+                action,
+                JavaDownloadAction::Open
+                    | JavaDownloadAction::Kind(_)
+                    | JavaDownloadAction::Feature(_)
+                    | JavaDownloadAction::Retry
+            )
+        {
+            if let Some(settings) = &mut self.projects.run_settings {
+                if let Some(download) = &mut settings.download {
+                    download.notice = Some(Key::SettingsStorageBusy);
+                } else {
+                    settings.notice = Some(Key::SettingsStorageBusy);
+                }
+            }
+            return Effect::Changed;
+        }
         let Some(settings) = self.projects.run_settings.as_mut() else {
             return Effect::None;
         };

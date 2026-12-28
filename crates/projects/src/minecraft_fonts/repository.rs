@@ -20,11 +20,11 @@ use super::{
     resources::{self, BUNDLE_LIMIT, MAX_FONT_ENTRIES, Resources, VERSION_MARKER},
 };
 
-const CACHE_LOCK: &str = "minecraft-fonts.lock";
+pub(crate) const CACHE_LOCK: &str = "minecraft-fonts.lock";
 const CACHE_FORMAT: &str = "v1-";
 const CACHE_FILE_LIMIT: u64 = BUNDLE_LIMIT + 64 * 1024;
-const CACHE_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
-const CACHE_ENTRY_LIMIT: usize = 256;
+pub(crate) const CACHE_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
+pub(crate) const CACHE_ENTRY_LIMIT: usize = 256;
 
 /// Общий для всех проектов и сборок локальный каталог версии Minecraft.
 /// Чтение и загрузка выполняются вызывающей стороной вне потока интерфейса.
@@ -173,6 +173,13 @@ fn usable_cache(
         ) => Ok(None),
         other => other,
     }
+}
+
+/// Только собственная версионная запись кэша, не временные или чужие имена.
+pub(crate) fn owned_cache_name(name: &str) -> bool {
+    name.strip_prefix(CACHE_FORMAT)
+        .and_then(|name| name.strip_suffix(".zip"))
+        .is_some_and(valid_version)
 }
 
 fn cache_filename(version: &str) -> Result<String, FontError> {

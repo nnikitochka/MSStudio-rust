@@ -16,7 +16,7 @@ use model::{Outcome, Snapshot};
 use msstudio::minecraft_fonts::{DownloadStage, FontError};
 use std::{borrow::Cow, time::Duration};
 pub(super) use view::Status;
-use view::{Bar, Cancel, Task, TaskDetail, Tone, font_bar};
+use view::{Bar, Cancel, Task, TaskDetail, Tone, font_bar, storage_task};
 
 // ManyIslandsDark: ProgressBar.progressColor, trackColor, indeterminateStartColor.
 const TRACK: u32 = 0x40434A;
@@ -120,7 +120,7 @@ fn font_task(version: &str, snapshot: Snapshot) -> Task<'_> {
 }
 
 impl Studio {
-    fn download_progress_tasks(&self) -> [Option<Task<'_>>; 4] {
+    fn download_progress_tasks(&self) -> [Option<Task<'_>>; 5] {
         let font = self
             .color_preview
             .progress
@@ -129,7 +129,8 @@ impl Studio {
         let [catalog, cache, preload] = self
             .download_status
             .resources(self.presentation.resource_progress_model());
-        [font, catalog, cache, preload]
+        let storage = self.presentation.storage_progress_model().map(storage_task);
+        [font, catalog, cache, preload, storage]
     }
 
     pub(super) fn hide_download_progress(&self) {
@@ -147,6 +148,9 @@ impl Studio {
         match task.cancel() {
             Some(Cancel::Font) => self.color_preview.progress.cancel(),
             Some(Cancel::Resource(action)) => actions.push(Action::Resource(action)),
+            Some(Cancel::Storage(operation)) => {
+                actions.push(Action::CancelStorageOperation(operation))
+            }
             None => {}
         }
     }
@@ -202,12 +206,20 @@ impl Studio {
                 .iter()
                 .flatten()
                 .map(|task| {
-                    format!(
-                        "{} · {}\n{}",
-                        self.localization.text(task.title),
-                        task.version,
-                        self.localization.text(task.caption)
-                    )
+                    if task.version.is_empty() {
+                        format!(
+                            "{}\n{}",
+                            self.localization.text(task.title),
+                            self.localization.text(task.caption)
+                        )
+                    } else {
+                        format!(
+                            "{} · {}\n{}",
+                            self.localization.text(task.title),
+                            task.version,
+                            self.localization.text(task.caption)
+                        )
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
@@ -387,7 +399,7 @@ impl Studio {
                                 TaskDetail::Font(snapshot) => {
                                     self.font_progress_body(ui, task.version, snapshot)
                                 }
-                                _ => self.resource_progress_body(ui, task),
+                                _ => self.operation_progress_body(ui, task),
                             }
                             close |= self.progress_footer(
                                 ui,
@@ -410,13 +422,15 @@ impl Studio {
         self.apply_actions(ui.ctx(), actions);
     }
 
-    fn resource_progress_body(&self, ui: &mut Ui, task: Task<'_>) {
+    fn operation_progress_body(&self, ui: &mut Ui, task: Task<'_>) {
         let t = self.localization;
-        ui.weak(format!(
-            "{} {}",
-            t.text(Key::ResourcesVersion),
-            task.version
-        ));
+        if !task.version.is_empty() {
+            ui.weak(format!(
+                "{} {}",
+                t.text(Key::ResourcesVersion),
+                task.version
+            ));
+        }
         ui.add_space(6.);
         let stripe = ui
             .allocate_exact_size(vec2(ui.available_width(), STRIPE), Sense::hover())

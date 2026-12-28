@@ -41,6 +41,12 @@ pub use crate::extensions::InstalledExtension;
 pub use msstudio_extensions::DisabledExtensions;
 pub use msstudio_projects::keymap::KeymapIssue;
 pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
+mod settings_storage;
+pub use msstudio_projects::cache_storage::CacheKind;
+pub use settings_storage::{
+    StorageConfirmation, StorageKinds, StorageOutcome, StoragePhase, StorageProgressModel,
+    StorageRequest, StorageResult, StorageRow, StorageSettingsModel, StorageWork,
+};
 
 use crate::domain::{
     config_search::SearchWorker,
@@ -272,6 +278,7 @@ pub enum Action {
     HideActivePanel,
     Notification(NotificationAction),
     Resource(ResourceAction),
+    CancelStorageOperation(u64),
     ToggleAllPanels,
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
@@ -1188,6 +1195,9 @@ third: value
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if let Action::CancelStorageOperation(operation) = action {
+            return self.cancel_storage_operation(operation);
+        }
         if let Some(pending) = &self.projects.large_confirmation
             && !matches!(action, Action::Window(_))
         {
@@ -1292,6 +1302,9 @@ third: value
                 }
             }
             Action::Resource(action) => return self.dispatch_resource(action),
+            Action::CancelStorageOperation(operation) => {
+                return self.cancel_storage_operation(operation);
+            }
             Action::Notification(action) => return self.notification_action(action),
             Action::FocusPanel(panel) => self.focus_panel(panel),
             Action::HidePanel(panel) => self.hide_panel(panel),

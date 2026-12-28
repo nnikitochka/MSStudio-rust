@@ -1,7 +1,10 @@
 //! Настройки приложения: черновик, поиск и подтверждение отделены от UI.
 use std::path::PathBuf;
 
-use super::{Effect, NotificationSource, Presentation};
+use super::{
+    Effect, NotificationSource, Presentation,
+    settings_storage::{StorageSettingsModel, StorageState},
+};
 use crate::domain::appearance::{
     AppearanceScale, AppearanceSettings, ColorPreviewFont, ColorPreviewSettings, InterfaceFont,
     MonoFont,
@@ -9,6 +12,7 @@ use crate::domain::appearance::{
 use crate::extensions::InstalledExtension;
 use crate::localization::{Key, Localization};
 use msstudio_extensions::DisabledExtensions;
+use msstudio_projects::cache_storage::CacheKind;
 use msstudio_projects::{
     keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform},
     session::{SettingsSidebarWidth, SettingsWindowPosition, SettingsWindowSize},
@@ -21,6 +25,7 @@ pub enum SettingsPage {
     ColorPreview,
     Extensions,
     Keymap,
+    Storage,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +55,7 @@ pub(super) struct SettingsState {
     pub(super) window_size: SettingsWindowSize,
     pub(super) window_position: SettingsWindowPosition,
     pub(super) sidebar_width: Option<SettingsSidebarWidth>,
+    pub(super) storage: StorageState,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -85,6 +91,8 @@ pub struct SettingsModel<'a> {
     pub keymap_draft: &'a Keymap,
     pub keymap_issue: Option<KeymapIssue>,
     pub matches_keymap: bool,
+    pub matches_storage: bool,
+    pub storage: StorageSettingsModel<'a>,
     pub extensions_restart_required: bool,
     pub minecraft_version: Option<&'a str>,
     pub minecraft_font_status: ColorPreviewResourceStatus,
@@ -132,6 +140,12 @@ pub enum SettingsAction {
     ColorPreviewFont(ColorPreviewFont),
     ChooseColorPreviewFont,
     DownloadMinecraftFonts,
+    StorageRefresh,
+    StorageClear(CacheKind),
+    StorageClearAll,
+    StorageConfirmClear,
+    StorageCancelClear,
+    StorageCancelOperation,
     Apply,
     Ok,
     Cancel,
@@ -165,6 +179,23 @@ const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorFontCustom,
     Key::SettingsColorFontDownload,
     Key::SettingsColorFontChoose,
+];
+
+const STORAGE_KEYS: &[Key] = &[
+    Key::SettingsStorage,
+    Key::SettingsStorageSounds,
+    Key::SettingsStorageMetadata,
+    Key::SettingsStorageFonts,
+    Key::SettingsStorageJavaCatalog,
+    Key::SettingsStorageLogDurations,
+    Key::SettingsStorageSession,
+    Key::SettingsStorageProjects,
+    Key::SettingsStorageExtensions,
+    Key::SettingsStorageRecovery,
+    Key::SettingsStorageDiagnostics,
+    Key::SettingsStorageManagedJava,
+    Key::SettingsStorageClear,
+    Key::SettingsStorageCacheTotal,
 ];
 
 const EXTENSION_KEYS: &[Key] = &[
@@ -298,11 +329,13 @@ impl Presentation {
             });
         let matches_keymap = matches(&query, self.localization, &[Key::SettingsKeymap])
             || (!query.is_empty() && "keymap".contains(&query));
+        let matches_storage = matches(&query, self.localization, STORAGE_KEYS);
         let pages = [
             (SettingsPage::Appearance, matches_appearance),
             (SettingsPage::ColorPreview, matches_color_preview),
             (SettingsPage::Extensions, matches_extensions),
             (SettingsPage::Keymap, matches_keymap),
+            (SettingsPage::Storage, matches_storage),
         ];
         let page = pages
             .iter()
@@ -329,6 +362,8 @@ impl Presentation {
             keymap_draft: &dialog.keymap_draft,
             keymap_issue: dialog.keymap_issue,
             matches_keymap,
+            matches_storage,
+            storage: self.settings.storage.model(),
             extensions_restart_required: self
                 .settings
                 .extensions
@@ -363,6 +398,12 @@ impl Presentation {
     }
 
     pub fn dispatch_settings(&mut self, action: SettingsAction) -> Effect {
+        if self.settings.dialog.is_none() {
+            return Effect::None;
+        }
+        if let Some(effect) = self.dispatch_storage(&action) {
+            return effect;
+        }
         let download_version = if matches!(action, SettingsAction::DownloadMinecraftFonts) {
             self.settings_minecraft_version().map(ToOwned::to_owned)
         } else {
@@ -372,6 +413,12 @@ impl Presentation {
             return Effect::None;
         };
         match action {
+            SettingsAction::StorageRefresh
+            | SettingsAction::StorageClear(_)
+            | SettingsAction::StorageClearAll
+            | SettingsAction::StorageConfirmClear
+            | SettingsAction::StorageCancelClear
+            | SettingsAction::StorageCancelOperation => unreachable!("handled by storage"),
             SettingsAction::WindowGeometry { size, position } => {
                 if self.settings.window_size == size && self.settings.window_position == position {
                     return Effect::None;

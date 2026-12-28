@@ -123,6 +123,13 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
+    pub(super) fn storage_busy(&self) -> bool {
+        self.catalogue.is_some()
+            || self.playback.is_some()
+            || self.preload.is_some()
+            || self.cache.is_some()
+    }
+
     pub(super) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
         state.sync_resources_scope();
         if let Some(job) = &self.catalogue {
@@ -236,6 +243,13 @@ impl Runtime {
                 state.complete_resource_cache(&job.request, result);
                 ctx.request_repaint();
             }
+        }
+        let storage_blocked = state
+            .storage_clearing(msstudio_projects::cache_storage::CacheKind::MinecraftSounds)
+            || state
+                .storage_clearing(msstudio_projects::cache_storage::CacheKind::MinecraftMetadata);
+        if storage_blocked {
+            return;
         }
         if self.preload.is_none() {
             state.ensure_resource_cache_inspection();

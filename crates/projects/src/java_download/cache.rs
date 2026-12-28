@@ -15,9 +15,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"MSJCAT01";
-const HEADER_BYTES: usize = MAGIC.len() + 8 + 4 + 32;
-const LOCK: &str = "catalog.lock";
-const MAX_JRE_ENTRIES: usize = 8;
+pub(crate) const HEADER_BYTES: usize = MAGIC.len() + 8 + 4 + 32;
+pub(crate) const LOCK: &str = "catalog.lock";
+pub(crate) const MAX_JRE_ENTRIES: usize = 8;
 pub(super) const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const NEGATIVE: Duration = Duration::from_secs(60 * 60);
 pub(super) const MAX_STALE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -40,6 +40,18 @@ impl Key {
             Self::Jre(_) => None,
         }
     }
+}
+
+/// Строгие имена только известных записей каталога этой версии формата.
+pub(crate) fn owned_cache_name(name: &str) -> bool {
+    if matches!(name, "jetbrains-feed.cache" | "adoptium-features.cache") {
+        return true;
+    }
+    name.strip_prefix("adoptium-jre-")
+        .and_then(|name| name.strip_suffix(".cache"))
+        .and_then(|feature| feature.parse::<u32>().ok())
+        .and_then(|feature| Key::Jre(feature).filename())
+        .is_some_and(|expected| expected == name)
 }
 
 pub(super) struct Cached {

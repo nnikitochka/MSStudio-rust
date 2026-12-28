@@ -3,7 +3,7 @@ use std::{fs::File, io, time::UNIX_EPOCH};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FileStamp {
+pub(crate) struct FileStamp {
     size: u64,
     modified_seconds: u64,
     modified_nanos: u32,
@@ -60,7 +60,7 @@ impl FileStamp {
     /// Metadata-only identity for a native Linux directory listing. Matches
     /// the opened file stamp without opening unrelated entries.
     #[cfg(target_os = "linux")]
-    pub(super) fn for_stat(stat: &rustix::fs::Stat) -> Option<Self> {
+    pub(crate) fn for_stat(stat: &rustix::fs::Stat) -> Option<Self> {
         Some(Self {
             size: u64::try_from(stat.st_size).ok()?,
             modified_seconds: u64::try_from(stat.st_mtime).ok()?,
