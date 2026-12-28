@@ -9,7 +9,7 @@ use crate::syntax::{MAX_SOURCE_BYTES, PHASE_BUDGET};
 
 use super::cst::{
     Input, MAX_KEY_BYTES, MAX_VISITED_NODES, only_structure, parse, plain_fragment,
-    simple_pair_key, visit,
+    scalar_pair_key, simple_pair_key, visit,
 };
 const MAX_MAPPING_DEPTH: usize = 16;
 const MAX_ANCESTRY_NODES: usize = 128;
@@ -156,7 +156,7 @@ pub fn material_value_context(source: &str, caret: usize) -> Option<YamlMaterial
                     && name.eq_ignore_ascii_case(MATERIAL_KEY)
                     && key.byte_range().contains(&start)
                     && let Some(range) = material_range(node, key, source, caret, line.physical_end)
-                    && material_ancestry(node, &input, deadline)
+                    && material_ancestry(node, &input, source, deadline)
                 {
                     return Some(YamlMaterialValueContext {
                         prefix: source.get(range.start..caret)?.to_owned(),
@@ -231,8 +231,87 @@ fn material_range(
     .then_some(range)
 }
 
-fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant) -> bool {
+/// Разворачивает только синтаксические обёртки, а не значения alias.
+fn merge_node<'tree>(
+    mut node: Node<'tree>,
+    remaining: &mut usize,
+    deadline: Instant,
+) -> Option<Node<'tree>> {
+    for _ in 0..MAX_ANCESTRY_NODES {
+        if !matches!(
+            node.kind(),
+            "flow_node" | "block_node" | "block_sequence_item"
+        ) {
+            return Some(node);
+        }
+        let mut next = None;
+        for child in node.named_children(&mut node.walk()) {
+            if !visit(remaining, deadline) {
+                return None;
+            }
+            if child.kind() == "comment" {
+                continue;
+            }
+            if next.replace(child).is_some() {
+                // Тег, якорь или произвольное составное значение не угадываем.
+                return None;
+            }
+        }
+        node = next?;
+    }
+    None
+}
+
+fn merge_member(node: Node<'_>, remaining: &mut usize, deadline: Instant) -> bool {
+    merge_node(node, remaining, deadline)
+        .is_some_and(|node| matches!(node.kind(), "alias" | "flow_mapping" | "block_mapping"))
+}
+
+fn merge_value(pair: Node<'_>, remaining: &mut usize, deadline: Instant) -> bool {
+    let Some(value) = pair
+        .child_by_field_name("value")
+        .and_then(|node| merge_node(node, remaining, deadline))
+    else {
+        return false;
+    };
+    if matches!(value.kind(), "alias" | "flow_mapping" | "block_mapping") {
+        return true;
+    }
+    matches!(value.kind(), "flow_sequence" | "block_sequence")
+        && value.named_children(&mut value.walk()).all(|member| {
+            visit(remaining, deadline)
+                && (member.kind() == "comment" || merge_member(member, remaining, deadline))
+        })
+}
+
+fn collection_key(pair: Node<'_>) -> bool {
+    // Коллекция не может совпасть с простым скаляром текущей пары.
+    // Любая ссылка и тег могут изменить её тип; не допускаем их в обёртке.
+    if !matches!(pair.kind(), "block_mapping_pair" | "flow_pair") {
+        return false;
+    }
+    let Some(key) = pair.child_by_field_name("key") else {
+        return false;
+    };
+    matches!(key.kind(), "flow_node" | "block_node")
+        && key.named_child_count() == 1
+        && key.named_child(0).is_some_and(|node| {
+            node.byte_range() == key.byte_range()
+                && matches!(
+                    node.kind(),
+                    "flow_sequence" | "flow_mapping" | "block_sequence" | "block_mapping"
+                )
+        })
+}
+
+fn material_ancestry(
+    mut current: Node<'_>,
+    input: &Input<'_>,
+    source: &str,
+    deadline: Instant,
+) -> bool {
     let mut remaining = MAX_VISITED_NODES;
+    let mut needs_validation = false;
     for _ in 0..MAX_ANCESTRY_NODES {
         if !visit(&mut remaining, deadline) {
             return false;
@@ -242,6 +321,11 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
         };
         match parent.kind() {
             "block_mapping" | "flow_mapping" => {
+                // Сам путь по-прежнему должен состоять из однозначных
+                // простых явно заданных пар. Исключения только у соседей.
+                if simple_pair_key(current, input, true).is_none() {
+                    return false;
+                }
                 let mut keys = HashSet::new();
                 for child in parent.named_children(&mut parent.walk()) {
                     if !visit(&mut remaining, deadline) {
@@ -250,10 +334,25 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
                     if child.kind() == "comment" {
                         continue;
                     }
-                    let Some((_, name)) = simple_pair_key(child, input, true) else {
-                        return false;
-                    };
-                    if !keys.insert(name) {
+                    if let Some((_, name)) = simple_pair_key(child, input, true) {
+                        if !keys.insert(name) {
+                            return false;
+                        }
+                    } else if let Some((key, "<<")) = scalar_pair_key(child, input, true) {
+                        // Явная пара перекрывает merge. Кавычечный «<<»
+                        // обычный ключ, plain merge допускает только карты/alias.
+                        if !keys.insert("<<")
+                            || (key
+                                .named_child(0)
+                                .is_some_and(|n| n.kind() == "plain_scalar")
+                                && !merge_value(child, &mut remaining, deadline))
+                        {
+                            return false;
+                        }
+                        needs_validation = true;
+                    } else if collection_key(child) {
+                        needs_validation = true;
+                    } else {
                         return false;
                     }
                 }
@@ -271,7 +370,10 @@ fn material_ancestry(mut current: Node<'_>, input: &Input<'_>, deadline: Instant
             "block_sequence" | "flow_sequence" => {}
             "stream" => {
                 return current.kind() == "document"
-                    && only_structure(parent, current, &mut remaining, deadline);
+                    && only_structure(parent, current, &mut remaining, deadline)
+                    // Проверяем ссылки и семантические дубликаты сложных
+                    // ключей один раз только для исключительных соседей.
+                    && (!needs_validation || super::validate::validate(source, deadline).is_none());
             }
             _ => return false,
         }
@@ -520,6 +622,78 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected material in {input:?}"));
             assert_eq!(&source[context.range], token, "{input}");
             assert_eq!(context.prefix, prefix, "{input}");
+        }
+    }
+
+    #[test]
+    fn material_value_with_explicit_ancestry_among_merge_and_collection_keys() {
+        for (input, token, prefix) in [
+            // Синтетическая форма реальной конфигурации с CRLF и merge
+            // соседней группы, а не воспроизведение чужого конфига.
+            (
+                "defaults: &item\r\n  amount: 1\r\nitems:\r\n  item-diamond:\r\n    args:\r\n      MATERIAL: di<caret>amond\r\n    <<: *item\r\n",
+                "diamond",
+                "di",
+            ),
+            (
+                "defaults: &item\n  amount: 1\nitems:\n  item:\n    args:\n      material: DI<caret>A\n    <<: *item\n",
+                "DIA",
+                "DI",
+            ),
+            (
+                "defaults: &base {material: STONE}\nitem:\n  <<: *base\n  material: d<caret>",
+                "d",
+                "d",
+            ),
+            (
+                "a: &a {one: 1}\nb: &b {two: 2}\nitem: {<<: [*a, *b], Material: di<caret>}\n",
+                "di",
+                "di",
+            ),
+            (
+                "item:\n  <<: {amount: 1}\n  material: di<caret>\n",
+                "di",
+                "di",
+            ),
+            (
+                "item:\n  ? [a, b]\n  : arbitrary\n  material: di<caret>\n",
+                "di",
+                "di",
+            ),
+            (
+                "item: {[a,b]: arbitrary, Material: di<caret>}\n",
+                "di",
+                "di",
+            ),
+            (
+                "item:\n  '<<': ordinary\n  material: di<caret>\n",
+                "di",
+                "di",
+            ),
+        ] {
+            let (source, caret) = marked(input);
+            let context = material_value_context(&source, caret)
+                .unwrap_or_else(|| panic!("expected explicit material in {input:?}"));
+            assert_eq!(&source[context.range], token, "{input}");
+            assert_eq!(context.prefix, prefix, "{input}");
+        }
+    }
+
+    #[test]
+    fn exceptional_neighbors_do_not_weaken_material_identity() {
+        for input in [
+            "item:\n  <<: *unknown\n  material: di<caret>\n",
+            "base: &base {amount: 1}\nitem:\n  <<: *base\n  <<: *base\n  material: di<caret>\n",
+            "item:\n  <<: scalar\n  material: di<caret>\n",
+            "item:\n  <<: {amount: 1}\n  material: di<caret>\n  'material': STONE\n",
+            "item:\n  ? [a, b]\n  : one\n  ? [a,b]\n  : two\n  material: di<caret>\n",
+            "base: &key material\nitem:\n  ? *key\n  : STONE\n  material: di<caret>\n",
+            "item:\n  ? !!str material\n  : STONE\n  material: di<caret>\n",
+            "? [a, b]\n:\n  material: di<caret>\n",
+            "item: &base\n  material: di<caret>\n",
+        ] {
+            let (source, caret) = marked(input);
+            assert!(material_value_context(&source, caret).is_none(), "{input}");
         }
     }
 
