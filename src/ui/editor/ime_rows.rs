@@ -58,6 +58,7 @@ impl ImeRows<'_> {
                 if index + 1 == self.projection.row_count() {
                     bounds.eof = Some(row.bottom());
                 }
+                visual.decorate_inline_previews(content.painter(), row);
                 self.viewport
                     .gutter
                     .number(index + 1, row.center().y, false);
