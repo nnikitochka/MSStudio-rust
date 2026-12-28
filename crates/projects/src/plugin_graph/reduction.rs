@@ -8,14 +8,14 @@ use crate::projects::{PluginLoadOrder, PluginLoadPhase, PluginPlatform};
 
 const MAX_REDUCTION_STEPS: usize = 4_000_000;
 
-struct Components {
+pub(super) struct Components {
     ids: Vec<usize>,
     sizes: Vec<usize>,
     self_loops: Vec<bool>,
 }
 
 impl Components {
-    fn new<F: Fn() -> bool>(
+    pub(super) fn new<F: Fn() -> bool>(
         nodes: usize,
         edges: &[(usize, usize)],
         cancelled: &F,
@@ -84,7 +84,15 @@ impl Components {
             self_loops,
         })
     }
-    fn cyclic(&self, node: usize) -> bool {
+    /// Номера компонент, полученных вторым проходом Косарайю, топологические:
+    /// любая дуга между разными компонентами ведёт от меньшего номера к большему.
+    pub(super) fn id(&self, node: usize) -> usize {
+        self.ids[node]
+    }
+    pub(super) fn count(&self) -> usize {
+        self.sizes.len()
+    }
+    pub(super) fn cyclic(&self, node: usize) -> bool {
         self.sizes[self.ids[node]] > 1 || self.self_loops[node]
     }
     fn same_cycle(&self, source: usize, target: usize) -> bool {

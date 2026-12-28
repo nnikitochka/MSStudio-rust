@@ -11,7 +11,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use msstudio_projects::plugin_graph::{
-    DependencyGraph, GraphRelation, NodeStatus, Strength,
+    DependencyGraph, DependencyTrace, GraphRelation, NodeStatus, Strength,
     layout::{BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, WorldPoint, WorldRect},
 };
 
@@ -207,25 +207,73 @@ fn clip_line(a: Pos2, b: Pos2, view: Rect) -> Option<(Pos2, Pos2)> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ink {
+    start: Color32,
+    end: Color32,
+}
+
+impl Ink {
+    fn flat(color: Color32) -> Self {
+        Self {
+            start: color,
+            end: color,
+        }
+    }
+
+    fn at(self, t: f32) -> Color32 {
+        if self.start == self.end {
+            self.start
+        } else {
+            self.start.lerp_to_gamma(self.end, t.clamp(0., 1.))
+        }
+    }
+
+    fn range(self, a: f32, b: f32) -> Self {
+        Self {
+            start: self.at(a),
+            end: self.at(b),
+        }
+    }
+}
+
+fn trace_ink(palette: &Palette, t: f32) -> Color32 {
+    color(palette.success).lerp_to_gamma(color(palette.dependency_trace_leaf), t)
+}
+
 fn draw_line(
     painter: &Painter,
     a: Pos2,
     b: Pos2,
     view: Rect,
-    stroke: Stroke,
+    ink: Ink,
+    width: f32,
     soft: bool,
     zoom: f32,
 ) {
     let Some((c, d)) = clip_line(a, b, view) else {
         return;
     };
-    if !soft {
-        painter.line_segment([c, d], stroke);
+    if !soft && ink.start == ink.end {
+        painter.line_segment([c, d], Stroke::new(width, ink.start));
         return;
     }
-    let direction = (b - a).normalized();
+    let distance = a.distance(b);
+    if distance <= f32::EPSILON {
+        return;
+    }
+    let direction = (b - a) / distance;
     let visible_start = (c - a).dot(direction);
     let visible_end = (d - a).dot(direction);
+    if !soft {
+        // Шейдер интерполирует вершины одного сглаженного штриха. Положение
+        // цвета привязано к полному отрезку, а не к краям видимого холста.
+        let stroke = eframe::egui::epaint::PathStroke::new_uv(width, move |_, p| {
+            ink.at((p - a).dot(direction) / distance)
+        });
+        painter.add(Shape::line(vec![c, d], stroke));
+        return;
+    }
     let pitch = if zoom >= 0.4 {
         (7. * zoom).max(3.)
     } else {
@@ -237,7 +285,11 @@ fn draw_line(
         let start = at.max(visible_start);
         let end = (at + dash).min(visible_end);
         if end > start {
-            painter.line_segment([a + direction * start, a + direction * end], stroke);
+            let rgb = ink.at((start + end) / (2. * distance));
+            painter.line_segment(
+                [a + direction * start, a + direction * end],
+                Stroke::new(width, rgb),
+            );
         }
         let next = at + pitch;
         if next <= at {
@@ -356,32 +408,39 @@ fn edge_ink(
     marks: &details::Marks,
     index: usize,
     relation: &GraphRelation,
-    selected: Option<usize>,
+    trace: Option<&DependencyTrace>,
     selected_edge: Option<usize>,
     hovered: bool,
-) -> Color32 {
+) -> Ink {
     if selected_edge == Some(index) {
-        color(palette.success)
+        Ink::flat(color(palette.success))
     } else if hovered {
-        color(palette.accent)
+        Ink::flat(color(palette.accent))
     } else if marks.red(index) {
-        color(palette.danger)
+        Ink::flat(color(palette.danger))
     } else if marks.problem(index).is_some() {
-        color(palette.warning)
-    } else if selected.is_some_and(|id| id == relation.source || id == relation.target) {
-        color(palette.accent)
+        Ink::flat(color(palette.warning))
+    } else if let Some((a, b)) = trace.and_then(|trace| trace.edge_levels(relation)) {
+        Ink {
+            start: trace_ink(palette, a),
+            end: trace_ink(palette, b),
+        }
     } else {
         let normal = color(if relation.strength == Strength::Soft {
             palette.secondary
         } else {
             palette.muted
         });
-        if selected_edge.is_some() {
+        Ink::flat(if selected_edge.is_some() || trace.is_some() {
             normal.gamma_multiply(0.62)
         } else {
             normal
-        }
+        })
     }
+}
+
+fn span(a: WorldPoint, b: WorldPoint) -> f32 {
+    (a.x.abs_diff(b.x) + a.y.abs_diff(b.y)) as f32
 }
 
 fn draw_routes(
@@ -390,7 +449,7 @@ fn draw_routes(
     camera: &Camera,
     view: Rect,
     palette: &Palette,
-    selected: Option<usize>,
+    trace: Option<&DependencyTrace>,
     selected_edge: Option<usize>,
     hover: Option<Hover>,
     marks: &details::Marks,
@@ -416,23 +475,40 @@ fn draw_routes(
         for route in &scene.layout.routes {
             let (index, relation) = scene.relation(route.edge);
             let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
-            let stroke = Stroke::new(
-                (if selected_edge == Some(index) {
-                    2.2
-                } else {
-                    STROKE
-                }) * camera.zoom,
-                edge_ink(
-                    palette,
-                    marks,
-                    index,
-                    relation,
-                    selected,
-                    selected_edge,
-                    hovered,
-                ),
+            let width = if selected_edge == Some(index) {
+                2.2
+            } else {
+                STROKE
+            } * camera.zoom;
+            let ink = edge_ink(
+                palette,
+                marks,
+                index,
+                relation,
+                trace,
+                selected_edge,
+                hovered,
             );
+            let ramp = ink.start != ink.end;
+            let total = if ramp {
+                route
+                    .points
+                    .windows(2)
+                    .map(|p| span(p[0], p[1]))
+                    .sum::<f32>()
+                    .max(1.)
+            } else {
+                1.
+            };
+            let mut offset = 0.;
             for pair in route.points.windows(2) {
+                let segment = if ramp {
+                    let before = offset;
+                    offset += span(pair[0], pair[1]);
+                    ink.range(before / total, offset / total)
+                } else {
+                    ink
+                };
                 if (pair[0].y == pair[1].y) != horizontal {
                     continue;
                 }
@@ -441,7 +517,8 @@ fn draw_routes(
                     camera.point(view, pair[0]),
                     camera.point(view, pair[1]),
                     view,
-                    stroke,
+                    segment,
+                    width,
                     relation.strength == Strength::Soft,
                     camera.zoom,
                 );
@@ -456,7 +533,7 @@ fn draw_routes(
             marks,
             index,
             relation,
-            selected,
+            trace,
             selected_edge,
             hovered,
         );
@@ -465,7 +542,7 @@ fn draw_routes(
                 painter,
                 camera.point(view, *tip),
                 camera.point(view, *previous),
-                ink,
+                ink.end,
                 camera.zoom,
                 view,
             );
@@ -477,7 +554,7 @@ fn draw_routes(
                 painter,
                 camera.point(view, *tip),
                 camera.point(view, *previous),
-                ink,
+                ink.start,
                 camera.zoom,
                 view,
             );
@@ -502,6 +579,7 @@ fn draw_cards(
     palette: &Palette,
     selected: Option<usize>,
     selected_edge: Option<usize>,
+    trace: Option<&DependencyTrace>,
     hover: Option<Hover>,
     required_targets: &[bool],
     t: Localization,
@@ -527,10 +605,12 @@ fn draw_cards(
         );
         let outline = if endpoint {
             color(palette.success)
-        } else if highlighted {
-            color(palette.accent)
         } else if node.status != NodeStatus::Present {
             status_ink
+        } else if let Some(t) = trace.and_then(|trace| trace.level(index)) {
+            trace_ink(palette, t)
+        } else if highlighted {
+            color(palette.accent)
         } else {
             color(palette.outline)
         };
@@ -546,7 +626,14 @@ fn draw_cards(
         painter.rect_stroke(
             rect,
             6. * camera.zoom,
-            Stroke::new((if endpoint { 2. } else { 1.3 }) * camera.zoom, outline),
+            Stroke::new(
+                (if endpoint || selected == Some(index) {
+                    2.
+                } else {
+                    1.3
+                }) * camera.zoom,
+                outline,
+            ),
             StrokeKind::Inside,
         );
         if camera.zoom < 0.42 {
@@ -591,6 +678,7 @@ pub(super) fn show(
     t: Localization,
     selected: Option<usize>,
     selected_edge: Option<usize>,
+    trace: Option<&DependencyTrace>,
     marks: &details::Marks,
     interactive: bool,
 ) -> Option<Pick> {
@@ -664,7 +752,7 @@ pub(super) fn show(
         camera,
         view,
         palette,
-        selected,
+        trace,
         selected_edge,
         hover,
         marks,
@@ -677,6 +765,7 @@ pub(super) fn show(
         palette,
         selected,
         selected_edge,
+        trace,
         hover,
         &marks.required_targets,
         t,
@@ -710,6 +799,46 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_colors_progress_through_turns_preserving_pinned_and_hovered_edge_styles() {
+        use crate::theme::ISLAND_DARK;
+        use msstudio_projects::plugin_graph::RelationKind;
+        let palette = &ISLAND_DARK;
+        let origin = color(palette.success);
+        let terminal = color(palette.dependency_trace_leaf);
+        let ramp = Ink {
+            start: trace_ink(palette, 0.),
+            end: trace_ink(palette, 1.),
+        };
+        assert_eq!(ramp.start, origin);
+        assert_eq!(ramp.end, terminal);
+        assert_eq!(ramp.range(0., 0.25).end, ramp.range(0.25, 1.).start);
+        assert_ne!(ramp.at(0.5), origin);
+        assert_ne!(ramp.at(0.5), terminal);
+        let r = GraphRelation {
+            source: 0,
+            target: 1,
+            strength: Strength::Soft,
+            kind: RelationKind::Dependency,
+            declarations: vec![],
+            cyclic: false,
+            cycle_phases: vec![],
+            optional_order_cycle_phases: vec![],
+            hard_presence_cycle: false,
+            reciprocal: None,
+        };
+        let marks = details::Marks::default();
+        for hovered in [false, true] {
+            let pinned = edge_ink(palette, &marks, 3, &r, None, Some(3), hovered);
+            assert_eq!(pinned.start, origin);
+            assert_eq!(pinned.end, origin);
+        }
+        let hovered = edge_ink(palette, &marks, 3, &r, None, None, true);
+        assert_eq!(hovered.start, color(palette.accent));
+        let cleared = edge_ink(palette, &marks, 3, &r, None, None, false);
+        assert_eq!(cleared.start, color(palette.secondary));
+    }
+
     #[test]
     fn large_board_opens_readably_but_explicit_fit_still_shows_extent() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));

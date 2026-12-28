@@ -7,9 +7,14 @@ use std::{
 use crate::projects::{BuildArtifacts, ProjectRepository, WatchScope};
 
 mod cache;
+mod focus;
+pub use focus::FocusedBoard;
 pub mod layout;
 mod model;
 mod reduction;
+mod trace;
+
+pub use trace::DependencyTrace;
 
 use layout::{BoardLayout, LayoutEdge, LayoutError};
 pub use model::{
@@ -31,58 +36,6 @@ pub struct GraphBoard {
     pub graph: DependencyGraph,
     pub layout: Result<BoardLayout, LayoutError>,
     pub cache_hit: bool,
-}
-
-pub struct FocusedBoard {
-    pub nodes: Vec<usize>,
-    pub relations: Vec<usize>,
-    pub layout: BoardLayout,
-}
-
-impl GraphBoard {
-    /// Фокус строится только по явной команде, не меняет полный индекс и кэш.
-    pub fn focus<F: Fn() -> bool>(
-        &self,
-        center: usize,
-        cancelled: F,
-    ) -> Result<FocusedBoard, LayoutError> {
-        if center >= self.graph.nodes.len() {
-            return Err(LayoutError::InvalidInput);
-        }
-        let relations: Vec<_> = self
-            .graph
-            .displayed
-            .iter()
-            .copied()
-            .filter(|&index| {
-                let relation = &self.graph.relations[index];
-                relation.source == center || relation.target == center
-            })
-            .collect();
-        let mut nodes = vec![center];
-        for &index in &relations {
-            let relation = &self.graph.relations[index];
-            nodes.extend([relation.source, relation.target]);
-        }
-        nodes.sort_unstable();
-        nodes.dedup();
-        let edges: Vec<_> = relations
-            .iter()
-            .map(|&index| {
-                let relation = &self.graph.relations[index];
-                LayoutEdge {
-                    source: nodes.binary_search(&relation.source).expect("known node"),
-                    target: nodes.binary_search(&relation.target).expect("known node"),
-                }
-            })
-            .collect();
-        let layout = layout::layout(nodes.len(), &edges, cancelled)?;
-        Ok(FocusedBoard {
-            nodes,
-            relations,
-            layout,
-        })
-    }
 }
 
 impl DependencyGraph {

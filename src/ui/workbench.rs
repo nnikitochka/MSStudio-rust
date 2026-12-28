@@ -20,6 +20,8 @@ impl Studio {
     pub(super) fn workbench(&mut self, ui: &mut Ui) {
         if !self.presentation.plugin_board_open() {
             self.plugin_board_view.get_mut().clear();
+        } else if !self.presentation.plugin_board_active() {
+            self.plugin_board_view.get_mut().suspend();
         }
         if !self.presentation.colors_visible() {
             self.color_workbench_font.clear();
