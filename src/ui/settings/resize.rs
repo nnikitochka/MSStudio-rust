@@ -11,14 +11,14 @@ const INSET: Vec2 = vec2(16., 20.);
 const EDGE: f32 = 6.;
 const CORNER: f32 = 12.;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Side {
     Left,
     Stationary,
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Edges {
     x: Side,
     y: Side,

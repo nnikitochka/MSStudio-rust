@@ -16,7 +16,7 @@ use crate::{
 };
 use eframe::egui::{
     self, Align, Align2, ComboBox, Frame, Id, Layout, Modal, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
+    StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
@@ -894,9 +894,9 @@ mod tests {
         localization::Localization, theme::ISLAND_DARK, ui::test_support::HeadlessContextExt,
     };
 
-    fn default_size(viewport: Vec2) -> Vec2 {
+    fn default_size(viewport: egui::Vec2) -> egui::Vec2 {
         let ctx = egui::Context::default();
-        let mut size = Vec2::ZERO;
+        let mut size = egui::Vec2::ZERO;
         let _ = ctx.run_headless_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, viewport)),
