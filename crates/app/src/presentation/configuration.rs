@@ -122,7 +122,6 @@ pub struct ConfigurationFieldRow {
 pub struct ConfigurationModel {
     pub active: bool,
     pub root: Option<ServerRootId>,
-    pub root_name: Option<String>,
     pub groups: Vec<ConfigurationGroupRow>,
     pub selected: Option<ConfigurationGroup>,
     pub fields: Vec<ConfigurationFieldRow>,
@@ -496,11 +495,6 @@ impl Presentation {
 
     pub(super) fn configuration_model(&self) -> ConfigurationModel {
         let root = self.workspace.active_root();
-        let root_name = self
-            .projects
-            .active_project()
-            .and_then(|project| project.roots().iter().find(|r| Some(r.id()) == root))
-            .map(|root| root.name().to_owned());
         let rows = self.all_configuration_fields();
         let selected = self.configuration_group_for(&rows);
         let groups = ConfigurationGroup::ALL
@@ -543,7 +537,6 @@ impl Presentation {
         ConfigurationModel {
             active: self.focus == FocusTarget::Panel(PanelId::Configuration),
             root,
-            root_name,
             groups,
             selected,
             fields,

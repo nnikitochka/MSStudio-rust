@@ -2,7 +2,7 @@
 use eframe::egui::{
     Align, Button, Checkbox, ComboBox, Context, DragValue, Id, Key as KeyboardKey, Label, Layout,
     Margin, Modifiers, Rect, Response, RichText, ScrollArea, Sense, TextEdit, TextWrapMode, Ui,
-    pos2, text_edit::TextEditState, vec2,
+    text_edit::TextEditState, vec2,
 };
 
 use super::{
@@ -20,6 +20,8 @@ use crate::{
     },
     theme::metrics,
 };
+
+mod groups;
 
 const INSET: i8 = 12;
 const ROW_HEIGHT: f32 = 28.;
@@ -103,7 +105,14 @@ impl Studio {
         {
             return;
         }
-        let body = self.configuration_groups(&mut pane, body, model, actions);
+        let body = groups::show(
+            &mut pane,
+            body,
+            model,
+            self.localization,
+            self.palette,
+            actions,
+        );
         if !body.is_positive() {
             return;
         }
@@ -136,109 +145,6 @@ impl Studio {
             }
             self.configuration_fields(ui, model, actions, secret_inputs);
         });
-    }
-
-    /// Выбор раздела остаётся сверху при прокрутке полей. Узкая панель
-    /// использует тот же набор действий через компактный выпадающий список.
-    fn configuration_groups(
-        &self,
-        pane: &mut Ui,
-        body: Rect,
-        model: &ConfigurationModel,
-        actions: &mut Vec<Action>,
-    ) -> Rect {
-        let inset = f32::from(INSET);
-        let mut top = body.top() + VERTICAL_STEP;
-        let width =
-            body.width() - 2. * inset - metrics::SCROLLBAR_WIDTH - metrics::SCROLLBAR_EDGE_INSET;
-        if let Some(name) = &model.root_name
-            && body.bottom() - top >= ROW_HEIGHT
-        {
-            let rect = Rect::from_min_size(pos2(body.left() + inset, top), vec2(width, ROW_HEIGHT));
-            let mut name_ui = section(
-                pane,
-                ("configuration-root", model.root),
-                rect,
-                Layout::left_to_right(Align::Center),
-            );
-            name_ui
-                .add(Label::new(RichText::new(name).weak().size(metrics::SMALL_SIZE)).truncate())
-                .on_hover_text(name);
-            top = rect.bottom() + VERTICAL_STEP;
-        }
-        if !model.groups.is_empty() {
-            if body.bottom() - top < ROW_HEIGHT {
-                return body.with_min_y(body.bottom());
-            }
-            let rect = Rect::from_min_size(pos2(body.left() + inset, top), vec2(width, ROW_HEIGHT));
-            // Смена сборки/выбранного раздела не переносит открытый popup.
-            let mut groups = section(
-                pane,
-                ("configuration-groups", model.root, model.selected),
-                rect,
-                Layout::left_to_right(Align::Center),
-            );
-            groups.spacing_mut().item_spacing.x = VERTICAL_STEP;
-            groups.spacing_mut().interact_size.y = ROW_HEIGHT;
-            let padding = 2. * groups.spacing().button_padding.x + 4.;
-            let required = model
-                .groups
-                .iter()
-                .map(|row| {
-                    text_width(
-                        groups.painter(),
-                        self.localization.text(row.group.label()),
-                        metrics::BODY_SIZE,
-                    ) + padding
-                })
-                .sum::<f32>()
-                + VERTICAL_STEP * model.groups.len().saturating_sub(1) as f32;
-            if required <= width {
-                for row in &model.groups {
-                    groups.push_id(row.group, |ui| {
-                        let label = self.localization.text(row.group.label());
-                        let response = ui.add(
-                            Button::new(RichText::new(label).size(metrics::BODY_SIZE))
-                                .selected(row.selected)
-                                .min_size(vec2(0., ROW_HEIGHT)),
-                        );
-                        if response.clicked() {
-                            actions.push(row.action);
-                        } else if response.has_focus() && !model.active {
-                            actions.push(Action::FocusPanel(PanelId::Configuration));
-                        }
-                    });
-                }
-            } else {
-                let selected = model.selected.map_or(
-                    self.localization.text(Key::ConfigurationChooseFile),
-                    |group| self.localization.text(group.label()),
-                );
-                let response = ComboBox::from_id_salt("group-selector")
-                    .width(width)
-                    .truncate()
-                    .selected_text(selected)
-                    .show_ui(&mut groups, |ui| {
-                        for row in &model.groups {
-                            if ui
-                                .selectable_label(
-                                    row.selected,
-                                    self.localization.text(row.group.label()),
-                                )
-                                .clicked()
-                            {
-                                actions.push(row.action);
-                            }
-                        }
-                    });
-                if (response.response.clicked() || response.response.has_focus()) && !model.active {
-                    actions.push(Action::FocusPanel(PanelId::Configuration));
-                }
-                response.response.on_hover_text(selected);
-            }
-            top = rect.bottom() + VERTICAL_STEP;
-        }
-        body.with_min_y(top.min(body.bottom()))
     }
 
     fn configuration_note(&self, ui: &mut Ui, key: Key) {

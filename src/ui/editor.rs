@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Button, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Role, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    Align, Button, Color32, FontId, Id, Layout, PointerButton, Rect, Role, Sense, Stroke,
+    StrokeKind, Ui, WidgetInfo,
     emath::GuiRounding,
     pos2,
     text::{LayoutJob, TextFormat},
@@ -140,26 +140,7 @@ impl Studio {
         let tab_area = controls.tabs(tab_header);
         let reveal_tab = tabs::reveal(ui, model, tab_area);
         let tab_limit = tabs::tab_limit(tab_area.width());
-        let (mut tab_ui, tab_scroll) = scroll::section(
-            ui,
-            "editor-tabs",
-            model.epoch,
-            tab_area,
-            Layout::left_to_right(Align::Min),
-            ScrollArea::horizontal()
-                .auto_shrink([false, false])
-                .content_margin(Margin {
-                    top: metrics::TAB_SCROLLBAR_TOP_INSET,
-                    ..Margin::ZERO
-                }),
-            None,
-        );
-        // Обычное колесо прокручивает полоску вкладок без Shift. Остальные
-        // области сохраняют собственную обработку направления прокрутки.
-        tab_ui.style_mut().always_scroll_the_only_direction = true;
-        scroll::tabs::show(&mut tab_ui, tab_scroll, ui, tab_area, model.epoch, |ui| {
-            ui.add_space(metrics::TAB_FIRST_OFFSET);
-            ui.spacing_mut().item_spacing.x = metrics::TAB_SPACING;
+        scroll::tabs::show(ui, "editor-tabs", model.epoch, tab_area, |ui| {
             for tab in &model.tabs {
                 let rect = self.editor_tab(ui, tab, tab_limit, model.active, actions);
                 // Раскрытие по смене выбора или геометрии, но не при ручной прокрутке.
@@ -287,7 +268,7 @@ impl Studio {
         if width < metrics::TAB_ICON_SIZE {
             return rect;
         }
-        let card = rect.shrink2(vec2(metrics::TAB_CARD_INSET, metrics::TAB_LABEL_PADDING_Y));
+        let card = scroll::tabs::card(rect);
         let close_inset = metrics::TAB_LABEL_INSET.min((width - metrics::TAB_ICON_SIZE) * 0.5);
         let close_center =
             rect.right_center() - vec2(close_inset + metrics::TAB_ICON_SIZE / 2., 0.);
@@ -316,29 +297,7 @@ impl Studio {
         close.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &close_label));
 
         let hovered = select.hovered() || close.hovered() || container.context_menu_opened();
-        let fill = match (tab.selected, editor_active, hovered) {
-            (true, true, _) => Some(palette.tab),
-            (_, _, true) => Some(palette.tab_hover),
-            (true, false, false) => Some(palette.inactive_tab),
-            (false, _, false) => None,
-        };
-        if let Some(fill) = fill {
-            ui.painter()
-                .rect_filled(card, metrics::TAB_CARD_RADIUS, color(fill));
-        }
-        if tab.selected {
-            let border = if editor_active {
-                palette.tab_border
-            } else {
-                palette.inactive_tab_border
-            };
-            ui.painter().rect_stroke(
-                card,
-                metrics::TAB_CARD_RADIUS,
-                Stroke::new(1.0, color(border)),
-                StrokeKind::Inside,
-            );
-        }
+        scroll::tabs::paint_card(ui, palette, card, tab.selected, editor_active, hovered);
 
         let dimmed = !tab.selected && !hovered;
         let mut icon_painter = ui.painter().clone();
@@ -366,19 +325,12 @@ impl Studio {
             && ui.is_rect_visible(text_rect)
             && let Some(fitted) = tabs::fit_name(ui.painter(), natural, text_rect.width())
         {
-            let text_color = if dimmed {
-                palette.tab_dimmed_text
-            } else if tab.selected && !editor_active {
-                palette.on_accent
-            } else {
-                palette.primary
-            };
             ui.painter()
                 .with_clip_rect(text_rect.intersect(ui.clip_rect()))
                 .galley(
                     text_rect.left_center() - vec2(0., fitted.size().y * 0.5),
                     fitted,
-                    color(text_color),
+                    scroll::tabs::label_color(palette, tab.selected, editor_active, hovered),
                 );
         }
         let select = select.on_hover_text(tab.name.as_ref());

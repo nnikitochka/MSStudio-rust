@@ -471,7 +471,6 @@ keys! {
     ProjectServers => "projects.servers",
     ProjectNoServers => "projects.servers.empty",
     ConfigurationHide => "configuration.hide",
-    ConfigurationChooseFile => "configuration.choosefile",
     ConfigurationGroupGeneral => "configuration.group.general",
     ConfigurationGroupWorlds => "configuration.group.worlds",
     ConfigurationGroupPlayers => "configuration.group.players",
