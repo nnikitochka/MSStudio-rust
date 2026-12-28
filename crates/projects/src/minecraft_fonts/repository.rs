@@ -8,11 +8,15 @@ use std::{
 
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::{local_metadata, project_files::safe_open, user_paths};
+use crate::{
+    local_metadata,
+    minecraft_resources::manifest::{AssetSelector, Transfer, check_cancel, valid_version},
+    project_files::safe_open,
+    user_paths,
+};
 
 use super::{
     DownloadProgress, DownloadStage, FontBundle, FontError,
-    manifest::{Transfer, check_cancel, valid_version},
     resources::{self, BUNDLE_LIMIT, MAX_FONT_ENTRIES, Resources, VERSION_MARKER},
 };
 
@@ -107,21 +111,23 @@ impl FontRepository {
             .ok_or(FontError::Storage)?;
         check_cancel(cancel)?;
         if let Some(bundle) = usable_cache(read_cache(&directory, &filename, version, || {
-            check_cancel(cancel)
+            check_cancel(cancel).map_err(FontError::from)
         }))? {
             return Ok(bundle);
         }
         check_quota(&directory, &filename, 1)?;
 
         let transfer = Transfer::new(cancel, &report);
-        let (client, index) = transfer.version(version)?;
+        let version_resources = transfer.version(version, AssetSelector::Fonts)?;
+        let index = version_resources.objects;
         // Временный клиентский архив не держится в памяти и не остаётся
         // в кэше. Записываем его целиком только в закрытый временный файл.
         let mut jar = tempfile::tempfile_in(&directory).map_err(|_| FontError::Storage)?;
-        transfer.client(&client, &mut jar)?;
+        transfer.client(&version_resources.client, &mut jar)?;
         report(DownloadProgress::stage(DownloadStage::Resources));
         jar.rewind().map_err(|_| FontError::Storage)?;
-        let mut jar_entries = resources::read_archive(jar, false, || transfer.check())?;
+        let mut jar_entries =
+            resources::read_archive(jar, false, || transfer.check().map_err(FontError::from))?;
         let mut selected = Resources::new();
         let mut total = 0;
         let bundle = resources::resolve(version, |name| {
@@ -151,7 +157,7 @@ impl FontRepository {
         // Недостающие или недопустимые источники не создают частичный кэш.
         report(DownloadProgress::stage(DownloadStage::Save));
         publish(&directory, &filename, version, &selected, || {
-            transfer.check()
+            transfer.check().map_err(FontError::from)
         })?;
         Ok(bundle)
     }

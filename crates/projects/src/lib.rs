@@ -8,6 +8,7 @@ pub mod java_download;
 pub mod keymap;
 mod local_metadata;
 pub mod minecraft_fonts;
+pub(crate) mod minecraft_resources;
 pub mod plugin_graph;
 pub mod project_files;
 pub mod projects;

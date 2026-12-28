@@ -1,54 +1,13 @@
 //! Версионные шрифты Minecraft для предпросмотра, не тема редактора.
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-mod manifest;
 pub mod render;
 mod repository;
 mod resources;
 
 pub use repository::FontRepository;
 
-/// Этап получения шрифта, отражающий фактическую операцию загрузчика.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DownloadStage {
-    Cache,
-    Manifest,
-    Version,
-    AssetIndex,
-    Client,
-    Resources,
-    Save,
-}
-
-impl DownloadStage {
-    pub const ALL: [Self; 7] = [
-        Self::Cache,
-        Self::Manifest,
-        Self::Version,
-        Self::AssetIndex,
-        Self::Client,
-        Self::Resources,
-        Self::Save,
-    ];
-}
-
-/// Число байтов текущего HTTP-ответа; неизвестный размер не заменяется оценкой.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DownloadProgress {
-    pub stage: DownloadStage,
-    pub bytes: u64,
-    pub total: Option<u64>,
-}
-
-impl DownloadProgress {
-    pub const fn stage(stage: DownloadStage) -> Self {
-        Self {
-            stage,
-            bytes: 0,
-            total: None,
-        }
-    }
-}
+pub use crate::minecraft_resources::{DownloadProgress, DownloadStage};
 
 #[derive(Clone, Debug)]
 pub struct FontBundle {
@@ -114,3 +73,20 @@ impl fmt::Display for FontError {
 }
 
 impl std::error::Error for FontError {}
+
+impl From<crate::minecraft_resources::ResourceError> for FontError {
+    fn from(error: crate::minecraft_resources::ResourceError) -> Self {
+        use crate::minecraft_resources::ResourceError;
+        match error {
+            ResourceError::InvalidVersion => Self::InvalidVersion,
+            ResourceError::VersionNotFound => Self::VersionNotFound,
+            ResourceError::Unsupported => Self::Unsupported,
+            ResourceError::Network => Self::Network,
+            ResourceError::Integrity => Self::Integrity,
+            ResourceError::Format => Self::Format,
+            ResourceError::Limit => Self::Limit,
+            ResourceError::Storage => Self::Storage,
+            ResourceError::Cancelled => Self::Cancelled,
+        }
+    }
+}
