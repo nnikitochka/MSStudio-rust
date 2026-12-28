@@ -314,7 +314,9 @@ pub(crate) mod metrics {
     // ToolWindowPane: dividerWidth=0, registry ide.splitter.mouseZone=6.
     pub const SPLITTER_MOUSE_ZONE: f32 = 6.;
     pub const SPLITTER_MIN: f32 = 30.;
-    pub const HEADER_HEIGHT: f32 = 40.;
+    // Верхняя полоса включает внешний зазор до островов: иначе её содержимое
+    // центрируется в 40 px, а видимая полоса заканчивается ниже.
+    pub const HEADER_HEIGHT: f32 = 40. + ISLAND_INSET;
     pub const PANE_HEADER_HEIGHT: f32 = 41.;
     pub const STATUS_HEIGHT: f32 = 27.;
     // StripeToolbar.Button 37pt + transparent 1pt toolbar border.

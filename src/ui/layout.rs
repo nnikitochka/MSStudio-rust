@@ -185,7 +185,10 @@ impl WorkbenchLayout {
             pos2(workbench.right(), workbench.top()),
             pos2(window.right(), workbench.bottom()),
         );
-        let workbench = workbench.shrink(metrics::ISLAND_INSET);
+        let workbench = Rect::from_min_max(
+            workbench.min + vec2(metrics::ISLAND_INSET, 0.),
+            workbench.max - Vec2::splat(metrics::ISLAND_INSET),
+        );
         let mut editor = workbench;
         let mut dividers = Vec::with_capacity(3);
         let gap = metrics::ISLAND_GAP;
@@ -476,6 +479,17 @@ mod tests {
             .unwrap();
         assert!(divider.action(server.height(), vec2(0., 50.)).is_none());
         assert_eq!(state.model().sizes.server_ratio, ratio);
+    }
+
+    #[test]
+    fn toolbar_ends_at_the_visible_workspace_boundary() {
+        let state = Presentation::default();
+        let layout = WorkbenchLayout::new(window(), &state.model());
+        let boundary = layout.toolbar.bottom();
+        assert_eq!(boundary, layout.editor.top());
+        assert_eq!(boundary, layout.project.unwrap().top());
+        assert_eq!(boundary, layout.left_rail.top());
+        assert_eq!(boundary, layout.right_rail.top());
     }
 
     #[test]

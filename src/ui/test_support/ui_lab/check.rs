@@ -140,6 +140,7 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
             "workbench.editor",
             "workbench.status",
             "chrome.project",
+            "chrome.project.logo",
         ],
         "dialog.move" | "dialog.undo" if run.variant == "uncertain" => &["dialog.close"],
         "dialog.import" => &[
@@ -611,6 +612,22 @@ pub(super) fn verify_with_history(
                 "balanced-inset",
                 "chrome.project.logo",
                 format!("left {dx:.2}, top {dy:.2}"),
+            );
+        }
+    }
+    if let (Some(toolbar), Some(editor), Some(logo)) = (
+        get("workbench.toolbar"),
+        get("workbench.editor"),
+        get("chrome.project.logo"),
+    ) {
+        let top = logo.top() - toolbar.top();
+        let bottom = editor.top() - logo.bottom();
+        if (top - bottom).abs() > 0.01 {
+            failure(
+                &mut out,
+                "balanced-vertical-inset",
+                "workbench.toolbar",
+                format!("сверху {top:.2}, снизу {bottom:.2}"),
             );
         }
     }
