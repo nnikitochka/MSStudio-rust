@@ -1,14 +1,14 @@
-//! Стиль меню Project View локален: остальным popup редактора не передаётся.
+//! Контекстные команды файлового дерева и отдельный список копирования пути.
 use eframe::egui::{
     Align, Context, Id, Layout, Margin, Popup, PopupCloseBehavior, PopupKind, Pos2, Response,
     Style, Ui,
-    containers::menu::{MenuConfig, SubMenu},
 };
 
 use super::super::{
     Studio,
     action_popup::{
-        MenuRow, Trailing, command_width, idea_menu_style, limit_width, row, separator,
+        Entry, MenuRow, Trailing, Trigger, context_menu, idea_menu_style, limit_width, row,
+        separator,
     },
 };
 use crate::{
@@ -38,135 +38,37 @@ fn path_picker_style(style: &mut Style) {
     );
 }
 
-fn command_shortcut(ui: &Ui, command: &ContextCommand) -> Option<String> {
-    command
+fn command_entry(
+    ctx: &Context,
+    localization: crate::localization::Localization,
+    command: ContextCommand,
+) -> Entry<'static, Action> {
+    let shortcut = command
         .shortcut
-        .map(|id| crate::ui::keymap::label(ui.ctx(), id))
+        .map(|id| crate::ui::keymap::label(ctx, id))
         .filter(|label| !label.is_empty())
-        .or_else(|| (command.label == Key::TreeOpen).then(|| "Enter".to_owned()))
+        .or_else(|| (command.label == Key::TreeOpen).then(|| "Enter".to_owned()));
+    Entry::Command {
+        label: localization.text(command.label),
+        icon: command.icon,
+        enabled: command.enabled,
+        shortcut,
+        action: command.action,
+    }
 }
 
 impl Studio {
-    fn idea_command(
-        &self,
-        ui: &mut Ui,
-        width: f32,
-        command: ContextCommand,
-        actions: &mut Vec<Action>,
-    ) -> bool {
-        let shortcut = command_shortcut(ui, &command);
-        let response = row(
-            ui,
-            self.palette,
-            width,
-            MenuRow {
-                label: self.localization.text(command.label),
-                icon: command.icon,
-                enabled: command.enabled,
-                trailing: shortcut
-                    .as_deref()
-                    .map_or(Trailing::None, Trailing::Shortcut),
-            },
-        );
-        if command.enabled && response.clicked() {
-            actions.push(command.action);
-            ui.close();
-            true
-        } else {
-            false
-        }
-    }
-
     pub(super) fn project_context_menu(
         &self,
         response: &Response,
         model: &ProjectRow,
         actions: &mut Vec<Action>,
     ) {
-        if response.secondary_clicked() {
-            response.request_focus();
-        }
-        Popup::context_menu(response)
-            .style(idea_menu_style)
-            .show(|ui| {
-                self.project_menu_entries(ui, project_row_menu(&self.presentation, model), actions);
-            });
-    }
-
-    fn project_menu_entries(
-        &self,
-        ui: &mut Ui,
-        entries: Vec<ProjectMenuEntry>,
-        actions: &mut Vec<Action>,
-    ) {
-        let width = limit_width(
-            ui,
-            entries.iter().fold(0.0_f32, |width, entry| {
-                width.max(match entry {
-                    ProjectMenuEntry::Command(c) => command_width(
-                        ui,
-                        self.localization.text(c.label),
-                        command_shortcut(ui, c).as_deref(),
-                        false,
-                    ),
-                    ProjectMenuEntry::Submenu { label, .. } => {
-                        command_width(ui, self.localization.text(*label), None, true)
-                    }
-                    ProjectMenuEntry::Separator => 0.,
-                })
-            }),
+        self.show_project_menu(
+            response,
+            || project_row_menu(&self.presentation, model),
+            actions,
         );
-        ui.set_width(width);
-        for entry in entries {
-            match entry {
-                ProjectMenuEntry::Separator => separator(ui, width),
-                ProjectMenuEntry::Command(c) => {
-                    if self.idea_command(ui, width, c, actions) {
-                        break;
-                    }
-                }
-                ProjectMenuEntry::Submenu {
-                    label,
-                    enabled,
-                    children,
-                } => {
-                    let response = row(
-                        ui,
-                        self.palette,
-                        width,
-                        MenuRow {
-                            label: self.localization.text(label),
-                            icon: None,
-                            enabled,
-                            trailing: Trailing::Arrow,
-                        },
-                    );
-                    if enabled {
-                        SubMenu::new()
-                            .config(MenuConfig::new().style(idea_menu_style).submenu_gap(0.))
-                            .show(ui, &response, |ui| {
-                                let child_width = limit_width(
-                                    ui,
-                                    children.iter().fold(0.0_f32, |width, c| {
-                                        width.max(command_width(
-                                            ui,
-                                            self.localization.text(c.label),
-                                            command_shortcut(ui, c).as_deref(),
-                                            false,
-                                        ))
-                                    }),
-                                );
-                                ui.set_width(child_width);
-                                for command in children {
-                                    if self.idea_command(ui, child_width, command, actions) {
-                                        break;
-                                    }
-                                }
-                            });
-                    }
-                }
-            }
-        }
     }
 
     pub(super) fn project_blank_menu(
@@ -175,14 +77,42 @@ impl Studio {
         entries: Vec<ProjectMenuEntry>,
         actions: &mut Vec<Action>,
     ) {
+        self.show_project_menu(response, || entries, actions);
+    }
+
+    fn show_project_menu(
+        &self,
+        response: &Response,
+        entries: impl FnOnce() -> Vec<ProjectMenuEntry>,
+        actions: &mut Vec<Action>,
+    ) {
         if response.secondary_clicked() {
             response.request_focus();
         }
-        Popup::context_menu(response)
-            .style(idea_menu_style)
-            .show(|ui| {
-                self.project_menu_entries(ui, entries, actions);
-            });
+        let command = |command| command_entry(&response.ctx, self.localization, command);
+        actions.extend(context_menu(
+            response,
+            Trigger::Widget,
+            self.palette,
+            || {
+                entries()
+                    .into_iter()
+                    .map(|entry| match entry {
+                        ProjectMenuEntry::Command(c) => command(c),
+                        ProjectMenuEntry::Separator => Entry::Separator,
+                        ProjectMenuEntry::Submenu {
+                            label,
+                            enabled,
+                            children,
+                        } => Entry::Submenu {
+                            label: self.localization.text(label),
+                            enabled,
+                            entries: children.into_iter().map(command).collect(),
+                        },
+                    })
+                    .collect()
+            },
+        ));
     }
 
     pub(in crate::ui) fn tree_path_popup(

@@ -4,6 +4,7 @@ mod text;
 
 use super::super::{
     Studio,
+    action_popup::{self, Entry, Trigger},
     scroll::{self, IslandScrollArea},
     widgets::{color, section},
 };
@@ -11,7 +12,7 @@ use super::{folding::Marker, gutter, viewport::Viewport};
 use crate::ui::keymap;
 use crate::{
     localization::Key,
-    presentation::{Action, EditorNbt},
+    presentation::{Action, EditorNbt, Icon},
     theme::metrics,
     workspace::FileId,
 };
@@ -677,28 +678,33 @@ impl Studio {
                     }
                     response.clone().on_hover_text(hint);
                 }
-                response.context_menu(|ui| {
-                    for (column, key) in [
-                        (Column::Name, Key::NbtCopyName),
-                        (Column::Value, Key::NbtCopyValue),
-                    ] {
-                        let available = match (row, column) {
-                            (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
-                            (Row::Tag(_), Column::Value) => !container(node.kind),
-                            (Row::Element(..), Column::Value) => true,
-                            _ => false,
-                        };
-                        if ui
-                            .add_enabled(enabled && available, egui::Button::new(t.text(key)))
-                            .clicked()
-                        {
-                            if let Some(text) = copy_text(doc, row, column) {
-                                ui.ctx().copy_text(text);
+                let column =
+                    action_popup::context_menu(&response, Trigger::Widget, self.palette, || {
+                        [
+                            (Column::Name, Key::NbtCopyName),
+                            (Column::Value, Key::NbtCopyValue),
+                        ]
+                        .into_iter()
+                        .map(|(column, key)| {
+                            let available = match (row, column) {
+                                (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
+                                (Row::Tag(_), Column::Value) => !container(node.kind),
+                                (Row::Element(..), Column::Value) => true,
+                                _ => false,
+                            };
+                            Entry::Command {
+                                label: t.text(key),
+                                icon: Some(Icon::Copy),
+                                enabled: enabled && available,
+                                shortcut: None,
+                                action: column,
                             }
-                            ui.close();
-                        }
-                    }
-                });
+                        })
+                        .collect()
+                    });
+                if let Some(text) = column.and_then(|column| copy_text(doc, row, column)) {
+                    response.ctx.copy_text(text);
+                }
             }
         });
         if measured_width > state.max_width {

@@ -4,6 +4,14 @@ use super::{
     RGB, Rect, Request, Screen, Sense, Shape, Size, Status, Stroke, TerminalModel, Ui, color, egui,
     input, links, metrics, nerd_font, pos2, pure_ctrl, scrollbar, vec2,
 };
+use crate::{
+    presentation::Icon,
+    ui::{
+        action_popup::{self, Entry, Trigger},
+        keymap,
+    },
+};
+use msstudio::keymap::ActionId;
 use std::time::Duration;
 
 impl Pane {
@@ -292,39 +300,33 @@ impl Pane {
             && owner
             && (!self.active_running() || !screen.mode.intersects(Mode::MOUSE_MODE))
         {
-            response.context_menu(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(localization.text(Key::TerminalCopy)).shortcut_text(
-                            crate::ui::keymap::label(
-                                ui.ctx(),
-                                msstudio::keymap::ActionId::TerminalCopy,
-                            ),
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.request
-                        .set(self.sessions.active_id(self.group).map(Request::Copy));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.active_running(),
-                        egui::Button::new(localization.text(Key::TerminalPaste)).shortcut_text(
-                            crate::ui::keymap::label(
-                                ui.ctx(),
-                                msstudio::keymap::ActionId::TerminalPaste,
-                            ),
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.request
-                        .set(self.sessions.active_id(self.group).map(Request::Paste));
-                    ui.close();
-                }
+            let request = self.sessions.active_id(self.group).and_then(|tab| {
+                action_popup::context_menu(&response, Trigger::Widget, palette, || {
+                    let shortcut = |action| {
+                        let label = keymap::label(&response.ctx, action);
+                        (!label.is_empty()).then_some(label)
+                    };
+                    vec![
+                        Entry::Command {
+                            label: localization.text(Key::TerminalCopy),
+                            icon: Some(Icon::Copy),
+                            enabled: true,
+                            shortcut: shortcut(ActionId::TerminalCopy),
+                            action: Request::Copy(tab),
+                        },
+                        Entry::Command {
+                            label: localization.text(Key::TerminalPaste),
+                            icon: Some(Icon::Paste),
+                            enabled: self.active_running(),
+                            shortcut: shortcut(ActionId::TerminalPaste),
+                            action: Request::Paste(tab),
+                        },
+                    ]
+                })
             });
+            if request.is_some() {
+                self.request.set(request);
+            }
         }
     }
 }

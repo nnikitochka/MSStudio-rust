@@ -1,7 +1,7 @@
 //! Диалог выбора проекта поверх существующего рабочего экрана.
 
 use eframe::egui::{
-    Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, Rect, RichText,
+    Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, pos2, vec2,
 };
 use msstudio::projects::ServerRootId;
@@ -18,6 +18,7 @@ use crate::{
 
 use super::{
     Studio,
+    action_popup::{Entry, Trigger, context_menu},
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
     widgets::{color, section},
@@ -120,24 +121,29 @@ fn root_action_buttons(
 impl Studio {
     pub(super) fn root_context_menu(
         &self,
-        ui: &mut Ui,
+        response: &Response,
         controls: RootControls,
         actions: &mut Vec<Action>,
     ) {
-        for (key, action) in controls.commands {
-            if ui.button(self.localization.text(key)).clicked() {
-                actions.push(action);
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui
-            .button(self.localization.text(Key::MaterialsOpen))
-            .clicked()
-        {
-            actions.push(controls.materials);
-            ui.close();
-        }
+        actions.extend(context_menu(
+            response,
+            Trigger::Widget,
+            self.palette,
+            || {
+                controls
+                    .commands
+                    .into_iter()
+                    .map(|(key, action)| Entry::command(self.localization.text(key), action))
+                    .chain([
+                        Entry::Separator,
+                        Entry::command(
+                            self.localization.text(Key::MaterialsOpen),
+                            controls.materials,
+                        ),
+                    ])
+                    .collect()
+            },
+        ));
     }
 
     pub(super) fn root_repair_buttons(

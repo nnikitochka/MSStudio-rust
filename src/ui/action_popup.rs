@@ -1,4 +1,4 @@
-//! Общие метрики и строка меню действий Islands Dark.
+//! Единое контекстное меню Islands Dark и строка выбора пути.
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Shadow,
     Stroke, Style, Ui, WidgetInfo,
@@ -8,7 +8,12 @@ use eframe::egui::{
 
 use super::{icons::glyph, widgets::color};
 
+mod context;
 mod editor_icons;
+
+pub(super) use context::{
+    Entry, Trigger, context_menu, cursor_anchor, show_context, window_focused,
+};
 
 pub(super) const EDITOR_MENU_FONT: &str = "inter-reference-editor-popup";
 use crate::{
@@ -25,7 +30,7 @@ pub(super) fn idea_menu_style(style: &mut Style) {
     style.visuals.menu_corner_radius = metrics::PROJECT_MENU_CORNER_RADIUS.into();
 }
 
-pub(super) fn editor_menu_style(style: &mut Style) {
+fn context_style(style: &mut Style) {
     idea_menu_style(style);
     style.spacing.menu_margin =
         Margin::symmetric(metrics::EDITOR_MENU_OUTER_X, metrics::EDITOR_MENU_OUTER_Y);
@@ -39,7 +44,7 @@ pub(super) fn editor_menu_style(style: &mut Style) {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RowStyle {
+struct RowStyle {
     start: f32,
     end: f32,
     icon_gutter: f32,
@@ -54,7 +59,7 @@ impl RowStyle {
         editor: false,
     };
 
-    pub const fn editor(icons: bool) -> Self {
+    const fn context(icons: bool) -> Self {
         Self {
             start: metrics::EDITOR_MENU_TEXT_INSET,
             end: metrics::EDITOR_MENU_END_INSET,
@@ -86,38 +91,21 @@ impl RowStyle {
     }
 
     pub fn width(self, ui: &Ui, label: &str, shortcut: Option<&str>, submenu: bool) -> f32 {
-        if self.editor {
-            // В IDEA preferredSize — по самому широкому реальному пункту,
-            // с отдельными правилами для accelerator и стрелки каскада.
-            let gap = metrics::EDITOR_MENU_ITEM_GAP;
-            let label = self.text_width(ui, label).ceil();
-            let base = label + self.icon_gutter + 2. * metrics::EDITOR_MENU_ITEM_INNER_X + 4. * gap;
-            let width = base
-                + if submenu {
-                    16.
-                } else {
-                    shortcut.map_or(0., |text| self.text_width(ui, text).ceil() + 7. * gap)
-                };
-            // Внешние поля симметричны и чётны в сумме. Swing округляет
-            // preferred width каждого пункта до нечётного числа.
-            return width
-                + if (width as u32).is_multiple_of(2) {
-                    1.
-                } else {
-                    0.
-                };
-        }
-        let trailing = if submenu {
-            16.
-        } else {
-            shortcut.map_or(0., |text| self.text_width(ui, text))
-        };
-        self.start
-            + self.end
-            + self.icon_gutter
-            + self.text_width(ui, label)
-            + if trailing > 0. {
-                metrics::PROJECT_MENU_COLUMN_GAP + trailing
+        // IDEA задаёт ширину предпочтительного размера строки, отдельно
+        // учитывая accelerator и стрелку каскада.
+        let gap = metrics::EDITOR_MENU_ITEM_GAP;
+        let label = self.text_width(ui, label).ceil();
+        let base = label + self.icon_gutter + 2. * metrics::EDITOR_MENU_ITEM_INNER_X + 4. * gap;
+        let width = base
+            + if submenu {
+                16.
+            } else {
+                shortcut.map_or(0., |text| self.text_width(ui, text).ceil() + 7. * gap)
+            };
+        // Swing округляет preferred width пункта до нечётного числа.
+        width
+            + if (width as u32).is_multiple_of(2) {
+                1.
             } else {
                 0.
             }
@@ -131,10 +119,6 @@ impl RowStyle {
 pub(super) fn limit_width(ui: &Ui, width: f32) -> f32 {
     let margin = 2. * f32::from(metrics::PROJECT_MENU_OUTER_X) + 2.;
     width.min((ui.ctx().content_rect().width() - margin).max(1.))
-}
-
-pub(super) fn command_width(ui: &Ui, label: &str, shortcut: Option<&str>, submenu: bool) -> f32 {
-    RowStyle::PROJECT.width(ui, label, shortcut, submenu)
 }
 
 pub(super) fn separator(ui: &mut Ui, width: f32) {
@@ -151,7 +135,7 @@ pub(super) fn separator(ui: &mut Ui, width: f32) {
     );
 }
 
-pub(super) fn editor_separator(ui: &mut Ui, width: f32) {
+fn context_separator(ui: &mut Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(
         vec2(width, metrics::EDITOR_MENU_SEPARATOR_HEIGHT),
         Sense::hover(),
@@ -355,7 +339,7 @@ mod tests {
         use eframe::egui::{CornerRadius, Frame, Shape, StrokeKind};
 
         let mut style = Style::default();
-        editor_menu_style(&mut style);
+        context_style(&mut style);
         let frame = Frame::popup(&style);
         let content = Rect::from_min_size(pos2(20., 30.), vec2(200., 100.));
         let outer = content.expand2(vec2(8., 6.));
@@ -382,16 +366,16 @@ mod tests {
     }
 
     #[test]
-    fn editor_popup_width_reserves_reference_columns_without_changing_tree_style() {
+    fn context_width_reserves_reference_columns_without_changing_path_picker_style() {
         let context = eframe::egui::Context::default();
         super::super::widgets::configure_theme(&context, &ISLAND_DARK);
         context
             .run_headless_ui(eframe::egui::RawInput::default(), |ui| {
-                let editor = RowStyle::editor(true);
+                let editor = RowStyle::context(true);
                 let label = "Вставить";
                 let base = editor.width(ui, label, None, false);
                 assert_eq!(
-                    base - RowStyle::editor(false).width(ui, label, None, false),
+                    base - RowStyle::context(false).width(ui, label, None, false),
                     18.
                 );
                 assert_eq!(editor.width(ui, label, None, true) - base, 16.);

@@ -3,29 +3,24 @@ use std::ops::Range;
 
 #[cfg(test)]
 use eframe::egui::Modifiers;
-use eframe::egui::{
-    Align, Context, Event, EventFilter, FocusDirection, Id, Key, Layout, Popup, PopupCloseBehavior,
-    PopupKind, Pos2, RectAlign, Ui,
-    containers::menu::{MenuConfig, MenuState, SubMenu},
-    vec2,
-};
+use eframe::egui::{Context, EventFilter, Id, Popup, Pos2, SetOpenCommand, Ui};
+#[cfg(test)]
+use eframe::egui::{Event, Key, vec2};
 use msstudio::keymap::ActionId;
 
 use crate::{
     presentation::{
         Action, EditorDocument, EditorInput, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner,
     },
-    theme::metrics,
     ui::{
         Studio,
-        action_popup::{
-            MenuRow, RowStyle, Trailing, editor_menu_style, editor_separator, limit_width,
-        },
+        action_popup::{Entry, cursor_anchor, show_context},
         keymap,
     },
 };
 
 use super::{DocumentUpdate, surface};
+pub(super) use crate::ui::action_popup::window_focused;
 
 fn open_key() -> Id {
     Id::unique("editor-context-menu-owner")
@@ -42,8 +37,6 @@ struct Opened {
     position: Pos2,
     section: Option<Range<usize>>,
     moved_caret: bool,
-    child: Option<Id>,
-    suppressed_hover: Option<Id>,
 }
 
 impl Opened {
@@ -142,7 +135,7 @@ pub(super) fn show(
     };
     let mut batch = None;
     let opening = hit.is_some();
-    let mut opened = if let Some(hit) = hit {
+    let opened = if let Some(hit) = hit {
         if !ui.is_enabled() || (!previously_open && Popup::is_any_open(ctx)) {
             return Outcome::Normal;
         }
@@ -164,19 +157,13 @@ pub(super) fn show(
         Opened {
             owner,
             snapshot,
-            position: hit.position
-                - vec2(
-                    0.,
-                    if hit.keyboard {
-                        0.
-                    } else {
-                        metrics::EDITOR_MENU_CURSOR_TOP
-                    },
-                ),
+            position: if hit.keyboard {
+                hit.position
+            } else {
+                cursor_anchor(hit.position)
+            },
             section: hit.section,
             moved_caret: moves,
-            child: None,
-            suppressed_hover: None,
         }
     } else if let Some(menu) = Opened::load(ctx).filter(|menu| {
         previously_open
@@ -207,48 +194,14 @@ pub(super) fn show(
         }
         return Outcome::Captured(batch);
     }
-    let mut escape = ctx.input(|input| input.key_pressed(Key::Escape));
-    let return_to_parent = if escape {
-        Some(Key::Escape)
-    } else {
-        ctx.input(|input| input.key_pressed(Key::ArrowLeft).then_some(Key::ArrowLeft))
-    };
-    if let Some(key) = return_to_parent
-        && let Some(control) = opened.child.take()
-    {
-        ctx.input_mut(|input| {
-            input.consume_key(input.modifiers, key);
-        });
-        MenuState::from_id(ctx, popup, |state| state.open_item = None);
-        ctx.memory_mut(|mem| {
-            mem.move_focus(FocusDirection::None);
-            mem.request_focus(control);
-        });
-        // Закрытый каскад не открывается заново под неподвижной мышью;
-        // новое движение, клик или команда входа снова его активируют.
-        opened.suppressed_hover = Some(control);
-        escape = false;
-    } else if ctx.input(|input| {
-        input.pointer.delta() != eframe::egui::Vec2::ZERO
-            || input.pointer.any_pressed()
-            || [Key::ArrowRight, Key::Enter, Key::Space]
-                .iter()
-                .any(|key| input.key_pressed(*key))
-    }) {
-        opened.suppressed_hover = None;
-    }
-    let mut chosen = None;
-    let shown = Popup::new(popup, ctx.clone(), opened.position, ui.layer_id())
+    let popup_view = Popup::new(popup, ctx.clone(), opened.position, ui.layer_id())
         .anchor_widget(owner)
-        .kind(PopupKind::Menu)
-        .align(RectAlign::BOTTOM_START)
-        .layout(Layout::top_down_justified(Align::Min))
-        .style(editor_menu_style)
-        .open_memory(opening.then_some(eframe::egui::SetOpenCommand::Bool(true)))
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| draw(studio, ui, &entries, &mut chosen, opened.suppressed_hover));
-    opened.child = shown.and_then(|shown| shown.inner);
-    if let Some(intent) = chosen {
+        .open_memory(opening.then_some(SetOpenCommand::Bool(true)));
+    let result = show_context(popup_view, ctx, studio.palette, opening, || {
+        let bindings = keymap::active(ctx);
+        menu_entries(studio.localization, &bindings, entries)
+    });
+    if let Some(intent) = result.action {
         Popup::close_id(ctx, popup);
         surface::request_editor_focus(ctx, owner);
         actions.push(Action::FocusEditor);
@@ -264,7 +217,7 @@ pub(super) fn show(
         if let Some(input) = input {
             batch = Some(Ok(snapshot.batch(vec![input])));
         }
-    } else if escape {
+    } else if result.escape {
         surface::request_editor_focus(ctx, owner);
     }
     if Popup::is_id_open(ctx, popup) {
@@ -291,115 +244,34 @@ fn shortcut(
     (!value.is_empty()).then_some(value)
 }
 
-fn draw(
-    studio: &Studio,
-    ui: &mut Ui,
-    entries: &[EditorMenuEntry],
-    chosen: &mut Option<EditorMenuIntent>,
-    suppressed_hover: Option<Id>,
-) -> Option<Id> {
-    let style = RowStyle::editor(
-        entries
-            .iter()
-            .any(|entry| matches!(entry, EditorMenuEntry::Command { icon: Some(_), .. })),
-    );
-    let bindings = keymap::active(ui.ctx());
-    let width = limit_width(
-        ui,
-        entries.iter().fold(0.0_f32, |width, entry| {
-            width.max(match *entry {
-                EditorMenuEntry::Command { label, intent, .. } => style.width(
-                    ui,
-                    studio.localization.text(label),
-                    shortcut(&bindings, intent, label).as_deref(),
-                    false,
-                ),
-                EditorMenuEntry::Submenu(label, _) => {
-                    style.width(ui, studio.localization.text(label), None, true)
-                }
-                EditorMenuEntry::Separator => 0.,
-            })
-        }),
-    )
-    .ceil();
-    ui.set_width(width);
-    let mut child = None;
-    for entry in entries {
-        match *entry {
+fn menu_entries(
+    localization: crate::localization::Localization,
+    bindings: &keymap::Bindings,
+    entries: Vec<EditorMenuEntry>,
+) -> Vec<Entry<'static, EditorMenuIntent>> {
+    entries
+        .into_iter()
+        .map(|entry| match entry {
             EditorMenuEntry::Command {
                 label,
                 icon,
                 intent,
                 enabled,
-            } => {
-                let shortcut = shortcut(&bindings, intent, label);
-                let r = style.row(
-                    ui,
-                    studio.palette,
-                    width,
-                    MenuRow {
-                        label: studio.localization.text(label),
-                        icon,
-                        enabled,
-                        trailing: shortcut
-                            .as_deref()
-                            .map_or(Trailing::None, Trailing::Shortcut),
-                    },
-                );
-                if enabled && r.clicked() {
-                    *chosen = Some(intent);
-                    ui.close();
-                    break;
-                }
-            }
-            EditorMenuEntry::Submenu(label, ref items) => {
-                let response = style.row(
-                    ui,
-                    studio.palette,
-                    width,
-                    MenuRow {
-                        label: studio.localization.text(label),
-                        icon: None,
-                        enabled: true,
-                        trailing: Trailing::Arrow,
-                    },
-                );
-                if suppressed_hover == Some(response.id) {
-                    continue;
-                }
-                let shown = SubMenu::new()
-                    .config(
-                        MenuConfig::new()
-                            .style(editor_menu_style)
-                            .submenu_gap(metrics::EDITOR_MENU_SUBMENU_OVERLAP),
-                    )
-                    .show(ui, &response, |ui| {
-                        draw(studio, ui, items, chosen, None);
-                    });
-                if shown.is_some()
-                    && MenuState::from_ui(ui, |state, _| {
-                        state.open_item == Some(SubMenu::id_from_widget_id(response.id))
-                    })
-                {
-                    child = Some(response.id);
-                }
-            }
-            EditorMenuEntry::Separator => editor_separator(ui, width),
-        }
-    }
-    child
-}
-
-/// Не закрываем popup на движение мыши из строки в дочернее меню.
-/// Потеря фокуса ОС закрывает всю цепочку, не оставляя захвата клавиш.
-pub(super) fn window_focused(ctx: &Context) -> bool {
-    ctx.input(|input| {
-        input.focused
-            && !input
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::WindowFocused(false)))
-    })
+            } => Entry::Command {
+                label: localization.text(label),
+                icon,
+                enabled,
+                shortcut: shortcut(bindings, intent, label),
+                action: intent,
+            },
+            EditorMenuEntry::Submenu(label, children) => Entry::Submenu {
+                label: localization.text(label),
+                enabled: true,
+                entries: menu_entries(localization, bindings, children),
+            },
+            EditorMenuEntry::Separator => Entry::Separator,
+        })
+        .collect()
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]

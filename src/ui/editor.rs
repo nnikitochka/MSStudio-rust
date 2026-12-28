@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align, Button, Color32, FontId, Id, Layout, PointerButton, Rect, Role, Sense, Stroke,
-    StrokeKind, Ui, WidgetInfo,
+    Align, Color32, FontId, Id, Layout, PointerButton, Rect, Role, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo,
     emath::GuiRounding,
     pos2,
     text::{LayoutJob, TextFormat},
@@ -17,6 +17,7 @@ use crate::{
 
 use super::{
     Studio,
+    action_popup::{self, Entry, Trigger},
     icons::{Icon, glyph},
     project::file_icon,
     scroll,
@@ -393,20 +394,25 @@ impl Studio {
         }
 
         // ПКМ адресован вкладке под мышью, даже если выбрана другая вкладка.
-        container.container_context_menu(|ui| {
-            for item in &tab.context {
-                if ui
-                    .add_enabled(
-                        item.enabled,
-                        Button::new(self.localization.text(item.label)),
-                    )
-                    .clicked()
-                {
-                    actions.push(item.action);
-                    ui.close();
-                }
-            }
-        });
+        if let Some(action) =
+            action_popup::context_menu(&container, Trigger::Container, palette, || {
+                tab.context
+                    .iter()
+                    .map(|item| Entry::Command {
+                        label: self.localization.text(item.label),
+                        icon: item.icon,
+                        enabled: item.enabled,
+                        shortcut: item
+                            .shortcut
+                            .map(|id| super::keymap::label(&container.ctx, id))
+                            .filter(|label| !label.is_empty()),
+                        action: item.action,
+                    })
+                    .collect()
+            })
+        {
+            actions.push(action);
+        }
         rect
     }
 
