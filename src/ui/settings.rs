@@ -426,7 +426,7 @@ impl Studio {
             });
         }
         if geometry.dragging {
-            // Захват рамки не должен одновременно подтверждать черновик.
+            // Жест окна не должен одновременно подтверждать черновик.
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     !matches!(

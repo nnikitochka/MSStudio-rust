@@ -518,10 +518,10 @@ impl Geometry {
         let title = header
             .intersect(outer.shrink(EDGE))
             .with_min_y(header.top().max(outer.top() + CORNER));
-        ui.interact(title, Gesture::Move.id(id), Sense::drag())
+        ui.interact(title, Gesture::Move.id(id), Sense::DRAG)
             .on_hover_and_drag_cursor(CursorIcon::Move);
         if divider.is_positive() && self.sidebar.max > self.sidebar.min {
-            ui.interact(divider, Gesture::Divider.id(id), Sense::drag())
+            ui.interact(divider, Gesture::Divider.id(id), Sense::DRAG)
                 .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
         }
         for edge in Edges::ALL {
