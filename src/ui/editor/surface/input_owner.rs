@@ -67,6 +67,13 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::NavigateStickyScope(closed, ..)
         | Action::ToggleFold(closed, ..)
         | Action::ExpandFold(closed, ..) => closed == file,
+        // Адресные команды общей строки состояния работают с фоновым
+        // запросом, не переключая документ или владельца ввода.
+        Action::Resource(
+            crate::presentation::ResourceAction::CancelCatalogOperation(_)
+            | crate::presentation::ResourceAction::CancelPreloadOperation(_)
+            | crate::presentation::ResourceAction::ResumePreloadOperation(_),
+        ) => false,
         Action::PageLargeFile(..)
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)
