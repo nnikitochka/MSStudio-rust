@@ -355,6 +355,7 @@ fn java_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
     fn refresh_row_does_not_consume_the_modal_viewport() {
