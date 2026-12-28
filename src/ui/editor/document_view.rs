@@ -923,7 +923,7 @@ impl Studio {
                 },
             )
         });
-        if overview.is_none() {
+        if overview.is_none() || composing {
             overview_stripe::cancel_press(ui.ctx());
         }
         let obscured = |position| {
@@ -1008,6 +1008,7 @@ impl Studio {
             }
             let target = overview
                 .as_ref()
+                .filter(|_| !composing)
                 .and_then(|layout| layout.interact(self, ui, active, obscured, Some(&mut surface)));
             let input = surface.finish(ui, &palette.editor, actions, Some(&self.clipboard));
             if let Some(target) = target
