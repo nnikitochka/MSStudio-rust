@@ -171,6 +171,7 @@ fn picker(
             .close_behavior(eframe::egui::PopupCloseBehavior::CloseOnClickOutside)
             .wrap_mode(TextWrapMode::Truncate)
             .show_ui(ui, |ui| {
+                ui.set_min_width(180.);
                 ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
                 if ui
                     .add(
@@ -233,9 +234,15 @@ fn toolbar(
     if !rect.is_positive() {
         return;
     }
+    let narrow = show_zoom && rect.width() < 260.;
     let controls_width = if show_zoom {
-        rect.width()
-            .min(if rect.width() < 365. { 170. } else { 200. })
+        rect.width().min(if narrow {
+            30.
+        } else if rect.width() < 365. {
+            170.
+        } else {
+            200.
+        })
     } else {
         0.
     };
@@ -283,6 +290,69 @@ fn toolbar(
     );
     buttons.spacing_mut().item_spacing.x = 4.;
     buttons.spacing_mut().button_padding = vec2(5., 4.);
+    if narrow {
+        // В узкой рабочей области поиск остаётся самостоятельным полем,
+        // а все кнопки масштаба доступны без обрезания в одном меню.
+        let active = scene.is_some();
+        let center = rect.center();
+        buttons
+            .menu_button("⋯", |ui| {
+                ui.set_min_width(170.);
+                if pick.width() <= 36.
+                    && let Some(board) = &model.board
+                    && let Some(choice) = picker(
+                        ui,
+                        view,
+                        &board.graph,
+                        model.selected,
+                        !model.updating && model.failure.is_none(),
+                        t,
+                    )
+                {
+                    if let Some(node) = choice
+                        && let Some(scene) = scene
+                        && scene.nodes.is_none()
+                        && let Some(card) = scene.layout.cards.get(node)
+                    {
+                        view.camera.center_card(*card);
+                    }
+                    actions.push(PluginBoardAction::Select(choice));
+                }
+                if ui
+                    .add_enabled(active, Button::new(t.text(Key::PluginBoardFit)))
+                    .clicked()
+                {
+                    view.camera.fit();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(active, Button::new(t.text(Key::PluginBoardZoomIn)))
+                    .clicked()
+                {
+                    view.camera
+                        .zoom_at(Rect::from_center_size(center, Vec2::ZERO), center, 1.25);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(active, Button::new(t.text(Key::PluginBoardZoomOut)))
+                    .clicked()
+                {
+                    view.camera
+                        .zoom_at(Rect::from_center_size(center, Vec2::ZERO), center, 0.8);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(active, Button::new(t.text(Key::PluginBoardOriginal)))
+                    .clicked()
+                {
+                    view.camera.original();
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(t.text(Key::PluginBoardCanvasHint));
+        return;
+    }
     let active = scene.is_some();
     let center = rect.center();
     if buttons
@@ -600,7 +670,10 @@ impl Studio {
                 );
             }
         }
-        let switch_width = footer_rect.width().min(if compact { 78. } else { 104. });
+        let switch_width = (footer_rect.width() - 28.)
+            .max(40.)
+            .min(if compact { 78. } else { 104. })
+            .min(footer_rect.width());
         let mut footer = section(
             ui,
             "plugin-board-footer",
@@ -615,7 +688,10 @@ impl Studio {
         if footer
             .add_enabled(
                 view.details_open || model.selected.is_some() || model.selected_edge.is_some(),
-                Button::new(switch).min_size(vec2(64_f32.min(switch_width), 24.)),
+                Button::new(switch).truncate().min_size(vec2(
+                    64_f32.min(switch_width),
+                    footer_rect.height().min(24.),
+                )),
             )
             .clicked()
         {
