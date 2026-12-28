@@ -428,6 +428,14 @@ fn installation_aliases_keep_lexical_identity_and_validate_retargeting() {
             .any(|row| row.path == lexical && row.alias && row.label == "Java 17")
     );
     assert_eq!(resolve_alias_java(&lexical, &root), Ok(first.clone()));
+    let path_only = discover(
+        locations::Locations {
+            exact: vec![lexical.clone()],
+            ..Default::default()
+        },
+        &root,
+    );
+    assert!(path_only.iter().any(|row| row.path == lexical && row.alias));
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(installs.join("b"), &alias).unwrap();
     assert_eq!(resolve_alias_java(&lexical, &root), Ok(second));

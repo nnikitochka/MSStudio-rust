@@ -211,7 +211,7 @@ fn discover(locations: locations::Locations, root: &Path) -> Vec<JavaCandidate> 
         mac_bundles: cfg!(target_os = "macos"),
     };
     for path in locations.exact {
-        scan.add(&path, !named_java(&path));
+        scan.add(&path, true);
     }
     for path in locations.installations {
         if scan.done() {
@@ -467,6 +467,17 @@ fn installation_alias(
     root: &Path,
     mac_bundles: bool,
 ) -> Option<PathBuf> {
+    // PATH может указывать в bin стабильного alias home. Нельзя считать
+    // отдельную ссылку /usr/bin/java перенаправлением всей установки.
+    let input = if named_java(input) {
+        let bin = input.parent()?;
+        if bin.file_name()? != OsStr::new("bin") {
+            return None;
+        }
+        bin.parent()?
+    } else {
+        input
+    };
     // Не повторяем чтение метаданных или архива: только сравниваем путь к
     // уже подтверждённому бинарнику. Для обычной установки это O(1).
     let layouts: &[&str] = if mac_bundles {
