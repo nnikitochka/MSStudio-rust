@@ -206,18 +206,32 @@ fn arrow(painter: &Painter, tip: Pos2, previous: Pos2, ink: Color32, zoom: f32, 
     ));
 }
 
-fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<Hover> {
-    if !view.contains(pointer) {
+fn bridge_mask(a: Pos2, b: Pos2, zoom: f32, view: Rect) -> Option<Rect> {
+    if a.y != b.y {
         return None;
     }
-    for (index, card) in scene.layout.cards.iter().enumerate() {
-        if camera.rect(view, *card).contains(pointer) {
-            return Some(Hover::Node(scene.node(index)));
-        }
+    let trim = BRIDGE_TRIM as f32 * zoom;
+    let half = BRIDGE_HALF_HEIGHT as f32 * zoom;
+    let left = a.x.min(b.x) + trim;
+    let right = a.x.max(b.x) - trim;
+    if left >= right {
+        return None;
     }
-    let mut best: Option<(f32, bool, usize)> = None;
+    let mask = Rect::from_min_max(pos2(left, a.y - half), pos2(right, a.y + half)).intersect(view);
+    mask.is_positive().then_some(mask)
+}
+
+#[derive(Clone, Copy)]
+struct EdgeHit {
+    distance: f32,
+    projection: Pos2,
+    route: usize,
+}
+
+fn edge_at(camera: &Camera, view: Rect, layout: &BoardLayout, pointer: Pos2) -> Option<usize> {
+    let (mut horizontal, mut vertical): (Option<EdgeHit>, Option<EdgeHit>) = (None, None);
     let limit = (camera.zoom * 3.).clamp(2., 6.);
-    for route in &scene.layout.routes {
+    for route in &layout.routes {
         for pair in route.points.windows(2) {
             let a = camera.point(view, pair[0]);
             let b = camera.point(view, pair[1]);
@@ -227,19 +241,56 @@ fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<H
             let delta = b - a;
             let within =
                 ((pointer - a).dot(delta) / delta.length_sq().max(f32::EPSILON)).clamp(0., 1.);
-            let distance = pointer.distance(a + delta * within);
-            let horizontal = a.y == b.y;
-            // При пересечении верхняя горизонталь получает приоритет:
-            // вертикальная линия в этом месте визуально прервана.
-            if distance <= limit
-                && best
-                    .is_none_or(|(old, h, _)| distance < old || distance == old && horizontal && !h)
-            {
-                best = Some((distance, horizontal, scene.relation(route.edge).0));
+            let projection = a + delta * within;
+            let distance = pointer.distance(projection);
+            let best = if a.y == b.y {
+                &mut horizontal
+            } else {
+                &mut vertical
+            };
+            if distance <= limit && best.is_none_or(|old| distance < old.distance) {
+                *best = Some(EdgeHit {
+                    distance,
+                    projection,
+                    route: route.edge,
+                });
             }
         }
     }
-    best.map(|(_, _, index)| Hover::Edge(index))
+    if let Some(under) = vertical
+        && horizontal.is_none_or(|upper| under.distance < upper.distance)
+    {
+        // Проверяем ту же маску, которой рисуется просвет. Ближайшая
+        // вертикаль в просвете невидима и не должна перехватывать подсказку.
+        // Второй проход линейный и выполняется лишь при наведении.
+        let masked = layout.routes.iter().any(|route| {
+            route.points.windows(2).any(|pair| {
+                bridge_mask(
+                    camera.point(view, pair[0]),
+                    camera.point(view, pair[1]),
+                    camera.zoom,
+                    view,
+                )
+                .is_some_and(|mask| mask.contains(under.projection))
+            })
+        });
+        if !masked {
+            return Some(under.route);
+        }
+    }
+    horizontal.map(|upper| upper.route)
+}
+
+fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<Hover> {
+    if !view.contains(pointer) {
+        return None;
+    }
+    for (index, card) in scene.layout.cards.iter().enumerate() {
+        if camera.rect(view, *card).contains(pointer) {
+            return Some(Hover::Node(scene.node(index)));
+        }
+    }
+    edge_at(camera, view, scene.layout, pointer).map(|edge| Hover::Edge(scene.relation(edge).0))
 }
 
 fn edge_ink(
@@ -287,16 +338,7 @@ fn draw_routes(
                     }
                     let a = camera.point(view, pair[0]);
                     let b = camera.point(view, pair[1]);
-                    let trim = BRIDGE_TRIM as f32 * camera.zoom;
-                    let half = BRIDGE_HALF_HEIGHT as f32 * camera.zoom;
-                    let left = a.x.min(b.x) + trim;
-                    let right = a.x.max(b.x) - trim;
-                    if left >= right {
-                        continue;
-                    }
-                    let mask = Rect::from_min_max(pos2(left, a.y - half), pos2(right, a.y + half))
-                        .intersect(view);
-                    if mask.is_positive() {
+                    if let Some(mask) = bridge_mask(a, b, camera.zoom, view) {
                         painter.rect_filled(mask, 0., color(palette.island));
                     }
                 }
@@ -561,6 +603,51 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_hover_uses_visible_route_at_and_near_crossing() {
+        use msstudio_projects::plugin_graph::layout::Route;
+
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(200., 200.));
+        let layout = BoardLayout {
+            cards: vec![],
+            routes: vec![
+                Route {
+                    edge: 0,
+                    points: vec![WorldPoint { x: 50, y: 0 }, WorldPoint { x: 50, y: 100 }],
+                },
+                Route {
+                    edge: 1,
+                    points: vec![WorldPoint { x: 0, y: 50 }, WorldPoint { x: 100, y: 50 }],
+                },
+            ],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+        };
+        let mut camera = Camera::default();
+        camera.prepare(view, layout.bounds);
+        for zoom in [0.85, 1., 2., 3.] {
+            camera.zoom = zoom;
+            let middle = camera.screen(view, 50., 50.);
+            let half = BRIDGE_HALF_HEIGHT as f32 * zoom;
+            // И точное пересечение, и весь видимый просвет принадлежат
+            // верхней стрелке. За просветом вертикаль опять доступна.
+            for y in [-0.75 * half, 0., 0.75 * half] {
+                assert_eq!(
+                    edge_at(&camera, view, &layout, middle + vec2(0., y)),
+                    Some(1)
+                );
+            }
+            assert_eq!(
+                edge_at(&camera, view, &layout, middle + vec2(0., half + 2.)),
+                Some(0)
+            );
+        }
+    }
+
     #[test]
     fn cursor_anchored_zoom_preserves_world_point_and_pan() {
         let view = Rect::from_min_size(pos2(20., 50.), vec2(880., 510.));
