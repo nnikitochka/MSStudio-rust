@@ -152,7 +152,8 @@ impl Studio {
             super::continuous_text::clear(ui.ctx());
         }
         let text_document = model.document.as_ref().filter(|_| {
-            model.log.as_ref().is_none_or(|log| !log.active)
+            model.plugin_board.as_ref().is_none_or(|tab| !tab.selected)
+                && model.log.as_ref().is_none_or(|log| !log.active)
                 && model.large_text.is_none()
                 && model.image.is_none()
                 && nbt_model.is_none()
