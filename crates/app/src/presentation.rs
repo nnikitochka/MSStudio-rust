@@ -63,12 +63,14 @@ pub use plugins::{PluginRow, PluginsModel};
 #[cfg(any(test, feature = "test-support"))]
 pub use problems::fixture_with_problem;
 pub use problems::{ProblemsModel, diagnostic_error_key};
+#[cfg(test)]
+pub use projects::JavaDownloadSignal;
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::RunSettingsTask;
 pub use projects::display_native_path;
 pub use projects::{
-    ArgumentTable, HeapKind, JavaDownloadAction, JavaDownloadModel, RunSettingsAction,
-    RunSettingsModel, RunSettingsTab,
+    ArgumentTable, HeapKind, JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction,
+    JavaDownloadModel, RunSettingsAction, RunSettingsModel, RunSettingsTab,
 };
 pub use projects::{
     BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,

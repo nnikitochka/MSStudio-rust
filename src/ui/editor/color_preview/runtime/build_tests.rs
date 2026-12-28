@@ -246,10 +246,10 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
     else {
         panic!("не открылись параметры запуска");
     };
-    let assert_frozen = |state: &Presentation| {
+    let assert_painted = |state: &Presentation, worker_busy: bool| {
         let active = state.model().editor.document.unwrap();
         assert!(active.document_editable);
-        assert!(!active.editable);
+        assert_eq!(active.editable, !worker_busy);
         assert_eq!(state.color_preview_target(), Some(target));
         assert!(active.document.text.same_identity(&document.document.text));
         assert_eq!(active.caret, document.caret);
@@ -264,14 +264,14 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
         painted
     };
     runtime.sync(&ctx, &mut state);
-    assert_eq!(assert_frozen(&state), displayed);
+    assert_eq!(assert_painted(&state, true), displayed);
     assert!(Arc::ptr_eq(
         &original,
         &super::super::row(&ctx, &document, 0).unwrap().0
     ));
     assert!(accepts_batch(&ctx, &replacement));
     publish_prepared(&mut runtime, &ctx, &mut state, replacement);
-    let ready = assert_frozen(&state);
+    let ready = assert_painted(&state, true);
     assert!(super::super::row(&ctx, &document, 1).is_some());
     let replacement_row = super::super::row(&ctx, &document, 0).unwrap().0;
     assert!(!Arc::ptr_eq(&original, &replacement_row));
@@ -288,7 +288,7 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
         Effect::Project(ProjectOperation::DiscoverRunJava(_))
     ));
     runtime.sync(&ctx, &mut state);
-    assert_eq!(assert_frozen(&state), ready);
+    assert_eq!(assert_painted(&state, true), ready);
     assert!(Arc::ptr_eq(
         &replacement_row,
         &super::super::row(&ctx, &document, 0).unwrap().0
@@ -297,19 +297,32 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
         task: task.clone(),
         candidates: Vec::new(),
     });
-    assert!(matches!(
-        state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Open)),
-        Effect::Project(ProjectOperation::LoadJavaCatalog { .. })
-    ));
+    let Effect::Project(ProjectOperation::LoadJavaCatalog {
+        task,
+        kind,
+        feature,
+        force,
+        signal,
+    }) = state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Open))
+    else {
+        panic!("не открыт каталог Java");
+    };
     runtime.sync(&ctx, &mut state);
-    assert_eq!(assert_frozen(&state), ready);
+    assert!(!state.project_busy());
+    assert_eq!(assert_painted(&state, false), ready);
     assert!(Arc::ptr_eq(
         &replacement_row,
         &super::super::row(&ctx, &document, 0).unwrap().0
     ));
     assert!(take_request(&ctx).is_none());
-    state.complete_project(ProjectCompletion::JavaCatalogLoaded {
-        task,
+    state.complete_java_catalog_event(crate::presentation::JavaCatalogEvent::Final {
+        request: crate::presentation::JavaCatalogRequest {
+            task,
+            kind,
+            feature,
+            force,
+            signal,
+        },
         result: Err(msstudio::java_download::JavaDownloadError::Network),
     });
     state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Cancel));
