@@ -102,6 +102,32 @@ fn reduction_never_removes_hard_using_soft_witness_and_stays_deterministic() {
 }
 
 #[test]
+fn launcher_only_paperclip_does_not_certify_loader_or_missing_dependencies() {
+    let a = artifacts(
+        ServerCoreKind::Paperclip,
+        vec![
+            jar("A", &[("B", true), ("Absent", true)]),
+            jar("B", &[("A", true)]),
+        ],
+        true,
+    );
+    let graph = build_graph(&a, || false).unwrap();
+    assert!(!graph.runtime_known && graph.complete);
+    assert_eq!(graph.displayed.len(), 3);
+    assert!(
+        graph
+            .relations
+            .iter()
+            .all(|relation| !relation.cyclic && relation.reciprocal.is_none())
+    );
+    let missing = graph.relations[relation(&graph, "A", "Absent")].target;
+    assert_eq!(graph.nodes[missing].status, NodeStatus::Unknown);
+    assert!(graph.issues().is_empty());
+    let launch = plugin_launch_issues(&a, false, || false).unwrap();
+    assert!(!launch.runtime_known && launch.issues.is_empty());
+}
+
+#[test]
 fn reciprocal_hard_cycle_is_one_route_soft_and_longer_cycles_are_not_collapsed() {
     let graph = build(vec![
         jar("A", &[("B", true)]),

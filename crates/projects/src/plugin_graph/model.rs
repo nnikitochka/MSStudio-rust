@@ -365,10 +365,13 @@ fn policy(core: &CoreDetection) -> Policy {
     };
     match core.kind {
         ServerCoreKind::Paper
-        | ServerCoreKind::Paperclip
         | ServerCoreKind::Purpur
         | ServerCoreKind::Leaf
         | ServerCoreKind::Folia => Policy::Paper,
+        // Один лаунчер Paperclip не подтверждает, какой загрузчик и
+        // дистрибутив находятся внутри. Показываем декларации, но не
+        // делаем выводов о фактической загрузке или отсутствии поставщика.
+        ServerCoreKind::Paperclip => Policy::Unknown,
         ServerCoreKind::Spigot | ServerCoreKind::CraftBukkit => {
             Policy::Exact(PluginPlatform::Bukkit)
         }
@@ -660,7 +663,7 @@ pub fn graph_signature(artifacts: &BuildArtifacts) -> GraphSignature {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    chunk(b"msstudio-plugin-graph-1");
+    chunk(b"msstudio-plugin-graph-2");
     chunk(&[u8::from(artifacts.plugins_complete())]);
     chunk(&serde_json::to_vec(artifacts.core()).expect("validated core metadata"));
     let mut jars: Vec<_> = artifacts.plugins().iter().collect();
