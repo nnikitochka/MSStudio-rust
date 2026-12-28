@@ -1,8 +1,8 @@
 //! Прокручиваемые тематические вкладки над независимой формой настроек.
 
 use eframe::egui::{
-    Color32, FontId, Id, Rect, RichText, Role, Sense, TextWrapMode, Ui, WidgetInfo, WidgetText,
-    emath::GuiRounding, style::ScrollAnimation, vec2,
+    Color32, FontId, Id, PointerButton, Rect, RichText, Role, Sense, TextWrapMode, Ui, WidgetInfo,
+    WidgetText, emath::GuiRounding, style::ScrollAnimation, vec2,
 };
 use msstudio::projects::ServerRootId;
 
@@ -97,6 +97,11 @@ pub(super) fn show(
             response.widget_info(|| {
                 WidgetInfo::selected(Role::Tab, ui.is_enabled(), row.selected, label)
             });
+            // Типизированное действие фокусирует панель в модели, но
+            // пользовательский виджет сам должен принять egui-фокус.
+            if response.clicked_by(PointerButton::Primary) {
+                response.request_focus();
+            }
             let highlighted = response.hovered() || response.has_focus();
             tabs::paint_card(ui, palette, card, row.selected, model.active, highlighted);
             let text_rect = rect.shrink2(vec2(LABEL_INSET, 0.));

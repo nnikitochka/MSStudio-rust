@@ -1,5 +1,5 @@
 use eframe::egui::{
-    Align, Context, Event, FullOutput, Layout, Modifiers, MouseWheelSource, MouseWheelUnit,
+    Align, Context, Event, FullOutput, Key, Layout, Modifiers, MouseWheelSource, MouseWheelUnit,
     PointerButton, Pos2, RawInput, ScrollArea, Shape, TouchPhase, pos2, scroll_area::State,
 };
 
@@ -112,6 +112,32 @@ impl Fixture {
         self.settle(enabled)
     }
 
+    fn click(&mut self, pos: Pos2) -> Vec<Action> {
+        self.frame(vec![Event::PointerMoved(pos)], true);
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(self.frame(vec![press(true)], true).1.is_empty());
+        self.frame(vec![press(false)], true).1
+    }
+
+    fn key(&mut self, key: Key) -> Vec<Action> {
+        self.frame(
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            true,
+        )
+        .1
+    }
+
     fn offset(&self) -> f32 {
         State::load(&self.context, scroll::state_id(ROLE, self.model.root))
             .unwrap()
@@ -168,16 +194,8 @@ fn narrow_groups_scroll_and_select_without_the_form_following() {
     assert!(scrolled > 100.);
     assert_eq!(fixture.form_offset(), 0.);
 
-    let press = |pressed| Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
-    fixture.frame(vec![Event::PointerMoved(pos)], true);
-    assert!(fixture.frame(vec![press(true)], true).1.is_empty());
     assert_eq!(
-        fixture.frame(vec![press(false)], true).1,
+        fixture.click(pos),
         [Action::SelectConfigurationGroup(Security)]
     );
     fixture.select(Security);
@@ -227,4 +245,23 @@ fn replacing_the_root_retires_its_scroll_state_and_reveals_current_selection() {
     let other_selection = fixture.settle(true);
     assert!(fixture.offset() > 100.);
     assert!(fully_visible_label(&other_selection, Security).is_some());
+}
+
+#[test]
+fn group_click_anchors_tab_and_enter_keyboard_navigation() {
+    use ConfigurationGroup::{General, Worlds};
+
+    let mut fixture = Fixture::new(540.);
+    let (initial, _) = fixture.frame(vec![], true);
+    let general = fully_visible_label(&initial, General).unwrap();
+    assert_eq!(
+        fixture.click(general),
+        [Action::SelectConfigurationGroup(General)]
+    );
+    fixture.frame(vec![Event::PointerMoved(pos2(600., 120.))], true);
+    assert!(fixture.key(Key::Tab).is_empty());
+    assert_eq!(
+        fixture.key(Key::Enter),
+        [Action::SelectConfigurationGroup(Worlds)]
+    );
 }
