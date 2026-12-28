@@ -223,9 +223,9 @@ pub(in crate::ui) fn take_rename_key(ctx: &Context, tree_focused: bool) -> bool 
     })
 }
 
-/// Абсолютный путь внутри открытого chooser. Не отнимает сочетание
+/// Абсолютный путь внутри открытого подменю. Не отнимает сочетание
 /// у закрывающегося popup или другого владельца ввода.
-pub(super) fn take_picker_absolute(ctx: &Context, popup_focused: bool) -> bool {
+pub(super) fn take_path_shortcut(ctx: &Context, popup_focused: bool) -> bool {
     if !popup_focused {
         return false;
     }
@@ -370,7 +370,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!take_picker_absolute(ui.ctx(), false));
+                assert!(!take_path_shortcut(ui.ctx(), false));
                 assert_eq!(take_context_keys(ui.ctx(), false), (false, false));
                 assert!(!take_rename_key(ui.ctx(), false));
                 assert_eq!(ui.ctx().input(|i| i.events.len()), 3);
@@ -396,7 +396,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!take_picker_absolute(ui.ctx(), true));
+                assert!(!take_path_shortcut(ui.ctx(), true));
                 assert!(!take_rename_key(ui.ctx(), true));
                 assert_eq!(take_context_keys(ui.ctx(), true), (false, false));
                 assert!(ui.ctx().input(|i| i.events.iter().any(|e| matches!(

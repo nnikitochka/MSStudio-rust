@@ -1,7 +1,7 @@
 //! Общая оболочка, раскладка и навигация контекстных меню.
 use eframe::egui::{
     Align, Context, Event, FocusDirection, Frame, Id, Key, Layout, Popup, PopupCloseBehavior,
-    PopupKind, Pos2, RectAlign, Response, ScrollArea, SetOpenCommand, Ui, Vec2,
+    PopupKind, Pos2, Rect, RectAlign, Response, ScrollArea, SetOpenCommand, Ui, Vec2,
     containers::{
         menu::{MenuConfig, MenuState, SubMenu},
         scroll_area::ScrollBarVisibility,
@@ -19,6 +19,14 @@ pub(in crate::ui) enum Entry<'a, T> {
         icon: Option<Icon>,
         enabled: bool,
         shortcut: Option<String>,
+        action: T,
+    },
+    Preview {
+        label: &'a str,
+        enabled: bool,
+        shortcut: Option<String>,
+        text: String,
+        activate: Option<fn(&Ui) -> bool>,
         action: T,
     },
     Submenu {
@@ -172,7 +180,16 @@ pub(in crate::ui) fn show_context<'a, T>(
         .layout(Layout::top_down_justified(Align::Min))
         .style(context_style)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| draw(ui, palette, entries(), &mut action, nav.suppressed_hover))
+        .show(|ui| {
+            draw(
+                ui,
+                palette,
+                entries(),
+                &mut action,
+                nav.suppressed_hover,
+                None,
+            )
+        })
         .and_then(|shown| shown.inner);
     let open = Popup::is_id_open(ctx, id);
     ctx.data_mut(|data| {
@@ -191,6 +208,7 @@ fn draw<T>(
     entries: Vec<Entry<'_, T>>,
     chosen: &mut Option<T>,
     suppressed_hover: Option<Id>,
+    cascade_anchor: Option<Rect>,
 ) -> Option<Id> {
     let style = RowStyle::context(
         entries
@@ -202,12 +220,39 @@ fn draw<T>(
             Entry::Command {
                 label, shortcut, ..
             } => style.width(ui, label, shortcut.as_deref(), false),
+            Entry::Preview {
+                label,
+                shortcut,
+                text,
+                ..
+            } => {
+                let base = style.width(ui, label, shortcut.as_deref(), false);
+                (base + style.text_width(ui, text).ceil() + metrics::PROJECT_MENU_COLUMN_GAP)
+                    .min(metrics::PROJECT_PATH_PREVIEW_MAX_WIDTH)
+            }
             Entry::Submenu { label, .. } => style.width(ui, label, None, true),
             Entry::Separator => 0.,
         })
     });
     let margin = Frame::popup(ui.style()).total_margin().sum();
-    let available = (ui.ctx().content_rect().size() - margin).max(Vec2::splat(1.));
+    let viewport = ui.ctx().content_rect();
+    let mut available = (viewport.size() - margin).max(Vec2::splat(1.));
+    if let Some(anchor) = cascade_anchor {
+        // Сжимаем именно предпросмотр раньше, чем egui придётся менять
+        // расположение. В совсем тесном окне название команды важнее.
+        let label_width = entries.iter().fold(0.0_f32, |width, entry| {
+            if let Entry::Preview { label, .. } = entry {
+                width.max(style.width(ui, label, None, false))
+            } else {
+                width
+            }
+        });
+        if label_width > 0. {
+            let side = (anchor.left() - viewport.left()).max(viewport.right() - anchor.right());
+            let gap = margin.x * 0.5 + metrics::EDITOR_MENU_SUBMENU_OVERLAP;
+            available.x = available.x.min((side - gap - margin.x).max(label_width));
+        }
+    }
     let needs_scroll = entries.iter().map(Entry::height).sum::<f32>() > available.y;
     if needs_scroll {
         // Полоса получает собственную колонку только при переполнении.
@@ -291,6 +336,40 @@ fn draw_rows<T>(
                     break;
                 }
             }
+            Entry::Preview {
+                label,
+                enabled,
+                shortcut,
+                text,
+                activate,
+                action,
+            } => {
+                let response = style
+                    .row(
+                        ui,
+                        palette,
+                        width,
+                        MenuRow {
+                            label,
+                            icon: None,
+                            enabled,
+                            trailing: Trailing::Preview {
+                                text: &text,
+                                shortcut: shortcut.as_deref(),
+                            },
+                        },
+                    )
+                    .on_hover_text(text);
+                scroll_to_focused(&response, scrollable);
+                if enabled
+                    && (response.clicked()
+                        || (!ui.is_sizing_pass() && activate.is_some_and(|activate| activate(ui))))
+                {
+                    *chosen = Some(action);
+                    ui.close();
+                    break;
+                }
+            }
             Entry::Submenu {
                 label,
                 enabled,
@@ -321,7 +400,14 @@ fn draw_rows<T>(
                             .submenu_gap(metrics::EDITOR_MENU_SUBMENU_OVERLAP),
                     )
                     .show(ui, &response, |ui| {
-                        draw(ui, palette, entries, chosen, None);
+                        draw(
+                            ui,
+                            palette,
+                            entries,
+                            chosen,
+                            None,
+                            Some(response.interact_rect),
+                        );
                     });
                 if shown.is_some()
                     && MenuState::from_ui(ui, |state, _| {

@@ -177,8 +177,17 @@ fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
     action(&mut state, &repo, Action::ManageProjects);
     project_action(&mut state, &repo, ProjectAction::Open(project_id));
 
+    let mut previous_root_copy = None;
     for root in project.roots() {
         action(&mut state, &repo, Action::SelectRoot(root.id()));
+        if let Some(copy) = previous_root_copy {
+            assert_eq!(state.dispatch(copy), Effect::Changed);
+            assert!(matches!(
+                state.project_status(),
+                Some((Key::ProjectRootBindingChanged, true))
+            ));
+            state.dispatch(Action::DismissProjectNotice);
+        }
         let tree = state.model().project.unwrap();
         let [row] = tree.rows.as_slice() else {
             panic!("each build has one file");
@@ -193,7 +202,11 @@ fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
             ProjectMenuEntry::Separator,
             ProjectMenuEntry::Command(cut_file),
             ProjectMenuEntry::Command(copy_file),
-            ProjectMenuEntry::Command(path),
+            ProjectMenuEntry::Submenu {
+                label: Key::TreeCopyPathReference,
+                enabled: true,
+                children: paths,
+            },
             ProjectMenuEntry::Command(paste_file),
             ProjectMenuEntry::Command(open),
             ProjectMenuEntry::Separator,
@@ -210,14 +223,12 @@ fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
         else {
             panic!("IDEA order");
         };
-        assert_eq!(
-            new_items[0].action,
-            Action::NewEntry(crate::domain::projects::EntryKind::File, Some(row.id))
-        );
-        assert_eq!(
-            new_items[1].action,
-            Action::NewEntry(crate::domain::projects::EntryKind::Directory, Some(row.id))
-        );
+        assert!(matches!(
+            new_items.as_slice(),
+            [ProjectMenuEntry::Command(file), ProjectMenuEntry::Command(folder)]
+                if file.action == Action::NewEntry(crate::domain::projects::EntryKind::File, Some(row.id))
+                    && folder.action == Action::NewEntry(crate::domain::projects::EntryKind::Directory, Some(row.id))
+        ));
         assert_eq!(rename.action, Action::RenameEntry(row.id));
         assert_eq!(
             rename.shortcut,
@@ -243,30 +254,34 @@ fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
             Some(msstudio_projects::keymap::ActionId::TreePaste)
         );
         assert_eq!(open.action, row.activate_action);
-        assert_eq!(path.action, Action::OpenTreePathPicker(row.id));
         let expected = root.path().join("config.yml");
+        assert!(matches!(paths[2], ProjectMenuEntry::Separator));
         for (index, kind, expected_path) in [
             (0, FilePathKind::Absolute, expected.to_str().unwrap()),
             (1, FilePathKind::Name, "config.yml"),
-            (2, FilePathKind::Relative, "config.yml"),
+            (3, FilePathKind::Relative, "config.yml"),
         ] {
-            assert_eq!(state.dispatch(path.action), Effect::Changed);
-            let choices = &state.tree_path_picker_model().unwrap().choices;
-            assert_eq!(choices[index].action, Action::ChooseTreePath(kind));
-            assert_eq!(choices[index].preview, expected_path);
-            assert!(choices[index].enabled);
-            let choose = choices[index].action;
-            assert_eq!(state.dispatch(Action::SelectRoot(root.id())), Effect::None);
+            let ProjectMenuEntry::Preview { command, text } = &paths[index] else {
+                panic!("копирование пути должно быть пунктом подменю");
+            };
+            assert!(
+                matches!(command.action, Action::CopyTreeMenuPath(_, actual) if actual == kind)
+            );
+            assert_eq!(text, expected_path);
+            assert!(command.enabled);
             assert_eq!(
-                state.dispatch(choose),
+                state.dispatch(command.action),
                 Effect::Clipboard(expected_path.into())
             );
-            assert!(state.tree_path_picker_model().is_none());
+            previous_root_copy = Some(command.action);
         }
-        for (command, target) in children.iter().zip([
+        for (entry, target) in children.iter().zip([
             ExternalOpenTarget::FileManager,
             ExternalOpenTarget::AssociatedApplication,
         ]) {
+            let ProjectMenuEntry::Command(command) = entry else {
+                panic!("команда открытия");
+            };
             let Effect::OpenExternal(request) = state.dispatch(command.action) else {
                 panic!("expected typed external operation");
             };
@@ -410,7 +425,10 @@ fn imported_tree_file_has_context_actions_and_external_completion_is_independent
 #[cfg(unix)]
 #[test]
 fn copying_non_unicode_paths_does_not_replace_original_bytes() {
-    use crate::{localization::Key, presentation::FilePathKind};
+    use crate::{
+        localization::Key,
+        presentation::{FilePathKind, ProjectMenuEntry, project_row_menu},
+    };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let sandbox = Sandbox::new();
@@ -434,6 +452,25 @@ fn copying_non_unicode_paths_does_not_replace_original_bytes() {
     let TreeId::File(file) = row.id else {
         panic!("expected one file");
     };
+    let menu = project_row_menu(&state, row);
+    let Some(ProjectMenuEntry::Submenu { children, .. }) = menu.into_iter().find(|entry| {
+        matches!(
+            entry,
+            ProjectMenuEntry::Submenu {
+                label: Key::TreeCopyPathReference,
+                ..
+            }
+        )
+    }) else {
+        panic!("отдельные команды выбора пути");
+    };
+    for choice in &children {
+        if let ProjectMenuEntry::Preview { command, text } = choice {
+            assert!(!command.enabled);
+            assert!(text.contains("config-") && !text.contains('�'));
+            assert_eq!(state.dispatch(command.action), Effect::Changed);
+        }
+    }
     for kind in [
         FilePathKind::Name,
         FilePathKind::Relative,

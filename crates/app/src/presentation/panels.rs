@@ -178,7 +178,7 @@ pub struct ContextCommand {
 }
 
 impl ContextCommand {
-    fn new(label: Key, action: Action) -> Self {
+    pub(super) fn new(label: Key, action: Action) -> Self {
         Self {
             label,
             action,
@@ -188,7 +188,7 @@ impl ContextCommand {
         }
     }
 
-    fn enabled(self, enabled: bool) -> Self {
+    pub(super) fn enabled(self, enabled: bool) -> Self {
         Self { enabled, ..self }
     }
 
@@ -199,7 +199,7 @@ impl ContextCommand {
         }
     }
 
-    fn shortcut(self, shortcut: ActionId) -> Self {
+    pub(super) fn shortcut(self, shortcut: ActionId) -> Self {
         Self {
             shortcut: Some(shortcut),
             ..self
@@ -209,11 +209,15 @@ impl ContextCommand {
 
 pub enum ProjectMenuEntry {
     Command(ContextCommand),
+    Preview {
+        command: ContextCommand,
+        text: String,
+    },
     Separator,
     Submenu {
         label: Key,
         enabled: bool,
-        children: [ContextCommand; 2],
+        children: Vec<Self>,
     },
 }
 
@@ -222,7 +226,6 @@ pub enum ProjectMenuEntry {
 pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMenuEntry> {
     use ProjectMenuEntry::{Command, Separator, Submenu};
     let mut entries = Vec::new();
-    let has_path = state.tree_path_available(row.id);
     let panel = if matches!(row.select_action, Action::SelectPluginNode(_)) {
         crate::workspace::TreePanel::Plugins
     } else {
@@ -269,6 +272,8 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         }
         return entries;
     }
+    let path_menu = state.tree_path_menu(row.id);
+    let has_path = path_menu.is_some();
     if state.file_tree_enabled() {
         entries.push(new_group(state, Some(row.id)));
         entries.push(Separator);
@@ -277,15 +282,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         if let Some(cut) = cut {
             entries.push(cut);
         }
-        if has_path {
-            entries.push(Command(
-                ContextCommand::new(
-                    Key::TreeCopyPathReference,
-                    Action::OpenTreePathPicker(row.id),
-                )
-                .enabled(!state.project_busy()),
-            ));
-        }
+        entries.extend(path_menu);
         if state.file_tree_enabled() {
             entries.push(Command(paste_command(state, Some(row.id))));
         }
@@ -317,13 +314,11 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                 .shortcut(ActionId::TreeCopy),
         ));
     }
-    entries.push(Command(
-        ContextCommand::new(
-            Key::TreeCopyPathReference,
-            Action::OpenTreePathPicker(row.id),
-        )
-        .enabled(has_path && !state.project_busy()),
-    ));
+    entries.push(path_menu.unwrap_or_else(|| Submenu {
+        label: Key::TreeCopyPathReference,
+        enabled: false,
+        children: Vec::new(),
+    }));
     if has_path && state.file_tree_enabled() {
         entries.push(Command(paste_command(state, Some(row.id))));
     }
@@ -346,16 +341,18 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
     entries.push(Submenu {
         label: Key::TreeOpenIn,
         enabled: has_path && state.external_open_available(),
-        children: [
-            ContextCommand::new(
-                Key::TreeRevealInFileManager,
-                Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
-            )
-            .icon(Icon::Folder),
-            ContextCommand::new(
+        children: vec![
+            Command(
+                ContextCommand::new(
+                    Key::TreeRevealInFileManager,
+                    Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
+                )
+                .icon(Icon::Folder),
+            ),
+            Command(ContextCommand::new(
                 Key::TreeOpenAssociatedApplication,
                 Action::OpenFileExternally(id, ExternalOpenTarget::AssociatedApplication),
-            ),
+            )),
         ],
     });
     entries
@@ -372,14 +369,18 @@ fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
     ProjectMenuEntry::Submenu {
         label: Key::TreeNew,
         enabled: state.new_entry_available(target),
-        children: [
-            ContextCommand::new(Key::TreeNewFile, Action::NewEntry(EntryKind::File, target))
-                .icon(Icon::File),
-            ContextCommand::new(
-                Key::TreeNewFolder,
-                Action::NewEntry(EntryKind::Directory, target),
-            )
-            .icon(Icon::Folder),
+        children: vec![
+            ProjectMenuEntry::Command(
+                ContextCommand::new(Key::TreeNewFile, Action::NewEntry(EntryKind::File, target))
+                    .icon(Icon::File),
+            ),
+            ProjectMenuEntry::Command(
+                ContextCommand::new(
+                    Key::TreeNewFolder,
+                    Action::NewEntry(EntryKind::Directory, target),
+                )
+                .icon(Icon::Folder),
+            ),
         ],
     }
 }

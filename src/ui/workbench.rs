@@ -35,7 +35,6 @@ impl Studio {
             || self.color_preview.progress.opened()
             || self.server_preflight.has_conflict()
             || self.presentation.name_model().is_some()
-            || self.presentation.tree_path_picker_model().is_some()
         {
             None
         } else {
@@ -274,14 +273,6 @@ impl Studio {
             return;
         }
         naming::clear_name_focus(ui.ctx());
-        if let Some(picker) = self.presentation.tree_path_picker_model() {
-            self.draw_frozen_workbench(ui, &layout, &model);
-            let actions = self.tree_path_popup(ui, picker);
-            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
-            self.apply_actions(ui.ctx(), actions);
-            return;
-        }
-        project::menu::clear_picker_anchor(ui.ctx());
         if let Some(settings) = self.presentation.settings_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             for action in self.settings_modal(ui, settings) {

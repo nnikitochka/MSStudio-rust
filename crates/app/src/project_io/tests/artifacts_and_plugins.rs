@@ -383,6 +383,48 @@ fn plugin_tree_operations_and_root_state_stay_with_the_initiating_panel() {
     action(&mut state, &repo, alpha);
     let source = plugins(&state, "config.yml");
     let beta = plugins(&state, "Beta");
+    // Оба варианта строки панели плагинов используют тот же каскад,
+    // а надпись и буфер сохраняют путь от корня сборки, не от plugins/.
+    for (row, relative) in [
+        (
+            &source,
+            std::path::Path::new("plugins")
+                .join("Alpha")
+                .join("config.yml"),
+        ),
+        (&beta, std::path::Path::new("plugins").join("Beta")),
+    ] {
+        use crate::{
+            localization::Key,
+            presentation::{ProjectMenuEntry, project_row_menu},
+        };
+        let expected = relative.to_str().unwrap();
+        let menu = project_row_menu(&state, row);
+        let Some(ProjectMenuEntry::Submenu {
+            enabled: true,
+            children,
+            ..
+        }) = menu.into_iter().find(|entry| {
+            matches!(
+                entry,
+                ProjectMenuEntry::Submenu {
+                    label: Key::TreeCopyPathReference,
+                    ..
+                }
+            )
+        })
+        else {
+            panic!("путь из панели плагинов должен быть каскадом");
+        };
+        let ProjectMenuEntry::Preview { command, text } = &children[3] else {
+            panic!("относительный путь плагина");
+        };
+        assert_eq!(text, expected);
+        assert_eq!(
+            state.dispatch(command.action),
+            Effect::Clipboard(expected.into())
+        );
+    }
     let (TreeId::File(file), TreeId::Folder(beta)) = (source.id, beta.id) else {
         panic!("expected actual file and folder");
     };

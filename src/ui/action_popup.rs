@@ -1,4 +1,4 @@
-//! Единое контекстное меню Islands Dark и строка выбора пути.
+//! Единое контекстное меню Islands Dark.
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Shadow,
     Stroke, Style, Ui, WidgetInfo,
@@ -21,17 +21,10 @@ use crate::{
     theme::{EDITOR_MENU_ARROW_COLOR, ISLAND_DARK, Palette, metrics},
 };
 
-pub(super) fn idea_menu_style(style: &mut Style) {
+fn context_style(style: &mut Style) {
     style.spacing.item_spacing = vec2(0., 0.);
-    style.spacing.menu_margin =
-        Margin::symmetric(metrics::PROJECT_MENU_OUTER_X, metrics::PROJECT_MENU_OUTER_Y);
     style.visuals.window_fill = color(ISLAND_DARK.popup);
     style.visuals.window_stroke = Stroke::new(1., color(ISLAND_DARK.outline));
-    style.visuals.menu_corner_radius = metrics::PROJECT_MENU_CORNER_RADIUS.into();
-}
-
-fn context_style(style: &mut Style) {
-    idea_menu_style(style);
     style.spacing.menu_margin =
         Margin::symmetric(metrics::EDITOR_MENU_OUTER_X, metrics::EDITOR_MENU_OUTER_Y);
     style.visuals.menu_corner_radius = metrics::EDITOR_MENU_CORNER_RADIUS.into();
@@ -48,22 +41,13 @@ struct RowStyle {
     start: f32,
     end: f32,
     icon_gutter: f32,
-    editor: bool,
 }
 
 impl RowStyle {
-    const PROJECT: Self = Self {
-        start: metrics::PROJECT_MENU_INNER_X,
-        end: metrics::PROJECT_MENU_INNER_X,
-        icon_gutter: metrics::PROJECT_MENU_ICON_GUTTER,
-        editor: false,
-    };
-
     const fn context(icons: bool) -> Self {
         Self {
             start: metrics::EDITOR_MENU_TEXT_INSET,
             end: metrics::EDITOR_MENU_END_INSET,
-            editor: true,
             icon_gutter: if icons {
                 metrics::PROJECT_MENU_ICON_GUTTER
             } else {
@@ -73,14 +57,10 @@ impl RowStyle {
     }
 
     fn font_id(self) -> FontId {
-        if self.editor {
-            FontId::new(
-                metrics::BODY_SIZE,
-                FontFamily::Name(EDITOR_MENU_FONT.into()),
-            )
-        } else {
-            FontId::proportional(metrics::BODY_SIZE)
-        }
+        FontId::new(
+            metrics::BODY_SIZE,
+            FontFamily::Name(EDITOR_MENU_FONT.into()),
+        )
     }
 
     fn text_width(self, ui: &Ui, value: &str) -> f32 {
@@ -116,25 +96,6 @@ impl RowStyle {
     }
 }
 
-pub(super) fn limit_width(ui: &Ui, width: f32) -> f32 {
-    let margin = 2. * f32::from(metrics::PROJECT_MENU_OUTER_X) + 2.;
-    width.min((ui.ctx().content_rect().width() - margin).max(1.))
-}
-
-pub(super) fn separator(ui: &mut Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(width, metrics::PROJECT_MENU_SEPARATOR_HEIGHT),
-        Sense::hover(),
-    );
-    ui.painter().line_segment(
-        [
-            rect.left_center() - vec2(f32::from(metrics::PROJECT_MENU_OUTER_X) - 1., 0.),
-            rect.right_center() + vec2(f32::from(metrics::PROJECT_MENU_OUTER_X) - 1., 0.),
-        ],
-        Stroke::new(1., color(ISLAND_DARK.outline)),
-    );
-}
-
 fn context_separator(ui: &mut Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(
         vec2(width, metrics::EDITOR_MENU_SEPARATOR_HEIGHT),
@@ -163,10 +124,6 @@ pub(super) struct MenuRow<'a> {
     pub icon: Option<Icon>,
     pub enabled: bool,
     pub trailing: Trailing<'a>,
-}
-
-pub(super) fn row(ui: &mut Ui, palette: &Palette, width: f32, row: MenuRow<'_>) -> Response {
-    RowStyle::PROJECT.row(ui, palette, width, row)
 }
 
 fn menu_row(
@@ -213,18 +170,16 @@ fn menu_row(
         );
     }
     if let Some(icon) = row.icon {
-        let offset = if style.editor {
-            metrics::EDITOR_MENU_ICON_X
-        } else {
-            metrics::PROJECT_MENU_INNER_X
-        };
-        let center = pos2(rect.left() + offset + 8., rect.center().y);
+        let center = pos2(
+            rect.left() + metrics::EDITOR_MENU_ICON_X + 8.,
+            rect.center().y,
+        );
         let rgb = if row.enabled {
             palette.icon
         } else {
             palette.menu_disabled
         };
-        if !style.editor || !editor_icons::paint(&painter, icon, center, color(rgb)) {
+        if !editor_icons::paint(&painter, icon, center, color(rgb)) {
             glyph(&painter, icon, center, 16., rgb);
         }
     }
@@ -262,14 +217,10 @@ fn menu_row(
             let center = pos2(right - 8., y);
             let rgb = if !row.enabled {
                 palette.menu_disabled
-            } else if style.editor {
-                EDITOR_MENU_ARROW_COLOR
             } else {
-                palette.icon
+                EDITOR_MENU_ARROW_COLOR
             };
-            if !style.editor
-                || !editor_icons::paint(&painter, Icon::ChevronRight, center, color(rgb))
-            {
+            if !editor_icons::paint(&painter, Icon::ChevronRight, center, color(rgb)) {
                 glyph(&painter, Icon::ChevronRight, center, 16., rgb);
             }
         }
@@ -366,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn context_width_reserves_reference_columns_without_changing_path_picker_style() {
+    fn context_width_reserves_reference_columns() {
         let context = eframe::egui::Context::default();
         super::super::widgets::configure_theme(&context, &ISLAND_DARK);
         context
@@ -386,7 +337,6 @@ mod tests {
                 // Суммарный зазор accelerator — 28px (7×4); нечётная ширина
                 // Swing может добавить или убрать в сравнении один пиксель.
                 assert!((27. ..=29.).contains(&accelerator));
-                assert!(editor.font_id().family != RowStyle::PROJECT.font_id().family);
             })
             .drop_without_applying_deltas();
     }

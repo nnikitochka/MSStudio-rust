@@ -218,3 +218,57 @@ fn escape_closes_cascade_before_root_without_hover_reopening() {
         .drop_without_applying_deltas();
     assert!(!harness.is_open());
 }
+
+#[test]
+fn path_preview_cascade_preserves_parent_and_copies_only_chosen_row() {
+    let harness = MenuHarness::new(220.);
+    let entries = || {
+        vec![
+            Entry::Submenu {
+                label: "Копировать путь/ссылку",
+                enabled: true,
+                entries: vec![
+                    Entry::Preview {
+                        label: "Имя файла",
+                        enabled: true,
+                        shortcut: None,
+                        text: "config.yml".into(),
+                        activate: None,
+                        action: "name",
+                    },
+                    Entry::Separator,
+                    Entry::Preview {
+                        label: "Путь от корня сборки",
+                        enabled: true,
+                        shortcut: None,
+                        text: format!("{}/config.yml", "very-large-component/".repeat(30)),
+                        activate: None,
+                        action: "relative",
+                    },
+                ],
+            },
+            Entry::command("Открыть", "open"),
+        ]
+    };
+    let output = harness.open(entries);
+    let parent = visible_text(&output, "Копировать путь/ссылку").unwrap();
+    let sibling = visible_text(&output, "Открыть").unwrap();
+    output.drop_without_applying_deltas();
+    harness
+        .frame(vec![Event::PointerMoved(parent)], entries)
+        .0
+        .drop_without_applying_deltas();
+    let (output, action) = harness.frame(Vec::new(), entries);
+    let child = visible_text(&output, "Имя файла").unwrap();
+    assert!(
+        child.x > parent.x + 100.,
+        "дочернее меню не поверх родителя"
+    );
+    assert!(visible_text(&output, "Путь от корня сборки").is_some());
+    assert_eq!(visible_text(&output, "Открыть"), Some(sibling));
+    assert_eq!(action, None);
+    output.drop_without_applying_deltas();
+    assert!(harness.is_open());
+    assert_eq!(harness.click(child, entries), Some("name"));
+    assert!(!harness.is_open());
+}

@@ -78,7 +78,7 @@ pub use projects::{
     MaterialAction, MaterialDialogModel, MaterialDialogState, MoveDecision, MoveDialogModel,
     MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel, NameRun, NameTask, NameUpdate,
     PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathOwner,
     UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -374,11 +374,9 @@ pub enum Action {
     RevealFile(FileId),
     CopyFilePath(FileId, FilePathKind),
     CopyTreePath(TreeId, FilePathKind),
-    OpenTreePathPicker(TreeId),
+    CopyTreeMenuPath(TreePathOwner, FilePathKind),
     NewEntry(crate::domain::projects::EntryKind, Option<TreeId>),
     RenameEntry(TreeId),
-    ChooseTreePath(FilePathKind),
-    CloseTreePathPicker,
     UndoTreeFile,
     ResolveUndo(UndoDecision),
     DismissUndoUncertain,
@@ -442,7 +440,6 @@ pub struct Presentation {
     reveal_caret: Option<FileId>,
     localization: Localization,
     pending_import: Option<PendingImport>,
-    tree_path_picker: Option<projects::TreePathPicker>,
     colors: Option<Box<crate::color_workbench::Workbench>>,
     color_presets: crate::domain::session::ColorPresets,
 }
@@ -553,7 +550,6 @@ impl Presentation {
             reveal_caret: None,
             localization,
             pending_import: None,
-            tree_path_picker: None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -1117,16 +1113,6 @@ third: value
                 Effect::None
             };
         }
-        if self.tree_path_picker.is_some() {
-            match action {
-                Action::ChooseTreePath(kind) => return self.resolve_tree_path_picker(Some(kind)),
-                Action::CloseTreePathPicker | Action::Escape => {
-                    return self.resolve_tree_path_picker(None);
-                }
-                Action::Window(_) => {}
-                _ => return Effect::None,
-            }
-        }
         if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_run_settings(RunSettingsAction::Cancel)
@@ -1589,10 +1575,9 @@ third: value
             Action::PasteTreeFile(target) => return self.request_paste(target),
             Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
             Action::CopyTreePath(target, kind) => return self.copy_tree_path(target, kind),
-            Action::OpenTreePathPicker(target) => return self.open_tree_path_picker(target),
+            Action::CopyTreeMenuPath(owner, kind) => return self.copy_tree_menu_path(owner, kind),
             Action::NewEntry(kind, target) => return self.request_new_entry(target, kind),
             Action::RenameEntry(target) => return self.request_rename(target),
-            Action::ChooseTreePath(_) | Action::CloseTreePathPicker => return Effect::None,
             Action::OpenFileExternally(file, target) => {
                 return self.request_external_open(file, target);
             }
@@ -1681,7 +1666,11 @@ mod tests {
 
         let menu = project_row_menu(&state, &row);
         let [
-            ProjectMenuEntry::Command(path),
+            ProjectMenuEntry::Submenu {
+                label: crate::localization::Key::TreeCopyPathReference,
+                enabled: false,
+                children: paths,
+            },
             ProjectMenuEntry::Command(open),
             ProjectMenuEntry::Separator,
             ProjectMenuEntry::Command(delete),
@@ -1695,22 +1684,21 @@ mod tests {
         else {
             panic!("unexpected tree menu");
         };
-        assert_eq!(path.action, Action::OpenTreePathPicker(row.id));
-        assert!(!path.enabled); // demo has no registered source.
+        assert!(paths.is_empty()); // demo has no registered source.
         assert_eq!(open.action, Action::ActivateTreeNode(row.id));
         assert!(open.enabled);
         assert_eq!(delete.action, Action::PrepareDelete(FileId::Commands));
         assert!(!delete.enabled);
         assert!(matches!(label, crate::localization::Key::TreeOpenIn));
         assert!(!enabled);
-        assert_eq!(
-            children[0].action,
-            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
-        );
-        assert_eq!(
-            children[1].action,
-            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
-        );
+        assert!(matches!(
+            children.as_slice(),
+            [
+                ProjectMenuEntry::Command(reveal),
+                ProjectMenuEntry::Command(open_associated),
+            ] if reveal.action == Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
+                && open_associated.action == Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
+        ));
     }
 
     #[test]

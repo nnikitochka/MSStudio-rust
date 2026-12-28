@@ -122,9 +122,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::CopyTreePath(_, _)
         | Action::NewEntry(_, _)
         | Action::RenameEntry(_)
-        | Action::OpenTreePathPicker(_)
-        | Action::ChooseTreePath(_)
-        | Action::CloseTreePathPicker
+        | Action::CopyTreeMenuPath(_, _)
         | Action::CopyTreeFile(_)
         | Action::UndoTreeFile
         | Action::PasteTreeFile(_)
