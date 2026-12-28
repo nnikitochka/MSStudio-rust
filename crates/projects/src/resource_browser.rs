@@ -221,6 +221,10 @@ fn forbidden(id: &str) -> bool {
                 | "horn"
                 | "allay"
                 | "fanfare"
+                | "jingle"
+                | "soundtrack"
+                | "soundtracks"
+                | "anthem"
         )
     })
 }
@@ -229,7 +233,10 @@ fn forbidden(id: &str) -> bool {
 fn musical_jingle(id: &str) -> bool {
     matches!(
         id,
-        "minecraft:ui.toast.challenge_complete" | "ui/toast/challenge_complete"
+        "minecraft:ui.toast.challenge_complete"
+            | "ui/toast/challenge_complete"
+            | "minecraft:entity.player.levelup"
+            | "random/levelup"
     )
 }
 
@@ -502,7 +509,7 @@ mod tests {
                 object('9'),
             ),
             (
-                "minecraft/sounds/random/disguised_jingle.ogg".into(),
+                "minecraft/sounds/random/disguised_ui.ogg".into(),
                 object('9'),
             ),
         ]);
@@ -517,7 +524,7 @@ mod tests {
             "entity.cat.ambient":{"sounds":["mob/cat/stray_meow"]},
             "entity.example.stream":{"sounds":[{"name":"random/stream","stream":true}]},
             "ui.toast.challenge_complete":{"sounds":["ui/toast/challenge_complete"]},
-            "entity.example.jingle_alias":{"sounds":["random/disguised_jingle"]},
+            "entity.example.hidden":{"sounds":["random/disguised_ui"]},
             "entity.example.cycle":{"sounds":[{"name":"entity.example.cycle","type":"event"}]}
         }"#;
         let catalog = catalog("26.2", data, &objects, true).unwrap();
@@ -544,7 +551,7 @@ mod tests {
             "entity.example.stream",
             "entity.example.cycle",
             "ui.toast.challenge_complete",
-            "entity.example.jingle_alias",
+            "entity.example.hidden",
         ] {
             let id = format!("minecraft:{id}");
             assert!(!catalog.event(&id).unwrap().available());
