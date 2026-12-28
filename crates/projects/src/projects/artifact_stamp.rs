@@ -60,7 +60,7 @@ impl FileStamp {
     /// Metadata-only identity for a native Linux directory listing. Matches
     /// the opened file stamp without opening unrelated entries.
     #[cfg(target_os = "linux")]
-    pub(super) fn for_stat(stat: &rustix::fs::Stat) -> Option<Self> {
+    pub(crate) fn for_stat(stat: &rustix::fs::Stat) -> Option<Self> {
         Some(Self {
             size: u64::try_from(stat.st_size).ok()?,
             modified_seconds: u64::try_from(stat.st_mtime).ok()?,
