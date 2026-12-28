@@ -4,7 +4,8 @@
 use crate::domain::{
     projects::ProjectId,
     session::{
-        MAX_PROJECTS, PanelState, ProjectSessionState, SessionPanel, SessionState, WindowState,
+        DialogWindowKind, DialogWindowState, DialogWindows, MAX_PROJECTS, PanelState,
+        ProjectSessionState, SessionPanel, SessionState, WindowState,
     },
 };
 
@@ -28,6 +29,7 @@ pub(super) struct Session {
     last_project: Option<ProjectId>,
     startup_restore: bool,
     pending_layout: Option<PanelState>,
+    dialog_windows: DialogWindows,
     revision: u64,
 }
 
@@ -85,6 +87,47 @@ impl Action {
 }
 
 impl Presentation {
+    pub fn dialog_window_geometry(&self, kind: DialogWindowKind) -> DialogWindowState {
+        if kind == DialogWindowKind::Settings {
+            return DialogWindowState {
+                size: self.settings.window_size,
+                position: self.settings.window_position,
+            };
+        }
+        self.session.dialog_windows.get(kind)
+    }
+
+    /// Геометрия не является черновиком запуска или результатом операции
+    /// с проектом: сохраняем её даже при загрузке, независимо от ОК/Отмена.
+    pub fn set_dialog_window_geometry(
+        &mut self,
+        kind: DialogWindowKind,
+        geometry: DialogWindowState,
+    ) -> Effect {
+        if !self.session.dialog_windows.set(kind, geometry) {
+            return Effect::None;
+        }
+        self.session_changed();
+        Effect::Changed
+    }
+
+    pub fn visible_dialog_window_kind(&self) -> Option<DialogWindowKind> {
+        if self.settings_open() {
+            Some(DialogWindowKind::Settings)
+        } else if self.projects.run_settings.is_some() {
+            Some(DialogWindowKind::RunSettings)
+        } else if self.projects.materials.is_some() {
+            Some(DialogWindowKind::Materials)
+        } else if self
+            .project_manager_model()
+            .is_some_and(|model| !model.add_root_only && model.root_dialog.is_none())
+        {
+            Some(DialogWindowKind::Projects)
+        } else {
+            None
+        }
+    }
+
     pub fn session_revision(&self) -> u64 {
         self.session.revision
     }
@@ -291,6 +334,7 @@ impl Presentation {
         self.settings.window_size = state.settings_window_size;
         self.settings.window_position = state.settings_window_position;
         self.settings.sidebar_width = state.settings_sidebar_width;
+        self.session.dialog_windows = state.dialog_windows;
         self.settings.disabled_extensions = state.disabled_extensions;
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
@@ -331,6 +375,7 @@ impl Presentation {
             settings_window_size: self.settings.window_size,
             settings_window_position: self.settings.window_position,
             settings_sidebar_width: self.settings.sidebar_width,
+            dialog_windows: self.session.dialog_windows.clone(),
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             color_presets: self.color_presets.clone(),
@@ -403,6 +448,44 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_windows_revise_global_session_only_on_committed_change() {
+        use crate::domain::session::{DialogWindowPosition, DialogWindowSize};
+        let mut state = Presentation::default();
+        let kind = DialogWindowKind::RunSettings;
+        let size = DialogWindowSize::from_points([820, 520]).unwrap();
+        let position = DialogWindowPosition::from_basis_points([Some(7000), None]).unwrap();
+        let geometry = DialogWindowState { size, position };
+        let revision = state.session_revision();
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::None
+        );
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(
+            state.dialog_window_geometry(DialogWindowKind::Settings),
+            DialogWindowKind::Settings.default_geometry()
+        );
+        assert_eq!(
+            state.dialog_window_geometry(DialogWindowKind::Projects),
+            DialogWindowKind::Projects.default_geometry()
+        );
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::default();
+        restored.load_session(snapshot);
+        assert_eq!(restored.dialog_window_geometry(kind), geometry);
+        assert_eq!(
+            restored.dialog_window_geometry(DialogWindowKind::Materials),
+            DialogWindowKind::Materials.default_geometry()
+        );
+    }
 
     #[test]
     fn server_bottom_panel_has_independent_height_focus_and_restore() {

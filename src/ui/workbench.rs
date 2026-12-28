@@ -3,8 +3,8 @@
 use super::test_support;
 use super::{
     Action, Context, Instant, Key, KeyboardKey, Modifiers, PanelId, Studio, Ui, UiBuilder,
-    WorkbenchLayout, WorkbenchModel, configuration, editor, file_drop, island, naming, project,
-    settings, terminal, widgets,
+    WorkbenchLayout, WorkbenchModel, configuration, dialog_geometry, editor, file_drop, island,
+    naming, project, settings, terminal, widgets,
 };
 
 /// Непосредственный ввод панелей, который не вмещается в Copy Action.
@@ -28,9 +28,20 @@ impl Studio {
         let bindings = super::keymap::active(ui.ctx());
         let settings_open = self.presentation.settings_model().is_some();
         let capturing = settings::take_keymap_capture(ui.ctx(), settings_open);
-        if !settings_open {
-            settings::clear_geometry(ui.ctx());
-        }
+        let visible_geometry = if !self.session_loaded
+            || self.pending_edit_exit.is_some()
+            || self.terminal.confirm.is_some()
+            || self.terminal.closing_window
+            || self.color_preview.progress.opened()
+            || self.server_preflight.has_conflict()
+            || self.presentation.name_model().is_some()
+            || self.presentation.tree_path_picker_model().is_some()
+        {
+            None
+        } else {
+            self.presentation.visible_dialog_window_kind()
+        };
+        dialog_geometry::sync_owner(ui.ctx(), visible_geometry);
         if !self.session_loaded
             || self.pending_edit_exit.is_some()
             || self.terminal.confirm.is_some()
@@ -49,6 +60,7 @@ impl Studio {
         }
         self.reconcile_server_preflight(ui.ctx());
         if self.server_preflight.has_conflict() {
+            dialog_geometry::sync_owner(ui.ctx(), None);
             self.presentation.dismiss_configuration_context();
             self.terminal.keyboard(ui.ctx(), false, true);
             self.presentation.end_editor_typing();
@@ -84,7 +96,7 @@ impl Studio {
         // Zoom is a global appearance action, including while Settings is
         // open. Don't steal shell shortcuts or a captured drag/popup.
         if !capturing
-            && !settings::geometry_active(ui.ctx())
+            && !dialog_geometry::active_owner(ui.ctx())
             && !self.presentation.console_focus()
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
@@ -281,7 +293,15 @@ impl Studio {
         }
         if let Some(settings) = self.presentation.run_settings_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
-            for action in self.run_settings_modal(ui, settings) {
+            let result = self.run_settings_modal(ui, settings);
+            if let Some(geometry) = result.geometry {
+                let effect = self.presentation.set_dialog_window_geometry(
+                    msstudio::session::DialogWindowKind::RunSettings,
+                    geometry,
+                );
+                self.apply_effect(ui.ctx(), effect);
+            }
+            for action in result.actions {
                 let effect = self.presentation.dispatch_run_settings(action);
                 self.apply_effect(ui.ctx(), effect);
             }
@@ -290,7 +310,15 @@ impl Studio {
         }
         if let Some(materials) = self.presentation.material_dialog_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
-            for action in self.material_modal(ui, materials) {
+            let result = self.material_modal(ui, materials);
+            if let Some(geometry) = result.geometry {
+                let effect = self.presentation.set_dialog_window_geometry(
+                    msstudio::session::DialogWindowKind::Materials,
+                    geometry,
+                );
+                self.apply_effect(ui.ctx(), effect);
+            }
+            for action in result.actions {
                 let effect = self.presentation.dispatch_material(action);
                 self.apply_effect(ui.ctx(), effect);
             }
@@ -299,7 +327,15 @@ impl Studio {
         }
         if let Some(projects) = self.presentation.project_manager_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
-            for action in self.project_manager(ui, projects) {
+            let result = self.project_manager(ui, projects);
+            if let Some(geometry) = result.geometry {
+                let effect = self.presentation.set_dialog_window_geometry(
+                    msstudio::session::DialogWindowKind::Projects,
+                    geometry,
+                );
+                self.apply_effect(ui.ctx(), effect);
+            }
+            for action in result.actions {
                 self.apply_project_action(ui.ctx(), action);
             }
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);

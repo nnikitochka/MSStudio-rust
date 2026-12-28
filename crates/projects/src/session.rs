@@ -135,6 +135,86 @@ impl SettingsSidebarWidth {
     }
 }
 
+/// Устойчивый тип полноразмерного диалога, не связанный со сборкой или вкладкой.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogWindowKind {
+    Settings,
+    RunSettings,
+    Projects,
+    Materials,
+}
+
+pub type DialogWindowSize = SettingsWindowSize;
+pub type DialogWindowPosition = SettingsWindowPosition;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogWindowState {
+    pub size: DialogWindowSize,
+    #[serde(default, skip_serializing_if = "SettingsWindowPosition::is_default")]
+    pub position: DialogWindowPosition,
+}
+
+impl DialogWindowKind {
+    pub fn default_geometry(self) -> DialogWindowState {
+        let points = match self {
+            Self::Settings => [700, 370],
+            Self::RunSettings => [590, 436],
+            Self::Projects => [508, 410],
+            Self::Materials => [572, 500],
+        };
+        DialogWindowState {
+            size: SettingsWindowSize(points),
+            position: SettingsWindowPosition::default(),
+        }
+    }
+}
+
+impl DialogWindowState {
+    fn valid(self) -> bool {
+        SettingsWindowSize::from_points(self.size.points()).is_some()
+            && SettingsWindowPosition::from_basis_points(self.position.basis_points()).is_some()
+    }
+}
+
+/// Общие предпочтения диалогов. Настройки сохраняют свои старые поля v1,
+/// чтобы обновление не сбрасывало уже выбранные размер, положение и категории.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DialogWindows(BTreeMap<DialogWindowKind, DialogWindowState>);
+
+impl DialogWindows {
+    pub fn get(&self, kind: DialogWindowKind) -> DialogWindowState {
+        self.0
+            .get(&kind)
+            .copied()
+            .unwrap_or_else(|| kind.default_geometry())
+    }
+
+    pub fn set(&mut self, kind: DialogWindowKind, state: DialogWindowState) -> bool {
+        if kind == DialogWindowKind::Settings || !state.valid() || self.get(kind) == state {
+            return false;
+        }
+        if state == kind.default_geometry() {
+            self.0.remove(&kind);
+        } else {
+            self.0.insert(kind, state);
+        }
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn valid(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(kind, state)| *kind != DialogWindowKind::Settings && state.valid())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -156,6 +236,8 @@ pub struct SessionState {
     pub settings_window_position: SettingsWindowPosition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_sidebar_width: Option<SettingsSidebarWidth>,
+    #[serde(default, skip_serializing_if = "DialogWindows::is_empty")]
+    pub dialog_windows: DialogWindows,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     #[serde(
@@ -435,6 +517,7 @@ impl SessionState {
             || !self.disabled_extensions.valid()
             || !self.color_presets.valid()
             || !self.panels.valid_sizes()
+            || !self.dialog_windows.valid()
             || SettingsWindowSize::from_points(self.settings_window_size.points()).is_none()
             || SettingsWindowPosition::from_basis_points(
                 self.settings_window_position.basis_points(),

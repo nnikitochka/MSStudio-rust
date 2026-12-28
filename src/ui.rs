@@ -23,6 +23,7 @@ mod clipboard;
 mod color_workbench;
 mod configuration;
 mod continuous_text;
+mod dialog_geometry;
 mod double_shift;
 mod download_progress;
 mod editor;

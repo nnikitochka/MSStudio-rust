@@ -1,12 +1,16 @@
-//! Положение, размер и разделитель настроек: ограниченная геометрия и один жест захвата.
+//! Положение, размер и необязательный разделитель полноразмерных диалогов IDE.
 
 use eframe::egui::{
-    self, Area, Context, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, Sense, Ui,
-    UiKind, Vec2, pos2, vec2,
+    self, Area, Context, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, Sense, Stroke,
+    Ui, UiKind, Vec2, pos2, vec2,
 };
-use msstudio::session::{SettingsSidebarWidth, SettingsWindowPosition, SettingsWindowSize};
+use msstudio::session::{
+    DialogWindowKind, DialogWindowPosition as SettingsWindowPosition,
+    DialogWindowSize as SettingsWindowSize, DialogWindowState, SettingsSidebarWidth,
+};
 
-use crate::theme::metrics;
+use super::widgets::color;
+use crate::theme::{Palette, metrics};
 
 const ORDER: Order = Order::Foreground;
 const INSET: Vec2 = vec2(16., 20.);
@@ -252,8 +256,8 @@ impl CenterMagnet {
 #[derive(Clone, Copy)]
 struct Drag {
     gesture: Gesture,
-    start_sidebar: Sidebar,
-    current_sidebar: Sidebar,
+    start_sidebar: Option<Sidebar>,
+    current_sidebar: Option<Sidebar>,
     magnet: CenterMagnet,
     start: Rect,
     pointer: Pos2,
@@ -261,7 +265,13 @@ struct Drag {
 }
 
 impl Drag {
-    fn new(gesture: Gesture, start: Rect, pointer: Pos2, start_sidebar: Sidebar) -> Self {
+    fn new(
+        gesture: Gesture,
+        start: Rect,
+        pointer: Pos2,
+        start_sidebar: impl Into<Option<Sidebar>>,
+    ) -> Self {
+        let start_sidebar = start_sidebar.into();
         Self {
             gesture,
             start_sidebar,
@@ -306,9 +316,9 @@ impl Drag {
         Rect::from_min_max(pos2(left, top), pos2(right, bottom))
     }
 
-    fn sidebar(self, pointer: Pos2) -> Sidebar {
+    fn sidebar(self, pointer: Pos2) -> Option<Sidebar> {
         self.start_sidebar
-            .with_width(self.start_sidebar.width + (pointer.x - self.pointer.x).round())
+            .map(|sidebar| sidebar.with_width(sidebar.width + (pointer.x - self.pointer.x).round()))
     }
 
     fn committed_position(
@@ -436,7 +446,7 @@ fn state_id(id: Id) -> Id {
     id.with("geometry-state")
 }
 
-pub(super) fn active(ctx: &Context, id: Id) -> bool {
+fn active(ctx: &Context, id: Id) -> bool {
     ctx.data(|data| {
         data.get_temp::<State>(state_id(id))
             .is_some_and(|state| state.drag.is_some())
@@ -454,10 +464,79 @@ pub(super) fn clear(ctx: &Context, id: Id) {
     }
 }
 
+/// Идентификатор не зависит от стадии загрузки, вкладки и активной сборки.
+pub(super) fn dialog_id(kind: DialogWindowKind) -> Id {
+    Id::unique(match kind {
+        DialogWindowKind::Settings => "application-settings",
+        DialogWindowKind::RunSettings => "server-run-settings",
+        DialogWindowKind::Projects => "project-manager",
+        DialogWindowKind::Materials => "material-catalog",
+    })
+}
+
+fn owner_id() -> Id {
+    Id::unique("full-dialog-geometry-owner")
+}
+
+pub(super) fn sync_owner(ctx: &Context, kind: Option<DialogWindowKind>) {
+    let next = kind.map(dialog_id);
+    let previous = ctx.data(|data| data.get_temp::<Id>(owner_id()));
+    if previous != next {
+        if let Some(id) = previous {
+            clear(ctx, id);
+        }
+        ctx.data_mut(|data| {
+            if let Some(id) = next {
+                data.insert_temp(owner_id(), id);
+            } else {
+                data.remove::<Id>(owner_id());
+            }
+        });
+    }
+}
+
+pub(super) fn active_owner(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<Id>(owner_id()))
+        .is_some_and(|id| active(ctx, id))
+}
+
+pub(super) struct DialogResult<T> {
+    pub actions: Vec<T>,
+    pub geometry: Option<DialogWindowState>,
+}
+
+pub(super) struct ChromeLayout {
+    pub header: Rect,
+    pub body: Rect,
+    pub footer: Rect,
+}
+
+/// Общий заголовок и ряд действий остаются вне прокручиваемого тела.
+pub(super) fn chrome(ui: &Ui, rect: Rect, footer_height: f32, palette: &Palette) -> ChromeLayout {
+    let header = rect.with_max_y(rect.top() + 38_f32.min(rect.height() / 2.));
+    let footer = rect.with_min_y(
+        rect.bottom() - footer_height.min((rect.height() - header.height() - 1.).max(0.)),
+    );
+    let body = rect
+        .with_min_y(header.bottom() + 1.)
+        .with_max_y(footer.top());
+    for y in [header.bottom(), footer.top()] {
+        ui.painter().line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1., color(palette.outline)),
+        );
+    }
+    ChromeLayout {
+        header,
+        body,
+        footer,
+    }
+}
+
 pub(super) struct Geometry {
     rect: Rect,
     pub size: Vec2,
-    pub sidebar: Sidebar,
+    pub sidebar: Option<Sidebar>,
     pub commit: Option<Commit>,
     pub dragging: bool,
 }
@@ -467,7 +546,7 @@ impl Geometry {
         ctx: &Context,
         id: Id,
         preferred: Preferences,
-        measured_side: f32,
+        measured_side: Option<f32>,
         frame: Vec2,
     ) -> Self {
         let limits = Limits::new(ctx.content_rect(), frame);
@@ -488,8 +567,10 @@ impl Geometry {
             drag: None,
         });
         let mut rect = limits.place(preferred.size, preferred.position);
-        let sidebar_for =
-            |rect: Rect| Sidebar::new(rect.width() - frame.x, measured_side, preferred.sidebar);
+        let sidebar_for = |rect: Rect| {
+            measured_side
+                .map(|measured| Sidebar::new(rect.width() - frame.x, measured, preferred.sidebar))
+        };
         let mut sidebar = sidebar_for(rect);
         let mut commit = None;
         let layer = LayerId::new(ORDER, id);
@@ -500,6 +581,7 @@ impl Geometry {
             && let Some(gesture) = ctx
                 .drag_started_id()
                 .and_then(|handle| Gesture::from_id(id, handle))
+            && (gesture != Gesture::Divider || sidebar.is_some())
             && let Some(pointer) = ctx.input(|input| {
                 input
                     .pointer
@@ -534,7 +616,10 @@ impl Geometry {
                         && ctx.input(|input| input.pointer.button_released(PointerButton::Primary))
                     {
                         if drag.gesture == Gesture::Divider {
-                            commit = sidebar.committed(drag.start_sidebar).map(Commit::Sidebar);
+                            commit = sidebar
+                                .zip(drag.start_sidebar)
+                                .and_then(|(current, start)| current.committed(start))
+                                .map(Commit::Sidebar);
                             if commit.is_none() {
                                 sidebar = sidebar_for(rect);
                             }
@@ -585,7 +670,31 @@ impl Geometry {
             .constrain(false)
     }
 
-    pub fn handles(&self, ui: &Ui, id: Id, outer: Rect, header: Rect, divider: Rect) {
+    pub fn suppress_confirmation(&self, ctx: &Context) {
+        if self.dragging {
+            // Захват или отпускание рамки не должны подтверждать черновик.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
+    }
+
+    pub fn window_commit(&self) -> Option<DialogWindowState> {
+        self.commit.and_then(|commit| match commit {
+            Commit::Window { size, position } => Some(DialogWindowState { size, position }),
+            Commit::Sidebar(_) => None,
+        })
+    }
+
+    pub fn handles(&self, ui: &Ui, id: Id, outer: Rect, header: Rect, divider: Option<Rect>) {
         if egui::Popup::is_any_open(ui.ctx()) {
             return;
         }
@@ -594,7 +703,10 @@ impl Geometry {
         let title = header.intersect(outer.shrink2(vec2(CORNER, EDGE)));
         ui.interact(title, Gesture::Move.id(id), Sense::DRAG)
             .on_hover_and_drag_cursor(CursorIcon::Move);
-        if divider.is_positive() && self.sidebar.max > self.sidebar.min {
+        if let (Some(divider), Some(sidebar)) = (divider, self.sidebar)
+            && divider.is_positive()
+            && sidebar.max > sidebar.min
+        {
             ui.interact(divider, Gesture::Divider.id(id), Sense::DRAG)
                 .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
         }
@@ -609,6 +721,45 @@ impl Geometry {
 mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
+
+    #[test]
+    fn full_window_without_categories_has_no_divider_and_ids_are_independent() {
+        let ctx = Context::default();
+        let kind = DialogWindowKind::RunSettings;
+        let preferred = kind.default_geometry();
+        let id = dialog_id(kind);
+        let mut size = Vec2::ZERO;
+        let _ = ctx.run_headless_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.))),
+                ..Default::default()
+            },
+            |ui| {
+                let geometry = Geometry::prepare(
+                    ui.ctx(),
+                    id,
+                    Preferences {
+                        size: preferred.size,
+                        position: preferred.position,
+                        sidebar: None,
+                    },
+                    None,
+                    vec2(2., 2.),
+                );
+                assert!(geometry.sidebar.is_none());
+                size = geometry.size;
+                assert_eq!(geometry.rect.center(), ui.ctx().content_rect().center());
+                sync_owner(ui.ctx(), Some(kind));
+                assert!(!active_owner(ui.ctx()));
+                sync_owner(ui.ctx(), Some(DialogWindowKind::Materials));
+                assert!(!active_owner(ui.ctx()));
+            },
+        );
+        assert_eq!(size, points(preferred.size));
+        assert_ne!(id, dialog_id(DialogWindowKind::Settings));
+        assert_ne!(id, dialog_id(DialogWindowKind::Projects));
+        assert_ne!(id, dialog_id(DialogWindowKind::Materials));
+    }
 
     #[test]
     fn edges_anchor_opposite_sides_and_cannot_exceed_bounds() {
@@ -904,8 +1055,13 @@ mod tests {
                 },
                 |ui| {
                     let frame = egui::Frame::popup(ui.style()).inner_margin(0);
-                    let geometry =
-                        Geometry::prepare(ui.ctx(), id, saved, 193., frame.total_margin().sum());
+                    let geometry = Geometry::prepare(
+                        ui.ctx(),
+                        id,
+                        saved,
+                        Some(193.),
+                        frame.total_margin().sum(),
+                    );
                     egui::Modal::new(id)
                         .area(geometry.area(id))
                         .frame(frame)
@@ -915,15 +1071,23 @@ mod tests {
                             let header = content.with_max_y(content.top() + 38.);
                             let divider = content
                                 .with_min_y(header.bottom() + 1.)
-                                .with_min_x(content.left() + geometry.sidebar.width)
+                                .with_min_x(content.left() + geometry.sidebar.unwrap().width)
                                 .with_max_x(
-                                    content.left() + geometry.sidebar.width + geometry.sidebar.gap,
+                                    content.left()
+                                        + geometry.sidebar.unwrap().width
+                                        + geometry.sidebar.unwrap().gap,
                                 )
                                 .with_max_y(content.bottom() - 52.);
-                            geometry.handles(ui, id, frame.outer_rect(content), header, divider);
+                            geometry.handles(
+                                ui,
+                                id,
+                                frame.outer_rect(content),
+                                header,
+                                Some(divider),
+                            );
                         });
                     rect = geometry.rect;
-                    sidebar = geometry.sidebar.width;
+                    sidebar = geometry.sidebar.unwrap().width;
                     commit = geometry.commit;
                     match commit {
                         Some(Commit::Window { size, position }) => {
@@ -1032,8 +1196,13 @@ mod tests {
                 },
                 |ui| {
                     let frame = egui::Frame::popup(ui.style()).inner_margin(0);
-                    let geometry =
-                        Geometry::prepare(ui.ctx(), id, saved, 193., frame.total_margin().sum());
+                    let geometry = Geometry::prepare(
+                        ui.ctx(),
+                        id,
+                        saved,
+                        Some(193.),
+                        frame.total_margin().sum(),
+                    );
                     egui::Modal::new(id)
                         .area(geometry.area(id))
                         .frame(frame)
@@ -1042,12 +1211,14 @@ mod tests {
                             let header = rect.with_max_y(rect.top() + 38.);
                             let divider = rect
                                 .with_min_y(header.bottom() + 1.)
-                                .with_min_x(rect.left() + geometry.sidebar.width)
+                                .with_min_x(rect.left() + geometry.sidebar.unwrap().width)
                                 .with_max_x(
-                                    rect.left() + geometry.sidebar.width + geometry.sidebar.gap,
+                                    rect.left()
+                                        + geometry.sidebar.unwrap().width
+                                        + geometry.sidebar.unwrap().gap,
                                 )
                                 .with_max_y(rect.bottom() - 52.);
-                            geometry.handles(ui, id, frame.outer_rect(rect), header, divider);
+                            geometry.handles(ui, id, frame.outer_rect(rect), header, Some(divider));
                         });
                     result = Some((geometry.size, geometry.commit.is_some(), geometry.dragging));
                     if let Some(Commit::Window { size, position }) = geometry.commit {

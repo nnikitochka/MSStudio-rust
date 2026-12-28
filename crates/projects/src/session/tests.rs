@@ -58,6 +58,7 @@ fn example(project: &Project) -> SessionState {
         settings_window_size: Default::default(),
         settings_window_position: Default::default(),
         settings_sidebar_width: None,
+        dialog_windows: Default::default(),
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
@@ -668,4 +669,49 @@ fn settings_position_and_sidebar_are_optional_validated_global_preferences() {
         fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
         assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
     }
+}
+
+#[test]
+fn full_dialog_geometries_are_global_independent_and_legacy_safe() {
+    let area = TestArea::new();
+    let repo = SessionRepository::new(area.0.join("dialog-windows"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(old["state"].get("dialog_windows").is_none());
+    assert_eq!(repo.load().unwrap(), state);
+    let kind = DialogWindowKind::RunSettings;
+    let geometry = DialogWindowState {
+        size: SettingsWindowSize::from_points([810, 475]).unwrap(),
+        position: SettingsWindowPosition::from_basis_points([Some(7120), None]).unwrap(),
+    };
+    assert!(state.dialog_windows.set(kind, geometry));
+    assert!(!state.dialog_windows.set(kind, geometry));
+    assert!(
+        !state
+            .dialog_windows
+            .set(DialogWindowKind::Settings, geometry)
+    );
+    assert_eq!(
+        state.dialog_windows.get(DialogWindowKind::Materials),
+        DialogWindowKind::Materials.default_geometry()
+    );
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for invalid in [
+        serde_json::json!({"run_settings": {"size": [100, 100]}}),
+        serde_json::json!({"projects": {"size": [600, 400], "position": [10001, null]}}),
+        serde_json::json!({"settings": {"size": [700, 370]}}),
+    ] {
+        let mut bad = valid.clone();
+        bad["state"]["dialog_windows"] = invalid;
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+    }
+    assert!(state.dialog_windows.set(kind, kind.default_geometry()));
+    repo.save(&state).unwrap();
+    let reset: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(reset["state"].get("dialog_windows").is_none());
 }

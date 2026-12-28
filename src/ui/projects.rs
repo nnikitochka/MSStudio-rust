@@ -4,7 +4,7 @@ use eframe::egui::{
     Align, Area, Button, FontId, Frame, Id, Layout, Margin, Modal, Order, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, pos2, vec2,
 };
-use msstudio::projects::ServerRootId;
+use msstudio::{projects::ServerRootId, session::DialogWindowKind};
 
 use crate::{
     localization::{Key, Localization},
@@ -19,6 +19,7 @@ use crate::{
 use super::{
     Studio,
     action_popup::{Entry, Trigger, context_menu},
+    dialog_geometry::{DialogResult, Geometry, Preferences, chrome, dialog_id},
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
     widgets::{color, section},
@@ -556,6 +557,239 @@ impl Studio {
         &self,
         ui: &mut Ui,
         model: ProjectManagerModel<'_>,
+    ) -> DialogResult<ProjectAction> {
+        if model.root_dialog.is_some() || model.add_root_only {
+            return DialogResult {
+                actions: self.compact_project_manager(ui, model),
+                geometry: None,
+            };
+        }
+
+        let localization = self.localization;
+        let kind = DialogWindowKind::Projects;
+        let state = self.presentation.dialog_window_geometry(kind);
+        let id = dialog_id(kind);
+        let ctx = ui.ctx();
+        let frame = Frame::popup(ui.style()).inner_margin(0);
+        let geometry = Geometry::prepare(
+            ctx,
+            id,
+            Preferences {
+                size: state.size,
+                position: state.position,
+                sidebar: None,
+            },
+            None,
+            frame.total_margin().sum(),
+        );
+        geometry.suppress_confirmation(ctx);
+        let mut actions = Vec::new();
+        // Сохраняем системный заголовок доступным под модальным окном.
+        ui.painter().rect_filled(
+            ui.max_rect()
+                .with_min_y(ui.max_rect().top() + metrics::HEADER_HEIGHT),
+            0.,
+            eframe::egui::Color32::from_black_alpha(100),
+        );
+        let response = modal_action::show(
+            Modal::new(id)
+                .area(geometry.area(id))
+                .backdrop_color(eframe::egui::Color32::TRANSPARENT)
+                .frame(frame),
+            ctx,
+            None,
+            Fields::Preserve,
+            |ui, primary| {
+                let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+                let outer = frame.outer_rect(rect);
+                ui.set_clip_rect(ui.clip_rect().intersect(outer));
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::region(ui, "workbench.projects", rect);
+                modal_action::dialog_style(ui);
+                ui.visuals_mut().text_cursor.blink = false;
+                let layout = chrome(
+                    ui,
+                    rect,
+                    metrics::DIALOG_CONTROL_HEIGHT + 20.,
+                    &self.palette,
+                );
+                let mut header = section(
+                    ui,
+                    "header",
+                    layout.header.shrink2(vec2(16., 0.)),
+                    Layout::left_to_right(Align::Center),
+                );
+                modal_action::title(&mut header, localization.text(Key::ProjectsTitle));
+
+                let body_rect = layout
+                    .body
+                    .shrink2(vec2(16., 12.).min(layout.body.size() / 4.));
+                let mut body_ui = section(ui, "body", body_rect, Layout::top_down(Align::Min));
+                let content_width = (body_rect.width() - metrics::SCROLLBAR_WIDTH - 5.).max(0.);
+                ScrollArea::vertical()
+                    .id_salt("project-manager-body")
+                    .max_height(body_rect.height())
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, false])
+                    .show_island(&mut body_ui, |ui| {
+                        ui.set_width(content_width);
+                        if let Some(key) = model.busy {
+                            ui.colored_label(color(self.palette.muted), localization.text(key));
+                        }
+                        if let Some(key) = model.notice {
+                            ui.label(localization.text(key));
+                        }
+                        ui.add_enabled_ui(model.busy.is_none(), |ui| {
+                            self.full_project_form(
+                                ui,
+                                &model,
+                                primary,
+                                &mut actions,
+                                body_rect.height(),
+                            );
+                        });
+                    });
+
+                let mut footer = section(
+                    ui,
+                    "footer",
+                    layout.footer.shrink2(vec2(16., 0.)),
+                    Layout::right_to_left(Align::Center),
+                );
+                let close = localization.text(Key::ProjectsClose);
+                let (_response, activated) = primary.secondary(
+                    &mut footer,
+                    close,
+                    model.busy.is_none(),
+                    modal_action::dialog_button(close),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &footer,
+                    "project.footer.close",
+                    &_response,
+                );
+                if activated {
+                    actions.push(ProjectAction::Close);
+                }
+                geometry.handles(ui, id, outer, layout.header, None);
+            },
+        );
+        let chrome_click = response.backdrop_response.clicked()
+            && ui
+                .input(|input| input.pointer.interact_pos())
+                .is_some_and(|position| modal_chrome_contains(ui.ctx(), ui.max_rect(), position));
+        if model.busy.is_none() && !geometry.dragging && response.should_close() && !chrome_click {
+            actions.push(ProjectAction::Close);
+        }
+        DialogResult {
+            actions,
+            geometry: geometry.window_commit(),
+        }
+    }
+
+    fn full_project_form(
+        &self,
+        ui: &mut Ui,
+        model: &ProjectManagerModel<'_>,
+        primary: &mut modal_action::Primary,
+        actions: &mut Vec<ProjectAction>,
+        body_height: f32,
+    ) {
+        let localization = self.localization;
+        // В большом окне списки показывают больше элементов, а в маленьком
+        // оставляют место соседним полям без перекрытия разделов.
+        let list_height = (body_height / 2.).max(2. * metrics::DIALOG_CONTROL_HEIGHT);
+        ui.label(localization.text(Key::ProjectsSaved));
+        if model.projects.is_empty() {
+            ui.weak(localization.text(Key::ProjectsEmpty));
+        }
+        ScrollArea::vertical()
+            .id_salt("saved-projects")
+            .max_height(list_height)
+            .show_island(ui, |ui| {
+                ui.set_width((ui.available_width() - metrics::SCROLLBAR_WIDTH - 5.).max(0.));
+                for project in model.projects {
+                    let active = model
+                        .active
+                        .is_some_and(|current| current.id() == project.id());
+                    let text = if active {
+                        format!(
+                            "{} · {}",
+                            project.name(),
+                            localization.text(Key::ProjectCurrent)
+                        )
+                    } else {
+                        project.name().to_owned()
+                    };
+                    if ui
+                        .add(Button::selectable(active, &text).truncate())
+                        .on_hover_text(text)
+                        .clicked()
+                    {
+                        actions.push(ProjectAction::Open(project.id()));
+                    }
+                }
+            });
+        ui.separator();
+        ui.label(localization.text(Key::ProjectName));
+        let mut project_name = model.project_name.to_owned();
+        ui.horizontal(|ui| {
+            let width = field_width(ui);
+            if project_field(
+                ui,
+                TextEdit::singleline(&mut project_name)
+                    .id_salt("new-project-name")
+                    .hint_text(localization.text(Key::ProjectNameHint)),
+                width,
+            ) {
+                actions.push(ProjectAction::EditProjectName(project_name.clone()));
+            }
+            if primary.secondary_button(
+                ui,
+                localization.text(Key::ProjectCreate),
+                !project_name.trim().is_empty(),
+            ) {
+                actions.push(ProjectAction::Create);
+            }
+        });
+
+        if let Some(project) = model.active {
+            ui.separator();
+            ui.label(
+                localization
+                    .text(Key::ProjectServers)
+                    .replace("{project}", project.name()),
+            );
+            if project.roots().is_empty() {
+                ui.weak(localization.text(Key::ProjectNoServers));
+            }
+            ScrollArea::vertical()
+                .id_salt("server-roots")
+                .auto_shrink([false, true])
+                .max_height(list_height)
+                .show_island(ui, |ui| {
+                    ui.set_width((ui.available_width() - metrics::SCROLLBAR_WIDTH - 5.).max(0.));
+                    for root in project.roots() {
+                        ui.label(root.name());
+                        ui.weak(crate::presentation::display_native_path(root.path()));
+                        ui.add_enabled_ui(model.root_management_enabled, |ui| {
+                            root_action_buttons(ui, primary, localization, root.id(), actions);
+                        });
+                    }
+                });
+            ui.separator();
+            let enabled = self.root_form(ui, model, primary, actions);
+            if primary.secondary_button(ui, localization.text(Key::ProjectAddRoot), enabled) {
+                actions.push(ProjectAction::AddRoot);
+            }
+        }
+    }
+
+    fn compact_project_manager(
+        &self,
+        ui: &mut Ui,
+        model: ProjectManagerModel<'_>,
     ) -> Vec<ProjectAction> {
         let localization = self.localization;
         let mut actions = Vec::new();
@@ -566,7 +800,7 @@ impl Studio {
             0.,
             eframe::egui::Color32::from_black_alpha(100),
         );
-        let id = Id::unique("project-manager");
+        let id = Id::unique("project-manager-compact");
         let stage = if let Some(dialog) = model.root_dialog {
             Some(id.with(("root-change", dialog.root, dialog.remove, model.root_path)))
         } else if model.add_root_only {
@@ -661,107 +895,7 @@ impl Studio {
                                 }
                                 return;
                             }
-                            if model.add_root_only {
-                                can_add = self.root_form(ui, &model, primary, &mut actions);
-                                return;
-                            }
-                            ui.label(localization.text(Key::ProjectsSaved));
-                            if model.projects.is_empty() {
-                                ui.weak(localization.text(Key::ProjectsEmpty));
-                            }
-                            ScrollArea::vertical()
-                                .id_salt("saved-projects")
-                                .max_height(130.)
-                                .show_island(ui, |ui| {
-                                    for project in model.projects {
-                                        let active = model
-                                            .active
-                                            .is_some_and(|current| current.id() == project.id());
-                                        let text = if active {
-                                            format!(
-                                                "{} · {}",
-                                                project.name(),
-                                                localization.text(Key::ProjectCurrent)
-                                            )
-                                        } else {
-                                            project.name().to_owned()
-                                        };
-                                        if ui.selectable_label(active, text).clicked() {
-                                            actions.push(ProjectAction::Open(project.id()));
-                                        }
-                                    }
-                                });
-                            ui.separator();
-                            ui.label(localization.text(Key::ProjectName));
-                            let mut project_name = model.project_name.to_owned();
-                            ui.horizontal(|ui| {
-                                let width = field_width(ui);
-                                if project_field(
-                                    ui,
-                                    TextEdit::singleline(&mut project_name)
-                                        .id_salt("new-project-name")
-                                        .hint_text(localization.text(Key::ProjectNameHint)),
-                                    width,
-                                ) {
-                                    actions
-                                        .push(ProjectAction::EditProjectName(project_name.clone()));
-                                }
-                                if primary.secondary_button(
-                                    ui,
-                                    localization.text(Key::ProjectCreate),
-                                    !project_name.trim().is_empty(),
-                                ) {
-                                    actions.push(ProjectAction::Create);
-                                }
-                            });
-
-                            if let Some(project) = model.active {
-                                ui.separator();
-                                ui.label(
-                                    localization
-                                        .text(Key::ProjectServers)
-                                        .replace("{project}", project.name()),
-                                );
-                                if project.roots().is_empty() {
-                                    ui.weak(localization.text(Key::ProjectNoServers));
-                                }
-                                ScrollArea::vertical()
-                                    .id_salt("server-roots")
-                                    .auto_shrink([false, true])
-                                    .max_height(160.)
-                                    .show_island(ui, |ui| {
-                                        ui.set_width(
-                                            ui.available_width() - metrics::SCROLLBAR_WIDTH - 5.,
-                                        );
-                                        for root in project.roots() {
-                                            ui.label(root.name());
-                                            ui.weak(crate::presentation::display_native_path(
-                                                root.path(),
-                                            ));
-                                            ui.add_enabled_ui(
-                                                model.root_management_enabled,
-                                                |ui| {
-                                                    root_action_buttons(
-                                                        ui,
-                                                        primary,
-                                                        localization,
-                                                        root.id(),
-                                                        &mut actions,
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                ui.separator();
-                                let enabled = self.root_form(ui, &model, primary, &mut actions);
-                                if primary.secondary_button(
-                                    ui,
-                                    localization.text(Key::ProjectAddRoot),
-                                    enabled,
-                                ) {
-                                    actions.push(ProjectAction::AddRoot);
-                                }
-                            }
+                            can_add = self.root_form(ui, &model, primary, &mut actions);
                         });
                     });
                 ui.add_space(4.);

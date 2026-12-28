@@ -135,7 +135,12 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
         "logs" => &["logs.search"],
         "materials" => &["materials.body", "materials.close"],
         "project.manager" => &["project.footer.close"],
-        "run.jvm" | "run.program" | "run.java" => &["dialog.primary", "run.footer.cancel"],
+        "run.jvm" | "run.program" | "run.java" => &[
+            "dialog.primary",
+            "run.footer.cancel",
+            "run.header.title",
+            "run.header.build",
+        ],
         "chrome" => &["chrome.project", "chrome.project.logo"],
         "workbench" => &[
             "workbench.toolbar",
@@ -231,8 +236,7 @@ fn expected_dialog_title(run: &CaseRun) -> Option<Key> {
         ("dialog.large", _) => Key::LargeTextTitle,
         ("dialog.terminal", _) => Key::TerminalConfirmWindowTitle,
         ("dialog.save", _) => Key::EditorFlushTitle,
-        // The title can legitimately scroll out of the outer materials viewport.
-        ("materials", variant) if variant != "scrolled" => Key::MaterialsTitle,
+        ("materials", _) => Key::MaterialsTitle,
         _ => return None,
     })
 }
@@ -249,14 +253,9 @@ fn require_text(out: &mut Vec<Failure>, texts: &[Text], id: &str, key: Key) {
 
 fn scroll_text_parent(run: &CaseRun, key: Key) -> Option<ScrollParent> {
     match (run.case.as_str(), key) {
-        ("run.jvm" | "run.program" | "run.java", Key::RunSettingsTitle) => Some(ScrollParent::Run),
-        (
-            "materials",
-            Key::MaterialsTitle
-            | Key::MaterialsLoading
-            | Key::MaterialsNoSource
-            | Key::MaterialsEmpty,
-        ) => Some(ScrollParent::Materials),
+        ("materials", Key::MaterialsLoading | Key::MaterialsNoSource | Key::MaterialsEmpty) => {
+            Some(ScrollParent::Materials)
+        }
         _ => None,
     }
 }
@@ -642,6 +641,16 @@ pub(super) fn verify_with_history(
             "overlap",
             "chrome.roots",
             "Root controls overlap window controls",
+        );
+    }
+    if let (Some(title), Some(build)) = (get("run.header.title"), get("run.header.build"))
+        && (title.right() > build.left() + 0.1 || (title.center().y - build.center().y).abs() > 1.)
+    {
+        failure(
+            &mut out,
+            "layout",
+            "run.header.build",
+            "Build badge must follow the title on the same row",
         );
     }
     if run.case == "run.java" {

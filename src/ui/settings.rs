@@ -1,6 +1,6 @@
 //! Модальное окно Settings, построенное из модели приложения, не из файлов проекта.
 use super::{
-    Studio,
+    Studio, dialog_geometry as geometry,
     icons::{Icon, glyph},
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
@@ -20,20 +20,15 @@ use eframe::egui::{
 };
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
-mod geometry;
 mod keymap;
 pub(super) use keymap::take_keymap_capture;
 
 fn dialog_id() -> Id {
-    Id::unique("application-settings")
+    geometry::dialog_id(msstudio::session::DialogWindowKind::Settings)
 }
 
 pub(super) fn clear_geometry(ctx: &egui::Context) {
     geometry::clear(ctx, dialog_id());
-}
-
-pub(super) fn geometry_active(ctx: &egui::Context) -> bool {
-    geometry::active(ctx, dialog_id())
 }
 
 fn interface_key(font: InterfaceFont) -> Key {
@@ -413,7 +408,7 @@ impl Studio {
                 position: model.window_position,
                 sidebar: model.sidebar_width,
             },
-            preferred_side_width(ui, t),
+            Some(preferred_side_width(ui, t)),
             frame.total_margin().sum(),
         );
         let mut actions = Vec::new();
@@ -425,20 +420,7 @@ impl Studio {
                 geometry::Commit::Sidebar(width) => SettingsAction::ResizeSidebar(width),
             });
         }
-        if geometry.dragging {
-            // Жест окна не должен одновременно подтверждать черновик.
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            ..
-                        }
-                    )
-                });
-            });
-        }
+        geometry.suppress_confirmation(ctx);
         let result = modal_action::show(
             Modal::new(id).area(geometry.area(id)).frame(frame),
             ctx,
@@ -457,7 +439,7 @@ impl Studio {
                     divider,
                     main,
                     buttons,
-                } = settings_layout(rect, geometry.sidebar);
+                } = settings_layout(rect, geometry.sidebar.expect("В настройках есть категории"));
                 text(
                     ui.painter(),
                     header.left_center() + vec2(16., 0.),
@@ -897,7 +879,7 @@ impl Studio {
                 if apply_clicked {
                     actions.push(SettingsAction::Apply);
                 }
-                geometry.handles(ui, id, handles, header, divider);
+                geometry.handles(ui, id, handles, header, Some(divider));
             },
         );
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
@@ -956,7 +938,7 @@ mod tests {
                     ui.ctx(),
                     dialog_id(),
                     Default::default(),
-                    193.,
+                    Some(193.),
                     vec2(2., 2.),
                 )
                 .size;
