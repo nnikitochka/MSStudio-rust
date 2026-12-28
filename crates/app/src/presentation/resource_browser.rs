@@ -248,6 +248,26 @@ impl ResourcesState {
             .filter(|catalog| catalog.version() == scope.version.as_ref())
     }
 
+    pub(super) fn completion_sound_snapshot(
+        &self,
+        project: ProjectId,
+        root: &RootBinding,
+        epoch: u64,
+        version: &str,
+    ) -> (Option<SoundCatalog>, bool) {
+        if !self.scope.as_ref().is_some_and(|scope| {
+            scope.project == project
+                && &scope.root == root
+                && scope.epoch == epoch
+                && scope.version.as_ref() == version
+        }) {
+            return (None, false);
+        }
+        let catalog = self.current_catalog().cloned();
+        let pending = catalog.is_none() && self.loading;
+        (catalog, pending)
+    }
+
     pub(super) fn reset_browser(&mut self) {
         self.set_browser_visible(false);
     }

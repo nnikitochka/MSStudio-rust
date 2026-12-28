@@ -6,8 +6,8 @@ mod colors;
 pub use colors::ColorsModel;
 mod completion;
 pub use completion::{
-    CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
-    CompletionTarget,
+    CatalogPin, CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome,
+    CompletionRequest, CompletionTarget,
 };
 mod configuration;
 pub(crate) use configuration::ConfigurationReadData;

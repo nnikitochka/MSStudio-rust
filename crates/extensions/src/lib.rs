@@ -9,7 +9,7 @@ pub use catalog_id::{canonical_resource_id, resource_id, resource_id_prefix};
 pub use manifest::{
     CatalogSource, CatalogValueFilter, Constraint, KeyCompletion, KeyCompletionSource,
     MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest, Registry, Rule, ScalarSuggestion,
-    ValueSuggestions,
+    ValueSuggestions, catalog_string_literal,
 };
 pub use preferences::DisabledExtensions;
 pub use validation::{Finding, Reason, validate};

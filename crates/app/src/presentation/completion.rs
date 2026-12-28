@@ -3,9 +3,14 @@ use std::{
     borrow::Cow,
     ops::Range,
     path::{Component, Path},
+    sync::{Arc, atomic::AtomicBool},
 };
 
-use msstudio_extensions::{Manifest, Registry, ScalarSuggestion};
+use msstudio_extensions::{
+    CatalogSource, CatalogValueFilter, Manifest, Registry, ScalarSuggestion, ValueSuggestions,
+    catalog_string_literal,
+};
+use msstudio_projects::resource_browser::{SoundCatalog, SoundRepository};
 
 use super::{EditorBatch, EditorInput, Presentation};
 use crate::{
@@ -13,7 +18,8 @@ use crate::{
         editor_engine::Revision,
         project_files::FileKind,
         projects::{
-            MaterialCatalog, MaterialError, PluginJar, ProjectId, ProjectRepository, RootBinding,
+            BuildArtifacts, CatalogKind, CoreDetection, MaterialCatalog, MaterialError, PluginJar,
+            ProjectId, ProjectRepository, RootBinding,
         },
         yaml,
     },
@@ -30,12 +36,34 @@ pub struct CompletionTarget {
     pub caret: usize,
     project: ProjectId,
     binding: RootBinding,
+    catalog_pin: Option<CatalogPin>,
 }
+
+/// Доказательство конкретного опубликованного снимка, а не только версии
+/// Minecraft/пути. Сравнение O(1), старый snapshot удерживается до закрытия lookup.
+#[derive(Clone)]
+pub struct CatalogPin(Arc<BuildArtifacts>);
+
+impl std::fmt::Debug for CatalogPin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CatalogPin")
+    }
+}
+
+impl PartialEq for CatalogPin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for CatalogPin {}
 
 pub struct CompletionRequest {
     pub target: CompletionTarget,
     provider: CompletionProvider<'static>,
     text: TextSource,
+    catalog_pin: Option<CatalogPin>,
+    sound_catalog: Option<SoundCatalog>,
+    sound_pending: bool,
 }
 
 /// Реестр неизменен в пределах запуска, поэтому запрос хранит ссылку на
@@ -123,8 +151,15 @@ fn completion_provider<'a>(
 
 /// Общая модель предложения с источником данных, а не новый lookup UI.
 enum CompletionSource<'a> {
-    Materials { default_lowercase: bool },
+    Materials {
+        default_lowercase: bool,
+    },
     StaticValues(Vec<&'a ScalarSuggestion>),
+    Catalog {
+        source: CatalogSource,
+        default_lowercase: bool,
+        filter: Option<CatalogValueFilter<'a>>,
+    },
 }
 
 struct CompletionPlan<'a> {
@@ -135,37 +170,69 @@ struct CompletionPlan<'a> {
 }
 
 impl<'a> CompletionProvider<'a> {
+    fn uses_catalog(self) -> bool {
+        match self {
+            Self::Extension(manifest) => manifest.has_catalog_sources(),
+            Self::MaterialValue => true,
+        }
+    }
+
+    fn uses_minecraft_sounds(self) -> bool {
+        matches!(self, Self::Extension(manifest) if manifest.has_catalog_source(CatalogSource::MinecraftSounds))
+    }
+
     fn plan(self, text: &str, caret: usize) -> Option<CompletionPlan<'a>> {
         match self {
             Self::Extension(manifest) => {
                 if manifest.has_value_completions()
                     && let Some(context) = yaml::value_completion_context(text, caret)
                 {
-                    let values = manifest.value_suggestions(&context.path)?;
-                    if values.is_empty() {
-                        return None;
-                    }
+                    let source = match manifest.value_completion(&context.path)? {
+                        ValueSuggestions::Static(values) if !values.is_empty() => {
+                            CompletionSource::StaticValues(values)
+                        }
+                        ValueSuggestions::Static(_) => return None,
+                        ValueSuggestions::Catalog {
+                            source,
+                            lowercase,
+                            filter,
+                        } => CompletionSource::Catalog {
+                            source,
+                            default_lowercase: lowercase,
+                            filter: Some(filter),
+                        },
+                    };
                     return Some(CompletionPlan {
                         range: context.range,
                         prefix: context.prefix,
                         needs_colon: false,
-                        source: CompletionSource::StaticValues(values),
+                        source,
                     });
                 }
                 let context = yaml::key_completion_context(text, caret)?;
                 let rule = manifest.key_completion(&context.mapping_path)?;
-                match rule.source() {
-                    msstudio_extensions::KeyCompletionSource::BukkitMaterials => {
-                        Some(CompletionPlan {
-                            range: context.range,
-                            prefix: context.prefix,
-                            needs_colon: context.needs_colon,
-                            source: CompletionSource::Materials {
-                                default_lowercase: rule.lowercase(),
-                            },
-                        })
-                    }
-                }
+                let source = match rule.source() {
+                    CatalogSource::BukkitMaterials => CompletionSource::Materials {
+                        default_lowercase: rule.lowercase(),
+                    },
+                    source => CompletionSource::Catalog {
+                        source,
+                        default_lowercase: false,
+                        filter: None,
+                    },
+                };
+                let range =
+                    if context.quoted && !matches!(source, CompletionSource::Materials { .. }) {
+                        (context.range.start - 1)..(context.range.end + 1)
+                    } else {
+                        context.range
+                    };
+                Some(CompletionPlan {
+                    range,
+                    prefix: context.prefix,
+                    needs_colon: context.needs_colon,
+                    source,
+                })
             }
             Self::MaterialValue => {
                 let context = yaml::material_value_context(text, caret)?;
@@ -197,9 +264,19 @@ pub struct CompletionCandidate {
     pub name: String,
     /// Собственная необязательная подпись справа; None не требует аллокации.
     pub right_text: Option<Box<str>>,
-    /// Явный типизированный YAML-литерал; у материалов его нет, и они
-    /// используют прежнее принятие префикса и адаптивный регистр.
-    literal: Option<Box<str>>,
+    insertion: CandidateInsertion,
+}
+
+/// Способ записи и способ сравнения не смешиваются с регистром.
+enum CandidateInsertion {
+    LegacyMaterial,
+    Literal(Box<str>),
+    Catalog {
+        source: CatalogSource,
+        value: bool,
+        uppercase: bool,
+        lowercase: bool,
+    },
 }
 
 impl From<String> for CompletionCandidate {
@@ -207,7 +284,7 @@ impl From<String> for CompletionCandidate {
         Self {
             name,
             right_text: None,
-            literal: None,
+            insertion: CandidateInsertion::LegacyMaterial,
         }
     }
 }
@@ -228,7 +305,7 @@ impl From<&ScalarSuggestion> for CompletionCandidate {
         Self {
             name,
             right_text: None,
-            literal: Some(literal.into_boxed_str()),
+            insertion: CandidateInsertion::Literal(literal.into_boxed_str()),
         }
     }
 }
@@ -245,9 +322,18 @@ pub enum CompletionOutcome {
     NoContext,
     Unavailable(Key),
     Ready(CompletionItems),
+    Catalog {
+        pin: CatalogPin,
+        result: Result<CompletionItems, Key>,
+    },
 }
 
 impl CompletionTarget {
+    pub fn with_catalog_pin(mut self, pin: CatalogPin) -> Self {
+        self.catalog_pin = Some(pin);
+        self
+    }
+
     pub fn edit(&self, range: Range<usize>, text: String) -> EditorBatch {
         EditorBatch {
             id: self.id,
@@ -269,7 +355,7 @@ impl CompletionRequest {
         let Some(context) = self.provider.plan(&self.text, self.target.caret) else {
             return CompletionOutcome::NoContext;
         };
-        let default_lowercase = match context.source {
+        let (source, default_lowercase, filter, legacy) = match context.source {
             CompletionSource::StaticValues(values) => {
                 return CompletionOutcome::Ready(CompletionItems {
                     range: context.range,
@@ -279,33 +365,157 @@ impl CompletionRequest {
                     case: CompletionCase::Preserve,
                 });
             }
-            CompletionSource::Materials { default_lowercase } => default_lowercase,
+            CompletionSource::Materials { default_lowercase } => (
+                CatalogSource::BukkitMaterials,
+                default_lowercase,
+                None,
+                true,
+            ),
+            CompletionSource::Catalog {
+                source,
+                default_lowercase,
+                filter,
+            } => (source, default_lowercase, filter, false),
         };
-        let result = repository.map_err(MaterialError::Project).and_then(|repo| {
-            MaterialCatalog::load_from_core(&repo, self.target.project, &self.target.binding)
-        });
-        let case = CompletionCase::FollowLastAsciiLetter { default_lowercase };
-        match result {
-            Ok(catalog) => {
-                let candidates = catalog_candidates(catalog.names);
-                CompletionOutcome::Ready(CompletionItems {
-                    range: context.range,
-                    needs_colon: context.needs_colon,
-                    candidates,
-                    prefix: context.prefix,
-                    case,
+        let Some(pin) = self.catalog_pin else {
+            // Подтверждение артефактов уже имеет собственный статус.
+            // Не запускаем дополнительную инспекцию и не сообщаем ложную ошибку.
+            return CompletionOutcome::NoContext;
+        };
+        let names = match source {
+            CatalogSource::MinecraftSounds => {
+                if self.sound_pending {
+                    return CompletionOutcome::NoContext;
+                }
+                let catalog = match self.sound_catalog {
+                    Some(catalog) => Ok(catalog),
+                    None => match pin.0.core() {
+                        CoreDetection::Detected { core } => match core.minecraft_version.as_deref()
+                        {
+                            Some(version) => SoundRepository::local()
+                                .ok_or(Key::ResourcesErrorStorage)
+                                .and_then(|repo| {
+                                    repo.load(version, &AtomicBool::new(false))
+                                        .map_err(|error| {
+                                            super::resource_browser::resource_error_key(error)
+                                                .unwrap_or(Key::ResourcesNoAssets)
+                                        })
+                                        .and_then(|catalog| catalog.ok_or(Key::ResourcesNoAssets))
+                                }),
+                            None => Err(Key::ResourcesNoVersion),
+                        },
+                        _ => Err(Key::ResourcesNoVersion),
+                    },
+                };
+                catalog.map(|catalog| {
+                    catalog
+                        .events()
+                        .iter()
+                        .map(|event| event.id.to_string())
+                        .collect()
                 })
             }
-            Err(error) => CompletionOutcome::Unavailable(match error {
-                MaterialError::Project(_) => Key::ProjectIoError,
-                MaterialError::UnrecognizedCore => Key::MaterialsUnknownCore,
-                MaterialError::UnsupportedCore => Key::MaterialsUnsupportedCore,
-                MaterialError::NoSource => Key::MaterialsNoSource,
-                MaterialError::InvalidSource => Key::MaterialsInvalidSource,
-                MaterialError::Ambiguous => Key::MaterialsAmbiguous,
-            }),
-        }
+            source => {
+                let kind = match source {
+                    CatalogSource::BukkitMaterials => CatalogKind::Materials,
+                    CatalogSource::BukkitParticles => CatalogKind::Particles,
+                    CatalogSource::BukkitPotionEffects => CatalogKind::PotionEffects,
+                    CatalogSource::BukkitSounds => CatalogKind::BukkitSounds,
+                    CatalogSource::MinecraftSounds => unreachable!(),
+                };
+                repository
+                    .map_err(MaterialError::Project)
+                    .and_then(|repo| {
+                        MaterialCatalog::load_catalog_from_core(
+                            &repo,
+                            self.target.project,
+                            &self.target.binding,
+                            kind,
+                        )
+                    })
+                    .and_then(|catalog| {
+                        if matches!(pin.0.core(), CoreDetection::Detected { core } if core.kind == catalog.core && core.minecraft_version == catalog.minecraft_version) {
+                            Ok(catalog.names)
+                        } else {
+                            Err(MaterialError::InvalidSource)
+                        }
+                    })
+                    .map_err(|error| catalog_error(source, error))
+            }
+        };
+        let result = names.map(|names| {
+            let case = if source == CatalogSource::BukkitMaterials {
+                CompletionCase::FollowLastAsciiLetter { default_lowercase }
+            } else {
+                CompletionCase::Preserve
+            };
+            let candidates = if legacy {
+                catalog_candidates(names)
+            } else {
+                dynamic_candidates(names, source, filter.as_ref())
+            };
+            CompletionItems {
+                range: context.range,
+                needs_colon: context.needs_colon,
+                candidates,
+                prefix: context.prefix,
+                case,
+            }
+        });
+        CompletionOutcome::Catalog { pin, result }
     }
+}
+
+fn catalog_error(source: CatalogSource, error: MaterialError) -> Key {
+    let material = source == CatalogSource::BukkitMaterials;
+    match error {
+        MaterialError::Project(_) => Key::ProjectIoError,
+        MaterialError::UnrecognizedCore => Key::MaterialsUnknownCore,
+        MaterialError::UnsupportedCore if material => Key::MaterialsUnsupportedCore,
+        MaterialError::UnsupportedCore => Key::CompletionCatalogUnsupported,
+        MaterialError::NoSource => Key::MaterialsNoSource,
+        MaterialError::InvalidSource if material => Key::MaterialsInvalidSource,
+        MaterialError::InvalidSource => Key::CompletionCatalogInvalid,
+        MaterialError::Ambiguous if material => Key::MaterialsAmbiguous,
+        MaterialError::Ambiguous => Key::CompletionCatalogAmbiguous,
+    }
+}
+
+fn dynamic_candidates(
+    names: Vec<String>,
+    source: CatalogSource,
+    filter: Option<&CatalogValueFilter<'_>>,
+) -> Vec<CompletionCandidate> {
+    names
+        .into_iter()
+        .filter_map(|name| {
+            // LEGACY_* — только прежнее правило именно материалов, не
+            // универсальный фильтр Bukkit Sound/Particle/PotionEffectType.
+            if source == CatalogSource::BukkitMaterials && name.starts_with("LEGACY_") {
+                return None;
+            }
+            let accepts = |name: &str| filter.is_none_or(|filter| filter.accepts(name));
+            let uppercase = accepts(&name);
+            let lowercase = if source == CatalogSource::BukkitMaterials && filter.is_some() {
+                accepts(&name.to_ascii_lowercase())
+            } else {
+                uppercase
+            };
+            if !uppercase && !lowercase {
+                return None;
+            }
+            Some(CompletionCandidate {
+                name,
+                right_text: None,
+                insertion: CandidateInsertion::Catalog {
+                    source,
+                    value: filter.is_some(),
+                    uppercase,
+                    lowercase,
+                },
+            })
+        })
+        .collect()
 }
 
 fn catalog_candidates(names: Vec<String>) -> Vec<CompletionCandidate> {
@@ -323,15 +533,10 @@ impl CompletionItems {
     /// определяет регистр, а до появления букв действует default SDK.
     pub fn display_name(&self, index: usize) -> Option<Cow<'_, str>> {
         let name = &self.candidates.get(index)?.name;
-        let CompletionCase::FollowLastAsciiLetter { default_lowercase } = self.case else {
+        if !matches!(self.case, CompletionCase::FollowLastAsciiLetter { .. }) {
             return Some(Cow::Borrowed(name));
-        };
-        let lowercase = self
-            .prefix
-            .bytes()
-            .rev()
-            .find(u8::is_ascii_alphabetic)
-            .map_or(default_lowercase, |letter| letter.is_ascii_lowercase());
+        }
+        let lowercase = self.lowercase();
         Some(
             if lowercase && name.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(name.to_ascii_lowercase())
@@ -343,10 +548,38 @@ impl CompletionItems {
         )
     }
 
-    fn static_values(&self) -> bool {
+    fn insertion(&self) -> Option<&CandidateInsertion> {
         self.candidates
             .first()
-            .is_some_and(|candidate| candidate.literal.is_some())
+            .map(|candidate| &candidate.insertion)
+    }
+
+    fn lowercase(&self) -> bool {
+        let CompletionCase::FollowLastAsciiLetter { default_lowercase } = self.case else {
+            return false;
+        };
+        self.prefix
+            .bytes()
+            .rev()
+            .find(u8::is_ascii_alphabetic)
+            .map_or(default_lowercase, |letter| letter.is_ascii_lowercase())
+    }
+
+    fn candidate_applicable(&self, candidate: &CompletionCandidate) -> bool {
+        match candidate.insertion {
+            CandidateInsertion::Catalog {
+                uppercase,
+                lowercase,
+                ..
+            } => {
+                if self.lowercase() {
+                    lowercase
+                } else {
+                    uppercase
+                }
+            }
+            _ => true,
+        }
     }
 
     /// Для скаляра SDK заменяем весь доказанный токен (включая кавычки),
@@ -358,8 +591,25 @@ impl CompletionItems {
         caret: usize,
         replace_suffix: bool,
     ) -> Option<(Range<usize>, String)> {
-        if let Some(literal) = &self.candidates.get(index)?.literal {
-            return Some((self.range.clone(), literal.to_string()));
+        let candidate = self.candidates.get(index)?;
+        if !self.candidate_applicable(candidate) {
+            return None;
+        }
+        match &candidate.insertion {
+            CandidateInsertion::Literal(literal) => {
+                return Some((self.range.clone(), literal.to_string()));
+            }
+            CandidateInsertion::Catalog { value, .. } => {
+                let name = self.display_name(index)?;
+                // Ключи каталога — проверенные enum/канонические ID без
+                // ': ' и специальных символов. Значения всегда String.
+                let mut text = catalog_string_literal(&name, *value);
+                if self.needs_colon {
+                    text.push_str(": ");
+                }
+                return Some((self.range.clone(), text));
+            }
+            CandidateInsertion::LegacyMaterial => {}
         }
         let mut text = self.display_name(index)?.into_owned();
         if self.needs_colon {
@@ -382,7 +632,17 @@ impl CompletionItems {
             .iter()
             .enumerate()
             .filter_map(|(index, candidate)| {
-                let rank = if candidate.literal.is_some() {
+                if !self.candidate_applicable(candidate) {
+                    return None;
+                }
+                let rank = if matches!(
+                    candidate.insertion,
+                    CandidateInsertion::Literal(_)
+                        | CandidateInsertion::Catalog {
+                            source: CatalogSource::MinecraftSounds,
+                            ..
+                        }
+                ) {
                     match_static_text(&candidate.name, &self.prefix, None)
                 } else {
                     match_text(&candidate.name, &self.prefix, None)
@@ -397,7 +657,14 @@ impl CompletionItems {
     pub fn matching_fragments(&self, index: usize) -> Vec<Range<usize>> {
         let mut parts = Vec::new();
         if let Some(candidate) = self.candidates.get(index) {
-            if candidate.literal.is_some() {
+            if matches!(
+                candidate.insertion,
+                CandidateInsertion::Literal(_)
+                    | CandidateInsertion::Catalog {
+                        source: CatalogSource::MinecraftSounds,
+                        ..
+                    }
+            ) {
                 match_static_text(&candidate.name, &self.prefix, Some(&mut parts));
             } else {
                 match_text(&candidate.name, &self.prefix, Some(&mut parts));
@@ -596,6 +863,7 @@ impl Presentation {
             caret: view.displayed_caret,
             project: project.id(),
             binding: root.binding(),
+            catalog_pin: None,
         })
     }
 
@@ -615,10 +883,32 @@ impl Presentation {
                 .map(|artifacts| artifacts.plugins()),
         )?;
         let text = self.workspace.document(target.id)?.text;
+        let catalog_pin = if provider.uses_catalog() && !build_pending {
+            root.confirmed_artifacts_arc().map(CatalogPin)
+        } else {
+            None
+        };
+        let (sound_catalog, sound_pending) =
+            if provider.uses_minecraft_sounds() && catalog_pin.is_some() {
+                self.minecraft_font_version(root)
+                    .map_or((None, false), |version| {
+                        self.resources.completion_sound_snapshot(
+                            target.project,
+                            &target.binding,
+                            target.epoch,
+                            version,
+                        )
+                    })
+            } else {
+                (None, false)
+            };
         Some(CompletionRequest {
             target,
             provider,
             text,
+            catalog_pin,
+            sound_catalog,
+            sound_pending,
         })
     }
 
@@ -635,8 +925,9 @@ impl Presentation {
         before: &TextSource,
         items: &mut CompletionItems,
     ) -> Option<CompletionTarget> {
-        let target = self.completion_target()?;
-        if target.id != old.id
+        let mut target = self.completion_target()?;
+        if !self.catalog_current(old)
+            || target.id != old.id
             || target.epoch != old.epoch
             || target.generation != old.generation
             || target.project != old.project
@@ -645,343 +936,48 @@ impl Presentation {
             return None;
         }
         let after = self.workspace.document(target.id)?.text;
-        let (range, prefix) = if items.static_values() {
-            let range = updated_range(before, &after, items.range.clone(), target.caret)?;
-            let prefix = yaml::value_completion_prefix(
-                after.get(range.clone())?,
-                target.caret.checked_sub(range.start)?,
-            )?;
-            (range, prefix)
-        } else {
-            updated_key(before, &after, items.range.clone(), target.caret)?
+        let (range, prefix) = match items.insertion() {
+            Some(CandidateInsertion::Literal(_)) | Some(CandidateInsertion::Catalog { .. }) => {
+                let range = updated_range(before, &after, items.range.clone(), target.caret)?;
+                let raw = after.get(range.clone())?;
+                let caret = target.caret.checked_sub(range.start)?;
+                let prefix = if matches!(
+                    items.insertion(),
+                    Some(CandidateInsertion::Catalog {
+                        source: CatalogSource::MinecraftSounds,
+                        ..
+                    })
+                ) {
+                    yaml::resource_value_completion_prefix(raw, caret)?
+                } else {
+                    yaml::value_completion_prefix(raw, caret)?
+                };
+                (range, prefix)
+            }
+            _ => updated_key(before, &after, items.range.clone(), target.caret)?,
         };
+        target.catalog_pin = old.catalog_pin.clone();
         items.range = range;
         items.prefix = prefix;
         Some(target)
     }
 
+    fn catalog_current(&self, target: &CompletionTarget) -> bool {
+        target.catalog_pin.as_ref().is_none_or(|pin| {
+            self.registered_file(target.id)
+                .and_then(|(_, root, _)| root.confirmed_artifacts())
+                .is_some_and(|current| std::ptr::eq(current, pin.0.as_ref()))
+        })
+    }
+
     pub fn completion_current(&self, target: &CompletionTarget) -> bool {
-        self.completion_target().as_ref() == Some(target)
+        let Some(mut current) = self.completion_target() else {
+            return false;
+        };
+        current.catalog_pin = target.catalog_pin.clone();
+        current == *target && self.catalog_current(target)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn plugin(name: &str, id: Option<&str>) -> PluginJar {
-        use crate::domain::projects::{PluginFileState, PluginManifest, PluginPlatform};
-        PluginJar {
-            relative_path: "plugins/renamed.jar".into(),
-            file_state: PluginFileState::Jar,
-            manifests: vec![PluginManifest {
-                platform: PluginPlatform::Bukkit,
-                name: name.into(),
-                id: id.map(str::to_owned),
-                main_class: "demo.Plugin".into(),
-                version: None,
-                api_version: None,
-                description: None,
-                website: None,
-                bootstrapper: None,
-                loader: None,
-                authors: vec![],
-                provides: vec![],
-                dependencies: vec![],
-            }],
-        }
-    }
-
-    #[test]
-    fn generic_material_requires_proved_owner_without_installed_extension() {
-        use msstudio_extensions::DisabledExtensions;
-        let plugins = [
-            plugin("ExamplePlugin", Some("example-id")),
-            plugin("Other", None),
-        ];
-        let relative = Path::new("plugins/ExamplePlugin/nested/items.yml");
-        let manifest = || {
-            Manifest::parse(br#"{"api_version":1,"id":"dev.example","file":["plugins","example-id","config.yml"],"key_completions":[{"path":["items"],"source":"bukkit_materials","lowercase":true}]}"#).unwrap()
-        };
-        let mut registry = Registry::default();
-        assert!(matches!(
-            completion_provider(&registry, relative, Some(&plugins)),
-            Some(CompletionProvider::MaterialValue)
-        ));
-        assert!(completion_provider(&registry, relative, None).is_none());
-        for path in [
-            "config.yml",
-            "plugins/config.yml",
-            "plugins/.paper-remapped/config.yml",
-            "plugins/Unknown/config.yml",
-        ] {
-            assert!(
-                completion_provider(&registry, Path::new(path), Some(&plugins)).is_none(),
-                "{path}"
-            );
-        }
-        let ambiguous = [plugin("ExamplePlugin", None), plugin("ExamplePlugin", None)];
-        assert!(completion_provider(&registry, relative, Some(&ambiguous)).is_none());
-        let mut multiple = plugin("ExamplePlugin", Some("common"));
-        multiple
-            .manifests
-            .extend(plugin("Different", Some("common")).manifests);
-        assert!(
-            completion_provider(
-                &registry,
-                Path::new("plugins/common/config.yml"),
-                Some(&[multiple])
-            )
-            .is_none()
-        );
-        registry.register(manifest()).unwrap();
-        assert!(completion_provider(&registry, relative, Some(&plugins)).is_none());
-        let target = Path::new("plugins/example-id/config.yml");
-        let Some(CompletionProvider::Extension(active)) =
-            completion_provider(&registry, target, Some(&plugins))
-        else {
-            panic!("exact active SDK manifest must win");
-        };
-        let provider = CompletionProvider::Extension(active);
-        for key in ["material", "MATERIAL", "Material", "mAtErIaL"] {
-            let text = format!("{key}: S");
-            assert!(provider.plan(&text, text.len()).is_none());
-        }
-        let sdk = provider.plan("items:\n  DI", 11).unwrap();
-        assert!(
-            sdk.needs_colon
-                && matches!(
-                    sdk.source,
-                    CompletionSource::Materials {
-                        default_lowercase: true
-                    }
-                )
-        );
-        assert!(matches!(
-            completion_provider(
-                &registry,
-                Path::new("plugins/Other/config.yml"),
-                Some(&plugins)
-            ),
-            Some(CompletionProvider::MaterialValue)
-        ));
-        let mut disabled = DisabledExtensions::default();
-        disabled.set_enabled("dev.example", false).unwrap();
-        let mut registry = Registry::for_startup(Some(&disabled));
-        registry.register(manifest()).unwrap();
-        assert!(completion_provider(&registry, target, Some(&plugins)).is_none());
-        assert!(completion_provider(&registry, relative, Some(&plugins)).is_none());
-        for key in ["material", "MATERIAL", "Material", "mAtErIaL"] {
-            let text = format!("{key}: DiAM # keep");
-            let value = CompletionProvider::MaterialValue.plan(&text, 12).unwrap();
-            assert!(
-                !value.needs_colon
-                    && matches!(
-                        value.source,
-                        CompletionSource::Materials {
-                            default_lowercase: false
-                        }
-                    )
-            );
-            assert_eq!(value.range, 10..14);
-            assert_eq!(value.prefix, "Di");
-        }
-    }
-
-    #[test]
-    fn explicit_scalar_completion_uses_exact_path_and_typed_replacements() {
-        let manifest = Manifest::parse(r#"{
-            "api_version":1,"id":"dev.static","file":["plugins","ExamplePlugin","config.yml"],
-            "rules":[{"path":["items","*","name"],"constraint":{"type":"string"}},
-                {"path":["items","*","enabled"],"constraint":{"type":"boolean"}},
-                {"path":["items","*","unlisted"],"constraint":{"type":"boolean"}}],
-            "key_completions":[{"path":["items"],"source":"bukkit_materials"}],
-            "value_completions":[{"path":["items","*","name"],"values":["true","O'Brien: # keep", "", "Привет 🙂"]},
-                {"path":["items","*","enabled"],"values":[true,false]}]
-        }"#.as_bytes()).unwrap();
-        let provider = CompletionProvider::Extension(&manifest);
-        let text = "items: {sword: {name: 'truXYZ', enabled: false}}";
-        let caret = text.find("truXYZ").unwrap() + 3;
-        let plan = provider.plan(text, caret).unwrap();
-        let CompletionSource::StaticValues(values) = plan.source else {
-            panic!("static source must not resolve materials");
-        };
-        let mut items = CompletionItems {
-            range: plan.range,
-            needs_colon: plan.needs_colon,
-            candidates: values.into_iter().map(CompletionCandidate::from).collect(),
-            prefix: plan.prefix,
-            case: CompletionCase::Preserve,
-        };
-        assert_eq!(items.matching_indices(), [0]);
-        assert_eq!(items.display_name(0).as_deref(), Some("true"));
-        for tab in [true, false] {
-            let (range, literal) = items.replacement(0, caret, tab).unwrap();
-            assert_eq!(&text[range], "'truXYZ'");
-            assert_eq!(literal, "'true'");
-        }
-        items.prefix = "Пр".to_owned();
-        assert_eq!(items.matching_indices(), [3]);
-        assert_eq!(items.matching_fragments(3), [0..4]);
-        items.prefix = String::new();
-        assert_eq!(
-            items.replacement(1, caret, false).unwrap().1,
-            "'O''Brien: # keep'"
-        );
-        assert_eq!(items.display_name(2).as_deref(), Some("''"));
-        assert_eq!(items.replacement(2, caret, true).unwrap().1, "''");
-        let text = "items: {sword: {enabled: 'tr'}}";
-        let caret = text.find("tr'").unwrap() + 2;
-        let plan = provider.plan(text, caret).unwrap();
-        let CompletionSource::StaticValues(values) = plan.source else {
-            panic!()
-        };
-        let items = CompletionItems {
-            range: plan.range,
-            prefix: plan.prefix,
-            needs_colon: false,
-            case: CompletionCase::Preserve,
-            candidates: values.into_iter().map(CompletionCandidate::from).collect(),
-        };
-        let (range, literal) = items.replacement(0, caret, false).unwrap();
-        assert_eq!(&text[range], "'tr'");
-        assert_eq!(literal, "true");
-        for text in [
-            "items: {sword: {unlisted: tr}}",
-            "other: {sword: {name: tr}}",
-        ] {
-            let caret = text.find("tr").unwrap() + 2;
-            assert!(provider.plan(text, caret).is_none());
-        }
-        let text = "items:\n  DI";
-        assert!(matches!(
-            provider.plan(text, text.len()).unwrap().source,
-            CompletionSource::Materials { .. }
-        ));
-    }
-
-    #[test]
-    fn material_names_keep_canonical_catalog_and_use_last_letter_or_sdk_default() {
-        let values = ["BRICK", "BRICKS", "LEGACY_BRICK", "STONE"]
-            .map(str::to_owned)
-            .to_vec();
-        let mut items = CompletionItems {
-            candidates: catalog_candidates(values),
-            range: 0..2,
-            needs_colon: true,
-            prefix: String::new(),
-            case: CompletionCase::FollowLastAsciiLetter {
-                default_lowercase: true,
-            },
-        };
-        for default_lowercase in [false, true] {
-            items.case = CompletionCase::FollowLastAsciiLetter { default_lowercase };
-            let default = if default_lowercase { "brick" } else { "BRICK" };
-            for (prefix, expected) in [
-                ("", default),
-                ("_2", default),
-                ("br", "brick"),
-                ("BR", "BRICK"),
-                ("bR", "BRICK"),
-                ("Br", "brick"),
-                ("bR_2", "BRICK"),
-                ("Br_2", "brick"),
-                ("_2B", "BRICK"),
-                ("_2b", "brick"),
-            ] {
-                items.prefix = prefix.into();
-                assert_eq!(items.display_name(0).as_deref(), Some(expected), "{prefix}");
-                assert_eq!(
-                    items
-                        .candidates
-                        .iter()
-                        .map(|candidate| candidate.name.as_str())
-                        .collect::<Vec<_>>(),
-                    ["BRICK", "BRICKS", "STONE"]
-                );
-            }
-            for prefix in ["br", "BR", "bR", "Br"] {
-                items.prefix = prefix.into();
-                assert_eq!(items.matching_indices(), [0, 1]);
-                assert_eq!(
-                    items.matching_fragments(0),
-                    std::iter::once(0..2).collect::<Vec<_>>()
-                );
-            }
-        }
-        assert_eq!(items.display_name(99), None);
-        assert!(
-            items
-                .candidates
-                .iter()
-                .all(|candidate| candidate.right_text.is_none())
-        );
-        // Любой другой источник оставляет собственный регистр неизменным.
-        items.case = CompletionCase::Preserve;
-        items.prefix = "br".into();
-        assert_eq!(items.display_name(0).as_deref(), Some("BRICK"));
-    }
-    #[test]
-    fn completion_ranks_prefixes_before_parts_and_highlights_separate_fragments() {
-        let mut items = CompletionItems {
-            candidates: [
-                "dark_oak",
-                "diamond_block",
-                "block_diamond",
-                "diamond_boots",
-                "stone",
-            ]
-            .map(CompletionCandidate::from)
-            .into_iter()
-            .collect(),
-            range: 0..3,
-            needs_colon: true,
-            prefix: "DIA".into(),
-            case: CompletionCase::Preserve,
-        };
-        assert_eq!(items.matching_indices(), [1, 3, 2]);
-        assert_eq!(
-            items.matching_fragments(2),
-            std::iter::once(6..9).collect::<Vec<_>>()
-        );
-        items.prefix = "di_b".into();
-        assert_eq!(items.matching_indices(), [1, 3]);
-        assert_eq!(items.matching_fragments(1), [0..2, 7..9]);
-        assert!(items.matching_fragments(4).is_empty());
-        items.prefix = "db".into();
-        assert_eq!(items.matching_fragments(1), [0..1, 8..9]);
-        items.prefix = "dmd".into();
-        assert!(items.matching_indices().is_empty());
-
-        let mut parts = Vec::new();
-        assert_eq!(match_text("a_bx_bc", "abc", Some(&mut parts)), Some((3, 4)));
-        assert_eq!(parts, [0..1, 5..7]);
-    }
-
-    #[test]
-    fn only_key_edit_and_horizontal_caret_changes_keep_the_session() {
-        let before = "items:\n  dia:\n    value: 1\n";
-        let after = "items:\n  diam:\n    value: 1\n";
-        assert_eq!(
-            updated_key(before, after, 9..12, 13),
-            Some((9..13, "diam".into()))
-        );
-        assert_eq!(
-            updated_key(after, before, 9..13, 12),
-            Some((9..12, "dia".into()))
-        );
-        assert_eq!(
-            updated_key(before, before, 9..12, 10),
-            Some((9..12, "d".into()))
-        );
-        assert_eq!(updated_key(before, after, 9..12, 3), None);
-        assert_eq!(
-            updated_key(before, "items:\n  diam:\n    value: 2\n", 9..12, 13),
-            None
-        );
-        assert_eq!(
-            updated_key(before, "items:\n  dia-:\n    value: 1\n", 9..12, 13),
-            None
-        );
-    }
-}
+mod tests;

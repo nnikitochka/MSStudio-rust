@@ -325,7 +325,23 @@ impl Studio {
         {
             return;
         }
+        let outcome = match outcome {
+            CompletionOutcome::Catalog { pin, result } => {
+                let target = target.with_catalog_pin(pin);
+                if !self.presentation.completion_current(&target) {
+                    self.completion.close();
+                    return;
+                }
+                self.completion.requested = Some(target);
+                match result {
+                    Ok(items) => CompletionOutcome::Ready(items),
+                    Err(error) => CompletionOutcome::Unavailable(error),
+                }
+            }
+            other => other,
+        };
         match outcome {
+            CompletionOutcome::Catalog { .. } => unreachable!(),
             CompletionOutcome::NoContext => self.completion.close(),
             CompletionOutcome::Unavailable(detail) => {
                 self.completion.close();

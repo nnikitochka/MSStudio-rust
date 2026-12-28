@@ -122,6 +122,26 @@ impl CatalogValueFilter<'_> {
     }
 }
 
+/// Канонический YAML-токен String для проверенного имени каталога.
+/// Простые идентификаторы остаются без кавычек, но резервные слова/
+/// числа не превращаются в Boolean/Null/Number. Для значений SDK тип
+/// сохраняем одинарными кавычками независимо от написания.
+pub fn catalog_string_literal(name: &str, value: bool) -> String {
+    if !value
+        && (crate::canonical_resource_id(name)
+            || name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        && matches!(
+            Scalar::parse_from_cow(Cow::Borrowed(name)),
+            Scalar::String(_)
+        )
+    {
+        return name.to_owned();
+    }
+    format!("'{}'", name.replace('\'', "''"))
+}
+
 /// Только типизированные скаляры JSON; никаких исполняемых источников.
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
@@ -173,7 +193,7 @@ impl ScalarSuggestion {
     /// пробелы. Одинарные кавычки YAML экранируются удвоением.
     pub fn yaml_literal(&self) -> String {
         match self {
-            Self::String(value) => format!("'{}'", value.replace('\'', "''")),
+            Self::String(value) => catalog_string_literal(value, true),
             _ => self.display(),
         }
     }
@@ -642,3 +662,6 @@ mod tests {
 
 #[cfg(test)]
 mod value_tests;
+
+#[cfg(test)]
+mod catalog_tests;
