@@ -31,7 +31,7 @@ impl Studio {
                 .on_hover_text(&path);
         }
         let refresh = t.text(Key::RunSettingsRefreshJava);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        java_refresh_row(ui, |ui| {
             let (response, clicked) = primary.secondary(ui, refresh, true, Button::new(refresh));
             #[cfg(test)]
             crate::ui::test_support::ui_lab::observe::scroll_response(
@@ -259,6 +259,17 @@ impl Studio {
     }
 }
 
+fn java_refresh_row<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    // Правое выравнивание только внутри одной строки. Не отдаём
+    // правому Layout всю свободную высоту вертикального viewport.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), ui.spacing().interact_size.y),
+        Layout::right_to_left(Align::Center),
+        contents,
+    )
+    .inner
+}
+
 fn reveal_java_row(response: &egui::Response) {
     response.request_focus();
     response.scroll_to_me(None);
@@ -339,4 +350,38 @@ fn java_row(
         Button::selectable(selected, (icon, egui::WidgetText::from(label))).truncate(),
     )
     .on_hover_text(tooltip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_row_does_not_consume_the_modal_viewport() {
+        for size in [[560., 500.], [280., 250.]] {
+            let context = egui::Context::default();
+            let _ = context.run_headless_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0., 0.),
+                        vec2(size[0], size[1]),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let right = ui.available_rect_before_wrap().right();
+                    let before = ui.label("Java");
+                    let refresh = java_refresh_row(ui, |ui| ui.button("Обновить список"));
+                    let after = ui.label("Абсолютный путь");
+                    assert!((right - refresh.rect.right()).abs() < 1.);
+                    assert!(before.rect.bottom() <= refresh.rect.top());
+                    assert!(refresh.rect.bottom() <= after.rect.top());
+                    assert!(
+                        after.rect.top() - before.rect.bottom()
+                            < 2. * metrics::DIALOG_CONTROL_HEIGHT
+                    );
+                },
+            );
+        }
+    }
 }

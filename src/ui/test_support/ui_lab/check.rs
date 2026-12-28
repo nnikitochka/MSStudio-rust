@@ -77,9 +77,11 @@ fn scroll_parent(run: &CaseRun, id: &str) -> Option<ScrollParent> {
     match (run.case.as_str(), id) {
         ("run.jvm", "run.jvm.initial" | "run.jvm.maximum")
         | ("run.program", "run.program.arguments")
-        | ("run.java", "run.java.combo" | "run.java.path" | "run.java.add" | "run.java.browse") => {
-            Some(ScrollParent::Run)
-        }
+        | (
+            "run.java",
+            "run.java.combo" | "run.java.refresh" | "run.java.path" | "run.java.add"
+            | "run.java.browse",
+        ) => Some(ScrollParent::Run),
         ("materials", "materials.list") => Some(ScrollParent::Materials),
         _ => None,
     }
@@ -170,6 +172,7 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
         ("run.program", _) => required.push("run.program.arguments"),
         ("run.java", _) => required.extend([
             "run.java.combo",
+            "run.java.refresh",
             "run.java.path",
             "run.java.add",
             "run.java.browse",
@@ -642,6 +645,21 @@ pub(super) fn verify_with_history(
         );
     }
     if run.case == "run.java" {
+        if let (Some(combo), Some(refresh), Some(path)) = (
+            get("run.java.combo"),
+            get("run.java.refresh"),
+            get("run.java.path"),
+        ) && (refresh.top() < combo.bottom() - 0.1
+            || path.top() < refresh.bottom() - 0.1
+            || path.top() - combo.bottom() >= 3. * crate::theme::metrics::DIALOG_CONTROL_HEIGHT)
+        {
+            failure(
+                &mut out,
+                "layout",
+                "run.java.refresh",
+                "Refresh should occupy one row between Java selector and manual path",
+            );
+        }
         let ids = ["run.java.path", "run.java.add", "run.java.browse"];
         let overlap = std::iter::once(rows)
             .chain(history.frames.iter().map(|frame| frame.rows.as_slice()))

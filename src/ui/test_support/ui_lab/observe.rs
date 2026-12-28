@@ -189,6 +189,7 @@ impl History {
                         | "run.jvm.maximum"
                         | "run.program.arguments"
                         | "run.java.combo"
+                        | "run.java.refresh"
                         | "run.java.path"
                         | "run.java.add"
                         | "run.java.browse"
