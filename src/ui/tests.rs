@@ -559,7 +559,7 @@ fn tree_selection_keyboard_uses_press_modifiers_after_same_frame_release() {
     let output = context.run_headless_ui(
         RawInput {
             events: vec![
-                event(KeyboardKey::A, true, Modifiers::COMMAND),
+                event(KeyboardKey::A, true, Modifiers::CTRL | Modifiers::COMMAND),
                 event(KeyboardKey::A, false, Modifiers::NONE),
                 event(KeyboardKey::ArrowDown, true, Modifiers::NONE),
                 event(KeyboardKey::End, true, Modifiers::SHIFT),

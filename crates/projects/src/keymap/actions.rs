@@ -74,8 +74,8 @@ actions! {
     SwitcherNext: Workbench => [key(M::CTRL, Tab)]; [key(M::CTRL, Tab)],
     SwitcherPrevious: Workbench => [key(M::CTRL_SHIFT, Tab)]; [key(M::CTRL_SHIFT, Tab)],
     CloseContent: Workbench => [key(M::CTRL, F4)]; [key(M::CMD, W)],
-    PreviousFile: Workbench => [key(M::ALT, ArrowLeft)]; [key(M::CTRL_SHIFT, ArrowLeft)],
-    NextFile: Workbench => [key(M::ALT, ArrowRight)]; [key(M::CTRL_SHIFT, ArrowRight)],
+    PreviousFile: Workbench => [key(M::ALT, ArrowLeft), key(M::ALT_SHIFT, ArrowLeft)]; [key(M::CTRL_SHIFT, ArrowLeft)],
+    NextFile: Workbench => [key(M::ALT, ArrowRight), key(M::ALT_SHIFT, ArrowRight)]; [key(M::CTRL_SHIFT, ArrowRight)],
     ZoomIn: Workbench => [
         key(M::CTRL, Plus), key(M::CTRL, Equals),
         key(M::CTRL_SHIFT, Plus), key(M::CTRL_SHIFT, Equals)

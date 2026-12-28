@@ -430,8 +430,13 @@ impl Studio {
             .shortcut
             .map(|id| super::keymap::label(ui.ctx(), id))
             .unwrap_or_default();
-        let right = if row.content.is_some() || !shortcut.is_empty() {
+        let shortcut_width = text_width(ui.painter(), &shortcut, metrics::SMALL_SIZE);
+        let show_shortcut =
+            !shortcut.is_empty() && shortcut_width + 16. <= (rect.right() - name_position.x) * 0.6;
+        let right = if row.content.is_some() {
             rect.right() - 88.
+        } else if show_shortcut {
+            rect.right() - (shortcut_width + 18.).max(88.)
         } else {
             rect.right() - 8.
         };
@@ -471,7 +476,7 @@ impl Studio {
                 found.column
             ))
         } else {
-            if !shortcut.is_empty() {
+            if show_shortcut {
                 text(
                     ui.painter(),
                     rect.right_center() - vec2(10., 0.),
@@ -481,7 +486,11 @@ impl Studio {
                     palette.muted,
                 );
             }
-            response
+            if !shortcut.is_empty() && !show_shortcut {
+                response.on_hover_text(format!("{} ({shortcut})", row.name))
+            } else {
+                response
+            }
         }
     }
 }

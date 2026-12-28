@@ -219,17 +219,29 @@ fn tree_menu_dispatches_exact_paths_and_external_outcome_for_each_root() {
             Action::NewEntry(crate::domain::projects::EntryKind::Directory, Some(row.id))
         );
         assert_eq!(rename.action, Action::RenameEntry(row.id));
-        assert_eq!(rename.shortcut, Some("Shift+F6"));
+        assert_eq!(
+            rename.shortcut,
+            Some(msstudio_projects::keymap::ActionId::TreeRename)
+        );
         assert!(delete.enabled && matches!(delete.action, Action::PrepareDelete(_)));
-        assert_eq!(delete.shortcut, Some("Delete"));
+        assert_eq!(
+            delete.shortcut,
+            Some(msstudio_projects::keymap::ActionId::TreeDelete)
+        );
         assert!(copy_file.enabled && matches!(copy_file.action, Action::CopyTreeFile(_)));
         assert!(matches!(
             cut_file.action,
             Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Cut)
         ));
-        assert_eq!(copy_file.shortcut, Some("Ctrl+C"));
+        assert_eq!(
+            copy_file.shortcut,
+            Some(msstudio_projects::keymap::ActionId::TreeCopy)
+        );
         assert!(!paste_file.enabled);
-        assert_eq!(paste_file.shortcut, Some("Ctrl+V"));
+        assert_eq!(
+            paste_file.shortcut,
+            Some(msstudio_projects::keymap::ActionId::TreePaste)
+        );
         assert_eq!(open.action, row.activate_action);
         assert_eq!(path.action, Action::OpenTreePathPicker(row.id));
         let expected = root.path().join("config.yml");
