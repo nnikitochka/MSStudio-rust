@@ -415,7 +415,10 @@ impl ProjectRepository {
         let (tcp, world) = probe_system();
         let mut scanned_plugins = false;
         let plugins = ordered_plugin_check(&tcp, &world, approval.plugins.as_ref(), || {
-            if check_plugins && !cancelled() && settings::standard_plugin_directory(args, contract)
+            if check_plugins
+                && !cancelled()
+                && launch.core_kind() != ServerCoreKind::Paperclip
+                && settings::standard_plugin_directory(args, contract)
             {
                 scanned_plugins = true;
                 probe_plugins(launch, cancel)
