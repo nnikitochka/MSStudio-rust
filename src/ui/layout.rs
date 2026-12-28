@@ -873,7 +873,10 @@ mod logs_layout_tests {
             divider.action(resources.width(), vec2(-20., 0.)),
             Some(Action::ResizePanel(PanelId::Resources, 440))
         );
-        let narrow = WorkbenchLayout::new(window(), &state.model());
+        let narrow = WorkbenchLayout::new(
+            Rect::from_min_size(pos2(0., 0.), vec2(680., 420.)),
+            &state.model(),
+        );
         assert!(narrow.resources.unwrap().width() < 420.);
         assert!(narrow.editor.right() <= narrow.resources.unwrap().left());
         assert_eq!(state.model().sizes.resources_width, 420);
