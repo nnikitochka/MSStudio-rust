@@ -10,6 +10,7 @@ use crate::project_files::safe_open;
 use crate::projects::{MAX_FILE_BYTES, MAX_ROOTS, ProjectFileId, ProjectId, ServerRootId};
 
 mod color_presets;
+mod extension_package;
 mod repository;
 #[cfg(test)]
 mod tests;

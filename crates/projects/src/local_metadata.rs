@@ -146,7 +146,18 @@ pub(crate) fn read_bytes_checked(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let file = match safe_open::open_regular_file(&storage, Path::new(file_name)) {
+    read_bytes_registered(&storage, file_name, max_bytes, check)
+}
+
+/// Уже подтверждённый каталог: не разрешаем его повторно через symlink.
+/// Ограниченный reader остаётся единым для метаданных профиля и пакетов.
+pub(crate) fn read_bytes_registered(
+    storage: &Path,
+    file_name: &str,
+    max_bytes: u64,
+    check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
+    let file = match safe_open::open_regular_file(storage, Path::new(file_name)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {

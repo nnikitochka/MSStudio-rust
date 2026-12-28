@@ -80,6 +80,58 @@ mod tests {
     const CONFIG: &str = "plugins/ExamplePlugin/config.yml";
 
     #[test]
+    fn only_msse_packages_enter_registry_and_disabled_identity_survives_rename() {
+        use std::{fs, io::Write, path::PathBuf, time::SystemTime};
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let area = Fixture(std::env::temp_dir().join(format!(
+            "msstudio-msse-registry-{}-{}",
+            std::process::id(),
+            SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        )));
+        let directory = area.0.join("extensions");
+        fs::create_dir_all(&directory).unwrap();
+        let json = include_bytes!("../../../extensions/example/extension.json");
+        fs::write(directory.join("00-legacy.json"), json).unwrap();
+        fs::write(directory.join("01-legacy.jar"), json).unwrap();
+        fs::write(directory.join("broken.msse"), json).unwrap();
+        let id = Manifest::parse(json).unwrap().id().to_owned();
+        let package = directory.join("example.MSSE");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&package).unwrap());
+        writer
+            .start_file(
+                "extension.json",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(json).unwrap();
+        writer.finish().unwrap();
+        let repo = msstudio_projects::session::SessionRepository::new(area.0.clone());
+        let mut preferences = DisabledExtensions::default();
+        let (registry, failed) = load(&repo, Some(&preferences));
+        assert!(failed); // Invalid .msse is reported; legacy suffixes are not loaded.
+        assert_eq!(registry.manifests().len(), 1);
+        assert!(registry.matching(Path::new(CONFIG)).is_some());
+        preferences.set_enabled(&id, false).unwrap();
+        fs::rename(package, directory.join("renamed.msse")).unwrap();
+        let (registry, failed) = load(&repo, Some(&preferences));
+        assert!(failed);
+        assert_eq!(registry.manifests().len(), 1);
+        assert!(!registry.is_active(&id));
+        assert!(registry.matching(Path::new(CONFIG)).is_none());
+        fs::remove_file(directory.join("broken.msse")).unwrap();
+        let (registry, failed) = load(&repo, None);
+        assert!(!failed);
+        assert_eq!(registry.manifests().len(), 1);
+        assert!(registry.matching(Path::new(CONFIG)).is_none()); // unreadable session does not activate extensions
+    }
+
+    #[test]
     fn example_config_validates_fields_without_affecting_other_yaml() {
         let source = "# кириллица\ngroups:\n  network:\n    max_connections: 51\n    ratio: -1\n    enabled: true\n    mode: FAST\n    labels: []\n";
         let analysis = SyntaxAnalysis::for_path_with_registry(
