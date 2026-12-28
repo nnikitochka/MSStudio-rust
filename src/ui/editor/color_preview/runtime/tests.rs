@@ -396,7 +396,7 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                 ("x.yml", "name: '&aHello' # suffix"),
                 ("x.toml", "name = '&aHello' # suffix"),
                 ("x.conf", r#"name = "&aHello" # suffix"#),
-                ("x.json", r#"{"name":"&aHello","tail":42}"#),
+                ("x.json", r#"{"name":"&aHello","tail":128000}"#),
                 ("x.properties", "name=&aHello"),
             ] {
                 let (_, active) = test_fixture::editor(source, path, true);
@@ -462,6 +462,10 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                     Localization::russian(),
                 );
                 assert!(styled.is_mapped(), "{path}");
+                if path == "x.json" {
+                    assert!(styled.galley.text().contains("128,000"));
+                    assert_eq!(active.document.text.as_ref(), source);
+                }
                 assert_eq!(styled.height(), raw.height(), "{path}");
                 let baseline = |line: &VisualLine, first: bool| {
                     let row = &line.galley.rows[0];

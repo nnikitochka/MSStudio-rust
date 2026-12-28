@@ -270,6 +270,19 @@ impl VisualLine {
         palette: &EditorPalette,
         demo: bool,
     ) -> Self {
+        Self::layout_source(painter, document, line, focus_column, palette, demo, true)
+    }
+
+    pub(super) fn layout_source(
+        painter: &Painter,
+        document: &PreviewText,
+        line: usize,
+        focus_column: Option<usize>,
+        palette: &EditorPalette,
+        demo: bool,
+        grouped: bool,
+    ) -> Self {
+        let physical = line;
         let range = document.line_range(line);
         let line = &document.text[range.clone()];
         let (first_column, source, clipped_right, byte) = if full_rows(document) {
@@ -302,7 +315,17 @@ impl VisualLine {
             document_layout(document, source, offset, palette, demo)
         };
         let typography = Typography::from_context(painter.ctx());
-        let galley = painter.layout_job(typography.scale_job(job));
+        let job = typography.scale_job(job);
+        if grouped
+            && full_rows(document)
+            && first_column == 0
+            && !clipped_right
+            && super::numeric_preview::enabled(painter.ctx())
+            && let Some(visual) = folding::grouped_line(painter, document, physical, &job)
+        {
+            return visual;
+        }
+        let galley = painter.layout_job(job);
         Self {
             galley,
             offset,
@@ -485,21 +508,30 @@ impl VisualLine {
             + self.local_rect(byte).map_or(0., |r| r.center().y)
     }
 
+    fn shaped_glyph_at(&self, pointer: Pos2, origin: Pos2) -> Option<usize> {
+        let local = pointer - origin;
+        let mut offset = 0;
+        for row in &self.galley.rows {
+            if row.min_y() <= local.y && local.y < row.max_y() {
+                let index = row.glyphs.iter().position(|glyph| {
+                    let left = row.pos.x + glyph.pos.x;
+                    left <= local.x && local.x < left + glyph.advance_width
+                })?;
+                return Some(offset + index);
+            }
+            offset += row.char_count_including_newline().0;
+        }
+        None
+    }
+
+    pub(super) fn number_at_separator(&self, pointer: Pos2, origin: Pos2) -> Option<Range<usize>> {
+        self.fold_map()?
+            .number_at_separator(self.shaped_glyph_at(pointer, origin)?)
+    }
+
     pub(super) fn glyph_byte(&self, pointer: Pos2, origin: Pos2) -> Option<usize> {
         if let Some(map) = &self.folded {
-            let local = pointer - origin;
-            let mut offset = 0;
-            for row in &self.galley.rows {
-                if row.min_y() <= local.y && local.y < row.max_y() {
-                    let index = row.glyphs.iter().position(|glyph| {
-                        let left = row.pos.x + glyph.pos.x;
-                        left <= local.x && local.x < left + glyph.advance_width
-                    })?;
-                    return map.glyph(offset + index, self.galley.text());
-                }
-                offset += row.char_count_including_newline().0;
-            }
-            return None;
+            return map.glyph(self.shaped_glyph_at(pointer, origin)?, self.galley.text());
         }
         let (map, _, _, _) = self.markdown.as_ref()?;
         if self

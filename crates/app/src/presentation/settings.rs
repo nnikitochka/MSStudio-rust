@@ -107,6 +107,7 @@ pub enum SettingsAction {
     Scale(AppearanceScale),
     EditorScale(AppearanceScale),
     HighlightSelectionOccurrences(bool),
+    GroupNumericLiterals(bool),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
@@ -145,6 +146,7 @@ const APPEARANCE_KEYS: &[Key] = &[
     Key::SettingsScale,
     Key::SettingsEditorScale,
     Key::SettingsHighlightSelectionOccurrences,
+    Key::SettingsGroupNumericLiterals,
     Key::SettingsThemeValue,
     Key::SettingsLanguageValue,
     Key::SettingsInter,
@@ -463,6 +465,13 @@ impl Presentation {
                 dialog.draft.highlight_selection_occurrences = enabled;
                 Effect::Changed
             }
+            SettingsAction::GroupNumericLiterals(enabled) => {
+                if dialog.draft.group_numeric_literals == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.group_numeric_literals = enabled;
+                Effect::Changed
+            }
             SettingsAction::Page(page) => {
                 if dialog.page == page {
                     return Effect::None;
@@ -723,6 +732,9 @@ mod tests {
         state.dispatch_settings(SettingsAction::Scale(AppearanceScale::Percent125));
         state.dispatch_settings(SettingsAction::MonoFont(MonoFont::Hack));
         state.dispatch_settings(SettingsAction::EditorScale(AppearanceScale::Percent150));
+        assert!(initial.group_numeric_literals);
+        state.dispatch_settings(SettingsAction::GroupNumericLiterals(false));
+        assert!(state.appearance().group_numeric_literals);
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
@@ -730,6 +742,7 @@ mod tests {
         assert!(!state.settings_model().unwrap().dirty);
         assert_eq!(state.appearance().mono_font, MonoFont::Hack);
         assert_eq!(state.appearance().editor_scale, AppearanceScale::Percent150);
+        assert!(!state.appearance().group_numeric_literals);
         let snapshot = state.session_snapshot(Default::default());
         let encoded = serde_json::to_string(&snapshot).unwrap();
         let decoded: crate::domain::session::SessionState = serde_json::from_str(&encoded).unwrap();

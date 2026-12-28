@@ -47,6 +47,7 @@ struct Layout {
     syntax: usize,
     markdown: usize,
     demo: bool,
+    numeric: bool,
 }
 
 impl Layout {
@@ -61,6 +62,7 @@ impl Layout {
                 .markdown()
                 .map_or(0, |value| std::ptr::from_ref(value) as usize),
             demo,
+            numeric: super::super::numeric_preview::enabled(ui.ctx()),
         }
     }
 }
@@ -106,7 +108,7 @@ pub(in crate::ui::editor) fn measure_folded(
     let mut width = text_inset() + END_PADDING;
     let doc = &active.document;
     let actual = |row| {
-        super::super::folding::layout(ui.painter(), active, row, None, None, palette, language)
+        super::super::folding::layout_for_width(ui.painter(), active, row, palette, language)
             .width(cell)
     };
     let mut collapsed = projection.effective_regions().peekable();
@@ -123,13 +125,13 @@ pub(in crate::ui::editor) fn measure_folded(
         let columns = mono
             .then(|| {
                 if !folded {
-                    return fixed_columns(doc.line(physical));
+                    return projected_columns(doc, doc.line_range(physical), layout.numeric);
                 }
                 use msstudio::folding::RowPart;
                 let projected = projection.row(super::super::folding::snapshot(active)?, row)?;
                 projected.parts().try_fold(0usize, |sum, part| {
                     let columns = match part {
-                        RowPart::Source(range) => fixed_columns(&doc.text[range]),
+                        RowPart::Source(range) => projected_columns(doc, range, layout.numeric),
                         RowPart::Placeholder(region) => {
                             fixed_columns(&super::super::folding::label(language, &region.label))
                         }
@@ -258,6 +260,24 @@ fn fixed_columns(source: &str) -> Option<usize> {
     })
 }
 
+fn projected_columns(
+    document: &PreviewText,
+    range: std::ops::Range<usize>,
+    grouped: bool,
+) -> Option<usize> {
+    let raw = fixed_columns(&document.text[range.clone()])?;
+    let extra = if grouped {
+        super::super::numeric_preview::separator_count(
+            document,
+            range,
+            super::super::numeric_preview::Reveal::default(),
+        )
+    } else {
+        0
+    };
+    Some(raw + extra)
+}
+
 fn measure_document(
     ui: &Ui,
     document: &PreviewText,
@@ -270,6 +290,7 @@ fn measure_document(
     let mut width = text_inset() + END_PADDING;
     let actual =
         |row| VisualLine::layout(ui.painter(), document, row, None, palette, demo).width(cell);
+    let grouped = full_rows(document) && super::super::numeric_preview::enabled(ui.ctx());
     for row in 0..document.line_count() {
         let source = document.line(row);
         let source = if full_rows(document) {
@@ -277,7 +298,16 @@ fn measure_document(
         } else {
             super::window(source, 0).0
         };
-        if let Some(columns) = mono.then(|| fixed_columns(source)).flatten() {
+        if let Some(columns) = mono
+            .then(|| {
+                if grouped {
+                    projected_columns(document, document.line_range(row), true)
+                } else {
+                    fixed_columns(source)
+                }
+            })
+            .flatten()
+        {
             if longest.is_none_or(|(previous, _)| columns > previous) {
                 longest = Some((columns, row));
             }
@@ -380,5 +410,64 @@ mod tests {
                 })
                 .drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn grouping_changes_cached_extent_for_same_document_and_caret_does_not_rescan() {
+        let context = Context::default();
+        let _studio = crate::ui::Studio::demo(
+            &context,
+            crate::localization::Localization::russian(),
+            false,
+            false,
+            false,
+        );
+        let (_, active) = crate::ui::editor::test_fixture::editor(
+            "number: 1234567890123456789\n#abcdefghijklmnopqrstuvwx\n",
+            "x.yml",
+            true,
+        );
+        let owner = Id::unique("numeric-extent");
+        let measure_current = |grouped: bool| {
+            crate::ui::widgets::apply_appearance(
+                &context,
+                msstudio::appearance::AppearanceSettings {
+                    group_numeric_literals: grouped,
+                    ..Default::default()
+                },
+            );
+            let mut width = 0.;
+            context
+                .run_headless_ui(RawInput::default(), |ui| {
+                    let p = &ISLAND_DARK.editor;
+                    let cell = ui
+                        .painter()
+                        .layout_no_wrap(
+                            "M".into(),
+                            FontId::monospace(crate::theme::metrics::BODY_SIZE),
+                            eframe::egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x;
+                    width = measure(ui, owner, &active.document, cell, p, false, (1, 1));
+                    let reference = (0..active.document.line_count())
+                        .map(|row| {
+                            VisualLine::layout(ui.painter(), &active.document, row, None, p, false)
+                                .width(cell)
+                        })
+                        .fold(0., f32::max);
+                    assert_eq!(width, reference);
+                    assert_eq!(
+                        measure(ui, owner, &active.document, cell, p, false, (1, 12)),
+                        width
+                    );
+                })
+                .drop_without_applying_deltas();
+            width
+        };
+        let grouped = measure_current(true);
+        let raw = measure_current(false);
+        assert!(grouped > raw);
+        assert_eq!(measure_current(true), grouped);
     }
 }

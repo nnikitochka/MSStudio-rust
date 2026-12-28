@@ -123,9 +123,13 @@ impl Hit {
             } else {
                 None
             };
-        let word = symbol.map_or(byte..byte, |at| {
-            token_at(document, at, document.line_range(document.line_index(at)))
-        });
+        let word = visual
+            .number_at_separator(position, origin)
+            .unwrap_or_else(|| {
+                symbol.map_or(byte..byte, |at| {
+                    token_at(document, at, document.line_range(document.line_index(at)))
+                })
+            });
         Self {
             byte,
             word,

@@ -555,6 +555,7 @@ keys! {
     SettingsScale => "settings.appearance.scale",
     SettingsEditorScale => "settings.appearance.editor_scale",
     SettingsHighlightSelectionOccurrences => "settings.appearance.highlight_selection_occurrences",
+    SettingsGroupNumericLiterals => "settings.appearance.group_numeric_literals",
     SettingsNoResults => "settings.search.no_results",
     SettingsOnlyTheme => "settings.appearance.theme.only",
     SettingsOnlyLanguage => "settings.appearance.language.only",
