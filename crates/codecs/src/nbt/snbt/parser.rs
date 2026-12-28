@@ -10,12 +10,15 @@ pub(super) fn analyze(text: &str) -> SnbtAnalysis {
     let mut parser = Parser::new(text, Some(&mut tokens), None);
     let fatal = parser.document(&[TagKind::Compound as u8, 0, 0]).err();
     let structurally_complete = fatal.is_none();
+    let resource_limited =
+        fatal == Some(NbtSnbtError::Limit) || parser.issue == Some(NbtSnbtError::Limit);
     let error = parser.issue.or(fatal);
     let node_count = parser.values;
     SnbtAnalysis {
         tokens,
         error,
         structurally_complete,
+        resource_limited,
         node_count,
     }
 }
