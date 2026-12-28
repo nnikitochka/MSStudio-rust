@@ -15,6 +15,9 @@ use crate::{
     presentation::{Effect, NotificationSource, Presentation, ProjectOperation},
 };
 
+mod download;
+pub use download::{JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunSettingsTask {
     pub project: ProjectId,
@@ -41,6 +44,7 @@ pub enum HeapKind {
 }
 
 pub enum RunSettingsAction {
+    Download(JavaDownloadAction),
     Tab(RunSettingsTab),
     ToggleHeap(HeapKind, bool),
     Memory(HeapKind, u32),
@@ -62,6 +66,7 @@ pub enum RunSettingsAction {
 }
 
 pub(crate) struct RunSettingsDialog {
+    download: Option<download::JavaDownloadDialog>,
     task: RunSettingsTask,
     expected: Option<ServerRunSettings>,
     loaded: bool,
@@ -96,6 +101,7 @@ impl JavaDiscoverySnapshot {
 }
 
 pub struct RunSettingsModel<'a> {
+    pub download: Option<JavaDownloadModel<'a>>,
     pub target: &'a RunSettingsTask,
     pub name: &'a str,
     pub loaded: bool,
@@ -185,6 +191,7 @@ impl Presentation {
         self.switcher = None;
         self.show_menu = false;
         self.projects.run_settings = Some(RunSettingsDialog {
+            download: None,
             task: task.clone(),
             expected,
             loaded: false,
@@ -206,6 +213,10 @@ impl Presentation {
     pub fn run_settings_model(&self) -> Option<RunSettingsModel<'_>> {
         let dialog = self.projects.run_settings.as_ref()?;
         Some(RunSettingsModel {
+            download: dialog
+                .download
+                .as_ref()
+                .map(download::JavaDownloadDialog::model),
             target: &dialog.task,
             name: &dialog.name,
             loaded: dialog.loaded,
@@ -228,6 +239,22 @@ impl Presentation {
     }
 
     pub fn dispatch_run_settings(&mut self, action: RunSettingsAction) -> Effect {
+        let action = match action {
+            RunSettingsAction::Download(action) => return self.dispatch_java_download(action),
+            action => action,
+        };
+        if self
+            .projects
+            .run_settings
+            .as_ref()
+            .is_some_and(|dialog| dialog.download.is_some())
+        {
+            return if matches!(action, RunSettingsAction::Cancel) {
+                self.dispatch_java_download(JavaDownloadAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
         let Some(dialog) = &mut self.projects.run_settings else {
             return Effect::None;
         };
@@ -247,6 +274,7 @@ impl Presentation {
             dialog.notice = None;
         }
         match action {
+            RunSettingsAction::Download(_) => unreachable!("download handled above"),
             RunSettingsAction::Cancel => self.projects.run_settings = None,
             RunSettingsAction::Tab(tab) => {
                 let entering_java = tab == RunSettingsTab::Java && dialog.tab != tab;
@@ -533,6 +561,7 @@ impl Presentation {
 
 #[cfg(test)]
 mod tests {
+    mod download;
     mod java;
 
     use super::*;

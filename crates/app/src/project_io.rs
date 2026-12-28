@@ -246,6 +246,7 @@ impl ProjectIo {
                         trash,
                         operation,
                         wake.choose_directory,
+                        wake.wake.as_ref(),
                     )
                 }))
                 .unwrap_or(ProjectCompletion::Failed);

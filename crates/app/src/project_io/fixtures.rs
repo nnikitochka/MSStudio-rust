@@ -25,9 +25,14 @@ pub(super) fn execute_fixture(
     trash: Result<TrashRepository, ProjectError>,
     operation: ProjectOperation,
 ) -> ProjectCompletion {
-    super::execute(repository, recovery, trash, operation, |_| {
-        panic!("unexpected native picker")
-    })
+    super::execute(
+        repository,
+        recovery,
+        trash,
+        operation,
+        |_| panic!("unexpected native picker"),
+        &|| {},
+    )
 }
 pub(super) struct Sandbox(pub(super) PathBuf);
 impl Sandbox {

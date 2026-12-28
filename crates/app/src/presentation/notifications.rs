@@ -15,8 +15,6 @@ const COALESCE: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum NotificationSeverity {
-    // Оставляем типы для будущих источников; сейчас публикуются только ошибки.
-    #[allow(dead_code)]
     Info,
     #[allow(dead_code)]
     Warning,
@@ -273,6 +271,16 @@ impl Presentation {
         self.notifications.push(
             source,
             NotificationSeverity::Error,
+            detail,
+            SystemTime::now(),
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn notify_info(&mut self, source: NotificationSource, detail: Key) {
+        self.notifications.push(
+            source,
+            NotificationSeverity::Info,
             detail,
             SystemTime::now(),
             Instant::now(),

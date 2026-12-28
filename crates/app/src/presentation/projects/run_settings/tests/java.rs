@@ -9,10 +9,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-struct TestArea(PathBuf);
+pub(super) struct TestArea(PathBuf);
 
 impl TestArea {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "msstudio-java-dialog-{}-{}",
@@ -23,7 +23,7 @@ impl TestArea {
         Self(path)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -34,7 +34,7 @@ impl Drop for TestArea {
     }
 }
 
-fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
+pub(super) fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
     let server = area.join("server");
     fs::create_dir(&server).unwrap();
     let repo = ProjectRepository::new(area.join("metadata"));
@@ -52,7 +52,7 @@ fn setup(area: &std::path::Path) -> (Presentation, ServerRootId) {
     (state, root)
 }
 
-fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsTask {
+pub(super) fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsTask {
     let Effect::Project(ProjectOperation::LoadRunSettings(task)) =
         state.dispatch(Action::OpenRunSettings(root))
     else {

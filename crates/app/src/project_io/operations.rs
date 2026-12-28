@@ -18,6 +18,7 @@ pub(super) fn execute(
     trash: Result<TrashRepository, ProjectError>,
     operation: ProjectOperation,
     choose_directory: ChooseDirectory,
+    wake: &dyn Fn(),
 ) -> ProjectCompletion {
     match operation {
         ProjectOperation::PrepareName(task) => naming::prepare(repository, recovery, task),
@@ -46,6 +47,65 @@ pub(super) fn execute(
                 result,
                 configured_java,
             }
+        }
+        ProjectOperation::LoadJavaCatalog {
+            task,
+            kind,
+            feature,
+            signal,
+        } => {
+            let result = crate::domain::java_download::load_java_catalog(
+                kind,
+                feature,
+                signal.cancel_token(),
+            )
+            .map(Box::new);
+            ProjectCompletion::JavaCatalogLoaded { task, result }
+        }
+        ProjectOperation::ChooseJavaInstallLocation { task, title } => {
+            ProjectCompletion::JavaInstallLocationPicked {
+                task,
+                result: choose_directory(title),
+            }
+        }
+        ProjectOperation::InstallDownloadedJava {
+            task,
+            package,
+            destination,
+            signal,
+        } => {
+            use crate::domain::java_download::{JavaDownloadError, download_java};
+            let result = repository
+                .map_err(|_| JavaDownloadError::Destination)
+                .and_then(|repo| {
+                    repo.load_run_settings(task.project, &task.binding)
+                        .map_err(|_| JavaDownloadError::Destination)?;
+                    // Не устанавливаем даже в другой зарегистрированный сервер
+                    // при выборе его каталога вместо папки Java.
+                    let projects = repo.list().map_err(|_| JavaDownloadError::Destination)?;
+                    if projects
+                        .iter()
+                        .flat_map(|project| project.roots())
+                        .any(|root| {
+                            destination.starts_with(root.path())
+                                || root.path().starts_with(&destination)
+                        })
+                    {
+                        return Err(JavaDownloadError::Destination);
+                    }
+                    download_java(
+                        &package,
+                        &destination,
+                        task.binding.path(),
+                        signal.cancel_token(),
+                        &|progress| {
+                            if signal.record(progress) {
+                                wake();
+                            }
+                        },
+                    )
+                });
+            ProjectCompletion::JavaInstalled { task, result }
         }
         ProjectOperation::DiscoverRunJava(task) => {
             let candidates = crate::domain::projects::discover_java(task.binding.path());

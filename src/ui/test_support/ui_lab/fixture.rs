@@ -562,6 +562,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
             let _ = studio.run_settings_modal(
                 ui,
                 RunSettingsModel {
+                    download: None,
                     target: &task,
                     name: "Сервер 1",
                     loaded: run.variant != "loading",

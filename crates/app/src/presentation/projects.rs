@@ -52,7 +52,8 @@ pub use movement::{
     TreeMoveSeed,
 };
 pub use run_settings::{
-    ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab, RunSettingsTask,
+    ArgumentTable, HeapKind, JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal,
+    RunSettingsAction, RunSettingsModel, RunSettingsTab, RunSettingsTask,
 };
 pub use undo::{UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate};
 
@@ -115,6 +116,22 @@ pub enum ProjectOperation {
     LoadMaterials(MaterialTask),
     LoadRunSettings(RunSettingsTask),
     DiscoverRunJava(RunSettingsTask),
+    LoadJavaCatalog {
+        task: RunSettingsTask,
+        kind: crate::domain::java_download::JavaKind,
+        feature: Option<u32>,
+        signal: JavaDownloadSignal,
+    },
+    ChooseJavaInstallLocation {
+        task: RunSettingsTask,
+        title: &'static str,
+    },
+    InstallDownloadedJava {
+        task: RunSettingsTask,
+        package: Box<crate::domain::java_download::JavaPackage>,
+        destination: PathBuf,
+        signal: JavaDownloadSignal,
+    },
     AddRunJavaPath {
         task: RunSettingsTask,
         path: PathBuf,
@@ -238,6 +255,24 @@ pub enum ProjectCompletion {
     RunJavaDiscovered {
         task: RunSettingsTask,
         candidates: Vec<crate::domain::projects::JavaCandidate>,
+    },
+    JavaCatalogLoaded {
+        task: RunSettingsTask,
+        result: Result<
+            Box<crate::domain::java_download::JavaCatalog>,
+            crate::domain::java_download::JavaDownloadError,
+        >,
+    },
+    JavaInstallLocationPicked {
+        task: RunSettingsTask,
+        result: Result<Option<PathBuf>, ()>,
+    },
+    JavaInstalled {
+        task: RunSettingsTask,
+        result: Result<
+            crate::domain::projects::JavaCandidate,
+            crate::domain::java_download::JavaDownloadError,
+        >,
     },
     RunJavaPicked {
         task: RunSettingsTask,
@@ -459,6 +494,9 @@ impl Projects {
             ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
             ProjectOperation::LoadRunSettings(_) => Key::RunSettingsLoading,
             ProjectOperation::DiscoverRunJava(_) => Key::RunSettingsDiscovering,
+            ProjectOperation::LoadJavaCatalog { .. } => Key::JavaDownloadCatalogLoading,
+            ProjectOperation::ChooseJavaInstallLocation { .. } => Key::JavaDownloadChoosingLocation,
+            ProjectOperation::InstallDownloadedJava { .. } => Key::JavaDownloadInstalling,
             ProjectOperation::AddRunJavaPath { .. } => Key::RunSettingsCheckingJava,
             ProjectOperation::BrowseRunJava { .. } => Key::RunSettingsChoosingJava,
             ProjectOperation::SaveRunSettings { .. } => Key::RunSettingsSaving,
@@ -1203,6 +1241,25 @@ impl Presentation {
             ProjectCompletion::RunJavaDiscovered { task, candidates } => {
                 return self.complete_run_java(task, candidates);
             }
+            ProjectCompletion::JavaCatalogLoaded { task, result } => {
+                return self.complete_java_catalog(task, result);
+            }
+            ProjectCompletion::JavaInstallLocationPicked { task, result } => {
+                return self.complete_java_location(task, result);
+            }
+            ProjectCompletion::JavaInstalled { task, result } => {
+                return self.complete_java_install(task, result);
+            }
+            ProjectCompletion::Failed
+                if matches!(
+                    busy,
+                    Key::JavaDownloadCatalogLoading
+                        | Key::JavaDownloadChoosingLocation
+                        | Key::JavaDownloadInstalling
+                ) =>
+            {
+                return self.java_download_worker_failed();
+            }
             ProjectCompletion::RunJavaPicked { task, result } => {
                 return self.complete_run_java_pick(task, result);
             }
@@ -1313,7 +1370,10 @@ impl Presentation {
             ProjectCompletion::RunSettingsLoaded { .. }
             | ProjectCompletion::RunJavaDiscovered { .. }
             | ProjectCompletion::RunJavaPicked { .. }
-            | ProjectCompletion::RunSettingsSaved { .. } => {
+            | ProjectCompletion::RunSettingsSaved { .. }
+            | ProjectCompletion::JavaCatalogLoaded { .. }
+            | ProjectCompletion::JavaInstallLocationPicked { .. }
+            | ProjectCompletion::JavaInstalled { .. } => {
                 unreachable!("run settings completion handled above")
             }
             ProjectCompletion::MaterialsLoaded { .. } => {

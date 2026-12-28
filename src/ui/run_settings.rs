@@ -23,6 +23,7 @@ use msstudio::session::DialogWindowKind;
 
 mod header;
 mod java;
+mod java_download;
 
 impl Studio {
     pub(super) fn run_settings_modal(
@@ -30,6 +31,9 @@ impl Studio {
         ui: &mut Ui,
         model: RunSettingsModel<'_>,
     ) -> DialogResult<RunSettingsAction> {
+        if let Some(download) = &model.download {
+            return self.java_download_modal(ui, download);
+        }
         let mut actions = Vec::new();
         let t = self.localization;
         let saving = matches!(model.busy, Some(Key::RunSettingsSaving));

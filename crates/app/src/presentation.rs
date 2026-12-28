@@ -66,7 +66,10 @@ pub use problems::{ProblemsModel, diagnostic_error_key};
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::RunSettingsTask;
 pub use projects::display_native_path;
-pub use projects::{ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab};
+pub use projects::{
+    ArgumentTable, HeapKind, JavaDownloadAction, JavaDownloadModel, RunSettingsAction,
+    RunSettingsModel, RunSettingsTab,
+};
 pub use projects::{
     BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
     TreeBatchDragProof, TreeBatchIntent, TreeBatchSeed,

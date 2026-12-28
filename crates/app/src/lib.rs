@@ -25,6 +25,7 @@ mod domain {
     pub(crate) use msstudio_projects::appearance;
     pub(crate) use msstudio_projects::config_search;
     pub(crate) use msstudio_projects::image_preview;
+    pub(crate) use msstudio_projects::java_download;
     pub(crate) use msstudio_projects::project_files;
     pub(crate) use msstudio_projects::projects;
     pub(crate) use msstudio_projects::session;

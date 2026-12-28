@@ -4,6 +4,7 @@ pub mod appearance;
 mod application_log;
 pub mod config_search;
 pub mod image_preview;
+pub mod java_download;
 pub mod keymap;
 mod local_metadata;
 pub mod minecraft_fonts;
