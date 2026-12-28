@@ -192,6 +192,7 @@ impl Gesture {
 struct Drag {
     gesture: Gesture,
     start_sidebar: Sidebar,
+    current_sidebar: Sidebar,
     start: Rect,
     pointer: Pos2,
     current: Rect,
@@ -202,6 +203,7 @@ impl Drag {
         Self {
             gesture,
             start_sidebar,
+            current_sidebar: start_sidebar,
             start,
             pointer,
             current: start,
@@ -301,8 +303,10 @@ impl Sidebar {
         let gap = metrics::SPLITTER_MOUSE_ZONE.min(dialog_width * 0.1);
         let extent = (dialog_width - gap).max(0.);
         // При тесном окне обе половины сохраняют доступную долю.
-        let min = 112_f32.min(extent * 0.4);
         let max = extent - 240_f32.min(extent * 0.54);
+        let min = 112_f32
+            .min(extent * 0.4)
+            .max(f32::from(SettingsSidebarWidth::MIN).min(max));
         let default = (dialog_width * 0.25)
             .clamp(168., 220.)
             .max(measured)
@@ -447,8 +451,11 @@ impl Geometry {
                     if let Some(pointer) = ctx.pointer_interact_pos() {
                         drag.current = drag.moved(pointer, limits);
                         if drag.gesture == Gesture::Divider {
-                            sidebar = drag.sidebar(pointer);
+                            drag.current_sidebar = drag.sidebar(pointer);
                         }
+                    }
+                    if drag.gesture == Gesture::Divider {
+                        sidebar = drag.current_sidebar;
                     }
                     if ctx.drag_stopped_id() == Some(handle)
                         && ctx.input(|input| input.pointer.button_released(PointerButton::Primary))

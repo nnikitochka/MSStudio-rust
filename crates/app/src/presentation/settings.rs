@@ -665,10 +665,12 @@ mod tests {
             state.dispatch_settings(SettingsAction::WindowGeometry { size, position }),
             Effect::None
         );
+        assert_eq!(state.session_revision(), revision);
         assert_eq!(
             state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),
             Effect::Changed
         );
+        assert_ne!(state.session_revision(), revision);
         let revision = state.session_revision();
         assert_eq!(
             state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),

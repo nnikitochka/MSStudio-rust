@@ -16,7 +16,7 @@ use super::{
     layout::horizontal_drag,
     scroll::IslandScrollArea,
     tool_windows::Heading,
-    widgets::{color, header_divider, section, text, text_width},
+    widgets::{header_divider, section, text, text_width},
 };
 
 const METRIC_ROW_HEIGHT: f32 = 28.;
