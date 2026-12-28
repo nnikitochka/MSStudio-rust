@@ -1,0 +1,79 @@
+//! Точные метрики уже построенных стрелок; общие концы и повороты не считаем пересечениями.
+
+use super::Route;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Quality {
+    length: u64,
+    crossings: usize,
+    tail: u32,
+    longest: u32,
+}
+impl Quality {
+    #[cfg(test)]
+    pub(super) fn crossings(&self) -> usize {
+        self.crossings
+    }
+
+    pub(super) fn improves(&self, old: Self) -> bool {
+        self.length < old.length
+            && self.crossings <= old.crossings
+            && self.tail <= old.tail
+            && self.longest <= old.longest
+    }
+}
+pub(super) fn measure<'a>(routes: impl Iterator<Item = &'a Route>) -> Quality {
+    let mut total = Quality::default();
+    let mut lengths = Vec::new();
+    let mut ys = Vec::new();
+    let mut events = Vec::new();
+    for r in routes {
+        let mut length = 0;
+        for p in r.points.windows(2) {
+            let (a, b) = (p[0], p[1]);
+            length += a.x.abs_diff(b.x) + a.y.abs_diff(b.y);
+            if a.y == b.y {
+                ys.push(a.y);
+                // В одной точке сначала снимаем оконченные горизонтали, потом
+                // считаем вертикали и лишь затем добавляем новые горизонтали.
+                events.push((a.x.min(b.x), 2, a.y, a.y));
+                events.push((a.x.max(b.x), 0, a.y, a.y));
+            } else {
+                events.push((a.x, 1, a.y.min(b.y), a.y.max(b.y)));
+            }
+        }
+        total.length += u64::from(length);
+        lengths.push(length);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    events.sort_unstable();
+    let mut tree = vec![0_i32; ys.len() + 1];
+    let prefix = |mut i: usize, t: &[i32]| -> i32 {
+        let mut sum = 0;
+        while i > 0 {
+            sum += t[i];
+            i &= i - 1;
+        }
+        sum
+    };
+    for (_, kind, lo, hi) in events {
+        if kind == 1 {
+            let a = ys.partition_point(|&y| y <= lo);
+            let b = ys.partition_point(|&y| y < hi);
+            total.crossings += (prefix(b, &tree) - prefix(a, &tree)) as usize;
+        } else {
+            let mut i = ys.binary_search(&lo).unwrap() + 1;
+            while i < tree.len() {
+                tree[i] += if kind == 0 { -1 } else { 1 };
+                i += 1 << i.trailing_zeros();
+            }
+        }
+    }
+    if !lengths.is_empty() {
+        lengths.sort_unstable();
+        total.tail = lengths[(lengths.len() * 9).div_ceil(10) - 1];
+        total.longest = lengths[lengths.len() - 1];
+    }
+    total
+}

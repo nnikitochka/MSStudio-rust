@@ -104,9 +104,9 @@ pub(super) fn align(
     cards: &mut [WorldRect],
     top: i32,
     bottom: i32,
-    gap: i32,
-    pitch: i32,
+    spacing: (i32, i32),
 ) {
+    let (gap, pitch) = spacing;
     #[derive(Copy, Clone)]
     struct Block {
         end: usize,

@@ -339,8 +339,8 @@ fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards(
     .map(|(s, t)| edge(s, t));
     let board = checked(64, &edges);
     assert!(board.cards.iter().all(|c| c.width == 208 && c.height >= 60));
-    assert!(total_length(&board) < 54_000);
-    assert!(crossing_count(&board) < 435);
+    assert!(total_length(&board) < 36_500);
+    assert!(crossing_count(&board) < 320);
     let mut lengths: Vec<u32> = board
         .routes
         .iter()
@@ -353,5 +353,42 @@ fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards(
         })
         .collect();
     lengths.sort_unstable();
-    assert!(lengths[85] < 1100);
+    assert!(lengths[85] < 690 && lengths[94] < 1000);
+    assert_eq!(board, checked(64, &edges));
+}
+
+#[test]
+fn exact_crossing_sweep_matches_pairwise_count_and_rejects_unchanged_layout() {
+    let edges: Vec<_> = (0..4)
+        .flat_map(|s| (4..8).map(move |t| edge(s, t)))
+        .collect();
+    let board = checked(8, &edges);
+    let measured = quality::measure(board.routes.iter());
+    assert_eq!(measured.crossings(), crossing_count(&board));
+    assert!(!measured.improves(quality::measure(board.routes.iter())));
+}
+
+#[test]
+fn large_dense_hub_candidate_is_skipped_before_placement_or_grid_search() {
+    let edges: Vec<_> = (0..20)
+        .flat_map(|s| (20..40).map(move |t| edge(s, t)))
+        .collect();
+    let topology = layers::Topology::new(40, &edges);
+    let c = &topology.components[0];
+    let mut board = build_layout(&topology, 40, &edges, &|| false, false).unwrap();
+    let old = board.clone();
+    let size = (board.bounds.width, board.bounds.height);
+    let never = || panic!("попытка вычислить заведомо слишком плотный кандидат");
+    let result = hub::try_component(
+        c,
+        &topology,
+        &edges,
+        &mut board,
+        size,
+        &mut hub::Budget::default(),
+        &never,
+    )
+    .unwrap();
+    assert_eq!(size, result);
+    assert_eq!(board, old);
 }

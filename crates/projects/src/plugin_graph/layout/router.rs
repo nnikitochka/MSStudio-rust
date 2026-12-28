@@ -6,8 +6,8 @@ use super::{BoardLayout, LayoutEdge, WorldPoint, WorldRect};
 
 pub(super) const CARD_WIDTH: i32 = 208;
 const CARD_MIN_HEIGHT: i32 = 60;
-const CARD_GAP: i32 = 24;
-const PORT_PITCH: i32 = 12;
+pub(super) const CARD_GAP: i32 = 24;
+pub(super) const PORT_PITCH: i32 = 12;
 const OUTGOING_OFFSET: i32 = PORT_PITCH / 2;
 const PORT_MARGIN: i32 = 12;
 const TRACK_PITCH: i32 = 8;
@@ -107,10 +107,16 @@ pub(super) fn place(
         &mut result.cards,
         top,
         height,
-        CARD_GAP,
-        PORT_PITCH,
+        (CARD_GAP, PORT_PITCH),
     );
-    place_ports(component, topology, edges, &result.cards, &mut routes);
+    place_ports(
+        component,
+        topology,
+        edges,
+        &result.cards,
+        &mut routes,
+        |node| topology.rank[node] as i32,
+    );
 
     let mut gutters: Vec<_> = (0..=columns.len()).map(|_| Channel::default()).collect();
     for (local, &index) in component.edges.iter().enumerate() {
@@ -185,12 +191,37 @@ fn place_rows(
     top + height
 }
 
+pub(super) fn port_pairs(
+    component: &Component,
+    topology: &Topology,
+    edges: &[LayoutEdge],
+    cards: &[WorldRect],
+) -> Vec<(WorldPoint, WorldPoint)> {
+    let mut routes = vec![RouteData::default(); component.edges.len()];
+    place_ports(component, topology, edges, cards, &mut routes, |n| {
+        cards[n].x
+    });
+    component
+        .edges
+        .iter()
+        .zip(routes)
+        .map(|(&id, r)| {
+            let e = edges[id];
+            (
+                WorldPoint::new(cards[e.source].right(), r.source_port_y),
+                WorldPoint::new(cards[e.target].x, r.target_port_y),
+            )
+        })
+        .collect()
+}
+
 fn place_ports(
     component: &Component,
     topology: &Topology,
     edges: &[LayoutEdge],
     cards: &[WorldRect],
     routes: &mut [RouteData],
+    column: impl Fn(usize) -> i32,
 ) {
     let mut ordered = Vec::new();
     for &node in &component.nodes {
@@ -206,7 +237,7 @@ fn place_ports(
                 let neighbor = if outgoing { edge.target } else { edge.source };
                 // Порты идут в том же порядке, что центры карточек на другой стороне.
                 let card = cards[neighbor];
-                (card.y + card.height / 2, topology.rank[neighbor], neighbor)
+                (card.y + card.height / 2, column(neighbor), neighbor)
             });
             let card = cards[node];
             let unused = card.height - 2 * PORT_MARGIN - ordered.len() as i32 * PORT_PITCH;
