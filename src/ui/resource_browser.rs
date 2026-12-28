@@ -109,6 +109,7 @@ fn resource_volume_control(
 fn resource_preload_controls(
     ui: &mut Ui,
     model: &ResourcePreloadModel,
+    shown_notice: Option<Key>,
     t: Localization,
     palette: &Palette,
 ) -> Option<(Response, ResourceAction)> {
@@ -152,7 +153,7 @@ fn resource_preload_controls(
             })),
         );
     });
-    if let Some(error) = model.error {
+    if let Some(error) = model.error.filter(|error| Some(*error) != shown_notice) {
         ui.colored_label(color(palette.danger), t.text(error));
     }
     if known {
@@ -341,7 +342,10 @@ impl Studio {
                         ))
                     });
                 }
-                if search.has_focus() && !model.active {
+                if search.clicked()
+                    || search.gained_focus()
+                    || (search.has_focus() && !model.active)
+                {
                     actions.push(Action::FocusPanel(PanelId::Resources));
                 }
                 if model.loading {
@@ -362,8 +366,13 @@ impl Studio {
                     );
                 }
                 if let Some(preload) = &model.preload
-                    && let Some((response, action)) =
-                        resource_preload_controls(controls, preload, t, self.palette)
+                    && let Some((response, action)) = resource_preload_controls(
+                        controls,
+                        preload,
+                        model.notice.filter(|_| !model.loading),
+                        t,
+                        self.palette,
+                    )
                     && response.clicked()
                 {
                     actions.push(Action::Resource(action));
@@ -753,6 +762,7 @@ mod tests {
                     let control = resource_preload_controls(
                         &mut panel,
                         &model,
+                        None,
                         t,
                         &crate::theme::ISLAND_DARK,
                     );
