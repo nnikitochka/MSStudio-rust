@@ -94,9 +94,14 @@ impl BuildLive {
 impl Presentation {
     fn needs_build_watch(&self) -> bool {
         self.plugin_board_open()
-            || [PanelId::Project, PanelId::Plugins, PanelId::Configuration]
-                .into_iter()
-                .any(|panel| self.panel_visible(panel))
+            || [
+                PanelId::Project,
+                PanelId::Plugins,
+                PanelId::Configuration,
+                PanelId::Resources,
+            ]
+            .into_iter()
+            .any(|panel| self.panel_visible(panel))
     }
 
     /// Scope подписки учитывает и логическую привязку, и конкретное

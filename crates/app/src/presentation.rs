@@ -32,6 +32,7 @@ pub(crate) mod plugin_board;
 mod plugins;
 mod problems;
 mod projects;
+mod resource_browser;
 mod search;
 mod server_run;
 mod session;
@@ -93,6 +94,9 @@ pub use projects::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::{ProjectListEntry, RootDialog};
+pub use resource_browser::{
+    ResourceAction, ResourceHandle, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
+};
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
 };
@@ -117,10 +121,11 @@ pub enum PanelId {
     Server,
     Configuration,
     Colors,
+    Resources,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
@@ -130,6 +135,7 @@ impl PanelId {
         Self::Server,
         Self::Configuration,
         Self::Colors,
+        Self::Resources,
     ];
 
     pub const fn is_bottom(self) -> bool {
@@ -150,6 +156,7 @@ impl PanelId {
             Self::Server => 6,
             Self::Configuration => 7,
             Self::Colors => 8,
+            Self::Resources => 9,
         }
     }
 }
@@ -168,6 +175,7 @@ pub struct PanelSizes {
     pub plugins_width: u16,
     pub notifications_width: u16,
     pub configuration_width: u16,
+    pub resources_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
@@ -183,6 +191,7 @@ impl Default for PanelSizes {
             plugins_width: DEFAULT_SIDE_WIDTH,
             notifications_width: DEFAULT_SIDE_WIDTH,
             configuration_width: DEFAULT_SIDE_WIDTH,
+            resources_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
             problems_ratio: 3300,
             server_ratio: 3300,
@@ -199,6 +208,7 @@ impl PanelSizes {
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
             PanelId::Configuration => (&mut self.configuration_width, MAX_SIDE_WIDTH),
+            PanelId::Resources => (&mut self.resources_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
             PanelId::Server => (&mut self.server_ratio, 10_000),
@@ -258,6 +268,7 @@ pub enum Action {
     HidePanel(PanelId),
     HideActivePanel,
     Notification(NotificationAction),
+    Resource(ResourceAction),
     ToggleAllPanels,
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
@@ -434,6 +445,7 @@ pub struct Presentation {
     session: session::Session,
     settings: settings::SettingsState,
     configuration: configuration::ConfigurationState,
+    resources: resource_browser::ResourcesState,
     visible: [bool; PanelId::ALL.len()],
     restore_panels: Option<([bool; PanelId::ALL.len()], Option<PanelId>)>,
     focus: FocusTarget,
@@ -541,7 +553,10 @@ impl Presentation {
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
             configuration: configuration::ConfigurationState::default(),
-            visible: [true, true, false, false, false, false, false, false, false],
+            resources: Default::default(),
+            visible: [
+                true, true, false, false, false, false, false, false, false, false,
+            ],
             colors: None,
             color_presets: Default::default(),
             restore_panels: None,
@@ -871,9 +886,13 @@ third: value
         match panel {
             PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
-            PanelId::Logs | PanelId::Notifications | PanelId::Configuration => {
+            PanelId::Logs
+            | PanelId::Notifications
+            | PanelId::Configuration
+            | PanelId::Resources => {
                 for other in [
                     PanelId::Configuration,
+                    PanelId::Resources,
                     PanelId::Logs,
                     PanelId::Notifications,
                 ] {
@@ -1212,6 +1231,7 @@ third: value
                     self.show_panel(panel)
                 }
             }
+            Action::Resource(action) => return self.dispatch_resource(action),
             Action::Notification(action) => return self.notification_action(action),
             Action::FocusPanel(panel) => self.focus_panel(panel),
             Action::HidePanel(panel) => self.hide_panel(panel),

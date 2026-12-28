@@ -30,6 +30,8 @@ pub enum Icon {
     DependencyGraph,
     LogFolder,
     Configuration,
+    Resources,
+    Favorite,
     File,
     Image,
     Package,
@@ -149,6 +151,7 @@ pub struct ToolbarModel {
 
 pub struct RailsModel {
     pub configuration: Control,
+    pub resources: Control,
     pub logs: Control,
     pub notifications: Control,
     pub notification_unread: Option<NotificationSeverity>,
@@ -670,6 +673,7 @@ pub struct WorkbenchModel {
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
     pub configuration: Option<super::ConfigurationModel>,
+    pub resources: Option<super::ResourcesModel>,
     pub logs: Option<super::LogsModel>,
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
@@ -851,6 +855,12 @@ impl WorkbenchModel {
                     PanelId::Configuration,
                     state,
                 ),
+                resources: Control::panel(
+                    Key::ResourcesTitle,
+                    Icon::Resources,
+                    PanelId::Resources,
+                    state,
+                ),
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
                 notifications: Control::panel(
                     Key::NotificationsTitle,
@@ -883,6 +893,7 @@ impl WorkbenchModel {
             configuration: state
                 .panel_visible(PanelId::Configuration)
                 .then(|| state.configuration_model()),
+            resources: state.resources_model(),
             logs: state.panel_visible(PanelId::Logs).then(|| {
                 state
                     .logs
@@ -1292,6 +1303,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Problems, Key::ProblemsTitle),
             (PanelId::Server, Key::ServerTitle),
             (PanelId::Configuration, Key::ConfigurationTitle),
+            (PanelId::Resources, Key::ResourcesTitle),
             (PanelId::Colors, Key::ColorWorkbench),
         ]
         .into_iter()

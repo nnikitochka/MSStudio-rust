@@ -216,6 +216,20 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             circle(8.5, 8.5, 4.7);
             path(&[(12., 12.), (16., 16.)]);
         }
+        Icon::Resources => {
+            rect(3.5, 3.5, 9.0, 9.0, 0.6);
+            rect(11.0, 3.5, 16.5, 9.0, 0.6);
+            rect(3.5, 11.0, 9.0, 16.5, 0.6);
+            rect(11.0, 11.0, 16.5, 16.5, 0.6);
+        }
+        Icon::Favorite => {
+            let vertices: [(f32, f32); 11] = std::array::from_fn(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.;
+                let r = if i % 2 == 0 { 7.5 } else { 3.2 };
+                (10. + r * a.cos(), 10. + r * a.sin())
+            });
+            path(&vertices);
+        }
         Icon::Configuration => {
             for (y, x) in [(5., 8.), (10., 12.), (15., 7.)] {
                 path(&[(3.5, y), (x - 1.8, y)]);

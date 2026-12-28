@@ -633,9 +633,10 @@ impl Studio {
             ui,
             right,
             true,
-            3,
+            4,
             &[
                 ("configuration-tool", model.configuration, None),
+                ("resources-tool", model.resources, None),
                 ("logs-tool", model.logs, None),
                 (
                     "notifications-tool",

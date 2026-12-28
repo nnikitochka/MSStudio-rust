@@ -15,6 +15,9 @@ use crate::theme::{ISLAND_DARK, Palette, metrics};
 
 use super::{super::widgets::color, hover::HoverFade};
 
+mod labels;
+pub(in crate::ui) use labels::{LabelStrip, label_header};
+
 const TRACK_REPEAT_DELAY: f64 = 0.300;
 const TRACK_REPEAT_PERIOD: f64 = 0.060;
 const TRACK_STEP: f32 = 10. * metrics::BODY_SIZE;

@@ -251,6 +251,8 @@ pub struct SessionState {
     pub disabled_extensions: msstudio_extensions::DisabledExtensions,
     #[serde(default, skip_serializing_if = "ColorPresets::is_empty")]
     pub color_presets: ColorPresets,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_favorites: Vec<String>,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -353,9 +355,23 @@ pub enum SessionPanel {
     Problems,
     Server,
     Configuration,
+    Resources,
     Colors,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum ResourceTab {
+    #[default]
+    Sounds,
+    Favorites,
+}
+
+impl ResourceTab {
+    fn is_default(value: &Self) -> bool {
+        *value == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -372,6 +388,10 @@ pub struct PanelState {
     pub logs: SidePanelState,
     #[serde(default)]
     pub configuration: SidePanelState,
+    #[serde(default, skip_serializing_if = "SidePanelState::is_default")]
+    pub resources: SidePanelState,
+    #[serde(default, skip_serializing_if = "ResourceTab::is_default")]
+    pub resource_tab: ResourceTab,
     #[serde(default)]
     pub plugins: SidePanelState,
     #[serde(default)]
@@ -398,6 +418,12 @@ pub struct SidePanelState {
     pub visible: bool,
     pub width: u16,
     pub restore_visible: bool,
+}
+
+impl SidePanelState {
+    fn is_default(value: &Self) -> bool {
+        value == &Self::default()
+    }
 }
 
 impl Default for SidePanelState {
@@ -449,6 +475,8 @@ impl Default for PanelState {
             details_size: DEFAULT_SIDE_WIDTH,
             logs: SidePanelState::default(),
             configuration: SidePanelState::default(),
+            resources: SidePanelState::default(),
+            resource_tab: ResourceTab::default(),
             plugins: SidePanelState::default(),
             problems: BottomPanelState::default(),
             server: BottomPanelState::default(),
@@ -520,6 +548,7 @@ impl SessionState {
             || !self.color_preview.valid()
             || !self.disabled_extensions.valid()
             || !self.color_presets.valid()
+            || !crate::resource_browser::valid_favorite_ids(&self.resource_favorites)
             || !self.panels.valid_sizes()
             || !self.dialog_windows.valid()
             || SettingsWindowSize::from_points(self.settings_window_size.points()).is_none()
@@ -743,26 +772,38 @@ impl PanelState {
             .filter(|&p| !is_bottom(p) || bottom == Some(p));
         // Правый остров тоже имеет только одного владельца. Старые
         // профили без configuration читаются с её выключенным состоянием.
-        let choose_right = |logs, configuration, preferred: Option<SessionPanel>| {
+        let choose_right = |logs, configuration, resources, preferred: Option<SessionPanel>| {
             let visible = |p| match p {
                 SessionPanel::Logs => logs,
                 SessionPanel::Configuration => configuration,
+                SessionPanel::Resources => resources,
                 _ => false,
             };
             preferred.filter(|&p| visible(p)).or_else(|| {
-                [SessionPanel::Configuration, SessionPanel::Logs]
-                    .into_iter()
-                    .find(|&p| visible(p))
+                [
+                    SessionPanel::Resources,
+                    SessionPanel::Configuration,
+                    SessionPanel::Logs,
+                ]
+                .into_iter()
+                .find(|&p| visible(p))
             })
         };
-        let is_right = |p| matches!(p, SessionPanel::Logs | SessionPanel::Configuration);
+        let is_right = |p| {
+            matches!(
+                p,
+                SessionPanel::Logs | SessionPanel::Configuration | SessionPanel::Resources
+            )
+        };
         let right = choose_right(
             self.logs.visible,
             self.configuration.visible,
+            self.resources.visible,
             self.focus.filter(|&p| is_right(p)).or(self.maximized),
         );
         self.logs.visible = right == Some(SessionPanel::Logs);
         self.configuration.visible = right == Some(SessionPanel::Configuration);
+        self.resources.visible = right == Some(SessionPanel::Resources);
         self.focus = self.focus.filter(|&p| !is_right(p) || right == Some(p));
         self.maximized = self.maximized.filter(|&p| !is_right(p) || right == Some(p));
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
@@ -780,14 +821,17 @@ impl PanelState {
             let right = choose_right(
                 self.logs.restore_visible,
                 self.configuration.restore_visible,
+                self.resources.restore_visible,
                 maximized,
             );
             self.logs.restore_visible = right == Some(SessionPanel::Logs);
             self.configuration.restore_visible = right == Some(SessionPanel::Configuration);
+            self.resources.restore_visible = right == Some(SessionPanel::Resources);
             self.colors.restore_visible = bottom == Some(SessionPanel::Colors);
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
                 || self.configuration.restore_visible
+                || self.resources.restore_visible
                 || self.plugins.restore_visible
                 || self.problems.restore_visible
                 || self.server.restore_visible
@@ -804,6 +848,7 @@ impl PanelState {
         if self.restore.is_none() {
             self.logs.restore_visible = false;
             self.configuration.restore_visible = false;
+            self.resources.restore_visible = false;
             self.plugins.restore_visible = false;
             self.problems.restore_visible = false;
             self.server.restore_visible = false;
@@ -837,6 +882,7 @@ impl PanelState {
             && self.details_size <= side_limit
             && self.logs.width <= MAX_SIDE_WIDTH
             && self.configuration.width <= MAX_SIDE_WIDTH
+            && self.resources.width <= MAX_SIDE_WIDTH
             && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
             && self.problems.ratio <= 10_000

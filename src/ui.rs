@@ -44,6 +44,8 @@ mod project;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod project_editor_tests;
 mod projects;
+mod resource_audio;
+mod resource_browser;
 mod run_settings;
 mod save;
 mod scroll;
@@ -92,6 +94,7 @@ pub(crate) struct Studio {
     live_editor_widgets: Vec<eframe::egui::Id>,
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
+    resources_runtime: resource_audio::Runtime,
     color_workbench_font: color_workbench::FontPreview,
     plugin_board_view: plugin_board::View,
     completion: editor::completion::CompletionUi,
@@ -318,6 +321,7 @@ impl Studio {
             live_editor_widgets: Vec::new(),
             image_texture: Default::default(),
             color_preview: Default::default(),
+            resources_runtime: Default::default(),
             color_workbench_font: Default::default(),
             plugin_board_view: Default::default(),
             completion: Default::default(),
@@ -961,6 +965,7 @@ impl eframe::App for Studio {
         if !self.empty_window && self.session_loaded {
             self.poll_project(context);
             self.color_preview.sync(context, &mut self.presentation);
+            self.resources_runtime.sync(context, &mut self.presentation);
             self.pump_nbt(context);
             self.pump_autosave(context);
             self.file_drops.retain_current(&self.presentation);
