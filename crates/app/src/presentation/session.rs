@@ -289,6 +289,8 @@ impl Presentation {
         self.settings.color_preview = state.color_preview;
         self.settings.keymap = state.keymap;
         self.settings.window_size = state.settings_window_size;
+        self.settings.window_position = state.settings_window_position;
+        self.settings.sidebar_width = state.settings_sidebar_width;
         self.settings.disabled_extensions = state.disabled_extensions;
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
@@ -327,6 +329,8 @@ impl Presentation {
             color_preview: self.settings.color_preview.clone(),
             keymap: self.settings.keymap.clone(),
             settings_window_size: self.settings.window_size,
+            settings_window_position: self.settings.window_position,
+            settings_sidebar_width: self.settings.sidebar_width,
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             color_presets: self.color_presets.clone(),

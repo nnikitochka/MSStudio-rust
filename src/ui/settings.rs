@@ -20,20 +20,20 @@ use eframe::egui::{
 };
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
+mod geometry;
 mod keymap;
-mod resize;
 pub(super) use keymap::take_keymap_capture;
 
 fn dialog_id() -> Id {
     Id::unique("application-settings")
 }
 
-pub(super) fn clear_resize(ctx: &egui::Context) {
-    resize::clear(ctx, dialog_id());
+pub(super) fn clear_geometry(ctx: &egui::Context) {
+    geometry::clear(ctx, dialog_id());
 }
 
-pub(super) fn resizing(ctx: &egui::Context) -> bool {
-    resize::active(ctx, dialog_id())
+pub(super) fn geometry_active(ctx: &egui::Context) -> bool {
+    geometry::active(ctx, dialog_id())
 }
 
 fn interface_key(font: InterfaceFont) -> Key {
@@ -87,11 +87,12 @@ struct SettingsLayout {
     header: Rect,
     footer: Rect,
     side: Rect,
+    divider: Rect,
     main: Rect,
     buttons: [Rect; 3],
 }
 
-fn settings_layout(rect: Rect, preferred_side_width: f32) -> SettingsLayout {
+fn settings_layout(rect: Rect, sidebar: geometry::Sidebar) -> SettingsLayout {
     let h = metrics::DIALOG_CONTROL_HEIGHT;
     let available = (rect.width() - 2. * FOOTER_MARGIN).max(1.);
     let button_width = FOOTER_BUTTON_WIDTH.min(available);
@@ -105,12 +106,11 @@ fn settings_layout(rect: Rect, preferred_side_width: f32) -> SettingsLayout {
     let body = rect
         .with_min_y(header.bottom() + 1.)
         .with_max_y(footer.top());
-    let side_width = (body.width() * 0.25)
-        .clamp(168., 220.)
-        .max(preferred_side_width)
-        .min(body.width() * 0.46);
-    let side = body.with_max_x(body.left() + side_width);
-    let main = body.with_min_x(side.right() + 1.);
+    let side = body.with_max_x(body.left() + sidebar.width);
+    let divider = body
+        .with_min_x(side.right())
+        .with_max_x(side.right() + sidebar.gap);
+    let main = body.with_min_x(divider.right());
     let buttons = std::array::from_fn(|index| {
         let row = index / columns;
         let column = index % columns;
@@ -126,6 +126,7 @@ fn settings_layout(rect: Rect, preferred_side_width: f32) -> SettingsLayout {
         header,
         footer,
         side,
+        divider,
         main,
         buttons,
     }
@@ -404,14 +405,28 @@ impl Studio {
         let id = dialog_id();
         let ctx = ui.ctx();
         let frame = Frame::popup(ui.style()).inner_margin(0);
-        let geometry =
-            resize::Geometry::prepare(ctx, id, model.window_size, frame.total_margin().sum());
+        let geometry = geometry::Geometry::prepare(
+            ctx,
+            id,
+            geometry::Preferences {
+                size: model.window_size,
+                position: model.window_position,
+                sidebar: model.sidebar_width,
+            },
+            preferred_side_width(ui, t),
+            frame.total_margin().sum(),
+        );
         let mut actions = Vec::new();
-        if let Some(size) = geometry.commit {
-            actions.push(SettingsAction::ResizeWindow(size));
+        if let Some(commit) = geometry.commit {
+            actions.push(match commit {
+                geometry::Commit::Window { size, position } => {
+                    SettingsAction::WindowGeometry { size, position }
+                }
+                geometry::Commit::Sidebar(width) => SettingsAction::ResizeSidebar(width),
+            });
         }
         if geometry.dragging {
-            // Захват рамки не должен одновременно подтверждать черновик.
+            // Жест окна не должен одновременно подтверждать черновик.
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     !matches!(
@@ -439,9 +454,10 @@ impl Studio {
                     header,
                     footer,
                     side,
+                    divider,
                     main,
                     buttons,
-                } = settings_layout(rect, preferred_side_width(ui, t));
+                } = settings_layout(rect, geometry.sidebar);
                 text(
                     ui.painter(),
                     header.left_center() + vec2(16., 0.),
@@ -457,10 +473,7 @@ impl Studio {
                     );
                 }
                 ui.painter().rect_filled(side, 0., color(palette.island));
-                ui.painter().line_segment(
-                    [side.right_top(), side.right_bottom()],
-                    Stroke::new(1., color(palette.outline)),
-                );
+                super::widgets::vertical_splitter_line(ui, divider, &palette);
                 let search = Rect::from_min_max(
                     side.left_top() + vec2(10., 10.),
                     pos2(
@@ -884,7 +897,7 @@ impl Studio {
                 if apply_clicked {
                     actions.push(SettingsAction::Apply);
                 }
-                geometry.handles(ui, id, handles);
+                geometry.handles(ui, id, handles, header, divider);
             },
         );
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
@@ -905,14 +918,19 @@ impl Studio {
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            actions.retain(|action| matches!(action, SettingsAction::ResizeWindow(_)));
+            actions.retain(|action| {
+                matches!(
+                    action,
+                    SettingsAction::WindowGeometry { .. } | SettingsAction::ResizeSidebar(_)
+                )
+            });
             actions.push(SettingsAction::Cancel);
         }
         if actions
             .iter()
             .any(|action| matches!(action, SettingsAction::Cancel | SettingsAction::Ok))
         {
-            clear_resize(ctx);
+            clear_geometry(ctx);
         }
         actions
     }
@@ -934,10 +952,11 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                size = resize::Geometry::prepare(
+                size = geometry::Geometry::prepare(
                     ui.ctx(),
                     dialog_id(),
                     Default::default(),
+                    193.,
                     vec2(2., 2.),
                 )
                 .size;
@@ -955,8 +974,12 @@ mod tests {
             vec2(320., 280.),
         ] {
             let rect = Rect::from_min_size(pos2(10., 10.), default_size(viewport));
-            let layout = settings_layout(rect, 193.);
+            let layout = settings_layout(rect, geometry::Sidebar::new(rect.width(), 193., None));
             assert!(layout.side.right() < layout.main.left());
+            assert_eq!(layout.divider.left(), layout.side.right());
+            assert_eq!(layout.divider.right(), layout.main.left());
+            assert_eq!(layout.divider.top(), layout.main.top());
+            assert_eq!(layout.divider.bottom(), layout.main.bottom());
             assert!(layout.main.bottom() <= layout.footer.top());
             assert!(layout.header.bottom() < layout.main.top());
             for (i, button) in layout.buttons.iter().enumerate() {
@@ -988,7 +1011,10 @@ mod tests {
             for (viewport, narrow) in [(vec2(1180., 760.), false), (vec2(453., 280.), true)] {
                 let size = default_size(viewport);
                 let rect = Rect::from_min_size(pos2(0., 0.), size);
-                let layout = settings_layout(rect, preferred_side_width(ui, t));
+                let layout = settings_layout(
+                    rect,
+                    geometry::Sidebar::new(rect.width(), preferred_side_width(ui, t), None),
+                );
                 let tint = color(ISLAND_DARK.primary);
                 let width = layout.side.width() - 2. * (NAV_ROW_MARGIN + NAV_LABEL_INSET);
                 let label = t.text(Key::SettingsColorPreview);

@@ -89,6 +89,52 @@ impl Default for SettingsWindowSize {
     }
 }
 
+/// Положение каждой оси внутри свободного диапазона перемещения окна.
+/// None оставляет прежнее центрирование; координата не зависит от DPI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsWindowPosition([Option<u16>; 2]);
+
+impl SettingsWindowPosition {
+    pub const MAX: u16 = 10_000;
+
+    pub fn from_basis_points(points: [Option<u16>; 2]) -> Option<Self> {
+        points
+            .into_iter()
+            .flatten()
+            .all(|value| value <= Self::MAX)
+            .then_some(Self(points))
+    }
+
+    pub const fn basis_points(self) -> [Option<u16>; 2] {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Предпочтительная ширина категорий настроек в логических пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsSidebarWidth(u16);
+
+impl SettingsSidebarWidth {
+    pub const MIN: u16 = 88;
+    pub const MAX: u16 = SettingsWindowSize::MAX;
+
+    pub fn from_points(points: u16) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&points)
+            .then_some(Self(points))
+    }
+
+    pub const fn points(self) -> u16 {
+        self.0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -106,6 +152,10 @@ pub struct SessionState {
     pub keymap: crate::keymap::Keymap,
     #[serde(default, skip_serializing_if = "SettingsWindowSize::is_default")]
     pub settings_window_size: SettingsWindowSize,
+    #[serde(default, skip_serializing_if = "SettingsWindowPosition::is_default")]
+    pub settings_window_position: SettingsWindowPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_sidebar_width: Option<SettingsSidebarWidth>,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     #[serde(
@@ -386,6 +436,13 @@ impl SessionState {
             || !self.color_presets.valid()
             || !self.panels.valid_sizes()
             || SettingsWindowSize::from_points(self.settings_window_size.points()).is_none()
+            || SettingsWindowPosition::from_basis_points(
+                self.settings_window_position.basis_points(),
+            )
+            .is_none()
+            || self
+                .settings_sidebar_width
+                .is_some_and(|width| SettingsSidebarWidth::from_points(width.points()).is_none())
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()
             || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)

@@ -480,6 +480,8 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                 ui,
                 SettingsModel {
                     window_size: Default::default(),
+                    window_position: Default::default(),
+                    sidebar_width: None,
                     query: if run.variant == "no-results" {
                         "несуществующий раздел"
                     } else {
