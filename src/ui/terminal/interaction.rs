@@ -57,6 +57,18 @@ impl Pane {
             }
         }
     }
+    /// Меню владеет вводом на весь кадр, даже если его уже закрыл Escape.
+    /// Открытое при отрисовке меню также учитывается в `keyboard`.
+    pub(in crate::ui) fn keyboard_after_draw(
+        &self,
+        ctx: &Context,
+        owner: bool,
+        ambiguous: bool,
+        popup_was_open: bool,
+    ) {
+        self.keyboard(ctx, owner && !popup_was_open, ambiguous);
+    }
+
     /// Call after normal panel actions/hit test were collected, before dispatch.
     /// No terminal data from a same-frame focus change goes to the old owner.
     pub fn keyboard(&self, ctx: &Context, owner: bool, ambiguous: bool) {

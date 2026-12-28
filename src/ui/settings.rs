@@ -4,7 +4,7 @@ use super::{
     icons::{Icon, glyph},
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
-    widgets::{color, section, text},
+    widgets::{color, section, text, text_width},
 };
 use crate::{
     localization::{Key, Localization},
@@ -37,6 +37,34 @@ const FOOTER_BUTTON_WIDTH: f32 = 96.;
 const FOOTER_GAP: f32 = 8.;
 const FOOTER_MARGIN: f32 = 16.;
 const HEADER_HEIGHT: f32 = 38.;
+const NAV_ROW_MARGIN: f32 = 8.;
+const NAV_LABEL_INSET: f32 = 8.;
+const NAV_PAGES: [(SettingsPage, Key); 3] = [
+    (SettingsPage::Appearance, Key::SettingsAppearance),
+    (SettingsPage::ColorPreview, Key::SettingsColorPreview),
+    (SettingsPage::Extensions, Key::SettingsExtensions),
+];
+
+fn preferred_side_width(ui: &Ui, t: Localization) -> f32 {
+    // Ширина зависит от всех разделов, а не от результата фильтрации.
+    let label_width = NAV_PAGES
+        .iter()
+        .map(|&(_, label)| text_width(ui.painter(), t.text(label), metrics::BODY_SIZE))
+        .fold(0., f32::max);
+    label_width.ceil() + 2. * (NAV_ROW_MARGIN + NAV_LABEL_INSET)
+}
+
+fn nav_label(ui: &Ui, text: &str, width: f32, tint: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::FontId::proportional(metrics::BODY_SIZE),
+        tint,
+        width.max(0.),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
+}
 
 struct SettingsLayout {
     header: Rect,
@@ -53,7 +81,7 @@ fn settings_size(viewport: Vec2) -> Vec2 {
         .min(vec2(700., 370.))
 }
 
-fn settings_layout(rect: Rect) -> SettingsLayout {
+fn settings_layout(rect: Rect, preferred_side_width: f32) -> SettingsLayout {
     let h = metrics::DIALOG_CONTROL_HEIGHT;
     let available = (rect.width() - 2. * FOOTER_MARGIN).max(1.);
     let button_width = FOOTER_BUTTON_WIDTH.min(available);
@@ -69,6 +97,7 @@ fn settings_layout(rect: Rect) -> SettingsLayout {
         .with_max_y(footer.top());
     let side_width = (body.width() * 0.25)
         .clamp(168., 220.)
+        .max(preferred_side_width)
         .min(body.width() * 0.46);
     let side = body.with_max_x(body.left() + side_width);
     let main = body.with_min_x(side.right() + 1.);
@@ -389,7 +418,7 @@ impl Studio {
                     side,
                     main,
                     buttons,
-                } = settings_layout(rect);
+                } = settings_layout(rect, preferred_side_width(ui, t));
                 text(
                     ui.painter(),
                     header.left_center() + vec2(16., 0.),
@@ -494,28 +523,16 @@ impl Studio {
                     }
                 }
                 let mut top = search.bottom() + 10.;
-                for (page, label, visible) in [
-                    (
-                        SettingsPage::Appearance,
-                        Key::SettingsAppearance,
-                        model.matches_appearance,
-                    ),
-                    (
-                        SettingsPage::ColorPreview,
-                        Key::SettingsColorPreview,
-                        model.matches_color_preview,
-                    ),
-                    (
-                        SettingsPage::Extensions,
-                        Key::SettingsExtensions,
-                        model.matches_extensions,
-                    ),
-                ] {
+                for ((page, label), visible) in NAV_PAGES.into_iter().zip([
+                    model.matches_appearance,
+                    model.matches_color_preview,
+                    model.matches_extensions,
+                ]) {
                     if !visible {
                         continue;
                     }
                     let row = side
-                        .shrink2(vec2(8., 0.))
+                        .shrink2(vec2(NAV_ROW_MARGIN, 0.))
                         .with_min_y(top)
                         .with_max_y(top + metrics::TREE_ROW_HEIGHT);
                     top = row.bottom();
@@ -547,15 +564,24 @@ impl Studio {
                             }),
                         );
                     }
-                    text(
-                        &ui.painter().with_clip_rect(row.shrink2(vec2(4., 0.))),
-                        row.left_center() + vec2(8., 0.),
-                        Align2::LEFT_CENTER,
-                        t.text(label),
-                        metrics::BODY_SIZE,
-                        palette.primary,
+                    let label = t.text(label);
+                    let label_rect = row.shrink2(vec2(NAV_LABEL_INSET, 0.));
+                    let tint = color(palette.primary);
+                    let galley = nav_label(ui, label, label_rect.width(), tint);
+                    ui.painter().with_clip_rect(label_rect).galley(
+                        label_rect.left_center() - vec2(0., galley.size().y / 2.),
+                        galley,
+                        tint,
                     );
-                    if response.on_hover_text(t.text(label)).clicked() {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Tab,
+                            ui.is_enabled(),
+                            model.page == Some(page),
+                            label,
+                        )
+                    });
+                    if response.on_hover_text(label).clicked() {
                         actions.push(SettingsAction::Page(page));
                     }
                 }
@@ -824,7 +850,7 @@ mod tests {
             vec2(320., 280.),
         ] {
             let rect = Rect::from_min_size(pos2(10., 10.), settings_size(viewport));
-            let layout = settings_layout(rect);
+            let layout = settings_layout(rect, 193.);
             assert!(layout.side.right() < layout.main.left());
             assert!(layout.main.bottom() <= layout.footer.top());
             assert!(layout.header.bottom() < layout.main.top());
@@ -846,6 +872,31 @@ mod tests {
                 assert!(layout.buttons[0].top() < layout.buttons[2].top());
             }
         }
+    }
+
+    #[test]
+    fn navigation_measures_russian_labels_and_elides_instead_of_clipping() {
+        let t = Localization::russian();
+        let ctx = egui::Context::default();
+        crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
+        let _ = ctx.run_headless_ui(Default::default(), |ui| {
+            for (viewport, narrow) in [(vec2(1180., 760.), false), (vec2(453., 280.), true)] {
+                let size = settings_size(viewport);
+                let rect = Rect::from_min_size(pos2(0., 0.), size);
+                let layout = settings_layout(rect, preferred_side_width(ui, t));
+                let tint = color(ISLAND_DARK.primary);
+                let width = layout.side.width() - 2. * (NAV_ROW_MARGIN + NAV_LABEL_INSET);
+                let label = t.text(Key::SettingsColorPreview);
+                let galley = nav_label(ui, label, width, tint);
+                assert_eq!(galley.rows.len(), 1);
+                assert_eq!(galley.elided, narrow, "{width}: {galley:?}");
+                assert_eq!(galley.job.text, label);
+                assert!(galley.size().x <= width + 1.);
+                if narrow {
+                    assert!(galley.rows[0].row.text().ends_with('…'));
+                }
+            }
+        });
     }
 
     #[test]

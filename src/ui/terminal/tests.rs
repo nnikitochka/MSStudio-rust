@@ -190,6 +190,45 @@ fn empty_or_ended_terminal_shortcut_and_local_selection_keep_owner() {
 }
 
 #[test]
+fn closing_popup_owns_escape_until_end_of_frame() {
+    let ctx = Context::default();
+    let mut pane = Pane::default();
+    let popup = eframe::egui::Id::unique("terminal-popup-test");
+    ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+        pane.show_group(ui.ctx(), Some(SessionGroup::Server));
+        egui::Popup::open_id(ui.ctx(), popup);
+    })
+    .drop_without_applying_deltas();
+    let escape = || Event::Key {
+        key: KeyboardKey::Escape,
+        physical_key: Some(KeyboardKey::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let raw = || egui::RawInput {
+        events: vec![escape(), release(KeyboardKey::Escape, Modifiers::NONE)],
+        ..Default::default()
+    };
+    ctx.run_headless_ui(raw(), |ui| {
+        let was_open = egui::Popup::is_any_open(ui.ctx());
+        assert!(was_open);
+        // Popup::show закрывает меню, не изымая событие из очереди.
+        egui::Popup::close_id(ui.ctx(), popup);
+        assert!(!egui::Popup::is_any_open(ui.ctx()));
+        pane.keyboard_after_draw(ui.ctx(), true, false, was_open);
+        assert!(ui.input(|input| input.events.contains(&escape())));
+    })
+    .drop_without_applying_deltas();
+    ctx.run_headless_ui(raw(), |ui| {
+        assert!(!egui::Popup::is_any_open(ui.ctx()));
+        pane.keyboard_after_draw(ui.ctx(), true, false, false);
+        assert!(!ui.input(|input| input.events.contains(&escape())));
+    })
+    .drop_without_applying_deltas();
+}
+
+#[test]
 fn new_tab_shortcut_is_shell_only_and_group_switch_discards_old_request() {
     let ctx = Context::default();
     let mut pane = Pane::default();

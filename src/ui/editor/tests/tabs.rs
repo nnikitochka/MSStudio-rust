@@ -257,7 +257,7 @@ fn file_tab_wheel_scroll_preserves_selection_and_modal_offset() {
         })
         .collect();
     let rect = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
-    let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
+    let frame_in = |model: &EditorModel, enabled: bool, events: Vec<Event>, rect: Rect| {
         let mut actions = Vec::new();
         context
             .run_headless_ui(
@@ -281,6 +281,9 @@ fn file_tab_wheel_scroll_preserves_selection_and_modal_offset() {
         assert!(actions.is_empty(), "прокрутка не меняет выбранную вкладку");
     };
     let normal_id = scroll::state_id("editor-tabs", model.epoch);
+    let frame = |model: &EditorModel, enabled: bool, events: Vec<Event>| {
+        frame_in(model, enabled, events, rect);
+    };
     let offset = || State::load(&context, normal_id).unwrap().clamped_offset().x;
     let strip = pos2(100., 18.);
     let wheel = |model: &EditorModel, enabled: bool, pointer, lines| {
@@ -360,6 +363,15 @@ fn file_tab_wheel_scroll_preserves_selection_and_modal_offset() {
     assert_eq!(offset(), 0.);
     frame(&model, true, vec![]);
     frame(&model, true, vec![]);
+    assert!(offset() > 500.);
+
+    // После изменения ширины активная вкладка снова доступна, даже
+    // если перед этим пользователь прокрутил ленту в начало.
+    wheel(&model, true, strip, 100.);
+    assert_eq!(offset(), 0.);
+    let narrower = rect.with_max_x(330.);
+    frame_in(&model, true, vec![], narrower);
+    frame_in(&model, true, vec![], narrower);
     assert!(offset() > 500.);
 
     model.tabs.truncate(1);

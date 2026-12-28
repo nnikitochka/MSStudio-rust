@@ -181,6 +181,16 @@ fn paint_severity_count(
     );
 }
 
+fn list_header_slots(header: Rect) -> (Rect, Rect) {
+    let button = 26.;
+    let hide = Rect::from_center_size(
+        pos2(header.right() - 16., header.center().y),
+        vec2(button, button),
+    )
+    .intersect(header);
+    (header.with_max_x(hide.left()), hide)
+}
+
 impl Studio {
     pub(super) fn logs_panel(
         &self,
@@ -193,54 +203,67 @@ impl Studio {
         let header = rect
             .with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT)
             .intersect(rect);
-        let button = 26.;
-        let hide = Rect::from_center_size(
-            pos2(header.right() - 16., header.center().y),
-            vec2(button, button),
-        );
-        let title_rect = header.with_max_x(hide.left());
-        let title = ui.interact(
-            title_rect,
-            ui.make_persistent_id("logs-header"),
-            Sense::click(),
-        );
-        if title.double_clicked() {
-            actions.push(Action::TogglePanelMaximized(PanelId::Logs));
-        } else if title.clicked() {
-            actions.push(Action::FocusPanel(PanelId::Logs));
-        }
-        text(
-            ui.painter(),
-            pos2(title_rect.left() + 12., title_rect.center().y),
-            Align2::LEFT_CENTER,
-            self.localization.text(Key::LogsTitle),
-            14.,
-            if model.active {
+        let (title_rect, hide) = list_header_slots(header);
+        let label = self.localization.text(Key::LogsTitle);
+        if title_rect.is_positive() {
+            let response = ui.interact(
+                title_rect,
+                ui.make_persistent_id("logs-header"),
+                Sense::click(),
+            );
+            if response.double_clicked() {
+                actions.push(Action::TogglePanelMaximized(PanelId::Logs));
+            } else if response.clicked() {
+                actions.push(Action::FocusPanel(PanelId::Logs));
+            }
+            let ink = color(if model.active {
                 self.palette.primary
             } else {
                 self.palette.muted
-            },
-        );
-        let hide_response = control_response(
-            ui,
-            "logs-hide",
-            hide,
-            self.localization.text(Key::LogsHide),
-            true,
-        );
-        if hide_response.hovered() {
-            ui.painter()
-                .rect_filled(hide, 4., color(self.palette.hover));
+            });
+            let painter = ui.painter().with_clip_rect(title_rect);
+            let name = title_rect.left_center() + vec2(12., 0.);
+            let width = title_rect.right() - name.x;
+            let font = FontId::proportional(14.);
+            // В узкой панели сначала сохраняем кнопку. Если нет места
+            // даже для многоточия, полное название доступно в подсказке.
+            let truncated = if width >= text_width(&painter, "…", font.size) {
+                let mut job = egui::text::LayoutJob::simple(label.into(), font, ink, width);
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = painter.layout_job(job);
+                let elided = galley.elided;
+                painter.galley(name - vec2(0., galley.size().y / 2.), galley, ink);
+                elided
+            } else {
+                true
+            };
+            if truncated {
+                response.on_hover_text(label);
+            }
         }
-        glyph(
-            ui.painter(),
-            Icon::HideToolWindow,
-            hide.center(),
-            16.,
-            self.palette.icon,
-        );
-        if hide_response.clicked() {
-            actions.push(Action::HidePanel(PanelId::Logs));
+        if hide.is_positive() {
+            let hide_response = control_response(
+                ui,
+                "logs-hide",
+                hide,
+                self.localization.text(Key::LogsHide),
+                true,
+            );
+            let painter = ui.painter().with_clip_rect(hide);
+            if hide_response.hovered() {
+                painter.rect_filled(hide, 4., color(self.palette.hover));
+            }
+            glyph(
+                &painter,
+                Icon::HideToolWindow,
+                hide.center(),
+                16.,
+                self.palette.icon,
+            );
+            if hide_response.clicked() {
+                actions.push(Action::HidePanel(PanelId::Logs));
+            }
         }
         header_divider(ui, header, self.palette);
         let body = rect
@@ -843,6 +866,21 @@ impl ReadOnlyPage<'_> {
 #[cfg(test)]
 mod duration_badge_tests {
     use super::*;
+
+    #[test]
+    fn header_reserves_hide_slot_before_title_in_all_panel_widths() {
+        for width in [42., 74., 310.] {
+            let outer =
+                Rect::from_min_size(pos2(7., 13.), vec2(width, metrics::PANE_HEADER_HEIGHT));
+            let (title, hide) = list_header_slots(outer);
+            assert!(outer.contains_rect(hide));
+            assert!(outer.contains_rect(title));
+            assert_eq!(title.right(), hide.left());
+            assert_eq!(hide.width(), 26.);
+            assert_eq!(hide.center().x, outer.right() - 16.);
+            assert_eq!(title.right() - title.left() - 12. < 8., width == 42.);
+        }
+    }
 
     #[test]
     fn positive_severity_groups_use_only_their_own_space() {

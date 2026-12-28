@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Role, Sense,
-    Stroke, Ui, UiBuilder, WidgetInfo,
+    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
 };
 
 use crate::{
@@ -288,6 +288,64 @@ pub(super) fn control_response(
     }
 }
 
+pub(super) fn action_focus(
+    painter: &Painter,
+    rect: Rect,
+    response: &Response,
+    enabled: bool,
+    palette: &Palette,
+) {
+    // Islands Dark ActionButton.focusedBorderColor (control-brand-border).
+    // Проверяем фокус окна и виджета, в том числе возврат фокуса после Escape.
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            metrics::CONTROL_RADIUS,
+            Stroke::new(1., color(palette.accent)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+pub(super) fn toolbar_feedback(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    enabled: bool,
+    palette: &Palette,
+) {
+    let fill = if !enabled {
+        None
+    } else if action_pressed(response) {
+        Some(palette.toolbar_pressed)
+    } else if response.hovered() {
+        Some(palette.toolbar_hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
+    }
+    action_focus(ui.painter(), rect, response, enabled, palette);
+}
+
+fn action_pressed(response: &Response) -> bool {
+    response.is_pointer_button_down_on()
+        && response.ctx.input(|input| {
+            input.pointer.primary_down()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|position| response.interact_rect.contains(position))
+        })
+}
+
+fn darkened(rgb: u32) -> u32 {
+    let scale = |shift: u32| (((rgb >> shift) & 0xff) * 215_u32 / 255) << shift;
+    scale(16) | scale(8) | scale(0)
+}
+
 pub(super) struct IconButton {
     pub icon: Icon,
     pub selected: bool,
@@ -329,17 +387,20 @@ impl IconButton {
         palette: &Palette,
     ) -> Response {
         let response = interactive(ui, id, rect, label);
-        if self.selected || response.hovered() {
-            let fill = if self.selected {
-                palette.accent
-            } else if self.danger {
-                palette.danger
-            } else {
-                palette.hover
+        let pressed = action_pressed(&response);
+        if self.selected || response.hovered() || pressed {
+            let fill = match (self.selected, self.danger, pressed) {
+                (true, _, true) => darkened(palette.accent),
+                (true, _, false) => palette.accent,
+                (false, true, true) => darkened(palette.danger),
+                (false, true, false) => palette.danger,
+                (false, false, true) => palette.toolbar_pressed,
+                _ => palette.hover,
             };
             ui.painter()
                 .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
         }
+        action_focus(ui.painter(), rect, &response, ui.is_enabled(), palette);
         let rgb = if self.selected {
             palette.on_accent
         } else {

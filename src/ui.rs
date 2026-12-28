@@ -324,8 +324,8 @@ impl Studio {
     }
 
     fn shortcuts(&self, context: &Context, model: &WorkbenchModel, actions: &mut Vec<Action>) {
-        // Контекстные popup egui обрабатывают свой Escape и навигацию самостоятельно.
-        if eframe::egui::Popup::is_any_open(context) {
+        // Контекстные и главное меню обрабатывают Escape и навигацию сами.
+        if model.menu.is_some() || eframe::egui::Popup::is_any_open(context) {
             return;
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
