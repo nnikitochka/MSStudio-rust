@@ -163,7 +163,7 @@
     устаревшие данные и явное обновление. [Проверка](docs/verification/java-catalog-reliability-2026-12-28.md).
   - После истечения TTL сначала показывать проверенный снимок и в фоне
     обновлять каталог без блокировки выбора или установки. Не подменять
-    выбранный пакет при смене контрольной суммы/версии. [Правило](docs/design/java-catalog-cache.md).
+    выбранный пакет при смене контрольной суммы/версии. [Правило](docs/design/java-catalog-cache.md), [проверки](docs/verification/java-catalog-swr-2026-12-28.md).
   - [Архитектура](docs/design/server-run.md) и [безопасная установка](docs/design/java-install-backend.md), [проверки](docs/verification/java-download-2026-12-28.md).
 
 - [ ] **JAVA-02 — актуальные JVM-аргументы и проверка параметров запуска** — к выполнению.
