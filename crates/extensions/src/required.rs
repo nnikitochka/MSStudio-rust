@@ -166,7 +166,7 @@ mod tests {
             r#"items["a.b"]["a\"b"]"#
         );
         let huge = "🚀".repeat(10_000);
-        let label = missing_path(&[&huge; 16], "required_field");
+        let label = missing_path(&[huge.as_str(); 16], "required_field");
         assert!(label.len() < 1024);
         assert!(label.ends_with(".required_field"));
     }
