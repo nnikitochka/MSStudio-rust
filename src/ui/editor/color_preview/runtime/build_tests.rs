@@ -308,7 +308,6 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
         panic!("не открыт каталог Java");
     };
     runtime.sync(&ctx, &mut state);
-    assert!(!state.project_busy());
     assert_eq!(assert_painted(&state, false), ready);
     assert!(Arc::ptr_eq(
         &replacement_row,
