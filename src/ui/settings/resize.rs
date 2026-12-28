@@ -6,6 +6,8 @@ use eframe::egui::{
 };
 use msstudio::session::SettingsWindowSize;
 
+use crate::theme::metrics;
+
 const ORDER: Order = Order::Foreground;
 const INSET: Vec2 = vec2(16., 20.);
 const EDGE: f32 = 6.;
@@ -84,13 +86,21 @@ fn points(size: SettingsWindowSize) -> Vec2 {
 #[derive(Clone, Copy)]
 struct Limits {
     bounds: Rect,
+    center: Pos2,
     frame: Vec2,
 }
 
 impl Limits {
     fn new(viewport: Rect, frame: Vec2) -> Self {
+        let bounds = viewport.shrink2(INSET.min(viewport.size() / 4.));
+        // Нативный заголовок сохраняет управление даже под модалью:
+        // внутренние зоны захвата не должны пересекать его хитбоксы.
+        let top = bounds
+            .top()
+            .max((viewport.top() + metrics::HEADER_HEIGHT + 1.).min(viewport.center().y));
         Self {
-            bounds: viewport.shrink2(INSET.min(viewport.size() / 4.)),
+            bounds: bounds.with_min_y(top),
+            center: viewport.center(),
             frame,
         }
     }
@@ -106,7 +116,7 @@ impl Limits {
 
     fn place(self, preferred: SettingsWindowSize, position: Option<Pos2>) -> Rect {
         let size = (points(preferred) + self.frame).min(self.maximum());
-        let position = position.unwrap_or(self.bounds.center() - size / 2.);
+        let position = position.unwrap_or(self.center - size / 2.);
         let position = position.clamp(self.bounds.min, self.bounds.max - size);
         Rect::from_min_size(position, size)
     }
@@ -233,6 +243,7 @@ impl Geometry {
         let mut state = previous
             .filter(|saved| {
                 saved.limits.bounds == limits.bounds
+                    && saved.limits.center == limits.center
                     && saved.limits.frame == frame
                     && saved.pixels_per_point == pixels_per_point
             })
@@ -344,6 +355,7 @@ mod tests {
             ] {
                 let result = drag.moved(pointer + offset, limits);
                 assert!(limits.bounds.contains_rect(result));
+                assert!(result.top() > viewport.top() + metrics::HEADER_HEIGHT);
                 assert!(result.size().x >= limits.minimum().x);
                 assert!(result.size().y >= limits.minimum().y);
                 if edges.x != Side::Left {
@@ -391,7 +403,7 @@ mod tests {
     #[test]
     fn modal_drag_changes_live_size_but_commits_only_on_release() {
         let ctx = Context::default();
-        let id = Id::new("settings-resize-test");
+        let id = Id::unique("settings-resize-test");
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
         let mut saved = SettingsWindowSize::default();
         let mut result = None;
