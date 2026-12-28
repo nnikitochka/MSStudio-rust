@@ -342,6 +342,21 @@ mod tests {
     }
 
     #[test]
+    fn yaml_complex_mapping_keys_never_become_numeric_values() {
+        let source = "? [1234, {inner: 5678}]\n: 9999\nvalue: 54321\nset: {2345, known: 6789}\n";
+        let doc = document("config.yml", source);
+        assert_eq!(
+            all(&doc),
+            [("9999", "9999"), ("54321", "54321"), ("6789", "6789")]
+        );
+        let edited = doc.projected_for_test(Arc::from(source.replace("54321", "543210")));
+        assert_eq!(
+            all(&edited),
+            [("9999", "9999"), ("543210", "543210"), ("6789", "6789")]
+        );
+    }
+
+    #[test]
     fn yaml_local_error_does_not_invalidate_independent_number() {
         let doc = document("config.yml", "valid: 12345\nbroken: [unfinished\n");
         assert!(doc.first_error().is_some());

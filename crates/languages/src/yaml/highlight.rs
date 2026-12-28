@@ -109,12 +109,23 @@ fn is_numeric_scalar(node: Node<'_>, source: &str) -> bool {
                 .is_some_and(is_decimal_literal))
 }
 
-fn is_mapping_key(node: Node<'_>) -> bool {
-    let Some(flow) = node.parent().filter(|parent| parent.kind() == "flow_node") else {
-        return false;
-    };
-    flow.parent()
-        .is_some_and(|pair| pair.child_by_field_name("key") == Some(flow))
+fn is_mapping_key(mut node: Node<'_>) -> bool {
+    // Поле key может содержать целую коллекцию. Числа внутри её значений
+    // тоже составляют ключ внешней пары, а не значения конфигурации.
+    for _ in 0..128 {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if matches!(parent.kind(), "block_mapping_pair" | "flow_pair")
+            && parent.child_by_field_name("key") == Some(node)
+            || parent.kind() == "flow_mapping" && node.kind() == "flow_node"
+        {
+            return true;
+        }
+        node = parent;
+    }
+    // За пределами проверяемой глубины не подтверждаем числовую роль.
+    true
 }
 
 fn explicitly_string(node: Node<'_>, source: &str) -> bool {
