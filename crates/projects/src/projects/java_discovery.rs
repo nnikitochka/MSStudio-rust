@@ -28,6 +28,7 @@ const MAX_LEGACY_READ: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JavaCandidate {
     pub path: PathBuf,
+    pub alias: bool,
     pub label: String,
     pub release: Option<JavaRelease>,
 }
@@ -169,6 +170,7 @@ fn describe(java: PathBuf, legacy_budget: &mut u64) -> JavaCandidate {
     };
     JavaCandidate {
         path: java,
+        alias: false,
         label,
         release,
     }
@@ -208,7 +210,7 @@ fn discover(locations: locations::Locations, root: &Path) -> Vec<JavaCandidate> 
         mac_bundles: cfg!(target_os = "macos"),
     };
     for path in locations.exact {
-        scan.add(&path);
+        scan.add(&path, !named_java(&path));
     }
     for path in locations.installations {
         if scan.done() {
@@ -241,7 +243,7 @@ impl Scan<'_> {
         self.entries == 0 || self.found.len() >= MAX_CANDIDATES
     }
 
-    fn add(&mut self, input: &Path) -> bool {
+    fn add(&mut self, input: &Path, allow_alias: bool) -> bool {
         if self.found.len() >= MAX_CANDIDATES {
             return false;
         }
@@ -253,31 +255,49 @@ impl Scan<'_> {
         } else {
             java
         };
-        if !self.seen.insert(java.clone()) {
-            return self.found.iter().any(|candidate| candidate.path == java);
-        }
-        if !java
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|home| runtime_layout(home, self.root, self.mac_bundles))
+        // Повторные aliases одного JDK не оплачивают ещё раз чтение release/rt.jar.
+        let index = if self.seen.insert(java.clone()) {
+            if !java
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|home| runtime_layout(home, self.root, self.mac_bundles))
+            {
+                return false;
+            }
+            let candidate = describe(java.clone(), &mut self.legacy_budget);
+            if candidate.release.is_none() {
+                return false;
+            }
+            self.found.push(candidate);
+            self.found.len() - 1
+        } else {
+            let Some(index) = self
+                .found
+                .iter()
+                .position(|row| !row.alias && row.path == java)
+            else {
+                return false;
+            };
+            index
+        };
+        if allow_alias
+            && self.found.len() < MAX_CANDIDATES
+            && let Some(alias) = installation_alias(input, &java, self.root, self.mac_bundles)
+            && self.found.iter().all(|row| row.path != alias)
         {
-            return false;
+            let mut item = self.found[index].clone();
+            item.path = alias;
+            item.alias = true;
+            self.found.push(item);
         }
-        let candidate = describe(java, &mut self.legacy_budget);
-        // PATH is allowed to be a shim; it remains a separate launch choice.
-        // An automatic recommendation needs passive installation metadata.
-        if candidate.release.is_none() {
-            return false;
-        }
-        self.found.push(candidate);
         true
     }
 
-    fn installations(&mut self, path: &Path) {
-        let Some(path) = checked_directory(path, self.root) else {
+    fn installations(&mut self, original: &Path) {
+        let Some(path) = checked_directory(original, self.root) else {
             return;
         };
-        if self.add(&path) {
+        if self.add(original, true) {
             return;
         }
         #[cfg(windows)]
@@ -302,13 +322,17 @@ impl Scan<'_> {
                     && entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
                     && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
                 {
-                    self.add(&dir.path().join(entry.name));
+                    self.add(&dir.path().join(entry.name), false);
                 }
             }
         }
         #[cfg(not(windows))]
         self.directories(&path, |scan, child| {
-            scan.add(child);
+            if let Some(name) = child.file_name() {
+                // Перечисляли проверенный canonical каталог; только теперь
+                // проверяем отдельный lexical кандидат на стабильную ссылку.
+                scan.add(&original.join(name), true);
+            }
         });
     }
 
@@ -333,13 +357,15 @@ impl Scan<'_> {
     }
 
     #[cfg(any(target_os = "macos", all(test, not(windows))))]
-    fn brew(&mut self, path: &Path) {
-        let Some(path) = checked_directory(path, self.root) else {
+    fn brew(&mut self, original: &Path) {
+        let Some(path) = checked_directory(original, self.root) else {
             return;
         };
         self.directories(&path, |scan, child| {
             // brew formulas are not limited to names starting with openjdk.
-            scan.installations(&child.join("libexec"));
+            if let Some(name) = child.file_name() {
+                scan.installations(&original.join(name).join("libexec"));
+            }
         });
     }
 }
@@ -410,4 +436,85 @@ fn mac_release_home(java: &Path, root: &Path) -> Option<PathBuf> {
 #[cfg(windows)]
 fn mac_release_home(_java: &Path, _root: &Path) -> Option<PathBuf> {
     None
+}
+
+// Отдельный selectable alias представляет именно перенаправление домашней
+// папки JDK, не одиночный launcher-shim вроде /usr/bin/java.
+#[cfg(not(windows))]
+fn alias_home(path: &Path, canonical: &Path, root: &Path) -> bool {
+    if !admissible(path)
+        || path.starts_with(root)
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let (Some(home), Some(real_home)) = (
+        path.parent().and_then(Path::parent),
+        canonical.parent().and_then(Path::parent),
+    ) else {
+        return false;
+    };
+    home != real_home && checked_directory(home, root).as_deref() == Some(real_home)
+}
+
+#[cfg(not(windows))]
+fn installation_alias(
+    input: &Path,
+    java: &Path,
+    root: &Path,
+    mac_bundles: bool,
+) -> Option<PathBuf> {
+    // Не повторяем чтение метаданных или архива: только сравниваем путь к
+    // уже подтверждённому бинарнику. Для обычной установки это O(1).
+    let layouts: &[&str] = if mac_bundles {
+        &["bin", "Home/bin", "Contents/Home/bin"]
+    } else {
+        &["bin"]
+    };
+    for layout in layouts {
+        let path = input.join(layout).join(java_name());
+        if alias_home(&path, java, root)
+            && executable_path(&path, root).is_ok_and(|resolved| resolved == java)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn installation_alias(
+    _input: &Path,
+    _java: &Path,
+    _root: &Path,
+    _mac_bundles: bool,
+) -> Option<PathBuf> {
+    None
+}
+
+/// Повторно разрешаем только настоящий alias локальной Java за пределами
+/// сборки. На Windows прежняя гарантия no-reparse не допускает такие пути.
+#[cfg(not(windows))]
+pub fn resolve_alias_java(path: &Path, root: &Path) -> Result<PathBuf, RunSettingsError> {
+    let java = executable_path(path, root)?;
+    if !alias_home(path, &java, root) {
+        return Err(RunSettingsError::Java);
+    }
+    let home = java
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(RunSettingsError::Java)?;
+    if !runtime_layout(home, root, cfg!(target_os = "macos")) {
+        return Err(RunSettingsError::Java);
+    }
+    let mut budget = MAX_LEGACY_READ;
+    metadata::read(home, &mut budget).ok_or(RunSettingsError::Java)?;
+    Ok(java)
+}
+
+#[cfg(windows)]
+pub fn resolve_alias_java(_path: &Path, _root: &Path) -> Result<PathBuf, RunSettingsError> {
+    Err(RunSettingsError::Java)
 }

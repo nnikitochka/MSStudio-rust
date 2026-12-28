@@ -57,8 +57,18 @@ fn discovery_orders_version_components_keeps_distinct_installs_and_excludes_serv
         },
         &server.canonicalize().unwrap(),
     );
-    let actual: Vec<_> = results.iter().map(|candidate| &candidate.path).collect();
-    assert_eq!(actual, [&early, &stable, &same_version, &old]);
+    let actual_concrete: Vec<_> = results
+        .iter()
+        .filter(|row| !row.alias)
+        .map(|row| &row.path)
+        .collect();
+    assert_eq!(actual_concrete, [&early, &stable, &same_version, &old]);
+    #[cfg(unix)]
+    assert!(
+        results
+            .iter()
+            .any(|row| row.alias && row.path.ends_with("alias/bin/java"))
+    );
     assert_eq!(results[1].label, "Java 25.0.5+2 - aarch64");
     assert_eq!(
         results[1].release.as_ref().unwrap().version,
@@ -375,4 +385,61 @@ fn brew_formula_names_and_zulu_release_home_match_macos_layout() {
     fs::remove_file(layout.join("release")).unwrap();
     std::os::unix::fs::symlink(real.join("release"), layout.join("release")).unwrap();
     assert_eq!(mac_release_home(&alias, &root), Some(launcher));
+}
+
+#[cfg(unix)]
+#[test]
+fn installation_aliases_keep_lexical_identity_and_validate_retargeting() {
+    let area = tempfile::tempdir().unwrap();
+    let root = area.path().join("server");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let installs = area.path().join("jdks");
+    let first = fixture_java(&installs.join("a"), Some(b"JAVA_VERSION=17"));
+    let second = fixture_java(&installs.join("b"), Some(b"JAVA_VERSION=21"));
+    let alias = installs.join("current");
+    let lexical = alias.join("bin/java");
+    std::os::unix::fs::symlink(installs.join("a"), &alias).unwrap();
+    let list = || {
+        discover(
+            locations::Locations {
+                installations: vec![installs.clone()],
+                ..Default::default()
+            },
+            &root,
+        )
+    };
+    let list_first = list();
+    assert!(list_first.iter().any(|row| row.path == first && !row.alias));
+    assert!(
+        list_first
+            .iter()
+            .any(|row| row.path == lexical && row.alias && row.label == "Java 17")
+    );
+    assert_eq!(resolve_alias_java(&lexical, &root), Ok(first.clone()));
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(installs.join("b"), &alias).unwrap();
+    assert_eq!(resolve_alias_java(&lexical, &root), Ok(second));
+    assert_eq!(validate_local_java(&first, &root).unwrap().path, first);
+    assert!(
+        list()
+            .iter()
+            .any(|row| row.path == lexical && row.alias && row.label == "Java 21")
+    );
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(
+        resolve_alias_java(&lexical, &root),
+        Err(RunSettingsError::Java)
+    );
+    fixture_java(&root.join("untrusted"), Some(b"JAVA_VERSION=99"));
+    std::os::unix::fs::symlink(root.join("untrusted"), &alias).unwrap();
+    assert_eq!(
+        resolve_alias_java(&lexical, &root),
+        Err(RunSettingsError::Java)
+    );
+    assert!(!list().iter().any(|row| row.path == lexical));
+    assert_eq!(
+        resolve_alias_java(&first, &root),
+        Err(RunSettingsError::Java)
+    );
 }
