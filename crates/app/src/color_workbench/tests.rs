@@ -69,6 +69,52 @@ fn export_blocks_losing_events_and_one_range_uses_selected_text() {
 }
 
 #[test]
+fn legacy_gradient_share_uses_srgb_in_preview_and_copied_output() {
+    let mut state = Workbench::new();
+    let share = concat!(
+        "https://www.birdflop.com/resources/rgb/?text=ABC&gradientType=oklch",
+        "&colors=%5B%7B%22pos%22%3A0%2C%22hex%22%3A%22%23ff0000%22%7D",
+        "%2C%7B%22pos%22%3A100%2C%22hex%22%3A%22%2300ff00%22%7D%5D",
+    );
+    assert!(matches!(
+        state.dispatch(Action::OpenShare(share.into())),
+        Outcome::Changed
+    ));
+    let before = state.model();
+    assert_eq!(before.gradient.gradient.space(), ColorSpace::Rgb);
+    let preview = before.result.unwrap();
+    let middle = |snapshot: &ResultSnapshot| {
+        snapshot
+            .analysis
+            .runs
+            .iter()
+            .find(|run| run.range.contains(&1))
+            .unwrap()
+            .style
+            .foreground
+    };
+    assert_eq!(middle(&preview), Some(Color::Rgb([128, 128, 0])));
+
+    let mut options = before.gradient.options;
+    options.format = OutputFormat::Json;
+    state.dispatch(Action::Export(options));
+    let after = state.model();
+    let result = after.result.unwrap();
+    assert_eq!(middle(&result), middle(&preview));
+    assert_ne!(result.output, preview.output);
+    assert_eq!(result.output, result.json);
+    assert!(matches!(
+        state.dispatch(Action::Copy(CopyKind::Output)),
+        Outcome::Clipboard(text) if result.output.as_deref() == Some(text.as_str())
+    ));
+
+    state.dispatch(Action::Undo);
+    assert_eq!(state.model().gradient.gradient.space(), ColorSpace::Rgb);
+    state.dispatch(Action::Redo);
+    assert_eq!(state.model().gradient.gradient.space(), ColorSpace::Rgb);
+}
+
+#[test]
 fn lore_projection_and_placeholders_do_not_change_source_or_export() {
     let mut state = Workbench::new();
     source(&mut state, "<red>A\\nB");

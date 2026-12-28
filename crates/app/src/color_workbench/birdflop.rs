@@ -92,13 +92,14 @@ pub(super) fn birdflop_import(value: &Value) -> Option<(GradientSettings, Source
     if !valid_source(text) {
         return None;
     }
-    let space = if let Some(name) = value.get("gradientType") {
-        ColorSpace::ALL[REFERENCE_SPACES
+    // Старые ссылки сохраняют узлы, но редактор интерполирует только в sRGB.
+    if let Some(name) = value.get("gradientType")
+        && !REFERENCE_SPACES
             .iter()
-            .position(|space| name.as_str().is_some_and(|s| space.eq_ignore_ascii_case(s)))?]
-    } else {
-        ColorSpace::Rgb
-    };
+            .any(|space| name.as_str().is_some_and(|s| space.eq_ignore_ascii_case(s)))
+    {
+        return None;
+    }
     if let Some(colors) = value["colors"].as_array() {
         if !(1..=MAX_STOPS).contains(&colors.len()) {
             return None;
@@ -116,9 +117,7 @@ pub(super) fn birdflop_import(value: &Value) -> Option<(GradientSettings, Source
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
-        settings.gradient = Gradient::new(stops, space)?;
-    } else {
-        settings.gradient.set_space(space);
+        settings.gradient = Gradient::new(stops, ColorSpace::Rgb)?;
     }
     let flag = |k: &str, fallback| match &value[k] {
         Value::Bool(v) => *v,
@@ -218,6 +217,32 @@ pub(super) fn birdflop_import(value: &Value) -> Option<(GradientSettings, Source
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn known_legacy_interpolation_modes_keep_palette_and_use_srgb() {
+        let palette = [
+            Stop::new(0, [255, 0, 0]),
+            Stop::new(COLOR_POSITION_MAX, [0, 255, 0]),
+        ];
+        for name in REFERENCE_SPACES {
+            let value = json!({
+                "version": 5,
+                "text": "ABC",
+                "gradientType": name,
+                "colors": [{"pos":0,"hex":"#ff0000"},{"pos":100,"hex":"#00ff00"}],
+                "colorFormat": {"color": "MiniMessage"},
+            });
+            let (settings, source) = birdflop_import(&value).unwrap();
+            assert_eq!(settings.gradient.stops(), &palette);
+            assert_eq!(settings.gradient.space(), ColorSpace::Rgb);
+            assert_eq!(settings.gradient.sample(5_000.), [128, 128, 0]);
+            assert_eq!(settings.options.format, OutputFormat::MiniMessage);
+            assert_eq!(&*source.text, "ABC");
+        }
+        let (settings, _) = birdflop_import(&json!({"version":5,"gradientType":"OKLCH"})).unwrap();
+        assert_eq!(settings.gradient, Gradient::default());
+        assert!(birdflop_import(&json!({"version":5,"gradientType":"unknown"})).is_none());
+    }
+
     #[test]
     fn offsets_within_a_grapheme_are_rejected() {
         let value = json!({"version":5,"text":"А😀Б","colors":[{"pos":0,"hex":"#112233"}],

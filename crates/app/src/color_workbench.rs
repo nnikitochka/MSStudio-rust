@@ -127,7 +127,6 @@ pub enum Action {
     Placeholder(usize, Placeholder),
     AddPlaceholder,
     RemovePlaceholder(usize),
-    Space(ColorSpace),
     Unicode(UnicodeStyle),
     SelectStop(usize),
     AddStop(u16),
@@ -728,10 +727,6 @@ impl Workbench {
                 self.document.gradient.selected = index;
                 Outcome::Changed
             }
-            Action::Space(space) => self.palette(|s| {
-                s.gradient.set_space(space);
-                true
-            }),
             Action::Unicode(unicode) => self.palette(|s| {
                 s.unicode = unicode;
                 true
@@ -771,7 +766,7 @@ impl Workbench {
                         Stop::new(pos, s.gradient.sample(f64::from(pos)))
                     })
                     .collect();
-                s.gradient = Gradient::new(stops, s.gradient.space()).unwrap_or_default();
+                s.gradient = Gradient::new(stops, ColorSpace::Rgb).unwrap_or_default();
                 s.selected = 0;
                 true
             }),
@@ -951,7 +946,7 @@ fn shuffle(settings: &mut GradientSettings, randomize: bool) {
         .zip(colors)
         .map(|(stop, rgb)| Stop::new(stop.position(), rgb))
         .collect();
-    settings.gradient = Gradient::new(stops, gradient.space()).unwrap_or_default();
+    settings.gradient = Gradient::new(stops, ColorSpace::Rgb).unwrap_or_default();
 }
 
 #[cfg(test)]
