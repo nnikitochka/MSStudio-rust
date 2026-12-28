@@ -240,8 +240,6 @@ pub(super) fn page(
     model: &StorageSettingsModel<'_>,
     actions: &mut Vec<SettingsAction>,
 ) {
-    modal_action::title(ui, t.text(Key::SettingsStorage));
-    ui.separator();
     ScrollArea::vertical()
         .id_salt("storage-scroll")
         .max_height(ui.available_height())

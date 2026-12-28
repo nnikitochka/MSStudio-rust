@@ -144,8 +144,6 @@ pub(super) fn page(
     model: &SettingsModel<'_>,
     actions: &mut Vec<SettingsAction>,
 ) {
-    super::modal_action::title(ui, t.text(Key::SettingsKeymap));
-    ui.separator();
     let mut state = ui
         .ctx()
         .data(|data| data.get_temp::<PageState>(page_id()))

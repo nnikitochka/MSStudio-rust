@@ -68,16 +68,60 @@ fn preferred_side_width(ui: &Ui, t: Localization) -> f32 {
     label_width.ceil() + 2. * (NAV_ROW_MARGIN + NAV_LABEL_INSET)
 }
 
-fn nav_label(ui: &Ui, text: &str, width: f32, tint: egui::Color32) -> std::sync::Arc<egui::Galley> {
+fn one_line_galley(
+    ui: &Ui,
+    text: &str,
+    width: f32,
+    size: f32,
+    tint: egui::Color32,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(
         text.to_owned(),
-        egui::FontId::proportional(metrics::BODY_SIZE),
+        egui::FontId::proportional(size),
         tint,
         width.max(0.),
     );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     ui.painter().layout_job(job)
+}
+
+fn nav_label(ui: &Ui, text: &str, width: f32, tint: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    one_line_galley(ui, text, width, metrics::BODY_SIZE, tint)
+}
+
+/// Заголовок использует тот же локализованный список разделов, что и
+/// навигация, и именно текущую видимую страницу после фильтрации поиска.
+fn settings_caption(t: Localization, page: Option<SettingsPage>) -> String {
+    let title = t.text(Key::SettingsTitle);
+    page.and_then(|selected| NAV_PAGES.iter().find(|(page, _)| *page == selected))
+        .map_or_else(
+            || title.to_owned(),
+            |&(_, label)| {
+                t.text(Key::SettingsSectionTitle)
+                    .replace("{title}", title)
+                    .replace("{section}", t.text(label))
+            },
+        )
+}
+
+fn paint_settings_caption(ui: &Ui, header: Rect, caption: &str, palette: &Palette) -> (Rect, bool) {
+    // Тот же отступ, размер и вертикальное выравнивание общего заголовка.
+    let area = header.shrink2(vec2(16.0_f32.min(header.width() * 0.5), 0.));
+    if !area.is_positive() {
+        return (area, true);
+    }
+    let tint = color(palette.primary);
+    let galley = one_line_galley(ui, caption, area.width(), 15., tint);
+    let elided = galley.elided;
+    ui.painter()
+        .with_clip_rect(area.intersect(ui.clip_rect()))
+        .galley(
+            area.left_center() - vec2(0., galley.size().y / 2.),
+            galley,
+            tint,
+        );
+    (area, elided)
 }
 
 struct SettingsLayout {
@@ -442,13 +486,14 @@ impl Studio {
                 main,
                 buttons,
             } = settings_layout(rect, geometry.sidebar.expect("В настройках есть категории"));
-            text(
-                ui.painter(),
-                header.left_center() + vec2(16., 0.),
-                Align2::LEFT_CENTER,
-                t.text(Key::SettingsTitle),
-                15.,
-                palette.primary,
+            let caption = settings_caption(t, model.page);
+            let (caption_area, caption_elided) =
+                paint_settings_caption(ui, header, &caption, palette);
+            #[cfg(test)]
+            crate::ui::test_support::ui_lab::observe::region(
+                ui,
+                "settings.header.title",
+                caption_area,
             );
             for y in [header.bottom(), footer.top()] {
                 ui.painter().line_segment(
@@ -648,8 +693,6 @@ impl Studio {
                     Layout::top_down(Align::Min),
                 );
                 modal_action::dialog_style(&mut page);
-                modal_action::title(&mut page, t.text(Key::SettingsAppearance));
-                page.separator();
                 ScrollArea::vertical()
                     .id_salt(id.with("appearance-scroll"))
                     .max_height(page.available_height())
@@ -770,8 +813,6 @@ impl Studio {
                     Layout::top_down(Align::Min),
                 );
                 modal_action::dialog_style(&mut page);
-                modal_action::title(&mut page, t.text(Key::SettingsColorPreview));
-                page.separator();
                 ScrollArea::vertical()
                     .id_salt(id.with("color-preview-scroll"))
                     .max_height(page.available_height())
@@ -804,8 +845,6 @@ impl Studio {
                     Layout::top_down(Align::Min),
                 );
                 modal_action::dialog_style(&mut page);
-                modal_action::title(&mut page, t.text(Key::SettingsExtensions));
-                page.separator();
                 let viewport_height = page.available_height();
                 ScrollArea::vertical()
                     .id_salt(id.with("extensions-scroll"))
@@ -896,8 +935,22 @@ impl Studio {
             if apply_clicked {
                 actions.push(SettingsAction::Apply);
             }
-            if !frozen {
-                let _ = geometry.handles(ui, id, handles, header, Some(divider));
+            if !frozen && let Some(grip) = geometry.handles(ui, id, handles, header, Some(divider))
+            {
+                // Полное имя и подсказка принадлежат существующему захвату
+                // заголовка. Не создаём второй hit-target поверх перетаскивания.
+                grip.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &caption)
+                });
+                if caption_elided
+                    && grip.hovered()
+                    && ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|point| caption_area.contains(point))
+                {
+                    grip.on_hover_text_at_pointer(&caption);
+                }
             }
         };
         if let Some(confirmation) = confirmation {
@@ -969,6 +1022,74 @@ mod tests {
             },
         );
         size
+    }
+
+    #[test]
+    fn settings_caption_follows_all_selected_and_filtered_pages() {
+        use crate::presentation::{Action, Presentation};
+        let t = Localization::russian();
+        let mut state = Presentation::demo(t);
+        state.dispatch(Action::OpenSettings);
+        for (page, label) in NAV_PAGES {
+            state.dispatch_settings(SettingsAction::Page(page));
+            let visible = state.settings_model().unwrap().page;
+            assert_eq!(visible, Some(page));
+            assert_eq!(
+                settings_caption(t, visible),
+                format!("{}: {}", t.text(Key::SettingsTitle), t.text(label))
+            );
+        }
+        state.dispatch_settings(SettingsAction::Search("парсер цветов".into()));
+        let visible = state.settings_model().unwrap().page;
+        assert_eq!(visible, Some(SettingsPage::ColorPreview));
+        assert_eq!(
+            settings_caption(t, visible),
+            "Настройки: Парсер цветов в конфигах"
+        );
+        state.dispatch_settings(SettingsAction::Search("нет такого раздела 789234".into()));
+        let visible = state.settings_model().unwrap().page;
+        assert_eq!(visible, None);
+        assert_eq!(settings_caption(t, visible), t.text(Key::SettingsTitle));
+    }
+
+    #[test]
+    fn settings_header_caption_is_single_line_and_elides_without_changing_geometry() {
+        let t = Localization::russian();
+        let ctx = egui::Context::default();
+        crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
+        let _ = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            for page in NAV_PAGES
+                .into_iter()
+                .map(|(page, _)| Some(page))
+                .chain([None])
+            {
+                let caption = settings_caption(t, page);
+                for width in [140., 320., 700.] {
+                    let header = Rect::from_min_size(pos2(0., 0.), vec2(width, HEADER_HEIGHT));
+                    let (area, elided) = paint_settings_caption(ui, header, &caption, &ISLAND_DARK);
+                    assert!(header.contains_rect(area));
+                    assert_eq!(area.height(), HEADER_HEIGHT);
+                    let galley = one_line_galley(
+                        ui,
+                        &caption,
+                        area.width(),
+                        15.,
+                        color(ISLAND_DARK.primary),
+                    );
+                    assert_eq!(galley.rows.len(), 1);
+                    assert_eq!(galley.job.text, caption);
+                    assert!(galley.size().x <= area.width() + 1.);
+                    assert_eq!(elided, galley.elided);
+                    if width == 700. {
+                        assert!(!elided);
+                    }
+                    if width == 140. && page == Some(SettingsPage::ColorPreview) {
+                        assert!(elided);
+                        assert!(galley.rows[0].row.text().ends_with('…'));
+                    }
+                }
+            }
+        });
     }
 
     #[test]

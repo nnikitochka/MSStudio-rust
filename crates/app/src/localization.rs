@@ -513,6 +513,7 @@ keys! {
     ToolbarSearch => "toolbar.search.action",
     ToolbarSettings => "toolbar.settings.action",
     SettingsTitle => "settings.title",
+    SettingsSectionTitle => "settings.section_title",
     SettingsSearch => "settings.search",
     SettingsExtensions => "settings.extensions.title",
     SettingsExtensionsEnabled => "settings.extensions.enabled",
