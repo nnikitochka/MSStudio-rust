@@ -313,6 +313,7 @@ pub enum Action {
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
     OpenPluginDependencies(ServerRootId),
+    PluginBoard(ServerRootId, PluginBoardAction),
     OpenRunSettings(ServerRootId),
     OpenSettings,
     SearchLogs,
@@ -480,7 +481,7 @@ impl Presentation {
         &self,
     ) -> Option<(u64, FileId, u64, crate::domain::editor_engine::Revision)> {
         let id = self.workspace.active_file()?;
-        if self.logs.active() || !self.workspace.can_edit(id) {
+        if self.virtual_editor_active() || !self.workspace.can_edit(id) {
             return None;
         }
         Some((
@@ -499,6 +500,9 @@ impl Presentation {
     /// Предпросмотр всегда относится к сборке открытого файла,
     /// даже если в дереве выбрана другая сборка.
     pub fn editor_minecraft_version(&self) -> Option<&str> {
+        if self.plugin_board_active() {
+            return None;
+        }
         self.minecraft_font_version(self.registered_file(self.workspace.active_file()?)?.1)
     }
 
@@ -775,8 +779,9 @@ third: value
     }
 
     fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
-        if !self.project_busy() {
+        if !self.project_busy() && self.workspace.file(file).is_some() {
             self.logs.blur();
+            self.blur_plugin_board();
         }
         self.pending_caret = None;
         self.reveal_caret = None;
@@ -951,7 +956,7 @@ third: value
         if self.project_busy() || self.workspace.file(file).is_none() {
             return Effect::None;
         }
-        let blurred = self.logs.blur();
+        let blurred = self.logs.blur() | self.blur_plugin_board();
         if self.workspace.has_preview(file)
             || self.workspace.image_tab(file).is_some()
             || self.workspace.open_files().contains(&file)
@@ -975,6 +980,65 @@ third: value
             };
         }
         self.request_file(file)
+    }
+
+    /// Виртуальные вкладки участвуют в порядке той же видимой ленты.
+    fn adjacent_editor_content(&mut self, forward: bool) -> Effect {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Target {
+            File(FileId),
+            Log(u64),
+            Board,
+        }
+        let mut tabs: Vec<_> = self
+            .workspace
+            .navigation_files()
+            .map(Target::File)
+            .collect();
+        if let Some(id) = self.logs.viewer_id() {
+            tabs.push(Target::Log(id));
+        }
+        tabs.push(Target::Board);
+        let current = if self.plugin_board_active() {
+            Some(Target::Board)
+        } else if let Some(id) = self.logs.active_viewer_id() {
+            Some(Target::Log(id))
+        } else {
+            self.workspace.active_file().map(Target::File)
+        };
+        let target = current
+            .and_then(|current| tabs.iter().position(|&target| target == current))
+            .map(|index| {
+                if forward {
+                    (index + 1) % tabs.len()
+                } else {
+                    (index + tabs.len() - 1) % tabs.len()
+                }
+            })
+            .map_or_else(
+                || {
+                    if forward {
+                        tabs[0]
+                    } else {
+                        *tabs.last().unwrap()
+                    }
+                },
+                |index| tabs[index],
+            );
+        if Some(target) == current {
+            return Effect::None;
+        }
+        match target {
+            Target::File(file) => self.open_file(file),
+            Target::Log(id) => {
+                if self.activate_log(id) {
+                    Effect::Changed
+                } else {
+                    Effect::None
+                }
+            }
+            Target::Board => self.dispatch_plugin_board(PluginBoardAction::Activate),
+        }
     }
 
     fn activate_tree_node(&mut self, node: TreeId) -> Effect {
@@ -1072,7 +1136,6 @@ third: value
     pub fn dispatch(&mut self, action: Action) -> Effect {
         if (self.projects.run_settings.is_some()
             || self.settings_open()
-            || self.plugin_board_open()
             || self.projects.large_confirmation.is_some())
             && !matches!(action, Action::Window(_))
         {
@@ -1130,13 +1193,6 @@ third: value
         if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_run_settings(RunSettingsAction::Cancel)
-            } else {
-                Effect::None
-            };
-        }
-        if self.plugin_board_open() && !matches!(action, Action::Window(_)) {
-            return if action == Action::Escape {
-                self.dispatch_plugin_board(PluginBoardAction::Close)
             } else {
                 Effect::None
             };
@@ -1258,6 +1314,9 @@ third: value
             }
             Action::FocusEditor => self.set_focus(FocusTarget::Editor),
             Action::SetCaret(file, line, column) => {
+                if self.virtual_editor_active() {
+                    return Effect::None;
+                }
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
@@ -1267,7 +1326,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                     || self.workspace.epoch() != epoch
                     || self.workspace.active_file() != Some(file)
                     || self.workspace.edit_generation(file) != generation
@@ -1297,7 +1356,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                 {
                     false
                 } else {
@@ -1325,7 +1384,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                 {
                     false
                 } else {
@@ -1376,6 +1435,12 @@ third: value
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
             Action::OpenPluginDependencies(root) => return self.open_plugin_board(root),
+            Action::PluginBoard(root, action) => {
+                if self.plugin_board_root() != Some(root) {
+                    return Effect::None;
+                }
+                self.dispatch_plugin_board(action) == Effect::Changed
+            }
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::OpenSettings => return self.open_settings(),
             Action::SearchLogs => return self.refresh_logs_search(),
@@ -1387,7 +1452,9 @@ third: value
             Action::ActivateLog(id) => self.activate_log(id),
             Action::CloseLog(id) => self.close_log(id),
             Action::PageLog(id, action) => self.page_log(id, action),
-            Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
+            Action::SetEditorScroll(file, x, y) => {
+                !self.virtual_editor_active() && self.workspace.set_editor_scroll(file, x, y)
+            }
             Action::ToggleMenu => {
                 self.switcher = None;
                 self.show_menu = !self.show_menu;
@@ -1401,6 +1468,11 @@ third: value
                     self.show_menu = false;
                     true
                 } else if self.cancel_configuration_secret() == Effect::Changed {
+                    true
+                } else if self.focus == FocusTarget::Editor
+                    && self.plugin_board_active()
+                    && self.clear_plugin_board_selection()
+                {
                     true
                 } else {
                     self.set_focus(FocusTarget::Editor)
@@ -1606,16 +1678,44 @@ third: value
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
+                FocusTarget::Editor if self.plugin_board_active() => self.close_plugin_board(),
                 FocusTarget::Editor if self.logs.active() => self.logs.close(),
                 FocusTarget::Editor => self
                     .workspace
                     .active_file()
                     .is_some_and(|file| self.workspace.close(file)),
             },
-            Action::CloseFileGroup(file, group) => self.workspace.close_group(file, group),
+            Action::CloseFileGroup(file, group) => {
+                let open = self.workspace.open_files();
+                let Some(index) = open.iter().position(|&id| id == file) else {
+                    return Effect::None;
+                };
+                let blocked = open.iter().enumerate().any(|(i, &id)| {
+                    let affected = match group {
+                        TabGroup::All => true,
+                        TabGroup::Others => i != index,
+                        TabGroup::Left => i < index,
+                        TabGroup::Right => i > index,
+                    };
+                    affected && self.workspace.nbt_pending(id)
+                });
+                if blocked {
+                    return Effect::None;
+                }
+                let changed = self.workspace.close_group(file, group);
+                if self.plugin_board_open() && group != TabGroup::Left {
+                    let closed = self.close_plugin_board() | self.logs.close();
+                    changed || closed
+                } else {
+                    changed
+                }
+            }
             Action::NextFile => {
                 if self.project_busy() {
                     return Effect::None;
+                }
+                if self.plugin_board_open() {
+                    return self.adjacent_editor_content(true);
                 }
                 let changed = self.logs.blur() | self.workspace.adjacent_file(true);
                 self.set_focus(FocusTarget::Editor) || changed
@@ -1623,6 +1723,9 @@ third: value
             Action::PreviousFile => {
                 if self.project_busy() {
                     return Effect::None;
+                }
+                if self.plugin_board_open() {
+                    return self.adjacent_editor_content(false);
                 }
                 let changed = self.logs.blur() | self.workspace.adjacent_file(false);
                 self.set_focus(FocusTarget::Editor) || changed

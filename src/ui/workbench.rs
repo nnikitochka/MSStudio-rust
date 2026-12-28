@@ -18,7 +18,7 @@ struct WorkbenchInputs {
 impl Studio {
     pub(super) fn workbench(&mut self, ui: &mut Ui) {
         if !self.presentation.plugin_board_open() {
-            self.plugin_board_view.clear();
+            self.plugin_board_view.get_mut().clear();
         }
         if !self.presentation.colors_visible() {
             self.color_workbench_font.clear();
@@ -304,23 +304,6 @@ impl Studio {
             self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
             return;
         }
-        if let Some(board) = self.presentation.plugin_board_model() {
-            self.draw_frozen_workbench(ui, &layout, &model);
-            let result = self.plugin_board_modal(ui, board);
-            if let Some(geometry) = result.geometry {
-                let effect = self.presentation.set_dialog_window_geometry(
-                    msstudio::session::DialogWindowKind::PluginDependencies,
-                    geometry,
-                );
-                self.apply_effect(ui.ctx(), effect);
-            }
-            for action in result.actions {
-                let effect = self.presentation.dispatch_plugin_board(action);
-                self.apply_effect(ui.ctx(), effect);
-            }
-            self.project_modal_window_input(ui, layout.window, &model.toolbar.window_controls);
-            return;
-        }
         if let Some(materials) = self.presentation.material_dialog_model() {
             self.draw_frozen_workbench(ui, &layout, &model);
             let result = self.material_modal(ui, materials);
@@ -457,7 +440,7 @@ impl Studio {
         let popup_was_open = eframe::egui::Popup::is_any_open(ui.ctx());
         let mut inputs = WorkbenchInputs::default();
         let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut inputs);
-        let has_other_tabs = model.editor.tabs.len() > 1;
+        let has_other_tabs = model.editor.tabs.len() > 1 || model.editor.plugin_board.is_some();
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
         // временный снимок отрисованного кадра уже освобождён.

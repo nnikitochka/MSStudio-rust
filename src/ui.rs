@@ -93,7 +93,7 @@ pub(crate) struct Studio {
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
     color_workbench_font: color_workbench::FontPreview,
-    plugin_board_view: plugin_board::View,
+    plugin_board_view: std::cell::RefCell<plugin_board::View>,
     completion: editor::completion::CompletionUi,
     file_drop_position: Option<eframe::egui::Pos2>,
     file_drops: file_drop::DropQueue,

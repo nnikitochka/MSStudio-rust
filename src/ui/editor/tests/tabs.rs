@@ -12,6 +12,7 @@ fn tab_divider_disappears_only_while_active_document_search_is_open() {
     let rect = Rect::from_min_size(pos2(0., 0.), vec2(680., 420.));
     let (_, document) = test_fixture::editor("first: needle\n", "first.yml", true);
     let mut model = EditorModel {
+        plugin_board: None,
         log: None,
         epoch: document.epoch,
         tabs: vec![],
@@ -120,6 +121,7 @@ fn tab_divider_follows_rendered_log_and_large_file_search() {
         seed_query: None,
     };
     let mut model = EditorModel {
+        plugin_board: None,
         log: Some(log),
         epoch: 1,
         tabs: vec![],

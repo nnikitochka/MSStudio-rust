@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::router::CARD_WIDTH;
 use super::{
     BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, LayoutEdge, LayoutError, MAX_COORDINATE,
-    MAX_EDGES, MAX_NODES, WorldPoint, WorldRect,
+    MAX_EDGES, MAX_NODES, MAX_ROUTE_POINTS, WorldPoint, WorldRect,
 };
 
 pub(super) fn check_input(node_count: usize, edges: &[LayoutEdge]) -> Result<(), LayoutError> {
@@ -65,7 +65,7 @@ pub(super) fn validate(board: &BoardLayout, node_count: usize, edges: &[LayoutEd
         if route.edge != index || !valid_ports(&route.points, source, target) {
             return false;
         }
-        let mut path = [None::<Segment>; 5];
+        let mut path = [None::<Segment>; MAX_ROUTE_POINTS - 1];
         for (i, pair) in route.points.windows(2).enumerate() {
             let from = pair[0];
             let to = pair[1];
@@ -148,7 +148,7 @@ fn valid_bounds(board: &BoardLayout) -> bool {
 }
 
 fn valid_ports(path: &[WorldPoint], source: WorldRect, target: WorldRect) -> bool {
-    if !matches!(path.len(), 4 | 6) {
+    if !(4..=MAX_ROUTE_POINTS).contains(&path.len()) || path.len() % 2 != 0 {
         return false;
     }
     let first = path[0];
