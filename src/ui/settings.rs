@@ -879,7 +879,7 @@ impl Studio {
                 if apply_clicked {
                     actions.push(SettingsAction::Apply);
                 }
-                geometry.handles(ui, id, handles, header, Some(divider));
+                let _ = geometry.handles(ui, id, handles, header, Some(divider));
             },
         );
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {

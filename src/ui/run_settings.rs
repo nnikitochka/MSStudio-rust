@@ -88,7 +88,7 @@ impl Studio {
                         .shrink2(vec2(16., 0.).min(layout.header.size() / 4.)),
                     Layout::left_to_right(Align::Center),
                 );
-                header::title_with_build(
+                let badge = header::title_with_build(
                     &mut header_ui,
                     t.text(Key::RunSettingsTitle),
                     model.name,
@@ -239,7 +239,18 @@ impl Studio {
                         draw_end(ui, primary, &mut actions);
                     });
                 }
-                geometry.handles(ui, id, outer, layout.header, None);
+                // Заголовок целиком владеет перетаскиванием, поэтому
+                // подсказка плашки привязана к этому же владельцу ввода.
+                if let (Some(badge), Some(grip)) =
+                    (badge, geometry.handles(ui, id, outer, layout.header, None))
+                    && grip.hovered()
+                    && ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|pointer| badge.contains(pointer))
+                {
+                    grip.on_hover_text_at_pointer(model.name);
+                }
             },
         );
         if !saving

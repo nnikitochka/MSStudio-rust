@@ -694,14 +694,22 @@ impl Geometry {
         })
     }
 
-    pub fn handles(&self, ui: &Ui, id: Id, outer: Rect, header: Rect, divider: Option<Rect>) {
+    pub fn handles(
+        &self,
+        ui: &Ui,
+        id: Id,
+        outer: Rect,
+        header: Rect,
+        divider: Option<Rect>,
+    ) -> Option<egui::Response> {
         if egui::Popup::is_any_open(ui.ctx()) {
-            return;
+            return None;
         }
         // Заголовок не отбирает захват у рамки и углов. Полоса разделителя
         // касается только тела диалога, а не заголовка или кнопок.
         let title = header.intersect(outer.shrink2(vec2(CORNER, EDGE)));
-        ui.interact(title, Gesture::Move.id(id), Sense::DRAG)
+        let grip = ui
+            .interact(title, Gesture::Move.id(id), Sense::DRAG)
             .on_hover_and_drag_cursor(CursorIcon::Move);
         if let (Some(divider), Some(sidebar)) = (divider, self.sidebar)
             && divider.is_positive()
@@ -714,6 +722,7 @@ impl Geometry {
             ui.interact(edge.hit(outer), edge.id(id), Sense::DRAG)
                 .on_hover_and_drag_cursor(edge.cursor());
         }
+        Some(grip)
     }
 }
 
@@ -1078,7 +1087,7 @@ mod tests {
                                         + geometry.sidebar.unwrap().gap,
                                 )
                                 .with_max_y(content.bottom() - 52.);
-                            geometry.handles(
+                            let _ = geometry.handles(
                                 ui,
                                 id,
                                 frame.outer_rect(content),
@@ -1218,7 +1227,13 @@ mod tests {
                                         + geometry.sidebar.unwrap().gap,
                                 )
                                 .with_max_y(rect.bottom() - 52.);
-                            geometry.handles(ui, id, frame.outer_rect(rect), header, Some(divider));
+                            let _ = geometry.handles(
+                                ui,
+                                id,
+                                frame.outer_rect(rect),
+                                header,
+                                Some(divider),
+                            );
                         });
                     result = Some((geometry.size, geometry.commit.is_some(), geometry.dragging));
                     if let Some(Commit::Window { size, position }) = geometry.commit {

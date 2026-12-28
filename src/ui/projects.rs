@@ -672,7 +672,7 @@ impl Studio {
                 if activated {
                     actions.push(ProjectAction::Close);
                 }
-                geometry.handles(ui, id, outer, layout.header, None);
+                let _ = geometry.handles(ui, id, outer, layout.header, None);
             },
         );
         let chrome_click = response.backdrop_response.clicked()

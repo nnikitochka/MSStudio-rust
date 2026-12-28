@@ -38,7 +38,12 @@ fn header_rects(row: Rect, title: f32, badge: f32, ellipsis: f32) -> (Rect, Rect
     (title_rect, badge_rect)
 }
 
-pub(super) fn title_with_build(ui: &mut Ui, title: &str, build: &str, palette: &Palette) {
+pub(super) fn title_with_build(
+    ui: &mut Ui,
+    title: &str,
+    build: &str,
+    palette: &Palette,
+) -> Option<Rect> {
     let visible_build = build.replace(['\r', '\n', '\t'], " ");
     let title_size = ui
         .painter()
@@ -79,8 +84,8 @@ pub(super) fn title_with_build(ui: &mut Ui, title: &str, build: &str, palette: &
     let _ = title_response;
 
     // Рамка, отступы, шрифт и цвет плашки такие же, как у времени в логах.
-    // Длинное имя обрезает нативный Label, а подсказка и доступный текст
-    // сохраняют исходное название, даже если на экране осталось «…».
+    // Возвращаем фактический прямоугольник плашки: подсказку показывает
+    // владелец захвата заголовка, доступное имя сохраняет исходное название.
     if badge_rect.width() > 2. * metrics::LOG_DURATION_PADDING {
         ui.painter().rect_stroke(
             badge_rect,
@@ -108,7 +113,7 @@ pub(super) fn title_with_build(ui: &mut Ui, title: &str, build: &str, palette: &
             .truncate(),
         );
         label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, build));
-        let badge_response = badge_response.union(label).on_hover_text(build);
+        let badge_response = badge_response.union(label);
         #[cfg(test)]
         crate::ui::test_support::ui_lab::observe::scroll_response(
             ui,
@@ -116,6 +121,9 @@ pub(super) fn title_with_build(ui: &mut Ui, title: &str, build: &str, palette: &
             &badge_response,
         );
         let _ = badge_response;
+        Some(badge_rect)
+    } else {
+        None
     }
 }
 
@@ -138,7 +146,7 @@ mod tests {
                 },
                 |ui| {
                     let available = ui.available_rect_before_wrap();
-                    title_with_build(ui, "Параметры запуска", &name, &ISLAND_DARK);
+                    let _ = title_with_build(ui, "Параметры запуска", &name, &ISLAND_DARK);
                     let next = ui.label("Дальше");
                     assert!(next.rect.top() > available.top());
                     assert!(

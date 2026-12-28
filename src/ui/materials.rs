@@ -107,7 +107,7 @@ impl Studio {
                     "materials.close",
                     &_button,
                 );
-                geometry.handles(ui, id, outer, layout.header, None);
+                let _ = geometry.handles(ui, id, outer, layout.header, None);
                 activated
             },
         );
