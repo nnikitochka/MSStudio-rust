@@ -78,3 +78,39 @@ impl StorageIo {
         Some((operation, outcome))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_worker_does_not_cancel_its_own_result() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut io = StorageIo {
+            job: Some(Job {
+                operation: 9,
+                cancel: Arc::clone(&cancel),
+                receiver,
+            }),
+        };
+        assert!(
+            sender
+                .send(StorageOutcome::Failed(CacheStorageError::Storage))
+                .is_ok()
+        );
+        assert!(matches!(
+            io.take_completed(),
+            Some((9, StorageOutcome::Failed(CacheStorageError::Storage)))
+        ));
+        assert!(!cancel.load(Ordering::Acquire));
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        io.job = Some(Job {
+            operation: 10,
+            cancel: Arc::clone(&cancel),
+            receiver,
+        });
+        drop(io);
+        assert!(cancel.load(Ordering::Acquire));
+    }
+}

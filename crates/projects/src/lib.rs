@@ -1,8 +1,8 @@
 pub mod launch;
 use msstudio_codecs::nbt;
 pub mod appearance;
-pub mod cache_storage;
 mod application_log;
+pub mod cache_storage;
 pub mod config_search;
 mod http_transport;
 pub mod image_preview;

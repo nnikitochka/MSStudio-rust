@@ -630,3 +630,151 @@ impl Presentation {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{localization::Localization, presentation::Action};
+    use msstudio_projects::cache_storage::CacheStorage;
+    use std::{fs, time::SystemTime};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> (Fixture, CacheStorage, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "msstudio-storage-model-{}-{}",
+            std::process::id(),
+            SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let data = root.join("data");
+        let prefs = root.join("prefs");
+        let cache = data.join("msstudio/projects/log-durations.json");
+        let session = prefs.join("msstudio/session.json");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        fs::write(&cache, b"derived fixture").unwrap();
+        fs::write(&session, b"keep user session").unwrap();
+        let storage = CacheStorage::new(data, Some(prefs), None);
+        (Fixture(root), storage, cache, session)
+    }
+
+    fn show(state: &mut Presentation) -> StorageRequest {
+        state.dispatch(Action::OpenSettings);
+        state.sync_storage_page();
+        assert!(state.take_storage_request().is_none());
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Storage));
+        state.sync_storage_page();
+        state.take_storage_request().unwrap()
+    }
+
+    #[test]
+    fn storage_only_scans_on_entry_and_rejects_late_closed_page_results() {
+        let (_area, storage, _, _) = fixture();
+        let mut state = Presentation::new(Localization::russian());
+        let old = show(&mut state);
+        assert!(matches!(old.work, StorageWork::Inspect));
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Appearance));
+        state.sync_storage_page();
+        assert!(old.cancel.load(Ordering::Acquire));
+        assert!(state.take_storage_request().is_none());
+        let fresh = storage.inspect(&AtomicBool::new(false)).unwrap();
+        state.complete_storage(old.operation, StorageOutcome::Inspected(Ok(fresh.clone())));
+        assert!(state.settings_model().unwrap().storage.rows.is_empty());
+        state.dispatch_settings(SettingsAction::Search("Хранилище".into()));
+        state.sync_storage_page();
+        let next = state.take_storage_request().unwrap();
+        assert_ne!(old.operation, next.operation);
+        state.complete_storage(next.operation, StorageOutcome::Inspected(Ok(fresh)));
+        assert_eq!(
+            state.settings_model().unwrap().storage.phase,
+            StoragePhase::Ready
+        );
+        assert!(state.take_storage_request().is_none());
+    }
+
+    #[test]
+    fn clear_requires_exact_confirmation_and_refuses_new_busy_owner() {
+        let (_area, storage, cache, session) = fixture();
+        let mut state = Presentation::new(Localization::russian());
+        let request = show(&mut state);
+        let inventory = storage.inspect(&request.cancel).unwrap();
+        state.complete_storage(request.operation, StorageOutcome::Inspected(Ok(inventory)));
+        let row = state
+            .settings_model()
+            .unwrap()
+            .storage
+            .rows
+            .iter()
+            .find(|row| row.cache == Some(CacheKind::LogDurations))
+            .unwrap()
+            .clone();
+        assert!(row.clearable);
+        assert_eq!(row.bytes, Some(15));
+        state.dispatch_settings(SettingsAction::StorageClear(CacheKind::LogDurations));
+        let settings = state.settings_model().unwrap();
+        let confirmed = settings.storage.confirmation.unwrap();
+        assert_eq!(confirmed.files, 1);
+        assert_eq!(confirmed.bytes, 15);
+        assert!(state.take_storage_request().is_none());
+        // Нажатие ОК/Отмена родителя не подтверждает и не закрывает дочернюю модаль.
+        assert!(matches!(
+            state.dispatch_settings(SettingsAction::Ok),
+            Effect::None
+        ));
+        assert!(
+            state
+                .settings_model()
+                .unwrap()
+                .storage
+                .confirmation
+                .is_some()
+        );
+        state.dispatch_settings(SettingsAction::StorageCancelClear);
+        assert!(cache.exists());
+        assert!(state.take_storage_request().is_none());
+        state.dispatch_settings(SettingsAction::StorageClear(CacheKind::LogDurations));
+        let mut busy = StorageKinds::default();
+        busy.insert(CacheKind::LogDurations);
+        state.set_storage_busy(busy);
+        state.dispatch_settings(SettingsAction::StorageConfirmClear);
+        assert!(state.take_storage_request().is_none());
+        assert!(cache.exists());
+        state.set_storage_busy(StorageKinds::default());
+        state.dispatch_settings(SettingsAction::StorageClear(CacheKind::LogDurations));
+        state.dispatch_settings(SettingsAction::StorageConfirmClear);
+        let clear = state.take_storage_request().unwrap();
+        assert!(state.storage_clearing(CacheKind::LogDurations));
+        assert!(!state.storage_clearing(CacheKind::MinecraftSounds));
+        let StorageWork::Clear(plan) = clear.work else {
+            panic!("expected confirmed clear")
+        };
+        let report = storage.clear(&plan, &clear.cancel);
+        assert!(report.complete());
+        assert!(
+            state
+                .complete_storage(clear.operation, StorageOutcome::Cleared(report))
+                .contains(CacheKind::LogDurations)
+        );
+        assert!(!cache.exists());
+        assert_eq!(fs::read(session).unwrap(), b"keep user session");
+        assert_eq!(
+            state
+                .settings_model()
+                .unwrap()
+                .storage
+                .result
+                .unwrap()
+                .removed_files,
+            1
+        );
+        assert!(matches!(
+            state.take_storage_request().unwrap().work,
+            StorageWork::Inspect
+        ));
+    }
+}
