@@ -13,6 +13,36 @@ fn checked(nodes: usize, edges: &[LayoutEdge]) -> BoardLayout {
 }
 
 #[test]
+fn aligned_cards_have_a_straight_direct_dependency() {
+    // Одинаковая высота двух карточек раньше создавала искусственную ступеньку
+    // между независимо выбранными портами на соседних сторонах.
+    let board = checked(2, &[edge(0, 1)]);
+    let route = &board.routes[0].points;
+    assert_eq!(route.len(), 2);
+    assert_eq!(route[0].x, board.cards[0].right());
+    assert_eq!(route[1].x, board.cards[1].x);
+    assert_eq!(route[0].y, route[1].y);
+    assert_eq!(crossing_count(&board), 0);
+}
+
+#[test]
+fn selected_six_node_chain_has_no_unnecessary_end_steps() {
+    // Обезличенный граф из двух коротких ветвей и общего узла.
+    let edges = [
+        edge(0, 2),
+        edge(0, 4),
+        edge(0, 5),
+        edge(2, 1),
+        edge(4, 3),
+        edge(5, 4),
+    ];
+    let board = checked(6, &edges);
+    assert_eq!(board.routes[1].points.len(), 2);
+    assert_eq!(board.routes[4].points.len(), 2);
+    assert_eq!(crossing_count(&board), 0);
+}
+
+#[test]
 fn chain_fans_and_distinct_components() {
     let edges = [edge(0, 1), edge(1, 2), edge(0, 3), edge(4, 5), edge(4, 6)];
     let board = checked(13, &edges);
@@ -32,7 +62,11 @@ fn strong_component_and_self_loop_have_one_card_each() {
     assert_eq!(board.cards[1].x, board.cards[2].x);
     assert!(board.cards[2].right() < board.cards[3].x);
     assert_eq!(board.routes[0].points.len(), 6);
-    assert_eq!(board.routes[3].points.len(), 4);
+    let adjacent = &board.routes[3].points;
+    assert_eq!(adjacent.len(), 2);
+    assert_eq!(adjacent[0].x, board.cards[2].right());
+    assert_eq!(adjacent[1].x, board.cards[3].x);
+    assert_eq!(adjacent[0].y, adjacent[1].y);
     assert_eq!(board.routes[4].points.len(), 6);
 }
 

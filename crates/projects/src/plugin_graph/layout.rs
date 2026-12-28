@@ -1,6 +1,7 @@
 //! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
 
 mod channels;
+mod direct;
 mod hub;
 mod layers;
 mod ordering;
@@ -131,15 +132,16 @@ fn build_layout(
     let mut component_sizes = Vec::with_capacity(topology.components.len());
     let mut budget = shortest::Budget::default();
     let mut hub_budget = hub::Budget::default();
+    let mut direct_budget = direct::Budget::default();
     for component in &topology.components {
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
         let size = router::place(component, topology, edges, &mut result);
-        component_sizes.push(if shorten {
+        let size = if shorten {
             let size = shortest::improve(component, &mut result, size, &mut budget, cancelled)?;
             let size = channels::tighten(component, &mut result, size);
-            hub::try_component(
+            let size = hub::try_component(
                 component,
                 topology,
                 edges,
@@ -147,10 +149,22 @@ fn build_layout(
                 size,
                 &mut hub_budget,
                 cancelled,
-            )?
+            )?;
+            // После окончательного размещения убираем лишние ступеньки, если
+            // общий прямой канал свободен и геометрия не становится хуже.
+            direct::straighten(
+                component,
+                &mut result,
+                edges,
+                size,
+                &mut direct_budget,
+                cancelled,
+            )?;
+            size
         } else {
             size
-        });
+        };
+        component_sizes.push(size);
     }
     pack(&topology.components, &component_sizes, &mut result);
     if cancelled() {
