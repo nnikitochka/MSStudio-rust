@@ -83,3 +83,28 @@ fn java_catalog_error_notifies_and_retries_without_download() {
         JavaRuntime::Path
     );
 }
+
+#[test]
+fn failed_jdk_catalog_does_not_block_independent_jre_request() {
+    let area = TestArea::new();
+    let (mut state, root) = setup(area.path());
+    let task = open(&mut state, root);
+    state.projects.run_settings.as_mut().unwrap().tab = RunSettingsTab::Java;
+    state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Open));
+    state.complete_project(ProjectCompletion::JavaCatalogLoaded {
+        task: task.clone(),
+        result: Err(JavaDownloadError::Dns),
+    });
+    let model = state.run_settings_model().unwrap().download.unwrap();
+    assert!(model.notice == Some(Key::JavaDownloadDns));
+    assert!(!model.catalog_ready);
+    assert!(!model.can_start);
+    assert!(matches!(
+        state.dispatch_run_settings(RunSettingsAction::Download(JavaDownloadAction::Kind(JavaKind::Jre))),
+        Effect::Project(ProjectOperation::LoadJavaCatalog { task: current, kind: JavaKind::Jre, force: false, .. }) if current == task
+    ));
+    assert_eq!(
+        state.run_settings_model().unwrap().draft.java,
+        JavaRuntime::Path
+    );
+}

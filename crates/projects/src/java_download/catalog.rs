@@ -555,8 +555,10 @@ pub(super) fn load(
         now: SystemTime::now(),
         cancel,
     };
-    // Создаём транспорт только по запросу; при свежем кэше нет HTTP/DNS.
-    let transfer = Transfer::new(cancel, CATALOG_TIME);
+    // Даже TLS/transport object не создаём, если все нужные снимки свежие.
+    // Для нескольких запросов JRE сохраняем один общий сетевой deadline.
+    let transport = std::cell::OnceCell::new();
+    let transfer = || transport.get_or_init(|| Transfer::new(cancel, CATALOG_TIME));
     let (packages, mut features, default_feature, default_package, recommended, freshness) =
         match kind {
             JavaKind::Jdk => {
@@ -565,7 +567,7 @@ pub(super) fn load(
                     FEED_LIMIT,
                     |bytes| parse_jdk_feed(bytes, platform),
                     |(packages, _)| packages.is_empty(),
-                    || transfer.metadata(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false),
+                    || transfer().metadata(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false),
                 )?;
                 let latest = packages
                     .iter()
@@ -608,7 +610,7 @@ pub(super) fn load(
                     INFO_LIMIT,
                     parse_jre_features,
                     |_| false,
-                    || transfer.metadata(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false),
+                    || transfer().metadata(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false),
                 )?;
                 let selected = feature
                     .filter(|version| releases.available_releases.contains(version))
@@ -629,7 +631,7 @@ pub(super) fn load(
                         FEED_LIMIT,
                         |bytes| parse_jre(bytes, version, platform),
                         Vec::is_empty,
-                        || transfer.metadata(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true),
+                        || transfer().metadata(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true),
                     )?
                 } else {
                     (Vec::new(), Freshness::Live)
