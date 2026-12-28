@@ -97,7 +97,8 @@ pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
     ResourceAction, ResourceCacheRequest, ResourceCatalogRequest, ResourceHandle,
     ResourcePlayRequest, ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest,
-    ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel, resource_error_key,
+    ResourceProgressModel, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
+    resource_error_key,
 };
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,

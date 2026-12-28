@@ -53,6 +53,7 @@ impl ResourcePreloadRequest {
 #[derive(Default)]
 pub(super) struct PreloadState {
     serial: u64,
+    operation: Option<u64>,
     request: Option<ResourcePreloadRequest>,
     cancel: Option<Arc<AtomicBool>>,
     model: Option<ResourcePreloadModel>,
@@ -67,11 +68,16 @@ impl PreloadState {
 
     pub(super) fn reset_scope(&mut self, available: bool) {
         self.cancel_work();
+        self.operation = None;
         self.model = available.then_some(ResourcePreloadModel {
             phase: ResourcePreloadPhase::Idle,
             progress: EMPTY_PROGRESS,
             error: None,
         });
+    }
+
+    pub(super) fn operation(&self) -> Option<u64> {
+        self.operation
     }
 
     pub(super) fn model(&self) -> Option<ResourcePreloadModel> {
@@ -128,6 +134,7 @@ impl PreloadState {
 
     pub(super) fn begin(&mut self, scope: &Scope, catalog: &SoundCatalog) {
         self.prepare();
+        self.operation = Some(self.serial);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
         self.request = Some(ResourcePreloadRequest {

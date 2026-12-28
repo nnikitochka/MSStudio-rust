@@ -50,6 +50,7 @@ pub struct ResourceHandle {
 pub enum ResourceAction {
     Tab(ResourceTab),
     Refresh,
+    CancelCatalogOperation(u64),
     Select(ResourceHandle),
     ToggleFavorite(ResourceHandle),
     CopyId(ResourceHandle),
@@ -58,7 +59,9 @@ pub enum ResourceAction {
     Volume(u8),
     StartPreload,
     CancelPreload,
+    CancelPreloadOperation(u64),
     ResumePreload,
+    ResumePreloadOperation(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +97,17 @@ pub struct ResourcesModel {
     pub notice: Option<Key>,
     pub preload: Option<ResourcePreloadModel>,
     pub cache_checking: bool,
+}
+
+/// Лёгкая проекция действующих операций для общей строки состояния IDE.
+/// Не зависит от видимости браузера, не копирует каталог и его строки.
+#[derive(Clone, Copy)]
+pub struct ResourceProgressModel<'a> {
+    pub version: &'a str,
+    pub catalog_operation: Option<u64>,
+    pub cache_checking: bool,
+    pub preload: Option<(u64, ResourcePreloadModel)>,
+    pub browser_visible: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -216,6 +230,15 @@ impl ResourcesState {
             cancel.store(true, Ordering::Release);
         }
         self.loading = false;
+    }
+
+    fn cancel_catalog_operation(&mut self, operation: u64) -> bool {
+        if !self.loading || self.catalog_serial != operation {
+            return false;
+        }
+        self.cancel_catalog();
+        self.notice = Some(Key::ResourcesCatalogCancelled);
+        true
     }
 
     fn current_catalog(&self) -> Option<&SoundCatalog> {
@@ -566,6 +589,19 @@ impl Presentation {
         }
     }
 
+    pub fn resource_progress_model(&self) -> Option<ResourceProgressModel<'_>> {
+        let state = &self.resources;
+        let version = state.catalog_version.as_deref()?;
+        let preload = state.preload.operation().zip(state.preload.model());
+        Some(ResourceProgressModel {
+            version,
+            catalog_operation: state.loading.then_some(state.catalog_serial),
+            cache_checking: state.cache_status.checking(),
+            preload,
+            browser_visible: state.browser_visible,
+        })
+    }
+
     pub fn resources_model(&self) -> Option<ResourcesModel> {
         if !self.panel_visible(PanelId::Resources) {
             return None;
@@ -624,10 +660,40 @@ impl Presentation {
 
     pub(super) fn dispatch_resource(&mut self, action: ResourceAction) -> Effect {
         self.sync_resources_scope();
+        // Каталог существует независимо от показанной панели; адресная
+        // отмена общей строки состояния не открывает браузер и не меняет фокус.
+        if let ResourceAction::CancelCatalogOperation(operation) = action {
+            return if self.resources.cancel_catalog_operation(operation) {
+                Effect::Changed
+            } else {
+                Effect::None
+            };
+        }
         if !self.panel_visible(PanelId::Resources) {
             return Effect::None;
         }
         let state = &mut self.resources;
+        // Команды общей строки состояния адресованы конкретной операции и
+        // не отбирают фокус редактора у пользователя.
+        match action {
+            ResourceAction::CancelPreloadOperation(operation)
+                if state.preload.operation() == Some(operation)
+                    && state.cancel_preload_by_user() =>
+            {
+                return Effect::Changed;
+            }
+            ResourceAction::ResumePreloadOperation(operation)
+                if state.preload.operation() == Some(operation)
+                    && state.resume_preload_by_user() =>
+            {
+                return Effect::Changed;
+            }
+            ResourceAction::CancelPreloadOperation(_)
+            | ResourceAction::ResumePreloadOperation(_) => {
+                return Effect::None;
+            }
+            _ => {}
+        }
         match action {
             ResourceAction::Tab(tab) => {
                 if state.tab != tab {
