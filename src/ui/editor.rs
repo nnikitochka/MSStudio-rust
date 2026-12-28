@@ -51,7 +51,6 @@ mod syntax;
 mod test_fixture;
 pub(super) mod typography;
 mod viewport;
-use viewport::{Viewport, VisualLine};
 
 pub(super) fn clear_font_layout(context: &eframe::egui::Context) {
     viewport::width::clear(context);
