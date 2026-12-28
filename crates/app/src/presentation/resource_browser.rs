@@ -30,6 +30,8 @@ pub fn resource_error_key(error: SoundError) -> Option<Key> {
         SoundError::VersionNotFound => Key::ResourcesErrorMissingVersion,
         SoundError::Unsupported => Key::ResourcesErrorUnsupported,
         SoundError::Network => Key::ResourcesErrorNetwork,
+        SoundError::Dns => Key::ResourcesErrorDns,
+        SoundError::Timeout => Key::ResourcesErrorTimeout,
         SoundError::Integrity => Key::ResourcesErrorIntegrity,
         SoundError::Format => Key::ResourcesErrorFormat,
         SoundError::Limit => Key::ResourcesErrorLimit,

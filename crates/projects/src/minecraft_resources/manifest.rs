@@ -6,14 +6,20 @@ use std::{
     fmt, io,
     io::{Read, Write},
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
+use crate::http_transport::{self, HttpFailure, SystemResolver};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
 use sha1::{Digest, Sha1};
+use ureq::{
+    http::{HeaderMap, Response},
+    unversioned::transport::{Connector, NativeTlsConnector, TcpConnector},
+};
 
 use super::{
     DownloadProgress, DownloadStage, ResourceError,
@@ -29,6 +35,87 @@ const INDEX_LIMIT: u64 = 3 * 1024 * 1024;
 pub(crate) const CLIENT_LIMIT: u64 = 96 * 1024 * 1024;
 const TOTAL_TIME: Duration = Duration::from_secs(90);
 const REQUEST_TIME: Duration = Duration::from_secs(55);
+const MAX_HEADER_ATTEMPTS: usize = 3;
+const CANCEL_INTERVAL: Duration = Duration::from_millis(50);
+
+impl From<HttpFailure> for ResourceError {
+    fn from(error: HttpFailure) -> Self {
+        match error {
+            HttpFailure::Dns => Self::Dns,
+            HttpFailure::Timeout => Self::Timeout,
+            HttpFailure::Limit => Self::Limit,
+            _ => Self::Network,
+        }
+    }
+}
+
+/// Повторять можно только временную ошибку до получения тела ответа.
+struct HeaderFailure {
+    error: ResourceError,
+    retryable: bool,
+    delay: Option<Duration>,
+}
+
+impl From<HttpFailure> for HeaderFailure {
+    fn from(error: HttpFailure) -> Self {
+        Self {
+            error: error.into(),
+            retryable: error.transient(),
+            delay: None,
+        }
+    }
+}
+
+impl HeaderFailure {
+    fn status(status: u16, headers: &HeaderMap) -> Self {
+        let mut failure = Self::from(http_transport::classify_http(status));
+        if failure.retryable {
+            match http_transport::retry_after(headers) {
+                Ok(delay) => failure.delay = delay,
+                Err(()) => failure.retryable = false,
+            }
+        }
+        failure
+    }
+}
+
+fn retry_headers<T>(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    mut request: impl FnMut() -> Result<T, HeaderFailure>,
+    mut wait: impl FnMut(Duration) -> Result<(), ResourceError>,
+) -> Result<T, ResourceError> {
+    for attempt in 0..MAX_HEADER_ATTEMPTS {
+        check_deadline(cancel, deadline)?;
+        match request() {
+            Ok(response) => {
+                check_deadline(cancel, deadline)?;
+                return Ok(response);
+            }
+            Err(failure) => {
+                check_cancel(cancel)?;
+                if !failure.retryable || attempt + 1 == MAX_HEADER_ATTEMPTS {
+                    return Err(failure.error);
+                }
+                let delay = Duration::from_millis(250 * (1 << attempt))
+                    .max(failure.delay.unwrap_or_default());
+                if deadline.saturating_duration_since(Instant::now()) <= delay {
+                    return Err(failure.error);
+                }
+                wait(delay)?;
+            }
+        }
+    }
+    unreachable!("bounded header attempts always return after the final result")
+}
+
+fn check_deadline(cancel: &AtomicBool, deadline: Instant) -> Result<(), ResourceError> {
+    check_cancel(cancel)?;
+    if Instant::now() >= deadline {
+        return Err(ResourceError::Timeout);
+    }
+    Ok(())
+}
 
 pub(crate) fn valid_version(id: &str) -> bool {
     id.len() <= 64
@@ -232,7 +319,7 @@ pub(crate) struct Transfer<'a> {
 impl<'a> Transfer<'a> {
     pub(crate) fn new(cancel: &'a AtomicBool, report: &'a dyn Fn(DownloadProgress)) -> Self {
         use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-        let agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::NativeTls)
@@ -242,11 +329,14 @@ impl<'a> Transfer<'a> {
             .https_only(true)
             .proxy(None)
             .max_redirects(0)
+            .http_status_as_error(false)
             .max_response_header_size(16 * 1024)
+            .timeout_resolve(Some(Duration::from_secs(15)))
             .timeout_connect(Some(Duration::from_secs(8)))
             .timeout_recv_response(Some(Duration::from_secs(12)))
-            .build()
-            .into();
+            .build();
+        let connector = TcpConnector::default().chain(NativeTlsConnector::default());
+        let agent = ureq::Agent::with_parts(config, connector, SystemResolver::default());
         Self {
             agent,
             deadline: Instant::now() + TOTAL_TIME,
@@ -256,11 +346,44 @@ impl<'a> Transfer<'a> {
     }
 
     pub(crate) fn check(&self) -> Result<(), ResourceError> {
-        check_cancel(self.cancel)?;
-        if Instant::now() >= self.deadline {
-            return Err(ResourceError::Network);
+        check_deadline(self.cancel, self.deadline)
+    }
+
+    fn wait_retry(&self, delay: Duration) -> Result<(), ResourceError> {
+        let wake = Instant::now() + delay;
+        loop {
+            self.check()?;
+            let remaining = wake.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remaining.min(CANCEL_INTERVAL));
         }
-        Ok(())
+    }
+
+    fn request_headers(&self, url: &str) -> Result<Response<ureq::Body>, ResourceError> {
+        retry_headers(
+            self.deadline,
+            self.cancel,
+            || {
+                let remaining = self.deadline.saturating_duration_since(Instant::now());
+                let reply = self
+                    .agent
+                    .get(url)
+                    .header("Accept-Encoding", "identity")
+                    .config()
+                    .timeout_global(Some(remaining.min(REQUEST_TIME)))
+                    .build()
+                    .call()
+                    .map_err(|error| HeaderFailure::from(http_transport::classify_ureq(&error)))?;
+                let status = reply.status().as_u16();
+                if status != 200 {
+                    return Err(HeaderFailure::status(status, reply.headers()));
+                }
+                Ok(reply)
+            },
+            |delay| self.wait_retry(delay),
+        )
     }
 
     fn fetch(
@@ -284,21 +407,11 @@ impl<'a> Transfer<'a> {
         if sha1.is_some_and(|hash| !valid_hash(hash)) {
             return Err(ResourceError::Integrity);
         }
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let reply = self
-            .agent
-            .get(url)
-            .header("Accept-Encoding", "identity")
-            .config()
-            .timeout_global(Some(remaining.min(REQUEST_TIME)))
-            .build()
-            .call()
-            .map_err(|_| self.check().err().unwrap_or(ResourceError::Network))?;
-        if reply.status().as_u16() != 200
-            || reply
-                .headers()
-                .get("content-encoding")
-                .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        let reply = self.request_headers(url)?;
+        if reply
+            .headers()
+            .get("content-encoding")
+            .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
             return Err(ResourceError::Network);
         }
@@ -566,9 +679,9 @@ fn copy_verified(
             Ok(0) => break,
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
+            Err(error) => {
                 check()?;
-                return Err(ResourceError::Network);
+                return Err(http_transport::classify_io(&error).into());
             }
         };
         read += count as u64;
@@ -605,6 +718,170 @@ fn copy_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_dns_recovers_before_body_with_bounded_delays() {
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let response = retry_headers(
+            deadline,
+            &cancel,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(http_transport::classify_ureq(&ureq::Error::HostNotFound).into()),
+                    2 => Err(http_transport::classify_ureq(&ureq::Error::Timeout(
+                        ureq::Timeout::Resolve,
+                    ))
+                    .into()),
+                    3 => Ok(b"original resource"),
+                    _ => panic!("too many attempts"),
+                }
+            },
+            |delay| {
+                delays.push(delay);
+                Ok(())
+            },
+        );
+        assert_eq!(response, Ok(b"original resource"));
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            delays,
+            [Duration::from_millis(250), Duration::from_millis(500)]
+        );
+    }
+
+    #[test]
+    fn permanent_dns_and_timeout_remain_distinct_after_three_attempts() {
+        let cancel = AtomicBool::new(false);
+        for (error, expected) in [
+            (HttpFailure::Dns, ResourceError::Dns),
+            (HttpFailure::Timeout, ResourceError::Timeout),
+        ] {
+            let mut attempts = 0;
+            let result: Result<(), _> = retry_headers(
+                Instant::now() + Duration::from_secs(10),
+                &cancel,
+                || {
+                    attempts += 1;
+                    Err(error.into())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(result, Err(expected));
+            assert_eq!(attempts, 3);
+        }
+    }
+
+    #[test]
+    fn retry_respects_server_wait_and_never_weakens_https_or_deadline() {
+        let cancel = AtomicBool::new(false);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "2".parse().unwrap());
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = retry_headers(
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(HeaderFailure::status(429, &headers))
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| {
+                delays.push(delay);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(delays, [Duration::from_secs(2)]);
+
+        for failure in [
+            HeaderFailure::status(404, &headers),
+            HttpFailure::Tls.into(),
+            HttpFailure::UnsafeResponse.into(),
+            HttpFailure::Limit.into(),
+        ] {
+            let mut failure = Some(failure);
+            let error = failure.as_ref().unwrap().error;
+            let result: Result<(), _> = retry_headers(
+                Instant::now() + Duration::from_secs(10),
+                &cancel,
+                || Err(failure.take().expect("only one attempt")),
+                |_| panic!("non-transient failure must not retry"),
+            );
+            assert_eq!(result, Err(error));
+        }
+        headers.insert("retry-after", "600".parse().unwrap());
+        let result: Result<(), _> = retry_headers(
+            Instant::now() + Duration::from_secs(60),
+            &cancel,
+            || Err(HeaderFailure::status(503, &headers)),
+            |_| panic!("must not retry before Retry-After"),
+        );
+        assert_eq!(result, Err(ResourceError::Network));
+        headers.insert("retry-after", "5".parse().unwrap());
+        let result: Result<(), _> = retry_headers(
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            || Err(HeaderFailure::status(503, &headers)),
+            |_| panic!("no delay fits the remaining deadline"),
+        );
+        assert_eq!(result, Err(ResourceError::Network));
+    }
+
+    #[test]
+    fn cancellation_after_temporary_failure_prevents_another_request() {
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result: Result<(), _> = retry_headers(
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+            || {
+                attempts += 1;
+                Err(HttpFailure::Dns.into())
+            },
+            |_| {
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(ResourceError::Cancelled));
+        assert_eq!(attempts, 1);
+        let result: Result<(), _> = retry_headers(
+            Instant::now(),
+            &cancel,
+            || panic!("cancelled"),
+            |_| panic!("cancelled"),
+        );
+        assert_eq!(result, Err(ResourceError::Cancelled));
+    }
+
+    #[test]
+    fn body_timeout_keeps_partial_data_unverified_and_does_not_restart_stream() {
+        struct BrokenBody(bool);
+        impl Read for BrokenBody {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                self.0 = true;
+                out[..2].copy_from_slice(b"ab");
+                Ok(2)
+            }
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_verified(BrokenBody(false), &mut out, 8, Some(3), None, || Ok(())),
+            Err(ResourceError::Timeout)
+        );
+        assert_eq!(out, b"ab");
+    }
+
     #[test]
     fn byte_progress_counts_written_data_and_throttles_events() {
         let mut out = Vec::new();

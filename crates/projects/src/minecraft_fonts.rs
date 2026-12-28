@@ -81,7 +81,7 @@ impl From<crate::minecraft_resources::ResourceError> for FontError {
             ResourceError::InvalidVersion => Self::InvalidVersion,
             ResourceError::VersionNotFound => Self::VersionNotFound,
             ResourceError::Unsupported => Self::Unsupported,
-            ResourceError::Network => Self::Network,
+            ResourceError::Network | ResourceError::Dns | ResourceError::Timeout => Self::Network,
             ResourceError::Integrity => Self::Integrity,
             ResourceError::Format => Self::Format,
             ResourceError::Limit => Self::Limit,

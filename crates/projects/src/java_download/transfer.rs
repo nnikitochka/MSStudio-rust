@@ -1,5 +1,6 @@
 //! HTTPS только к известным узлам официальных каталогов и дистрибутивов.
 use super::{JavaDownloadError as Error, JavaPackage, check_cancel};
+use crate::http_transport::{self, HttpFailure, SystemResolver};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
@@ -10,12 +11,9 @@ use std::{
 use ureq::{
     http::{HeaderMap, Uri},
     tls::{RootCerts, TlsConfig, TlsProvider},
-    unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
-        transport::{
-            self, Buffers, ConnectionDetails, Connector, NativeTlsConnector, NextTimeout,
-            TcpConnector, Transport,
-        },
+    unversioned::transport::{
+        self, Buffers, ConnectionDetails, Connector, NativeTlsConnector, NextTimeout, TcpConnector,
+        Transport,
     },
 };
 
@@ -43,7 +41,6 @@ pub(super) const CATALOG_TIME: Duration = Duration::from_secs(40);
 pub(super) const ARCHIVE_TIME: Duration = Duration::from_secs(20 * 60);
 const MAX_REDIRECTS: usize = 6;
 const MAX_ATTEMPTS: usize = 3;
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug)]
@@ -70,105 +67,39 @@ impl AttemptFailure {
     }
 }
 
-fn classify_http(status: u16) -> Error {
-    match status {
-        429 => Error::RateLimited,
-        500..=599 => Error::Server,
-        _ => Error::Http,
+impl From<HttpFailure> for Error {
+    fn from(error: HttpFailure) -> Self {
+        match error {
+            HttpFailure::Dns => Self::Dns,
+            HttpFailure::Timeout => Self::Timeout,
+            HttpFailure::Connection => Self::Connection,
+            HttpFailure::RateLimited => Self::RateLimited,
+            HttpFailure::Server => Self::Server,
+            HttpFailure::Http => Self::Http,
+            HttpFailure::Tls => Self::Tls,
+            HttpFailure::Limit => Self::Limit,
+            HttpFailure::UnsafeResponse => Self::UnsafeResponse,
+        }
     }
 }
 
 fn http_failure(status: u16, headers: &HeaderMap) -> AttemptFailure {
-    let mut failure = AttemptFailure::from(classify_http(status));
-    if failure.retry_allowed
-        && let Some(value) = headers.get("retry-after")
-    {
-        if headers.get_all("retry-after").iter().count() != 1 {
-            return failure.stop();
-        }
-        let delay = value
-            .to_str()
-            .ok()
-            .and_then(|value| {
-                let value = value.trim();
-                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
-                }
-                value.parse::<u64>().ok()
-            })
-            .map(Duration::from_secs);
-        // Не повторяем запрос раньше разрешённого сервером времени.
-        // Длинная пауза, HTTP-date и некорректный заголовок завершают
-        // текущее действие; не угадываем дату и не зацикливаем клиента.
-        if let Some(delay) = delay.filter(|delay| *delay <= MAX_RETRY_AFTER) {
-            failure.retry_after = Some(delay);
-        } else {
-            failure = failure.stop();
+    let mut failure = AttemptFailure::from(Error::from(http_transport::classify_http(status)));
+    if failure.retry_allowed {
+        match http_transport::retry_after(headers) {
+            Ok(delay) => failure.retry_after = delay,
+            Err(()) => failure = failure.stop(),
         }
     }
     failure
 }
 
 fn classify_io(error: &io::Error) -> Error {
-    if let Some(error) = error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<ureq::Error>())
-    {
-        return classify_ureq(error);
-    }
-    use io::ErrorKind::*;
-    match error.kind() {
-        TimedOut | WouldBlock => Error::Timeout,
-        ConnectionRefused | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
-        | UnexpectedEof | Interrupted | HostUnreachable | NetworkUnreachable | NetworkDown
-        | AddrNotAvailable => Error::Connection,
-        // Незнакомый сбой нельзя выдавать за временную сеть: это может
-        // быть отказ доступа или нарушение протокола.
-        _ => Error::UnsafeResponse,
-    }
+    http_transport::classify_io(error).into()
 }
 
 fn classify_ureq(error: &ureq::Error) -> Error {
-    use ureq::Error as Net;
-    match error {
-        Net::HostNotFound | Net::Timeout(ureq::Timeout::Resolve) => Error::Dns,
-        Net::Timeout(_) => Error::Timeout,
-        Net::ConnectionFailed => Error::Connection,
-        Net::StatusCode(status) => classify_http(*status),
-        Net::Io(error) => classify_io(error),
-        Net::Tls(_) | Net::NativeTls(_) | Net::TlsRequired | Net::Pem(_) | Net::Der(_) => {
-            Error::Tls
-        }
-        Net::LargeResponseHeader(..) | Net::BodyExceedsLimit(_) => Error::Limit,
-        // В том числе неверный URL, протокол или опасное перенаправление:
-        // повтор не должен ослаблять проверку.
-        _ => Error::UnsafeResponse,
-    }
-}
-
-// DefaultResolver отличает свой таймаут, но getaddrinfo может вернуть Io
-// произвольного platform-specific kind. Знаем, что отказ произошёл именно
-// при разрешении официального DNS-имени, не анализируем текст OS error.
-#[derive(Debug, Default)]
-struct CatalogResolver(DefaultResolver);
-// DefaultResolver владеет собственным ограниченным resolver timeout;
-// ОС может закончить getaddrinfo позже. Число попыток и общий срок
-// не увеличиваются до завершения системного resolver thread.
-
-impl Resolver for CatalogResolver {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &ureq::config::Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        self.0
-            .resolve(uri, config, timeout)
-            .map_err(|error| match error {
-                ureq::Error::Io(_) => ureq::Error::HostNotFound,
-                other => other,
-            })
-    }
+    http_transport::classify_ureq(error).into()
 }
 
 struct RetryBudget<'a> {
@@ -409,7 +340,7 @@ impl<'a> Transfer<'a> {
         let connector = TcpConnector::default()
             .chain(GuardConnector(Arc::clone(cancel)))
             .chain(NativeTlsConnector::default());
-        let agent = ureq::Agent::with_parts(config, connector, CatalogResolver::default());
+        let agent = ureq::Agent::with_parts(config, connector, SystemResolver::default());
         Self {
             agent,
             budget: RetryBudget {

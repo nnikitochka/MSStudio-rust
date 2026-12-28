@@ -3,6 +3,7 @@ use msstudio_codecs::nbt;
 pub mod appearance;
 mod application_log;
 pub mod config_search;
+mod http_transport;
 pub mod image_preview;
 pub mod java_download;
 pub mod keymap;

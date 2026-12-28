@@ -641,6 +641,8 @@ keys! {
     ResourcesErrorMissingVersion => "resources.error.missing_version",
     ResourcesErrorUnsupported => "resources.error.unsupported",
     ResourcesErrorNetwork => "resources.error.network",
+    ResourcesErrorDns => "resources.error.dns",
+    ResourcesErrorTimeout => "resources.error.timeout",
     ResourcesErrorIntegrity => "resources.error.integrity",
     ResourcesErrorFormat => "resources.error.format",
     ResourcesErrorLimit => "resources.error.limit",
