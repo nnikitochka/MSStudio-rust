@@ -38,7 +38,7 @@ pub(in crate::ui) struct LabelStrip<'a> {
 impl LabelStrip<'_> {
     /// Выбор и фокус передаются вызывающему слою как типизированный ключ.
     /// Геометрия, цвета, прокрутка и клавиатурный фокус общие для всех групп.
-    pub(in crate::ui) fn show<T: Copy + Hash>(
+    pub(in crate::ui) fn show<T: Copy + Hash + Debug>(
         self,
         pane: &mut Ui,
         owner: impl Hash + Debug + Copy,

@@ -454,19 +454,22 @@ impl Presentation {
         }
         let state = &mut self.resources;
         match action {
-            ResourceAction::Tab(tab) if state.tab != tab => {
-                state.tab = tab;
-                state.reproject();
-                self.session_changed();
+            ResourceAction::Tab(tab) => {
+                if state.tab != tab {
+                    state.tab = tab;
+                    state.reproject();
+                    self.session_changed();
+                }
             }
             ResourceAction::Refresh if !state.loading && state.scope.is_some() => {
                 state.stop();
                 state.request_catalog(true);
             }
             ResourceAction::Select(handle) => {
-                if !state.select(handle) {
+                if state.row(handle).is_none() {
                     return Effect::None;
                 }
+                state.select(handle);
             }
             ResourceAction::ToggleFavorite(handle) => {
                 let Some(row) = state.row(handle) else {
@@ -486,9 +489,14 @@ impl Presentation {
                 self.session_changed();
             }
             ResourceAction::CopyId(handle) => {
-                return state
-                    .row(handle)
-                    .map_or(Effect::None, |row| Effect::Clipboard(row.id.to_string()));
+                let Some(row) = state.row(handle) else {
+                    return Effect::None;
+                };
+                let id = row.id.to_string();
+                if self.focus_panel(PanelId::Resources) {
+                    self.session_changed();
+                }
+                return Effect::Clipboard(id);
             }
             ResourceAction::Play(handle, variant) => {
                 if !state.play(handle, variant) {
@@ -500,6 +508,9 @@ impl Presentation {
                 state.volume = value
             }
             _ => return Effect::None,
+        }
+        if self.focus_panel(PanelId::Resources) {
+            self.session_changed();
         }
         Effect::Changed
     }
@@ -667,6 +678,22 @@ mod tests {
         assert!(current.cancel.load(Ordering::Acquire));
         assert!(!presentation.resource_play_current(&current));
         assert!(presentation.resources.catalog.is_none());
+    }
+
+    #[test]
+    fn copy_event_from_favorites_transfers_input_owner_and_preserves_exact_id() {
+        use super::super::Action;
+        let mut state = Presentation::new(crate::localization::Localization::russian());
+        state.dispatch(Action::ActivatePanel(PanelId::Resources));
+        state.restore_resource_favorites(vec!["minecraft:entity.generic.eat".into()]);
+        state.dispatch_resource(ResourceAction::Tab(ResourceTab::Favorites));
+        state.dispatch(Action::FocusEditor);
+        assert_eq!(state.focus, FocusTarget::Editor);
+        let handle = state.resources_model().unwrap().rows[0].handle;
+        assert!(
+            matches!(state.dispatch_resource(ResourceAction::CopyId(handle)), Effect::Clipboard(id) if id == "minecraft:entity.generic.eat")
+        );
+        assert_eq!(state.focus, FocusTarget::Panel(PanelId::Resources));
     }
 
     #[test]

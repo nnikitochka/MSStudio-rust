@@ -71,6 +71,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ResolveLargeFile(..)
         | Action::OpenEconomicFile(_)
         | Action::SelectConfigurationGroup(_)
+        | Action::Resource(_)
         | Action::SetConfiguration(_)
         | Action::ToggleConfigurationSecret(..)
         | Action::BeginConfigurationSecretEdit(..)
