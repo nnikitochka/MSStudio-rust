@@ -47,7 +47,6 @@ pub(crate) struct Palette {
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
-    #[cfg(test)]
     pub success: u32,
     pub dialog_primary: u32,
     pub warning: u32,
@@ -213,7 +212,6 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     accent: 0x3871e1,
     on_accent: 0xffffff,
     danger: 0xa63640,
-    #[cfg(test)]
     success: 0x73bd79,
     // Явное решение владельца: положительное действие модального окна.
     // Белый текст на тёмно-зелёной заливке, не цвет статуса.
