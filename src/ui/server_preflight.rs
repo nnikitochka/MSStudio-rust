@@ -453,6 +453,24 @@ fn plugin_warning(
     let page = page.min(pages - 1);
     let start = page * PLUGIN_ISSUES_PER_PAGE;
     let end = (start + PLUGIN_ISSUES_PER_PAGE).min(count);
+    // Даже у патологической сборки число рисуемых строк ограничено.
+    // Кнопки повторной проверки и запуска остаются закреплены за пределами списка.
+    let mut choice = None;
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{}–{} / {count}", start + 1, end));
+            if primary.secondary_button(ui, l.text(Key::ServerPreflightPluginPrevious), page > 0) {
+                choice = Some(Choice::PluginPage(page.saturating_sub(1)));
+            }
+            if primary.secondary_button(
+                ui,
+                l.text(Key::ServerPreflightPluginNext),
+                page + 1 < pages,
+            ) {
+                choice = Some(Choice::PluginPage(page + 1));
+            }
+        });
+    }
     for issue in &report.issues[start..end] {
         let description = l.text(match issue.kind {
             GraphIssueKind::MissingRequired => Key::ServerPreflightPluginMissing,
@@ -481,21 +499,6 @@ fn plugin_warning(
         };
         ui.label(line);
     }
-    if pages < 2 {
-        return None;
-    }
-    // Даже у патологической сборки число рисуемых строк ограничено.
-    // Кнопки повторной проверки и запуска остаются закреплены за пределами списка.
-    let mut choice = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{}–{} / {count}", start + 1, end));
-        if primary.secondary_button(ui, l.text(Key::ServerPreflightPluginPrevious), page > 0) {
-            choice = Some(Choice::PluginPage(page.saturating_sub(1)));
-        }
-        if primary.secondary_button(ui, l.text(Key::ServerPreflightPluginNext), page + 1 < pages) {
-            choice = Some(Choice::PluginPage(page + 1));
-        }
-    });
     choice
 }
 
