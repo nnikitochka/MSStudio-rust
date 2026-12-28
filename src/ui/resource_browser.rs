@@ -154,7 +154,11 @@ impl Studio {
                         } else {
                             Key::ResourcesRefresh
                         });
-                        if ui.add_enabled(!model.loading, Button::new(label)).clicked() {
+                        if ui
+                            .add_enabled(!model.loading, Button::new(label).wrap())
+                            .on_hover_text(label)
+                            .clicked()
+                        {
                             actions.push(Action::Resource(ResourceAction::Refresh));
                         }
                     } else {
@@ -187,27 +191,50 @@ impl Studio {
                         ui.label(t.text(Key::ResourcesLoading));
                     });
                 } else if let Some(notice) = model.notice {
-                    controls.label(t.text(notice));
+                    controls.colored_label(
+                        color(
+                            if matches!(
+                                notice,
+                                Key::ResourcesLoadFailed | Key::ResourcesPlaybackFailed
+                            ) {
+                                self.palette.danger
+                            } else {
+                                self.palette.muted
+                            },
+                        ),
+                        t.text(notice),
+                    );
                 }
                 controls.horizontal_wrapped(|ui| {
                     let enabled = model.playing.is_some();
+                    let (hit, _) = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover());
+                    actions.extend(control_action(
+                        ui,
+                        "resource-stop",
+                        hit,
+                        control(
+                            Key::ResourcesStop,
+                            Icon::Stop,
+                            ResourceAction::Stop,
+                            false,
+                            enabled,
+                        ),
+                        t,
+                        self.palette,
+                        15.,
+                    ));
+                    ui.label(t.text(Key::ResourcesVolume));
                     let mut volume = model.volume;
+                    // У узкой панели регулятор переносится целиком на свою
+                    // строку, а не выходит за clip рядом с подписью.
+                    let width = (ui.available_width() - 42.).clamp(24., 110.);
+                    ui.spacing_mut().slider_width = width;
                     if ui
-                        .add(
-                            Slider::new(&mut volume, 0..=100)
-                                .text(t.text(Key::ResourcesVolume))
-                                .suffix("%")
-                                .show_value(true),
-                        )
+                        .add(Slider::new(&mut volume, 0..=100).suffix("%"))
+                        .on_hover_text(t.text(Key::ResourcesVolume))
                         .changed()
                     {
                         actions.push(Action::Resource(ResourceAction::Volume(volume)));
-                    }
-                    if ui
-                        .add_enabled(enabled, Button::new(t.text(Key::ResourcesStop)))
-                        .clicked()
-                    {
-                        actions.push(Action::Resource(ResourceAction::Stop));
                     }
                 });
                 if model.play_loading || model.playing.is_some() {
