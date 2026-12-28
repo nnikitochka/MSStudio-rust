@@ -78,8 +78,17 @@ fn resource_volume_control(
     let value_width = (value_text.size().x + 2. * ui.spacing().button_padding.x)
         .max(ui.spacing().interact_size.x)
         + ui.spacing().item_spacing.x;
+    // В horizontal_wrapped available_width() означает ширину с учётом
+    // следующей строки. Для составного регулятора нужна оставшаяся
+    // область именно текущей строки, ограниченная фактическим clip.
+    let current_row_width = |ui: &Ui| {
+        ui.available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .width()
+            .max(0.)
+    };
     let mut draw_slider = |ui: &mut Ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - value_width).clamp(1., MAX_RAIL);
+        ui.spacing_mut().slider_width = (current_row_width(ui) - value_width).clamp(1., MAX_RAIL);
         ui.add(Slider::new(volume, 0..=100).suffix("%"))
             .on_hover_text(label)
     };
@@ -87,7 +96,7 @@ fn resource_volume_control(
     ui.horizontal_wrapped(|ui| {
         stop(ui);
         ui.label(label);
-        if ui.available_width() >= MIN_RAIL + value_width {
+        if current_row_width(ui) >= MIN_RAIL + value_width {
             inline = Some(draw_slider(ui));
         }
     });
@@ -570,7 +579,7 @@ mod tests {
     #[test]
     fn resource_volume_keeps_rail_and_numeric_field_inside_narrow_and_wide_panel() {
         let ctx = Context::default();
-        for (width, compact) in [(114., true), (260., false)] {
+        for (width, compact) in [(114., Some(true)), (198., None), (260., Some(false))] {
             let _output = ctx.run_headless_ui(RawInput::default(), |root| {
                 let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, 120.));
                 let mut panel = section(
@@ -592,9 +601,9 @@ mod tests {
                     bounds
                 );
                 assert!(slider.rect.width() > 40.);
-                if compact {
+                if compact == Some(true) {
                     assert!(slider.rect.top() >= stop_rect.bottom() - 0.1);
-                } else {
+                } else if compact == Some(false) {
                     assert!(slider.rect.left() >= stop_rect.right());
                     assert!(slider.rect.top() < stop_rect.bottom());
                 }
