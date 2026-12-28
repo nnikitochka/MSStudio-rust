@@ -718,6 +718,10 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
+        self.plugin_board_open() || self.project_has_blocking_modal()
+    }
+
+    pub(super) fn project_has_blocking_modal(&self) -> bool {
         self.settings_open()
             || self.projects.visible
             || self.pending_import.is_some()

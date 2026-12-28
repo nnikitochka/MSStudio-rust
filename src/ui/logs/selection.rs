@@ -642,6 +642,7 @@ fn queued_owner_loss(actions: &[Action]) -> bool {
                 | Action::OpenSettings
                 | Action::OpenRunSettings(_)
                 | Action::OpenMaterials(_)
+                | Action::OpenPluginDependencies(_)
                 | Action::RunServer(_)
                 | Action::RerunServer(..)
                 | Action::ShowServerConsole(_)

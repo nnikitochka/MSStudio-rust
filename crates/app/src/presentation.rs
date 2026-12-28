@@ -28,6 +28,7 @@ mod folding_tests;
 mod logs;
 mod notifications;
 mod panels;
+pub(crate) mod plugin_board;
 mod plugins;
 mod problems;
 mod projects;
@@ -59,6 +60,10 @@ pub use notifications::{
     Notification, NotificationAction, NotificationSeverity, NotificationSource, NotificationsModel,
 };
 pub use panels::*;
+pub use plugin_board::{
+    PluginBoardAction, PluginBoardCompleted, PluginBoardIssues, PluginBoardModel,
+    PluginBoardRequest,
+};
 pub use plugins::{PluginRow, PluginsModel};
 #[cfg(any(test, feature = "test-support"))]
 pub use problems::fixture_with_problem;
@@ -305,6 +310,7 @@ pub enum Action {
     RemoveServerRoot(ServerRootId),
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
+    OpenPluginDependencies(ServerRootId),
     OpenRunSettings(ServerRootId),
     OpenSettings,
     SearchLogs,
@@ -431,6 +437,7 @@ pub struct Presentation {
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     build_live: build_live::BuildLive,
+    plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
     server_console_ratio: crate::domain::session::ServerConsoleRatio,
     maximized_panel: Option<PanelId>,
@@ -539,6 +546,7 @@ impl Presentation {
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             build_live: build_live::BuildLive::default(),
+            plugin_board: Default::default(),
             sizes: PanelSizes::default(),
             server_console_ratio: crate::domain::session::ServerConsoleRatio::default(),
             maximized_panel: None,
@@ -1062,6 +1070,7 @@ third: value
     pub fn dispatch(&mut self, action: Action) -> Effect {
         if (self.projects.run_settings.is_some()
             || self.settings_open()
+            || self.plugin_board_open()
             || self.projects.large_confirmation.is_some())
             && !matches!(action, Action::Window(_))
         {
@@ -1119,6 +1128,13 @@ third: value
         if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
                 self.dispatch_run_settings(RunSettingsAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
+        if self.plugin_board_open() && !matches!(action, Action::Window(_)) {
+            return if action == Action::Escape {
+                self.dispatch_plugin_board(PluginBoardAction::Close)
             } else {
                 Effect::None
             };
@@ -1357,6 +1373,7 @@ third: value
             Action::RemoveServerRoot(root) => return self.open_root_dialog(root, true),
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
+            Action::OpenPluginDependencies(root) => return self.open_plugin_board(root),
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::OpenSettings => return self.open_settings(),
             Action::SearchLogs => return self.refresh_logs_search(),

@@ -157,26 +157,34 @@ impl Studio {
         crate::ui::test_support::ui_lab::observe::region(ui, "workbench.plugins", rect);
         let header = rect.with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT);
         let title = self.localization.text(Key::PluginsTitle);
-        text(
-            &ui.painter().with_clip_rect(header),
-            header.left_center() + vec2(metrics::PROJECT_HEADER_LABEL_INSET, 0.),
-            Align2::LEFT_CENTER,
-            title,
-            metrics::BODY_SIZE,
-            self.palette.primary,
-        );
         let size = metrics::PROJECT_HEADER_BUTTON_SIZE;
         let hide = Rect::from_center_size(
             header.right_center() - vec2(metrics::PROJECT_HEADER_TOOLBAR_INSET + size / 2., 0.),
             vec2(size, size),
         );
         let status = super::header_notice(ui, header, hide, panel.notice, self);
-        let heading = interactive(
-            ui,
-            "plugins-header",
-            header.with_max_x(status.left()),
+        let dependencies = status.translate(vec2(-size, 0.));
+        let title_rect = header.with_max_x(dependencies.left().max(header.left()));
+        text(
+            &ui.painter().with_clip_rect(title_rect),
+            header.left_center() + vec2(metrics::PROJECT_HEADER_LABEL_INSET, 0.),
+            Align2::LEFT_CENTER,
             title,
+            metrics::BODY_SIZE,
+            self.palette.primary,
         );
+        if header.contains_rect(dependencies) {
+            actions.extend(control_action(
+                ui,
+                "plugin-dependencies",
+                dependencies,
+                panel.dependencies,
+                self.localization,
+                self.palette,
+                metrics::TREE_ICON_SIZE,
+            ));
+        }
+        let heading = interactive(ui, "plugins-header", title_rect, title);
         if heading.double_clicked() {
             actions.push(Action::TogglePanelMaximized(PanelId::Plugins));
         } else if heading.clicked() {

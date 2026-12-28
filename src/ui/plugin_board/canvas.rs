@@ -1,0 +1,560 @@
+//! Камера и отрисовка уже проложенных маршрутов; никакой геометрии графа в кадре.
+
+use super::super::widgets::color;
+use super::details;
+use crate::{
+    localization::{Key, Localization},
+    theme::Palette,
+};
+use eframe::egui::{
+    Color32, CursorIcon, FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
+};
+use msstudio_projects::plugin_graph::{
+    DependencyGraph, GraphRelation, NodeStatus, Strength,
+    layout::{BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, WorldPoint, WorldRect},
+};
+
+const MIN_ZOOM: f32 = 0.0001;
+const MAX_ZOOM: f32 = 3.;
+const WORLD_INSET: f32 = 18.;
+const STROKE: f32 = 1.65;
+const TIP_LENGTH: f32 = 7.;
+const TIP_HALF: f32 = 2.8;
+
+#[derive(Clone, Copy)]
+pub(super) struct Scene<'a> {
+    pub graph: &'a DependencyGraph,
+    pub layout: &'a BoardLayout,
+    pub nodes: Option<&'a [usize]>,
+    pub relations: &'a [usize],
+}
+
+impl<'a> Scene<'a> {
+    fn node(self, card: usize) -> usize {
+        self.nodes.map_or(card, |indices| indices[card])
+    }
+    fn relation(self, edge: usize) -> (usize, &'a GraphRelation) {
+        let index = self.relations[edge];
+        (index, &self.graph.relations[index])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Camera {
+    center: Pos2,
+    pub zoom: f32,
+    fit: bool,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            center: Pos2::ZERO,
+            zoom: 1.,
+            fit: true,
+        }
+    }
+}
+
+impl Camera {
+    pub fn fit(&mut self) {
+        self.fit = true;
+    }
+
+    pub fn prepare(&mut self, view: Rect, bounds: WorldRect) {
+        if self.fit {
+            self.center = pos2(
+                bounds.x as f32 + 0.5 * bounds.width as f32,
+                bounds.y as f32 + 0.5 * bounds.height as f32,
+            );
+            let available = (view.size() - Vec2::splat(2. * WORLD_INSET)).max(Vec2::splat(1.));
+            self.zoom = (available.x / (bounds.width.max(1) as f32))
+                .min(available.y / (bounds.height.max(1) as f32))
+                .clamp(MIN_ZOOM, 1.);
+        }
+    }
+
+    pub fn center_card(&mut self, card: WorldRect) {
+        self.zoom = self.zoom.max(0.85);
+        let header_center = (card.height as f32 / 2.).min(30.);
+        self.center = pos2(
+            card.x as f32 + card.width as f32 / 2.,
+            card.y as f32 + header_center,
+        );
+        self.fit = false;
+    }
+
+    pub fn screen(&self, view: Rect, x: f32, y: f32) -> Pos2 {
+        view.center() + (pos2(x, y) - self.center) * self.zoom
+    }
+
+    fn world(&self, view: Rect, point: Pos2) -> Pos2 {
+        self.center + (point - view.center()) / self.zoom
+    }
+
+    fn point(&self, view: Rect, p: WorldPoint) -> Pos2 {
+        self.screen(view, p.x as f32, p.y as f32)
+    }
+
+    fn rect(&self, view: Rect, rect: WorldRect) -> Rect {
+        Rect::from_min_size(
+            self.screen(view, rect.x as f32, rect.y as f32),
+            vec2(rect.width as f32, rect.height as f32) * self.zoom,
+        )
+    }
+
+    pub fn zoom_at(&mut self, view: Rect, point: Pos2, factor: f32) {
+        let anchor = self.world(view, point);
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = anchor - (point - view.center()) / self.zoom;
+        self.fit = false;
+    }
+
+    pub fn original(&mut self) {
+        self.zoom = 1.;
+        self.fit = false;
+    }
+
+    fn pan(&mut self, delta: Vec2) {
+        self.center -= delta / self.zoom;
+        self.fit = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Hover {
+    Node(usize),
+    Edge(usize),
+}
+
+fn clip_line(a: Pos2, b: Pos2, view: Rect) -> Option<(Pos2, Pos2)> {
+    let line = Rect::from_two_pos(a, b);
+    if !line.intersects(view) {
+        return None;
+    }
+    // Маршруты ортогональные. Отсекаем невидимую часть ДО рисования
+    // пунктира, чтобы масштаб длинной цепочки не создавал тысячи штрихов.
+    if a.y == b.y {
+        Some((
+            pos2(a.x.clamp(view.left(), view.right()), a.y),
+            pos2(b.x.clamp(view.left(), view.right()), b.y),
+        ))
+    } else {
+        Some((
+            pos2(a.x, a.y.clamp(view.top(), view.bottom())),
+            pos2(b.x, b.y.clamp(view.top(), view.bottom())),
+        ))
+    }
+}
+
+fn draw_line(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    view: Rect,
+    stroke: Stroke,
+    soft: bool,
+    zoom: f32,
+) {
+    let Some((c, d)) = clip_line(a, b, view) else {
+        return;
+    };
+    if !soft {
+        painter.line_segment([c, d], stroke);
+        return;
+    }
+    let direction = (b - a).normalized();
+    let visible_start = (c - a).dot(direction);
+    let visible_end = (d - a).dot(direction);
+    let pitch = if zoom >= 0.4 {
+        (7. * zoom).max(3.)
+    } else {
+        (7. * zoom).max(view.size().max_elem() / 64.).max(3.)
+    };
+    let dash = pitch * 0.40;
+    let mut at = (visible_start / pitch).floor() * pitch;
+    while at < visible_end {
+        let start = at.max(visible_start);
+        let end = (at + dash).min(visible_end);
+        if end > start {
+            painter.line_segment([a + direction * start, a + direction * end], stroke);
+        }
+        let next = at + pitch;
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+}
+
+fn arrow(painter: &Painter, tip: Pos2, previous: Pos2, ink: Color32, zoom: f32, view: Rect) {
+    if !view.expand(TIP_LENGTH * zoom).contains(tip) {
+        return;
+    }
+    let unit = (tip - previous).normalized();
+    if unit == Vec2::ZERO {
+        return;
+    }
+    let base = tip - unit * TIP_LENGTH * zoom;
+    let normal = vec2(-unit.y, unit.x) * TIP_HALF * zoom;
+    painter.add(Shape::convex_polygon(
+        vec![tip, base + normal, base - normal],
+        ink,
+        Stroke::NONE,
+    ));
+}
+
+fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<Hover> {
+    if !view.contains(pointer) {
+        return None;
+    }
+    for (index, card) in scene.layout.cards.iter().enumerate() {
+        if camera.rect(view, *card).contains(pointer) {
+            return Some(Hover::Node(scene.node(index)));
+        }
+    }
+    let mut best: Option<(f32, bool, usize)> = None;
+    let limit = (camera.zoom * 3.).clamp(2., 6.);
+    for route in &scene.layout.routes {
+        for pair in route.points.windows(2) {
+            let a = camera.point(view, pair[0]);
+            let b = camera.point(view, pair[1]);
+            if !Rect::from_two_pos(a, b).expand(limit).contains(pointer) {
+                continue;
+            }
+            let delta = b - a;
+            let within =
+                ((pointer - a).dot(delta) / delta.length_sq().max(f32::EPSILON)).clamp(0., 1.);
+            let distance = pointer.distance(a + delta * within);
+            let horizontal = a.y == b.y;
+            // При пересечении верхняя горизонталь получает приоритет:
+            // вертикальная линия в этом месте визуально прервана.
+            if distance <= limit
+                && best
+                    .is_none_or(|(old, h, _)| distance < old || distance == old && horizontal && !h)
+            {
+                best = Some((distance, horizontal, scene.relation(route.edge).0));
+            }
+        }
+    }
+    best.map(|(_, _, index)| Hover::Edge(index))
+}
+
+fn edge_ink(
+    palette: &Palette,
+    marks: &details::Marks,
+    index: usize,
+    relation: &GraphRelation,
+    selected: Option<usize>,
+    hovered: bool,
+) -> Color32 {
+    if marks.red(index) {
+        color(palette.danger)
+    } else if marks.problem(index).is_some() {
+        color(palette.warning)
+    } else if hovered || selected.is_some_and(|id| id == relation.source || id == relation.target) {
+        color(palette.accent)
+    } else {
+        color(if relation.strength == Strength::Soft {
+            palette.secondary
+        } else {
+            palette.muted
+        })
+    }
+}
+
+fn draw_routes(
+    painter: &Painter,
+    scene: Scene<'_>,
+    camera: &Camera,
+    view: Rect,
+    palette: &Palette,
+    selected: Option<usize>,
+    hover: Option<Hover>,
+    marks: &details::Marks,
+) {
+    // Вертикали → фоновые просветы → горизонтали → наконечники.
+    // Детерминированные отдельные дорожки не совпадают коллинеарно;
+    // даже непланарный граф не выглядит как соединение посторонних дуг.
+    for horizontal in [false, true] {
+        if horizontal {
+            for route in &scene.layout.routes {
+                for pair in route.points.windows(2) {
+                    if pair[0].y != pair[1].y {
+                        continue;
+                    }
+                    let a = camera.point(view, pair[0]);
+                    let b = camera.point(view, pair[1]);
+                    let trim = BRIDGE_TRIM as f32 * camera.zoom;
+                    let half = BRIDGE_HALF_HEIGHT as f32 * camera.zoom;
+                    let left = a.x.min(b.x) + trim;
+                    let right = a.x.max(b.x) - trim;
+                    if left >= right {
+                        continue;
+                    }
+                    let mask = Rect::from_min_max(pos2(left, a.y - half), pos2(right, a.y + half))
+                        .intersect(view);
+                    if mask.is_positive() {
+                        painter.rect_filled(mask, 0., color(palette.island));
+                    }
+                }
+            }
+        }
+        for route in &scene.layout.routes {
+            let (index, relation) = scene.relation(route.edge);
+            let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
+            let stroke = Stroke::new(
+                STROKE * camera.zoom,
+                edge_ink(palette, marks, index, relation, selected, hovered),
+            );
+            for pair in route.points.windows(2) {
+                if (pair[0].y == pair[1].y) != horizontal {
+                    continue;
+                }
+                draw_line(
+                    painter,
+                    camera.point(view, pair[0]),
+                    camera.point(view, pair[1]),
+                    view,
+                    stroke,
+                    relation.strength == Strength::Soft,
+                    camera.zoom,
+                );
+            }
+        }
+    }
+    for route in &scene.layout.routes {
+        let (index, relation) = scene.relation(route.edge);
+        let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
+        let ink = edge_ink(palette, marks, index, relation, selected, hovered);
+        if let [.., previous, tip] = route.points.as_slice() {
+            arrow(
+                painter,
+                camera.point(view, *tip),
+                camera.point(view, *previous),
+                ink,
+                camera.zoom,
+                view,
+            );
+        }
+        if relation.reciprocal.is_some()
+            && let [tip, previous, ..] = route.points.as_slice()
+        {
+            arrow(
+                painter,
+                camera.point(view, *tip),
+                camera.point(view, *previous),
+                ink,
+                camera.zoom,
+                view,
+            );
+        }
+    }
+}
+
+fn card_label(painter: &Painter, rect: Rect, label: &str, font: FontId, ink: Color32) {
+    let mut job =
+        eframe::egui::text::LayoutJob::simple(label.to_owned(), font, ink, rect.width().max(1.));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    painter.with_clip_rect(rect).galley(rect.min, galley, ink);
+}
+
+fn draw_cards(
+    painter: &Painter,
+    scene: Scene<'_>,
+    camera: &Camera,
+    view: Rect,
+    palette: &Palette,
+    selected: Option<usize>,
+    hover: Option<Hover>,
+    required_targets: &[bool],
+    t: Localization,
+) {
+    for (local, card) in scene.layout.cards.iter().copied().enumerate() {
+        let rect = camera.rect(view, card);
+        if !rect.intersects(view) {
+            continue;
+        }
+        let index = scene.node(local);
+        let node = &scene.graph.nodes[index];
+        let highlighted =
+            selected == Some(index) || matches!(hover,Some(Hover::Node(id)) if id == index);
+        let status_ink = details::node_color(
+            scene.graph,
+            index,
+            required_targets.get(index).copied().unwrap_or(false),
+            palette,
+        );
+        let outline = if highlighted {
+            color(palette.accent)
+        } else if node.status != NodeStatus::Present {
+            status_ink
+        } else {
+            color(palette.outline)
+        };
+        painter.rect_filled(
+            rect,
+            6. * camera.zoom,
+            color(if highlighted {
+                palette.alternate
+            } else {
+                palette.window
+            }),
+        );
+        painter.rect_stroke(
+            rect,
+            6. * camera.zoom,
+            Stroke::new(1.3 * camera.zoom, outline),
+            StrokeKind::Inside,
+        );
+        if camera.zoom < 0.42 {
+            continue;
+        }
+        let inner = rect.shrink2(vec2(12., 9.) * camera.zoom);
+        let name_row = inner.with_max_y(inner.top() + 18. * camera.zoom);
+        card_label(
+            painter,
+            name_row,
+            &node.name,
+            FontId::new(
+                13.5 * camera.zoom,
+                FontFamily::Name("inter-reference-bold".into()),
+            ),
+            status_ink,
+        );
+        let info = if node.status == NodeStatus::Present {
+            node.version
+                .as_deref()
+                .unwrap_or(t.text(Key::PluginBoardPresent))
+        } else {
+            t.text(details::status(node))
+        };
+        let row = inner.with_min_y(name_row.bottom() + 3. * camera.zoom);
+        card_label(
+            painter,
+            row,
+            info,
+            FontId::proportional(11.5 * camera.zoom),
+            color(palette.muted),
+        );
+    }
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    view: Rect,
+    scene: Scene<'_>,
+    camera: &mut Camera,
+    palette: &Palette,
+    t: Localization,
+    selected: Option<usize>,
+    marks: &details::Marks,
+    interactive: bool,
+) -> Option<Option<usize>> {
+    if !view.is_positive() {
+        return None;
+    }
+    camera.prepare(view, scene.layout.bounds);
+    let response: Response = ui.interact(
+        view,
+        ui.make_persistent_id("dependency-board-canvas"),
+        Sense::click_and_drag(),
+    );
+    let painter = ui.painter().with_clip_rect(view.intersect(ui.clip_rect()));
+    painter.rect_filled(view, 4., color(palette.island));
+    if response.dragged() {
+        camera.pan(response.drag_delta());
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+    if response.hovered() {
+        let delta = ui.input(|input| input.raw_scroll_delta.y);
+        if delta != 0.
+            && let Some(pointer) = response.hover_pos()
+        {
+            camera.zoom_at(view, pointer, (delta * 0.0018).exp());
+        }
+    }
+    let hover = if response.dragged() {
+        None
+    } else {
+        response
+            .hover_pos()
+            .and_then(|pointer| hit(camera, view, scene, pointer))
+    };
+    if !response.dragged()
+        && response.hovered()
+        && matches!(hover, Some(Hover::Node(_)) | Some(Hover::Edge(_)))
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else if !response.dragged() && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    draw_routes(
+        &painter, scene, camera, view, palette, selected, hover, marks,
+    );
+    draw_cards(
+        &painter,
+        scene,
+        camera,
+        view,
+        palette,
+        selected,
+        hover,
+        &marks.required_targets,
+        t,
+    );
+    painter.rect_stroke(
+        view,
+        4.,
+        Stroke::new(1., color(palette.outline)),
+        StrokeKind::Inside,
+    );
+    #[cfg(test)]
+    crate::ui::test_support::ui_lab::observe::region(ui, "plugin-board.canvas", view);
+    let picked = if interactive && response.clicked() {
+        Some(match hover {
+            Some(Hover::Node(node)) => Some(node),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    if let Some(hover) = hover {
+        response.on_hover_ui_at_pointer(|ui| match hover {
+            Hover::Node(index) => details::node_tip(ui, &scene.graph.nodes[index], t),
+            Hover::Edge(index) => details::edge_tip(ui, scene.graph, index, marks, t, palette),
+        });
+    }
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cursor_anchored_zoom_preserves_world_point_and_pan() {
+        let view = Rect::from_min_size(pos2(20., 50.), vec2(880., 510.));
+        let bounds = WorldRect {
+            x: 0,
+            y: 0,
+            width: 1500,
+            height: 500,
+        };
+        let mut c = Camera::default();
+        c.prepare(view, bounds);
+        let pointer = pos2(430., 170.);
+        let before = c.world(view, pointer);
+        c.zoom_at(view, pointer, 1.8);
+        assert!(c.world(view, pointer).distance(before) < 0.001);
+        let before = c.world(view, pointer);
+        c.pan(vec2(140., 0.));
+        assert!((c.world(view, pointer).x - before.x + 140. / c.zoom).abs() < 0.001);
+        assert_eq!(
+            clip_line(pos2(-20., 80.), pos2(1500., 80.), view),
+            Some((pos2(view.left(), 80.), pos2(view.right(), 80.)))
+        );
+    }
+}

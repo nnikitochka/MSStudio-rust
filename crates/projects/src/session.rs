@@ -144,6 +144,7 @@ pub enum DialogWindowKind {
     JavaDownload,
     Projects,
     Materials,
+    PluginDependencies,
 }
 
 pub type DialogWindowSize = SettingsWindowSize;
@@ -165,6 +166,7 @@ impl DialogWindowKind {
             Self::JavaDownload => [486, 320],
             Self::Projects => [508, 410],
             Self::Materials => [572, 500],
+            Self::PluginDependencies => [1000, 640],
         };
         DialogWindowState {
             size: SettingsWindowSize(points),

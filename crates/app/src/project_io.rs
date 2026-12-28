@@ -54,6 +54,7 @@ mod movement;
 mod naming;
 mod nbt;
 mod operations;
+mod plugin_board;
 mod undo;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -80,6 +81,7 @@ pub struct ProjectIo {
     log_watch: DirectorySubscription,
     build_watch: DirectorySubscription,
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
+    plugin_board_pending: Option<plugin_board::Job>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -144,6 +146,7 @@ impl ProjectIo {
             log_watch: DirectorySubscription::default(),
             build_watch: DirectorySubscription::default(),
             build_pending: None,
+            plugin_board_pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
