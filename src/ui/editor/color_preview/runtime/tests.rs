@@ -482,7 +482,7 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                         "{path}: суффикс смещён"
                     );
                 }
-                super::super::clear(&ctx);
+                super::super::advance_generation(&ctx, 0, false);
             }
         }
     })

@@ -87,10 +87,14 @@ type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(CONFIG), config));
 }
-fn clear(ctx: &Context) {
+fn advance_generation(ctx: &Context, generation: u64, enabled: bool) {
     ctx.data_mut(|d| {
         d.remove::<Batch>(Id::unique(REQUEST));
-        d.remove::<SharedCache>(Id::unique(CACHE));
+        if !enabled {
+            d.remove::<SharedCache>(Id::unique(CACHE));
+        } else if let Some(cache) = d.get_temp::<SharedCache>(Id::unique(CACHE)) {
+            cache.lock().unwrap().advance_generation(generation);
+        }
     });
 }
 fn owner(doc: &EditorDocument) -> Id {
@@ -242,6 +246,9 @@ pub(super) fn prepare_visible(
         if opening {
             cache.initial_ready(frame);
         }
+        // Если в новом поколении видимых кандидатов нет, пустая
+        // проекция тоже готова: старый шрифт и plain-значения убираются.
+        cache.commit_generation();
         data.remove::<Batch>(Id::unique(REQUEST));
         true
     })

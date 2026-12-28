@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
     Batch, BitmapView, CUSTOM_FONT, FrameConfig, PreviewMode, Row, Styled, Value, accepts_batch,
-    clear, publish, release_unseen, set_config, take_request,
+    advance_generation, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -213,7 +213,7 @@ impl Runtime {
     }
     fn new_generation(&mut self, ctx: &Context) {
         self.revision = self.revision.wrapping_add(1);
-        clear(ctx);
+        advance_generation(ctx, self.revision, self.enabled);
     }
     fn start_resource(&mut self, ctx: &Context, version: String, download: bool) -> bool {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -377,10 +377,9 @@ impl Runtime {
         let mut render_changed = false;
         if self.target_version.as_deref() != version {
             self.target_version = version.map(ToOwned::to_owned);
-            self.bundle = None;
+            render_changed = self.bundle.take().is_some();
             self.checked = false;
             self.status = Status::Missing;
-            render_changed = true;
         }
         let dialog = state.settings_model();
         let resource_visible = dialog.as_ref().is_some_and(|model| {
@@ -518,8 +517,9 @@ impl Runtime {
             }
             ColorPreviewFont::Ide => false,
         };
-        let include_plain =
-            enabled && prefs.plain_values && (mode != PreviewMode::Ide || resources_pending);
+        // Публикация метаданных ядра и чтение архива сами не меняют
+        // отрисовку, пока в работе тот же резервный шрифт IDE.
+        let include_plain = enabled && prefs.plain_values && mode != PreviewMode::Ide;
         if render_changed
             || self.mode != mode
             || self.enabled != enabled
@@ -606,7 +606,7 @@ impl Runtime {
                 generation: self.revision,
                 enabled: self.enabled,
                 mode: self.mode,
-                include_plain: self.include_plain,
+                include_plain: self.include_plain || (resources_pending && prefs.plain_values),
                 resources_pending,
                 analysis_pending,
             },
@@ -627,7 +627,7 @@ impl Runtime {
             .clone()
             .filter(|_| self.mode == PreviewMode::Minecraft);
         let tint = color(ISLAND_DARK.primary);
-        let include_plain = self.include_plain && self.mode != PreviewMode::Ide;
+        let include_plain = self.include_plain;
         let texture_limit = ctx.input(|input| input.max_texture_side);
         if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
             let mut rows: Vec<_> = work
@@ -742,6 +742,9 @@ fn prepare_row(
         values,
     }
 }
+
+#[cfg(test)]
+mod build_tests;
 
 #[cfg(test)]
 mod settings_tests;

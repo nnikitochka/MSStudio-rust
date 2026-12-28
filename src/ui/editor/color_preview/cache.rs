@@ -48,6 +48,7 @@ struct Active {
     format: SyntaxFormat,
     source: TextSource,
     stamp: Option<Stamp>,
+    rows_generation: u64,
     rows: Rows,
     center: usize,
     seen_frame: u64,
@@ -111,9 +112,7 @@ impl Cache {
         frame: u64,
         focused: bool,
     ) {
-        if generation != self.generation {
-            *self = Self::new(generation);
-        }
+        self.advance_generation(generation);
         let owner = owner(doc);
         let stamp = Stamp::current(doc, owner, format);
         if let Some(active) = &mut self.active
@@ -149,6 +148,7 @@ impl Cache {
             format,
             source: doc.document.text.clone(),
             stamp,
+            rows_generation: generation,
             rows,
             center,
             seen_frame: frame,
@@ -158,11 +158,33 @@ impl Cache {
         self.trim(None);
     }
 
+    pub(super) fn advance_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.recent.clear();
+        }
+    }
+
+    // Уже показанные строки текущего документа остаются до новой
+    // публикации. Из другого поколения нельзя брать готовность строк
+    // или переносить их в кэш соседних вкладок.
+    pub(super) fn commit_generation(&mut self) {
+        if let Some(active) = &mut self.active
+            && active.rows_generation != self.generation
+        {
+            active.rows.clear();
+            active.rows_generation = self.generation;
+        }
+    }
+
     fn park(&mut self) {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let Some(stamp) = active.stamp else {
+        let Some(stamp) = active
+            .stamp
+            .filter(|_| active.rows_generation == self.generation)
+        else {
             return;
         };
         // Не держим снимок файла, синтаксический анализ или неподтверждённую
@@ -232,18 +254,20 @@ impl Cache {
     }
 
     pub(super) fn confirmed(&self, line: usize) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|active| active.rows.get(&line))
-            .is_some_and(|entry| entry.confirmed)
+        self.confirmed_entry(line).is_some()
     }
 
     pub(super) fn confirmed_bitmap_bytes(&self, line: usize) -> usize {
+        self.confirmed_entry(line)
+            .map_or(0, |entry| entry.row.bitmap_bytes())
+    }
+
+    fn confirmed_entry(&self, line: usize) -> Option<&Entry> {
         self.active
             .as_ref()
+            .filter(|active| active.rows_generation == self.generation)
             .and_then(|active| active.rows.get(&line))
             .filter(|entry| entry.confirmed)
-            .map_or(0, |entry| entry.row.bitmap_bytes())
     }
 
     pub(super) fn row(&self, line: usize, raw: &str) -> Option<(Arc<Row>, bool)> {
@@ -257,6 +281,7 @@ impl Cache {
         if !self.accepts(batch.generation, batch.owner, &batch.document) {
             return false;
         }
+        self.commit_generation();
         let active = self
             .active
             .as_mut()
