@@ -41,6 +41,20 @@ impl VersionOrder {
         {
             return None;
         }
+        // IDEA принимает короткую старую запись "8u402" как Java 1.8,
+        // исходный update при этом оставляем в JavaRelease.version.
+        if let Some((feature, update)) = value.split_once('u')
+            && let Ok(feature) = feature.parse::<u32>()
+            && (5..=8).contains(&feature)
+            && !update.is_empty()
+            && update.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Some(Self {
+                numbers: [feature, 0, 0],
+                build: 0,
+                stable: true,
+            });
+        }
         let base_end = value.find(['-', '+']).unwrap_or(value.len());
         let base = &value[..base_end];
         let tail = &value[base_end..];
@@ -374,21 +388,27 @@ fn read_legacy_archive(mut file: &File, budget: &mut u64) -> Option<JavaRelease>
     parse_manifest(std::str::from_utf8(entries.get(MANIFEST)?).ok()?)
 }
 
-fn legacy_release(home: &Path, budget: &mut u64) -> Option<JavaRelease> {
+fn legacy_release(home: &Path, root: &Path, budget: &mut u64) -> Option<JavaRelease> {
     for relative in ["jre/lib/rt.jar", "lib/rt.jar"] {
         if *budget == 0 {
             break;
         }
         if let Ok(file) = open_regular_file(home, Path::new(relative))
-            && let Some(release) = read_legacy_archive(&file, budget)
+            && let Some(mut release) = read_legacy_archive(&file, budget)
         {
+            let arch_dir = Path::new(relative).parent()?.join("amd64");
+            if super::checked_directory(&home.join(arch_dir), root)
+                .is_some_and(|path| path.starts_with(home))
+            {
+                release.architecture = Some("x86_64".to_owned());
+            }
             return Some(release);
         }
     }
     None
 }
 
-pub(super) fn read(home: &Path, legacy_budget: &mut u64) -> Option<JavaRelease> {
+pub(super) fn read(home: &Path, root: &Path, legacy_budget: &mut u64) -> Option<JavaRelease> {
     let mut release = (|| {
         let file = open_regular_file(home, Path::new("release")).ok()?;
         if file.metadata().ok()?.len() > MAX_METADATA as u64 {
@@ -406,7 +426,7 @@ pub(super) fn read(home: &Path, legacy_budget: &mut u64) -> Option<JavaRelease> 
     if let Some(release) = &mut release {
         if release.order.numbers[0] < 9
             && release.variant.is_none()
-            && let Some(legacy) = legacy_release(home, legacy_budget)
+            && let Some(legacy) = legacy_release(home, root, legacy_budget)
         {
             release.variant = legacy.variant;
             if release.vendor.is_none() {
@@ -414,7 +434,7 @@ pub(super) fn read(home: &Path, legacy_budget: &mut u64) -> Option<JavaRelease> 
             }
         }
     } else {
-        release = legacy_release(home, legacy_budget);
+        release = legacy_release(home, root, legacy_budget);
     }
     release
 }

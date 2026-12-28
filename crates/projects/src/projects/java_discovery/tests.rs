@@ -117,6 +117,16 @@ fn java8_without_release_uses_only_main_manifest_and_preserves_manual_unknown() 
     assert_eq!(candidate.path, java);
     assert_eq!(candidate.label, "Java 1.8.0_502");
     assert!(candidate.release.unwrap().architecture.is_none());
+    fs::create_dir(legacy_home.join("jre/lib/amd64")).unwrap();
+    assert_eq!(
+        validate_local_java(&legacy_home, &server)
+            .unwrap()
+            .release
+            .unwrap()
+            .architecture
+            .as_deref(),
+        Some("x86_64")
+    );
 
     let unknown = area.path().join("unknown");
     let manual = fixture_java(&unknown, Some(b"JAVA_VERSION=not-a-version"));
@@ -307,6 +317,7 @@ fn passive_description_matches_distributions_builds_and_architecture_in_idea() {
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
     let fixtures: &[(&str, &[u8], &str)] = &[
+        ("short8", b"JAVA_VERSION=8u402", "Java 1.8"),
         ("graal", b"JAVA_FULL_VERSION=22.0.1-ea+40\nIMPLEMENTOR=GraalVM Community\nOS_ARCH=arm64\nGRAALVM_VERSION=25.3.4.1", "GraalVM CE 22.0.1-ea+40 - VM 25.3.4.1 - aarch64"),
         ("temurin", b"JAVA_FULL_VERSION=22.0.1+2\nJAVA_VERSION=22\nIMPLEMENTOR=Eclipse Adoptium", "Eclipse Temurin 22.0.1+2"),
         ("corretto", b"JAVA_VERSION=1.8.0_502-b02\nIMPLEMENTOR=Amazon.com Inc.", "Amazon Corretto 1.8.0_502-b2"),

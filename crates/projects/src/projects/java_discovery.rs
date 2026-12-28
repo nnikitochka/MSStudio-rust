@@ -155,9 +155,9 @@ fn resolve_java_home(
         .ok_or(RunSettingsError::Java)
 }
 
-fn describe(java: PathBuf, legacy_budget: &mut u64) -> JavaCandidate {
+fn describe(java: PathBuf, root: &Path, legacy_budget: &mut u64) -> JavaCandidate {
     let home = java.parent().and_then(Path::parent);
-    let release = home.and_then(|home| metadata::read(home, legacy_budget));
+    let release = home.and_then(|home| metadata::read(home, root, legacy_budget));
     let label = match &release {
         Some(release) => release.display_label(),
         None => {
@@ -181,6 +181,7 @@ pub fn validate_local_java(path: &Path, root: &Path) -> Result<JavaCandidate, Ru
     let mut legacy_budget = MAX_LEGACY_READ;
     Ok(describe(
         candidate_executable(path, root)?,
+        root,
         &mut legacy_budget,
     ))
 }
@@ -264,7 +265,7 @@ impl Scan<'_> {
             {
                 return false;
             }
-            let candidate = describe(java.clone(), &mut self.legacy_budget);
+            let candidate = describe(java.clone(), self.root, &mut self.legacy_budget);
             if candidate.release.is_none() {
                 return false;
             }
@@ -510,7 +511,7 @@ pub fn resolve_alias_java(path: &Path, root: &Path) -> Result<PathBuf, RunSettin
         return Err(RunSettingsError::Java);
     }
     let mut budget = MAX_LEGACY_READ;
-    metadata::read(home, &mut budget).ok_or(RunSettingsError::Java)?;
+    metadata::read(home, root, &mut budget).ok_or(RunSettingsError::Java)?;
     Ok(java)
 }
 
