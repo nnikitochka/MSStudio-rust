@@ -17,12 +17,11 @@ use crate::{
         Action, Control, Icon, PanelId, ResourceAction, ResourceHandle, ResourcePreloadModel,
         ResourcePreloadPhase, ResourceTab, ResourcesModel,
     },
-    theme::{Palette, metrics},
+    theme::metrics,
 };
 
 const ROW: f32 = 26.;
 const INSET: f32 = 8.;
-const CACHE_FACT_GAP: f32 = 8.;
 const TAB_ROLE: &str = "resource-groups";
 
 fn row_id(handle: ResourceHandle) -> (&'static str, u64, u32) {
@@ -103,81 +102,6 @@ fn resource_volume_control(
         }
     });
     inline.unwrap_or_else(|| ui.horizontal(draw_slider).inner)
-}
-
-/// Готовность дискового кэша — обычные факты о сохранённых файлах, а не
-/// второй индикатор загрузки. В активных фазах счётчики принадлежат общему
-/// статусу фоновых задач. Факты в покое переносятся при узкой панели.
-fn resource_cache_facts(
-    ui: &mut Ui,
-    model: &ResourcePreloadModel,
-    t: Localization,
-    palette: &Palette,
-) -> Option<(Response, Response)> {
-    use ResourcePreloadPhase::{Failed, Idle, Paused, Ready};
-    if !matches!(model.phase, Idle | Paused | Ready | Failed) {
-        return None;
-    }
-    let progress = &model.progress;
-    if progress.total == 0 {
-        if matches!(model.phase, Ready) {
-            ui.label(t.text(Key::ResourcesPreloadEmpty));
-        }
-        return None;
-    }
-    let count = t
-        .text(Key::ResourcesPreloadCount)
-        .replace(
-            "{completed}",
-            &progress.completed.min(progress.total).to_string(),
-        )
-        .replace("{total}", &progress.total.to_string());
-    // Десятичные МБ и только полностью проверенные записи на диске.
-    let bytes = t
-        .text(Key::ResourcesPreloadBytes)
-        .replace(
-            "{ready}",
-            &format!(
-                "{:.2}",
-                progress.ready_bytes.min(progress.total_bytes) as f64 / 1_000_000.
-            ),
-        )
-        .replace(
-            "{total}",
-            &format!("{:.2}", progress.total_bytes as f64 / 1_000_000.),
-        );
-    let font = eframe::egui::TextStyle::Body.resolve(ui.style());
-    let label_width = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(
-                text.to_owned(),
-                font.clone(),
-                eframe::egui::Color32::PLACEHOLDER,
-            )
-            .size()
-            .x
-    };
-    let required = label_width(&count) + CACHE_FACT_GAP + label_width(&bytes);
-    let available = ui
-        .available_rect_before_wrap()
-        .intersect(ui.clip_rect())
-        .width()
-        .max(0.);
-    let draw = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing.x = CACHE_FACT_GAP;
-        let count = ui
-            .add(eframe::egui::Label::new(RichText::new(count).color(color(palette.muted))).wrap());
-        let bytes = ui
-            .add(eframe::egui::Label::new(RichText::new(bytes).color(color(palette.muted))).wrap());
-        (count, bytes)
-    };
-    // Сумма реальных ширин и промежутка решает, сколько строк нужно.
-    // Узкая панель не разрывает первый факт рядом с другим фактом.
-    Some(if required <= available {
-        ui.horizontal(draw).inner
-    } else {
-        ui.vertical(draw).inner
-    })
 }
 
 /// Управление загрузкой остаётся в браузере, сам ход работы показывается
@@ -294,28 +218,19 @@ impl Studio {
             .auto_shrink([false, true])
             .show_island(&mut controls, |controls| {
                 controls.spacing_mut().item_spacing.y = 5.;
-                controls.horizontal_wrapped(|ui| {
-                    if let Some(version) = &model.version {
-                        let caption = format!("{} {version}", t.text(Key::ResourcesVersion));
-                        ui.label(RichText::new(caption).color(color(self.palette.muted)))
-                            .on_hover_text(version.as_ref());
-                        // Метаданные автоматически приходят с анализом сборки.
-                        // Кнопка повторяет только неудавшийся запрос каталога,
-                        // а загрузка файлов звука — отдельное явное действие.
-                        if !model.catalog_ready && !model.loading {
-                            let label = t.text(Key::ResourcesRetryCatalog);
-                            if ui
-                                .add(Button::new(label).wrap())
-                                .on_hover_text(label)
-                                .clicked()
-                            {
-                                actions.push(Action::Resource(ResourceAction::Refresh));
-                            }
-                        }
-                    } else {
-                        ui.label(t.text(Key::ResourcesNoVersion));
+                // Версия уже определяется выбранной сборкой. Не добавляем
+                // заголовок или пустую строку; оставляем только возможность
+                // повторить неудавшееся получение метаданных.
+                if model.version.is_some() && !model.catalog_ready && !model.loading {
+                    let label = t.text(Key::ResourcesRetryCatalog);
+                    if controls
+                        .add(Button::new(label).wrap())
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        actions.push(Action::Resource(ResourceAction::Refresh));
                     }
-                });
+                }
                 let mut query = model.query.to_string();
                 let search = controls.add_sized(
                     vec2(controls.available_width(), metrics::DIALOG_CONTROL_HEIGHT),
@@ -339,33 +254,23 @@ impl Studio {
                 {
                     actions.push(Action::FocusPanel(PanelId::Resources));
                 }
-                // Получение метаданных и проверка кэша отражаются в
-                // общей нижней панели, не добавляют строку загрузки здесь.
+                // Ошибки каталога, хранилища и проигрывателя уже публикуются
+                // в общем журнале уведомлений. В браузере сохраняем только
+                // необходимые подсказки, которые сами не являются ошибками.
                 if !model.loading
-                    && let Some(notice) = model.notice
+                    && let Some(
+                        notice @ (Key::ResourcesNoAssets
+                        | Key::ResourcesNoVersion
+                        | Key::ResourcesPreloadNeedDownload),
+                    ) = model.notice
                 {
-                    controls.colored_label(
-                        color(
-                            if !matches!(
-                                notice,
-                                Key::ResourcesNoAssets
-                                    | Key::ResourcesNoVersion
-                                    | Key::ResourcesPreloadNeedDownload
-                            ) {
-                                self.palette.danger
-                            } else {
-                                self.palette.muted
-                            },
-                        ),
-                        t.text(notice),
-                    );
+                    controls.colored_label(color(self.palette.muted), t.text(notice));
                 }
                 if let Some(preload) = model.preload.as_ref().filter(|preload| {
                     model.catalog_ready
                         && (preload.phase != ResourcePreloadPhase::Idle
                             || model.tab == ResourceTab::Sounds)
                 }) {
-                    let _ = resource_cache_facts(controls, preload, t, self.palette);
                     if let Some((response, action)) =
                         resource_preload_controls(controls, preload, t)
                         && response.clicked()
@@ -402,13 +307,8 @@ impl Studio {
                 {
                     actions.push(Action::Resource(ResourceAction::Volume(volume)));
                 }
-                if model.play_loading || model.playing.is_some() {
-                    controls.label(t.text(if model.play_loading {
-                        Key::ResourcesVariantLoading
-                    } else {
-                        Key::ResourcesPlaying
-                    }));
-                }
+                // Состояние воспроизведения отображает сама кнопка Stop.
+                // Не вставляем и не удаляем строки при старте/окончании звука.
             });
         let content = body.with_min_y(controls.cursor().min.y.max(body.top()).min(body.bottom()));
         if content.height() < ROW {
@@ -762,23 +662,12 @@ mod tests {
                         bounds,
                         Layout::top_down(Align::Min),
                     );
-                    let facts =
-                        resource_cache_facts(&mut panel, &model, t, &crate::theme::ISLAND_DARK);
-                    let stable = matches!(phase, Idle | Paused | Ready | Failed);
-                    assert_eq!(facts.is_some(), stable);
-                    if let Some((count, bytes)) = facts.as_ref() {
-                        assert!(bounds.expand(0.1).contains_rect(count.rect));
-                        assert!(bounds.expand(0.1).contains_rect(bytes.rect));
-                        if bytes.rect.top() < count.rect.bottom() - 0.1 {
-                            assert!(bytes.rect.left() >= count.rect.right() + CACHE_FACT_GAP - 0.1);
-                            assert!(width > 114.);
-                        } else {
-                            assert!(bytes.rect.top() >= count.rect.bottom() - 0.1);
-                            assert!(width < 300.);
-                        }
-                    }
+                    let before = panel.cursor().min.y;
                     let control = resource_preload_controls(&mut panel, &model, t);
                     assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
+                    if matches!(phase, Ready) {
+                        assert_eq!(panel.cursor().min.y, before, "ready cache reserves no row");
+                    }
                     assert!(
                         panel.min_rect().right() <= bounds.right() + 0.1,
                         "panel {:?}, bounds {:?}",
