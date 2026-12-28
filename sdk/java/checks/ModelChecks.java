@@ -1,6 +1,7 @@
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import su.nnedition.msstudio.extensions.CatalogSource;
 import su.nnedition.msstudio.extensions.Config;
 import su.nnedition.msstudio.extensions.Extension;
 import su.nnedition.msstudio.extensions.ExtensionBuilder;
@@ -29,6 +30,7 @@ public final class ModelChecks {
         Path output = Paths.get(args[0]);
         Files.createDirectories(output);
         typesAndOwnership(output);
+        catalogSources(output);
         legacyCompatibility(output, Paths.get(args[1]));
         rejectedDeclarations(output);
         System.out.println("SDK object model checks passed");
@@ -90,6 +92,65 @@ public final class ModelChecks {
         JsonObject changed = read(second);
         require(changed.getAsJsonArray("value_completions").size() == 7, "clear explicit autocomplete");
         require(!rule(changed.getAsJsonArray("rules"), "items", "*", "attribute", "amount").has("required"), "optional removes flag");
+    }
+
+    private static void catalogSources(Path output) throws Exception {
+        CatalogSource[] sources = {
+            CatalogSource.BUKKIT_MATERIALS, CatalogSource.MINECRAFT_SOUNDS,
+            CatalogSource.BUKKIT_SOUNDS, CatalogSource.BUKKIT_PARTICLES,
+            CatalogSource.BUKKIT_POTION_EFFECTS
+        };
+        String[] names = {
+            "bukkit_materials", "minecraft_sounds", "bukkit_sounds", "bukkit_particles", "bukkit_potion_effects"
+        };
+        Config config = new Config("catalogs.yml");
+        Extension extension = new Extension("org.example.catalogs", config);
+        Section[] mappings = new Section[sources.length];
+        StringKey[] fields = new StringKey[sources.length];
+        for (int i = 0; i < sources.length; i++) {
+            mappings[i] = config.section("keys" + i).suggestKeys(sources[i]);
+            fields[i] = config.stringKey("value" + i).autocomplete(sources[i]);
+        }
+        mappings[0].materialKeys(true);
+        fields[0].autocomplete(CatalogSource.BUKKIT_MATERIALS, true);
+        config.suggestKeys(CatalogSource.MINECRAFT_SOUNDS);
+        StringKey declared = config.stringKey("static").autocomplete("true", "example");
+        Path path = output.resolve("catalogs.json");
+        extension.write(path);
+        JsonObject manifest = read(path);
+        JsonArray keys = manifest.getAsJsonArray("key_completions");
+        JsonArray values = manifest.getAsJsonArray("value_completions");
+        require(keys.size() == 6 && values.size() == 6, "one assignment per context");
+        for (int i = 0; i < sources.length; i++) {
+            JsonObject key = rule(keys, "keys" + i);
+            JsonObject value = rule(values, "value" + i);
+            require(key.get("source").getAsString().equals(names[i]), "correct key source");
+            require(value.get("source").getAsString().equals(names[i]) && !value.has("values"), "correct source, no fabricated static values");
+            require(key.has("lowercase") == (i == 0) && value.has("lowercase") == (i == 0), "case setting only materials");
+            require(rule(manifest.getAsJsonArray("rules"), "value" + i).getAsJsonObject("constraint").get("type").getAsString().equals("string"), "source is not an implicit enum validator");
+        }
+        require(rule(keys, "keys0").get("lowercase").getAsBoolean() && rule(values, "value0").get("lowercase").getAsBoolean(), "explicit material case fallback");
+        require(rule(keys).get("source").getAsString().equals("minecraft_sounds"), "root catalog key source");
+        require(!rule(values, "static").has("source") && rule(values, "static").has("values"), "static values remain independent");
+
+        rejected(() -> mappings[1].suggestKeys(CatalogSource.MINECRAFT_SOUNDS, false));
+        rejected(() -> fields[1].autocomplete(CatalogSource.BUKKIT_SOUNDS, true));
+        rejected(() -> fields[2].oneOf("ONLY"));
+        rejected(() -> config.stringKey("enum-like").oneOf("ONLY").autocomplete(CatalogSource.BUKKIT_PARTICLES));
+        mappings[0].suggestKeys(CatalogSource.BUKKIT_PARTICLES);
+        mappings[2].clearKeySuggestions();
+        fields[0].autocomplete("replacement");
+        fields[2].autocomplete();
+        declared.autocomplete(CatalogSource.BUKKIT_MATERIALS);
+        extension.write(path);
+        JsonObject changed = read(path);
+        keys = changed.getAsJsonArray("key_completions");
+        values = changed.getAsJsonArray("value_completions");
+        require(keys.size() == 5 && values.size() == 5, "clear removes declaration");
+        require(rule(keys, "keys0").get("source").getAsString().equals("bukkit_particles") && !rule(keys, "keys0").has("lowercase"), "source replacement removes old case policy");
+        require(!rule(values, "value0").has("source") && rule(values, "value0").getAsJsonArray("values").get(0).getAsString().equals("replacement"), "static replaces source");
+        require(rule(values, "static").get("source").getAsString().equals("bukkit_materials") && !rule(values, "static").get("lowercase").getAsBoolean(), "source replaces static with default material uppercase");
+        require(!rule(values, "static").has("values"), "mutually exclusive source versus static");
     }
 
     @SuppressWarnings("deprecation")

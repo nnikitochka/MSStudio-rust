@@ -16,6 +16,7 @@ public abstract class Element<T extends Element<T>> {
     private Constraint constraint;
     private boolean required;
     private List<Object> suggestions = Collections.emptyList();
+    private CatalogCompletion valueCatalog;
 
     Element(Section parent, String name, Constraint constraint) {
         this.parent = parent;
@@ -94,6 +95,27 @@ public abstract class Element<T extends Element<T>> {
         replaceConstraint(replacement);
     }
 
+    final CatalogCompletion catalogCompletion(CatalogSource source, Boolean lowercase) {
+        try {
+            return CatalogCompletion.of(source, lowercase);
+        } catch (IllegalArgumentException exception) {
+            throw configuration().error(path, exception.getMessage());
+        }
+    }
+
+    final CatalogCompletion valueCatalog() {
+        return valueCatalog;
+    }
+
+    final void setCatalogSuggestions(CatalogCompletion completion) {
+        if (constraint.type() != Constraint.Type.STRING) {
+            throw configuration().error(path, "Catalog autocomplete requires a String key without oneOf");
+        }
+        configuration().setValueCompletion(this, true);
+        suggestions = Collections.emptyList();
+        valueCatalog = completion;
+    }
+
     final List<Object> suggestions() {
         return suggestions;
     }
@@ -126,9 +148,13 @@ public abstract class Element<T extends Element<T>> {
         }
         configuration().setValueCompletion(this, !copied.isEmpty());
         suggestions = Collections.unmodifiableList(copied);
+        valueCatalog = null;
     }
 
     final void verifySuggestions() {
+        if (valueCatalog != null && constraint.type() != Constraint.Type.STRING) {
+            throw configuration().error(path, "Catalog autocomplete requires a String key without oneOf");
+        }
         for (Object value : suggestions) {
             if (!constraint.accepts(value)) {
                 throw configuration().error(path, "Autocomplete value contradicts the key constraint: " + value);

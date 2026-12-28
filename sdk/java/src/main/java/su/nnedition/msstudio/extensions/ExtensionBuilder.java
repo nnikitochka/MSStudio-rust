@@ -47,7 +47,7 @@ public final class ExtensionBuilder {
     public ExtensionBuilder materialKeys(boolean lowercase, String... mappingPath) {
         verifyPath(mappingPath, true);
         Section section = section(mappingPath, mappingPath.length);
-        if (section.materialLowercase() != null) {
+        if (section.keyCatalog() != null) {
             throw config.error(section.path(), "Duplicate material completion");
         }
         section.materialKeys(lowercase);

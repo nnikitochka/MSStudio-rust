@@ -9,7 +9,7 @@ import java.util.Objects;
 public final class Config extends Section {
     private final List<String> file;
     private final List<Element<?>> rules = new ArrayList<>();
-    private final List<Section> materialCompletions = new ArrayList<>();
+    private final List<Section> keyCompletions = new ArrayList<>();
     private final List<Element<?>> valueCompletions = new ArrayList<>();
     private String extensionId;
 
@@ -46,14 +46,15 @@ public final class Config extends Section {
         rules.add(element);
     }
 
-    void declareMaterialCompletion(Section section) {
-        if (materialCompletions.contains(section)) {
-            return;
+    void setKeyCompletion(Section section, boolean present) {
+        if (!present) {
+            keyCompletions.remove(section);
+        } else if (!keyCompletions.contains(section)) {
+            if (keyCompletions.size() >= SchemaLimits.MAX_RULES) {
+                throw error(section.path(), "Maximum 128 key completions");
+            }
+            keyCompletions.add(section);
         }
-        if (materialCompletions.size() >= SchemaLimits.MAX_RULES) {
-            throw error(section.path(), "Maximum 128 material completions");
-        }
-        materialCompletions.add(section);
     }
 
     void setValueCompletion(Element<?> element, boolean present) {
@@ -71,8 +72,8 @@ public final class Config extends Section {
         return rules;
     }
 
-    List<Section> materialCompletions() {
-        return materialCompletions;
+    List<Section> keyCompletions() {
+        return keyCompletions;
     }
 
     List<Element<?>> valueCompletions() {

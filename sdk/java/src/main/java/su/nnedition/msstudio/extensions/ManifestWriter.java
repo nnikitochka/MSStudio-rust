@@ -12,7 +12,7 @@ final class ManifestWriter {
     }
 
     static byte[] encode(String id, Config config) {
-        if (config.rules().isEmpty() && config.materialCompletions().isEmpty() && config.valueCompletions().isEmpty()) {
+        if (config.rules().isEmpty() && config.keyCompletions().isEmpty() && config.valueCompletions().isEmpty()) {
             throw config.error(config.path(), "Extension has no rules or completions");
         }
         JsonObject manifest = new JsonObject();
@@ -30,13 +30,12 @@ final class ManifestWriter {
             rules.add(rule);
         }
         manifest.add("rules", rules);
-        if (!config.materialCompletions().isEmpty()) {
+        if (!config.keyCompletions().isEmpty()) {
             JsonArray completions = new JsonArray();
-            for (Section section : config.materialCompletions()) {
+            for (Section section : config.keyCompletions()) {
                 JsonObject completion = new JsonObject();
                 completion.add("path", strings(section.path()));
-                completion.addProperty("source", "bukkit_materials");
-                completion.addProperty("lowercase", section.materialLowercase());
+                catalog(completion, section.keyCatalog());
                 completions.add(completion);
             }
             manifest.add("key_completions", completions);
@@ -47,17 +46,21 @@ final class ManifestWriter {
                 element.verifySuggestions();
                 JsonObject completion = new JsonObject();
                 completion.add("path", strings(element.path()));
-                JsonArray values = new JsonArray();
-                for (Object value : element.suggestions()) {
-                    if (value instanceof Boolean) {
-                        values.add((Boolean) value);
-                    } else if (value instanceof Number) {
-                        values.add((Number) value);
-                    } else {
-                        values.add((String) value);
+                if (element.valueCatalog() != null) {
+                    catalog(completion, element.valueCatalog());
+                } else {
+                    JsonArray values = new JsonArray();
+                    for (Object value : element.suggestions()) {
+                        if (value instanceof Boolean) {
+                            values.add((Boolean) value);
+                        } else if (value instanceof Number) {
+                            values.add((Number) value);
+                        } else {
+                            values.add((String) value);
+                        }
                     }
+                    completion.add("values", values);
                 }
-                completion.add("values", values);
                 completions.add(completion);
             }
             manifest.add("value_completions", completions);
@@ -68,6 +71,13 @@ final class ManifestWriter {
             throw config.error(config.path(), "Manifest exceeds 65536 UTF-8 bytes");
         }
         return bytes;
+    }
+
+    private static void catalog(JsonObject target, CatalogCompletion completion) {
+        target.addProperty("source", completion.source().wireName());
+        if (completion.source() == CatalogSource.BUKKIT_MATERIALS) {
+            target.addProperty("lowercase", completion.lowercase());
+        }
     }
 
     private static JsonObject constraint(Constraint constraint) {

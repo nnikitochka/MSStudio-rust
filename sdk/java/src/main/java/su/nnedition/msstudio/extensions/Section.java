@@ -9,7 +9,7 @@ import java.util.Map;
 /** YAML mapping. Новые узлы сразу принадлежат этой секции и не перемещаются. */
 public class Section extends Element<Section> {
     private final Map<String, Element<?>> children = new LinkedHashMap<>();
-    private Boolean materialLowercase;
+    private CatalogCompletion keyCatalog;
 
     Section(Section parent, String name, boolean declared) {
         super(parent, name, declared ? Constraint.simple(Constraint.Type.MAPPING) : null);
@@ -60,10 +60,30 @@ public class Section extends Element<Section> {
         return attach(new ListKey(this, literalName(name)));
     }
 
-    /** Дополнение имён дочерних ключей из материалов именно текущего ядра. */
+    /** Подсказывает имена дочерних ключей mapping из выбранного справочника. */
+    public final Section suggestKeys(CatalogSource source) {
+        return assignKeyCatalog(catalogCompletion(source, null));
+    }
+
+    /** Начальный регистр, пока нет букв в префиксе; только для материалов. */
+    public final Section suggestKeys(CatalogSource source, boolean lowercase) {
+        return assignKeyCatalog(catalogCompletion(source, lowercase));
+    }
+
+    /** Совместимый способ указать справочник материалов. */
     public final Section materialKeys(boolean lowercase) {
-        configuration().declareMaterialCompletion(this);
-        materialLowercase = lowercase;
+        return suggestKeys(CatalogSource.BUKKIT_MATERIALS, lowercase);
+    }
+
+    public final Section clearKeySuggestions() {
+        configuration().setKeyCompletion(this, false);
+        keyCatalog = null;
+        return this;
+    }
+
+    private Section assignKeyCatalog(CatalogCompletion completion) {
+        configuration().setKeyCompletion(this, true);
+        keyCatalog = completion;
         return this;
     }
 
@@ -77,8 +97,8 @@ public class Section extends Element<Section> {
         }
     }
 
-    final Boolean materialLowercase() {
-        return materialLowercase;
+    final CatalogCompletion keyCatalog() {
+        return keyCatalog;
     }
 
     final <T extends Element<?>> T attach(T child) {

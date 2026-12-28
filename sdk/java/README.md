@@ -105,10 +105,10 @@ object MsStudioExtension {
 | `longKey(name)` | Целое 64-битное | `range(long, long)`; `autocomplete(long...)` |
 | `floatKey(name)` | Число YAML | Конечный `range(float, float)`; `autocomplete(float...)` |
 | `doubleKey(name)` | Число YAML | Конечный `range(double, double)`; `autocomplete(double...)` |
-| `stringKey(name)` | Строка | `oneOf(String...)`, затем `ignoreCase(boolean)`; `autocomplete(String...)` |
+| `stringKey(name)` | Строка | `oneOf(String...)`, затем `ignoreCase(boolean)`; `autocomplete(String...)` либо `autocomplete(CatalogSource)` |
 | `enumKey(name, MyEnum.class)` | Имя константы enum | `ignoreCase(boolean)`; `autocomplete(MyEnum...)` |
 | `listKey(name)` | YAML sequence | Проверка структуры списка, не элементов |
-| `section(name)` / `eachSection()` | YAML mapping | Вложенные узлы, `materialKeys(boolean)` |
+| `section(name)` / `eachSection()` | YAML mapping | Вложенные узлы, `suggestKeys(CatalogSource)`, `materialKeys(boolean)` |
 
 Числовые ключи без `range` используют весь конечный диапазон соответствующего
 Java-типа; YAML-число принимает и целые, и дробные значения (точность float/double
@@ -136,8 +136,8 @@ Java-типа; YAML-число принимает и целые, и дробны
 используйте `Config`, `Section` и типизированные узлы. Версия SDK — **0.2.0**;
 скрипт подключения использует её координаты, поэтому при переходе установите
 новую библиотеку в локальный Maven-кэш. Формат манифеста остаётся v1; пакеты
-без новых полей работают как прежде. Пакеты с обязательностью или статическими
-подсказками требуют новой версии MS Studio.
+без новых полей работают как прежде. Пакеты с обязательностью, статическими подсказками или новыми справочниками
+требуют новой версии MS Studio.
 
 В обычном проекте выполните `gradle packageMsStudioExtension`. Готовый файл
 `<имя-проекта>-msstudio-extension.msse` лежит в `build/msstudio-extension/`,
@@ -179,16 +179,60 @@ gradle installMsStudioExtension -PmsstudioExtensionsDir="$HOME/.config/msstudio/
 `build/msstudio-extension/nested-msstudio-extension-0.2.0.msse`.
 Проверки `gradle check` включают также регрессии объектной модели и адаптера.
 
-### Контекстное дополнение ключей YAML
+### Справочники автодополнения
 
-`section.materialKeys(true)` регистрирует дополнение имён ключей этой mapping
-из Bukkit Material, подтверждённых для текущей серверной сборки. `true`
-означает нижний регистр по умолчанию, `false` — исходный. Если набрана хотя бы
-одна ASCII-буква, регистр всей подсказки и вставляемого имени определяется
-последней такой буквой в текущем префиксе у каретки; цифры и `_` не меняют
-регистр. Более конкретный путь имеет приоритет; при равной конкретности
-используется первое объявление. У корня `config.materialKeys(true)` объявляет
-только источник подсказок, без структурного правила корня.
+Тип `CatalogSource` — явный выбор источника из текущей серверной сборки, не
+список, встроенный в SDK. Для имён ключей используйте `suggestKeys` у секции,
+для скалярных значений — `autocomplete` у строкового ключа:
+
+```java
+import su.nnedition.msstudio.extensions.CatalogSource;
+
+config.section("items").suggestKeys(CatalogSource.BUKKIT_MATERIALS, true);
+Section settings = config.section("settings");
+settings.stringKey("material").autocomplete(CatalogSource.BUKKIT_MATERIALS);
+settings.stringKey("sound").autocomplete(CatalogSource.MINECRAFT_SOUNDS);
+settings.stringKey("bukkit_sound").autocomplete(CatalogSource.BUKKIT_SOUNDS);
+settings.stringKey("particle").autocomplete(CatalogSource.BUKKIT_PARTICLES);
+settings.stringKey("effect").autocomplete(CatalogSource.BUKKIT_POTION_EFFECTS);
+```
+
+| Источник | Варианты |
+| --- | --- |
+| `BUKKIT_MATERIALS` | Точные имена Bukkit Material из API ядра, адаптивный регистр |
+| `MINECRAFT_SOUNDS` | Идентификаторы событий Minecraft со своим namespace, например `minecraft:entity.generic.eat` |
+| `BUKKIT_SOUNDS` | Точные имена констант Bukkit Sound, например `ENTITY_GENERIC_EAT`, если есть в этой версии |
+| `BUKKIT_PARTICLES` | Точные имена констант Bukkit Particle |
+| `BUKKIT_POTION_EFFECTS` | Точные имена констант Bukkit PotionEffectType |
+
+Имена берутся из подтверждённых источников текущей версии; Bukkit Sound и
+Minecraft sound event — отдельные форматы, не преобразуемые догадкой.
+Подсказки идентификаторов звуков используют метаданные, а не аудиофайлы:
+они не запускают проигрывание и не скачивают звук. При отсутствии
+подтверждённого справочника нет подстановки данных другой версии.
+
+Только у материалов допускается второй параметр `lowercase`: `true` означает
+нижний регистр, `false` — исходный, пока нет ASCII-букв в префиксе. Если буква
+появилась, регистр всей подсказки и вставляемого имени определяется последней
+ASCII-буквой; цифры и `_` не меняют регистр. `materialKeys(true)` — совместимый
+способ указать тот же источник. Остальные справочники сохраняют канонические
+имена и не принимают настройку регистра.
+
+Для `StringKey` справочник и статический список `autocomplete("fast", "careful")`
+являются взаимоисключающими назначениями: последнее заменяет предыдущее,
+`autocomplete()` снимает подсказки. Источник не делает его автоматически
+валидатором принадлежности каталогу; для ограниченного набора `oneOf` используйте
+явные статические варианты. Справочник для ключей секции заменяется новым
+`suggestKeys`, `clearKeySuggestions()` отключает подсказки. Порядок объявлений
+сохраняется, более конкретный путь имеет приоритет; при равной конкретности
+используется первое объявление. У корня `config.suggestKeys(source)` нет
+фантомного правила mapping.
+
+Третий синтетический [пример](examples/CatalogExampleExtension.java) объявляет
+все пять источников как для имён дочерних ключей, так и для значений полей.
+`gradle packageCatalogExample` создаёт
+`build/msstudio-extension/catalog-msstudio-extension-0.2.0.msse`.
+В архиве только декларации источников, без каталогов, звуковых файлов и JVM.
 
 Динамический Java API пока не реализован; см. [проектирование](../../docs/design/extensions.md).
 

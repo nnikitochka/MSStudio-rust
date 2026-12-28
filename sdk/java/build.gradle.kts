@@ -121,10 +121,13 @@ fun examplePackage(name: String, baseName: String, generator: TaskProvider<JavaE
 
 val exampleManifest = layout.buildDirectory.file("generated/msstudioExample/extension.json")
 val nestedManifest = layout.buildDirectory.file("generated/msstudioNestedExample/extension.json")
+val catalogManifest = layout.buildDirectory.file("generated/msstudioCatalogExample/extension.json")
 val generateExample = exampleGenerator("generateExample", "ExampleExtension", exampleManifest)
 val generateNestedExample = exampleGenerator("generateNestedExample", "NestedExampleExtension", nestedManifest)
+val generateCatalogExample = exampleGenerator("generateCatalogExample", "CatalogExampleExtension", catalogManifest)
 val packageExample = examplePackage("packageExample", "example-msstudio-extension", generateExample, exampleManifest)
 val packageNestedExample = examplePackage("packageNestedExample", "nested-msstudio-extension", generateNestedExample, nestedManifest)
+val packageCatalogExample = examplePackage("packageCatalogExample", "catalog-msstudio-extension", generateCatalogExample, catalogManifest)
 
 // Проверяем фактический установочный ZIP, отдельно от JVM-библиотеки SDK.
 val verifyExamplePackage = tasks.register("verifyExamplePackage") {
