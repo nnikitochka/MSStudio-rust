@@ -5,7 +5,7 @@ mod validation;
 
 pub use manifest::{
     Constraint, KeyCompletion, KeyCompletionSource, MAX_EXTENSIONS, MAX_MANIFEST_BYTES, Manifest,
-    Registry, Rule,
+    Registry, Rule, ScalarSuggestion,
 };
 pub use preferences::DisabledExtensions;
 pub use validation::{Finding, Reason, validate};

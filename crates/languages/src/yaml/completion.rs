@@ -179,6 +179,132 @@ fn material_range(
     caret: usize,
     line_end: usize,
 ) -> Option<Range<usize>> {
+    let mut range = scalar_token_range(pair, key, source, caret, line_end)?;
+    let raw = source.get(range.clone())?;
+    if raw.starts_with(['\'', '"']) {
+        range.start += 1;
+        range.end = range.end.checked_sub(1)?;
+    }
+    let text = source.get(range.clone())?;
+    (range.start <= caret
+        && caret <= range.end
+        && text.len() <= MAX_KEY_BYTES
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(range)
+}
+
+/// Контекст явных скалярных подсказок SDK: полный доказанный путь,
+/// включая сам ключ, и весь заменяемый токен вместе с кавычками.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YamlValueCompletionContext {
+    pub path: Vec<String>,
+    pub range: Range<usize>,
+    pub prefix: String,
+}
+
+pub fn value_completion_context(source: &str, caret: usize) -> Option<YamlValueCompletionContext> {
+    if source.len() > MAX_SOURCE_BYTES || !source.is_char_boundary(caret) || source.contains('\0') {
+        return None;
+    }
+    let line = Line::at(source, caret)?;
+    // Ближайший синтаксический узел перед кареткой (не угадываем ключ
+    // по двоеточию/тексту строки). Для пустого значения это сам separator.
+    let prefix = source.get(line.content..caret)?.trim_end_matches(' ');
+    let (offset, ch) = prefix.char_indices().next_back()?;
+    let start = line.content + offset;
+    let deadline = Instant::now() + PHASE_BUDGET;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_yaml::LANGUAGE.into())
+        .ok()?;
+    let input = Input::original(source);
+    let tree = parse(&mut parser, &input, deadline)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut node = root.descendant_for_byte_range(start, start + ch.len_utf8())?;
+    for _ in 0..MAX_ANCESTRY_NODES {
+        if matches!(node.kind(), "block_mapping_pair" | "flow_pair") {
+            let (key, _) = simple_pair_key(node, &input, true)?;
+            let range = scalar_token_range(node, key, source, caret, line.physical_end)?;
+            let prefix = scalar_prefix(
+                source.get(range.clone())?,
+                caret.checked_sub(range.start)?,
+                false,
+            )?;
+            let mut path = Vec::new();
+            if !value_ancestry(node, &input, source, deadline, Some(&mut path)) {
+                return None;
+            }
+            path.reverse();
+            return Some(YamlValueCompletionContext {
+                path,
+                range,
+                prefix,
+            });
+        }
+        node = node.parent()?;
+    }
+    None
+}
+
+/// При живом уточнении допускаем только изменение прежнего простого
+/// скаляра; структурные символы/plain-разделители закрывают lookup.
+/// Новый Ctrl+Space заново подтверждает CST. Без разбора всего буфера
+/// при каждом символе и без ложного переноса пути на другой ключ.
+pub fn value_completion_prefix(raw: &str, caret: usize) -> Option<String> {
+    scalar_prefix(raw, caret, true)
+}
+
+fn scalar_prefix(raw: &str, caret: usize, editing: bool) -> Option<String> {
+    // 256 байт строка SDK + удвоенные кавычки/JSON escape и обрамление.
+    if raw.len() > 1540 || !raw.is_char_boundary(caret) || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if raw.starts_with('\'') {
+        let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+        let prefix = inner.get(..caret.checked_sub(1)?)?;
+        let decode = |value: &str| {
+            let mut output = String::new();
+            let mut chars = value.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\'' && chars.next()? != '\'' {
+                    return None;
+                }
+                output.push(ch);
+            }
+            Some(output)
+        };
+        decode(inner)?;
+        return decode(prefix);
+    }
+    if raw.starts_with('"') {
+        let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+        let prefix = inner.get(..caret.checked_sub(1)?)?;
+        // Поддерживаем однозначные обычные двойные кавычки/JSON escapes.
+        // Специальные YAML escape, разрезанный escape и многострочные
+        // скаляры не угадываем.
+        serde_json::from_str::<String>(raw).ok()?;
+        return serde_json::from_str(&format!("\"{prefix}\"")).ok();
+    }
+    if editing
+        && !raw
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '+'))
+    {
+        return None;
+    }
+    Some(raw.get(..caret)?.to_owned())
+}
+
+fn scalar_token_range(
+    pair: Node<'_>,
+    key: Node<'_>,
+    source: &str,
+    caret: usize,
+    line_end: usize,
+) -> Option<Range<usize>> {
     let colon = key.next_sibling()?;
     if caret <= colon.end_byte() {
         return None;
@@ -214,21 +340,19 @@ fn material_range(
     if scalar.byte_range() != value.byte_range() {
         return None;
     }
-    let mut range = scalar.byte_range();
-    match scalar.kind() {
-        "plain_scalar" => {}
-        "double_quote_scalar" | "single_quote_scalar" => {
-            range.start += 1;
-            range.end = range.end.checked_sub(1)?;
-        }
-        _ => return None,
+    if !matches!(
+        scalar.kind(),
+        "plain_scalar" | "double_quote_scalar" | "single_quote_scalar"
+    ) {
+        return None;
     }
-    let text = source.get(range.clone())?;
-    (range.start <= caret
-        && caret <= range.end
-        && text.len() <= MAX_KEY_BYTES
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    .then_some(range)
+    let range = scalar.byte_range();
+    let inner = if scalar.kind() == "plain_scalar" {
+        range.clone()
+    } else {
+        (range.start + 1)..range.end.checked_sub(1)?
+    };
+    (inner.start <= caret && caret <= inner.end).then_some(range)
 }
 
 /// Разворачивает только синтаксические обёртки, а не значения alias.
@@ -383,10 +507,20 @@ fn collection_key(pair: Node<'_>) -> bool {
 }
 
 fn material_ancestry(
+    current: Node<'_>,
+    input: &Input<'_>,
+    source: &str,
+    deadline: Instant,
+) -> bool {
+    value_ancestry(current, input, source, deadline, None)
+}
+
+fn value_ancestry(
     mut current: Node<'_>,
     input: &Input<'_>,
     source: &str,
     deadline: Instant,
+    mut path: Option<&mut Vec<String>>,
 ) -> bool {
     let mut remaining = MAX_VISITED_NODES;
     let mut needs_validation = false;
@@ -401,8 +535,14 @@ fn material_ancestry(
             "block_mapping" | "flow_mapping" => {
                 // Сам путь по-прежнему должен состоять из однозначных
                 // простых явно заданных пар. Исключения только у соседей.
-                if simple_pair_key(current, input, true).is_none() {
+                let Some((_, name)) = simple_pair_key(current, input, true) else {
                     return false;
+                };
+                if let Some(path) = path.as_mut() {
+                    if path.len() == MAX_MAPPING_DEPTH {
+                        return false;
+                    }
+                    path.push(name.to_owned());
                 }
                 let mut keys = HashSet::new();
                 for child in parent.named_children(&mut parent.walk()) {
@@ -444,7 +584,12 @@ fn material_ancestry(
                     return false;
                 }
             }
-            "block_sequence" | "flow_sequence" => {}
+            "block_sequence" | "flow_sequence" => {
+                // SDK v1 проходит только mapping, а не элементы списка.
+                if path.is_some() {
+                    return false;
+                }
+            }
             "stream" => {
                 return current.kind() == "document"
                     && only_structure(parent, current, &mut remaining, deadline)

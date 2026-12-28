@@ -1,5 +1,9 @@
-use std::path::{Component, Path};
+use std::{
+    borrow::Cow,
+    path::{Component, Path},
+};
 
+use saphyr::Scalar;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -17,6 +21,8 @@ pub struct Manifest {
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     key_completions: Vec<KeyCompletion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    value_completions: Vec<ValueCompletion>,
 }
 
 /// Декларативный источник подсказок имён ключей YAML mapping.
@@ -43,6 +49,71 @@ impl KeyCompletion {
 
     pub fn source(&self) -> KeyCompletionSource {
         self.source
+    }
+}
+
+/// Явная подсказка скалярного значения, не меняющая валидацию.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueCompletion {
+    path: Vec<String>,
+    values: Vec<ScalarSuggestion>,
+}
+
+/// Только типизированные скаляры JSON; никаких исполняемых источников.
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum ScalarSuggestion {
+    Boolean(bool),
+    Number(serde_json::Number),
+    String(String),
+}
+
+impl ScalarSuggestion {
+    fn scalar(&self) -> Option<Scalar<'_>> {
+        match self {
+            Self::Boolean(value) => Some(Scalar::Boolean(*value)),
+            Self::String(value) if value.len() <= 256 && !value.chars().any(char::is_control) => {
+                Some(Scalar::String(Cow::Borrowed(value)))
+            }
+            Self::Number(value) => {
+                if let Some(integer) = value.as_i64() {
+                    Some(Scalar::Integer(integer))
+                } else if value.is_f64() {
+                    let number = value.as_f64()?;
+                    if !number.is_finite() {
+                        return None;
+                    }
+                    Some(Scalar::FloatingPoint(number.into()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn satisfies(&self, constraint: &Constraint) -> bool {
+        self.scalar().is_some_and(|scalar| {
+            crate::validation::scalar_violation(&scalar, constraint).is_none()
+        })
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::Boolean(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(value) => value.clone(),
+        }
+    }
+
+    /// Кавычки у строк всегда сохраняют тип, включая "true", числа и
+    /// пробелы. Одинарные кавычки YAML экранируются удвоением.
+    pub fn yaml_literal(&self) -> String {
+        match self {
+            Self::String(value) => format!("'{}'", value.replace('\'', "''")),
+            _ => self.display(),
+        }
     }
 }
 
@@ -142,6 +213,33 @@ impl Manifest {
                 return Err("invalid_key_completion_path");
             }
         }
+        if manifest.value_completions.len() > MAX_RULES {
+            return Err("invalid_value_completions");
+        }
+        for (index, completion) in manifest.value_completions.iter().enumerate() {
+            let Some(rule) = manifest
+                .rules
+                .iter()
+                .find(|rule| rule.path == completion.path)
+            else {
+                return Err("invalid_value_completion_path");
+            };
+            if manifest.value_completions[..index]
+                .iter()
+                .any(|old| old.path == completion.path)
+            {
+                return Err("duplicate_value_completion_path");
+            }
+            if completion.values.is_empty() || completion.values.len() > 128 {
+                return Err("invalid_value_completions");
+            }
+            for (index, value) in completion.values.iter().enumerate() {
+                if !value.satisfies(&rule.constraint) || completion.values[..index].contains(value)
+                {
+                    return Err("invalid_value_completion_scalar");
+                }
+            }
+        }
         Ok(manifest)
     }
 
@@ -160,15 +258,34 @@ impl Manifest {
     pub fn key_completion(&self, mapping_path: &[String]) -> Option<&KeyCompletion> {
         self.key_completions
             .iter()
-            .filter(|rule| {
-                rule.path.len() == mapping_path.len()
-                    && rule
-                        .path
-                        .iter()
-                        .zip(mapping_path)
-                        .all(|(expected, actual)| expected == "*" || expected == actual)
-            })
+            .filter(|rule| path_matches(&rule.path, mapping_path))
             .min_by_key(|rule| rule.path.iter().filter(|part| *part == "*").count())
+    }
+
+    pub fn has_value_completions(&self) -> bool {
+        !self.value_completions.is_empty()
+    }
+
+    /// Самая конкретная явно объявленная подсказка. Валидация применяет
+    /// ВСЕ совпавшие правила: предлагаемые значения должны пройти каждое.
+    pub fn value_suggestions(&self, path: &[String]) -> Option<Vec<&ScalarSuggestion>> {
+        let completion = self
+            .value_completions
+            .iter()
+            .filter(|rule| path_matches(&rule.path, path))
+            .min_by_key(|rule| rule.path.iter().filter(|part| *part == "*").count())?;
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| path_matches(&rule.path, path))
+            .collect();
+        Some(
+            completion
+                .values
+                .iter()
+                .filter(|value| rules.iter().all(|rule| value.satisfies(&rule.constraint)))
+                .collect(),
+        )
     }
 
     pub fn matches(&self, relative: &Path) -> bool {
@@ -180,6 +297,14 @@ impl Manifest {
             })
             .eq(self.file.iter().map(|part| Some(part.as_str())))
     }
+}
+
+fn path_matches(expected: &[String], actual: &[String]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(expected, actual)| expected == "*" || expected == actual)
 }
 
 fn valid_config_path(path: &[String]) -> bool {

@@ -9,8 +9,9 @@ mod scalars;
 mod validate;
 
 pub use completion::{
-    YamlKeyCompletionContext, YamlMaterialValueContext, key_completion_context,
-    material_value_context,
+    YamlKeyCompletionContext, YamlMaterialValueContext, YamlValueCompletionContext,
+    key_completion_context, material_value_context, value_completion_context,
+    value_completion_prefix,
 };
 pub use reason::YamlDiagnosticReason;
 pub use scalars::{YamlScalarValue, scalar_values};

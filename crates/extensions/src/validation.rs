@@ -121,36 +121,50 @@ impl Validator {
 
 fn violation<'a>(data: &YamlData<'a, MarkedYaml<'a>>, constraint: &Constraint) -> Option<Reason> {
     match (constraint, data) {
-        // Пустая секция допустима и означает отсутствие переопределений.
-        (Constraint::Mapping, YamlData::Mapping(_) | YamlData::Value(Scalar::Null)) => None,
-        (Constraint::Mapping, _) => Some(Reason::Mapping),
+        (Constraint::Mapping, YamlData::Mapping(_)) => None,
         (Constraint::Sequence, YamlData::Sequence(_)) => None,
-        (Constraint::Sequence, _) => Some(Reason::Sequence),
-        (Constraint::Boolean, YamlData::Value(Scalar::Boolean(_))) => None,
-        (Constraint::Boolean, _) => Some(Reason::Boolean),
-        (Constraint::String, YamlData::Value(Scalar::String(_))) => None,
-        (Constraint::String, _) => Some(Reason::String),
+        (_, YamlData::Value(scalar)) => scalar_violation(scalar, constraint),
+        _ => Some(expected_scalar(constraint)),
+    }
+}
+
+fn expected_scalar(constraint: &Constraint) -> Reason {
+    match constraint {
+        Constraint::Mapping => Reason::Mapping,
+        Constraint::Sequence => Reason::Sequence,
+        Constraint::Boolean => Reason::Boolean,
+        Constraint::String | Constraint::OneOf { .. } => Reason::String,
+        Constraint::Integer { .. } => Reason::Integer,
+        Constraint::Number { .. } => Reason::Number,
+    }
+}
+
+/// Единая проверка типа/диапазона для YAML и типизированной подсказки.
+pub(crate) fn scalar_violation(scalar: &Scalar<'_>, constraint: &Constraint) -> Option<Reason> {
+    match (constraint, scalar) {
+        // Пустая секция означает отсутствие переопределений.
+        (Constraint::Mapping, Scalar::Null) => None,
+        (Constraint::Boolean, Scalar::Boolean(_)) => None,
+        (Constraint::String, Scalar::String(_)) => None,
         (
             Constraint::OneOf {
                 values,
                 ignore_case,
             },
-            YamlData::Value(Scalar::String(value)),
+            Scalar::String(value),
         ) => (!values.iter().any(|v| {
             v == value.as_ref() || *ignore_case && v.eq_ignore_ascii_case(value.as_ref())
         }))
         .then_some(Reason::OneOf),
-        (Constraint::OneOf { .. }, _) => Some(Reason::String),
-        (Constraint::Integer { min, max }, YamlData::Value(Scalar::Integer(value))) => {
-            (!(min..=max).contains(&value)).then_some(Reason::OutOfRange)
+        (Constraint::Integer { min, max }, Scalar::Integer(value)) => {
+            (!(min..=max).contains(value)).then_some(Reason::OutOfRange)
         }
-        (Constraint::Integer { .. }, _) => Some(Reason::Integer),
-        (Constraint::Number { min, max }, YamlData::Value(Scalar::Integer(value))) => {
+        (Constraint::Number { min, max }, Scalar::Integer(value)) => {
             (!(*min..=*max).contains(&(*value as f64))).then_some(Reason::OutOfRange)
         }
-        (Constraint::Number { min, max }, YamlData::Value(Scalar::FloatingPoint(value))) => {
+        (Constraint::Number { min, max }, Scalar::FloatingPoint(value)) => {
             (!(*min..=*max).contains(&value.0)).then_some(Reason::OutOfRange)
         }
-        (Constraint::Number { .. }, _) => Some(Reason::Number),
+        _ => Some(expected_scalar(constraint)),
     }
 }
