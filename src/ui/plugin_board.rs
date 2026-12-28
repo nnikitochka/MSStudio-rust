@@ -484,7 +484,15 @@ impl Studio {
                     body.status,
                     Layout::left_to_right(Align::Center),
                 );
-                let text = status_text(&model, t);
+                let mut text = status_text(&model, t);
+                if scene.is_some_and(|scene| !scene.graph.nodes.is_empty())
+                    && view.camera.zoom < 0.42
+                    && !model.updating
+                    && model.failure.is_none()
+                {
+                    text.push_str(" · ");
+                    text.push_str(t.text(Key::PluginBoardOverview));
+                }
                 let ink = if model.failure.is_some() {
                     palette.danger
                 } else {

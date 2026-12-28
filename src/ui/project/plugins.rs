@@ -162,9 +162,9 @@ impl Studio {
             header.right_center() - vec2(metrics::PROJECT_HEADER_TOOLBAR_INSET + size / 2., 0.),
             vec2(size, size),
         );
-        let status = super::header_notice(ui, header, hide, panel.notice, self);
-        let dependencies = status.translate(vec2(-size, 0.));
-        let title_rect = header.with_max_x(dependencies.left().max(header.left()));
+        let dependencies = hide.translate(vec2(-size, 0.));
+        let status = super::header_notice(ui, header, dependencies, panel.notice, self);
+        let title_rect = header.with_max_x(status.left().max(header.left()));
         text(
             &ui.painter().with_clip_rect(title_rect),
             header.left_center() + vec2(metrics::PROJECT_HEADER_LABEL_INSET, 0.),

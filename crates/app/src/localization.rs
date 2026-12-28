@@ -716,6 +716,7 @@ keys! {
     PluginBoardPhaseLegacy => "plugin_board.phase_legacy",
     PluginBoardFocus => "plugin_board.focus",
     PluginBoardCanvasHint => "plugin_board.canvas_hint",
+    PluginBoardOverview => "plugin_board.overview",
     PluginBoardNone => "plugin_board.none",
     PluginBoardSearch => "plugin_board.search",
     MaterialsOpen => "materials.open",
