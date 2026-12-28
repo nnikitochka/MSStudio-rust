@@ -27,6 +27,7 @@ pub enum Icon {
     Plus,
     Folder,
     Related,
+    DependencyGraph,
     LogFolder,
     Configuration,
     File,

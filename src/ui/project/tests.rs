@@ -478,6 +478,14 @@ fn plugin_dividers_do_not_select_adjacent_rows_or_accept_file_drops() {
             selected: false,
             active: false,
         },
+        dependencies: Control {
+            label: Key::PluginBoardOpen,
+            icon: Icon::DependencyGraph,
+            action: Action::OpenPluginDependencies(root),
+            enabled: true,
+            selected: false,
+            active: false,
+        },
         notice: None,
     };
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(300., 400.));

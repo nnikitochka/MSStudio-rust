@@ -14,6 +14,7 @@ const MAX_FIELD: usize = 256;
 const MAX_DESCRIPTION: usize = 1024;
 const MAX_AUTHORS: usize = 32;
 const MAX_DEPENDENCIES: usize = 128;
+const MAX_PROVIDES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,14 +59,14 @@ impl PluginFileState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginLoadPhase {
     Bootstrap,
     Server,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginLoadOrder {
     Before,
@@ -73,7 +74,7 @@ pub enum PluginLoadOrder {
     Omit,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Ord, PartialOrd)]
 #[serde(deny_unknown_fields)]
 pub struct PluginDependency {
     pub name: String,
@@ -110,6 +111,9 @@ pub struct PluginManifest {
     pub loader: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
+    /// Имена, которые дескриптор явно предоставляет вместо своего.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<PluginDependency>,
 }
@@ -136,6 +140,11 @@ impl PluginManifest {
                 .as_deref()
                 .is_none_or(|text| description(text) == Some(text))
             && self.authors.len() <= MAX_AUTHORS
+            && self.provides.len() <= MAX_PROVIDES
+            && self
+                .provides
+                .iter()
+                .all(|name| field(name) == Some(name.as_str()))
             && self.dependencies.len() <= MAX_DEPENDENCIES
             && self
                 .dependencies
@@ -166,6 +175,11 @@ impl PluginManifest {
                 .sum::<usize>()
             + self
                 .authors
+                .iter()
+                .map(|name| std::mem::size_of::<String>() + name.len())
+                .sum::<usize>()
+            + self
+                .provides
                 .iter()
                 .map(|name| std::mem::size_of::<String>() + name.len())
                 .sum::<usize>()

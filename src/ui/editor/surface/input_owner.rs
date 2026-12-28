@@ -99,6 +99,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::OpenRunSettings(_)
         | Action::OpenSettings
         | Action::OpenMaterials(_)
+        | Action::OpenPluginDependencies(_)
         | Action::RunServer(_)
         | Action::RerunServer(..)
         | Action::ShowServerConsole(_)

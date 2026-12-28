@@ -42,7 +42,7 @@ pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CACHE_FILE: &str = "artifacts.json";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3; // v3 сохраняет provides и не принимает неполную старую схему
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_BYTES: usize = 768 * 1024;
 const MAX_PLUGIN_ENTRIES: usize = 4096;
@@ -65,6 +65,19 @@ impl BuildArtifacts {
             core: CoreDetection::Incomplete,
             plugins: Vec::new(),
             plugins_complete: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        core: CoreDetection,
+        plugins: Vec<PluginJar>,
+        plugins_complete: bool,
+    ) -> Self {
+        Self {
+            core,
+            plugins,
+            plugins_complete,
         }
     }
 

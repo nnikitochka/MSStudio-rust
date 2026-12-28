@@ -37,7 +37,7 @@ mod server_core;
 mod server_launch;
 mod server_plugins;
 mod server_preflight;
-mod stored_path;
+pub(crate) mod stored_path;
 #[cfg(test)]
 mod tests;
 mod trash;
@@ -233,6 +233,12 @@ impl ServerRoot {
     /// Снимок последней проверки; простой список проектов не запускает её.
     pub fn artifacts(&self) -> Option<&BuildArtifacts> {
         self.artifacts.as_deref()
+    }
+
+    pub fn confirmed_artifacts_arc(&self) -> Option<Arc<BuildArtifacts>> {
+        (!self.artifacts_stale)
+            .then(|| self.artifacts.clone())
+            .flatten()
     }
 
     pub fn confirmed_artifacts(&self) -> Option<&BuildArtifacts> {

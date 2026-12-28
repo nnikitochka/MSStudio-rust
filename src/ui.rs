@@ -38,6 +38,7 @@ mod materials;
 mod modal_action;
 mod naming;
 mod notifications;
+mod plugin_board;
 mod problems;
 mod project;
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -92,6 +93,7 @@ pub(crate) struct Studio {
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
     color_workbench_font: color_workbench::FontPreview,
+    plugin_board_view: plugin_board::View,
     completion: editor::completion::CompletionUi,
     file_drop_position: Option<eframe::egui::Pos2>,
     file_drops: file_drop::DropQueue,
@@ -317,6 +319,7 @@ impl Studio {
             image_texture: Default::default(),
             color_preview: Default::default(),
             color_workbench_font: Default::default(),
+            plugin_board_view: Default::default(),
             completion: Default::default(),
             file_drop_position: None,
             file_drops: file_drop::DropQueue::default(),
@@ -724,6 +727,21 @@ impl Studio {
             {
                 self.project_io.submit_build(&self.io_host, request);
             }
+        }
+        let now = Instant::now();
+        self.presentation.sync_plugin_board(now);
+        if let Some(result) = self.project_io.take_plugin_board_completed() {
+            self.presentation.complete_plugin_board(result);
+            context.request_repaint();
+        }
+        if !self.project_io.plugin_board_pending()
+            && let Some(request) = self.presentation.take_plugin_board_request()
+        {
+            self.project_io.submit_plugin_board(&self.io_host, request);
+            context.request_repaint();
+        }
+        if let Some(delay) = self.presentation.plugin_board_deadline(now) {
+            context.request_repaint_after(delay);
         }
         let watch_scope = self.presentation.logs_watch_scope();
         if let Some(event) = self.project_io.poll_log_watch(&self.io_host, watch_scope)

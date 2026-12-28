@@ -120,6 +120,8 @@ impl Presentation {
             } else {
                 DialogWindowKind::RunSettings
             })
+        } else if self.plugin_board_open() {
+            Some(DialogWindowKind::PluginDependencies)
         } else if self.projects.materials.is_some() {
             Some(DialogWindowKind::Materials)
         } else if self
