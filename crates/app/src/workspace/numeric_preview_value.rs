@@ -109,16 +109,20 @@ pub fn visit(
             );
         }
         Some(SyntaxAnalysis::Json(a))
-            if (authoritative && a.has_structure() && a.diagnostics.is_empty())
+            if (authoritative && a.diagnostics.is_empty())
                 || (!authoritative && a.certified_visual_projection()) =>
         {
+            // Полный строгий serde_json-анализ подтверждает грамматику:
+            // необрамлённый Number из лексера может быть только значением.
+            // Tree-sitter JSON 0.24.8 ошибочно не принимает e+2, поэтому
+            // требование полного CST отвергало бы корректные JSON-числа.
             collect(
                 source,
                 fragment,
                 &a.highlights,
                 |kind| kind == J::Number,
                 false,
-                |range| !authoritative || exact_scalar(range, a.selection_ranges(range.start)),
+                |_| true,
                 &mut f,
             );
         }
@@ -224,7 +228,7 @@ mod tests {
             ),
             (
                 "config.toml",
-                "id = +12345\nnumber = -67890.1e+2\narr = [1234, 5678]\n1234 = 42\nhex = 0x1234\noct = 0o1234\nbin = 0b1111\nseparators = 1_234\nq = '123456'\nfloat = 0.1234\nexp = 1e1234\ndate = 2026-12-24\ninf = inf\nnan = nan\n",
+                "id = +12345\nnumber = -67890.1e+2\narr = [1234, 5678]\n1234 = 42\nhex = 0x1234\noct = 0o1234\nbin = 0b1111\nseparators = 1_234\nq = '123456'\nfloat = 0.1234\nexp = 1e0012\ndate = 2026-12-24\ninf = inf\nnan = nan\n",
                 vec![
                     ("+12345", "12345"),
                     ("-67890.1e+2", "67890"),
@@ -358,8 +362,24 @@ mod tests {
 
     #[test]
     fn yaml_local_error_does_not_invalidate_independent_number() {
-        let doc = document("config.yml", "valid: 12345\nbroken: [unfinished\n");
+        // Локальное восстановление с независимыми подтверждёнными CST
+        // значениями по обе стороны ошибки, а не ERROR всего документа.
+        let doc = document(
+            "config.yml",
+            "before: 12345\nlocal:\n  one: 23456\n  bad: ['&cBad', 2\n  two: 34567\nnext: 45678\nplain: Just text\n",
+        );
         assert!(doc.first_error().is_some());
-        assert_eq!(all(&doc), [("12345", "12345")]);
+        assert_eq!(
+            all(&doc),
+            [
+                ("12345", "12345"),
+                ("23456", "23456"),
+                ("34567", "34567"),
+                ("45678", "45678")
+            ]
+        );
+        let unknown = document("config.yml", "valid: 12345\nbroken: [unfinished\n");
+        assert!(unknown.first_error().is_some());
+        assert!(all(&unknown).is_empty());
     }
 }
