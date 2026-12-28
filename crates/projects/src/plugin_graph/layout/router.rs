@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 
 use super::layers::{Component, Topology};
 use super::{BoardLayout, LayoutEdge, WorldPoint, WorldRect};
@@ -81,7 +81,7 @@ pub(super) fn place(
             ));
         }
     }
-    let express_count = assign_tracks(&mut express, 1);
+    let express_count = assign_tracks(&mut express, 1, false);
     for interval in express {
         routes[interval.route].express_y = Some(interval.track as i32 * PORT_PITCH);
     }
@@ -219,8 +219,8 @@ impl Channel {
     }
 
     fn place(&mut self, x: i32, routes: &mut [RouteData]) -> i32 {
-        let up_count = assign_tracks(&mut self.up, TRACK_REUSE_CLEARANCE);
-        let down_count = assign_tracks(&mut self.down, TRACK_REUSE_CLEARANCE);
+        let up_count = assign_tracks(&mut self.up, TRACK_REUSE_CLEARANCE, true);
+        let down_count = assign_tracks(&mut self.down, TRACK_REUSE_CLEARANCE, true);
         let first_x = x + TRACK_MARGIN;
         let count = up_count + down_count;
         for interval in &self.up {
@@ -253,8 +253,19 @@ fn assign_leg(route: &mut RouteData, leg: Leg, x: i32) {
     }
 }
 
-fn assign_tracks(intervals: &mut [Interval], clearance: i32) -> usize {
+fn assign_tracks(intervals: &mut [Interval], clearance: i32, ordered_channel: bool) -> usize {
     intervals.sort_unstable_by_key(|interval| (interval.low, interval.high, interval.route));
+    // Если порядок обоих концов монотонен, можно избежать пересечений
+    // в однонаправленном канале. Переиспользование нижней полосы при
+    // ещё занятых верхних меняет порядок путей в веере и создаёт лишний
+    // мостик. Немонотонные каналы сохраняют компактную раскраску интервалов.
+    if ordered_channel
+        && intervals
+            .windows(2)
+            .all(|pair| pair[0].high <= pair[1].high)
+    {
+        return assign_ordered_tracks(intervals, clearance);
+    }
     let mut next_track = 0;
     let mut busy = BinaryHeap::<Reverse<(i32, usize)>>::new();
     let mut free = BinaryHeap::<Reverse<usize>>::new();
@@ -278,6 +289,29 @@ fn assign_tracks(intervals: &mut [Interval], clearance: i32) -> usize {
         busy.push(Reverse((interval.high, track)));
     }
     next_track
+}
+
+fn assign_ordered_tracks(intervals: &mut [Interval], clearance: i32) -> usize {
+    let mut busy = BinaryHeap::<Reverse<(i32, usize)>>::new();
+    let mut occupied = BTreeSet::new();
+    let mut count = 0;
+    for interval in intervals {
+        while let Some(&Reverse((until, track))) = busy.peek() {
+            if until + clearance > interval.low {
+                break;
+            }
+            busy.pop();
+            occupied.remove(&track);
+        }
+        // Все пересекающиеся по вертикальной проекции предшественники
+        // остаются в порядке полос. Раздельные группы начинают с нуля.
+        let track = occupied.last().map_or(0, |track| track + 1);
+        interval.track = track;
+        count = count.max(track + 1);
+        occupied.insert(track);
+        busy.push(Reverse((interval.high, track)));
+    }
+    count
 }
 
 fn points(route: RouteData, source: WorldRect, target: WorldRect) -> Vec<WorldPoint> {

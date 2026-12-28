@@ -48,30 +48,46 @@ fn long_route_stays_outside_other_columns() {
     assert!(route[3].x > board.cards[1].right());
 }
 
-#[test]
-fn nonplanar_board_retains_every_route_with_clear_bridge_space() {
-    let edges: Vec<_> = (0..3)
-        .flat_map(|source| (3..6).map(move |target| edge(source, target)))
-        .collect();
-    let board = checked(6, &edges);
-    let mut crossings = 0;
-    for (i, route) in board.routes.iter().enumerate() {
+fn crossing_count(board: &BoardLayout) -> usize {
+    let mut count = 0;
+    for route in &board.routes {
         for h in route.points.windows(2).step_by(2) {
-            for other in board.routes.iter().skip(i + 1) {
+            for other in board.routes.iter().filter(|other| other.edge != route.edge) {
                 for v in other.points.windows(2).skip(1).step_by(2) {
                     if h[0].x.min(h[1].x) < v[0].x
                         && h[0].x.max(h[1].x) > v[0].x
                         && v[0].y.min(v[1].y) < h[0].y
                         && v[0].y.max(v[1].y) > h[0].y
                     {
-                        crossings += 1;
+                        count += 1;
                     }
                 }
             }
         }
     }
-    assert!(crossings > 0);
+    count
+}
+
+#[test]
+fn nonplanar_board_retains_every_route_with_clear_bridge_space() {
+    let edges: Vec<_> = (0..3)
+        .flat_map(|source| (3..6).map(move |target| edge(source, target)))
+        .collect();
+    let board = checked(6, &edges);
+    assert!(crossing_count(&board) > 0);
     assert_eq!(board.routes.len(), 9);
+}
+
+#[test]
+fn ordered_fans_do_not_create_avoidable_crossings_when_tracks_become_free() {
+    for count in [7, 32, 128] {
+        let incoming: Vec<_> = (1..=count).map(|id| edge(id, 0)).collect();
+        let outgoing: Vec<_> = (1..=count).map(|id| edge(0, id)).collect();
+        for edges in [incoming, outgoing] {
+            let board = checked(count + 1, &edges);
+            assert_eq!(crossing_count(&board), 0, "веер из {count} связей");
+        }
+    }
 }
 
 #[test]
