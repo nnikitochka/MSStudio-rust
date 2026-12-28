@@ -180,6 +180,7 @@ pub fn download_java(
         package,
         destination,
         server_root,
+        protected_roots,
         cancel,
         report,
         |writer: &mut dyn Write| transfer.archive(package, writer),

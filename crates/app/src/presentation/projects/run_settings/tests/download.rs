@@ -63,7 +63,7 @@ fn java_catalog_error_notifies_and_retries_without_download() {
     });
     let model = state.run_settings_model().unwrap();
     let download = model.download.unwrap();
-    assert_eq!(download.notice, Some(Key::JavaDownloadNetwork));
+    assert!(download.notice == Some(Key::JavaDownloadNetwork));
     assert!(!download.can_start);
     assert!(
         state
