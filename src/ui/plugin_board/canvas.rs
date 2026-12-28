@@ -38,6 +38,40 @@ impl<'a> Scene<'a> {
         let index = self.relations[edge];
         (index, &self.graph.relations[index])
     }
+
+    pub(super) fn initial_card(self) -> Option<WorldRect> {
+        let local = |node| {
+            self.nodes
+                .map_or(Some(node), |nodes| nodes.binary_search(&node).ok())
+        };
+        let edges = self.relations.iter().filter_map(|&index| {
+            let relation = self.graph.relations.get(index)?;
+            Some((local(relation.source)?, local(relation.target)?))
+        });
+        initial_card(self.layout, edges)
+    }
+}
+
+/// При первом открытии большой карты показываем наиболее связанный узел.
+/// Степень считаем по видимым стрелкам, без искусственных транзитивных рёбер.
+/// При равенстве сохраняем прежний детерминированный порядок слева направо.
+fn initial_card(
+    layout: &BoardLayout,
+    edges: impl Iterator<Item = (usize, usize)>,
+) -> Option<WorldRect> {
+    let mut degree = vec![0usize; layout.cards.len()];
+    for (from, to) in edges {
+        if from != to && from < degree.len() && to < degree.len() {
+            degree[from] += 1;
+            degree[to] += 1;
+        }
+    }
+    layout
+        .cards
+        .iter()
+        .enumerate()
+        .min_by_key(|&(index, card)| (std::cmp::Reverse(degree[index]), card.x, card.y, index))
+        .map(|(_, card)| *card)
 }
 
 #[derive(Clone, Copy)]
@@ -79,15 +113,20 @@ impl Camera {
         }
     }
 
-    pub fn prepare_scene(&mut self, view: Rect, layout: &BoardLayout) {
+    pub fn prepare_scene(
+        &mut self,
+        view: Rect,
+        layout: &BoardLayout,
+        anchor: impl FnOnce() -> Option<WorldRect>,
+    ) {
         self.prepare(view, layout.bounds);
         if std::mem::take(&mut self.initial)
             && self.zoom < 0.70
-            && let Some(card) = layout.cards.iter().min_by_key(|card| (card.x, card.y))
+            && let Some(card) = anchor()
         {
-            // В большой карте начинаем с читаемой карточки, но не
-            // центрируем край графа за счёт пустой половины холста.
-            self.center_card(*card, view);
+            // Показываем читаемый связанный узел, ограничивая пустые поля.
+            // Замыкание вычисляет степень только один раз при открытии.
+            self.center_card(card, view);
             let inset = WORLD_INSET.min(view.size().min_elem() * 0.07);
             let horizontal = ((view.width() - 2. * inset).max(1.) / card.width.max(1) as f32)
                 .clamp(MIN_ZOOM, MAX_ZOOM);
@@ -685,7 +724,7 @@ pub(super) fn show(
     if !view.is_positive() {
         return None;
     }
-    camera.prepare_scene(view, scene.layout);
+    camera.prepare_scene(view, scene.layout, || scene.initial_card());
     let response: Response = ui.interact(
         view,
         ui.make_persistent_id("dependency-board-canvas"),
@@ -858,7 +897,7 @@ mod tests {
             },
         };
         let mut camera = Camera::default();
-        camera.prepare_scene(view, &layout);
+        camera.prepare_scene(view, &layout, || initial_card(&layout, std::iter::empty()));
         assert!(camera.zoom >= 0.85);
         assert!(view.contains(camera.rect(view, layout.cards[0]).center()));
         let origin = camera.screen(view, 0., 0.);
@@ -866,7 +905,9 @@ mod tests {
         assert!((origin.y - view.top() - WORLD_INSET).abs() < 0.01);
         let mut compact = Camera::default();
         let narrow = Rect::from_min_size(Pos2::ZERO, vec2(140., 100.));
-        compact.prepare_scene(narrow, &layout);
+        compact.prepare_scene(narrow, &layout, || {
+            initial_card(&layout, std::iter::empty())
+        });
         let card = compact.rect(narrow, layout.cards[0]);
         assert!(card.left() >= narrow.left() && card.right() <= narrow.right());
         assert!(compact.zoom >= 0.42);
@@ -879,10 +920,92 @@ mod tests {
         assert!(card.left() >= narrow.left() && card.left() < narrow.right());
         assert!(card.top() >= narrow.top() && card.top() < narrow.bottom());
         camera.fit();
-        camera.prepare_scene(view, &layout);
+        camera.prepare_scene(view, &layout, || initial_card(&layout, std::iter::empty()));
         assert!(camera.zoom < 0.2);
-        camera.prepare_scene(view, &layout);
+        camera.prepare_scene(view, &layout, || initial_card(&layout, std::iter::empty()));
         assert!(camera.zoom < 0.2);
+    }
+
+    #[test]
+    fn initial_camera_prefers_connected_hub_over_peripheral_component() {
+        let layout = BoardLayout {
+            cards: vec![
+                WorldRect {
+                    x: 32,
+                    y: 32,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 320,
+                    y: 32,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 1500,
+                    y: 750,
+                    width: 208,
+                    height: 120,
+                },
+                WorldRect {
+                    x: 1200,
+                    y: 620,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 2000,
+                    y: 810,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 2000,
+                    y: 950,
+                    width: 208,
+                    height: 60,
+                },
+            ],
+            routes: vec![],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 2400,
+                height: 1400,
+            },
+        };
+        let links = [(0, 1), (3, 2), (2, 4), (2, 5)];
+        assert_eq!(
+            initial_card(&layout, links.into_iter()),
+            Some(layout.cards[2])
+        );
+        assert_eq!(
+            initial_card(&layout, std::iter::empty()),
+            Some(layout.cards[0])
+        );
+        assert_eq!(
+            initial_card(&layout, [(4, 4)].into_iter()),
+            Some(layout.cards[0])
+        );
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(780., 520.));
+        let mut camera = Camera::default();
+        camera.prepare_scene(view, &layout, || initial_card(&layout, links.into_iter()));
+        assert!(camera.zoom >= 0.85);
+        assert!(view.contains(camera.rect(view, layout.cards[2]).center()));
+        assert!(!view.intersects(camera.rect(view, layout.cards[0])));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(140., 100.));
+        let mut compact = Camera::default();
+        compact.prepare_scene(narrow, &layout, || initial_card(&layout, links.into_iter()));
+        let card = compact.rect(narrow, layout.cards[2]);
+        assert!(card.left() >= narrow.left() && card.right() <= narrow.right());
+        assert!(card.top() >= narrow.top() && card.top() < narrow.bottom());
+        camera.prepare_scene(view, &layout, || panic!("повторный подсчёт степени"));
+        camera.fit();
+        camera.prepare_scene(view, &layout, || {
+            panic!("явное вписывание не выбирает узел")
+        });
+        assert!(camera.zoom < 0.4);
     }
 
     #[test]

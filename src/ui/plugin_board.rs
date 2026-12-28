@@ -586,7 +586,8 @@ impl Studio {
         );
         let scene = scene(model);
         if let (Some(scene), Some(canvas)) = (scene, body.canvas) {
-            view.camera.prepare_scene(canvas, scene.layout);
+            view.camera
+                .prepare_scene(canvas, scene.layout, || scene.initial_card());
         }
         let mut board_actions = Vec::new();
         toolbar(

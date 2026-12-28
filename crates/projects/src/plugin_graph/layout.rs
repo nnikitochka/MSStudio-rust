@@ -1,8 +1,10 @@
 //! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
 
 mod channels;
+mod hub;
 mod layers;
 mod ordering;
+mod quality;
 mod router;
 mod shortest;
 mod validation;
@@ -127,6 +129,7 @@ fn build_layout(
     };
     let mut component_sizes = Vec::with_capacity(topology.components.len());
     let mut budget = shortest::Budget::default();
+    let mut hub_budget = hub::Budget::default();
     for component in &topology.components {
         if cancelled() {
             return Err(LayoutError::Cancelled);
@@ -134,7 +137,16 @@ fn build_layout(
         let size = router::place(component, topology, edges, &mut result);
         component_sizes.push(if shorten {
             let size = shortest::improve(component, &mut result, size, &mut budget, cancelled)?;
-            channels::tighten(component, &mut result, size)
+            let size = channels::tighten(component, &mut result, size);
+            hub::try_component(
+                component,
+                topology,
+                edges,
+                &mut result,
+                size,
+                &mut hub_budget,
+                cancelled,
+            )?
         } else {
             size
         });

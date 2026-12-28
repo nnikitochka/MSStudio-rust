@@ -74,6 +74,19 @@ impl Grid {
         xs.dedup();
         ys.sort_unstable();
         ys.dedup();
+        let mut grid = Self::from_axes(component, board, xs, ys)?;
+        for &id in &component.edges {
+            grid.reserve(&board.routes[id].points, true);
+        }
+        Some(grid)
+    }
+
+    fn from_axes(
+        component: &Component,
+        board: &BoardLayout,
+        xs: Vec<i32>,
+        ys: Vec<i32>,
+    ) -> Option<Self> {
         let size = xs.len().checked_mul(ys.len())?;
         if size > MAX_CELLS || size == 0 {
             return None;
@@ -120,9 +133,6 @@ impl Grid {
                     grid.cells[row * w + col].open_v = false;
                 }
             }
-        }
-        for &id in &component.edges {
-            grid.reserve(&board.routes[id].points, true);
         }
         Some(grid)
     }
@@ -460,4 +470,74 @@ fn compact(component: &Component, board: &mut BoardLayout) -> (i32, i32) {
         }
     }
     (width, height)
+}
+
+/// Строим все маршруты свободной расстановки, начиная с коротких.
+/// Каждый будущий порт резервируется заранее. Если хотя бы одной стрелке
+/// не досталось безопасного пути, кандидат отвергается целиком.
+pub(super) fn fresh(
+    component: &Component,
+    board: &mut BoardLayout,
+    ends: &[(WorldPoint, WorldPoint)],
+    budget: &mut Budget,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<(i32, i32)>, LayoutError> {
+    const X_STEP: i32 = 8;
+    const Y_STEP: i32 = 6;
+    let width = component
+        .nodes
+        .iter()
+        .map(|&n| board.cards[n].right())
+        .max()
+        .unwrap_or(0)
+        + super::hub::MARGIN;
+    let height = component
+        .nodes
+        .iter()
+        .map(|&n| board.cards[n].bottom())
+        .max()
+        .unwrap_or(0)
+        + super::hub::MARGIN;
+    if budget.left == 0
+        || (width as usize / X_STEP as usize + 1)
+            .saturating_mul(height as usize / Y_STEP as usize + 1)
+            > MAX_CELLS
+    {
+        return Ok(None);
+    }
+    let xs = (0..=width).step_by(X_STEP as usize).collect();
+    let ys = (0..=height).step_by(Y_STEP as usize).collect();
+    let Some(mut grid) = Grid::from_axes(component, board, xs, ys) else {
+        return Ok(None);
+    };
+    let stubs = |(s, t): (WorldPoint, WorldPoint)| {
+        [
+            [s, WorldPoint::new(s.x + X_STEP, s.y)],
+            [WorldPoint::new(t.x - X_STEP, t.y), t],
+        ]
+    };
+    for &ports in ends {
+        for p in stubs(ports) {
+            grid.reserve(&p, true);
+        }
+    }
+    let mut order: Vec<_> = (0..ends.len()).collect();
+    order.sort_unstable_by_key(|&e| (distance(ends[e].0, ends[e].1), e));
+    for e in order {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let (s, t) = ends[e];
+        for p in stubs((s, t)) {
+            grid.reserve(&p, false);
+        }
+        let Some(p) = grid.find(s, t, u32::MAX, budget, cancelled)? else {
+            return Ok(None);
+        };
+        grid.reserve(&p, true);
+        board.routes[component.edges[e]].points = p;
+    }
+    // Следующий проход использует собственную сетку по реальным поворотам.
+    drop(grid);
+    improve(component, board, (width, height), budget, cancelled).map(Some)
 }
