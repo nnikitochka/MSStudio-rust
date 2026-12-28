@@ -580,6 +580,7 @@ fn tree_selection_keyboard_uses_press_modifiers_after_same_frame_release() {
                     input,
                     (TreePanel::Plugins, Some(root), 3),
                     &mut actions,
+                    &crate::ui::keymap::Bindings::default(),
                 );
                 assert_eq!(
                     actions,

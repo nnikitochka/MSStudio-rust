@@ -9,6 +9,7 @@ use crate::domain::appearance::{
 use crate::extensions::InstalledExtension;
 use crate::localization::{Key, Localization};
 use msstudio_extensions::DisabledExtensions;
+use msstudio_projects::keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -16,6 +17,7 @@ pub enum SettingsPage {
     Appearance,
     ColorPreview,
     Extensions,
+    Keymap,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +43,7 @@ pub(super) struct SettingsState {
     pub(super) color_preview: ColorPreviewSettings,
     pub(super) extensions: Vec<InstalledExtension>,
     pub(super) disabled_extensions: DisabledExtensions,
+    pub(super) keymap: Keymap,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -50,6 +53,8 @@ struct Dialog {
     draft: AppearanceSettings,
     color_draft: ColorPreviewSettings,
     extension_draft: DisabledExtensions,
+    keymap_draft: Keymap,
+    keymap_issue: Option<KeymapIssue>,
     page: SettingsPage,
     pending_picker: Option<u64>,
     custom_font_error: bool,
@@ -68,6 +73,9 @@ pub struct SettingsModel<'a> {
     pub matches_extensions: bool,
     pub extensions: &'a [InstalledExtension],
     pub extension_draft: &'a DisabledExtensions,
+    pub keymap_draft: &'a Keymap,
+    pub keymap_issue: Option<KeymapIssue>,
+    pub matches_keymap: bool,
     pub extensions_restart_required: bool,
     pub minecraft_version: Option<&'a str>,
     pub minecraft_font_status: ColorPreviewResourceStatus,
@@ -88,7 +96,24 @@ pub enum SettingsAction {
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
-    ExtensionEnabled { id: String, enabled: bool },
+    ExtensionEnabled {
+        id: String,
+        enabled: bool,
+    },
+    KeymapAssign {
+        action: ActionId,
+        binding: Binding,
+        platform: Platform,
+    },
+    KeymapUnbind {
+        action: ActionId,
+        platform: Platform,
+    },
+    KeymapReset {
+        action: ActionId,
+        platform: Platform,
+    },
+    KeymapResetAll,
     ColorPreviewFont(ColorPreviewFont),
     ChooseColorPreviewFont,
     DownloadMinecraftFonts,
@@ -140,7 +165,24 @@ fn matches(query: &str, localization: Localization, keys: &[Key]) -> bool {
             .any(|key| localization.text(*key).to_lowercase().contains(query))
 }
 
+fn keymap_result(dialog: &mut Dialog, result: Result<bool, KeymapIssue>) -> Effect {
+    let (changed, issue) = match result {
+        Ok(changed) => (changed, None),
+        Err(issue) => (false, Some(issue)),
+    };
+    if changed || dialog.keymap_issue != issue {
+        dialog.keymap_issue = issue;
+        Effect::Changed
+    } else {
+        Effect::None
+    }
+}
+
 impl Presentation {
+    pub fn keymap(&self) -> &Keymap {
+        &self.settings.keymap
+    }
+
     pub fn appearance(&self) -> AppearanceSettings {
         self.settings.current
     }
@@ -217,6 +259,8 @@ impl Presentation {
             draft: self.settings.current,
             color_draft: self.settings.color_preview.clone(),
             extension_draft: self.settings.disabled_extensions.clone(),
+            keymap_draft: self.settings.keymap.clone(),
+            keymap_issue: None,
             page: SettingsPage::Appearance,
             pending_picker: None,
             custom_font_error: false,
@@ -236,10 +280,13 @@ impl Presentation {
                 entry.id.to_lowercase().contains(&query)
                     || entry.target.to_lowercase().contains(&query)
             });
+        let matches_keymap = matches(&query, self.localization, &[Key::SettingsKeymap])
+            || (!query.is_empty() && "keymap".contains(&query));
         let pages = [
             (SettingsPage::Appearance, matches_appearance),
             (SettingsPage::ColorPreview, matches_color_preview),
             (SettingsPage::Extensions, matches_extensions),
+            (SettingsPage::Keymap, matches_keymap),
         ];
         let page = pages
             .iter()
@@ -252,13 +299,17 @@ impl Presentation {
             color_draft: &dialog.color_draft,
             dirty: dialog.draft != self.settings.current
                 || dialog.color_draft != self.settings.color_preview
-                || dialog.extension_draft != self.settings.disabled_extensions,
+                || dialog.extension_draft != self.settings.disabled_extensions
+                || dialog.keymap_draft != self.settings.keymap,
             page,
             matches_appearance,
             matches_color_preview,
             matches_extensions,
             extensions: &self.settings.extensions,
             extension_draft: &dialog.extension_draft,
+            keymap_draft: &dialog.keymap_draft,
+            keymap_issue: dialog.keymap_issue,
+            matches_keymap,
             extensions_restart_required: self
                 .settings
                 .extensions
@@ -312,13 +363,15 @@ impl Presentation {
                     || self.settings.color_preview != dialog.color_draft;
                 let extensions_changed =
                     self.settings.disabled_extensions != dialog.extension_draft;
-                let changed = appearance_changed || extensions_changed;
+                let keymap_changed = self.settings.keymap != dialog.keymap_draft;
+                let changed = appearance_changed || extensions_changed || keymap_changed;
                 if changed {
                     self.settings.current = dialog.draft;
                     self.settings.color_preview.clone_from(&dialog.color_draft);
                     self.settings
                         .disabled_extensions
                         .clone_from(&dialog.extension_draft);
+                    self.settings.keymap.clone_from(&dialog.keymap_draft);
                     self.session_changed();
                 }
                 if close {
@@ -382,6 +435,29 @@ impl Presentation {
                 }
                 dialog.page = page;
                 Effect::Changed
+            }
+            SettingsAction::KeymapAssign {
+                action,
+                binding,
+                platform,
+            } => {
+                let result = dialog.keymap_draft.assign(action, platform, binding);
+                keymap_result(dialog, result)
+            }
+            SettingsAction::KeymapUnbind { action, platform } => {
+                let changed = dialog.keymap_draft.unbind(action, platform);
+                keymap_result(dialog, Ok(changed))
+            }
+            SettingsAction::KeymapReset { action, platform } => {
+                let result = dialog.keymap_draft.reset(action, platform);
+                keymap_result(dialog, result)
+            }
+            SettingsAction::KeymapResetAll => {
+                let changed = !dialog.keymap_draft.is_default();
+                if changed {
+                    dialog.keymap_draft = Keymap::default();
+                }
+                keymap_result(dialog, Ok(changed))
             }
             SettingsAction::ExtensionEnabled { id, enabled } => {
                 if !self.settings.extensions.iter().any(|entry| entry.id == id) {
@@ -642,6 +718,63 @@ mod tests {
         let mut restored = Presentation::new(Localization::russian());
         restored.load_session(snapshot);
         assert_eq!(restored.color_preview_settings(), &expected);
+    }
+
+    #[test]
+    fn keymap_applies_only_the_settings_draft_and_survives_session_restore() {
+        use msstudio_projects::keymap::{KeyCode, Modifiers, Stroke};
+
+        let mut state = Presentation::demo(Localization::russian());
+        let action = ActionId::ExpandSelection;
+        let platform = Platform::Other;
+        let binding = Binding::Stroke(Stroke {
+            key: KeyCode::F8,
+            modifiers: Modifiers::CTRL,
+        });
+        let initial = state.session_revision();
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Keymap));
+        state.dispatch_settings(SettingsAction::KeymapAssign {
+            action,
+            platform,
+            binding,
+        });
+        let draft = state.settings_model().unwrap();
+        assert_eq!(draft.page, Some(SettingsPage::Keymap));
+        assert!(draft.dirty);
+        assert_eq!(draft.keymap_draft.bindings(action, platform), &[binding]);
+        assert_eq!(
+            state.keymap().bindings(action, platform),
+            action.defaults(platform)
+        );
+        assert_eq!(state.session_revision(), initial);
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(
+            state.keymap().bindings(action, platform),
+            action.defaults(platform)
+        );
+
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::KeymapAssign {
+            action,
+            platform,
+            binding,
+        });
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Apply),
+            Effect::Changed
+        );
+        assert!(!state.settings_model().unwrap().dirty);
+        assert_eq!(state.keymap().bindings(action, platform), &[binding]);
+        assert_ne!(state.session_revision(), initial);
+        state.dispatch_settings(SettingsAction::KeymapUnbind { action, platform });
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(state.keymap().bindings(action, platform), &[binding]);
+
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::new(Localization::russian());
+        restored.load_session(snapshot);
+        assert_eq!(restored.keymap().bindings(action, platform), &[binding]);
     }
 
     #[test]

@@ -70,6 +70,8 @@ pub struct SessionState {
         skip_serializing_if = "crate::appearance::ColorPreviewSettings::is_default"
     )]
     pub color_preview: crate::appearance::ColorPreviewSettings,
+    #[serde(default, skip_serializing_if = "crate::keymap::Keymap::is_default")]
+    pub keymap: crate::keymap::Keymap,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     #[serde(

@@ -340,7 +340,7 @@ fn owned_blank_tail_press_enters_existing_selection_path_and_not_scrollbars() {
                     let mut surface =
                         Surface::new(ui, &doc, owner, document, viewport, true, false).unwrap();
                     let _ = surface.collect_eof_press(ui, tail);
-                    result = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
+                    result = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new(), None);
                 },
             )
             .drop_without_applying_deltas();

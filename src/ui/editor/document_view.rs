@@ -963,7 +963,7 @@ impl Studio {
                         &mut surface,
                     )
                 });
-            let input = surface.finish(ui, &palette.editor, actions);
+            let input = surface.finish(ui, &palette.editor, actions, Some(&self.clipboard));
             if let Some(target) = target
                 && input.as_ref().is_none_or(|batch| {
                     batch.as_ref().is_ok_and(|batch| {

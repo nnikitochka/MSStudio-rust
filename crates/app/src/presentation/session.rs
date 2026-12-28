@@ -246,7 +246,8 @@ impl Presentation {
             .iter()
             .map(project_snapshot_cost)
             .sum();
-        while cost + self.color_presets.stored_cost() > HISTORY_BUDGET
+        while cost + self.color_presets.stored_cost() + self.settings.keymap.stored_cost()
+            > HISTORY_BUDGET
             && self.session.projects.len() > 1
         {
             cost = cost.saturating_sub(project_snapshot_cost(&self.session.projects.remove(0)));
@@ -286,6 +287,7 @@ impl Presentation {
         }
         self.settings.current = state.appearance;
         self.settings.color_preview = state.color_preview;
+        self.settings.keymap = state.keymap;
         self.settings.disabled_extensions = state.disabled_extensions;
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
@@ -322,6 +324,7 @@ impl Presentation {
         SessionState {
             appearance: self.settings.current,
             color_preview: self.settings.color_preview.clone(),
+            keymap: self.settings.keymap.clone(),
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             color_presets: self.color_presets.clone(),

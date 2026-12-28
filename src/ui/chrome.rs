@@ -383,7 +383,16 @@ impl Studio {
             self.palette.secondary
         };
         glyph(ui.painter(), control.icon, rect.center(), 20., rgb);
-        let response = response.on_hover_text(label);
+        let shortcut = match control.action {
+            Action::OpenSearch => Some(msstudio::keymap::ActionId::SearchEverywhere),
+            Action::OpenSettings => Some(msstudio::keymap::ActionId::OpenSettings),
+            _ => None,
+        };
+        let tooltip = shortcut.map_or_else(
+            || std::borrow::Cow::Borrowed(label),
+            |action| super::keymap::hint(ui.ctx(), action, label),
+        );
+        let response = response.on_hover_text(tooltip.as_ref());
         (control.enabled && response.clicked()).then_some(control.action)
     }
 
@@ -510,15 +519,20 @@ impl Studio {
             .frame(Frame::NONE)
             .accessible_name(self.localization.text(Key::MainMenu))
             .show(|ui| {
+                let bindings = super::keymap::active(ui.ctx());
                 let width = model
                     .items
                     .iter()
                     .map(|item| {
+                        let shortcut = item
+                            .shortcut
+                            .map(|id| bindings.label(id))
+                            .unwrap_or_default();
                         text_width(
                             ui.painter(),
                             self.localization.text(item.control.label),
                             metrics::BODY_SIZE,
-                        ) + text_width(ui.painter(), item.shortcut, metrics::SMALL_SIZE)
+                        ) + text_width(ui.painter(), &shortcut, metrics::SMALL_SIZE)
                             + 58.
                     })
                     .fold(225., f32::max);
@@ -550,12 +564,16 @@ impl Studio {
                     let width = ui.available_width();
                     for item in &model.items {
                         let control = item.control;
+                        let shortcut = item
+                            .shortcut
+                            .map(|id| bindings.label(id))
+                            .unwrap_or_default();
                         let (row, _) = ui.allocate_exact_size(vec2(width, 27.), Sense::hover());
                         let response = menu_item(
                             ui,
                             row,
                             self.localization.text(control.label),
-                            item.shortcut,
+                            &shortcut,
                             control,
                             palette,
                         );

@@ -293,7 +293,17 @@ impl Pane {
             && (!self.active_running() || !screen.mode.intersects(Mode::MOUSE_MODE))
         {
             response.context_menu(|ui| {
-                if ui.button(localization.text(Key::TerminalCopy)).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(localization.text(Key::TerminalCopy)).shortcut_text(
+                            crate::ui::keymap::label(
+                                ui.ctx(),
+                                msstudio::keymap::ActionId::TerminalCopy,
+                            ),
+                        ),
+                    )
+                    .clicked()
+                {
                     self.request
                         .set(self.sessions.active_id(self.group).map(Request::Copy));
                     ui.close();
@@ -301,7 +311,12 @@ impl Pane {
                 if ui
                     .add_enabled(
                         self.active_running(),
-                        egui::Button::new(localization.text(Key::TerminalPaste)),
+                        egui::Button::new(localization.text(Key::TerminalPaste)).shortcut_text(
+                            crate::ui::keymap::label(
+                                ui.ctx(),
+                                msstudio::keymap::ActionId::TerminalPaste,
+                            ),
+                        ),
                     )
                     .clicked()
                 {

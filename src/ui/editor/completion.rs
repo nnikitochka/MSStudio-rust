@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Align2, Context, Event, FontId, Frame, Id, Key, Modifiers, Rect, ScrollArea, Sense,
     Stroke, pos2, vec2,
 };
+use msstudio::keymap::ActionId;
 
 use crate::{
     localization::Key as Label,
@@ -14,6 +15,7 @@ use crate::{
     ui::{
         Studio,
         icons::{Icon, glyph},
+        keymap,
         scroll::IslandScrollArea,
         widgets::color,
     },
@@ -404,18 +406,8 @@ impl Studio {
             }
             self.handle_lookup_keys(ctx);
         }
-        let trigger = ctx.input_mut(|input| {
-            let mut consumed = false;
-            let mut paired = false;
-            input.events.retain(|event| {
-                let trigger = matches!(event, Event::Key { key: Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd);
-                let text = paired && matches!(event, Event::Text(text) if text == " ");
-                paired = trigger;
-                consumed |= trigger;
-                !trigger && !text
-            });
-            consumed
-        });
+        let bindings = keymap::active(ctx);
+        let trigger = ctx.input_mut(|input| bindings.consume(ActionId::Complete, input));
         if trigger && self.completion.popup.is_none() && !self.project_io.completion_pending() {
             self.completion.close();
             if let Some(request) = self
@@ -508,9 +500,9 @@ impl Studio {
 
             // В одном кадре могут прийти буква, Backspace и затем Enter.
             // Сначала редактируем сам префикс через обычную транзакцию.
-            let os = ctx.os();
+            let bindings = keymap::active(ctx);
             let prefix_has_input = ctx.input(|input| {
-                super::surface::completion_prefix_has_input(&input.events[..index], os)
+                super::surface::completion_prefix_has_input(&input.events[..index], &bindings)
             });
             if prefix_has_input {
                 let Some((target, true)) = self.presentation.editor_input_target() else {

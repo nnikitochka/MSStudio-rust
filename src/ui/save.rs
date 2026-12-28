@@ -382,30 +382,10 @@ impl Studio {
 
 /// Быстрое отпускание Ctrl может попасть в тот же кадр, что и нажатие S.
 /// Проверяем модификаторы самого события, а не итоговое состояние клавиатуры.
-pub(super) fn consume_nbt_save_key(events: &mut Vec<eframe::egui::Event>) -> bool {
-    use eframe::egui::{Event, Key};
-    let mut consumed = false;
-    events.retain(|event| {
-        let save = matches!(
-            event,
-            Event::Key {
-                key: Key::S,
-                pressed: true,
-                repeat: false,
-                modifiers,
-                ..
-            } if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
-        );
-        consumed |= save;
-        !save
-    });
-    consumed
-}
-
 #[cfg(test)]
 mod nbt_shortcut_tests {
-    use super::*;
-    use eframe::egui::{Event, Key, Modifiers};
+    use eframe::egui::{Event, InputState, Key, Modifiers};
+    use msstudio::keymap::ActionId;
 
     fn s(pressed: bool, modifiers: Modifiers, repeat: bool) -> Event {
         Event::Key {
@@ -433,10 +413,13 @@ mod nbt_shortcut_tests {
             release.clone(),
         ];
         events.extend(alternatives.clone());
-        assert!(consume_nbt_save_key(&mut events));
+        let bindings = crate::ui::keymap::Bindings::default();
+        let mut input = InputState::default();
+        input.events = events;
+        assert!(bindings.consume_once(ActionId::SaveNbt, &mut input));
         let mut remaining = vec![paste, release];
-        remaining.extend(alternatives);
-        assert_eq!(events, remaining);
-        assert!(!consume_nbt_save_key(&mut events));
+        remaining.extend(alternatives[..3].iter().cloned());
+        assert_eq!(input.events, remaining);
+        assert!(!bindings.consume_once(ActionId::SaveNbt, &mut input));
     }
 }

@@ -2,15 +2,18 @@
 mod layout;
 
 use eframe::egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Key as KeyboardKey, KeyboardShortcut,
-    Layout, Margin, Modifiers, Painter, PointerButton, Rect, Response, Role, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Painter, PointerButton,
+    Rect, Response, Role, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
+use msstudio::keymap::ActionId;
 
 use crate::{
     localization::{Key, Localization},
     theme::{Palette, metrics},
-    ui::widgets::{color, section, text_width},
+    ui::{
+        keymap,
+        widgets::{color, section, text_width},
+    },
 };
 
 use super::{
@@ -488,21 +491,24 @@ pub(super) fn render(
     let query_id = widget.with("find-query");
     let replacement_id = widget.with("find-replacement");
     if let Some(rect) = g.mode {
-        let shortcut = KeyboardShortcut::new(
-            Modifiers::COMMAND,
+        let shortcut = keymap::label(
+            bar.ctx(),
             if replacing {
-                KeyboardKey::F
+                ActionId::Find
             } else {
-                KeyboardKey::R
+                ActionId::Replace
             },
         );
-        let label = language
-            .text(if replacing {
-                Key::EditorFindCollapse
-            } else {
-                Key::EditorFindExpand
-            })
-            .replace("{shortcut}", &bar.ctx().format_shortcut(&shortcut));
+        let label = language.text(if replacing {
+            Key::EditorFindCollapse
+        } else {
+            Key::EditorFindExpand
+        });
+        let label = if shortcut.is_empty() {
+            label.replace(" ({shortcut})", "")
+        } else {
+            label.replace("{shortcut}", &shortcut)
+        };
         intent.toggle_mode = icon_button(
             &bar,
             widget.with("find-mode-button"),
@@ -623,12 +629,26 @@ pub(super) fn render(
             "find-next-button",
         ),
     ] {
+        let shortcut = keymap::label(
+            bar.ctx(),
+            if back {
+                ActionId::FindPrevious
+            } else {
+                ActionId::FindNext
+            },
+        );
+        let alternate = if shortcut.is_empty() {
+            String::new()
+        } else {
+            format!(" / {shortcut}")
+        };
+        let label = language.text(key).replace("{alternate}", &alternate);
         if icon_button(
             &bar,
             widget.with(name),
             rect,
             icon,
-            language.text(key),
+            &label,
             has_matches && !composing,
             false,
             theme,

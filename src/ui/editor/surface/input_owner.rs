@@ -1,5 +1,8 @@
 //! Владелец ввода между кадрами, фокус, предварительное извлечение событий и отмена композиции.
 
+use crate::ui::keymap::{self, Bindings};
+use msstudio::keymap::ActionId;
+
 use super::{
     Action, Context, EditorBatch, EditorDocument, EditorInput, EditorModel, Event, FileId, Id,
     Interaction, Key, MAX_PLATFORM_EVENTS, WindowAction, key_command, keyboard_event, markdown,
@@ -283,7 +286,7 @@ pub(in crate::ui) fn take_prepaint_prefix(
     {
         return None;
     }
-    let os = ctx.os();
+    let bindings = keymap::active(ctx);
     let commands = ctx.input_mut(|input| {
         let limit = limit.min(input.events.len());
         if limit == 0
@@ -295,18 +298,35 @@ pub(in crate::ui) fn take_prepaint_prefix(
             || input.modifiers.alt
             || !input.events[..limit]
                 .iter()
-                .all(|event| is_prepaint_event(event, os))
+                .all(|event| is_prepaint_event(event, &bindings))
         {
             return None;
         }
         let mut commands = Vec::new();
         let mut index = 0;
+        let mut next_text = None;
         input.events.retain_mut(|event| {
             index += 1;
             if index > limit {
                 return true;
             }
-            if let Some(command) = keyboard_event(event, os) {
+            if next_text
+                .take()
+                .is_some_and(|key| keymap::paired_text(key, event))
+            {
+                return false;
+            }
+            if let Some(command) = keyboard_event(event, &bindings) {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                    && (modifiers.alt || modifiers.ctrl || modifiers.mac_cmd)
+                {
+                    next_text = Some(*key);
+                }
                 commands.push(command);
                 false
             } else {
@@ -334,10 +354,7 @@ pub(in crate::ui) fn take_prepaint_prefix(
     Some(target)
 }
 
-pub(in crate::ui) fn completion_prefix_has_input(
-    events: &[Event],
-    os: eframe::egui::os::OperatingSystem,
-) -> bool {
+pub(in crate::ui) fn completion_prefix_has_input(events: &[Event], bindings: &Bindings) -> bool {
     events.iter().any(|event| match event {
         Event::Text(text) | Event::Paste(text) => !text.is_empty(),
         Event::Copy | Event::Cut | Event::Ime(_) => true,
@@ -347,17 +364,27 @@ pub(in crate::ui) fn completion_prefix_has_input(
             pressed: true,
             modifiers,
             ..
-        } => key_command(*key, *physical_key, *modifiers, os).is_some(),
+        } => {
+            bindings.matches(ActionId::EditorPaste, event)
+                || key_command(bindings, *key, *physical_key, *modifiers).is_some()
+        }
         _ => false,
     })
 }
 
-pub(super) fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSystem) -> bool {
-    if vertical::Motion::from_event(event, 0., metrics::EDITOR_LINE_HEIGHT).is_some() {
+pub(super) fn is_prepaint_event(event: &Event, bindings: &Bindings) -> bool {
+    // Собственная клавиша вставки требует чтения буфера после проверки
+    // владельца ввода. Нативное событие Paste уже несёт готовые байты.
+    if vertical::Motion::from_event(event, 0., metrics::EDITOR_LINE_HEIGHT).is_some()
+        || (matches!(event, Event::Key { .. }) && bindings.matches(ActionId::EditorPaste, event))
+    {
         return false;
     }
     match event {
-        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
+        Event::Text(_) => true,
+        Event::Paste(_) => bindings.matches(ActionId::EditorPaste, event),
+        Event::Copy => bindings.matches(ActionId::EditorCopy, event),
+        Event::Cut => bindings.matches(ActionId::EditorCut, event),
         Event::ModifiersChanged(mods) => !mods.alt,
         Event::Key {
             key,
@@ -365,7 +392,7 @@ pub(super) fn is_prepaint_event(event: &Event, os: eframe::egui::os::OperatingSy
             modifiers,
             ..
         } => {
-            let command = key_command(*key, *physical_key, *modifiers, os);
+            let command = key_command(bindings, *key, *physical_key, *modifiers);
             !modifiers.alt
                 && !matches!(command, Some(EditorInput::ScrollRows(_)))
                 && (command.is_some()

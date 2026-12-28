@@ -300,15 +300,14 @@ fn draw_add(
     .intersect(area);
     if add.is_positive() {
         if pane.sessions.can_open() {
+            let hint = crate::ui::keymap::hint(
+                ui.ctx(),
+                msstudio::keymap::ActionId::TerminalNewTab,
+                localization.text(Key::TerminalNewTab),
+            );
             if IconButton::new(Icon::Plus)
                 .side(16.)
-                .show(
-                    ui,
-                    "terminal-add-tab",
-                    add,
-                    localization.text(Key::TerminalNewTab),
-                    palette,
-                )
+                .show(ui, "terminal-add-tab", add, &hint, palette)
                 .clicked()
             {
                 pane.request.set(Some(Request::NewTab));
@@ -396,7 +395,12 @@ fn draw_overflow(
             if ui
                 .add_enabled(
                     available,
-                    Button::new(localization.text(Key::TerminalNewTab)),
+                    Button::new(localization.text(Key::TerminalNewTab)).shortcut_text(
+                        crate::ui::keymap::label(
+                            ui.ctx(),
+                            msstudio::keymap::ActionId::TerminalNewTab,
+                        ),
+                    ),
                 )
                 .on_disabled_hover_text(localization.text(Key::TerminalSessionLimit))
                 .clicked()

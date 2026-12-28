@@ -54,6 +54,7 @@ fn example(project: &Project) -> SessionState {
     let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
     SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
+        keymap: Default::default(),
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),

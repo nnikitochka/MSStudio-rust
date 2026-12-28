@@ -9,8 +9,7 @@ pub(in crate::ui) use font_preview::FontPreview;
 use std::{borrow::Cow, ops::Range};
 
 use eframe::egui::{
-    self, Align, Key as Keyboard, Layout, Modifiers, Rect, RichText, ScrollArea, TextBuffer,
-    TextEdit, Ui,
+    self, Align, Key as Keyboard, Layout, Rect, RichText, ScrollArea, TextBuffer, TextEdit, Ui,
     text::{CCursor, CCursorRange, CharIndex},
     vec2,
 };
@@ -222,19 +221,40 @@ fn source_column(
     let cursor = ui.memory(|memory| memory.has_focus(id));
     // Мы храним одну ограниченную историю для текста и оформления. Встроенный
     // undoer не должен держать вторую копию или отменять правки без стилей.
-    if panel.active
-        && cursor
-        && ui.input_mut(|input| {
-            input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Keyboard::Z)
-        })
-    {
-        commands.push(Action::Redo);
-    }
-    if panel.active
-        && cursor
-        && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Keyboard::Z))
-    {
-        commands.push(Action::Undo);
+    if panel.active && cursor {
+        use msstudio::keymap::ActionId;
+        let bindings = super::keymap::active(ui.ctx());
+        ui.input_mut(|input| {
+            let mut preceding = None;
+            input.events.retain(|event| {
+                if preceding
+                    .take()
+                    .is_some_and(|key| super::keymap::paired_text(key, event))
+                {
+                    return false;
+                }
+                let action = if bindings.matches(ActionId::ColorsRedo, event) {
+                    Action::Redo
+                } else if bindings.matches(ActionId::ColorsUndo, event) {
+                    Action::Undo
+                } else {
+                    // История приложения владеет также снятыми назначениями
+                    // штатного TextEdit Undo/Redo: не раскрываем вторую историю.
+                    return !matches!(event, egui::Event::Key {
+                        key: Keyboard::Z,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command && !modifiers.alt);
+                };
+                commands.push(action);
+                preceding = match event {
+                    egui::Event::Key { key, .. } => Some(*key),
+                    _ => None,
+                };
+                false
+            });
+        });
     }
     let marker = id.with("revision");
     let last = ui.data_mut(|data| data.get_temp::<u64>(marker));

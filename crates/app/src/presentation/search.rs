@@ -64,7 +64,7 @@ pub enum SearchIcon {
 pub struct SearchEntry {
     pub name: Arc<str>,
     pub directory: Arc<[Arc<str>]>,
-    pub shortcut: &'static str,
+    pub shortcut: Option<msstudio_projects::keymap::ActionId>,
     pub icon: SearchIcon,
     pub action: Action,
     pub content: Option<ContentRow>,
@@ -76,7 +76,7 @@ impl SearchEntry {
         Some(Self {
             name: doc.name.clone(),
             directory: doc.directory.clone(),
-            shortcut: "",
+            shortcut: None,
             icon: SearchIcon::File(doc.kind),
             action: Action::OpenFile(file),
             content: None,

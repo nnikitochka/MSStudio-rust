@@ -39,7 +39,7 @@ pub struct TreePathChoice {
     pub label: Key,
     pub preview: String,
     pub enabled: bool,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<msstudio_projects::keymap::ActionId>,
     pub action: Action,
 }
 
@@ -54,7 +54,7 @@ impl TreePathPicker {
             (
                 FilePathKind::Absolute,
                 Key::TreeCopyAbsolutePath,
-                Some("Ctrl+Shift+C"),
+                Some(msstudio_projects::keymap::ActionId::TreeCopyPath),
             ),
             (FilePathKind::Name, Key::TreeCopyName, None),
             (FilePathKind::Relative, Key::TreeCopyRelativePath, None),

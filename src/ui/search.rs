@@ -426,7 +426,11 @@ impl Studio {
         }
 
         let name_position = pos2(rect.left() + 31., y);
-        let right = if row.content.is_some() || !row.shortcut.is_empty() {
+        let shortcut = row
+            .shortcut
+            .map(|id| super::keymap::label(ui.ctx(), id))
+            .unwrap_or_default();
+        let right = if row.content.is_some() || !shortcut.is_empty() {
             rect.right() - 88.
         } else {
             rect.right() - 8.
@@ -467,12 +471,12 @@ impl Studio {
                 found.column
             ))
         } else {
-            if !row.shortcut.is_empty() {
+            if !shortcut.is_empty() {
                 text(
                     ui.painter(),
                     rect.right_center() - vec2(10., 0.),
                     Align2::RIGHT_CENTER,
-                    row.shortcut,
+                    &shortcut,
                     metrics::SMALL_SIZE,
                     palette.muted,
                 );

@@ -1,13 +1,15 @@
 //! Нативное меню текста. Владельцем остаётся точная ревизия отрисованного буфера.
 use std::ops::Range;
 
+#[cfg(test)]
+use eframe::egui::Modifiers;
 use eframe::egui::{
-    Align, Context, Event, EventFilter, FocusDirection, Id, Key, Layout, Modifiers, Popup,
-    PopupCloseBehavior, PopupKind, Pos2, RectAlign, Ui,
+    Align, Context, Event, EventFilter, FocusDirection, Id, Key, Layout, Popup, PopupCloseBehavior,
+    PopupKind, Pos2, RectAlign, Ui,
     containers::menu::{MenuConfig, MenuState, SubMenu},
-    os::OperatingSystem,
     vec2,
 };
+use msstudio::keymap::ActionId;
 
 use crate::{
     presentation::{
@@ -19,6 +21,7 @@ use crate::{
         action_popup::{
             MenuRow, RowStyle, Trailing, editor_menu_style, editor_separator, limit_width,
         },
+        keymap,
     },
 };
 
@@ -75,7 +78,8 @@ pub(super) struct Hit {
 }
 
 pub(super) fn keyboard(ui: &Ui) -> bool {
-    ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Menu))
+    let bindings = keymap::active(ui.ctx());
+    ui.input_mut(|input| bindings.consume_once(ActionId::EditorContextMenu, input))
 }
 
 /// Позиция секции берётся из фактической вкладки и FoldView, а не из
@@ -272,21 +276,19 @@ pub(super) fn show(
 }
 
 fn shortcut(
-    os: OperatingSystem,
+    bindings: &keymap::Bindings,
     intent: EditorMenuIntent,
     label: crate::localization::Key,
-) -> Option<&'static str> {
+) -> Option<String> {
     use crate::localization::Key;
-    let mac = os == OperatingSystem::Mac;
-    match (intent, label, mac) {
-        (EditorMenuIntent::Cut, Key::EditorMenuCut, true) => Some("⌘X"),
-        (EditorMenuIntent::Copy, Key::EditorMenuCopy, true) => Some("⌘C"),
-        (EditorMenuIntent::Paste, Key::EditorMenuPaste, true) => Some("⌘V"),
-        (EditorMenuIntent::Cut, Key::EditorMenuCut, false) => Some("Ctrl+X"),
-        (EditorMenuIntent::Copy, Key::EditorMenuCopy, false) => Some("Ctrl+C"),
-        (EditorMenuIntent::Paste, Key::EditorMenuPaste, false) => Some("Ctrl+V"),
-        _ => None,
-    }
+    let action = match (intent, label) {
+        (EditorMenuIntent::Cut, Key::EditorMenuCut) => ActionId::EditorCut,
+        (EditorMenuIntent::Copy, Key::EditorMenuCopy) => ActionId::EditorCopy,
+        (EditorMenuIntent::Paste, Key::EditorMenuPaste) => ActionId::EditorPaste,
+        _ => return None,
+    };
+    let value = bindings.label(action);
+    (!value.is_empty()).then_some(value)
 }
 
 fn draw(
@@ -301,7 +303,7 @@ fn draw(
             .iter()
             .any(|entry| matches!(entry, EditorMenuEntry::Command { icon: Some(_), .. })),
     );
-    let os = ui.ctx().os();
+    let bindings = keymap::active(ui.ctx());
     let width = limit_width(
         ui,
         entries.iter().fold(0.0_f32, |width, entry| {
@@ -309,7 +311,7 @@ fn draw(
                 EditorMenuEntry::Command { label, intent, .. } => style.width(
                     ui,
                     studio.localization.text(label),
-                    shortcut(os, intent, label),
+                    shortcut(&bindings, intent, label).as_deref(),
                     false,
                 ),
                 EditorMenuEntry::Submenu(label, _) => {
@@ -330,6 +332,7 @@ fn draw(
                 intent,
                 enabled,
             } => {
+                let shortcut = shortcut(&bindings, intent, label);
                 let r = style.row(
                     ui,
                     studio.palette,
@@ -338,7 +341,8 @@ fn draw(
                         label: studio.localization.text(label),
                         icon,
                         enabled,
-                        trailing: shortcut(os, intent, label)
+                        trailing: shortcut
+                            .as_deref()
                             .map_or(Trailing::None, Trailing::Shortcut),
                     },
                 );

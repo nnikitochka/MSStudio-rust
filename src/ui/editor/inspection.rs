@@ -1,6 +1,8 @@
 //! Плавающий индикатор проверок. Использует только опубликованный снимок
 //! текущего документа, не запускает парсер и не меняет область прокрутки.
+use crate::ui::keymap;
 use eframe::egui::{Align2, Context, Id, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
+use msstudio::keymap::ActionId;
 
 use crate::{
     localization::Key,
@@ -289,12 +291,26 @@ impl Studio {
             (g.next, DiagnosticDirection::Next, Key::InspectionNext),
         ] {
             if let Some(area) = area {
+                let shortcut = keymap::label(
+                    ui.ctx(),
+                    if direction == DiagnosticDirection::Next {
+                        ActionId::NextDiagnostic
+                    } else {
+                        ActionId::PreviousDiagnostic
+                    },
+                );
+                let template = self.localization.text(key);
+                let label = if shortcut.is_empty() {
+                    template.replace(" ({shortcut})", "")
+                } else {
+                    template.replace("{shortcut}", &shortcut)
+                };
                 let response = ui.interact(area, owner.with(key as u32), Sense::click());
                 response.widget_info(|| {
                     eframe::egui::WidgetInfo::labeled(
                         eframe::egui::Role::Button,
                         ui.is_enabled(),
-                        self.localization.text(key),
+                        &label,
                     )
                 });
                 background(&painter, area, &response, palette);
@@ -315,11 +331,7 @@ impl Studio {
                     [center + vec2(0., 1.75 * dy), center + vec2(3.5, -1.75 * dy)],
                     Stroke::new(1., color(palette.inspection_arrow)),
                 );
-                if response
-                    .on_hover_text(self.localization.text(key))
-                    .clicked()
-                    && current
-                {
+                if response.on_hover_text(label).clicked() && current {
                     actions.push(Action::NavigateDiagnostic(active.id, direction));
                 }
             }

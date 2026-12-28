@@ -790,7 +790,22 @@ fn ensure_visible(coordinate: f32, scroll: f32, viewport: f32, extent: f32) -> f
     }
 }
 
-fn keyboard_event(event: &mut Event, os: eframe::egui::os::OperatingSystem) -> Option<EditorInput> {
+fn keyboard_event(
+    event: &mut Event,
+    bindings: &crate::ui::keymap::Bindings,
+) -> Option<EditorInput> {
+    use msstudio::keymap::ActionId;
+    let clipboard_action = match event {
+        Event::Paste(_) => Some(ActionId::EditorPaste),
+        Event::Copy => Some(ActionId::EditorCopy),
+        Event::Cut => Some(ActionId::EditorCut),
+        _ => None,
+    };
+    if let Some(action) = clipboard_action
+        && !bindings.matches(action, event)
+    {
+        return None;
+    }
     match event {
         Event::Text(text) if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r") => {
             Some(EditorInput::Type(std::mem::take(text)))
@@ -804,7 +819,7 @@ fn keyboard_event(event: &mut Event, os: eframe::egui::os::OperatingSystem) -> O
             pressed: true,
             modifiers,
             ..
-        } => key_command(*key, *physical_key, *modifiers, os),
+        } => key_command(bindings, *key, *physical_key, *modifiers),
         _ => None,
     }
 }

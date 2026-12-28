@@ -1,4 +1,7 @@
 //! Владелец ввода, захват мыши, IME и преобразование клавиатуры в байты PTY.
+use crate::ui::keymap::{self, Bindings};
+use msstudio::keymap::ActionId;
+
 use super::{
     Context, Event, FrameOwner, Grid, Input, Key, KeyState, KeyboardKey, Mode, Modifiers,
     MouseDrag, Pane, PointerButton, Request, Screen, SessionGroup, TabId, Ui, egui, input, links,
@@ -146,7 +149,9 @@ impl Pane {
             state.reset(ctx.input(|i| i.modifiers));
             return;
         }
-        let intents = ctx.input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode));
+        let bindings = keymap::active(ctx);
+        let intents = ctx
+            .input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode, &bindings));
         if self.group == SessionGroup::Shell && intents.contains(&Intent::NewTab) {
             self.cancel_local_drag();
             state.reset(ctx.input(|i| i.modifiers));
@@ -511,6 +516,7 @@ pub(super) fn reduce_input(
     events: &mut Vec<Event>,
     final_mods: Modifiers,
     mode: Mode,
+    bindings: &Bindings,
 ) -> Vec<Intent> {
     let mut intents = Vec::new();
     fn bytes(intents: &mut Vec<Intent>, value: Vec<u8>) {
@@ -520,132 +526,131 @@ pub(super) fn reduce_input(
             intents.push(Intent::Bytes(value));
         }
     }
-    events.retain(|event| match event {
-        Event::ModifiersChanged(mods) => {
-            state.observe(*mods, true);
-            true
+    let mut paired_text = None;
+    events.retain(|event| {
+        if paired_text
+            .take()
+            .is_some_and(|key| keymap::paired_text(key, event))
+        {
+            return false;
         }
-        Event::Key {
-            key,
-            pressed,
-            modifiers,
-            repeat,
-            ..
-        } => {
-            state.observe(*modifiers, *pressed);
-            if *key == KeyboardKey::T
-                && ((modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd)
-                    || (modifiers.mac_cmd && !modifiers.alt && !modifiers.ctrl))
-            {
-                if *pressed && !*repeat {
-                    intents.push(Intent::NewTab);
-                }
-                return false;
+        match event {
+            Event::ModifiersChanged(mods) => {
+                state.observe(*mods, true);
+                true
             }
-            if modifiers.ctrl
-                && modifiers.shift
-                && !modifiers.alt
-                && !modifiers.mac_cmd
-                && matches!(key, KeyboardKey::C | KeyboardKey::V)
-            {
-                if *key == KeyboardKey::V {
-                    state.v_sent = *pressed;
+            Event::Key {
+                key,
+                pressed,
+                modifiers,
+                repeat,
+                physical_key,
+            } => {
+                state.observe(*modifiers, *pressed);
+                let commands = [
+                    (ActionId::TerminalNewTab, Intent::NewTab),
+                    (ActionId::TerminalCopy, Intent::Copy),
+                    (ActionId::TerminalPaste, Intent::Paste),
+                ];
+                for (action, intent) in commands {
+                    if bindings.matches_key(action, *key, *physical_key, *modifiers) {
+                        if *key == KeyboardKey::V {
+                            state.v_sent = *pressed;
+                        }
+                        if *pressed && !*repeat {
+                            paired_text = Some(*key);
+                            intents.push(intent);
+                        }
+                        return false;
+                    }
                 }
-                if *pressed && !*repeat {
-                    intents.push(if *key == KeyboardKey::C {
-                        Intent::Copy
-                    } else {
-                        Intent::Paste
-                    });
+                if *pressed {
+                    if let Some(encoded) = input::key(*key, *modifiers, mode) {
+                        bytes(&mut intents, encoded);
+                    }
+                    if *key == KeyboardKey::V {
+                        state.v_sent = true;
+                    }
+                } else if *key == KeyboardKey::V {
+                    // egui-winit may omit Ctrl+V press if clipboard empty.
+                    if !state.v_sent
+                        && !state.blocked
+                        && state.chord
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.mac_cmd
+                    {
+                        bytes(&mut intents, vec![22]);
+                    }
+                    state.v_sent = false;
+                    if !state.modifiers.ctrl {
+                        state.blocked = false;
+                        state.chord = false;
+                    }
                 }
-                return false;
+                false
             }
-            if *pressed {
-                if let Some(encoded) = input::key(*key, *modifiers, mode) {
-                    bytes(&mut intents, encoded);
+            Event::Copy => {
+                if pure_ctrl(state.modifiers) {
+                    bytes(&mut intents, vec![3]);
+                } else if bindings.matches(ActionId::TerminalCopy, event) {
+                    intents.push(Intent::Copy);
                 }
-                if *key == KeyboardKey::V {
+                false
+            }
+            Event::Cut => {
+                if pure_ctrl(state.modifiers) {
+                    bytes(&mut intents, vec![24]);
+                } else if bindings.matches(ActionId::TerminalCopy, event) {
+                    intents.push(Intent::Copy);
+                }
+                false
+            }
+            Event::Paste(text) => {
+                if pure_ctrl(state.modifiers) {
+                    bytes(&mut intents, vec![22]);
+                    state.v_sent = true;
+                } else if bindings.matches(ActionId::TerminalPaste, event) {
+                    intents.push(Intent::Text(text.clone()));
+                }
+                false
+            }
+            Event::PasteImage(_) => {
+                if pure_ctrl(state.modifiers) {
+                    bytes(&mut intents, vec![22]);
                     state.v_sent = true;
                 }
-            } else if *key == KeyboardKey::V {
-                // egui-winit may omit Ctrl+V press if clipboard empty.
-                if !state.v_sent
-                    && !state.blocked
-                    && state.chord
-                    && !modifiers.shift
-                    && !modifiers.alt
-                    && !modifiers.mac_cmd
-                {
-                    bytes(&mut intents, vec![22]);
+                false
+            }
+            Event::Text(text) => {
+                if !state.modifiers.ctrl && !state.modifiers.mac_cmd {
+                    let mut data = Vec::new();
+                    if state.modifiers.alt {
+                        data.push(27);
+                    }
+                    data.extend_from_slice(text.as_bytes());
+                    bytes(&mut intents, data);
                 }
-                state.v_sent = false;
-                if !state.modifiers.ctrl {
-                    state.blocked = false;
-                    state.chord = false;
+                false
+            }
+            Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                if !text.is_empty() {
+                    state.ime_started = true;
                 }
+                state.preedit = text.chars().take(128).collect();
+                false
             }
-            false
-        }
-        Event::Copy => {
-            if pure_ctrl(state.modifiers) {
-                bytes(&mut intents, vec![3]);
-            } else {
-                intents.push(Intent::Copy);
-            }
-            false
-        }
-        Event::Cut => {
-            if pure_ctrl(state.modifiers) {
-                bytes(&mut intents, vec![24]);
-            } else {
-                intents.push(Intent::Copy);
-            }
-            false
-        }
-        Event::Paste(text) => {
-            if pure_ctrl(state.modifiers) {
-                bytes(&mut intents, vec![22]);
-                state.v_sent = true;
-            } else if state.modifiers.mac_cmd {
-                intents.push(Intent::Text(text.clone()));
-            }
-            false
-        }
-        Event::PasteImage(_) => {
-            if pure_ctrl(state.modifiers) {
-                bytes(&mut intents, vec![22]);
-                state.v_sent = true;
-            }
-            false
-        }
-        Event::Text(text) => {
-            if !state.modifiers.ctrl && !state.modifiers.mac_cmd {
-                let mut data = Vec::new();
-                if state.modifiers.alt {
-                    data.push(27);
+            Event::Ime(egui::ImeEvent::Commit(text)) => {
+                if state.ime_started {
+                    bytes(&mut intents, text.as_bytes().to_vec());
                 }
-                data.extend_from_slice(text.as_bytes());
-                bytes(&mut intents, data);
+                state.ime_started = false;
+                state.preedit.clear();
+                false
             }
-            false
+            Event::Ime(_) => false,
+            _ => true,
         }
-        Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-            if !text.is_empty() {
-                state.ime_started = true;
-            }
-            state.preedit = text.chars().take(128).collect();
-            false
-        }
-        Event::Ime(egui::ImeEvent::Commit(text)) => {
-            if state.ime_started {
-                bytes(&mut intents, text.as_bytes().to_vec());
-            }
-            state.ime_started = false;
-            state.preedit.clear();
-            false
-        }
-        Event::Ime(_) => false,
-        _ => true,
     });
     state.observe(final_mods, true);
     intents

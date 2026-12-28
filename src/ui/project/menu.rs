@@ -38,6 +38,14 @@ fn path_picker_style(style: &mut Style) {
     );
 }
 
+fn command_shortcut(ui: &Ui, command: &ContextCommand) -> Option<String> {
+    command
+        .shortcut
+        .map(|id| crate::ui::keymap::label(ui.ctx(), id))
+        .filter(|label| !label.is_empty())
+        .or_else(|| (command.label == Key::TreeOpen).then(|| "Enter".to_owned()))
+}
+
 impl Studio {
     fn idea_command(
         &self,
@@ -46,6 +54,7 @@ impl Studio {
         command: ContextCommand,
         actions: &mut Vec<Action>,
     ) -> bool {
+        let shortcut = command_shortcut(ui, &command);
         let response = row(
             ui,
             self.palette,
@@ -54,7 +63,9 @@ impl Studio {
                 label: self.localization.text(command.label),
                 icon: command.icon,
                 enabled: command.enabled,
-                trailing: command.shortcut.map_or(Trailing::None, Trailing::Shortcut),
+                trailing: shortcut
+                    .as_deref()
+                    .map_or(Trailing::None, Trailing::Shortcut),
             },
         );
         if command.enabled && response.clicked() {
@@ -92,9 +103,12 @@ impl Studio {
             ui,
             entries.iter().fold(0.0_f32, |width, entry| {
                 width.max(match entry {
-                    ProjectMenuEntry::Command(c) => {
-                        command_width(ui, self.localization.text(c.label), c.shortcut, false)
-                    }
+                    ProjectMenuEntry::Command(c) => command_width(
+                        ui,
+                        self.localization.text(c.label),
+                        command_shortcut(ui, c).as_deref(),
+                        false,
+                    ),
                     ProjectMenuEntry::Submenu { label, .. } => {
                         command_width(ui, self.localization.text(*label), None, true)
                     }
@@ -137,7 +151,7 @@ impl Studio {
                                         width.max(command_width(
                                             ui,
                                             self.localization.text(c.label),
-                                            c.shortcut,
+                                            command_shortcut(ui, c).as_deref(),
                                             false,
                                         ))
                                     }),
@@ -220,6 +234,10 @@ impl Studio {
                 if i == 2 {
                     separator(ui, width);
                 }
+                let shortcut = choice
+                    .shortcut
+                    .map(|id| crate::ui::keymap::label(ui.ctx(), id))
+                    .filter(|label| !label.is_empty());
                 let response = row(
                     ui,
                     self.palette,
@@ -230,7 +248,7 @@ impl Studio {
                         enabled: choice.enabled,
                         trailing: Trailing::Preview {
                             text: &choice.preview,
-                            shortcut: choice.shortcut,
+                            shortcut: shortcut.as_deref(),
                         },
                     },
                 )

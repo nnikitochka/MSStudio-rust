@@ -24,6 +24,10 @@ impl Studio {
         // Следующий снимок записывает только доступная для ввода панель.
         file_drop::DropView::clear(ui.ctx());
         self.poll_session(ui.ctx());
+        super::keymap::publish(ui.ctx(), self.presentation.keymap());
+        let bindings = super::keymap::active(ui.ctx());
+        let capturing =
+            settings::take_keymap_capture(ui.ctx(), self.presentation.settings_model().is_some());
         if !self.session_loaded
             || self.pending_edit_exit.is_some()
             || self.terminal.confirm.is_some()
@@ -76,11 +80,12 @@ impl Studio {
         }
         // Zoom is a global appearance action, including while Settings is
         // open. Don't steal shell shortcuts or a captured drag/popup.
-        if !self.presentation.console_focus()
+        if !capturing
+            && !self.presentation.console_focus()
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && let Some(scale) =
-                settings::take_interface_scale(ui.ctx(), self.presentation.appearance().scale)
+                super::keymap::take_interface_scale(ui.ctx(), self.presentation.appearance().scale)
         {
             let effect = self.presentation.change_interface_scale(scale);
             self.apply_effect(ui.ctx(), effect);
@@ -110,15 +115,16 @@ impl Studio {
                 self.apply_effect(ui.ctx(), effect);
             }
         }
-        // IDEA Settings: Ctrl+Alt+S обрабатывается до владельца ввода редактора/PTY.
-        if self.pending_edit_exit.is_none()
+        // Настройки открываются до обработки ввода редактором или PTY.
+        if !capturing
+            && self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())
             && self.presentation.can_open_settings()
             && ui.ctx().input_mut(|input| {
-                input.consume_key(Modifiers::CTRL | Modifiers::ALT, KeyboardKey::S)
+                bindings.consume(msstudio::keymap::ActionId::OpenSettings, input)
             })
         {
             self.apply_actions(ui.ctx(), vec![Action::OpenSettings]);
@@ -133,7 +139,7 @@ impl Studio {
         if !terminal_owner {
             self.terminal.keyboard(ui.ctx(), false, true);
         }
-        let can_open_search = !terminal_owner
+        let can_open_search = !capturing && !terminal_owner
             && self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window
@@ -148,7 +154,14 @@ impl Studio {
                     editor::surface::widget_id(target.epoch, target.id, target.generation),
                 )
             });
-        if self.double_shift.detect(ui.ctx(), can_open_search) {
+        let search = msstudio::keymap::ActionId::SearchEverywhere;
+        let double_shift = self.double_shift.detect(
+            ui.ctx(),
+            can_open_search && bindings.has_double_shift(search),
+        );
+        if double_shift
+            || can_open_search && ui.ctx().input_mut(|input| bindings.consume(search, input))
+        {
             self.apply_actions(ui.ctx(), vec![Action::OpenSearch]);
         }
         let file_shortcuts = self.pending_edit_exit.is_none()

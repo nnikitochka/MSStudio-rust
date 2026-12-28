@@ -453,7 +453,7 @@ fn copy_shortcut_does_not_send_etx_but_plain_ctrl_c_does() {
         Event::Copy,
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Copy, Intent::Bytes(vec![3])]
     );
 }
@@ -470,7 +470,7 @@ fn literal_ctrl_v_never_injects_clipboard_and_event_order_is_preserved() {
         Event::Text("c".into()),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::NONE, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::NONE, Mode::NONE),
         vec![Intent::Bytes(b"a\x16c".to_vec())]
     );
     let mut events = vec![
@@ -478,15 +478,15 @@ fn literal_ctrl_v_never_injects_clipboard_and_event_order_is_preserved() {
         release(KeyboardKey::V, Modifiers::CTRL),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Bytes(vec![22])]
     );
     state.reset(Modifiers::CTRL);
     let mut events = vec![release(KeyboardKey::V, Modifiers::CTRL)];
-    assert!(reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE).is_empty());
+    assert!(reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE).is_empty());
     state.reset(Modifiers::NONE);
     let mut events = vec![Event::Paste("ambiguous\n".into())];
-    assert!(reduce_input(&mut state, &mut events, Modifiers::NONE, Mode::NONE).is_empty());
+    assert!(reduce_default_input(&mut state, &mut events, Modifiers::NONE, Mode::NONE).is_empty());
 }
 #[test]
 fn held_v_does_not_repeat_on_shift_release_or_late_owner_release() {
@@ -507,7 +507,7 @@ fn held_v_does_not_repeat_on_shift_release_or_late_owner_release() {
         release(KeyboardKey::V, Modifiers::CTRL),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Paste]
     );
     state.reset(Modifiers::NONE);
@@ -518,12 +518,12 @@ fn held_v_does_not_repeat_on_shift_release_or_late_owner_release() {
         release(KeyboardKey::V, Modifiers::CTRL),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Bytes(b"v".to_vec())]
     );
     state.reset(Modifiers::NONE);
     let mut events = vec![release(KeyboardKey::V, Modifiers::CTRL)];
-    assert!(reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE).is_empty());
+    assert!(reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE).is_empty());
     state.reset(Modifiers::NONE);
     let mut events = vec![
         Event::ModifiersChanged(Modifiers::CTRL),
@@ -531,7 +531,7 @@ fn held_v_does_not_repeat_on_shift_release_or_late_owner_release() {
         release(KeyboardKey::V, Modifiers::CTRL),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Bytes(vec![22, 22])]
     );
 }
@@ -554,7 +554,22 @@ fn full_shifted_v_release_then_fresh_empty_literal_chord() {
         release(KeyboardKey::V, Modifiers::CTRL),
     ];
     assert_eq!(
-        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        reduce_default_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
         vec![Intent::Paste, Intent::Bytes(vec![22])]
     );
+}
+
+fn reduce_default_input(
+    state: &mut KeyState,
+    events: &mut Vec<Event>,
+    modifiers: Modifiers,
+    mode: Mode,
+) -> Vec<Intent> {
+    reduce_input(
+        state,
+        events,
+        modifiers,
+        mode,
+        &crate::ui::keymap::Bindings::default(),
+    )
 }

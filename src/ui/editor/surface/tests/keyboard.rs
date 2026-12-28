@@ -1,6 +1,12 @@
 use super::*;
 use crate::ui::editor::surface::input_owner::is_prepaint_event;
 
+fn default_bindings(os: eframe::egui::os::OperatingSystem) -> crate::ui::keymap::Bindings {
+    let ctx = Context::default();
+    ctx.set_os(os);
+    crate::ui::keymap::active(&ctx)
+}
+
 #[test]
 fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
     use crate::presentation::EditorOperation;
@@ -17,7 +23,7 @@ fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
                 repeat: false,
                 modifiers,
             },
-            os,
+            &default_bindings(os),
         )
     };
     for (os, primary) in [
@@ -44,7 +50,7 @@ fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
                     repeat: false,
                     modifiers: primary,
                 },
-                os
+                &default_bindings(os),
             ));
         }
         for (physical, mods, pressed) in [
@@ -64,7 +70,7 @@ fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
     ));
     let mut text = Event::Text(".".into());
     assert!(matches!(
-        keyboard_event(&mut text, OperatingSystem::Nix),
+        keyboard_event(&mut text, &default_bindings(OperatingSystem::Nix)),
         Some(EditorInput::Type(value)) if value == "."
     ));
 }
@@ -118,7 +124,7 @@ fn vertical_keys_preserve_shaped_x_through_a_short_row_with_shift() {
             assert!(surface.state.vertical_goal.is_some());
             assert!(
                 surface
-                    .finish(ui, &ISLAND_DARK.editor, &mut Vec::new())
+                    .finish(ui, &ISLAND_DARK.editor, &mut Vec::new(), None)
                     .is_none()
             );
         },
@@ -173,8 +179,14 @@ fn mixed_page_uses_domain_order_and_plain_page_waits_for_the_viewport() {
     let ctx = Context::default();
     let document = fixture();
     let os = eframe::egui::os::OperatingSystem::Nix;
-    assert!(!is_prepaint_event(&key(Key::PageDown, Modifiers::NONE), os));
-    assert!(!is_prepaint_event(&key(Key::ArrowUp, Modifiers::NONE), os));
+    assert!(!is_prepaint_event(
+        &key(Key::PageDown, Modifiers::NONE),
+        &default_bindings(os)
+    ));
+    assert!(!is_prepaint_event(
+        &key(Key::ArrowUp, Modifiers::NONE),
+        &default_bindings(os)
+    ));
 
     let eof = document.document.text.len();
     let page = route(
@@ -243,7 +255,7 @@ fn strict_vertical_arrows_use_document_edges_and_control_only_scrolls_viewport()
         eframe::egui::os::OperatingSystem::Windows,
     ] {
         ctx.set_os(os);
-        assert!(!is_prepaint_event(&event, os));
+        assert!(!is_prepaint_event(&event, &default_bindings(os)));
         let scroll = route(&ctx, &document, true, false, vec![event.clone()])
             .and_then(Result::ok)
             .expect("scroll");
@@ -481,10 +493,10 @@ fn ctrl_w_and_shift_ctrl_w_route_structural_selection_and_primary_only() {
     assert!(!has_document_input(&batch));
     assert!(
         key_command(
+            &default_bindings(eframe::egui::os::OperatingSystem::Nix),
             Key::W,
             None,
             Modifiers::CTRL | Modifiers::ALT,
-            eframe::egui::os::OperatingSystem::Nix
         )
         .is_none()
     );
@@ -567,4 +579,54 @@ fn oversized_event_batch_is_explicitly_refused_and_outside_click_loses_keyboard(
         [EditorInput::EndTyping]
     ));
     assert!(route(&ctx, &doc, true, false, vec![Event::Text("x".into())]).is_none());
+}
+
+#[test]
+fn editor_uses_only_the_applied_selection_and_clipboard_bindings() {
+    use eframe::egui::os::OperatingSystem;
+    use msstudio::keymap::{
+        ActionId, Binding, KeyCode, Keymap, Modifiers as ChordModifiers, Platform, Stroke,
+    };
+
+    let context = Context::default();
+    context.set_os(OperatingSystem::Nix);
+    let mut map = Keymap::default();
+    let remap = |key| {
+        Binding::Stroke(Stroke {
+            key,
+            modifiers: ChordModifiers::CTRL,
+        })
+    };
+    map.assign(
+        ActionId::ExpandSelection,
+        Platform::Other,
+        remap(KeyCode::K),
+    )
+    .unwrap();
+    map.assign(ActionId::EditorCopy, Platform::Other, remap(KeyCode::J))
+        .unwrap();
+    crate::ui::keymap::publish(&context, &map);
+
+    let document = fixture();
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let route = |events| {
+        route(&context, &document, true, false, events)
+            .and_then(Result::ok)
+            .map_or_else(Vec::new, |batch| batch.commands)
+    };
+
+    let stale = route(vec![key(Key::W, ctrl), Event::Copy]);
+    assert!(!stale.iter().any(|command| matches!(
+        command,
+        EditorInput::ExpandSelection { .. } | EditorInput::Copy
+    )));
+    let active = route(vec![key(Key::K, ctrl), key(Key::J, ctrl)]);
+    assert!(matches!(
+        active.as_slice(),
+        [
+            EditorInput::ExpandSelection { shrink: false },
+            EditorInput::Copy,
+            EditorInput::PublishSelection,
+        ]
+    ));
 }

@@ -2,6 +2,7 @@
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
 use crate::domain::projects::{EntryKind, ServerRootId};
+use msstudio_projects::keymap::ActionId;
 use std::sync::Arc;
 
 use super::{
@@ -159,7 +160,7 @@ pub struct RailsModel {
 
 pub struct MenuItem {
     pub control: Control,
-    pub shortcut: &'static str,
+    pub shortcut: Option<ActionId>,
 }
 
 pub struct MenuModel {
@@ -172,7 +173,7 @@ pub struct ContextCommand {
     pub action: Action,
     pub enabled: bool,
     pub icon: Option<Icon>,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<ActionId>,
 }
 
 impl ContextCommand {
@@ -197,7 +198,7 @@ impl ContextCommand {
         }
     }
 
-    fn shortcut(self, shortcut: &'static str) -> Self {
+    fn shortcut(self, shortcut: ActionId) -> Self {
         Self {
             shortcut: Some(shortcut),
             ..self
@@ -234,7 +235,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                 Key::TreeCutFile,
                 Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Cut),
             )
-            .shortcut("Ctrl+X"),
+            .shortcut(ActionId::TreeCut),
         )
     });
     let delete = seed.map(|seed| {
@@ -243,7 +244,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                 Key::TreeDelete,
                 Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Delete),
             )
-            .shortcut("Delete"),
+            .shortcut(ActionId::TreeDelete),
         )
     });
     if group {
@@ -257,7 +258,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                     Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Copy),
                 )
                 .icon(Icon::Copy)
-                .shortcut("Ctrl+C"),
+                .shortcut(ActionId::TreeCopy),
             ));
         }
         entries.push(Command(paste_command(state, Some(row.id))));
@@ -312,7 +313,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
             ContextCommand::new(Key::TreeCopyFile, Action::CopyTreeFile(id))
                 .enabled(state.file_copy_available(id))
                 .icon(Icon::Copy)
-                .shortcut("Ctrl+C"),
+                .shortcut(ActionId::TreeCopy),
         ));
     }
     entries.push(Command(
@@ -326,9 +327,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         entries.push(Command(paste_command(state, Some(row.id))));
     }
     entries.push(Command(
-        ContextCommand::new(Key::TreeOpen, row.activate_action)
-            .enabled(!state.project_busy())
-            .shortcut("Enter"),
+        ContextCommand::new(Key::TreeOpen, row.activate_action).enabled(!state.project_busy()),
     ));
     // RenameElement перед неподдерживаемым RefactoringMenu.
     if has_path && state.file_tree_enabled() {
@@ -340,7 +339,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
     entries.push(Command(
         ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
             .enabled(state.delete_available(id))
-            .shortcut("Delete"),
+            .shortcut(ActionId::TreeDelete),
     ));
     entries.push(Separator);
     entries.push(Submenu {
@@ -365,7 +364,7 @@ fn paste_command(state: &Presentation, target: Option<TreeId>) -> ContextCommand
     ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(target))
         .enabled(state.file_paste_available(target))
         .icon(Icon::Paste)
-        .shortcut("Ctrl+V")
+        .shortcut(ActionId::TreePaste)
 }
 
 fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
@@ -387,7 +386,7 @@ fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
 fn rename_command(state: &Presentation, target: TreeId) -> ContextCommand {
     ContextCommand::new(Key::TreeRename, Action::RenameEntry(target))
         .enabled(state.rename_available(target))
-        .shortcut("Shift+F6")
+        .shortcut(ActionId::TreeRename)
 }
 
 /// Контекст фона адресуется явному каталогу, не прежней строке.
@@ -1161,7 +1160,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Folder,
                     Action::ActivatePanel(PanelId::Project),
                 ),
-                shortcut: "Alt+1",
+                shortcut: Some(ActionId::ToggleProject),
             },
             MenuItem {
                 control: Control::new(
@@ -1177,7 +1176,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Terminal,
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
-                shortcut: "Alt+F12",
+                shortcut: Some(ActionId::ToggleTerminal),
             },
             MenuItem {
                 control: Control::new(
@@ -1193,7 +1192,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Plugin,
                     Action::ActivatePanel(PanelId::Plugins),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1201,7 +1200,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Colors,
                     Action::ActivatePanel(PanelId::Colors),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1209,7 +1208,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Server,
                     Action::ActivatePanel(PanelId::Server),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1217,7 +1216,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Problems,
                     Action::ActivatePanel(PanelId::Problems),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1225,7 +1224,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Bell,
                     Action::ActivatePanel(PanelId::Notifications),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control {
@@ -1240,14 +1239,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                         Action::ToggleAllPanels,
                     )
                 },
-                shortcut: "Ctrl+Shift+F12",
+                shortcut: Some(ActionId::ToggleAllPanels),
             },
             MenuItem {
                 control: Control {
                     enabled: state.can_open_settings(),
                     ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
                 },
-                shortcut: "Ctrl+Alt+S",
+                shortcut: Some(ActionId::OpenSettings),
             },
         ],
     }

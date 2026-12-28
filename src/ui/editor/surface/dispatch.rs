@@ -1,5 +1,8 @@
 //! Передача событий кадра в команды документа, в исходном порядке событий платформы.
 
+use crate::ui::{clipboard, keymap};
+use msstudio::keymap::ActionId;
+
 use super::{
     Action, EditorBatch, EditorInput, EditorMove, EditorPalette, Event, IMEOutput, IMEPurpose,
     ImeEvent, Key, Label, MAX_PLATFORM_EVENTS, PointerButton, PointerKind, Surface, Ui, caret,
@@ -23,6 +26,7 @@ impl Surface<'_> {
         ui: &Ui,
         palette: &EditorPalette,
         actions: &mut Vec<Action>,
+        clipboard: Option<&clipboard::Reader>,
     ) -> Option<Result<EditorBatch, Label>> {
         if let Some((at, expected)) = self.task_toggle {
             self.state.task_press = None;
@@ -64,7 +68,7 @@ impl Surface<'_> {
         let mut stale_commit = false;
         let mut composition_activity = false;
         let mut publish = false;
-        let os = ui.ctx().os();
+        let bindings = keymap::active(ui.ctx());
         let (delay, distance) = ui.ctx().options(|options| {
             (
                 options.input_options.max_double_click_delay,
@@ -172,13 +176,22 @@ impl Surface<'_> {
                     .any(|e| selection_event_is_ambiguous(e, self.state.owns_composition))
             });
             ui.input_mut(|input| {
+                let mut next_text = None;
                 input.events.retain_mut(|event| {
+                    if next_text
+                        .take()
+                        .is_some_and(|key| keymap::paired_text(key, event))
+                    {
+                        return false;
+                    }
                     let hit = |pos, kind| {
                         self.pointer
                             .iter()
                             .find(|hit| hit.pos == pos && hit.kind == kind)
                             .and_then(|hit| hit.target.as_ref())
                     };
+                    let custom_paste = matches!(event, Event::Key { pressed: true, .. })
+                        && bindings.matches(ActionId::EditorPaste, event);
                     let command = match event {
                         Event::PointerButton { pos, .. }
                             if self
@@ -400,7 +413,21 @@ impl Surface<'_> {
                         Event::Text(_) | Event::Key { .. } if self.state.preedit_active => {
                             return false;
                         }
-                        Event::Cut if self.state.preedit_active => None,
+                        Event::Cut if self.state.preedit_active => return false,
+                        Event::Key { key, repeat, .. } if custom_paste => {
+                            next_text = Some(*key);
+                            if !*repeat
+                                && self.active.editable
+                                && let Some(text) = clipboard.and_then(clipboard::Reader::text)
+                            {
+                                if self.state.owns_composition {
+                                    interrupt_ime |= self.state.cancel_composition();
+                                }
+                                Some(EditorInput::Insert(text))
+                            } else {
+                                return false;
+                            }
+                        }
                         _ => {
                             let command =
                                 if let Some(motion) = vertical::Motion::from_event(
@@ -415,7 +442,7 @@ impl Surface<'_> {
                                         |plan| plan.command(),
                                     ))
                                 } else {
-                                    keyboard_event(event, os)
+                                    keyboard_event(event, &bindings)
                                 };
                             if command.is_some() && self.state.owns_composition {
                                 // Вставка из буфера обмена или новая команда
@@ -426,8 +453,22 @@ impl Surface<'_> {
                         }
                     };
                     let Some(mut command) = command else {
-                        return true;
+                        // Нативный clipboard event не становится запасной
+                        // клавишей после переназначения. Не забираем ни одного
+                        // события у поля поиска или другой панели.
+                        return !focused
+                            || !matches!(event, Event::Copy | Event::Cut | Event::Paste(_));
                     };
+                    if let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                        && (modifiers.alt || modifiers.ctrl || modifiers.mac_cmd)
+                    {
+                        next_text = Some(*key);
+                    }
                     if commands.is_empty()
                         && let EditorInput::Move { direction, extend } = command
                     {

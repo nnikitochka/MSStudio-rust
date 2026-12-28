@@ -2,12 +2,14 @@
 use eframe::egui::{Align, Button, Color32, Id, Layout, Rect, Response, TextStyle, Ui, vec2};
 
 use super::{Studio, markdown, section, surface};
+use crate::ui::keymap;
 use crate::{
     localization::{Key, Localization},
     presentation::{Action, EditorDocument, EditorModel, EditorNbtEdit},
     theme::metrics,
     workspace::FileId,
 };
+use msstudio::keymap::ActionId;
 
 const INSET: f32 = 4.;
 const GAP: f32 = 4.;
@@ -31,6 +33,18 @@ struct Control {
     notice: Option<Key>,
 }
 
+fn save_hint(ui: &Ui, localization: Localization) -> String {
+    let shortcut = keymap::label(ui.ctx(), ActionId::SaveNbt);
+    let prefix = if shortcut.is_empty() {
+        String::new()
+    } else {
+        format!("{shortcut} — ")
+    };
+    localization
+        .text(Key::NbtEditExplicit)
+        .replace("{prefix}", &prefix)
+}
+
 impl Control {
     fn draw(self, ui: &mut Ui, localization: Localization, short: bool, width: f32) -> Response {
         let label = localization.text(self.label);
@@ -47,7 +61,11 @@ impl Control {
             .accessible_name(label)
             .on_hover_text(label);
         if let Some(notice) = self.notice {
-            response.on_disabled_hover_text(localization.text(notice))
+            if notice == Key::NbtEditExplicit {
+                response.on_disabled_hover_text(save_hint(ui, localization))
+            } else {
+                response.on_disabled_hover_text(localization.text(notice))
+            }
         } else {
             response
         }
@@ -233,7 +251,7 @@ impl Strip {
                         .push_id(index, |ui| control.draw(ui, localization, short, width))
                         .inner;
                     let response = if matches!(control.command, Command::Save(_)) {
-                        response.on_hover_text(localization.text(Key::NbtEditExplicit))
+                        response.on_hover_text(save_hint(&ui, localization))
                     } else {
                         response
                     };
@@ -257,10 +275,19 @@ impl Strip {
                             Button::new(label)
                         };
                         let response = ui.add_enabled(control.enabled, button);
-                        let response = if let Some(notice) = control.notice {
-                            response.on_disabled_hover_text(localization.text(notice))
-                        } else {
-                            response
+                        let response = match control.notice {
+                            Some(Key::NbtEditExplicit) => {
+                                let hint = save_hint(ui, localization);
+                                if control.enabled {
+                                    response.on_hover_text(hint)
+                                } else {
+                                    response.on_disabled_hover_text(hint)
+                                }
+                            }
+                            Some(notice) => {
+                                response.on_disabled_hover_text(localization.text(notice))
+                            }
+                            None => response,
                         };
                         if response.clicked() {
                             changed |= control.dispatch(ui, actions);

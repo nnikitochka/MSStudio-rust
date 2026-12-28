@@ -8,6 +8,7 @@ use super::super::{
     widgets::{color, section},
 };
 use super::{folding::Marker, gutter, viewport::Viewport};
+use crate::ui::keymap;
 use crate::{
     localization::Key,
     presentation::{Action, EditorNbt},
@@ -18,6 +19,7 @@ use eframe::egui::{
     self, Align, Event, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
     text::CCursor, vec2,
 };
+use msstudio::keymap::ActionId;
 use msstudio::nbt::{NbtDocument, NodeId, TagKind};
 use projection::{ARRAY_PAGE, ArrayPage, Projection, Row, container, full_spans};
 use std::{
@@ -333,11 +335,12 @@ impl Studio {
                     && !input.viewport().minimized.unwrap_or(false)
             });
         let keyboard_here = enabled && editor_active && !egui::Popup::is_any_open(child.ctx());
+        let bindings = keymap::active(child.ctx());
         if keyboard_here
             && child
                 .ctx()
                 .memory(|m| m.focused().is_none_or(|id| id == owner || id == search_id))
-            && child.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            && child.input_mut(|input| bindings.consume_once(ActionId::Find, input))
         {
             state.search_open = true;
             child.ctx().memory_mut(|m| m.request_focus(search_id));
@@ -714,11 +717,35 @@ impl Studio {
                     },
                 )
             });
-            child.input_mut(|input| input.events.retain(|event| {
-                if matches!(event, Event::Copy) || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command_only()) { copy = true; false }
-                else if let Event::Key { key, pressed: true, modifiers, .. } = event && modifiers.is_none() && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown) { navigation = Some(*key); false }
-                else { true }
-            }));
+            child.input_mut(|input| {
+                input.events.retain(|event| {
+                    if bindings.matches(ActionId::EditorCopy, event) {
+                        copy = true;
+                        false
+                    } else if matches!(event, Event::Copy) {
+                        false
+                    } else if let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                        && modifiers.is_none()
+                        && matches!(
+                            key,
+                            egui::Key::ArrowLeft
+                                | egui::Key::ArrowRight
+                                | egui::Key::ArrowUp
+                                | egui::Key::ArrowDown
+                        )
+                    {
+                        navigation = Some(*key);
+                        false
+                    } else {
+                        true
+                    }
+                })
+            });
             if navigation.is_some() {
                 child.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }

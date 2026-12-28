@@ -20,6 +20,9 @@ use eframe::egui::{
 };
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
+mod keymap;
+pub(super) use keymap::take_keymap_capture;
+
 fn interface_key(font: InterfaceFont) -> Key {
     match font {
         InterfaceFont::Inter => Key::SettingsInter,
@@ -39,8 +42,9 @@ const FOOTER_MARGIN: f32 = 16.;
 const HEADER_HEIGHT: f32 = 38.;
 const NAV_ROW_MARGIN: f32 = 8.;
 const NAV_LABEL_INSET: f32 = 8.;
-const NAV_PAGES: [(SettingsPage, Key); 3] = [
+const NAV_PAGES: [(SettingsPage, Key); 4] = [
     (SettingsPage::Appearance, Key::SettingsAppearance),
+    (SettingsPage::Keymap, Key::SettingsKeymap),
     (SettingsPage::ColorPreview, Key::SettingsColorPreview),
     (SettingsPage::Extensions, Key::SettingsExtensions),
 ];
@@ -158,41 +162,6 @@ fn field(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui, f32)) {
 
 fn settings_combo(id: &'static str, width: f32) -> ComboBox<'static> {
     ComboBox::from_id_salt(id).width(width).truncate()
-}
-
-/// Consume the application's platform-primary zoom keys before any editor
-/// or modal sees them. Per-event modifiers exclude AltGr and mixed modifiers.
-pub(super) fn take_interface_scale(
-    context: &egui::Context,
-    mut scale: AppearanceScale,
-) -> Option<AppearanceScale> {
-    let os = context.os();
-    let mut consumed = false;
-    context.input_mut(|input| {
-        input.events.retain(|event| {
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-            else {
-                return true;
-            };
-            if !super::editor::keyboard_commands::primary_modifier(os, *modifiers) {
-                return true;
-            }
-            scale = match key {
-                egui::Key::Plus | egui::Key::Equals => scale.adjacent(true),
-                egui::Key::Minus if !modifiers.shift => scale.adjacent(false),
-                egui::Key::Num0 if !modifiers.shift => AppearanceScale::default(),
-                _ => return true,
-            };
-            consumed = true;
-            false
-        });
-    });
-    consumed.then_some(scale)
 }
 
 fn preview_font_key(font: &ColorPreviewFont) -> Key {
@@ -525,6 +494,7 @@ impl Studio {
                 let mut top = search.bottom() + 10.;
                 for ((page, label), visible) in NAV_PAGES.into_iter().zip([
                     model.matches_appearance,
+                    model.matches_keymap,
                     model.matches_color_preview,
                     model.matches_extensions,
                 ]) {
@@ -542,6 +512,14 @@ impl Studio {
                         super::test_support::ui_lab::observe::response(
                             ui,
                             "settings.color-preview.page",
+                            &response,
+                        );
+                    }
+                    #[cfg(test)]
+                    if page == SettingsPage::Keymap {
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "settings.keymap.page",
                             &response,
                         );
                     }
@@ -731,6 +709,15 @@ impl Studio {
                                 &self.color_preview.progress,
                             )
                         });
+                } else if model.page == Some(SettingsPage::Keymap) {
+                    let mut page = section(
+                        ui,
+                        id.with("keymap"),
+                        main.shrink2(vec2(20., 16.)),
+                        Layout::top_down(Align::Min),
+                    );
+                    modal_action::dialog_style(&mut page);
+                    keymap::page(&mut page, t, palette, &model, &mut actions);
                 } else if model.page == Some(SettingsPage::Extensions) {
                     let mut page = section(
                         ui,
@@ -821,6 +808,18 @@ impl Studio {
                 }
             },
         );
+        if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
+            keymap::capture_dialog(ui.ctx(), t, &model, &mut actions);
+        } else if model.page != Some(SettingsPage::Keymap)
+            || actions.iter().any(|action| {
+                matches!(
+                    action,
+                    SettingsAction::Page(_) | SettingsAction::Cancel | SettingsAction::Ok
+                )
+            })
+        {
+            keymap::close_capture(ui.ctx());
+        }
         if result.is_top_modal
             && !result.any_popup_open
             && ui

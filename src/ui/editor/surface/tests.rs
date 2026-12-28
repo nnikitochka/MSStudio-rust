@@ -100,7 +100,7 @@ fn route_with_control(
                 if let Some(bounds) = control {
                     surface.exclude_control_presses(bounds);
                 }
-                batch = surface.finish(child, &ISLAND_DARK.editor, &mut Vec::new());
+                batch = surface.finish(child, &ISLAND_DARK.editor, &mut Vec::new(), None);
             });
         },
     )

@@ -3,6 +3,7 @@
 //! selected meshes or creates a second text buffer.
 use std::sync::{Arc, Weak};
 
+use crate::ui::keymap;
 use eframe::egui::{
     self, Color32, CursorIcon, Event, FontId, Galley, Id, Margin, Pos2, Rect, Ui, Vec2,
     epaint::text::cursor::LayoutCursor,
@@ -12,6 +13,7 @@ use eframe::egui::{
     text_selection::{LabelSelectionState, TextCursorState},
     vec2,
 };
+use msstudio::keymap::ActionId;
 
 use crate::{
     presentation::Action,
@@ -399,6 +401,44 @@ fn select_text(galley: &Galley, range: CCursorRange) -> String {
     }
 }
 
+fn modified_cursor(
+    os: egui::os::OperatingSystem,
+    bindings: &keymap::Bindings,
+    event: &Event,
+    range: &mut CCursorRange,
+    galley: &Galley,
+) -> bool {
+    use egui::{Key, Modifiers};
+    let word = if os == egui::os::OperatingSystem::Mac {
+        Modifiers::ALT
+    } else {
+        Modifiers::CTRL
+    };
+    for (action, key, mods) in [
+        (ActionId::WordLeft, Key::ArrowLeft, word),
+        (ActionId::WordRight, Key::ArrowRight, word),
+        (
+            ActionId::ExtendWordLeft,
+            Key::ArrowLeft,
+            word | Modifiers::SHIFT,
+        ),
+        (
+            ActionId::ExtendWordRight,
+            Key::ArrowRight,
+            word | Modifiers::SHIFT,
+        ),
+        (ActionId::LineStart, Key::Home, Modifiers::NONE),
+        (ActionId::LineEnd, Key::End, Modifiers::NONE),
+        (ActionId::ExtendLineStart, Key::Home, Modifiers::SHIFT),
+        (ActionId::ExtendLineEnd, Key::End, Modifiers::SHIFT),
+    ] {
+        if bindings.matches(action, event) {
+            return range.on_key_press(os, galley, &mods, key);
+        }
+    }
+    false
+}
+
 fn keyboard(ui: &Ui, state: &mut Selection, galley: &Galley, widget: Id, continuous: bool) {
     let mut range = state
         .cursor
@@ -407,12 +447,58 @@ fn keyboard(ui: &Ui, state: &mut Selection, galley: &Galley, widget: Id, continu
     let mut copied = None;
     let mut changed = false;
     let os = ui.ctx().os();
+    let bindings = keymap::active(ui.ctx());
     ui.input_mut(|input| {
         input.events.retain(|event| {
-            if matches!(event, Event::Copy | Event::Cut)
-                || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt)
+            if bindings.matches(ActionId::EditorCopy, event)
+                || bindings.matches(ActionId::EditorCut, event)
             {
-                if !continuous || !range.is_empty() { copied = Some(select_text(galley, range)); }
+                if !continuous || !range.is_empty() {
+                    copied = Some(select_text(galley, range));
+                }
+                false
+            } else if bindings.matches(ActionId::EditorSelectAll, event) {
+                range = CCursorRange::select_all(galley);
+                changed = true;
+                false
+            } else if let Some((start, extend)) = [
+                (ActionId::DocumentStart, true, false),
+                (ActionId::DocumentEnd, false, false),
+                (ActionId::ExtendDocumentStart, true, true),
+                (ActionId::ExtendDocumentEnd, false, true),
+            ]
+            .into_iter()
+            .find_map(|(action, start, extend)| {
+                bindings.matches(action, event).then_some((start, extend))
+            }) {
+                // Абсолютный переход для непрерывного окна перехватывается
+                // раньше; выделение ограничено реально загруженным фрагментом.
+                let caret = if start { galley.begin() } else { galley.end() };
+                range = if extend {
+                    CCursorRange::two(range.secondary, caret)
+                } else {
+                    CCursorRange::one(caret)
+                };
+                changed = true;
+                false
+            } else if modified_cursor(os, &bindings, event, &mut range, galley) {
+                changed = true;
+                false
+            } else if matches!(event, Event::Copy | Event::Cut)
+                || matches!(event, Event::Key {
+                    key: egui::Key::A | egui::Key::Home | egui::Key::End,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command && !modifiers.alt)
+                || matches!(event, Event::Key {
+                    key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl || modifiers.mac_cmd)
+            {
+                // Не оставляем за egui старое действие после переназначения.
                 false
             } else if matches!(event, Event::Key { modifiers, .. } if modifiers.alt) {
                 true

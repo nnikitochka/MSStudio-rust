@@ -37,6 +37,7 @@ mod session;
 mod settings;
 pub use crate::extensions::InstalledExtension;
 pub use msstudio_extensions::DisabledExtensions;
+pub use msstudio_projects::keymap::KeymapIssue;
 pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
 
 use crate::domain::{

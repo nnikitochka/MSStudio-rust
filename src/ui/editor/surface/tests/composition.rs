@@ -50,7 +50,7 @@ fn stationary_outside_selection_uses_timer_and_release_keeps_accepted_lead() {
                         source.len()
                     }));
                 }
-                batch = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new());
+                batch = surface.finish(ui, &ISLAND_DARK.editor, &mut Vec::new(), None);
             },
         )
         .drop_without_applying_deltas();

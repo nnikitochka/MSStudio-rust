@@ -11,6 +11,7 @@ use crate::{
 };
 use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
 use msstudio::{
+    keymap::ActionId,
     session::{SessionRepository, SessionState, WindowState},
     terminal::SessionGroup,
 };
@@ -28,6 +29,7 @@ mod editor;
 mod file_drop;
 mod font_file;
 mod icons;
+mod keymap;
 mod large_text;
 mod layout;
 mod logs;
@@ -100,24 +102,43 @@ pub(crate) struct Studio {
 
 /// Winit ставит текст печатной клавиши сразу после Key даже при чистом
 /// Alt. Поглощаем только пару Alt+1 и её символ, а не произвольный ввод.
-fn consume_project_shortcut(input: &mut eframe::egui::InputState) -> bool {
-    use eframe::egui::Event;
+#[derive(Clone, Copy)]
+enum SwitcherHold {
+    Ctrl,
+    Command,
+    Alt,
+    Shift,
+    None,
+}
 
-    let mut consumed = false;
-    let mut after_shortcut = false;
-    input.events.retain(|event| {
-        let shortcut = matches!(event, Event::Key {
-            key: KeyboardKey::Num1,
-            pressed: true,
-            modifiers,
-            ..
-        } if *modifiers == Modifiers::ALT);
-        let paired_text = after_shortcut && matches!(event, Event::Text(text) if text == "1");
-        after_shortcut = shortcut;
-        consumed |= shortcut;
-        !shortcut && !paired_text
-    });
-    consumed
+impl SwitcherHold {
+    fn from_modifiers(modifiers: Modifiers) -> Self {
+        if modifiers.ctrl {
+            Self::Ctrl
+        } else if modifiers.mac_cmd {
+            Self::Command
+        } else if modifiers.alt {
+            Self::Alt
+        } else if modifiers.shift {
+            Self::Shift
+        } else {
+            Self::None
+        }
+    }
+
+    fn released(self, modifiers: Modifiers) -> bool {
+        match self {
+            Self::Ctrl => !modifiers.ctrl,
+            Self::Command => !modifiers.mac_cmd,
+            Self::Alt => !modifiers.alt,
+            Self::Shift => !modifiers.shift,
+            Self::None => false,
+        }
+    }
+}
+
+fn switcher_hold_id() -> eframe::egui::Id {
+    eframe::egui::Id::unique("msstudio-switcher-hold")
 }
 
 /// Модификаторы относятся к событию нажатия, а не к состоянию после
@@ -131,6 +152,7 @@ fn collect_tree_selection_keys(
         u64,
     ),
     actions: &mut Vec<Action>,
+    bindings: &keymap::Bindings,
 ) {
     use crate::workspace::TreeSelectionMode;
     use eframe::egui::Event;
@@ -146,14 +168,14 @@ fn collect_tree_selection_keys(
         else {
             return true;
         };
-        if modifiers.alt {
-            return true;
-        }
-        if *key == KeyboardKey::A && modifiers.command && !modifiers.shift {
+        if bindings.matches(ActionId::TreeSelectAll, event) {
             if !repeat && let Some(root) = root {
                 actions.push(Action::SelectAllTree(panel, root, epoch));
             }
             return false;
+        }
+        if modifiers.alt {
+            return true;
         }
         let mode = if *modifiers == Modifiers::NONE {
             if *key == KeyboardKey::Enter {
@@ -330,62 +352,48 @@ impl Studio {
         }
         let editor_escape = editor::find::takes_escape(context, &model.editor)
             || editor::surface::takes_escape(context, &model.editor);
-        let os = context.os();
+        let bindings = keymap::active(context);
+        let held = context.data(|data| {
+            data.get_temp::<SwitcherHold>(switcher_hold_id())
+                .unwrap_or(SwitcherHold::Ctrl)
+        });
+        let mut switcher_hold = None;
         context.input_mut(|input| {
             let mods = input.modifiers;
             if model.switcher.is_some() {
                 if input.consume_key(mods, KeyboardKey::Escape) {
                     actions.push(Action::Escape);
-                } else if !mods.ctrl || input.consume_key(mods, KeyboardKey::Enter) {
-                    // Switcher подтверждает выбранный пункт на отпускании Ctrl, не на Tab.
+                } else if held.released(mods) || input.consume_key(mods, KeyboardKey::Enter) {
                     actions.push(Action::ConfirmSwitcher);
                 } else {
-                    for (modifier, key, action) in [
-                        (
-                            Modifiers::CTRL | Modifiers::SHIFT,
-                            KeyboardKey::Tab,
-                            Action::MoveSwitcher(SwitchMovement::Previous),
-                        ),
-                        (
-                            Modifiers::CTRL,
-                            KeyboardKey::Tab,
-                            Action::MoveSwitcher(SwitchMovement::Next),
-                        ),
-                        (
-                            mods,
-                            KeyboardKey::ArrowUp,
-                            Action::MoveSwitcher(SwitchMovement::Up),
-                        ),
-                        (
-                            mods,
-                            KeyboardKey::ArrowDown,
-                            Action::MoveSwitcher(SwitchMovement::Down),
-                        ),
-                        (
-                            mods,
-                            KeyboardKey::ArrowLeft,
-                            Action::MoveSwitcher(SwitchMovement::Left),
-                        ),
-                        (
-                            mods,
-                            KeyboardKey::ArrowRight,
-                            Action::MoveSwitcher(SwitchMovement::Right),
-                        ),
+                    for (id, movement) in [
+                        (ActionId::SwitcherPrevious, SwitchMovement::Previous),
+                        (ActionId::SwitcherNext, SwitchMovement::Next),
                     ] {
-                        if input.consume_key(modifier, key) {
-                            actions.push(action);
+                        if bindings.consume(id, input) {
+                            actions.push(Action::MoveSwitcher(movement));
+                        }
+                    }
+                    for (key, movement) in [
+                        (KeyboardKey::ArrowUp, SwitchMovement::Up),
+                        (KeyboardKey::ArrowDown, SwitchMovement::Down),
+                        (KeyboardKey::ArrowLeft, SwitchMovement::Left),
+                        (KeyboardKey::ArrowRight, SwitchMovement::Right),
+                    ] {
+                        if input.consume_key(mods, key) {
+                            actions.push(Action::MoveSwitcher(movement));
                         }
                     }
                 }
                 return;
             }
 
-            if consume_project_shortcut(input) {
+            if bindings.consume(ActionId::ToggleProject, input) {
                 actions.push(Action::ActivatePanel(PanelId::Project));
             }
 
             if self.presentation.console_focus() {
-                if input.consume_key(Modifiers::ALT, KeyboardKey::F12) {
+                if bindings.consume(ActionId::ToggleTerminal, input) {
                     actions.push(Action::ActivatePanel(PanelId::Terminal));
                 }
                 return;
@@ -395,52 +403,34 @@ impl Studio {
                 && model.menu.is_none()
                 && let Some(document) = &model.editor.document
                 && document.nbt_edit.is_some()
-                && save::consume_nbt_save_key(&mut input.events)
+                && bindings.consume_once(ActionId::SaveNbt, input)
             {
                 actions.push(Action::SaveNbt(document.id));
             }
 
-            // Сначала специфичные комбинации: matches_logically игнорирует лишние Shift/Alt.
-            for (modifier, key, action) in [
+            for (id, action) in [
+                (ActionId::ToggleAllPanels, Action::ToggleAllPanels),
+                (ActionId::HideActivePanel, Action::HideActivePanel),
                 (
-                    Modifiers::CTRL | Modifiers::SHIFT,
-                    KeyboardKey::F12,
-                    Action::ToggleAllPanels,
-                ),
-                (
-                    Modifiers::SHIFT,
-                    KeyboardKey::Escape,
-                    Action::HideActivePanel,
-                ),
-                (
-                    Modifiers::CTRL | Modifiers::SHIFT,
-                    KeyboardKey::Tab,
-                    Action::ShowSwitcher(false),
-                ),
-                (
-                    Modifiers::CTRL,
-                    KeyboardKey::Tab,
-                    Action::ShowSwitcher(true),
-                ),
-                (
-                    Modifiers::ALT,
-                    KeyboardKey::F12,
+                    ActionId::ToggleTerminal,
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
+                (ActionId::CloseContent, Action::CloseFocusedContent),
+                (ActionId::PreviousFile, Action::PreviousFile),
+                (ActionId::NextFile, Action::NextFile),
             ] {
-                if input.consume_key(modifier, key) {
+                if bindings.consume(id, input) {
                     actions.push(action);
                 }
             }
-            if editor::keyboard_commands::consume_close_content(input, os) {
-                actions.push(Action::CloseFocusedContent);
-            }
-            for (key, action) in [
-                (KeyboardKey::ArrowLeft, Action::PreviousFile),
-                (KeyboardKey::ArrowRight, Action::NextFile),
+            for (id, direction) in [
+                (ActionId::SwitcherPrevious, false),
+                (ActionId::SwitcherNext, true),
             ] {
-                if editor::keyboard_commands::consume_tab_arrow(input, key, os) {
-                    actions.push(action);
+                if let Some(modifiers) = bindings.consume_modifiers(id, input) {
+                    switcher_hold = Some(SwitcherHold::from_modifiers(modifiers));
+                    actions.push(Action::ShowSwitcher(direction));
+                    break;
                 }
             }
             if !editor_escape && input.consume_key(Modifiers::NONE, KeyboardKey::Escape) {
@@ -470,10 +460,13 @@ impl Studio {
                         .map(|panel| (TreePanel::Files, panel.root, panel.epoch))
                 };
                 if let Some(scope) = scope {
-                    collect_tree_selection_keys(input, scope, actions);
+                    collect_tree_selection_keys(input, scope, actions, &bindings);
                 }
             }
         });
+        if let Some(hold) = switcher_hold {
+            context.data_mut(|data| data.insert_temp(switcher_hold_id(), hold));
+        }
     }
 
     fn apply_effect(&mut self, context: &Context, effect: Effect) {
