@@ -12,6 +12,7 @@ use super::Scope;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourcePreloadPhase {
+    Idle,
     Preparing,
     Downloading,
     Paused,
@@ -20,7 +21,7 @@ pub enum ResourcePreloadPhase {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ResourcePreloadModel {
     pub phase: ResourcePreloadPhase,
     pub progress: SoundPreloadProgress,
@@ -51,8 +52,6 @@ impl ResourcePreloadRequest {
 
 #[derive(Default)]
 pub(super) struct PreloadState {
-    // Восстановление видимости из сеанса не означает разрешения на сеть.
-    opened: bool,
     serial: u64,
     request: Option<ResourcePreloadRequest>,
     cancel: Option<Arc<AtomicBool>>,
@@ -60,31 +59,16 @@ pub(super) struct PreloadState {
 }
 
 impl PreloadState {
-    pub(super) fn opened(&self) -> bool {
-        self.opened
-    }
-
-    pub(super) fn mark_opened(&mut self) -> bool {
-        if self.opened {
-            return false;
-        }
-        self.opened = true;
-        true
-    }
-
     pub(super) fn hide(&mut self) {
-        self.opened = false;
-        self.reset_scope(false);
+        if self.permits_missing_play() {
+            self.pause(ResourcePreloadPhase::Paused);
+        }
     }
 
     pub(super) fn reset_scope(&mut self, available: bool) {
         self.cancel_work();
         self.model = available.then_some(ResourcePreloadModel {
-            phase: if self.opened {
-                ResourcePreloadPhase::Preparing
-            } else {
-                ResourcePreloadPhase::Paused
-            },
+            phase: ResourcePreloadPhase::Idle,
             progress: EMPTY_PROGRESS,
             error: None,
         });
@@ -103,6 +87,26 @@ impl PreloadState {
             self.phase(),
             Some(ResourcePreloadPhase::Preparing | ResourcePreloadPhase::Downloading)
         )
+    }
+
+    pub(super) fn permits_missing_play(&self) -> bool {
+        self.active() || self.phase() == Some(ResourcePreloadPhase::PausedForPlayback)
+    }
+
+    pub(super) fn cache_snapshot(&mut self, progress: SoundPreloadProgress) {
+        if self.permits_missing_play() {
+            return;
+        }
+        if let Some(model) = &mut self.model {
+            model.progress = progress;
+            if progress.completed == progress.total && progress.ready_bytes == progress.total_bytes
+            {
+                model.phase = ResourcePreloadPhase::Ready;
+                model.error = None;
+            } else if model.phase == ResourcePreloadPhase::Ready {
+                model.phase = ResourcePreloadPhase::Idle;
+            }
+        }
     }
 
     fn cancel_work(&mut self) {

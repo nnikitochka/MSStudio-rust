@@ -11,14 +11,14 @@ use std::{
 
 use eframe::egui::Context;
 use msstudio_projects::resource_browser::{
-    SoundCatalog, SoundError, SoundPreloadProgress, SoundRepository,
+    SoundCacheSnapshot, SoundCatalog, SoundError, SoundPreloadProgress, SoundRepository,
 };
 
 use crate::{
     localization::Key,
     presentation::{
-        Presentation, ResourceCatalogRequest, ResourcePlayRequest, ResourcePreloadRequest,
-        resource_error_key,
+        Presentation, ResourceCacheRequest, ResourceCatalogRequest, ResourcePlayRequest,
+        ResourcePreloadRequest, resource_error_key,
     },
 };
 
@@ -38,7 +38,8 @@ struct PlayJob {
     request: ResourcePlayRequest,
     volume: Arc<AtomicU8>,
     receiver: Receiver<PlayEvent>,
-    priority_ack: SyncSender<()>,
+    priority_ack: SyncSender<bool>,
+    priority_waiting: bool,
 }
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -91,11 +92,17 @@ struct PreloadJob {
     receiver: Receiver<Result<(), SoundError>>,
 }
 
+struct CacheJob {
+    request: ResourceCacheRequest,
+    receiver: Receiver<Result<SoundCacheSnapshot, SoundError>>,
+}
+
 #[derive(Default)]
 pub(super) struct Runtime {
     catalogue: Option<CatalogJob>,
     playback: Option<PlayJob>,
     preload: Option<PreloadJob>,
+    cache: Option<CacheJob>,
 }
 
 impl Drop for Runtime {
@@ -107,6 +114,9 @@ impl Drop for Runtime {
             job.request.cancel.store(true, Ordering::Release);
         }
         if let Some(job) = &self.preload {
+            job.request.cancel.store(true, Ordering::Release);
+        }
+        if let Some(job) = &self.cache {
             job.request.cancel.store(true, Ordering::Release);
         }
     }
@@ -130,7 +140,7 @@ impl Runtime {
                 ctx.request_repaint();
             }
         }
-        if let Some(job) = &self.playback {
+        if let Some(job) = &mut self.playback {
             if !state.resource_play_current(&job.request) {
                 job.request.cancel.store(true, Ordering::Release);
             }
@@ -140,7 +150,11 @@ impl Runtime {
                 match job.receiver.try_recv() {
                     Ok(PlayEvent::NeedPriority) => {
                         if state.resource_needs_priority(&job.request) {
-                            let _ = job.priority_ack.try_send(());
+                            // Дождаться выхода всех отменённых работников: ни
+                            // один хэш не скачивается параллельно приоритетному Play.
+                            job.priority_waiting = true;
+                        } else {
+                            let _ = job.priority_ack.try_send(false);
                         }
                         ctx.request_repaint();
                     }
@@ -199,6 +213,34 @@ impl Runtime {
             }
         }
 
+        if self.preload.is_none()
+            && let Some(job) = &mut self.playback
+            && job.priority_waiting
+        {
+            job.priority_waiting = false;
+            let _ = job
+                .priority_ack
+                .try_send(state.resource_priority_current(&job.request));
+        }
+        if let Some(job) = &self.cache {
+            if !state.resource_cache_current(&job.request) {
+                job.request.cancel.store(true, Ordering::Release);
+            }
+            let result = match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(SoundError::Storage)),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let job = self.cache.take().unwrap();
+                state.complete_resource_cache(&job.request, result);
+                ctx.request_repaint();
+            }
+        }
+        if self.preload.is_none() {
+            state.ensure_resource_cache_inspection();
+        }
+
         // Отменённая работа завершается до следующей работы того же рода.
         // Быстрые переключения не размножают сетевые потоки/аудиовыходы.
         if self.catalogue.is_none()
@@ -215,6 +257,11 @@ impl Runtime {
             && let Some(request) = state.take_resource_preload_request()
         {
             self.preload_resources(ctx, state, request);
+        }
+        if self.cache.is_none()
+            && let Some(request) = state.take_resource_cache_request()
+        {
+            self.inspect_cache(ctx, state, request);
         }
     }
 
@@ -239,16 +286,14 @@ impl Runtime {
                     } else {
                         let local =
                             repository.load(worker_request.version(), &worker_request.cancel);
-                        if worker_request.allow_network_if_missing
-                            && matches!(
-                                local,
-                                Ok(None)
-                                    | Err(SoundError::Integrity
-                                        | SoundError::Format
-                                        | SoundError::Limit
-                                        | SoundError::Unsupported)
-                            )
-                        {
+                        if matches!(
+                            local,
+                            Ok(None)
+                                | Err(SoundError::Integrity
+                                    | SoundError::Format
+                                    | SoundError::Limit
+                                    | SoundError::Unsupported)
+                        ) {
                             repository
                                 .refresh(worker_request.version(), &worker_request.cancel)
                                 .map(Some)
@@ -266,6 +311,36 @@ impl Runtime {
             self.catalogue = Some(CatalogJob { request, receiver });
         } else {
             state.complete_resource_catalog(&request, Err(SoundError::Storage));
+            ctx.request_repaint();
+        }
+    }
+
+    fn inspect_cache(
+        &mut self,
+        ctx: &Context,
+        state: &mut Presentation,
+        request: ResourceCacheRequest,
+    ) {
+        let worker_request = request.clone();
+        let wake = ctx.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("msstudio-sound-cache-status".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    SoundRepository::local()
+                        .ok_or(SoundError::Storage)?
+                        .inspect_cache(worker_request.catalog(), &worker_request.cancel)
+                }))
+                .unwrap_or(Err(SoundError::Storage));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.cache = Some(CacheJob { request, receiver });
+        } else {
+            state.complete_resource_cache(&request, Err(SoundError::Storage));
             ctx.request_repaint();
         }
     }
@@ -342,6 +417,9 @@ impl Runtime {
                         .open_cached_preview(worker_request.preview(), &worker_request.cancel)
                     {
                         Ok(Some(file)) => file,
+                        Ok(None) if !worker_request.allow_fetch => {
+                            return Some(Key::ResourcesPreloadNeedDownload);
+                        }
                         Ok(None) => {
                             // Доказанный промах: выбранная запись получает приоритет
                             // перед остальной очередью. При попадании этой паузы нет.
@@ -354,7 +432,8 @@ impl Runtime {
                                     return None;
                                 }
                                 match priority_receiver.recv_timeout(Duration::from_millis(50)) {
-                                    Ok(()) => break,
+                                    Ok(true) => break,
+                                    Ok(false) => return Some(Key::ResourcesPreloadNeedDownload),
                                     Err(RecvTimeoutError::Timeout) => continue,
                                     Err(RecvTimeoutError::Disconnected) => return None,
                                 }
@@ -390,6 +469,7 @@ impl Runtime {
                 volume,
                 receiver,
                 priority_ack,
+                priority_waiting: false,
             });
         } else {
             state.resource_finished(&request, Some(Key::ResourcesPlaybackFailed));
