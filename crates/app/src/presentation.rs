@@ -500,9 +500,6 @@ impl Presentation {
     /// Предпросмотр всегда относится к сборке открытого файла,
     /// даже если в дереве выбрана другая сборка.
     pub fn editor_minecraft_version(&self) -> Option<&str> {
-        if self.plugin_board_active() {
-            return None;
-        }
         self.minecraft_font_version(self.registered_file(self.workspace.active_file()?)?.1)
     }
 
