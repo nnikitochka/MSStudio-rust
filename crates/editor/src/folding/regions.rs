@@ -22,6 +22,11 @@ pub struct CustomRegions {
     limited: bool,
 }
 impl CustomRegions {
+    /// Закрываем область достоверности, не сбрасывая ограничение бюджета.
+    pub fn interrupt(&mut self) {
+        self.stack.clear();
+    }
+
     pub fn comment(
         &mut self,
         source: &str,

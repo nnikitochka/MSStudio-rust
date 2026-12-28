@@ -3,6 +3,7 @@
 mod completion;
 mod cst;
 mod highlight;
+pub(crate) mod literal_value;
 mod reason;
 mod scalars;
 mod validate;

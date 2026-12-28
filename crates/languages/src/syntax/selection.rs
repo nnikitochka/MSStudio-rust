@@ -14,8 +14,9 @@ const NO_PARENT: u32 = u32::MAX;
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
     nodes: Vec<Span>,
-    // При ошибке остаются диапазоны корректных поддеревьев только для
-    // выделения; визуальные доказательства требуют полного разбора.
+    // Соответствие всего снимка грамматике не следует из наличия отдельных
+    // достоверных поддеревьев. Частичные визуальные данные не открывают
+    // семантические операции над документом целиком.
     complete: bool,
     escapes: Vec<Range<u32>>,
     multiline_plain: Vec<Range<u32>>,
@@ -28,6 +29,7 @@ struct Span {
     end: u32,
     parent: u32,
     quoted: bool,
+    yaml_literal: bool,
 }
 
 impl Structure {
@@ -48,30 +50,53 @@ impl Structure {
         language: FoldLanguage,
     ) -> Self {
         let complete = !root.has_error();
-        let mut folds = complete.then(|| Collector::new(language, root));
+        let yaml = matches!(language, FoldLanguage::Yaml);
+        let mut folds = (complete || yaml).then(|| Collector::new(language, root));
         let mut ranges = Vec::new();
         let mut escapes = Vec::new();
         let mut multiline_plain = Vec::new();
+        let mut yaml_literals = Vec::new();
+        let mut recovery_depth = None;
         let mut walk = root.walk();
         loop {
             let node = walk.node();
             if Instant::now() >= deadline || ranges.len() + escapes.len() >= MAX_NODES {
                 return Self::default();
             }
-            let valid = !node.has_error();
-            if let Some(folds) = &mut folds {
-                folds.visit(source, node);
+            let valid = !node.has_error() && !node.is_missing();
+            // Даже корректный дочерний узел внутри ERROR — результат
+            // восстановления синтаксиса, а не доказанная граница группы.
+            if !complete && yaml {
+                let depth = walk.depth();
+                if recovery_depth.is_some_and(|ancestor| depth <= ancestor) {
+                    recovery_depth = None;
+                }
+                if recovery_depth.is_none() && (node.is_error() || node.is_missing()) {
+                    recovery_depth = Some(depth);
+                    if let Some(folds) = &mut folds {
+                        folds.interrupt();
+                    }
+                }
             }
-            if valid
+            let reliable = valid && recovery_depth.is_none();
+            if reliable {
+                if let Some(folds) = &mut folds {
+                    folds.visit(source, node);
+                }
+                if yaml && let Some(range) = crate::yaml::literal_value::range(node, source) {
+                    yaml_literals.push(range);
+                }
+            }
+            if reliable
                 && matches!(node.kind(), "plain_scalar" | "block_scalar")
                 && node.start_position().row < node.end_position().row
             {
                 let range = node.byte_range();
                 multiline_plain.push(range.start as u32..range.end as u32);
             }
-            if valid && node.kind() == "escape_sequence" {
+            if reliable && node.kind() == "escape_sequence" {
                 escapes.push(node.byte_range());
-            } else if valid && node.is_named() && node.kind() != "string_content" {
+            } else if reliable && node.is_named() && node.kind() != "string_content" {
                 let quoted = matches!(
                     node.kind(),
                     "string" | "quoted_key" | "single_quote_scalar" | "double_quote_scalar"
@@ -87,9 +112,11 @@ impl Structure {
                     structure.complete = complete;
                     structure.set_escapes(escapes);
                     structure.multiline_plain = multiline_plain;
-                    if Instant::now() < deadline
-                        && let Some(folds) = folds
-                    {
+                    structure.mark_yaml_literals(yaml_literals);
+                    if Instant::now() >= deadline {
+                        return Self::default();
+                    }
+                    if let Some(folds) = folds {
                         structure.folds = folds.finish(source);
                     }
                     return structure;
@@ -134,6 +161,7 @@ impl Structure {
                 end,
                 parent,
                 quoted,
+                yaml_literal: false,
             });
             parent = index;
         }
@@ -144,6 +172,36 @@ impl Structure {
             multiline_plain: Vec::new(),
             folds: FoldIndex::default(),
         }
+    }
+
+    // Один бит в уже существующем Span: дополнительный индекс значений
+    // не удерживается между анализами и не увеличивает размер узла.
+    fn mark_yaml_literals(&mut self, ranges: Vec<Range<usize>>) {
+        for range in ranges {
+            let key = (range.start as u32, Reverse(range.end as u32));
+            if let Ok(index) = self
+                .nodes
+                .binary_search_by_key(&key, |node| (node.start, Reverse(node.end)))
+            {
+                self.nodes[index].yaml_literal = true;
+            }
+        }
+    }
+
+    pub(super) fn yaml_literal_at(&self, offset: usize) -> Option<Range<usize>> {
+        let mut index = self
+            .nodes
+            .partition_point(|node| node.start as usize <= offset)
+            .checked_sub(1);
+        for _ in 0..=crate::yaml::literal_value::MAX_ANCESTORS {
+            let node = self.nodes.get(index?)?;
+            let range = node.start as usize..node.end as usize;
+            if node.yaml_literal && range.contains(&offset) {
+                return Some(range);
+            }
+            index = (node.parent != NO_PARENT).then_some(node.parent as usize);
+        }
+        None
     }
 
     pub(crate) fn set_escapes(&mut self, escapes: impl IntoIterator<Item = Range<usize>>) {
@@ -202,14 +260,23 @@ impl Structure {
     }
 
     pub(super) fn protected_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.visual_scalar_ranges().filter(|_| self.complete)
+    }
+
+    /// Только локальные визуальные роли YAML. Не разрешают структурные
+    /// операции над соседними неопределёнными участками документа.
+    pub(super) fn yaml_visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.visual_scalar_ranges()
+    }
+
+    fn visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
         self.nodes
             .iter()
-            .filter(|node| self.complete && node.quoted)
+            .filter(|node| node.quoted)
             .map(|node| node.start as usize..node.end as usize)
             .chain(
                 self.multiline_plain
                     .iter()
-                    .filter(|_| self.complete)
                     .map(|range| range.start as usize..range.end as usize),
             )
     }

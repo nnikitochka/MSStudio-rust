@@ -59,6 +59,13 @@ impl Collector {
         }
     }
 
+    /// Не соединяем комментарии и пользовательские регионы через участок,
+    /// для которого границы синтаксических узлов не доказаны.
+    pub(super) fn interrupt(&mut self) {
+        self.flush_comments();
+        self.custom.interrupt();
+    }
+
     pub(super) fn finish(mut self, source: &str) -> FoldIndex {
         self.flush_comments();
         self.builder.finish(source)

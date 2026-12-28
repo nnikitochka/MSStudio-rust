@@ -2,9 +2,11 @@
 use std::ops::Range;
 
 use crate::domain::{
-    hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
-    properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
-    yaml::YamlHighlightKind as Y,
+    hocon::HoconHighlightKind as H,
+    json::JsonHighlightKind as J,
+    properties::PropertiesHighlightKind as P,
+    toml::TomlHighlightKind as T,
+    yaml::{YamlDiagnosticKind as YD, YamlHighlightKind as Y},
 };
 
 use super::{PreviewText, SyntaxAnalysis};
@@ -131,41 +133,6 @@ fn toml_value(
         })
 }
 
-/// Явные/сложные YAML-ключи намеренно не входят в область preview даже
-/// тогда, когда референсный highlighter красит их как обычный scalar.
-fn yaml_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::yaml::YamlHighlight],
-    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
-) -> bool {
-    let punctuation =
-        |(offset, ch): (usize, u8)| (role_at(spans, offset) == Some(Y::Punctuation)).then_some(ch);
-    if !before(source, range.start, false)
-        .and_then(punctuation)
-        .is_some_and(|ch| matches!(ch, b':' | b'-' | b'[' | b','))
-    {
-        return false;
-    }
-    for (index, (outer, _)) in ancestors.take(MAX_RANGES + 1).enumerate() {
-        // Нельзя подтвердить отсутствие сложного ключа, если оставшаяся
-        // цепочка предков или внешний контекст не поместились в бюджет.
-        if index == MAX_RANGES {
-            return false;
-        }
-        let left = before(source, outer.start, true);
-        let right = after(source, outer.end, true);
-        if left.is_none() && outer.start > MAX_CONTEXT_BYTES
-            || right.is_none() && source.len() - outer.end > MAX_CONTEXT_BYTES
-            || left.and_then(punctuation) == Some(b'?')
-            || right.and_then(punctuation) == Some(b':')
-        {
-            return false;
-        }
-    }
-    true
-}
-
 fn hocon_value(
     source: &str,
     range: &Range<usize>,
@@ -183,8 +150,9 @@ fn hocon_value(
     starts_value && ends_value
 }
 
-/// Только текущий полный структурный снимок без ошибок. В частности, визуальная
-/// проекция старой подсветки при незаконченной проверке не даёт разрешения на hover.
+/// Только текущий снимок, подтвердивший границы и роль литерала.
+/// YAML допускает независимые доказанные значения вне локальной ошибки;
+/// проекция старой подсветки разрешения на форматирование не даёт.
 pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     let value = literal_at(document, byte)?;
     may_contain_markup(&document.text[value.range.clone()]).then_some(value)
@@ -230,13 +198,25 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Toml)
         }
-        SyntaxAnalysis::Yaml(a) if a.has_structure() && a.diagnostics.is_empty() => {
+        SyntaxAnalysis::Yaml(a) => {
             let spans = &a.highlights;
             let span = spans.get(spans.partition_point(|span| span.range.end <= byte))?;
             if !span.range.contains(&byte) || !matches!(span.kind, Y::Plain | Y::Quoted) {
                 return None;
             }
-            let range = span.range.clone();
+            // Это отдельное доказательство роли, а не допуск ко всей
+            // структуре невалидного документа. Ошибочные узлы не получают его.
+            let range = a.yaml_literal_at(byte)?;
+            if range != span.range
+                || a.diagnostics.iter().any(|diagnostic| {
+                    matches!(diagnostic.kind, YD::ResourceLimit | YD::Unavailable)
+                        || (diagnostic.range.is_empty() && range.contains(&diagnostic.range.start))
+                        || (range.start < diagnostic.range.end
+                            && diagnostic.range.start < range.end)
+                })
+            {
+                return None;
+            }
             let raw = single_line(source, &range)?;
             if (span.kind == Y::Quoted && !quoted(raw))
                 || (span.kind == Y::Plain
@@ -245,13 +225,6 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
                         || ["true", "false", "null"]
                             .iter()
                             .any(|kind| raw.eq_ignore_ascii_case(kind))))
-                || !a
-                    .selection_ranges(byte)
-                    .take(MAX_RANGES)
-                    .any(|(outer, is_quoted)| {
-                        outer == range && (span.kind != Y::Quoted || is_quoted)
-                    })
-                || !yaml_value(source, &range, spans, a.selection_ranges(byte))
             {
                 return None;
             }
@@ -502,6 +475,76 @@ other = "&aHello"
         );
         assert!(decode(ValueKind::Yaml, "&foo '&a' ").is_none());
         assert!(decode(ValueKind::Yaml, "\"\\q&a\"").is_none());
+    }
+
+    #[test]
+    fn yaml_retains_only_proven_literals_on_both_sides_of_local_recovery() {
+        let cases = [
+            ("bad: \"&cBad", "bad: \"&cBad\""),
+            ("bad: ['&cBad', 2", "bad: ['&cBad', 2]"),
+        ];
+        for (invalid, fixed) in cases {
+            let source = format!(
+                "before: '&aBefore'\nlocal:\n  one: '&dOne'\n  {invalid}\n  two: '&eTwo'\nnext: '&bAfter'\nplain: Just text\n"
+            );
+            let d = doc("x.yml", &source);
+            let Some(SyntaxAnalysis::Yaml(analysis)) = d.analysis() else {
+                panic!("YAML expected");
+            };
+            assert!(!analysis.has_structure());
+            assert!(analysis.diagnostics.iter().any(|d| d.kind == YD::Syntax));
+            for (row, markup) in [(0, "&aBefore"), (2, "&dOne"), (4, "&eTwo"), (5, "&bAfter")] {
+                value(&d, markup, &format!("'{markup}'"), markup);
+                assert_eq!(line_values(&d, d.line_range(row), false).len(), 1);
+            }
+            rejected(&d, "&cBad");
+            assert!(line_values(&d, d.line_range(3), true).is_empty());
+            assert!(line_values(&d, d.line_range(6), false).is_empty());
+            let plain = line_values(&d, d.line_range(6), true);
+            assert_eq!(plain.len(), 1);
+            assert_eq!(&d.text[plain[0].range.clone()], "Just text");
+
+            let repaired = doc("x.yml", &source.replace(invalid, fixed));
+            assert!(repaired.analysis().is_some_and(|analysis| {
+                matches!(analysis, SyntaxAnalysis::Yaml(a) if a.has_structure() && a.diagnostics.is_empty())
+            }));
+            assert!(at(&repaired, point(&repaired, "&cBad")).is_some());
+
+            // Ожидающая анализа новая ревизия не наследует доказательство.
+            let projected = d.projected_for_test(Arc::from(source.replace("&aBefore", "&6Before")));
+            rejected(&projected, "&6Before");
+            rejected(&projected, "&bAfter");
+            assert!(line_values(&projected, projected.line_range(6), true).is_empty());
+        }
+    }
+
+    #[test]
+    fn yaml_does_not_promote_content_of_an_error_root_or_complex_key() {
+        let broken = doc(
+            "x.yml",
+            "before: '&aBefore'\nlocal:\n  bad: \"&cBad\" trailing\nnext: '&bAfter'\n",
+        );
+        let Some(SyntaxAnalysis::Yaml(analysis)) = broken.analysis() else {
+            panic!("YAML expected");
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        // Эта грамматика возвращает ERROR для всего корня. Нельзя
+        // интерпретировать похожие на значения дочерние recovery-узлы.
+        assert!(
+            (0..broken.line_count())
+                .all(|i| { line_values(&broken, broken.line_range(i), true).is_empty() })
+        );
+
+        let valid = doc(
+            "x.yml",
+            "? {name: '&cNestedKey'}\n: value\nlist: ['&dArrayKey': '&aValue']\ntag: !!str '&bTagged'\nanchor: &foo '&eAnchored'\n",
+        );
+        value(&valid, "&aValue", "'&aValue'", "&aValue");
+        for needle in ["&cNestedKey", "&dArrayKey", "&bTagged", "&eAnchored"] {
+            rejected(&valid, needle);
+            assert!(literal_at(&valid, point(&valid, needle)).is_none());
+        }
     }
 
     #[test]
