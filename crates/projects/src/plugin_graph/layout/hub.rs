@@ -48,7 +48,7 @@ pub(super) fn try_component(
             .count()
             < 2
     {
-        return Ok(size);
+        return Ok(shortest::separate(c, board, size));
     }
     let local_edges: Vec<_> = c
         .edges
@@ -63,47 +63,77 @@ pub(super) fn try_component(
         .collect();
     let local = Topology::new(c.nodes.len(), &local_edges);
     let group = &local.components[0];
-    let mut trial = BoardLayout {
-        cards: c.nodes.iter().map(|&n| board.cards[n]).collect(),
-        routes: (0..c.edges.len())
-            .map(|edge| Route {
-                edge,
-                points: vec![],
-            })
-            .collect(),
-        bounds: WorldRect::default(),
-    };
-    if !place(
-        &local,
-        &local_edges,
-        &mut trial.cards,
-        &mut budget.placement,
-        cancelled,
-    )? {
-        return Ok(size);
+
+    let mut size = size;
+    let mut spaced = false;
+    // Сначала прежняя гарантированная оптимизация, затем — более свободная
+    // раскладка с четырьмя сторонами карточек. Не публикуем частичный результат.
+    for flexible in [false, true] {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let mut trial = BoardLayout {
+            cards: c.nodes.iter().map(|&n| board.cards[n]).collect(),
+            routes: (0..c.edges.len())
+                .map(|edge| Route {
+                    edge,
+                    points: vec![],
+                })
+                .collect(),
+            bounds: WorldRect::default(),
+        };
+        if !place(
+            &local,
+            &local_edges,
+            &mut trial.cards,
+            &mut budget.placement,
+            cancelled,
+            flexible,
+        )? {
+            continue;
+        }
+        let candidate = if flexible {
+            let Some(ports) = super::ports::assign(&local_edges, &trial.cards) else {
+                continue;
+            };
+            shortest::flexible(group, &mut trial, &ports, &mut budget.routing, cancelled)?
+        } else {
+            let ports = super::router::port_pairs(group, &local, &local_edges, &trial.cards);
+            shortest::fresh(group, &mut trial, &ports, &mut budget.routing, cancelled)?
+        };
+        let Some(mut new_size) = candidate else {
+            continue;
+        };
+        if flexible {
+            new_size = shortest::separate(group, &mut trial, new_size);
+        }
+        trial.bounds = WorldRect::new(0, 0, new_size.0, new_size.1);
+        if !trial.validate(c.nodes.len(), &local_edges) {
+            continue;
+        }
+        let old = super::quality::measure(c.edges.iter().map(|&id| &board.routes[id]));
+        let new = super::quality::measure(trial.routes.iter());
+        if !(if flexible {
+            new.clearer_than(old)
+        } else {
+            new.improves(old)
+        }) {
+            continue;
+        }
+        for (&id, card) in c.nodes.iter().zip(trial.cards) {
+            board.cards[id] = card;
+        }
+        for (&id, route) in c.edges.iter().zip(trial.routes) {
+            board.routes[id].points = route.points;
+        }
+        size = new_size;
+        spaced = flexible;
     }
-    let ports = super::router::port_pairs(group, &local, &local_edges, &trial.cards);
-    let Some(new_size) =
-        shortest::fresh(group, &mut trial, &ports, &mut budget.routing, cancelled)?
-    else {
-        return Ok(size);
-    };
-    trial.bounds = WorldRect::new(0, 0, new_size.0, new_size.1);
-    if !trial.validate(c.nodes.len(), &local_edges) {
-        return Ok(size);
-    }
-    let old = super::quality::measure(c.edges.iter().map(|&id| &board.routes[id]));
-    let new = super::quality::measure(trial.routes.iter());
-    if !new.improves(old) {
-        return Ok(size);
-    }
-    for (&id, card) in c.nodes.iter().zip(trial.cards) {
-        board.cards[id] = card;
-    }
-    for (&id, route) in c.edges.iter().zip(trial.routes) {
-        board.routes[id].points = route.points;
-    }
-    Ok(new_size)
+    Ok(if spaced {
+        size
+    } else {
+        shortest::separate(c, board, size)
+    })
 }
 
 fn place(
@@ -112,6 +142,7 @@ fn place(
     cards: &mut [WorldRect],
     budget: &mut usize,
     cancelled: &impl Fn() -> bool,
+    flexible: bool,
 ) -> Result<bool, LayoutError> {
     let mut neighbors = vec![Vec::<(usize, bool)>::new(); cards.len()];
     for e in edges {
@@ -125,6 +156,15 @@ fn place(
     // В канале нужно резервировать дорожки под веер: центральному хабу
     // требуется больше свободной ширины, чем короткой периферийной цепочке.
     let pitch = CARD_WIDTH + (max_ports.clamp(4, 16) as i32 + 1) * STEP;
+    let style = Placement {
+        pitch,
+        gap: if flexible {
+            CARD_GAP + PORT_PITCH
+        } else {
+            CARD_GAP
+        },
+        flexible,
+    };
     let mut placed = vec![false; cards.len()];
     let mut order = Vec::with_capacity(cards.len());
     for _ in 0..cards.len() {
@@ -141,7 +181,7 @@ fn place(
                 )
             })
             .unwrap();
-        if !choose_slot(n, &mut placed, cards, &neighbors[n], pitch, budget) {
+        if !choose_slot(n, &mut placed, cards, &neighbors[n], style, budget) {
             return Ok(false);
         }
         order.push(n);
@@ -152,7 +192,7 @@ fn place(
             if cancelled() {
                 return Err(LayoutError::Cancelled);
             }
-            if !choose_slot(n, &mut placed, cards, &neighbors[n], pitch, budget) {
+            if !choose_slot(n, &mut placed, cards, &neighbors[n], style, budget) {
                 return Ok(false);
             }
         }
@@ -167,14 +207,25 @@ fn place(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+struct Placement {
+    pitch: i32,
+    gap: i32,
+    flexible: bool,
+}
 fn choose_slot(
     n: usize,
     placed: &mut [bool],
     cards: &mut [WorldRect],
     neighbors: &[(usize, bool)],
-    pitch: i32,
+    style: Placement,
     budget: &mut usize,
 ) -> bool {
+    let Placement {
+        pitch,
+        gap,
+        flexible,
+    } = style;
     let old = placed[n];
     placed[n] = false;
     let adjacent: Vec<_> = neighbors
@@ -200,8 +251,8 @@ fn choose_slot(
         cols.extend([r.x - pitch, r.x, r.x + pitch]);
         ys.extend([
             r.y,
-            r.bottom() + CARD_GAP,
-            r.y - h - CARD_GAP,
+            r.bottom() + gap,
+            r.y - h - gap,
             (r.y + (r.height - h) / 2 + PORT_PITCH / 2).div_euclid(PORT_PITCH) * PORT_PITCH,
         ]);
     }
@@ -223,7 +274,7 @@ fn choose_slot(
     );
     for r in &taken {
         if cols.contains(&r.x) {
-            ys.extend([r.bottom() + CARD_GAP, r.y - h - CARD_GAP]);
+            ys.extend([r.bottom() + gap, r.y - h - gap]);
         }
     }
     let work = cols.len() * ys.len() * (taken.len() + adjacent.len());
@@ -237,7 +288,7 @@ fn choose_slot(
         for &y in &ys {
             if taken
                 .iter()
-                .any(|r| r.x == x && y < r.bottom() + CARD_GAP && y + h + CARD_GAP > r.y)
+                .any(|r| r.x == x && y < r.bottom() + gap && y + h + gap > r.y)
             {
                 continue;
             }
@@ -254,7 +305,14 @@ fn choose_slot(
                     } else {
                         0
                     };
-                    i64::from((s.right() - t.x).abs() + vertical + reverse)
+                    if flexible {
+                        let hx = (s.x - t.right()).max(t.x - s.right()).max(0);
+                        let vy = (s.y - t.bottom()).max(t.y - s.bottom()).max(0);
+                        // Расстояние между прямоугольниками, а не навязанными сторонами.
+                        i64::from(hx + vy + if s.x == t.x { 2 * STEP } else { 0 })
+                    } else {
+                        i64::from((s.right() - t.x).abs() + vertical + reverse)
+                    }
                 })
                 .sum();
             let span = xmax.max(r.right()) - xmin.min(x) + ymax.max(r.bottom()) - ymin.min(y);

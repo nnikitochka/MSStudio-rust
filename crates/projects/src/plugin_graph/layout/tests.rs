@@ -51,9 +51,9 @@ fn long_route_stays_outside_other_columns() {
 fn crossing_count(board: &BoardLayout) -> usize {
     let mut count = 0;
     for route in &board.routes {
-        for h in route.points.windows(2).step_by(2) {
+        for h in route.points.windows(2).filter(|p| p[0].y == p[1].y) {
             for other in board.routes.iter().filter(|other| other.edge != route.edge) {
-                for v in other.points.windows(2).skip(1).step_by(2) {
+                for v in other.points.windows(2).filter(|p| p[0].x == p[1].x) {
                     if h[0].x.min(h[1].x) < v[0].x
                         && h[0].x.max(h[1].x) > v[0].x
                         && v[0].y.min(v[1].y) < h[0].y
@@ -230,7 +230,12 @@ fn distant_sources_move_toward_their_dependencies_without_splitting_cycles() {
         edge(7, 8),
         edge(8, 7),
     ];
-    let board = checked(9, &edges);
+    let topology = layers::Topology::new(9, &edges);
+    // Проверяем именно назначение рангов слоистой расстановки, а не
+    // свободный вариант, в котором цикл может обойти карточки с любой стороны.
+    let board = build_layout(&topology, 9, &edges, &|| false, false).unwrap();
+    assert!(board.validate(9, &edges));
+    checked(9, &edges);
     assert_eq!(board.cards[7].x, board.cards[8].x);
     assert_eq!(board.cards[7].x, board.cards[3].x);
 }
@@ -339,8 +344,10 @@ fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards(
     .map(|(s, t)| edge(s, t));
     let board = checked(64, &edges);
     assert!(board.cards.iter().all(|c| c.width == 208 && c.height >= 60));
-    assert!(total_length(&board) < 36_500);
-    assert!(crossing_count(&board) < 320);
+    // Предыдущая свободная схема: 33850 / 294, P90 602, max 882.
+    // Приоритет теперь у числа пересечений и свободных коридоров.
+    assert!(total_length(&board) < 35_500);
+    assert!(crossing_count(&board) < 160);
     let mut lengths: Vec<u32> = board
         .routes
         .iter()
@@ -353,7 +360,7 @@ fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards(
         })
         .collect();
     lengths.sort_unstable();
-    assert!(lengths[85] < 690 && lengths[94] < 1000);
+    assert!(lengths[85] < 740 && lengths[94] * 2 <= 882 * 3);
     assert_eq!(board, checked(64, &edges));
 }
 
@@ -391,4 +398,170 @@ fn large_dense_hub_candidate_is_skipped_before_placement_or_grid_search() {
     .unwrap();
     assert_eq!(size, result);
     assert_eq!(board, old);
+}
+
+#[test]
+fn projected_required_map_has_few_crossings() {
+    let edges = [
+        (1, 2),
+        (3, 2),
+        (3, 21),
+        (4, 27),
+        (5, 27),
+        (7, 2),
+        (7, 3),
+        (7, 38),
+        (9, 8),
+        (12, 27),
+        (12, 41),
+        (12, 42),
+        (13, 21),
+        (13, 27),
+        (13, 35),
+        (13, 38),
+        (13, 44),
+        (15, 16),
+        (15, 27),
+        (20, 27),
+        (20, 44),
+        (24, 10),
+        (24, 27),
+        (24, 41),
+        (24, 42),
+        (27, 21),
+        (28, 27),
+        (29, 13),
+        (29, 27),
+        (30, 27),
+        (31, 27),
+        (32, 27),
+        (32, 42),
+        (35, 44),
+        (36, 27),
+        (40, 2),
+        (42, 41),
+        (43, 21),
+    ]
+    .map(|(a, b)| edge(a, b));
+    let board = checked(45, &edges);
+    assert!(total_length(&board) < 9200);
+    assert!(crossing_count(&board) <= 15);
+    assert_eq!(board, checked(45, &edges));
+}
+#[test]
+fn projected_transitive_chain_remains_planar() {
+    let edges = [
+        (0, 1),
+        (0, 10),
+        (0, 11),
+        (1, 3),
+        (1, 10),
+        (1, 12),
+        (1, 13),
+        (2, 7),
+        (2, 14),
+        (4, 0),
+        (4, 2),
+        (4, 5),
+        (4, 8),
+        (4, 9),
+        (5, 3),
+        (8, 6),
+        (9, 8),
+    ]
+    .map(|(a, b)| edge(a, b));
+    let board = checked(15, &edges);
+    assert!(total_length(&board) < 2200);
+    assert_eq!(crossing_count(&board), 0);
+    assert_eq!(board, checked(15, &edges));
+}
+
+#[test]
+fn direct_and_bent_ports_are_valid_on_every_side_and_reject_wrong_approach() {
+    let edge = [edge(0, 1)];
+    let cases = [
+        (
+            WorldRect::new(16, 16, 208, 60),
+            WorldRect::new(320, 16, 208, 60),
+            WorldPoint::new(224, 40),
+            WorldPoint::new(320, 40),
+        ),
+        (
+            WorldRect::new(320, 16, 208, 60),
+            WorldRect::new(16, 16, 208, 60),
+            WorldPoint::new(320, 40),
+            WorldPoint::new(224, 40),
+        ),
+        (
+            WorldRect::new(16, 16, 208, 60),
+            WorldRect::new(16, 144, 208, 60),
+            WorldPoint::new(120, 76),
+            WorldPoint::new(120, 144),
+        ),
+        (
+            WorldRect::new(16, 144, 208, 60),
+            WorldRect::new(16, 16, 208, 60),
+            WorldPoint::new(120, 144),
+            WorldPoint::new(120, 76),
+        ),
+    ];
+    for (a, b, p, q) in cases {
+        let board = BoardLayout {
+            cards: vec![a, b],
+            routes: vec![Route {
+                edge: 0,
+                points: vec![p, q],
+            }],
+            bounds: WorldRect::new(0, 0, 544, 240),
+        };
+        assert!(board.validate(2, &edge));
+        let mut bad = board.clone();
+        bad.routes[0].points.reverse();
+        assert!(!bad.validate(2, &edge), "подмена направления ребра");
+        let mut bad = board.clone();
+        bad.routes[0].points[0] = WorldPoint::new(a.x + 12, a.y + 12);
+        assert!(!bad.validate(2, &edge), "порт внутри карточки");
+    }
+
+    let mut board = BoardLayout {
+        cards: vec![
+            WorldRect::new(16, 16, 208, 60),
+            WorldRect::new(320, 128, 208, 60),
+        ],
+        routes: vec![Route {
+            edge: 0,
+            points: vec![
+                WorldPoint::new(120, 76),
+                WorldPoint::new(120, 152),
+                WorldPoint::new(320, 152),
+            ],
+        }],
+        bounds: WorldRect::new(0, 0, 544, 240),
+    };
+    assert!(board.validate(2, &edge));
+    board.routes[0].points.insert(1, WorldPoint::new(120, 80));
+    assert!(!board.validate(2, &edge), "коллинеарные лишние повороты");
+}
+
+#[test]
+fn cached_path_cannot_later_graze_its_own_card_outline() {
+    let board = BoardLayout {
+        cards: vec![
+            WorldRect::new(16, 16, 208, 60),
+            WorldRect::new(320, 128, 208, 60),
+        ],
+        routes: vec![Route {
+            edge: 0,
+            points: vec![
+                WorldPoint::new(224, 40),
+                WorldPoint::new(240, 40),
+                WorldPoint::new(240, 76),
+                WorldPoint::new(100, 76),
+                WorldPoint::new(100, 152),
+                WorldPoint::new(320, 152),
+            ],
+        }],
+        bounds: WorldRect::new(0, 0, 544, 240),
+    };
+    assert!(!board.validate(2, &[edge(0, 1)]));
 }

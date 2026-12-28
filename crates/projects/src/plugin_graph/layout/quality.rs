@@ -10,6 +10,18 @@ pub(super) struct Quality {
     longest: u32,
 }
 impl Quality {
+    /// Приоритет возврата читаемости: допускаем ограниченный дополнительный
+    /// путь только за реальное уменьшение пересечений. Планарные карты не портим.
+    pub(super) fn clearer_than(&self, old: Self) -> bool {
+        if self.crossings == old.crossings {
+            return self.improves(old);
+        }
+        self.crossings < old.crossings
+            && self.length * 2 <= old.length * 3
+            && self.tail * 2 <= old.tail * 3
+            && self.longest * 2 <= old.longest * 3
+    }
+
     #[cfg(test)]
     pub(super) fn crossings(&self) -> usize {
         self.crossings

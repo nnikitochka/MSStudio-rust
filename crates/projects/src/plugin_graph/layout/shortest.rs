@@ -225,12 +225,31 @@ impl Grid {
         budget: &mut Budget,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<Vec<WorldPoint>>, LayoutError> {
+        self.find_ports(
+            (start, goal),
+            ((H, true), (H, true)),
+            upper,
+            budget,
+            cancelled,
+        )
+    }
+
+    fn find_ports(
+        &self,
+        ends: (WorldPoint, WorldPoint),
+        directions: ((usize, bool), (usize, bool)),
+        upper: u32,
+        budget: &mut Budget,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<Vec<WorldPoint>>, LayoutError> {
+        let (start, goal) = ends;
+        let (source_dir, target_dir) = directions;
         let start = self.index(start);
         let goal_i = self.index(goal);
         let w = self.xs.len();
         let n = self.cells.len();
-        let start_state = start * 2 + H;
-        let goal_state = goal_i * 2 + H;
+        let start_state = start * 2 + source_dir.0;
+        let goal_state = goal_i * 2 + target_dir.0;
         let mut dist = vec![u32::MAX; n * 2];
         let mut parent = vec![usize::MAX; n * 2];
         let mut queue = BinaryHeap::new();
@@ -288,12 +307,18 @@ impl Grid {
             for (next, movement, positive) in neighbors {
                 let Some(next) = next else { continue };
                 if next == start
-                    || (at == start && (movement != H || !positive))
-                    || (next == goal_i && (movement != H || !positive))
+                    || (at == start && (movement, positive) != source_dir)
+                    || (next == goal_i && (movement, positive) != target_dir)
                 {
                     continue;
                 }
                 let turn = axis != movement;
+                if turn
+                    && ((source_dir.0 == V && distance(self.point(at), self.point(start)) < 8)
+                        || (target_dir.0 == V && distance(self.point(at), goal) < 8))
+                {
+                    continue;
+                }
                 if turn && (cell.line_h != 0 || cell.line_v != 0) {
                     continue;
                 }
@@ -306,7 +331,7 @@ impl Grid {
                 } else {
                     (edge.open_v, edge.block_v, self.cells[next].line_h)
                 };
-                // Только внешняя горизонтальная ножка своего порта может
+                // Только внешняя ножка своего порта может
                 // касаться границы карточки. Направление обеих ножек проверено выше.
                 let port = at == start || next == goal_i;
                 if (!open && !port) || blocked != 0 {
@@ -399,6 +424,10 @@ pub(super) fn improve(
 }
 
 fn compact(component: &Component, board: &mut BoardLayout) -> (i32, i32) {
+    compact_with_gap(component, board, [16, 24])
+}
+
+fn compact_with_gap(component: &Component, board: &mut BoardLayout, gaps: [i32; 2]) -> (i32, i32) {
     for axis in [H, V] {
         let mut coordinates = vec![0];
         let mut spans = Vec::new();
@@ -429,7 +458,7 @@ fn compact(component: &Component, board: &mut BoardLayout) -> (i32, i32) {
             let keep = if inside_card {
                 gap
             } else {
-                gap.min(if axis == H { 16 } else { 24 })
+                gap.min(gaps[axis])
             };
             compacted.push(compacted.last().copied().unwrap_or(0) + keep);
         }
@@ -540,4 +569,245 @@ pub(super) fn fresh(
     // Следующий проход использует собственную сетку по реальным поворотам.
     drop(grid);
     improve(component, board, (width, height), budget, cancelled).map(Some)
+}
+
+/// Свободные порты: резервируем все будущие подходы и строим маршруты
+/// по фактическим направлениям, а не по жёсткой оси слева направо.
+pub(super) fn flexible(
+    group: &Component,
+    board: &mut BoardLayout,
+    ends: &[(super::ports::Port, super::ports::Port)],
+    budget: &mut Budget,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<(i32, i32)>, LayoutError> {
+    const MARGIN: i32 = super::hub::MARGIN;
+    const X_STEP: usize = 8;
+    const Y_STEP: usize = 6;
+    if budget.left == 0 {
+        return Ok(None);
+    }
+    let width = group
+        .nodes
+        .iter()
+        .map(|&n| board.cards[n].right())
+        .max()
+        .unwrap()
+        + MARGIN;
+    let height = group
+        .nodes
+        .iter()
+        .map(|&n| board.cards[n].bottom())
+        .max()
+        .unwrap()
+        + MARGIN;
+    // Вертикальные линии не могут проходить внутри карточек одной колонки.
+    // Держим лишь реально необходимые оси портов и свободные дорожки.
+    let mut port_x: Vec<_> = ends
+        .iter()
+        .flat_map(|(a, b)| [a.point.x, b.point.x])
+        .collect();
+    port_x.sort_unstable();
+    port_x.dedup();
+    let xs: Vec<_> = (0..=width)
+        .step_by(X_STEP)
+        .filter(|x| {
+            port_x.binary_search(x).is_ok()
+                || !group
+                    .nodes
+                    .iter()
+                    .any(|&n| board.cards[n].x < *x && board.cards[n].right() > *x)
+        })
+        .collect();
+    let ys: Vec<_> = (0..=height).step_by(Y_STEP).collect();
+    let Some(mut grid) = Grid::from_axes(group, board, xs, ys) else {
+        return Ok(None);
+    };
+    for &(a, b) in ends {
+        grid.reserve(&a.stub(), true);
+        grid.reserve(&b.stub(), true);
+    }
+    let mut order: Vec<_> = (0..ends.len()).collect();
+    order.sort_unstable_by_key(|&e| (distance(ends[e].0.point, ends[e].1.point), e));
+    for e in order.iter().copied() {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let (a, b) = ends[e];
+        grid.reserve(&a.stub(), false);
+        grid.reserve(&b.stub(), false);
+        let Some(p) = grid.find_ports(
+            (a.point, b.point),
+            (a.side.direction(true), b.side.direction(false)),
+            u32::MAX,
+            budget,
+            cancelled,
+        )?
+        else {
+            return Ok(None);
+        };
+        grid.reserve(&p, true);
+        board.routes[group.edges[e]].points = p;
+    }
+    // Два прохода разгружают пересечения: длинную заблокированную стрелку
+    // можно перестроить только если выигрыш перевешивает добавочный путь.
+    for _ in 0..2 {
+        order.sort_unstable_by_key(|&i| {
+            (Reverse(grid.score(&board.routes[group.edges[i]].points)), i)
+        });
+        for e in order.iter().copied() {
+            if budget.left == 0 {
+                break;
+            }
+            if cancelled() {
+                return Err(LayoutError::Cancelled);
+            }
+            let (a, b) = ends[e];
+            let id = group.edges[e];
+            let old = &board.routes[id].points;
+            grid.reserve(old, false);
+            let upper = grid.score(old);
+            if let Some(p) = grid.find_ports(
+                (a.point, b.point),
+                (a.side.direction(true), b.side.direction(false)),
+                upper,
+                budget,
+                cancelled,
+            )? && grid.score(&p) < upper
+            {
+                board.routes[id].points = p;
+            }
+            grid.reserve(&board.routes[id].points, true);
+        }
+    }
+    drop(grid);
+    Ok(Some(compact_with_gap(group, board, [24, 36])))
+}
+
+/// Раздвигаем только свободные участки осей: карточки и места подключения
+/// остаются прежнего размера, пересечения путей не изменяются.
+pub(super) fn separate(
+    component: &Component,
+    board: &mut BoardLayout,
+    size: (i32, i32),
+) -> (i32, i32) {
+    let mut dimensions = [size.0, size.1];
+    // Не тратим дополнительный проход на заведомо огромные схемы.
+    if component.nodes.len() > 96 || component.edges.len() > 192 || component.edges.is_empty() {
+        return size;
+    }
+    let old_lengths: Vec<_> = component
+        .edges
+        .iter()
+        .map(|&id| length(&board.routes[id].points))
+        .collect();
+    let mut current_lengths = old_lengths.clone();
+    for axis in [H, V] {
+        let mut coordinates = vec![0];
+        let mut occupied = Vec::new();
+        for &id in &component.nodes {
+            let r = board.cards[id];
+            let (a, b) = if axis == H {
+                (r.x, r.right())
+            } else {
+                (r.y, r.bottom())
+            };
+            coordinates.extend([a, b]);
+            occupied.push((a, b));
+        }
+        for &id in &component.edges {
+            coordinates.extend(
+                board.routes[id]
+                    .points
+                    .iter()
+                    .map(|p| if axis == H { p.x } else { p.y }),
+            );
+        }
+        coordinates.sort_unstable();
+        coordinates.dedup();
+        occupied.sort_unstable();
+        let mut merged = Vec::<(i32, i32)>::with_capacity(occupied.len());
+        for (lo, hi) in occupied {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        let mut expanded = vec![0];
+        let mut i = 0;
+        for pair in coordinates.windows(2) {
+            while i < merged.len() && merged[i].1 <= pair[0] {
+                i += 1;
+            }
+            let covered = i < merged.len() && merged[i].0 < pair[1];
+            let gap = pair[1] - pair[0];
+            expanded.push(
+                expanded.last().copied().unwrap_or(0) + if covered { gap } else { gap.max(16) },
+            );
+        }
+        let increase = expanded.last().unwrap_or(&0) - coordinates.last().unwrap_or(&0);
+        if dimensions[axis] + increase > super::MAX_COORDINATE {
+            continue;
+        }
+        let convert = |v| expanded[coordinates.binary_search(&v).unwrap()];
+        let additions: Vec<_> = component
+            .edges
+            .iter()
+            .map(|&id| {
+                board.routes[id]
+                    .points
+                    .windows(2)
+                    .map(|p| {
+                        let a = if axis == H { p[0].x } else { p[0].y };
+                        let b = if axis == H { p[1].x } else { p[1].y };
+                        convert(a).abs_diff(convert(b)) - a.abs_diff(b)
+                    })
+                    .sum::<u32>()
+            })
+            .collect();
+        let old_total: u64 = old_lengths.iter().map(|&v| u64::from(v)).sum();
+        let new_total: u64 = current_lengths
+            .iter()
+            .zip(&additions)
+            .map(|(&v, &d)| u64::from(v) + u64::from(d))
+            .sum();
+        let old_max = old_lengths.iter().copied().max().unwrap_or(0);
+        let new_max = current_lengths
+            .iter()
+            .zip(&additions)
+            .map(|(&v, &d)| v + d)
+            .max()
+            .unwrap_or(0);
+        // Ограничиваем цену разрежения по длине всех стрелок и самого дальнего
+        // пути. Короткий прямой подход может прибавить несколько пикселей,
+        // но карта не должна распухнуть в несколько раз.
+        if new_total * 2 > old_total * 3 || new_max > old_max + 32.max(old_max / 2) {
+            continue;
+        }
+        for (len, d) in current_lengths.iter_mut().zip(additions) {
+            *len += d;
+        }
+
+        for &id in &component.nodes {
+            let r = &mut board.cards[id];
+            if axis == H {
+                r.x = convert(r.x);
+            } else {
+                r.y = convert(r.y);
+            }
+        }
+        for &id in &component.edges {
+            for p in &mut board.routes[id].points {
+                if axis == H {
+                    p.x = convert(p.x);
+                } else {
+                    p.y = convert(p.y);
+                }
+            }
+        }
+        dimensions[axis] += increase;
+    }
+    (dimensions[0], dimensions[1])
 }

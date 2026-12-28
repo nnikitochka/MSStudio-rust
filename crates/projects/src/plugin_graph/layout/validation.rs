@@ -71,11 +71,11 @@ pub(super) fn validate(board: &BoardLayout, node_count: usize, edges: &[LayoutEd
             let to = pair[1];
             if !inside(board.bounds, from)
                 || !inside(board.bounds, to)
-                || cards_by_x.collision(from, to, edge)
+                || cards_by_x.collision(from, to, edge, i == 0, i + 2 == route.points.len())
             {
                 return false;
             }
-            let segment = if i % 2 == 0 {
+            let segment = if from.y == to.y {
                 if from.y != to.y || (to.x - from.x).abs() <= BRIDGE_TRIM * 2 {
                     return false;
                 }
@@ -102,7 +102,9 @@ pub(super) fn validate(board: &BoardLayout, node_count: usize, edges: &[LayoutEd
             };
             // Пересечения собственного ломаного пути допустимы только в соседних поворотах.
             for (previous, span) in path[..i.saturating_sub(1)].iter().enumerate() {
-                if previous % 2 != i % 2 && span.is_some_and(|span| segment.intersects(span)) {
+                if (route.points[previous].y == route.points[previous + 1].y) != (from.y == to.y)
+                    && span.is_some_and(|span| segment.intersects(span))
+                {
                     return false;
                 }
             }
@@ -148,20 +150,28 @@ fn valid_bounds(board: &BoardLayout) -> bool {
 }
 
 fn valid_ports(path: &[WorldPoint], source: WorldRect, target: WorldRect) -> bool {
-    if !(4..=MAX_ROUTE_POINTS).contains(&path.len()) || path.len() % 2 != 0 {
+    if !(2..=MAX_ROUTE_POINTS).contains(&path.len()) {
         return false;
     }
-    let first = path[0];
-    let last = path[path.len() - 1];
-    let clearance = BRIDGE_TRIM * 2;
-    first.x == source.right()
-        && first.y >= source.y + clearance
-        && first.y <= source.bottom() - clearance
-        && last.x == target.x
-        && last.y >= target.y + clearance
-        && last.y <= target.bottom() - clearance
-        && path[1].x >= first.x + clearance
-        && path[path.len() - 2].x <= last.x - clearance
+    if !path
+        .windows(3)
+        .all(|p| (p[0].y == p[1].y) != (p[1].y == p[2].y))
+    {
+        return false;
+    }
+    fn outward(p: WorldPoint, q: WorldPoint, r: WorldRect) -> bool {
+        // Наконечник имеет ненулевую длину и запас от угла карточки.
+        let m = 8;
+        ((p.x == r.x && q.x <= p.x - m) || (p.x == r.right() && q.x >= p.x + m))
+            && p.y == q.y
+            && p.y >= r.y + m
+            && p.y <= r.bottom() - m
+            || ((p.y == r.y && q.y <= p.y - m) || (p.y == r.bottom() && q.y >= p.y + m))
+                && p.x == q.x
+                && p.x >= r.x + m
+                && p.x <= r.right() - m
+    }
+    outward(path[0], path[1], source) && outward(path[path.len() - 1], path[path.len() - 2], target)
 }
 
 fn inside(rect: WorldRect, point: WorldPoint) -> bool {
@@ -206,7 +216,14 @@ impl CardIndex {
         Self { columns }
     }
 
-    fn collision(&self, from: WorldPoint, to: WorldPoint, edge: LayoutEdge) -> bool {
+    fn collision(
+        &self,
+        from: WorldPoint,
+        to: WorldPoint,
+        edge: LayoutEdge,
+        starts: bool,
+        ends: bool,
+    ) -> bool {
         let min_x = from.x.min(to.x);
         let max_x = from.x.max(to.x);
         let min_y = from.y.min(to.y);
@@ -220,7 +237,7 @@ impl CardIndex {
                     .iter()
                     .take_while(|(_, card)| card.y - margin < max_y)
                     .any(|&(id, card)| {
-                        let m = if id == edge.source || id == edge.target {
+                        let m = if (id == edge.source && starts) || (id == edge.target && ends) {
                             0
                         } else {
                             margin

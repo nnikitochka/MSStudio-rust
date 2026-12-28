@@ -1022,47 +1022,119 @@ mod tests {
     }
 
     #[test]
+    fn arrows_follow_all_four_port_directions_without_rotating_the_tip() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use eframe::egui::{Context, RawInput};
+
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+        let ink = Color32::from_rgb(99, 211, 171);
+        let ports = [
+            (pos2(80., 80.), vec2(1., 0.)),
+            (pos2(320., 80.), vec2(-1., 0.)),
+            (pos2(80., 320.), vec2(0., 1.)),
+            (pos2(320., 320.), vec2(0., -1.)),
+        ];
+        for zoom in [0.85, 1., 2., 3.] {
+            let ctx = Context::default();
+            let output = ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(view),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (tip, direction) in ports {
+                        arrow(ui.painter(), tip, tip - direction * 24., ink, zoom, view);
+                    }
+                },
+            );
+            let triangles: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Path(path) if path.fill == ink && path.points.len() == 3 => Some(path),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(triangles.len(), ports.len());
+            for (tip, direction) in ports {
+                let triangle = triangles
+                    .iter()
+                    .find(|triangle| triangle.points[0] == tip)
+                    .expect("наконечник находится точно в порте");
+                let base = triangle.points[1].lerp(triangle.points[2], 0.5);
+                assert!((tip - base - direction * TIP_LENGTH * zoom).length() < 0.001);
+                let side = triangle.points[1] - triangle.points[2];
+                assert!(side.dot(direction).abs() < 0.001);
+                assert!((side.length() - 2. * TIP_HALF * zoom).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn bridge_hover_uses_visible_route_at_and_near_crossing() {
         use msstudio_projects::plugin_graph::layout::Route;
 
         let view = Rect::from_min_size(Pos2::ZERO, vec2(200., 200.));
-        let layout = BoardLayout {
-            cards: vec![],
-            routes: vec![
-                Route {
-                    edge: 0,
-                    points: vec![WorldPoint { x: 50, y: 0 }, WorldPoint { x: 50, y: 100 }],
-                },
-                Route {
-                    edge: 1,
-                    points: vec![WorldPoint { x: 0, y: 50 }, WorldPoint { x: 100, y: 50 }],
-                },
-            ],
-            bounds: WorldRect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            },
-        };
-        let mut camera = Camera::default();
-        camera.prepare(view, layout.bounds);
-        for zoom in [0.85, 1., 2., 3.] {
-            camera.zoom = zoom;
-            let middle = camera.screen(view, 50., 50.);
-            let half = BRIDGE_HALF_HEIGHT as f32 * zoom;
-            // И точное пересечение, и весь видимый просвет принадлежат
-            // верхней стрелке. За просветом вертикаль опять доступна.
-            for y in [-0.75 * half, 0., 0.75 * half] {
-                assert_eq!(
-                    edge_at(&camera, view, &layout, middle + vec2(0., y)),
-                    Some(1)
-                );
+        for reverse_vertical in [false, true] {
+            for reverse_horizontal in [false, true] {
+                // Направление ребра больше не привязано к стороне порта.
+                let mut vertical = vec![WorldPoint { x: 50, y: 0 }, WorldPoint { x: 50, y: 100 }];
+                let mut horizontal = vec![WorldPoint { x: 0, y: 50 }, WorldPoint { x: 100, y: 50 }];
+                if reverse_vertical {
+                    vertical.reverse();
+                }
+                if reverse_horizontal {
+                    horizontal.reverse();
+                }
+                let layout = BoardLayout {
+                    cards: vec![],
+                    routes: vec![
+                        Route {
+                            edge: 0,
+                            points: vertical,
+                        },
+                        Route {
+                            edge: 1,
+                            points: horizontal,
+                        },
+                    ],
+                    bounds: WorldRect {
+                        x: 0,
+                        y: 0,
+                        width: 100,
+                        height: 100,
+                    },
+                };
+                let mut camera = Camera::default();
+                camera.prepare(view, layout.bounds);
+                for zoom in [0.85, 1., 2., 3.] {
+                    camera.zoom = zoom;
+                    let middle = camera.screen(view, 50., 50.);
+                    let half = BRIDGE_HALF_HEIGHT as f32 * zoom;
+                    // У пересечения видна горизонталь, за просветом — вертикаль.
+                    for y in [-0.75 * half, 0., 0.75 * half] {
+                        assert_eq!(
+                            edge_at(&camera, view, &layout, middle + vec2(0., y)),
+                            Some(1)
+                        );
+                    }
+                    for sign in [-1., 1.] {
+                        assert_eq!(
+                            edge_at(
+                                &camera,
+                                view,
+                                &layout,
+                                middle + vec2(0., sign * (half + 2.))
+                            ),
+                            Some(0)
+                        );
+                        assert_eq!(
+                            edge_at(&camera, view, &layout, middle + vec2(sign * 12. * zoom, 0.)),
+                            Some(1)
+                        );
+                    }
+                }
             }
-            assert_eq!(
-                edge_at(&camera, view, &layout, middle + vec2(0., half + 2.)),
-                Some(0)
-            );
         }
     }
 
@@ -1087,6 +1159,18 @@ mod tests {
         assert_eq!(
             clip_line(pos2(-20., 80.), pos2(1500., 80.), view),
             Some((pos2(view.left(), 80.), pos2(view.right(), 80.)))
+        );
+        assert_eq!(
+            clip_line(pos2(1500., 80.), pos2(-20., 80.), view),
+            Some((pos2(view.right(), 80.), pos2(view.left(), 80.)))
+        );
+        assert_eq!(
+            clip_line(pos2(80., -30.), pos2(80., 1500.), view),
+            Some((pos2(80., view.top()), pos2(80., view.bottom())))
+        );
+        assert_eq!(
+            clip_line(pos2(80., 1500.), pos2(80., -30.), view),
+            Some((pos2(80., view.bottom()), pos2(80., view.top())))
         );
     }
 }
