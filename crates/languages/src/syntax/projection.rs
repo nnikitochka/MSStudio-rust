@@ -9,6 +9,7 @@ use super::{Analysis, Diagnostic, Highlight, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES};
 #[derive(Debug)]
 pub(crate) struct VisualEvidence<D> {
     pub(crate) strings: Vec<Range<u32>>,
+    pub(crate) numbers: Vec<Range<u32>>,
     pub(super) certified: bool,
     pub(super) errors: Vec<Diagnostic<D>>,
     pub(super) sticky: crate::folding::StickyIndex,
@@ -18,6 +19,7 @@ impl<D> Default for VisualEvidence<D> {
     fn default() -> Self {
         Self {
             strings: Vec::new(),
+            numbers: Vec::new(),
             certified: false,
             errors: Vec::new(),
             sticky: Default::default(),
@@ -28,7 +30,7 @@ impl<D> Default for VisualEvidence<D> {
 impl<D> VisualEvidence<D> {
     pub(super) fn bytes(&self) -> usize {
         size_of_val(self.sticky.scopes())
-            + self.strings.capacity() * size_of::<Range<u32>>()
+            + (self.strings.capacity() + self.numbers.capacity()) * size_of::<Range<u32>>()
             + self.errors.capacity() * size_of::<Diagnostic<D>>()
     }
 }
@@ -263,9 +265,42 @@ impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
         let change = Change::between(before, after);
         let mut projected =
             self.project_colors(before, after, &change, inheritable, provisional_kind)?;
-        if !(self.structure.has_nodes() || self.visual_evidence.certified)
-            || !self.neutral_edit(before, after, &change, number)
-        {
+        let neutral = self.neutral_edit(before, after, &change, number);
+        let general = self.structure.has_nodes() || self.visual_evidence.certified;
+        // Индекс ролей числа независим от полного дерева: например, большой
+        // YAML может иметь доказанные скаляры, но выйти за лимит выделения.
+        // При нейтральной правке доказанного числа переносим только их, не
+        // объявляя полноценный сертификат скобок или диагностики.
+        let numeric = self
+            .visual_evidence
+            .numbers
+            .iter()
+            .skip(
+                self.visual_evidence
+                    .numbers
+                    .partition_point(|r| (r.end as usize) < change.start),
+            )
+            .take_while(|r| r.start as usize <= change.start)
+            .any(|r| {
+                let range = r.start as usize..r.end as usize;
+                change.inside(&range)
+                    && decimal_integer(&before[range.clone()])
+                    && change
+                        .mapped_region(range)
+                        .is_some_and(|r| decimal_integer(&after[r]))
+            });
+        if neutral && (general || numeric) {
+            projected.visual_evidence.numbers = self
+                .visual_evidence
+                .numbers
+                .iter()
+                .filter_map(|range| {
+                    let mapped = change.mapped_region(range.start as usize..range.end as usize)?;
+                    Some(mapped.start as u32..mapped.end as u32)
+                })
+                .collect();
+        }
+        if !general || !neutral {
             return Some(projected);
         }
 

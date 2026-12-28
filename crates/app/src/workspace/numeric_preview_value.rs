@@ -3,29 +3,13 @@
 use std::ops::Range;
 
 use crate::domain::{
-    hocon::HoconHighlightKind as H,
-    json::JsonHighlightKind as J,
-    properties::PropertiesHighlightKind as P,
-    toml::TomlHighlightKind as T,
-    yaml::{YamlDiagnosticKind as YD, YamlHighlightKind as Y},
+    hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+    properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+    yaml::YamlHighlightKind as Y,
 };
 
-use super::{
-    PreviewText, SyntaxAnalysis,
-    color_preview_value::{Span, hocon_value},
-};
+use super::{PreviewText, SyntaxAnalysis, color_preview_value::Span};
 use msstudio_languages::decimal_integer_range;
-
-const MAX_ANCESTORS: usize = 32;
-
-fn exact_scalar(
-    range: &Range<usize>,
-    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
-) -> bool {
-    ancestors
-        .take(MAX_ANCESTORS)
-        .any(|(node, quoted)| !quoted && node == *range)
-}
 
 fn collect<S: Span>(
     source: &str,
@@ -71,7 +55,7 @@ fn collect<S: Span>(
 /// Обходит только подтверждённые числовые литералы, полностью лежащие
 /// в исходном фрагменте. Первый диапазон — абсолютные UTF-8 байты
 /// литерала, второй — относительные в нём байты цифр целой части.
-/// Нет парсера, дополнительного индекса или выделений памяти на вызов.
+/// Нет парсера, построения индекса или выделений памяти на вызов.
 /// При ожидающемся анализе допускается только сертифицированный перенос
 /// прежней роли; произвольная лексическая проекция не доказывает число.
 pub fn visit(
@@ -83,105 +67,52 @@ pub fn visit(
     if fragment.is_empty() || source.get(fragment.clone()).is_none() {
         return;
     }
-    let authoritative = document.analysis().is_some();
     match document.highlight_analysis() {
-        Some(SyntaxAnalysis::Yaml(a)) if authoritative || a.certified_visual_projection() => {
-            if a.diagnostics
-                .iter()
-                .any(|d| matches!(d.kind, YD::ResourceLimit | YD::Unavailable))
-            {
-                return;
-            }
-            collect(
-                source,
-                fragment,
-                &a.highlights,
-                |kind| kind == Y::Number,
-                false,
-                |range| {
-                    (!authoritative || exact_scalar(range, a.selection_ranges(range.start)))
-                        && !a.diagnostics.iter().any(|d| {
-                            (d.range.is_empty() && range.contains(&d.range.start))
-                                || (range.start < d.range.end && d.range.start < range.end)
-                        })
-                },
-                &mut f,
-            );
-        }
-        Some(SyntaxAnalysis::Json(a))
-            if (authoritative && a.diagnostics.is_empty())
-                || (!authoritative && a.certified_visual_projection()) =>
-        {
-            // Полный строгий serde_json-анализ подтверждает грамматику:
-            // необрамлённый Number из лексера может быть только значением.
-            // Tree-sitter JSON 0.24.8 ошибочно не принимает e+2, поэтому
-            // требование полного CST отвергало бы корректные JSON-числа.
-            collect(
-                source,
-                fragment,
-                &a.highlights,
-                |kind| kind == J::Number,
-                false,
-                |_| true,
-                &mut f,
-            );
-        }
-        Some(SyntaxAnalysis::Toml(a))
-            if (authoritative && a.has_structure() && a.diagnostics.is_empty())
-                || (!authoritative && a.certified_visual_projection()) =>
-        {
-            collect(
-                source,
-                fragment,
-                &a.highlights,
-                |kind| kind == T::Number,
-                false,
-                |range| !authoritative || exact_scalar(range, a.selection_ranges(range.start)),
-                &mut f,
-            );
-        }
-        Some(SyntaxAnalysis::Properties(a))
-            if (authoritative && a.has_structure() && a.diagnostics.is_empty())
-                || (!authoritative && a.certified_visual_projection()) =>
-        {
-            collect(
-                source,
-                fragment,
-                &a.highlights,
-                |kind| kind == P::Number,
-                true,
-                |range| {
-                    if !authoritative {
-                        return true;
-                    }
-                    let mut ancestors = a.selection_ranges(range.start).take(MAX_ANCESTORS);
-                    // У целого значения свой точный диапазон внутри записи.
-                    // Escape, продолжение строки и кусок ключа его не доказывают.
-                    ancestors
-                        .next()
-                        .is_some_and(|(node, quoted)| !quoted && node == *range)
-                        && ancestors.any(|(outer, _)| outer.start < range.start)
-                },
-                &mut f,
-            );
-        }
-        Some(SyntaxAnalysis::Hocon(a))
-            if (authoritative && a.has_structure() && a.diagnostics.is_empty())
-                || (!authoritative && a.certified_visual_projection()) =>
-        {
-            collect(
-                source,
-                fragment,
-                &a.highlights,
-                |kind| kind == H::Number,
-                false,
-                |range| {
-                    (!authoritative || exact_scalar(range, a.selection_ranges(range.start)))
-                        && hocon_value(source, range, &a.highlights)
-                },
-                &mut f,
-            );
-        }
+        Some(SyntaxAnalysis::Yaml(a)) => collect(
+            source,
+            fragment,
+            &a.highlights,
+            |kind| kind == Y::Number,
+            false,
+            |range| a.has_numeric_value(range),
+            &mut f,
+        ),
+        Some(SyntaxAnalysis::Json(a)) => collect(
+            source,
+            fragment,
+            &a.highlights,
+            |kind| kind == J::Number,
+            false,
+            |range| a.has_numeric_value(range),
+            &mut f,
+        ),
+        Some(SyntaxAnalysis::Toml(a)) => collect(
+            source,
+            fragment,
+            &a.highlights,
+            |kind| kind == T::Number,
+            false,
+            |range| a.has_numeric_value(range),
+            &mut f,
+        ),
+        Some(SyntaxAnalysis::Properties(a)) => collect(
+            source,
+            fragment,
+            &a.highlights,
+            |kind| kind == P::Number,
+            true,
+            |range| a.has_numeric_value(range),
+            &mut f,
+        ),
+        Some(SyntaxAnalysis::Hocon(a)) => collect(
+            source,
+            fragment,
+            &a.highlights,
+            |kind| kind == H::Number,
+            false,
+            |range| a.has_numeric_value(range),
+            &mut f,
+        ),
         _ => {}
     }
 }
@@ -343,6 +274,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn large_yaml_keeps_proven_numbers_even_without_selection_tree() {
+        let source: String = (0..4000)
+            .map(|i| format!("key{i:04}: {}\n", 1280000 + i))
+            .collect();
+        let doc = document("large.yml", &source);
+        assert!(doc.first_error().is_none());
+        let original = all(&doc);
+        assert_eq!(original.len(), 4000);
+        assert_eq!(original[0], ("1280000", "1280000"));
+        assert_eq!(original[3999], ("1283999", "1283999"));
+        let longer = source.replace("1283999", "12839990");
+        let projected = doc.projected_for_test(Arc::from(longer));
+        assert!(projected.analysis().is_none());
+        let values = all(&projected);
+        assert_eq!(values.len(), 4000);
+        assert_eq!(values[3999], ("12839990", "12839990"));
+        let uncertain =
+            projected.projected_for_test(Arc::from(source.replace("1283999", "'1283999")));
+        assert!(all(&uncertain).is_empty());
+    }
+
+    #[test]
+    fn hocon_parser_proof_excludes_concatenation_even_during_projection() {
+        let source = "n=1234\nconcat=5678 other\nconcat2=foo 9876\nduration=1000ms\n";
+        let doc = document("config.conf", source);
+        assert_eq!(all(&doc), [("1234", "1234")]);
+        let edited = doc.projected_for_test(Arc::from(source.replace("1234", "12345")));
+        assert_eq!(all(&edited), [("12345", "12345")]);
     }
 
     #[test]

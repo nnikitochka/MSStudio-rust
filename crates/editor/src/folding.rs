@@ -153,6 +153,38 @@ impl FoldIndex {
                 .sum::<usize>()
     }
 
+    /// Отдельный строгий валидатор может обнаружить ошибку внутри формально
+    /// полного CST. Сохраняем только области, не пересекающие такой участок.
+    /// Повторного разбора нет; индексы родителей заголовков строятся заново.
+    pub fn retaining(&self, source: &str, permits: impl Fn(&Range<usize>) -> bool) -> Self {
+        if self.regions.iter().all(|region| permits(&region.range()))
+            && self
+                .sticky
+                .scopes()
+                .iter()
+                .all(|scope| permits(&scope.range()))
+        {
+            return self.clone();
+        }
+        let mut builder = FoldBuilder::default();
+        for region in self
+            .regions
+            .iter()
+            .filter(|region| permits(&region.range()))
+        {
+            builder.push(region.range(), region.kind, region.label.clone());
+        }
+        for scope in self
+            .sticky
+            .scopes()
+            .iter()
+            .filter(|scope| permits(&scope.range()))
+        {
+            builder.push_sticky(scope.range());
+        }
+        builder.finish(source)
+    }
+
     pub fn shift(&mut self, offset: usize) {
         self.sticky.shift(offset);
         let Ok(offset) = u32::try_from(offset) else {

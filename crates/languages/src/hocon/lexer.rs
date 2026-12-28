@@ -34,6 +34,8 @@ pub(super) struct Token {
     pub start: usize,
     pub end: usize,
     pub style: Option<H>,
+    // Локальная лексическая корректность, независимо от первой диагностики.
+    pub valid: bool,
 }
 
 impl Token {
@@ -59,6 +61,7 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<Lexical, ()> {
     let mut lexer = Lexer {
         source,
         position: 0,
+        token_error: false,
         output: Lexical {
             tokens: Vec::new(),
             spans: Vec::new(),
@@ -74,6 +77,7 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<Lexical, ()> {
             return Err(());
         }
         let start = lexer.position;
+        lexer.token_error = false;
         let c = lexer.take().expect("position before EOF");
         // Скобка внутри некавыченной строки не начинает новый числовой токен.
         let after_paren = lexer.output.tokens.last().is_some_and(|token| {
@@ -139,6 +143,7 @@ pub(super) fn scan(source: &str, deadline: Instant) -> Result<Lexical, ()> {
             start,
             end: lexer.position,
             style,
+            valid: !lexer.token_error,
         });
     }
     Ok(lexer.output)
@@ -151,6 +156,7 @@ fn punctuation(kind: Kind) -> (Kind, Option<H>) {
 struct Lexer<'a> {
     source: &'a str,
     position: usize,
+    token_error: bool,
     output: Lexical,
 }
 
@@ -308,6 +314,7 @@ impl Lexer<'_> {
     }
 
     fn fail(&mut self, range: Range<usize>, kind: D, reason: R) {
+        self.token_error = true;
         if self.output.error.is_none() {
             self.output.error = Some(HoconDiagnostic {
                 range,

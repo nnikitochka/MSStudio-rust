@@ -117,6 +117,9 @@ pub(crate) fn line_fence(line: &str, format: SyntaxFormat) -> LineFence<'_> {
     };
     guard.observe_scan(line, |event| match event {
         ScanEvent::StructuralBrace(symbol) => fence.flow.push(symbol),
+        // В скобочных форматах сам токен вне кавычек задаёт границу;
+        // только YAML отделяет структурную скобку от plain-скаляра.
+        ScanEvent::Brace(_, symbol) if format != SyntaxFormat::Yaml => fence.flow.push(symbol),
         ScanEvent::ValueStart(start) => fence.value_start = start,
         ScanEvent::BlockIndicator(start, end) => fence.block_indicator = line.get(start..end),
         ScanEvent::Comment(start) => fence.comment_start = Some(start),

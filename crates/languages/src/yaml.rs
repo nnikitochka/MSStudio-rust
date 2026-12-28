@@ -86,9 +86,17 @@ pub fn analyze_with_extension(
     }
 
     match highlight::highlight(source, Instant::now() + PHASE_BUDGET) {
-        Ok((highlights, structure)) => {
+        Ok((highlights, structure, numbers)) => {
             result.highlights = highlights;
             result.structure = structure;
+            if !result.diagnostics.iter().any(|d| {
+                matches!(
+                    d.kind,
+                    YamlDiagnosticKind::ResourceLimit | YamlDiagnosticKind::Unavailable
+                )
+            }) {
+                result.set_numeric_values(numbers);
+            }
         }
         Err(kind) if !result.diagnostics.iter().any(|d| d.kind == kind) => {
             result.diagnostics.push(global_diagnostic(kind));

@@ -2,10 +2,10 @@
 use std::ops::Range;
 
 use crate::domain::{
-    hocon::HoconHighlightKind as H,
-    json::JsonHighlightKind as J,
-    properties::PropertiesHighlightKind as P,
-    toml::TomlHighlightKind as T,
+    hocon::{HoconDiagnosticKind as HD, HoconHighlightKind as H},
+    json::{JsonDiagnosticKind as JD, JsonHighlightKind as J},
+    properties::{PropertiesDiagnosticKind as PD, PropertiesHighlightKind as P},
+    toml::{TomlDiagnosticKind as TD, TomlHighlightKind as T},
     yaml::{YamlDiagnosticKind as YD, YamlHighlightKind as Y},
 };
 
@@ -17,8 +17,8 @@ pub use msstudio_languages::color_preview::{
     SourceBoundary, ValueKind, decode, decode_literal_with_offsets, decode_with_offsets,
 };
 
+#[cfg(test)]
 const MAX_CONTEXT_BYTES: usize = 512;
-const MAX_RANGES: usize = 32;
 const MAX_SPANS: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,33 +69,6 @@ fn covers<S: Span>(spans: &[S], range: &Range<usize>, valid: impl Fn(S::Kind) ->
     false
 }
 
-fn role_at<S: Span>(spans: &[S], byte: usize) -> Option<S::Kind> {
-    spans
-        .get(spans.partition_point(|span| span.range().end <= byte))
-        .filter(|span| span.range().contains(&byte))
-        .map(Span::kind)
-}
-
-fn before(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
-    let start = position.saturating_sub(MAX_CONTEXT_BYTES);
-    source.as_bytes()[start..position]
-        .iter()
-        .rposition(|byte| {
-            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
-        })
-        .map(|offset| (start + offset, source.as_bytes()[start + offset]))
-}
-
-fn after(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
-    let end = position.saturating_add(MAX_CONTEXT_BYTES).min(source.len());
-    source.as_bytes()[position..end]
-        .iter()
-        .position(|byte| {
-            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
-        })
-        .map(|offset| (position + offset, source.as_bytes()[position + offset]))
-}
-
 fn single_line<'a>(source: &'a str, range: &Range<usize>) -> Option<&'a str> {
     if range.is_empty() || range.len() > MAX_VALUE_BYTES {
         return None;
@@ -104,54 +77,8 @@ fn single_line<'a>(source: &'a str, range: &Range<usize>) -> Option<&'a str> {
     (!raw.contains(['\n', '\r'])).then_some(raw)
 }
 
-/// TOML красит quoted_key как String. Разрешаем только доказуемое значение
-/// после '=' либо строку внутри массива, сам диапазон которого после '='.
-fn toml_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::toml::TomlHighlight],
-    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
-) -> bool {
-    match after(source, range.end, false) {
-        Some((_, b'.' | b'=')) => return false,
-        None if source.len() - range.end > MAX_CONTEXT_BYTES => return false,
-        _ => {}
-    }
-    let assigned = |start| {
-        before(source, start, false).is_some_and(|(byte, symbol)| {
-            symbol == b'=' && role_at(spans, byte) == Some(T::Punctuation)
-        })
-    };
-    assigned(range.start)
-        || ancestors.take(MAX_RANGES).any(|(outer, _)| {
-            outer.start < range.start
-                && outer.end >= range.end
-                && source.as_bytes().get(outer.start) == Some(&b'[')
-                && source.as_bytes().get(outer.end.saturating_sub(1)) == Some(&b']')
-                && role_at(spans, outer.start) == Some(T::Punctuation)
-                && assigned(outer.start)
-        })
-}
-
-pub(super) fn hocon_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::hocon::HoconHighlight],
-) -> bool {
-    let starts_value = before(source, range.start, false).is_some_and(|(offset, ch)| {
-        matches!(ch, b'=' | b':' | b'[' | b',') && role_at(spans, offset) == Some(H::Punctuation)
-    });
-    let ends_value = match after(source, range.end, false) {
-        None => source.len() - range.end <= MAX_CONTEXT_BYTES,
-        Some((_, b'\r' | b'\n' | b'}' | b']' | b',' | b'#')) => true,
-        Some((index, b'/')) => source.as_bytes().get(index + 1) == Some(&b'/'),
-        _ => false,
-    };
-    starts_value && ends_value
-}
-
 /// Только текущий снимок, подтвердивший границы и роль литерала.
-/// YAML допускает независимые доказанные значения вне локальной ошибки;
+/// Допускаются независимые доказанные значения вне локальной ошибки;
 /// проекция старой подсветки разрешения на форматирование не даёт.
 pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     let value = literal_at(document, byte)?;
@@ -169,12 +96,12 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
         Some(ValueRange { range, kind })
     };
     match analysis {
-        SyntaxAnalysis::Json(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let (range, _) = a
-                .selection_ranges(byte)
-                .take(MAX_RANGES)
-                .find(|(_, quoted)| *quoted)?;
-            if !quoted(single_line(source, &range)?)
+        SyntaxAnalysis::Json(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, JD::ResourceLimit | JD::Unavailable))
+                || !quoted(single_line(source, &range)?)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, J::String | J::Escape)
                 })
@@ -183,16 +110,15 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Json)
         }
-        SyntaxAnalysis::Toml(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let (range, _) = a
-                .selection_ranges(byte)
-                .take(MAX_RANGES)
-                .find(|(_, quoted)| *quoted)?;
-            if !quoted(single_line(source, &range)?)
+        SyntaxAnalysis::Toml(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, TD::ResourceLimit | TD::Unavailable))
+                || !quoted(single_line(source, &range)?)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, T::String | T::Escape)
                 })
-                || !toml_value(source, &range, &a.highlights, a.selection_ranges(byte))
             {
                 return None;
             }
@@ -204,16 +130,11 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             if !span.range.contains(&byte) || !matches!(span.kind, Y::Plain | Y::Quoted) {
                 return None;
             }
-            // Это отдельное доказательство роли, а не допуск ко всей
-            // структуре невалидного документа. Ошибочные узлы не получают его.
-            let range = a.yaml_literal_at(byte)?;
+            let range = a.literal_at(byte)?;
             if range != span.range
-                || a.diagnostics.iter().any(|diagnostic| {
-                    matches!(diagnostic.kind, YD::ResourceLimit | YD::Unavailable)
-                        || (diagnostic.range.is_empty() && range.contains(&diagnostic.range.start))
-                        || (range.start < diagnostic.range.end
-                            && diagnostic.range.start < range.end)
-                })
+                || a.diagnostics
+                    .iter()
+                    .any(|d| matches!(d.kind, YD::ResourceLimit | YD::Unavailable))
             {
                 return None;
             }
@@ -230,13 +151,9 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Yaml)
         }
-        SyntaxAnalysis::Properties(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let mut ancestors = a.selection_ranges(byte).take(MAX_RANGES);
-            let (range, _) = ancestors.next()?;
-            single_line(source, &range)?;
-            // У value независимый диапазон внутри записи; у ключа, даже
-            // целиком состоящего из escape, начало записи то же самое.
-            if !ancestors.any(|(outer, _)| outer.start < range.start)
+        SyntaxAnalysis::Properties(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics.iter().any(|d| d.kind == PD::ResourceLimit)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, P::Value | P::Escape)
                 })
@@ -245,17 +162,19 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Properties)
         }
-        SyntaxAnalysis::Hocon(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            // Include-аргумент не имеет структурного quoted-value диапазона,
-            // подстановки и конкатенации не являются автономным литералом.
-            let (range, is_quoted) = a.selection_ranges(byte).take(MAX_RANGES).next()?;
-            let raw = single_line(source, &range)?;
-            if is_quoted != quoted(raw)
+        SyntaxAnalysis::Hocon(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, HD::ResourceLimit | HD::Unavailable))
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, H::String | H::Escape)
                 })
-                || !hocon_value(source, &range, &a.highlights)
             {
+                return None;
+            }
+            let raw = single_line(source, &range)?;
+            if raw.starts_with('"') && !quoted(raw) {
                 return None;
             }
             make(range, ValueKind::Hocon)
@@ -599,6 +518,107 @@ other = "&aHello"
     }
 
     #[test]
+    fn json_and_toml_keep_independent_values_around_local_error() {
+        let d = doc(
+            "x.json",
+            r#"{"before":{"color":"&aBefore"},"broken": ,"after":{"color":"&cAfter"},"&dKey":"plain"}"#,
+        );
+        let Some(SyntaxAnalysis::Json(analysis)) = d.analysis() else {
+            panic!("JSON expected")
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        value(&d, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&d, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&d, "&dKey");
+        let bad_escape = doc(
+            "x.json",
+            r#"{"before":"&aBefore","bad":"&b\q","second":"&d\uZZZZ","after":"&cAfter"}"#,
+        );
+        value(&bad_escape, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&bad_escape, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&bad_escape, "&b");
+        rejected(&bad_escape, "&d");
+
+        let d = doc(
+            "x.toml",
+            "[before]\ncolor = '&aBefore'\n[broken]\noops = ]\n[after]\ncolor = '&cAfter'\n'&dKey' = 'plain'\n",
+        );
+        let Some(SyntaxAnalysis::Toml(analysis)) = d.analysis() else {
+            panic!("TOML expected")
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        value(&d, "&aBefore", "'&aBefore'", "&aBefore");
+        value(&d, "&cAfter", "'&cAfter'", "&cAfter");
+        rejected(&d, "&dKey");
+        let projected = d.projected_for_test(Arc::from(d.text.replace("&aBefore", "&6Edited")));
+        rejected(&projected, "&6Edited");
+        rejected(&projected, "&cAfter");
+    }
+
+    #[test]
+    fn properties_distinguishes_all_invalid_logical_records_from_good_values() {
+        let d = doc(
+            "x.properties",
+            "before=&aBefore\nbad=&b\\u00ZZ\n\\u00ZZ=&dInvalidKey\nafter=&cAfter\ncontinued=&eFirst\\\n  continuation\n",
+        );
+        let Some(SyntaxAnalysis::Properties(a)) = d.analysis() else {
+            panic!("Properties expected")
+        };
+        assert_eq!(a.diagnostics.len(), 1);
+        value(&d, "&aBefore", "&aBefore", "&aBefore");
+        value(&d, "&cAfter", "&cAfter", "&cAfter");
+        for needle in ["&b", "&dInvalidKey", "&eFirst"] {
+            rejected(&d, needle);
+        }
+    }
+
+    #[test]
+    fn hocon_retains_values_through_known_local_errors_but_not_unknown_suffix() {
+        let d = doc(
+            "x.conf",
+            "before {color = \"&aBefore\"}\nbad = ]\nother = \"&b\\q\"\nsecond = \"&d\\uZZZZ\"\nafter {color = \"&cAfter\"}\n",
+        );
+        let Some(SyntaxAnalysis::Hocon(a)) = d.analysis() else {
+            panic!("HOCON expected")
+        };
+        assert!(!a.has_structure());
+        assert_eq!(a.diagnostics.len(), 1);
+        value(&d, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&d, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&d, "&b");
+        rejected(&d, "&d");
+        let fatal = doc(
+            "x.conf",
+            "before {color = \"&aBefore\"}\nbad = [\n  \"&bUnclosed\",\n  }\nafter {color = \"&cUnknown\"}\n",
+        );
+        value(&fatal, "&aBefore", "\"&aBefore\"", "&aBefore");
+        rejected(&fatal, "&cUnknown");
+    }
+
+    #[test]
+    fn invalid_key_escapes_do_not_certify_their_field_values() {
+        let json = doc(
+            "x.json",
+            r#"{"before":"&aBefore","bad\uZZZZ":"&bNo","also\uQQQQ":"&dNo","after":"&cAfter"}"#,
+        );
+        value(&json, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&json, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&json, "&bNo");
+        rejected(&json, "&dNo");
+
+        let hocon = doc(
+            "x.conf",
+            "before = \"&aBefore\"\n\"bad\\q\" = \"&bNo\"\n\"also\\q\" = \"&dNo\"\nafter = \"&cAfter\"\n",
+        );
+        value(&hocon, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&hocon, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&hocon, "&bNo");
+        rejected(&hocon, "&dNo");
+    }
+
+    #[test]
     fn lost_context_is_not_proof_of_value_role() {
         let long_key = doc(
             "x.toml",
@@ -629,7 +649,10 @@ other = "&aHello"
         let stale = d.projected_for_test(Arc::from(r#"{"v":"&bHi"}"#));
         rejected(&stale, "&bHi");
         let invalid = doc("x.json", r#"{"v":"&aHi",}"#);
-        rejected(&invalid, "&aHi");
+        // Завершённая пара не теряет роль из-за лишней запятой после неё.
+        value(&invalid, "&aHi", "\"&aHi\"", "&aHi");
+        let broken_value = doc("x.json", r#"{"v":"&aHi\q"}"#);
+        rejected(&broken_value, "&aHi");
         let script = doc("x.sh", "echo '&aHi'");
         rejected(&script, "&aHi");
         let long = doc(

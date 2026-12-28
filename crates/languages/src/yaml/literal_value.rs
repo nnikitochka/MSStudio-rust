@@ -19,6 +19,20 @@ pub(crate) fn range(node: Node<'_>, source: &str) -> Option<Range<usize>> {
             if node.named_child_count() == 1 && node.named_child(0)?.kind() == "string_scalar" => {}
         _ => return None,
     }
+    standalone_range(node, source, false)
+}
+
+/// Числовая роль уже подтверждена типом полного токена подсветки.
+/// Проверяем ту же грамматическую цепочку значения, не требуя полного индекса
+/// структурного выделения. Корневой скаляр также является числом.
+pub(super) fn numeric_range(node: Node<'_>, source: &str) -> Option<Range<usize>> {
+    if node.kind() != "plain_scalar" {
+        return None;
+    }
+    standalone_range(node, source, true)
+}
+
+fn standalone_range(node: Node<'_>, source: &str, root_scalar: bool) -> Option<Range<usize>> {
     let range = node.byte_range();
     if node.has_error()
         || node.is_missing()
@@ -39,10 +53,11 @@ pub(crate) fn range(node: Node<'_>, source: &str) -> Option<Range<usize>> {
         return None;
     }
     let owner = flow.parent()?;
-    if !matches!(
+    if !(matches!(
         owner.kind(),
         "block_mapping_pair" | "flow_pair" | "block_sequence_item" | "flow_sequence"
-    ) || owner.has_error()
+    ) || root_scalar && owner.kind() == "document")
+        || owner.has_error()
     {
         return None;
     }

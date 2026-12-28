@@ -199,7 +199,11 @@ impl Collector {
         };
         if let Some(parent) = node.parent() {
             match parent.kind() {
-                "pair" => self.builder.push_sticky(parent.byte_range()),
+                "pair"
+                    if !parent.has_error() && parent.child_by_field_name("value") == Some(node) =>
+                {
+                    self.builder.push_sticky(parent.byte_range())
+                }
                 "array" => self.builder.push_sticky(node.byte_range()),
                 _ => {} // Корневой объект/массив не является заголовком группы.
             }
@@ -230,7 +234,9 @@ impl Collector {
                         && let Some(parent) = node.parent()
                     {
                         match parent.kind() {
-                            "pair" => self.builder.push_sticky(parent.byte_range()),
+                            "pair" if !parent.has_error() => {
+                                self.builder.push_sticky(parent.byte_range())
+                            }
                             "array" => self.builder.push_sticky(node.byte_range()),
                             _ => {}
                         }

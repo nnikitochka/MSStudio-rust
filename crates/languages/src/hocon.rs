@@ -74,27 +74,20 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     let Ok(mut lexical) = lexer::scan(source, deadline) else {
         return limited();
     };
-    let parsed = grammar::check(source, &mut lexical.tokens, deadline);
-    if matches!(parsed, Err(grammar::Failure::Limit)) {
+    let Ok(parsed) = grammar::check(source, &mut lexical.tokens, deadline) else {
         return limited();
-    }
+    };
 
     let mut result = HoconAnalysis::default();
     // Лексическая ошибка имеет более точную позицию, например внутри строки.
     // Показываем первую ошибку, а не вторичные последствия её восстановления.
-    let (ranges, folds, failure) = match parsed {
-        Ok(parsed) => (parsed.ranges, Some(parsed.folds), None),
-        Err(failure) => (Vec::new(), None, Some(failure)),
-    };
-    let diagnostic = match (lexical.error, failure) {
-        (Some(lexical), Some(grammar::Failure::Syntax(grammar)))
-            if grammar.range.start < lexical.range.start =>
-        {
+    let complete = lexical.error.is_none() && parsed.error.is_none();
+    let diagnostic = match (lexical.error, parsed.error) {
+        (Some(lexical), Some(grammar)) if grammar.range.start < lexical.range.start => {
             Some(grammar)
         }
         (Some(lexical), _) => Some(lexical),
-        (None, Some(grammar::Failure::Syntax(grammar))) => Some(grammar),
-        (None, _) => None,
+        (None, grammar) => grammar,
     };
     if let Some(error) = diagnostic {
         result.diagnostics.push(error);
@@ -121,6 +114,15 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         };
         Some((offset, symbol))
     }));
+    // Лексер отмечает все неправильные токены, хотя диагностика показывает
+    // только первый. Ни одна содержащая такой токен область не скрывается.
+    let invalid: Vec<_> = lexical
+        .tokens
+        .iter()
+        .filter(|token| !token.valid)
+        .map(|token| token.range())
+        .chain(parsed.recovered)
+        .collect();
     for token in lexical.tokens {
         if let Some(kind) = token.style {
             if lexical.spans.len() == MAX_HIGHLIGHTS {
@@ -132,12 +134,16 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             });
         }
     }
-    result.structure = Structure::from_ranges(ranges);
-    if result.diagnostics.is_empty()
-        && let Some(folds) = folds
-    {
-        result.structure.set_folds(folds.finish(source));
-    }
+    result.structure = Structure::from_inspected_ranges(parsed.ranges, complete);
+    result.structure.mark_literals(parsed.literals);
+    result.structure.set_folds(parsed.folds.finish(source));
+    result.exclude_folds_at_ranges(source, invalid);
+    result.exclude_diagnosed_folds(source, |kind| {
+        matches!(
+            kind,
+            HoconDiagnosticKind::Syntax | HoconDiagnosticKind::InvalidEscape
+        )
+    });
     result.structure.set_escapes(
         lexical
             .spans
@@ -164,6 +170,9 @@ pub fn analyze(source: &str) -> HoconAnalysis {
                 },
             );
         }
+    }
+    if result.diagnostics.is_empty() {
+        result.set_numeric_values(parsed.numbers);
     }
     result
 }

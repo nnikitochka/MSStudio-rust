@@ -21,7 +21,27 @@ use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
     let mut scanner = Scanner::default();
     scan_source(source, deadline, &mut scanner)?;
-    let mut structure = crate::syntax::Structure::from_ranges(scanner.ranges);
+    super::mark_numeric_values(source, &mut scanner.result.highlights);
+    if scanner.result.diagnostics.is_empty() {
+        let spans = &scanner.result.highlights;
+        let numbers: Vec<_> = scanner
+            .literals
+            .iter()
+            .filter(|range| {
+                spans
+                    .get(spans.partition_point(|span| span.range.end <= range.start))
+                    .is_some_and(|span| span.kind == Number && span.range == **range)
+            })
+            .cloned()
+            .collect();
+        scanner.result.set_numeric_values(numbers);
+    }
+
+    let mut structure = crate::syntax::Structure::from_inspected_ranges(
+        scanner.ranges,
+        scanner.result.diagnostics.is_empty(),
+    );
+    structure.mark_literals(scanner.literals);
     structure.set_escapes(
         scanner
             .result
@@ -171,6 +191,7 @@ struct Scanner<'a> {
     result: PropertiesAnalysis,
     entry: Option<Entry>,
     ranges: Vec<(Range<usize>, bool)>,
+    literals: Vec<Range<usize>>,
     folds: FoldBuilder,
     custom: CustomRegions,
 }
@@ -181,6 +202,7 @@ struct Entry {
     value_start: Option<usize>,
     explicit_separator: bool,
     continued: bool,
+    invalid: bool,
 }
 
 impl Scanner<'_> {
@@ -199,6 +221,16 @@ impl Scanner<'_> {
             );
             if let Some(start) = entry.value_start {
                 Structure::record(&mut self.ranges, start..end, false);
+                // Ошибка escape принадлежит логической записи даже тогда,
+                // когда UI уже показывает более раннюю диагностику.
+                if !entry.invalid
+                    && !entry.continued
+                    && start < end
+                    && end - start <= crate::color_preview::MAX_VALUE_BYTES
+                    && self.literals.len() < MAX_HIGHLIGHTS
+                {
+                    self.literals.push(start..end);
+                }
             }
         }
     }
@@ -232,6 +264,7 @@ impl Scanner<'_> {
                 value_start: None,
                 explicit_separator: false,
                 continued: false,
+                invalid: false,
             });
         }
         let continued = source.as_bytes()[content_start..line.end]
@@ -387,6 +420,9 @@ impl Scanner<'_> {
         let Some(reason) = reason else {
             return self.span(range, Escape);
         };
+        if let Some(entry) = &mut self.entry {
+            entry.invalid = true;
+        }
         // Как и Java Reader, сообщаем первую синтаксическую ошибку. Остальные
         // ошибочные escape-токены видны в подсветке, не перегружая UI диагностикой.
         if self.result.diagnostics.is_empty() {

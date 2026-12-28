@@ -37,8 +37,14 @@ pub(super) fn highlight(
         .ok_or(HighlightError::Unavailable)?;
 
     let mut strings = Vec::new();
+    let mut invalid: Vec<_> = lexical
+        .iter()
+        .filter(|span| span.kind == TomlHighlightKind::InvalidEscape)
+        .map(|span| span.range.clone())
+        .collect();
+    invalid.sort_unstable_by_key(|range| range.start);
     let (mut raw, mut structure) =
-        grammar.captures(source, deadline, |capture, node, source| {
+        grammar.captures(source, deadline, &invalid, |capture, node, source| {
             if capture == "string_value" {
                 let range = node.byte_range();
                 if strings.len() < crate::syntax::MAX_HIGHLIGHTS
