@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "su.nnedition.msstudio"
-version = "0.1.0"
+version = "0.2.0"
 
 repositories {
     mavenCentral()
@@ -80,42 +80,51 @@ val example = sourceSets.create("example") {
     runtimeClasspath += output + compileClasspath
 }
 
-val exampleManifest = layout.buildDirectory.file("generated/msstudioExample/extension.json")
-
-val generateExample = tasks.register<JavaExec>("generateExample") {
-    dependsOn(tasks.named(example.classesTaskName))
-    classpath = example.runtimeClasspath
-    mainClass.set("ExampleExtension")
-    args(exampleManifest.get().asFile.absolutePath)
-    outputs.file(exampleManifest)
-    doFirst {
-        // Невыведенный манифест не должен неявно переиспользовать старый.
-        Files.deleteIfExists(outputs.files.singleFile.toPath())
-    }
-    doLast {
-        check(outputs.files.singleFile.isFile) {
-            "Extension generator did not write extension.json"
+fun exampleGenerator(name: String, main: String, manifest: Provider<RegularFile>): TaskProvider<JavaExec> {
+    return tasks.register<JavaExec>(name) {
+        dependsOn(tasks.named(example.classesTaskName))
+        classpath = example.runtimeClasspath
+        mainClass.set(main)
+        args(manifest.get().asFile.absolutePath)
+        outputs.file(manifest)
+        doFirst {
+            // Невыведенный манифест не должен неявно переиспользовать старый.
+            Files.deleteIfExists(outputs.files.singleFile.toPath())
+        }
+        doLast {
+            check(outputs.files.singleFile.isFile) {
+                "Extension generator did not write extension.json"
+            }
         }
     }
 }
 
 // Пакет IDE — ZIP с одним декларативным описанием, без JVM/классов.
-val packageExample = tasks.register<Zip>("packageExample") {
-    dependsOn(generateExample)
-    destinationDirectory.set(layout.buildDirectory.dir("msstudio-extension"))
-    archiveBaseName.set("example-msstudio-extension")
-    archiveExtension.set("msse")
-    includeEmptyDirs = false
-    isPreserveFileTimestamps = false
-    isReproducibleFileOrder = true
-    from(exampleManifest)
-    doFirst {
-        val manifest = inputs.files.singleFile
-        check(manifest.isFile && manifest.length() in 1L..65_536L) {
-            "Extension manifest must contain 1–65536 bytes"
+fun examplePackage(name: String, baseName: String, generator: TaskProvider<JavaExec>, manifest: Provider<RegularFile>): TaskProvider<Zip> {
+    return tasks.register<Zip>(name) {
+        dependsOn(generator)
+        destinationDirectory.set(layout.buildDirectory.dir("msstudio-extension"))
+        archiveBaseName.set(baseName)
+        archiveExtension.set("msse")
+        includeEmptyDirs = false
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+        from(manifest)
+        doFirst {
+            val file = inputs.files.singleFile
+            check(file.isFile && file.length() in 1L..65_536L) {
+                "Extension manifest must contain 1–65536 bytes"
+            }
         }
     }
 }
+
+val exampleManifest = layout.buildDirectory.file("generated/msstudioExample/extension.json")
+val nestedManifest = layout.buildDirectory.file("generated/msstudioNestedExample/extension.json")
+val generateExample = exampleGenerator("generateExample", "ExampleExtension", exampleManifest)
+val generateNestedExample = exampleGenerator("generateNestedExample", "NestedExampleExtension", nestedManifest)
+val packageExample = examplePackage("packageExample", "example-msstudio-extension", generateExample, exampleManifest)
+val packageNestedExample = examplePackage("packageNestedExample", "nested-msstudio-extension", generateNestedExample, nestedManifest)
 
 // Проверяем фактический установочный ZIP, отдельно от JVM-библиотеки SDK.
 val verifyExamplePackage = tasks.register("verifyExamplePackage") {
@@ -143,4 +152,22 @@ val verifyExamplePackage = tasks.register("verifyExamplePackage") {
 
 tasks.named("check") {
     dependsOn(verifyExamplePackage)
+}
+
+val sdkChecks = sourceSets.create("sdkChecks") {
+    java.setSrcDirs(listOf("checks"))
+    compileClasspath += sourceSets.main.get().output + configurations.runtimeClasspath.get()
+    runtimeClasspath += output + compileClasspath
+}
+
+val verifyConfigModel = tasks.register<JavaExec>("verifyConfigModel") {
+    dependsOn(tasks.named(sdkChecks.classesTaskName))
+    classpath = sdkChecks.runtimeClasspath
+    mainClass.set("ModelChecks")
+    args(layout.buildDirectory.dir("sdkChecks").get().asFile.absolutePath,
+        layout.projectDirectory.file("../../extensions/example/extension.json").asFile.absolutePath)
+}
+
+tasks.named("check") {
+    dependsOn(verifyConfigModel)
 }

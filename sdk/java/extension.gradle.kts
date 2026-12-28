@@ -7,7 +7,7 @@ import org.gradle.jvm.toolchain.JavaToolchainService
 
 // Подключается к существующему Java/Kotlin-проекту владельца плагина.
 // Отдельный source set не входит в main, jar или shadowJar сервера.
-val extensionSdk = "su.nnedition.msstudio:msstudio-extension-sdk:0.1.0"
+val extensionSdk = "su.nnedition.msstudio:msstudio-extension-sdk:0.2.0"
 repositories {
     mavenLocal {
         content {

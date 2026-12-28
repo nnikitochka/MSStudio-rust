@@ -28,26 +28,116 @@ Gradle группы `msstudio`. Основной `main`, серверные JAR 
 не меняются. Maven Central используется для обычных зависимостей SDK;
 локальный Maven-репозиторий ограничен координатами самого SDK.
 
-В Kotlin-проекте создайте файл `src/msstudioExtension/kotlin/MsStudioExtension.kt`:
+## Объекты конфигурации (SDK 0.2.0)
+
+Создайте `Config` для одного YAML-файла и опишите секции и поля обычными
+Java-объектами. Тип ключа задаётся при создании, поэтому IDE разработчика
+подсказывает только подходящие методы: например, диапазон есть у числовых
+ключей, но не у boolean. Пути дочерних полей выводятся из дерева.
+
+В Java-проекте создайте `src/msstudioExtension/java/MsStudioExtension.java`:
+
+```java
+import su.nnedition.msstudio.extensions.Config;
+import su.nnedition.msstudio.extensions.Extension;
+import su.nnedition.msstudio.extensions.Section;
+import java.nio.file.Paths;
+
+public final class MsStudioExtension {
+    enum Mode {
+        FAST, CAREFUL
+    }
+
+    public static void main(String[] args) throws Exception {
+        Config config = new Config("plugins/ExamplePlugin/items.yml");
+        Section items = config.section("items").required().materialKeys(true);
+        Section item = items.eachSection();
+        Section attribute = item.section("attribute").optional();
+
+        attribute.intKey("amount").required().range(1, 64).autocomplete(1, 16, 64);
+        attribute.booleanKey("enabled").required().autocomplete(true, false);
+        item.floatKey("ratio").range(0.1f, 1.0f).autocomplete(0.1f, 0.5f, 1.0f);
+        item.enumKey("mode", Mode.class).autocomplete(Mode.FAST, Mode.CAREFUL);
+        item.stringKey("description");
+
+        new Extension("org.example.myplugin", config).write(Paths.get(args[0]));
+    }
+}
+```
+
+В Kotlin-проекте тот же API используется в
+`src/msstudioExtension/kotlin/MsStudioExtension.kt`:
 
 ```kotlin
-import su.nnedition.msstudio.extensions.ExtensionBuilder
+import su.nnedition.msstudio.extensions.Config
+import su.nnedition.msstudio.extensions.Extension
 import java.nio.file.Paths
 
 object MsStudioExtension {
     @JvmStatic
     fun main(args: Array<String>) {
-        ExtensionBuilder("org.example.myplugin", "plugins", "MyPlugin", "config.yml")
-            .integer(1, 50, "groups", "*", "max_connections")
-            .bool("enabled")
-            .write(Paths.get(args[0]))
+        val config = Config("plugins/ExamplePlugin/items.yml")
+        val items = config.section("items").required().materialKeys(true)
+        val attribute = items.eachSection().section("attribute").optional()
+        val amount = attribute.intKey("amount").required().range(1, 64)
+        amount.autocomplete(1, 16, 64)
+        attribute.booleanKey("enabled").required().autocomplete(true, false)
+        Extension("org.example.myplugin", config).write(Paths.get(args[0]))
     }
 }
 ```
 
-В Java-проекте тот же класс с `public static void main(String[] args)`
-размещается в `src/msstudioExtension/java/`. При необходимости точку входа
-можно указать свойством Gradle `msstudioExtensionMainClass`.
+При необходимости точку входа можно указать свойством Gradle
+`msstudioExtensionMainClass`. Путь задаётся относительно корня сборки через `/`
+либо отдельными аргументами `Config("plugins", "ExamplePlugin", "items.yml")`.
+В именах полей точка остаётся обычным символом; `eachSection()` обозначает
+ровно один произвольный ключ mapping, не элемент списка. Повторное объявление
+одного ключа или несовместимого узла отклоняется. Ровно один `Config` на
+`Extension`, объекты имеют одного неизменяемого владельца, исходные коллекции
+не изменяют уже объявленные значения.
+
+### Типы, ограничения и автодополнение
+
+| Метод секции | Тип значения | Дополнительные ограничения |
+| --- | --- | --- |
+| `booleanKey(name)` | Boolean | `autocomplete(true, false)` |
+| `intKey(name)` | Целое 32-битное | `range(int, int)`; `autocomplete(int...)` |
+| `longKey(name)` | Целое 64-битное | `range(long, long)`; `autocomplete(long...)` |
+| `floatKey(name)` | Число YAML | Конечный `range(float, float)`; `autocomplete(float...)` |
+| `doubleKey(name)` | Число YAML | Конечный `range(double, double)`; `autocomplete(double...)` |
+| `stringKey(name)` | Строка | `oneOf(String...)`, затем `ignoreCase(boolean)`; `autocomplete(String...)` |
+| `enumKey(name, MyEnum.class)` | Имя константы enum | `ignoreCase(boolean)`; `autocomplete(MyEnum...)` |
+| `listKey(name)` | YAML sequence | Проверка структуры списка, не элементов |
+| `section(name)` / `eachSection()` | YAML mapping | Вложенные узлы, `materialKeys(boolean)` |
+
+Числовые ключи без `range` используют весь конечный диапазон соответствующего
+Java-типа; YAML-число принимает и целые, и дробные значения (точность float/double
+не является отдельным синтаксисом YAML). Имена enum берутся через `name()`,
+не `toString()`/`ordinal()`. `oneOf` ограничивает значения, но само по себе
+не включает автодополнение. `ignoreCase` использует ASCII-регистр.
+
+По умолчанию каждый ключ необязателен. `.required()` относится только к
+конкретному именованному ключу; `.optional()` (или `setRequired(false)`)
+снимает обязательность. Если `attribute` отсутствует, обязательные `amount`
+и `enabled` не требуются. Если `attribute` есть (включая пустую секцию),
+они проверяются внутри каждого существующего объекта `items.<ключ>`.
+Сам wildcard не может быть обязательным именем. У корня и ключей нет
+автоматической генерации значений, заполнения defaults или исправления файла.
+
+`autocomplete(...)` — явные варианты **значения** конкретного скалярного ключа
+в редакторе MS Studio (Ctrl+Space); пустой вызов снимает подсказки. Варианты
+типизированы, не меняют ограничение и не могут ему противоречить. До 128
+уникальных вариантов на ключ. Строки вставляются как строки YAML, даже если
+внешне похожи на `true`, число или содержат кавычки/двоеточие; материал в
+`materialKeys` — другой источник, для имён дочерних ключей секции.
+
+Существующий `ExtensionBuilder` поддерживается как устаревший адаптер к той же
+объектной модели, без дополнительного формата или загрузчика. Для нового кода
+используйте `Config`, `Section` и типизированные узлы. Версия SDK — **0.2.0**;
+скрипт подключения использует её координаты, поэтому при переходе установите
+новую библиотеку в локальный Maven-кэш. Формат манифеста остаётся v1; пакеты
+без новых полей работают как прежде. Пакеты с обязательностью или статическими
+подсказками требуют новой версии MS Studio.
 
 В обычном проекте выполните `gradle packageMsStudioExtension`. Готовый файл
 `<имя-проекта>-msstudio-extension.msse` лежит в `build/msstudio-extension/`,
@@ -75,7 +165,7 @@ gradle installMsStudioExtension -PmsstudioExtensionsDir="$HOME/.config/msstudio/
 Синтетический [пример](examples/ExampleExtension.java) генерирует проверенный манифест,
 который распространяется отдельно от ядра MS Studio. Из каталога SDK: `gradle generateExample`.
 Готовый установочный пакет: `gradle packageExample`, файл
-`build/msstudio-extension/example-msstudio-extension-0.1.0.msse`.
+`build/msstudio-extension/example-msstudio-extension-0.2.0.msse`.
 В архиве один файл `extension.json`; промежуточный JSON из
 `build/generated/msstudioExample/extension.json` можно сравнить с
 `../../extensions/example/extension.json` (публичный пример исходного описания,
@@ -83,26 +173,22 @@ gradle installMsStudioExtension -PmsstudioExtensionsDir="$HOME/.config/msstudio/
 при сборке описания. `gradle check` проверяет в том числе совместимость
 обычных classfile SDK и всех разрешённых runtime-зависимостей с Java 8,
 а также точное содержимое установочного примера `.msse`.
+Второй синтетический [пример](examples/NestedExampleExtension.java) включает
+вложенные необязательные секции, обязательные поля и все типы статических
+подсказок. `gradle packageNestedExample` создаёт
+`build/msstudio-extension/nested-msstudio-extension-0.2.0.msse`.
+Проверки `gradle check` включают также регрессии объектной модели и адаптера.
+
 ### Контекстное дополнение ключей YAML
 
-В SDK доступен декларативный метод `materialKeys(lowercase, ...mappingPath)`:
-
-```kotlin
-ExtensionBuilder("org.example.myplugin", "plugins", "ExamplePlugin", "config.yml")
-    .materialKeys(true, "groups", "*", "items")
-    .write(Paths.get(args[0]))
-```
-
-Он регистрирует дополнение ключей внутри указанной mapping из имён Bukkit
-Material, подтверждённых для текущей серверной сборки; `true` означает нижний
-регистр по умолчанию, `false` — исходный. Если набрана хотя бы одна
-ASCII-буква, регистр всей подсказки и вставляемого имени определяется последней
-такой буквой в текущем префиксе у каретки; цифры и `_` не меняют регистр.
-`*` соответствует
-одному сегменту пути, пустой путь — корневой mapping. Более конкретный путь
-имеет приоритет; при равной конкретности используется первое объявление.
-Допускается описание только подсказок, без правил проверки. На старые
-описания, не использующие метод, это дополнение не влияет.
+`section.materialKeys(true)` регистрирует дополнение имён ключей этой mapping
+из Bukkit Material, подтверждённых для текущей серверной сборки. `true`
+означает нижний регистр по умолчанию, `false` — исходный. Если набрана хотя бы
+одна ASCII-буква, регистр всей подсказки и вставляемого имени определяется
+последней такой буквой в текущем префиксе у каретки; цифры и `_` не меняют
+регистр. Более конкретный путь имеет приоритет; при равной конкретности
+используется первое объявление. У корня `config.materialKeys(true)` объявляет
+только источник подсказок, без структурного правила корня.
 
 Динамический Java API пока не реализован; см. [проектирование](../../docs/design/extensions.md).
 
