@@ -607,23 +607,11 @@ impl Studio {
         let popup = self.completion.popup.take();
         if let (Some(target), Some(popup)) = (target, popup)
             && self.presentation.completion_current(&target)
-            && let Some(name) = popup
+            && let Some((range, text)) = popup
                 .matches
                 .get(index)
-                .and_then(|&i| popup.items.display_name(i))
+                .and_then(|&i| popup.items.replacement(i, target.caret, replace_suffix))
         {
-            let mut text = name.into_owned();
-            if popup.items.needs_colon {
-                text.push_str(": ");
-            }
-            // IDEA: Enter вставляет вместо набранного префикса, Tab
-            // заменяет и остаток ключа. Разделитель добавляем только если
-            // его нет в исходнике, независимо от способа принятия.
-            let range = if replace_suffix {
-                popup.items.range
-            } else {
-                popup.items.range.start..target.caret
-            };
             let owner = super::surface::widget_id(target.epoch, target.id, target.generation);
             self.apply_editor_batch(ctx, target.edit(range, text));
             super::surface::request_editor_focus(ctx, owner);

@@ -210,6 +210,9 @@ pub fn value_completion_context(source: &str, caret: usize) -> Option<YamlValueC
     // Ближайший синтаксический узел перед кареткой (не угадываем ключ
     // по двоеточию/тексту строки). Для пустого значения это сам separator.
     let prefix = source.get(line.content..caret)?.trim_end_matches(' ');
+    if !prefix.contains(':') {
+        return None;
+    }
     let (offset, ch) = prefix.char_indices().next_back()?;
     let start = line.content + offset;
     let deadline = Instant::now() + PHASE_BUDGET;
@@ -815,6 +818,74 @@ mod tests {
     fn marked(input: &str) -> (String, usize) {
         let (before, after) = input.split_once("<caret>").expect("fixture caret");
         (format!("{before}{after}"), before.len())
+    }
+
+    #[test]
+    fn explicit_scalar_completion_proves_path_and_whole_token() {
+        for (input, token, prefix, path) in [
+            ("enabled: <caret> # keep", "", "", vec!["enabled"]),
+            (
+                "items:\n  sword:\n    count: -1<caret>2 # keep",
+                "-12",
+                "-1",
+                vec!["items", "sword", "count"],
+            ),
+            (
+                "items: {sword: {ratio: 1.2<caret>5, other: 2}}",
+                "1.25",
+                "1.2",
+                vec!["items", "sword", "ratio"],
+            ),
+            ("name: 'O''B<caret>rien'", "'O''Brien'", "O'B", vec!["name"]),
+            (
+                "name: \"пример<caret> 🙂\"",
+                "\"пример 🙂\"",
+                "пример",
+                vec!["name"],
+            ),
+            ("'Ratio': 1<caret>.2", "1.2", "1", vec!["Ratio"]),
+        ] {
+            let (source, caret) = marked(input);
+            let result =
+                value_completion_context(&source, caret).unwrap_or_else(|| panic!("{input}"));
+            assert_eq!(result.path, path, "{input}");
+            assert_eq!(&source[result.range], token, "{input}");
+            assert_eq!(result.prefix, prefix, "{input}");
+        }
+        for input in [
+            "items:\n  - count: 1<caret>",
+            "items: [ {count: 1<caret>} ]",
+            "count: 1 # co<caret>mment",
+            "count: |\n  1<caret>",
+            "count: &number 1<caret>",
+            "count: 1\ncount: 2<caret>",
+            "coun<caret>t: 1",
+            "count: [1<caret>]",
+            "count: 1\n---\ncount: 2<caret>",
+        ] {
+            let (source, caret) = marked(input);
+            assert!(
+                value_completion_context(&source, caret).is_none(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_prefix_updates_are_utf8_safe_and_not_structural() {
+        assert_eq!(value_completion_prefix("-1.25", 4).as_deref(), Some("-1.2"));
+        assert_eq!(
+            value_completion_prefix("'привет 🙂'", 7).as_deref(),
+            Some("при")
+        );
+        assert_eq!(
+            value_completion_prefix("'O''Brien'", 5).as_deref(),
+            Some("O'B")
+        );
+        assert!(value_completion_prefix("'O''Brien'", 3).is_none());
+        assert!(value_completion_prefix("a: b", 4).is_none());
+        assert!(value_completion_prefix("a #comment", 3).is_none());
+        assert!(value_completion_prefix("\"a\\q\"", 4).is_none());
     }
 
     #[test]

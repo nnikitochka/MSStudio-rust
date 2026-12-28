@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path},
 };
 
-use msstudio_extensions::{Manifest, Registry};
+use msstudio_extensions::{Manifest, Registry, ScalarSuggestion};
 
 use super::{EditorBatch, EditorInput, Presentation};
 use crate::{
@@ -121,18 +121,37 @@ fn completion_provider<'a>(
     (!extension_installed).then_some(CompletionProvider::MaterialValue)
 }
 
-/// Единая форма вставки для обоих источников Bukkit Material.
-struct CompletionPlan {
+/// Общая модель предложения с источником данных, а не новый lookup UI.
+enum CompletionSource<'a> {
+    Materials { default_lowercase: bool },
+    StaticValues(Vec<&'a ScalarSuggestion>),
+}
+
+struct CompletionPlan<'a> {
     range: Range<usize>,
     prefix: String,
     needs_colon: bool,
-    default_lowercase: bool,
+    source: CompletionSource<'a>,
 }
 
-impl CompletionProvider<'_> {
-    fn plan(self, text: &str, caret: usize) -> Option<CompletionPlan> {
+impl<'a> CompletionProvider<'a> {
+    fn plan(self, text: &str, caret: usize) -> Option<CompletionPlan<'a>> {
         match self {
             Self::Extension(manifest) => {
+                if manifest.has_value_completions()
+                    && let Some(context) = yaml::value_completion_context(text, caret)
+                {
+                    let values = manifest.value_suggestions(&context.path)?;
+                    if values.is_empty() {
+                        return None;
+                    }
+                    return Some(CompletionPlan {
+                        range: context.range,
+                        prefix: context.prefix,
+                        needs_colon: false,
+                        source: CompletionSource::StaticValues(values),
+                    });
+                }
                 let context = yaml::key_completion_context(text, caret)?;
                 let rule = manifest.key_completion(&context.mapping_path)?;
                 match rule.source() {
@@ -141,7 +160,9 @@ impl CompletionProvider<'_> {
                             range: context.range,
                             prefix: context.prefix,
                             needs_colon: context.needs_colon,
-                            default_lowercase: rule.lowercase(),
+                            source: CompletionSource::Materials {
+                                default_lowercase: rule.lowercase(),
+                            },
                         })
                     }
                 }
@@ -152,7 +173,9 @@ impl CompletionProvider<'_> {
                     range: context.range,
                     prefix: context.prefix,
                     needs_colon: false,
-                    default_lowercase: false,
+                    source: CompletionSource::Materials {
+                        default_lowercase: false,
+                    },
                 })
             }
         }
@@ -174,6 +197,9 @@ pub struct CompletionCandidate {
     pub name: String,
     /// Собственная необязательная подпись справа; None не требует аллокации.
     pub right_text: Option<Box<str>>,
+    /// Явный типизированный YAML-литерал; у материалов его нет, и они
+    /// используют прежнее принятие префикса и адаптивный регистр.
+    literal: Option<Box<str>>,
 }
 
 impl From<String> for CompletionCandidate {
@@ -181,6 +207,7 @@ impl From<String> for CompletionCandidate {
         Self {
             name,
             right_text: None,
+            literal: None,
         }
     }
 }
@@ -188,6 +215,21 @@ impl From<String> for CompletionCandidate {
 impl From<&str> for CompletionCandidate {
     fn from(name: &str) -> Self {
         Self::from(name.to_owned())
+    }
+}
+
+impl From<&ScalarSuggestion> for CompletionCandidate {
+    fn from(value: &ScalarSuggestion) -> Self {
+        let literal = value.yaml_literal();
+        let mut name = value.display();
+        if name.is_empty() {
+            name = literal.clone();
+        }
+        Self {
+            name,
+            right_text: None,
+            literal: Some(literal.into_boxed_str()),
+        }
     }
 }
 
@@ -227,12 +269,22 @@ impl CompletionRequest {
         let Some(context) = self.provider.plan(&self.text, self.target.caret) else {
             return CompletionOutcome::NoContext;
         };
+        let default_lowercase = match context.source {
+            CompletionSource::StaticValues(values) => {
+                return CompletionOutcome::Ready(CompletionItems {
+                    range: context.range,
+                    needs_colon: false,
+                    candidates: values.into_iter().map(CompletionCandidate::from).collect(),
+                    prefix: context.prefix,
+                    case: CompletionCase::Preserve,
+                });
+            }
+            CompletionSource::Materials { default_lowercase } => default_lowercase,
+        };
         let result = repository.map_err(MaterialError::Project).and_then(|repo| {
             MaterialCatalog::load_from_core(&repo, self.target.project, &self.target.binding)
         });
-        let case = CompletionCase::FollowLastAsciiLetter {
-            default_lowercase: context.default_lowercase,
-        };
+        let case = CompletionCase::FollowLastAsciiLetter { default_lowercase };
         match result {
             Ok(catalog) => {
                 let candidates = catalog_candidates(catalog.names);
@@ -291,6 +343,36 @@ impl CompletionItems {
         )
     }
 
+    fn static_values(&self) -> bool {
+        self.candidates
+            .first()
+            .is_some_and(|candidate| candidate.literal.is_some())
+    }
+
+    /// Для скаляра SDK заменяем весь доказанный токен (включая кавычки),
+    /// иначе остаток прошлого значения может изменить его тип/синтаксис.
+    /// Для материалов сохраняем точное прежнее различие Enter/Tab.
+    pub fn replacement(
+        &self,
+        index: usize,
+        caret: usize,
+        replace_suffix: bool,
+    ) -> Option<(Range<usize>, String)> {
+        if let Some(literal) = &self.candidates.get(index)?.literal {
+            return Some((self.range.clone(), literal.to_string()));
+        }
+        let mut text = self.display_name(index)?.into_owned();
+        if self.needs_colon {
+            text.push_str(": ");
+        }
+        let range = if replace_suffix {
+            self.range.clone()
+        } else {
+            self.range.start..caret
+        };
+        Some((range, text))
+    }
+
     /// Каталог получен от ядра ровно один раз за сеанс подсказки.
     /// Сначала непосредственные префиксы, затем подстроки и совпадения
     /// по частям имён (в том числе d_b → diamond_block).
@@ -300,7 +382,12 @@ impl CompletionItems {
             .iter()
             .enumerate()
             .filter_map(|(index, candidate)| {
-                match_text(&candidate.name, &self.prefix, None).map(|rank| (rank, index))
+                let rank = if candidate.literal.is_some() {
+                    match_static_text(&candidate.name, &self.prefix, None)
+                } else {
+                    match_text(&candidate.name, &self.prefix, None)
+                };
+                rank.map(|rank| (rank, index))
             })
             .collect();
         matches.sort_unstable();
@@ -310,10 +397,39 @@ impl CompletionItems {
     pub fn matching_fragments(&self, index: usize) -> Vec<Range<usize>> {
         let mut parts = Vec::new();
         if let Some(candidate) = self.candidates.get(index) {
-            match_text(&candidate.name, &self.prefix, Some(&mut parts));
+            if candidate.literal.is_some() {
+                match_static_text(&candidate.name, &self.prefix, Some(&mut parts));
+            } else {
+                match_text(&candidate.name, &self.prefix, Some(&mut parts));
+            }
         }
         parts
     }
+}
+
+/// Произвольные строки SDK, не имена ASCII enum: не делим UTF-8
+/// символы на байты при fuzzy-поиске и подсветке.
+fn match_static_text(
+    name: &str,
+    prefix: &str,
+    fragments: Option<&mut Vec<Range<usize>>>,
+) -> Option<(u8, usize)> {
+    if prefix.is_empty() {
+        return Some((0, 0));
+    }
+    let start = name.find(prefix).or_else(|| {
+        if name.is_ascii() && prefix.is_ascii() {
+            name.as_bytes()
+                .windows(prefix.len())
+                .position(|part| part.eq_ignore_ascii_case(prefix.as_bytes()))
+        } else {
+            None
+        }
+    })?;
+    if let Some(fragments) = fragments {
+        fragments.push(start..start + prefix.len());
+    }
+    Some((if start == 0 { 0 } else { 2 }, start))
 }
 
 /// Границы слов для ASCII-имён материалов. Допускаются непрерывные
@@ -421,12 +537,12 @@ fn match_text(
     Some((3, gap))
 }
 
-fn updated_key(
+fn updated_range(
     before: &str,
     after: &str,
     range: Range<usize>,
     caret: usize,
-) -> Option<(Range<usize>, String)> {
+) -> Option<Range<usize>> {
     // Доказываем, что изменения ограничены прежним ключом. Не строим новый
     // CST и не перечитываем JAR на каждую введённую букву.
     let leading = before.get(..range.start)?;
@@ -440,11 +556,22 @@ fn updated_key(
     {
         return None;
     }
-    let key = after.get(range.start..end)?;
+    Some(range.start..end)
+}
+
+fn updated_key(
+    before: &str,
+    after: &str,
+    range: Range<usize>,
+    caret: usize,
+) -> Option<(Range<usize>, String)> {
+    let range = updated_range(before, after, range, caret)?;
+    let key = after.get(range.clone())?;
     if key.len() > 256 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
-    Some((range.start..end, after.get(range.start..caret)?.to_owned()))
+    let prefix = after.get(range.start..caret)?.to_owned();
+    Some((range, prefix))
 }
 
 impl Presentation {
@@ -518,7 +645,16 @@ impl Presentation {
             return None;
         }
         let after = self.workspace.document(target.id)?.text;
-        let (range, prefix) = updated_key(before, &after, items.range.clone(), target.caret)?;
+        let (range, prefix) = if items.static_values() {
+            let range = updated_range(before, &after, items.range.clone(), target.caret)?;
+            let prefix = yaml::value_completion_prefix(
+                after.get(range.clone())?,
+                target.caret.checked_sub(range.start)?,
+            )?;
+            (range, prefix)
+        } else {
+            updated_key(before, &after, items.range.clone(), target.caret)?
+        };
         items.range = range;
         items.prefix = prefix;
         Some(target)
@@ -612,7 +748,15 @@ mod tests {
             assert!(provider.plan(&text, text.len()).is_none());
         }
         let sdk = provider.plan("items:\n  DI", 11).unwrap();
-        assert!(sdk.needs_colon && sdk.default_lowercase);
+        assert!(
+            sdk.needs_colon
+                && matches!(
+                    sdk.source,
+                    CompletionSource::Materials {
+                        default_lowercase: true
+                    }
+                )
+        );
         assert!(matches!(
             completion_provider(
                 &registry,
@@ -630,10 +774,90 @@ mod tests {
         for key in ["material", "MATERIAL", "Material", "mAtErIaL"] {
             let text = format!("{key}: DiAM # keep");
             let value = CompletionProvider::MaterialValue.plan(&text, 12).unwrap();
-            assert!(!value.needs_colon && !value.default_lowercase);
+            assert!(
+                !value.needs_colon
+                    && matches!(
+                        value.source,
+                        CompletionSource::Materials {
+                            default_lowercase: false
+                        }
+                    )
+            );
             assert_eq!(value.range, 10..14);
             assert_eq!(value.prefix, "Di");
         }
+    }
+
+    #[test]
+    fn explicit_scalar_completion_uses_exact_path_and_typed_replacements() {
+        let manifest = Manifest::parse(r#"{
+            "api_version":1,"id":"dev.static","file":["plugins","ExamplePlugin","config.yml"],
+            "rules":[{"path":["items","*","name"],"constraint":{"type":"string"}},
+                {"path":["items","*","enabled"],"constraint":{"type":"boolean"}},
+                {"path":["items","*","unlisted"],"constraint":{"type":"boolean"}}],
+            "key_completions":[{"path":["items"],"source":"bukkit_materials"}],
+            "value_completions":[{"path":["items","*","name"],"values":["true","O'Brien: # keep", "", "Привет 🙂"]},
+                {"path":["items","*","enabled"],"values":[true,false]}]
+        }"#.as_bytes()).unwrap();
+        let provider = CompletionProvider::Extension(&manifest);
+        let text = "items: {sword: {name: 'truXYZ', enabled: false}}";
+        let caret = text.find("truXYZ").unwrap() + 3;
+        let plan = provider.plan(text, caret).unwrap();
+        let CompletionSource::StaticValues(values) = plan.source else {
+            panic!("static source must not resolve materials");
+        };
+        let mut items = CompletionItems {
+            range: plan.range,
+            needs_colon: plan.needs_colon,
+            candidates: values.into_iter().map(CompletionCandidate::from).collect(),
+            prefix: plan.prefix,
+            case: CompletionCase::Preserve,
+        };
+        assert_eq!(items.matching_indices(), [0]);
+        assert_eq!(items.display_name(0).as_deref(), Some("true"));
+        for tab in [true, false] {
+            let (range, literal) = items.replacement(0, caret, tab).unwrap();
+            assert_eq!(&text[range], "'truXYZ'");
+            assert_eq!(literal, "'true'");
+        }
+        items.prefix = "Пр".to_owned();
+        assert_eq!(items.matching_indices(), [3]);
+        assert_eq!(items.matching_fragments(3), [0..4]);
+        items.prefix = String::new();
+        assert_eq!(
+            items.replacement(1, caret, false).unwrap().1,
+            "'O''Brien: # keep'"
+        );
+        assert_eq!(items.display_name(2).as_deref(), Some("''"));
+        assert_eq!(items.replacement(2, caret, true).unwrap().1, "''");
+        let text = "items: {sword: {enabled: 'tr'}}";
+        let caret = text.find("tr'").unwrap() + 2;
+        let plan = provider.plan(text, caret).unwrap();
+        let CompletionSource::StaticValues(values) = plan.source else {
+            panic!()
+        };
+        let items = CompletionItems {
+            range: plan.range,
+            prefix: plan.prefix,
+            needs_colon: false,
+            case: CompletionCase::Preserve,
+            candidates: values.into_iter().map(CompletionCandidate::from).collect(),
+        };
+        let (range, literal) = items.replacement(0, caret, false).unwrap();
+        assert_eq!(&text[range], "'tr'");
+        assert_eq!(literal, "true");
+        for text in [
+            "items: {sword: {unlisted: tr}}",
+            "other: {sword: {name: tr}}",
+        ] {
+            let caret = text.find("tr").unwrap() + 2;
+            assert!(provider.plan(text, caret).is_none());
+        }
+        let text = "items:\n  DI";
+        assert!(matches!(
+            provider.plan(text, text.len()).unwrap().source,
+            CompletionSource::Materials { .. }
+        ));
     }
 
     #[test]

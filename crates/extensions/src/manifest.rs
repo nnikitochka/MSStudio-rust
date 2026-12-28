@@ -529,3 +529,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod value_tests;
