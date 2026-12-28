@@ -45,9 +45,11 @@ struct Metric<'a> {
     cards: &'a [WorldRect],
     cross: i32,
     block: i32,
+    len_weight: i32,
+    tail_weight: i32,
 }
 impl Metric<'_> {
-    fn pair(&self, a: LayoutEdge, b: LayoutEdge, p: &[Pos]) -> i32 {
+    fn pair(&self, a: LayoutEdge, b: LayoutEdge, p: &[Pos]) -> i64 {
         let (u, v, x, y) = (p[a.source], p[a.target], p[b.source], p[b.target]);
         if a.source == b.source
             || a.source == b.target
@@ -68,7 +70,7 @@ impl Metric<'_> {
                     + i64::from(ray.0.y - ray.1.y) * i64::from(ray.2.y - ray.1.y))
                     > 0
             {
-                return self.cross / 5;
+                return i64::from(self.cross) / 5;
             } else {
                 return 0;
             }
@@ -87,14 +89,14 @@ impl Metric<'_> {
             orient(x, y, v),
         );
         if a.signum() * b.signum() < 0 && c.signum() * d.signum() < 0 {
-            return self.cross;
+            return i64::from(self.cross);
         }
         if a == 0 && b == 0 && c == 0 && d == 0 {
-            return self.cross / 2;
+            return i64::from(self.cross) / 2;
         }
         0
     }
-    fn obstructed(&self, e: LayoutEdge, n: usize, p: &[Pos]) -> i32 {
+    fn obstructed(&self, e: LayoutEdge, n: usize, p: &[Pos]) -> i64 {
         if n == e.source || n == e.target {
             return 0;
         }
@@ -133,19 +135,25 @@ impl Metric<'_> {
             pos |= o >= 0;
             neg |= o <= 0;
         }
-        if pos && neg { self.block } else { 0 }
+        if pos && neg { i64::from(self.block) } else { 0 }
     }
-    fn length(&self, e: LayoutEdge, p: &[Pos]) -> i32 {
+    fn length(&self, e: LayoutEdge, p: &[Pos]) -> i64 {
         let (a, b) = (p[e.source], p[e.target]);
-        let hx = (a.x - b.x)
+        let hx = (i64::from(a.x) - i64::from(b.x))
             .abs()
-            .saturating_sub((self.cards[e.source].width + self.cards[e.target].width) / 2)
+            .saturating_sub(i64::from(
+                (self.cards[e.source].width + self.cards[e.target].width) / 2,
+            ))
             .max(0);
-        let vy = (a.y - b.y)
+        let vy = (i64::from(a.y) - i64::from(b.y))
             .abs()
-            .saturating_sub((self.cards[e.source].height + self.cards[e.target].height) / 2)
+            .saturating_sub(i64::from(
+                (self.cards[e.source].height + self.cards[e.target].height) / 2,
+            ))
             .max(0);
-        (hx + vy) / 8
+        let d = hx + vy;
+        d / 8 * i64::from(self.len_weight)
+            + ((d - 240).max(0) / 48).pow(2) * i64::from(self.tail_weight)
     }
     fn local(
         &self,
@@ -154,7 +162,7 @@ impl Metric<'_> {
         mask: &[bool],
         a: usize,
         b: Option<usize>,
-    ) -> i32 {
+    ) -> i64 {
         let mut cost = 0;
         for &j in affected {
             let e = self.edges[j];
@@ -180,7 +188,7 @@ impl Metric<'_> {
         }
         cost
     }
-    fn total(&self, p: &[Pos]) -> (i32, i32) {
+    fn total(&self, p: &[Pos]) -> (i64, i32) {
         let mut cost = 0;
         let mut cross = 0;
         for (i, &e) in self.edges.iter().enumerate() {
@@ -191,7 +199,7 @@ impl Metric<'_> {
             for &f in &self.edges[..i] {
                 let c = self.pair(e, f, p);
                 cost += c;
-                if c == self.cross {
+                if c == i64::from(self.cross) {
                     cross += 1;
                 }
             }
@@ -324,6 +332,8 @@ fn place(
         cards,
         cross: CROSS_WEIGHT,
         block: OBSTACLE_WEIGHT,
+        len_weight: 1,
+        tail_weight: 0,
     };
     let (mut current, _) = m.total(&pos);
     let mut best = current;
@@ -591,6 +601,434 @@ mod tests {
         };
         assert_eq!(
             place(&mut cards, &edges, &cancelled),
+            Err(LayoutError::Cancelled)
+        );
+    }
+}
+/// Свободная расстановка без вертикальных колонок и горизонтальных рядов.
+/// Два профиля отличаются только оценкой длинных связей; решение выбирается
+/// по фактической геометрии, а не по приближённой целевой функции.
+pub(super) fn improve_free(
+    topology: &Topology,
+    edges: &[LayoutEdge],
+    baseline: BoardLayout,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BoardLayout, LayoutError> {
+    if cancelled() {
+        return Err(LayoutError::Cancelled);
+    }
+    let candidate = topology
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| (24..=MAX_NODES).contains(&c.nodes.len()) && c.edges.len() <= MAX_EDGES)
+        .map(|(i, c)| {
+            (
+                i,
+                super::quality::measure(c.edges.iter().map(|&id| &baseline.routes[id])),
+            )
+        })
+        .filter(|(_, q)| q.crossings() >= 32)
+        .max_by_key(|(i, q)| (q.crossings(), std::cmp::Reverse(*i)));
+    let Some((index, old)) = candidate else {
+        return Ok(baseline);
+    };
+    let c = &topology.components[index];
+    let local_edges: Vec<_> = c
+        .edges
+        .iter()
+        .map(|&id| {
+            let e = edges[id];
+            LayoutEdge {
+                source: c.nodes.binary_search(&e.source).unwrap(),
+                target: c.nodes.binary_search(&e.target).unwrap(),
+            }
+        })
+        .collect();
+    let local = Topology::new(c.nodes.len(), &local_edges);
+    let group = &local.components[0];
+    let mut route_budget = shortest::Budget::default();
+    let mut direct_budget = super::direct::Budget::default();
+    let mut alternative_budget = super::alternatives::Budget::default();
+    let baseline_quality = super::quality::measure(baseline.routes.iter());
+    let mut best: Option<(super::quality::Quality, BoardLayout)> = None;
+    for profile in [
+        FreeProfile {
+            seed: 1,
+            tail_weight: 1,
+        },
+        FreeProfile {
+            seed: 2,
+            tail_weight: 4,
+        },
+    ] {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let mut trial = BoardLayout {
+            cards: c.nodes.iter().map(|&n| baseline.cards[n]).collect(),
+            routes: (0..local_edges.len())
+                .map(|edge| Route {
+                    edge,
+                    points: vec![],
+                })
+                .collect(),
+            bounds: WorldRect::default(),
+        };
+        place_free(&mut trial.cards, &local_edges, profile, cancelled)?;
+        let Some(ports) = super::ports::assign(&local_edges, &trial.cards) else {
+            continue;
+        };
+        let Some(size) =
+            shortest::flexible_free(group, &mut trial, &ports, &mut route_budget, cancelled)?
+        else {
+            continue;
+        };
+        let size = shortest::separate(group, &mut trial, size);
+        trial.bounds = WorldRect::new(0, 0, size.0, size.1);
+        if !trial.validate(c.nodes.len(), &local_edges) {
+            continue;
+        }
+        super::direct::straighten(
+            group,
+            &mut trial,
+            &local_edges,
+            size,
+            &mut direct_budget,
+            cancelled,
+        )?;
+        super::alternatives::improve(&mut trial, &local_edges, &mut alternative_budget, cancelled)?;
+        super::direct::straighten(
+            group,
+            &mut trial,
+            &local_edges,
+            size,
+            &mut direct_budget,
+            cancelled,
+        )?;
+        if !trial.validate(c.nodes.len(), &local_edges)
+            || !super::quality::measure(trial.routes.iter()).free_improvement(&old)
+        {
+            continue;
+        }
+        let mut result = baseline.clone();
+        for (&id, card) in c.nodes.iter().zip(trial.cards) {
+            result.cards[id] = card;
+        }
+        for (&id, route) in c.edges.iter().zip(trial.routes) {
+            result.routes[id].points = route.points;
+        }
+        let mut sizes = Vec::with_capacity(topology.components.len());
+        for (i, c) in topology.components.iter().enumerate() {
+            sizes.push(if i == index {
+                size
+            } else {
+                normalize(c, &mut result)
+            });
+        }
+        super::pack(&topology.components, &sizes, &mut result);
+        let q = super::quality::measure(result.routes.iter());
+        let old_area = i64::from(baseline.bounds.width) * i64::from(baseline.bounds.height);
+        let new_area = i64::from(result.bounds.width) * i64::from(result.bounds.height);
+        if result.validate(baseline.cards.len(), edges)
+            && q.free_improvement(&baseline_quality)
+            && new_area * 5 <= old_area * 6
+            && result.bounds.width * 5 <= baseline.bounds.width * 7
+            && result.bounds.height * 5 <= baseline.bounds.height * 7
+            && best.as_ref().is_none_or(|(old, _)| q.preferred_free(old))
+        {
+            best = Some((q, result));
+        }
+    }
+    if cancelled() {
+        return Err(LayoutError::Cancelled);
+    }
+    Ok(best.map_or(baseline, |(_, result)| result))
+}
+
+#[derive(Clone, Copy)]
+struct FreeProfile {
+    seed: u64,
+    tail_weight: i32,
+}
+fn free_collision(a: usize, p: Pos, b: usize, q: Pos, cards: &[WorldRect], gap: i32) -> bool {
+    (p.x - q.x).abs() < (cards[a].width + cards[b].width) / 2 + gap
+        && (p.y - q.y).abs() < (cards[a].height + cards[b].height) / 2 + gap
+}
+fn snap(p: Pos) -> Pos {
+    Pos {
+        x: (p.x + 4).div_euclid(8) * 8,
+        y: (p.y + 3).div_euclid(6) * 6,
+    }
+}
+fn extent(cards: &[WorldRect], pos: &[Pos]) -> i64 {
+    let (a, b, c, d) = cards.iter().zip(pos).fold(
+        (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+        |(x, y, xx, yy), (r, p)| {
+            (
+                x.min(p.x - r.width / 2),
+                y.min(p.y - r.height / 2),
+                xx.max(p.x + r.width / 2),
+                yy.max(p.y + r.height / 2),
+            )
+        },
+    );
+    (i64::from(c) - i64::from(a) + i64::from(d) - i64::from(b)) / 8
+}
+fn place_free(
+    cards: &mut [WorldRect],
+    edges: &[LayoutEdge],
+    profile: FreeProfile,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    let n = cards.len();
+    let gap = super::router::CARD_GAP + super::router::PORT_PITCH / 2;
+    let sx = super::router::CARD_WIDTH + super::router::PORT_PITCH;
+    let sy = 2 * gap + cards.iter().map(|r| r.height).min().unwrap_or(60);
+    let mut rng = Random(profile.seed + 0x9e3779b97f4a7c15);
+    let force = force(edges, n, &mut rng, 150, cancelled)?;
+    let mut pos = vec![Pos { x: 0, y: 0 }; n];
+    let mut placed = Vec::<usize>::new();
+    let mut neighbors = vec![vec![]; n];
+    let mut incident = vec![vec![]; n];
+    for (i, e) in edges.iter().enumerate() {
+        neighbors[e.source].push(e.target);
+        neighbors[e.target].push(e.source);
+        incident[e.source].push(i);
+        if e.target != e.source {
+            incident[e.target].push(i);
+        }
+    }
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(incident[i].len()), i));
+    for i in order {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let start = snap(Pos {
+            x: (force[i].0 * sx as f64) as i32,
+            y: (force[i].1 * sy as f64) as i32,
+        });
+        let free = |p| {
+            placed
+                .iter()
+                .all(|&j| !free_collision(i, p, j, pos[j], cards, gap))
+        };
+        let p = if free(start) {
+            start
+        } else {
+            let mut xs = vec![start.x];
+            let mut ys = vec![start.y];
+            for &j in &placed {
+                let p = pos[j];
+                let x = (cards[i].width + cards[j].width) / 2 + gap + 8;
+                let y = (cards[i].height + cards[j].height) / 2 + gap + 6;
+                xs.extend([p.x - x, p.x + x]);
+                ys.extend([p.y - y, p.y + y]);
+            }
+            xs.sort_unstable_by_key(|&x| (x.abs_diff(start.x), x));
+            xs.dedup();
+            ys.sort_unstable_by_key(|&y| (y.abs_diff(start.y), y));
+            ys.dedup();
+            let mut best = None;
+            for &x in xs.iter().take(24) {
+                for &y in ys.iter().take(24) {
+                    let p = snap(Pos { x, y });
+                    if !free(p) {
+                        continue;
+                    }
+                    let dx = i64::from(p.x - start.x);
+                    let dy = i64::from(p.y - start.y);
+                    let key = (dx * dx + dy * dy, p.x, p.y);
+                    if best.is_none_or(|b| key < b) {
+                        best = Some(key);
+                    }
+                }
+            }
+            if let Some((_, x, y)) = best {
+                Pos { x, y }
+            } else {
+                let right = placed
+                    .iter()
+                    .map(|&j| pos[j].x + cards[j].width / 2)
+                    .max()
+                    .unwrap()
+                    + gap
+                    + cards[i].width / 2
+                    + 8;
+                snap(Pos {
+                    x: right,
+                    y: start.y,
+                })
+            }
+        };
+        pos[i] = p;
+        placed.push(i);
+    }
+    let metric = Metric {
+        edges,
+        cards,
+        cross: CROSS_WEIGHT,
+        block: OBSTACLE_WEIGHT,
+        len_weight: 4,
+        tail_weight: profile.tail_weight,
+    };
+    let space = 20;
+    let (current0, _) = metric.total(&pos);
+    let mut current = current0 + extent(cards, &pos) * space;
+    let mut best = current;
+    let mut bestpos = pos.clone();
+    let iters = 12_000;
+    let temp_factor = 240.0_f64;
+    let mut affected = Vec::new();
+    let mut mask = vec![false; edges.len()];
+    let mut work = 8_000_000usize;
+    for it in 0..iters {
+        if it % 64 == 0 && cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let a = rng.idx(n);
+        let old = pos[a];
+        let typ = rng.idx(5);
+        let b = if typ == 0 {
+            let b = rng.idx(n);
+            (b != a).then_some(b)
+        } else {
+            None
+        };
+        let oldb = b.map(|b| pos[b]);
+        let next = if let Some(b) = b {
+            pos[b]
+        } else if typ <= 2 && !neighbors[a].is_empty() {
+            let k = neighbors[a][rng.idx(neighbors[a].len())];
+            let p = pos[k];
+            let x = (cards[a].width + cards[k].width) / 2 + gap + 8;
+            let y = (cards[a].height + cards[k].height) / 2 + gap + 6;
+            let ox = (rng.idx(9) as i32 - 4) * 16;
+            let oy = (rng.idx(9) as i32 - 4) * 12;
+            match rng.idx(4) {
+                0 => Pos {
+                    x: p.x - x,
+                    y: p.y + oy,
+                },
+                1 => Pos {
+                    x: p.x + x,
+                    y: p.y + oy,
+                },
+                2 => Pos {
+                    x: p.x + ox,
+                    y: p.y - y,
+                },
+                _ => Pos {
+                    x: p.x + ox,
+                    y: p.y + y,
+                },
+            }
+        } else {
+            let radius = 30 * (iters - it) / iters + 4;
+            Pos {
+                x: old.x + (rng.idx((radius * 2 + 1) as usize) as i32 - radius) * 8,
+                y: old.y + (rng.idx((radius * 2 + 1) as usize) as i32 - radius) * 6,
+            }
+        };
+        let next = snap(next);
+        if (next.x - old.x).abs() + (next.y - old.y).abs() == 0 {
+            continue;
+        }
+        if (0..n).filter(|&j| j != a && Some(j) != b).any(|j| {
+            free_collision(a, next, j, pos[j], cards, gap)
+                || b.is_some_and(|b| free_collision(b, old, j, pos[j], cards, gap))
+        }) {
+            continue;
+        }
+        if b.is_some_and(|b| free_collision(a, next, b, old, cards, gap)) {
+            continue;
+        }
+        affected.clear();
+        affected.extend_from_slice(&incident[a]);
+        if let Some(b) = b {
+            affected.extend_from_slice(&incident[b]);
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        mask.fill(false);
+        for &id in &affected {
+            mask[id] = true;
+        }
+        let cost = 2 * (affected.len() * (n + edges.len()) + edges.len() * 2 + n);
+        let Some(left) = work.checked_sub(cost) else {
+            break;
+        };
+        work = left;
+        let before = metric.local(&pos, &affected, &mask, a, b) + extent(cards, &pos) * space;
+        pos[a] = next;
+        if let Some(b) = b {
+            pos[b] = old;
+        }
+        let after = metric.local(&pos, &affected, &mask, a, b) + extent(cards, &pos) * space;
+        let delta = after - before;
+        let temp = temp_factor * (1.0 - it as f64 / iters as f64).powi(2) + 1.0;
+        if delta <= 0 || rng.unit() < (-(delta as f64) / temp).exp() {
+            current += delta;
+            if current < best {
+                best = current;
+                bestpos.clone_from(&pos);
+            }
+        } else {
+            pos[a] = old;
+            if let (Some(b), Some(q)) = (b, oldb) {
+                pos[b] = q;
+            }
+        }
+    }
+    let x = bestpos
+        .iter()
+        .zip(cards.iter())
+        .map(|(p, r)| p.x - r.width / 2)
+        .min()
+        .unwrap()
+        - 72;
+    let y = bestpos
+        .iter()
+        .zip(cards.iter())
+        .map(|(p, r)| p.y - r.height / 2)
+        .min()
+        .unwrap()
+        - 72;
+    for (r, p) in cards.iter_mut().zip(bestpos) {
+        r.x = p.x - r.width / 2 - x;
+        r.y = p.y - r.height / 2 - y;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod free_tests {
+    use super::*;
+    #[test]
+    fn free_placement_stops_on_cancellation() {
+        let edges: Vec<_> = (1..30)
+            .map(|target| LayoutEdge {
+                source: target - 1,
+                target,
+            })
+            .collect();
+        let mut cards = vec![WorldRect::new(0, 0, 208, 60); 30];
+        let count = std::cell::Cell::new(0);
+        let cancelled = || {
+            count.set(count.get() + 1);
+            count.get() > 2
+        };
+        assert_eq!(
+            place_free(
+                &mut cards,
+                &edges,
+                FreeProfile {
+                    seed: 1,
+                    tail_weight: 1
+                },
+                &cancelled
+            ),
             Err(LayoutError::Cancelled)
         );
     }

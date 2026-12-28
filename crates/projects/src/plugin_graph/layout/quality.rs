@@ -11,6 +11,26 @@ pub(super) struct Quality {
     longest: u32,
 }
 impl Quality {
+    /// После свободной расстановки требуем выигрыша одновременно по
+    /// пересечениям и расстояниям; длинные стрелки не жертвуем ради числа.
+    pub(super) fn free_improvement(&self, old: &Self) -> bool {
+        self.crossings * 10 <= old.crossings * 9
+            && self.length * 10 <= old.length * 9
+            && self.crossings < old.crossings
+            && self.length < old.length
+            && self.tail <= old.tail
+            && self.longest <= old.longest
+    }
+    pub(super) fn preferred_free(&self, old: &Self) -> bool {
+        (
+            self.crossings,
+            self.length,
+            self.tail,
+            self.longest,
+            self.bends,
+        ) < (old.crossings, old.length, old.tail, old.longest, old.bends)
+    }
+
     /// Пересчитывать всю геометрию имеет смысл только при заметном выигрыше
     /// в читаемости и без неограниченного увеличения длины стрелок.
     pub(super) fn substantially_clearer(&self, old: Self) -> bool {

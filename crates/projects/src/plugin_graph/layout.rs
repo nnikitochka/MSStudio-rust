@@ -107,7 +107,8 @@ pub fn layout<F: Fn() -> bool>(
     let topology = layers::Topology::new(node_count, edges);
     let result = build_layout(&topology, node_count, edges, &cancelled, true)?;
     if result.validate(node_count, edges) {
-        return crossing_candidate::improve(&topology, edges, result, &cancelled);
+        let v11 = crossing_candidate::improve(&topology, edges, result, &cancelled)?;
+        return crossing_candidate::improve_free(&topology, edges, v11, &cancelled);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
     // безопасная геометрия гарантированно сохраняет все связи.

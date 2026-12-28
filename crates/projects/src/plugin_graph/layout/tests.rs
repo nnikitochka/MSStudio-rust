@@ -693,3 +693,303 @@ fn candidate_leaves_planar_large_components_unchanged() {
     assert_eq!(crossing_count(&previous), 0);
     assert_eq!(checked(40, &edges), previous);
 }
+
+#[test]
+fn free_placement_improves_three_installed_topologies_without_squeezing_cards() {
+    // Три реальные обезличенные топологии установленных плагинов.
+    let cases: Vec<(usize, Vec<LayoutEdge>, usize)> = vec![
+        (
+            45,
+            vec![
+                edge(1, 2),
+                edge(1, 3),
+                edge(1, 40),
+                edge(3, 2),
+                edge(3, 21),
+                edge(4, 27),
+                edge(5, 27),
+                edge(7, 2),
+                edge(7, 3),
+                edge(7, 38),
+                edge(8, 17),
+                edge(8, 38),
+                edge(9, 8),
+                edge(10, 11),
+                edge(11, 21),
+                edge(12, 27),
+                edge(12, 41),
+                edge(12, 42),
+                edge(13, 21),
+                edge(13, 27),
+                edge(13, 35),
+                edge(13, 38),
+                edge(13, 44),
+                edge(14, 21),
+                edge(14, 38),
+                edge(15, 14),
+                edge(15, 16),
+                edge(15, 27),
+                edge(17, 39),
+                edge(18, 21),
+                edge(18, 38),
+                edge(19, 21),
+                edge(19, 42),
+                edge(20, 27),
+                edge(20, 44),
+                edge(22, 21),
+                edge(22, 38),
+                edge(24, 10),
+                edge(24, 17),
+                edge(24, 27),
+                edge(24, 41),
+                edge(24, 42),
+                edge(25, 21),
+                edge(25, 39),
+                edge(26, 17),
+                edge(26, 21),
+                edge(26, 38),
+                edge(27, 21),
+                edge(28, 27),
+                edge(29, 13),
+                edge(29, 27),
+                edge(30, 17),
+                edge(30, 27),
+                edge(30, 38),
+                edge(31, 27),
+                edge(32, 27),
+                edge(32, 42),
+                edge(35, 44),
+                edge(36, 27),
+                edge(40, 2),
+                edge(41, 38),
+                edge(42, 41),
+                edge(43, 21),
+                edge(43, 25),
+                edge(43, 38),
+                edge(44, 39),
+            ],
+            26,
+        ),
+        (
+            47,
+            vec![
+                edge(0, 20),
+                edge(0, 23),
+                edge(0, 33),
+                edge(0, 43),
+                edge(1, 11),
+                edge(1, 35),
+                edge(2, 20),
+                edge(3, 33),
+                edge(4, 33),
+                edge(8, 14),
+                edge(9, 33),
+                edge(10, 33),
+                edge(10, 45),
+                edge(10, 46),
+                edge(11, 33),
+                edge(11, 35),
+                edge(11, 40),
+                edge(11, 45),
+                edge(12, 13),
+                edge(13, 33),
+                edge(14, 40),
+                edge(15, 20),
+                edge(15, 33),
+                edge(15, 41),
+                edge(16, 20),
+                edge(16, 40),
+                edge(18, 38),
+                edge(20, 42),
+                edge(21, 4),
+                edge(22, 33),
+                edge(22, 40),
+                edge(24, 26),
+                edge(25, 26),
+                edge(26, 6),
+                edge(26, 11),
+                edge(26, 17),
+                edge(26, 18),
+                edge(26, 35),
+                edge(26, 39),
+                edge(26, 46),
+                edge(27, 26),
+                edge(28, 26),
+                edge(29, 26),
+                edge(29, 43),
+                edge(30, 26),
+                edge(31, 25),
+                edge(31, 26),
+                edge(32, 41),
+                edge(34, 33),
+                edge(34, 40),
+                edge(35, 33),
+                edge(35, 40),
+                edge(37, 8),
+                edge(37, 11),
+                edge(37, 18),
+                edge(37, 23),
+                edge(37, 35),
+                edge(38, 33),
+                edge(38, 40),
+                edge(39, 20),
+                edge(39, 33),
+                edge(39, 40),
+                edge(41, 42),
+                edge(43, 14),
+                edge(44, 33),
+                edge(44, 40),
+                edge(45, 10),
+                edge(45, 11),
+                edge(45, 20),
+                edge(45, 33),
+                edge(45, 35),
+                edge(45, 40),
+                edge(46, 41),
+            ],
+            52,
+        ),
+        (
+            46,
+            vec![
+                edge(0, 9),
+                edge(0, 22),
+                edge(0, 25),
+                edge(0, 30),
+                edge(1, 7),
+                edge(1, 21),
+                edge(1, 30),
+                edge(1, 33),
+                edge(2, 4),
+                edge(2, 9),
+                edge(2, 32),
+                edge(2, 33),
+                edge(3, 4),
+                edge(3, 23),
+                edge(3, 30),
+                edge(3, 45),
+                edge(5, 11),
+                edge(5, 22),
+                edge(5, 25),
+                edge(5, 30),
+                edge(5, 33),
+                edge(6, 30),
+                edge(7, 25),
+                edge(7, 30),
+                edge(7, 33),
+                edge(8, 23),
+                edge(8, 25),
+                edge(8, 30),
+                edge(8, 32),
+                edge(8, 33),
+                edge(9, 25),
+                edge(10, 28),
+                edge(10, 45),
+                edge(11, 21),
+                edge(11, 30),
+                edge(12, 11),
+                edge(13, 26),
+                edge(15, 25),
+                edge(18, 30),
+                edge(19, 31),
+                edge(19, 33),
+                edge(21, 31),
+                edge(22, 30),
+                edge(23, 30),
+                edge(24, 24),
+                edge(26, 9),
+                edge(26, 22),
+                edge(26, 25),
+                edge(26, 30),
+                edge(26, 33),
+                edge(28, 30),
+                edge(28, 33),
+                edge(29, 21),
+                edge(29, 30),
+                edge(29, 31),
+                edge(32, 30),
+                edge(33, 32),
+                edge(34, 11),
+                edge(34, 25),
+                edge(34, 33),
+            ],
+            57,
+        ),
+    ];
+    for (n, edges, max_crossings) in cases {
+        let topology = layers::Topology::new(n, &edges);
+        let compact = build_layout(&topology, n, &edges, &|| false, true).unwrap();
+        let previous = crossing_candidate::improve(&topology, &edges, compact, &|| false).unwrap();
+        let board =
+            crossing_candidate::improve_free(&topology, &edges, previous.clone(), &|| false)
+                .unwrap();
+        assert!(board.validate(n, &edges));
+        assert_eq!(board.routes.len(), edges.len());
+        assert!(
+            quality::measure(board.routes.iter())
+                .free_improvement(&quality::measure(previous.routes.iter()))
+        );
+        assert!(crossing_count(&board) <= max_crossings);
+        assert!(
+            board
+                .cards
+                .iter()
+                .zip(&previous.cards)
+                .all(|(a, b)| a.width == b.width && a.height == b.height)
+        );
+        let distinct_columns = |board: &BoardLayout| {
+            board
+                .cards
+                .iter()
+                .map(|r| r.x)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        assert!(distinct_columns(&board) > distinct_columns(&previous));
+        for (i, a) in board.cards.iter().enumerate() {
+            for b in &board.cards[..i] {
+                let gap = (a.x - b.right())
+                    .max(b.x - a.right())
+                    .max(a.y - b.bottom())
+                    .max(b.y - a.bottom());
+                assert!(gap >= 24);
+            }
+        }
+        assert_eq!(board, checked(n, &edges));
+    }
+}
+
+#[test]
+fn free_router_keeps_stubs_even_inside_foreign_card_projection() {
+    let edges = [edge(0, 1), edge(1, 2)];
+    let topology = layers::Topology::new(3, &edges);
+    let group = &topology.components[0];
+    for (x, y) in [(400, 180), (2248, 1872)] {
+        let mut board = BoardLayout {
+            cards: vec![
+                WorldRect::new(72, 72, 208, 60),
+                WorldRect::new(x, y, 208, 60),
+                WorldRect::new(272, 300, 208, 60),
+            ],
+            routes: (0..2)
+                .map(|edge| Route {
+                    edge,
+                    points: vec![],
+                })
+                .collect(),
+            bounds: WorldRect::default(),
+        };
+        let ports = ports::assign(&edges, &board.cards).unwrap();
+        let size = shortest::flexible_free(
+            group,
+            &mut board,
+            &ports,
+            &mut shortest::Budget::default(),
+            &|| false,
+        )
+        .unwrap()
+        .expect("свободная сетка с сохранёнными осями подхода");
+        board.bounds = WorldRect::new(0, 0, size.0, size.1);
+        assert!(board.validate(3, &edges));
+    }
+}

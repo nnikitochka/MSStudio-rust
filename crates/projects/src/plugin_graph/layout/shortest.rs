@@ -580,6 +580,27 @@ pub(super) fn flexible(
     budget: &mut Budget,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<(i32, i32)>, LayoutError> {
+    flexible_with_axes(group, board, ends, budget, cancelled, false)
+}
+
+pub(super) fn flexible_free(
+    group: &Component,
+    board: &mut BoardLayout,
+    ends: &[(super::ports::Port, super::ports::Port)],
+    budget: &mut Budget,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<(i32, i32)>, LayoutError> {
+    flexible_with_axes(group, board, ends, budget, cancelled, true)
+}
+
+fn flexible_with_axes(
+    group: &Component,
+    board: &mut BoardLayout,
+    ends: &[(super::ports::Port, super::ports::Port)],
+    budget: &mut Budget,
+    cancelled: &impl Fn() -> bool,
+    free: bool,
+) -> Result<Option<(i32, i32)>, LayoutError> {
     const MARGIN: i32 = super::hub::MARGIN;
     const X_STEP: usize = 8;
     const Y_STEP: usize = 6;
@@ -600,25 +621,108 @@ pub(super) fn flexible(
         .max()
         .unwrap()
         + MARGIN;
-    // Вертикальные линии не могут проходить внутри карточек одной колонки.
-    // Держим лишь реально необходимые оси портов и свободные дорожки.
-    let mut port_x: Vec<_> = ends
-        .iter()
-        .flat_map(|(a, b)| [a.point.x, b.point.x])
-        .collect();
-    port_x.sort_unstable();
-    port_x.dedup();
-    let xs: Vec<_> = (0..=width)
-        .step_by(X_STEP)
-        .filter(|x| {
-            port_x.binary_search(x).is_ok()
-                || !group
-                    .nodes
-                    .iter()
-                    .any(|&n| board.cards[n].x < *x && board.cards[n].right() > *x)
-        })
-        .collect();
-    let ys: Vec<_> = (0..=height).step_by(Y_STEP).collect();
+    if width > super::MAX_COORDINATE || height > super::MAX_COORDINATE {
+        return Ok(None);
+    }
+    let (xs, ys) = if free {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for &id in &group.nodes {
+            let r = board.cards[id];
+            xs.extend([r.x, r.right()]);
+            ys.extend([r.y, r.bottom()]);
+        }
+        for &(a, b) in ends {
+            for p in [a.point, b.point, a.stub()[1], b.stub()[1]] {
+                xs.push(p.x);
+                ys.push(p.y);
+            }
+        }
+        xs.sort_unstable();
+        xs.dedup();
+        ys.sort_unstable();
+        ys.dedup();
+        let full_x = width as usize / 8 + 1;
+        let full_y = height as usize / 6 + 1;
+        if full_x
+            .checked_mul(full_y)
+            .is_some_and(|cells| cells <= MAX_CELLS)
+        {
+            xs = (0..=width).step_by(8).collect();
+            ys = (0..=height).step_by(6).collect();
+        } else {
+            let mut extra_x = vec![0, width.div_euclid(8) * 8];
+            let mut extra_y = vec![0, height.div_euclid(6) * 6];
+            for &id in &group.nodes {
+                let r = board.cards[id];
+                extra_x.extend([
+                    r.x - 8,
+                    r.x - 16,
+                    r.x - 24,
+                    r.right() + 8,
+                    r.right() + 16,
+                    r.right() + 24,
+                ]);
+                extra_y.extend([
+                    r.y - 6,
+                    r.y - 12,
+                    r.y - 18,
+                    r.bottom() + 6,
+                    r.bottom() + 12,
+                    r.bottom() + 18,
+                ]);
+            }
+            for x in extra_x.into_iter().filter(|&x| x >= 0 && x <= width) {
+                if (xs.len() + 1) * ys.len() > MAX_CELLS {
+                    break;
+                }
+                if let Err(i) = xs.binary_search(&x) {
+                    xs.insert(i, x);
+                }
+            }
+            for y in extra_y.into_iter().filter(|&y| y >= 0 && y <= height) {
+                if xs.len() * (ys.len() + 1) > MAX_CELLS {
+                    break;
+                }
+                if let Err(i) = ys.binary_search(&y) {
+                    ys.insert(i, y);
+                }
+            }
+        }
+        (xs, ys)
+    } else {
+        // Вертикальные линии не могут проходить внутри карточек одной колонки.
+        // Держим лишь реально необходимые оси портов и свободные дорожки.
+        let mut port_x: Vec<_> = ends
+            .iter()
+            .flat_map(|(a, b)| [a.point.x, b.point.x])
+            .collect();
+        port_x.sort_unstable();
+        port_x.dedup();
+        let xs: Vec<_> = (0..=width)
+            .step_by(X_STEP)
+            .filter(|x| {
+                port_x.binary_search(x).is_ok()
+                    || !group
+                        .nodes
+                        .iter()
+                        .any(|&n| board.cards[n].x < *x && board.cards[n].right() > *x)
+            })
+            .collect();
+        let ys: Vec<_> = (0..=height).step_by(Y_STEP).collect();
+        (xs, ys)
+    };
+    // У свободной расстановки координаты выходов могут находиться
+    // внутри проекции любой чужой карточки. Проверяем обязательные оси
+    // каждой ножки до резервирования, даже на разреженной сетке.
+    if free
+        && ends
+            .iter()
+            .flat_map(|(a, b)| a.stub().into_iter().chain(b.stub()))
+            .any(|p| xs.binary_search(&p.x).is_err() || ys.binary_search(&p.y).is_err())
+    {
+        return Ok(None);
+    }
     let Some(mut grid) = Grid::from_axes(group, board, xs, ys) else {
         return Ok(None);
     };
