@@ -933,10 +933,11 @@ impl Studio {
             }
         }
 
-        right -= self.font_progress_inline(
+        right -= self.download_progress_inline(
             ui,
             rect.with_min_x(rect.left() + metrics::RAIL_WIDTH + 56.)
                 .with_max_x(right),
+            actions,
         );
         self.breadcrumbs(ui, rect.with_max_x(right), model, actions);
     }

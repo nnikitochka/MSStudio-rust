@@ -1058,6 +1058,83 @@ mod tests {
     }
 
     #[test]
+    fn shared_status_addresses_only_the_current_operation_without_opening_browser() {
+        let (_area, a, b) = scopes();
+        let mut presentation = Presentation::new(crate::localization::Localization::russian());
+        presentation.resources.change_scope(Some(a), true);
+        let metadata = presentation.take_resource_catalog_request().unwrap();
+        let status = presentation.resource_progress_model().unwrap();
+        assert!(!status.browser_visible);
+        assert_eq!(status.catalog_operation, Some(metadata.serial));
+        assert!(
+            !presentation
+                .resources
+                .cancel_catalog_operation(metadata.serial.wrapping_add(1))
+        );
+        assert!(
+            presentation
+                .resources
+                .cancel_catalog_operation(metadata.serial)
+        );
+        assert!(metadata.cancel.load(Ordering::Acquire));
+        assert!(!presentation.resource_catalog_current(&metadata));
+        assert!(
+            presentation
+                .resource_progress_model()
+                .unwrap()
+                .catalog_operation
+                .is_none()
+        );
+        presentation.resources.change_scope(Some(b), true);
+        assert!(presentation.take_resource_catalog_request().is_none());
+        presentation.resources.request_catalog(true);
+        let retry = presentation.take_resource_catalog_request().unwrap();
+        assert!(
+            !presentation
+                .resources
+                .cancel_catalog_operation(metadata.serial)
+        );
+        presentation.complete_resource_catalog(&retry, Ok(Some(fixture_catalog("26.2"))));
+        presentation.resources.set_browser_visible(true);
+        assert!(
+            presentation
+                .resource_progress_model()
+                .unwrap()
+                .preload
+                .is_none()
+        );
+        assert!(presentation.resources.begin_preload());
+        let operation = presentation
+            .resource_progress_model()
+            .unwrap()
+            .preload
+            .unwrap()
+            .0;
+        let batch = presentation.take_resource_preload_request().unwrap();
+        assert!(presentation.resources.cancel_preload_by_user());
+        assert!(batch.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            presentation
+                .resource_progress_model()
+                .unwrap()
+                .preload
+                .unwrap()
+                .0,
+            operation
+        );
+        assert!(presentation.resources.resume_preload_by_user());
+        assert_ne!(
+            presentation
+                .resource_progress_model()
+                .unwrap()
+                .preload
+                .unwrap()
+                .0,
+            operation
+        );
+    }
+
+    #[test]
     fn confirmed_build_metadata_is_independent_of_panel_and_only_explicit_audio_start_preloads() {
         use msstudio_projects::resource_browser::SoundRepository;
         let (area, a, b) = scopes();

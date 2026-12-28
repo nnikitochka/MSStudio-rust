@@ -95,6 +95,7 @@ pub(crate) struct Studio {
     image_texture: editor::image::ImageTextureCache,
     color_preview: editor::color_preview::Runtime,
     resources_runtime: resource_audio::Runtime,
+    download_status: download_progress::Status,
     color_workbench_font: color_workbench::FontPreview,
     plugin_board_view: std::cell::RefCell<plugin_board::View>,
     completion: editor::completion::CompletionUi,
@@ -322,6 +323,7 @@ impl Studio {
             image_texture: Default::default(),
             color_preview: Default::default(),
             resources_runtime: Default::default(),
+            download_status: Default::default(),
             color_workbench_font: Default::default(),
             plugin_board_view: Default::default(),
             completion: Default::default(),
@@ -1003,7 +1005,7 @@ impl eframe::App for Studio {
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
             self.workbench(ui);
-            self.font_progress_docked(ui);
+            self.download_progress_docked(ui);
             self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {

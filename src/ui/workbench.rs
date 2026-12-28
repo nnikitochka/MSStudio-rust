@@ -83,6 +83,7 @@ impl Studio {
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window
         {
+            self.download_status.close();
             self.terminal.keyboard(ui.ctx(), false, true);
             self.presentation.end_editor_typing();
             let model = self.presentation.model();
@@ -91,12 +92,12 @@ impl Studio {
             self.font_progress_dialog(ui);
             return;
         }
-        if self.color_preview.progress.docked()
+        if self.download_status.docked()
             && ui
                 .ctx()
                 .input_mut(|input| input.consume_key(Modifiers::NONE, KeyboardKey::Escape))
         {
-            self.color_preview.progress.hide();
+            self.hide_download_progress();
         }
         // Zoom is a global appearance action, including while Settings is
         // open. Don't steal shell shortcuts or a captured drag/popup.
