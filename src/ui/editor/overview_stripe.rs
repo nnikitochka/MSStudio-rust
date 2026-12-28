@@ -15,7 +15,7 @@ use crate::{
 
 use super::{Studio, color, selection_occurrences, surface::Surface};
 
-const MARK_WIDTH: f32 = 14.;
+pub(super) const MARK_WIDTH: f32 = 14.;
 const MARK_HEIGHT: f32 = 2.;
 const MARK_HIT_DISTANCE: f32 = 4.;
 const MAX_TOOLTIP_ROWS: usize = 8;

@@ -804,6 +804,10 @@ impl Studio {
             .into_iter()
             .flatten()
             .reduce(|first, second| first.union(second));
+            let has_overview = occurrences.is_some()
+                || inspection_status
+                    .as_ref()
+                    .is_some_and(|status| !status.pending && status.errors > 0);
             sticky_hovered = sticky_layout.paint(
                 ui,
                 active,
@@ -813,13 +817,10 @@ impl Studio {
                 palette,
                 self.localization,
                 status_occlusion,
+                has_overview,
                 actions,
             );
-            if occurrences.is_some()
-                || inspection_status
-                    .as_ref()
-                    .is_some_and(|status| !status.pending && status.errors > 0)
-            {
+            if has_overview {
                 // Та же поверхность отрисовки — после строк, до бегунка ScrollArea.
                 stripe_layer = Some(stripe_painter.add(eframe::egui::Shape::Noop));
             }
