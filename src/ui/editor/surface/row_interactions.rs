@@ -2,8 +2,8 @@
 
 use super::{
     EditorPalette, Event, Hit, PointerButton, PointerKind, Pos2, Rect, Response, SelectionBounds,
-    Surface, TaskPress, Ui, Vec2, VisualLine, color, composition, composition_projection, markdown,
-    metrics, pointer, pos2, selection_rows, text_cursor, text_drag, vec2,
+    Surface, TaskPress, Ui, Vec2, VisualLine, color, composition, composition_projection, metrics,
+    pos2, selection_rows, text_cursor, text_drag, vec2,
 };
 
 impl Surface<'_> {
