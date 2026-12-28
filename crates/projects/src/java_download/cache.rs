@@ -1,6 +1,12 @@
 //! Ограниченный кэш исходных официальных JSON. Каждое чтение вновь проходит
 //! доменный парсер, а SHA-256 обнаруживает порчу локальной записи, не подписывает её.
-use crate::{local_metadata, project_files::safe_open};
+use crate::{
+    local_metadata::{
+        self,
+        private_cache::{CacheDirectory, open_directory, verify_private_file},
+    },
+    project_files::safe_open,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
@@ -115,106 +121,6 @@ impl Cache {
         }
         let _ = local_metadata::atomic_write(directory.path(), &name, &bytes);
     }
-}
-
-// Для Windows существующий PinnedDir удерживает цепочку без переименования.
-// Для Unix каталог принадлежит текущему UID и не допускает чужой записи.
-struct CacheDirectory {
-    path: PathBuf,
-    #[cfg(windows)]
-    _pin: safe_open::windows::PinnedDir,
-}
-
-impl CacheDirectory {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unix_private(meta: &fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_directory(base: &Path, parts: [&str; 3], create: bool) -> io::Result<CacheDirectory> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut current = base.to_owned();
-    unix_private(&fs::symlink_metadata(&current)?)?;
-    for part in parts {
-        let next = current.join(part);
-        if create {
-            match fs::DirBuilder::new().mode(0o700).create(&next) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        current = safe_open::resolve_root(&next)?;
-        unix_private(&fs::symlink_metadata(&current)?)?;
-    }
-    Ok(CacheDirectory { path: current })
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_private_file(file: &fs::File) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata()?;
-    unix_private(&meta)?;
-    if meta.nlink() != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn open_directory(base: &Path, parts: [&str; 3], create: bool) -> io::Result<CacheDirectory> {
-    use safe_open::{windows::PinnedDir, windows_permissions::private_permissions};
-    use std::ffi::OsStr;
-    let mut current = PinnedDir::open(base)?;
-    private_permissions(current.handle())?;
-    for part in parts {
-        let part = OsStr::new(part);
-        current = match current.child(part) {
-            Ok(child) => child,
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                match current.create_private_child(part) {
-                    Ok(child) => child,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        current.child(part)?
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
-        private_permissions(current.handle())?;
-    }
-    Ok(CacheDirectory {
-        path: current.path().to_owned(),
-        _pin: current,
-    })
-}
-
-#[cfg(windows)]
-fn verify_private_file(file: &fs::File) -> io::Result<()> {
-    if safe_open::windows::file_identity(file)?.links != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    safe_open::windows_permissions::private_permissions(file)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn open_directory(_: &Path, _: [&str; 3], _: bool) -> io::Result<CacheDirectory> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn verify_private_file(_: &fs::File) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn digest(identity: &str, timestamp: &[u8; 8], payload: &[u8]) -> [u8; 32] {

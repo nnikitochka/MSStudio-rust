@@ -10,7 +10,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    local_metadata,
+    local_metadata::{
+        self,
+        private_cache::{CacheDirectory, open_directory, verify_private_file},
+    },
     minecraft_resources::{
         manifest::{
             Asset, AssetSelector, Transfer, check_cancel, valid_hash, valid_version, verify_asset,
@@ -35,6 +38,9 @@ const CACHE_ENTRIES: usize = 2048;
 #[derive(Clone, Debug)]
 pub struct SoundRepository {
     root: PathBuf,
+    // Для штатного расположения не разрешаем перенаправление ни одного
+    // из каталогов приложения, начиная с системной папки данных.
+    data_base: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,35 +99,45 @@ impl Cache {
 
 impl SoundRepository {
     pub fn local() -> Option<Self> {
-        Some(Self::new(
-            user_paths::data_local_dir()?.join("msstudio/minecraft-sounds"),
-        ))
+        let base = user_paths::data_local_dir()?;
+        Some(Self::at_data_base(base))
+    }
+
+    fn at_data_base(base: PathBuf) -> Self {
+        Self {
+            root: base.join("msstudio/minecraft-sounds"),
+            data_base: Some(base),
+        }
     }
 
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            data_base: None,
+        }
     }
 
-    fn directory(&self, create: bool) -> Result<Option<PathBuf>, SoundError> {
-        if create {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+    fn directory(&self, create: bool) -> Result<Option<CacheDirectory>, SoundError> {
+        let result = if let Some(base) = &self.data_base {
+            // Системный каталог данных разрешается так же, как у Java.
+            // Только этот штатный базовый путь может создаваться рекурсивно.
+            if create {
+                fs::create_dir_all(base).map_err(|_| SoundError::Storage)?;
             }
-            builder
-                .create(&self.root)
-                .map_err(|_| SoundError::Storage)?;
-        }
-        let directory = match safe_open::resolve_root(&self.root) {
-            Ok(directory) => directory,
-            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SoundError::Storage),
+            safe_open::resolve_root(base)
+                .and_then(|base| open_directory(&base, ["msstudio", "minecraft-sounds"], create))
+        } else {
+            // Явный корень для локальной фикстуры: доверенный существующий
+            // родитель и ровно один дочерний компонент, без mkdir предков.
+            let base = self.root.parent().ok_or(SoundError::Storage)?;
+            let child = self.root.file_name().ok_or(SoundError::Storage)?;
+            safe_open::resolve_root(base).and_then(|base| open_directory(&base, [child], create))
         };
-        verify_directory(&directory)?;
-        Ok(Some(directory))
+        match result {
+            Ok(directory) => Ok(Some(directory)),
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(SoundError::Storage),
+        }
     }
 
     /// Только локальные метаданные. Отсутствие каталога не создаёт папку.
@@ -135,7 +151,7 @@ impl SoundRepository {
         let Some(directory) = self.directory(false)? else {
             return Ok(None);
         };
-        let Some(file) = open_cache_file(&directory, &filename)? else {
+        let Some(file) = open_cache_file(directory.path(), &filename)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -181,10 +197,10 @@ impl SoundRepository {
             })?;
         check_cancel(cancel)?;
         let directory = self.directory(true)?.ok_or(SoundError::Storage)?;
-        let _lock = lock(&directory)?;
-        check_quota(&directory, &filename, bytes.len() as u64)?;
+        let _lock = lock(directory.path())?;
+        check_quota(directory.path(), &filename, bytes.len() as u64)?;
         check_cancel(cancel)?;
-        local_metadata::atomic_write(&directory, &filename, &bytes)
+        local_metadata::atomic_write(directory.path(), &filename, &bytes)
             .map_err(|_| SoundError::Storage)?;
         Ok(catalog)
     }
@@ -216,8 +232,12 @@ impl SoundRepository {
         let filename = preview_filename(request)?;
         check_cancel(cancel)?;
         if let Some(directory) = self.directory(false)?
-            && let Some(file) =
-                usable(open_verified(&directory, &filename, &request.asset, cancel))?
+            && let Some(file) = usable(open_verified(
+                directory.path(),
+                &filename,
+                &request.asset,
+                cancel,
+            ))?
         {
             return Ok(file);
         }
@@ -229,13 +249,18 @@ impl SoundRepository {
         }
         check_cancel(cancel)?;
         let directory = self.directory(true)?.ok_or(SoundError::Storage)?;
-        let _lock = lock(&directory)?;
-        if let Some(file) = usable(open_verified(&directory, &filename, &request.asset, cancel))? {
+        let _lock = lock(directory.path())?;
+        if let Some(file) = usable(open_verified(
+            directory.path(),
+            &filename,
+            &request.asset,
+            cancel,
+        ))? {
             return Ok(file);
         }
-        check_quota(&directory, &filename, request.asset.size)?;
+        check_quota(directory.path(), &filename, request.asset.size)?;
         let mut temporary =
-            tempfile::NamedTempFile::new_in(&directory).map_err(|_| SoundError::Storage)?;
+            tempfile::NamedTempFile::new_in(directory.path()).map_err(|_| SoundError::Storage)?;
         fetch(&request.asset, temporary.as_file_mut())?;
         temporary
             .as_file_mut()
@@ -249,7 +274,7 @@ impl SoundRepository {
         check_cancel(cancel)?;
         // Временный файл целиком проверен, а не опубликован по частям.
         temporary
-            .persist(directory.join(filename))
+            .persist(directory.path().join(filename))
             .map_err(|_| SoundError::Storage)
     }
 }
@@ -290,7 +315,7 @@ fn lock(directory: &Path) -> Result<File, SoundError> {
 fn open_cache_file(directory: &Path, filename: &str) -> Result<Option<File>, SoundError> {
     match safe_open::open_regular_file(directory, Path::new(filename)) {
         Ok(file) => {
-            verify_private_file(&file)?;
+            verify_private_file(&file).map_err(|_| SoundError::Storage)?;
             Ok(Some(file))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -312,7 +337,7 @@ fn open_verified(
 }
 
 fn verify_open(file: &mut File, asset: &Asset, cancel: &AtomicBool) -> Result<(), SoundError> {
-    verify_private_file(file)?;
+    verify_private_file(file).map_err(|_| SoundError::Storage)?;
     file.rewind().map_err(|_| SoundError::Storage)?;
     verify_asset(&mut *file, asset, MAX_EFFECT_BYTES, cancel)?;
     file.rewind().map_err(|_| SoundError::Storage)?;
@@ -376,61 +401,6 @@ fn check_quota(directory: &Path, replaces: &str, size: u64) -> Result<(), SoundE
     Ok(())
 }
 
-// Проверки каталога и открытого файла опираются на общие системные примитивы.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unix_private(meta: &fs::Metadata) -> Result<(), SoundError> {
-    use std::os::unix::fs::MetadataExt;
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
-        return Err(SoundError::Storage);
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_directory(directory: &Path) -> Result<(), SoundError> {
-    unix_private(&fs::symlink_metadata(directory).map_err(|_| SoundError::Storage)?)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_private_file(file: &File) -> Result<(), SoundError> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata().map_err(|_| SoundError::Storage)?;
-    unix_private(&metadata)?;
-    if metadata.nlink() != 1 {
-        return Err(SoundError::Storage);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn verify_directory(directory: &Path) -> Result<(), SoundError> {
-    let current =
-        safe_open::windows::PinnedDir::open(directory).map_err(|_| SoundError::Storage)?;
-    safe_open::windows_permissions::private_permissions(current.handle())
-        .map_err(|_| SoundError::Storage)
-}
-
-#[cfg(windows)]
-fn verify_private_file(file: &File) -> Result<(), SoundError> {
-    if safe_open::windows::file_identity(file)
-        .map_err(|_| SoundError::Storage)?
-        .links
-        != 1
-    {
-        return Err(SoundError::Storage);
-    }
-    safe_open::windows_permissions::private_permissions(file).map_err(|_| SoundError::Storage)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn verify_directory(_: &Path) -> Result<(), SoundError> {
-    Err(SoundError::Unsupported)
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn verify_private_file(_: &File) -> Result<(), SoundError> {
-    Err(SoundError::Unsupported)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,8 +439,8 @@ mod tests {
         let directory = repository.directory(true).unwrap().unwrap();
         let filename = catalog_filename(VERSION).unwrap();
         let bytes = local_metadata::encode_json(record, CATALOG_LIMIT as usize).unwrap();
-        local_metadata::atomic_write(&directory, &filename, &bytes).unwrap();
-        directory
+        local_metadata::atomic_write(directory.path(), &filename, &bytes).unwrap();
+        directory.path().to_owned()
     }
 
     #[test]
@@ -574,24 +544,24 @@ mod tests {
         let expected = asset(SAMPLE);
         let name = format!("{}.ogg", expected.hash);
         let cancel = AtomicBool::new(false);
-        local_metadata::atomic_write(&directory, &name, b"OggSbad").unwrap();
+        local_metadata::atomic_write(directory.path(), &name, b"OggSbad").unwrap();
         assert_eq!(
-            open_verified(&directory, &name, &expected, &cancel).unwrap_err(),
+            open_verified(directory.path(), &name, &expected, &cancel).unwrap_err(),
             SoundError::Integrity
         );
         let invalid = b"not an OGG";
         let invalid_asset = asset(invalid);
-        local_metadata::atomic_write(&directory, &name, invalid).unwrap();
+        local_metadata::atomic_write(directory.path(), &name, invalid).unwrap();
         assert_eq!(
-            open_verified(&directory, &name, &invalid_asset, &cancel).unwrap_err(),
+            open_verified(directory.path(), &name, &invalid_asset, &cancel).unwrap_err(),
             SoundError::Format
         );
         // Ограничение учитывает все существующие записи, не удаляя их.
         assert_eq!(
-            check_quota(&directory, "new", CACHE_LIMIT),
+            check_quota(directory.path(), "new", CACHE_LIMIT),
             Err(SoundError::Limit)
         );
-        assert_eq!(fs::read(directory.join(name)).unwrap(), invalid);
+        assert_eq!(fs::read(directory.path().join(name)).unwrap(), invalid);
     }
 
     #[test]
@@ -667,6 +637,41 @@ mod tests {
         assert_eq!(bytes, SAMPLE);
     }
 
+    #[test]
+    fn explicit_fixture_never_creates_unverified_ancestor_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("absent");
+        let repository = SoundRepository::new(parent.join("sounds"));
+        assert!(repository.directory(false).unwrap().is_none());
+        assert!(matches!(
+            repository.directory(true),
+            Err(SoundError::Storage)
+        ));
+        assert!(!parent.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_owned_intermediate_symlink_never_redirects_cache_creation_or_read() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, base.join("msstudio")).unwrap();
+        let repository = SoundRepository::at_data_base(base);
+        assert!(matches!(
+            repository.directory(false),
+            Err(SoundError::Storage)
+        ));
+        assert!(matches!(
+            repository.directory(true),
+            Err(SoundError::Storage)
+        ));
+        assert!(!outside.join("minecraft-sounds").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_and_hardlinked_cache_files_and_foreign_writable_directory() {
@@ -682,7 +687,7 @@ mod tests {
             local_metadata::encode_json(&cache, CATALOG_LIMIT as usize).unwrap(),
         )
         .unwrap();
-        let target = directory.join(filename);
+        let target = directory.path().join(filename);
         symlink(&outside, &target).unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(
@@ -696,11 +701,11 @@ mod tests {
             SoundError::Storage
         );
         fs::remove_file(&target).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(
             repo.load(VERSION, &cancel).unwrap_err(),
             SoundError::Storage
         );
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

@@ -9,6 +9,8 @@ use serde::Serialize;
 
 use crate::project_files::safe_open;
 
+pub(crate) mod private_cache;
+
 fn private_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
