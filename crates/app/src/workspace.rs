@@ -1026,6 +1026,13 @@ impl Workspace {
         original_len != self.open_files.len()
     }
 
+    pub(crate) fn navigation_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.open_files
+            .iter()
+            .copied()
+            .filter(|id| !self.background_files.contains(id))
+    }
+
     pub(crate) fn adjacent_file(&mut self, forward: bool) -> bool {
         let Some(index) = self
             .open_files

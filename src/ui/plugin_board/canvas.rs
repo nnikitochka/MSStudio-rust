@@ -45,6 +45,7 @@ pub(super) struct Camera {
     center: Pos2,
     pub zoom: f32,
     fit: bool,
+    initial: bool,
 }
 
 impl Default for Camera {
@@ -53,6 +54,7 @@ impl Default for Camera {
             center: Pos2::ZERO,
             zoom: 1.,
             fit: true,
+            initial: true,
         }
     }
 }
@@ -60,6 +62,7 @@ impl Default for Camera {
 impl Camera {
     pub fn fit(&mut self) {
         self.fit = true;
+        self.initial = false;
     }
 
     pub fn prepare(&mut self, view: Rect, bounds: WorldRect) {
@@ -73,6 +76,18 @@ impl Camera {
             self.zoom = (available.x / (bounds.width.max(1) as f32))
                 .min(available.y / (bounds.height.max(1) as f32))
                 .clamp(MIN_ZOOM, 1.);
+        }
+    }
+
+    pub fn prepare_scene(&mut self, view: Rect, layout: &BoardLayout) {
+        self.prepare(view, layout.bounds);
+        if std::mem::take(&mut self.initial)
+            && self.zoom < 0.70
+            && let Some(card) = layout.cards.iter().min_by_key(|card| (card.x, card.y))
+        {
+            // В большой карте начинаем с читаемой карточки. Обзор всего
+            // графа остаётся явным действием «Вписать».
+            self.center_card(*card);
         }
     }
 
@@ -127,6 +142,12 @@ impl Camera {
 enum Hover {
     Node(usize),
     Edge(usize),
+}
+
+pub(super) enum Pick {
+    Node(usize),
+    Edge(usize),
+    Empty,
 }
 
 fn clip_line(a: Pos2, b: Pos2, view: Rect) -> Option<(Pos2, Pos2)> {
@@ -299,20 +320,30 @@ fn edge_ink(
     index: usize,
     relation: &GraphRelation,
     selected: Option<usize>,
+    selected_edge: Option<usize>,
     hovered: bool,
 ) -> Color32 {
-    if marks.red(index) {
+    if selected_edge == Some(index) {
+        color(palette.success)
+    } else if hovered {
+        color(palette.accent)
+    } else if marks.red(index) {
         color(palette.danger)
     } else if marks.problem(index).is_some() {
         color(palette.warning)
-    } else if hovered || selected.is_some_and(|id| id == relation.source || id == relation.target) {
+    } else if selected.is_some_and(|id| id == relation.source || id == relation.target) {
         color(palette.accent)
     } else {
-        color(if relation.strength == Strength::Soft {
+        let normal = color(if relation.strength == Strength::Soft {
             palette.secondary
         } else {
             palette.muted
-        })
+        });
+        if selected_edge.is_some() {
+            normal.gamma_multiply(0.62)
+        } else {
+            normal
+        }
     }
 }
 
@@ -323,6 +354,7 @@ fn draw_routes(
     view: Rect,
     palette: &Palette,
     selected: Option<usize>,
+    selected_edge: Option<usize>,
     hover: Option<Hover>,
     marks: &details::Marks,
 ) {
@@ -348,8 +380,20 @@ fn draw_routes(
             let (index, relation) = scene.relation(route.edge);
             let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
             let stroke = Stroke::new(
-                STROKE * camera.zoom,
-                edge_ink(palette, marks, index, relation, selected, hovered),
+                (if selected_edge == Some(index) {
+                    2.2
+                } else {
+                    STROKE
+                }) * camera.zoom,
+                edge_ink(
+                    palette,
+                    marks,
+                    index,
+                    relation,
+                    selected,
+                    selected_edge,
+                    hovered,
+                ),
             );
             for pair in route.points.windows(2) {
                 if (pair[0].y == pair[1].y) != horizontal {
@@ -370,7 +414,15 @@ fn draw_routes(
     for route in &scene.layout.routes {
         let (index, relation) = scene.relation(route.edge);
         let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
-        let ink = edge_ink(palette, marks, index, relation, selected, hovered);
+        let ink = edge_ink(
+            palette,
+            marks,
+            index,
+            relation,
+            selected,
+            selected_edge,
+            hovered,
+        );
         if let [.., previous, tip] = route.points.as_slice() {
             arrow(
                 painter,
@@ -412,6 +464,7 @@ fn draw_cards(
     view: Rect,
     palette: &Palette,
     selected: Option<usize>,
+    selected_edge: Option<usize>,
     hover: Option<Hover>,
     required_targets: &[bool],
     t: Localization,
@@ -423,15 +476,21 @@ fn draw_cards(
         }
         let index = scene.node(local);
         let node = &scene.graph.nodes[index];
-        let highlighted =
-            selected == Some(index) || matches!(hover,Some(Hover::Node(id)) if id == index);
+        let endpoint = selected_edge
+            .and_then(|edge| scene.graph.relations.get(edge))
+            .is_some_and(|relation| relation.source == index || relation.target == index);
+        let highlighted = endpoint
+            || selected == Some(index)
+            || matches!(hover,Some(Hover::Node(id)) if id == index);
         let status_ink = details::node_color(
             scene.graph,
             index,
             required_targets.get(index).copied().unwrap_or(false),
             palette,
         );
-        let outline = if highlighted {
+        let outline = if endpoint {
+            color(palette.success)
+        } else if highlighted {
             color(palette.accent)
         } else if node.status != NodeStatus::Present {
             status_ink
@@ -450,7 +509,7 @@ fn draw_cards(
         painter.rect_stroke(
             rect,
             6. * camera.zoom,
-            Stroke::new(1.3 * camera.zoom, outline),
+            Stroke::new((if endpoint { 2. } else { 1.3 }) * camera.zoom, outline),
             StrokeKind::Inside,
         );
         if camera.zoom < 0.42 {
@@ -494,13 +553,14 @@ pub(super) fn show(
     palette: &Palette,
     t: Localization,
     selected: Option<usize>,
+    selected_edge: Option<usize>,
     marks: &details::Marks,
     interactive: bool,
-) -> Option<Option<usize>> {
+) -> Option<Pick> {
     if !view.is_positive() {
         return None;
     }
-    camera.prepare(view, scene.layout.bounds);
+    camera.prepare_scene(view, scene.layout);
     let response: Response = ui.interact(
         view,
         ui.make_persistent_id("dependency-board-canvas"),
@@ -508,11 +568,11 @@ pub(super) fn show(
     );
     let painter = ui.painter().with_clip_rect(view.intersect(ui.clip_rect()));
     painter.rect_filled(view, 4., color(palette.island));
-    if response.dragged() {
+    if ui.is_enabled() && response.dragged() {
         camera.pan(response.drag_delta());
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
-    if response.hovered() {
+    if ui.is_enabled() && response.hovered() {
         // То же преобразование единиц нативного колеса, что у просмотра
         // изображений: шаги не зависят от Wayland/X11 и единиц тачпада.
         let steps = ui.input_mut(|input| {
@@ -546,7 +606,7 @@ pub(super) fn show(
             camera.zoom_at(view, pointer, (steps * 0.2).exp());
         }
     }
-    let hover = if response.dragged() {
+    let hover = if !ui.is_enabled() || response.dragged() {
         None
     } else {
         response
@@ -562,7 +622,15 @@ pub(super) fn show(
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     draw_routes(
-        &painter, scene, camera, view, palette, selected, hover, marks,
+        &painter,
+        scene,
+        camera,
+        view,
+        palette,
+        selected,
+        selected_edge,
+        hover,
+        marks,
     );
     draw_cards(
         &painter,
@@ -571,6 +639,7 @@ pub(super) fn show(
         view,
         palette,
         selected,
+        selected_edge,
         hover,
         &marks.required_targets,
         t,
@@ -583,10 +652,11 @@ pub(super) fn show(
     );
     #[cfg(test)]
     crate::ui::test_support::ui_lab::observe::region(ui, "plugin-board.canvas", view);
-    let picked = if interactive && response.clicked() {
+    let picked = if ui.is_enabled() && interactive && response.clicked() {
         Some(match hover {
-            Some(Hover::Node(node)) => Some(node),
-            _ => None,
+            Some(Hover::Node(node)) => Pick::Node(node),
+            Some(Hover::Edge(edge)) => Pick::Edge(edge),
+            None => Pick::Empty,
         })
     } else {
         None
@@ -603,6 +673,35 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_board_opens_readably_but_explicit_fit_still_shows_extent() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));
+        let layout = BoardLayout {
+            cards: vec![WorldRect {
+                x: 32,
+                y: 32,
+                width: 208,
+                height: 60,
+            }],
+            routes: vec![],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 5000,
+                height: 2000,
+            },
+        };
+        let mut camera = Camera::default();
+        camera.prepare_scene(view, &layout);
+        assert!(camera.zoom >= 0.85);
+        assert!(view.contains(camera.rect(view, layout.cards[0]).center()));
+        camera.fit();
+        camera.prepare_scene(view, &layout);
+        assert!(camera.zoom < 0.2);
+        camera.prepare_scene(view, &layout);
+        assert!(camera.zoom < 0.2);
+    }
+
     #[test]
     fn bridge_hover_uses_visible_route_at_and_near_crossing() {
         use msstudio_projects::plugin_graph::layout::Route;

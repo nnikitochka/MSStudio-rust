@@ -2,12 +2,14 @@
 
 mod layers;
 mod router;
+mod shortest;
 mod validation;
 
 use serde::{Deserialize, Serialize};
 
 const MAX_NODES: usize = 768;
 const MAX_EDGES: usize = 4_096;
+const MAX_ROUTE_POINTS: usize = 64;
 const MAX_COORDINATE: i32 = 1_000_000;
 const COMPONENT_GAP: i32 = 24;
 const SHELF_PADDING: i32 = 16;
@@ -95,6 +97,22 @@ pub fn layout<F: Fn() -> bool>(
         return Err(LayoutError::Cancelled);
     }
     let topology = layers::Topology::new(node_count, edges);
+    let result = build_layout(&topology, node_count, edges, &cancelled, true)?;
+    if result.validate(node_count, edges) {
+        return Ok(result);
+    }
+    // Любое недопустимое сокращение отвергается целиком; исходная
+    // безопасная геометрия гарантированно сохраняет все связи.
+    build_layout(&topology, node_count, edges, &cancelled, false)
+}
+
+fn build_layout(
+    topology: &layers::Topology,
+    node_count: usize,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+    shorten: bool,
+) -> Result<BoardLayout, LayoutError> {
     let mut result = BoardLayout {
         cards: vec![WorldRect::default(); node_count],
         routes: (0..edges.len())
@@ -106,11 +124,17 @@ pub fn layout<F: Fn() -> bool>(
         bounds: WorldRect::default(),
     };
     let mut component_sizes = Vec::with_capacity(topology.components.len());
+    let mut budget = shortest::Budget::default();
     for component in &topology.components {
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
-        component_sizes.push(router::place(component, &topology, edges, &mut result));
+        let size = router::place(component, topology, edges, &mut result);
+        component_sizes.push(if shorten {
+            shortest::improve(component, &mut result, size, &mut budget, cancelled)?
+        } else {
+            size
+        });
     }
     pack(&topology.components, &component_sizes, &mut result);
     if cancelled() {

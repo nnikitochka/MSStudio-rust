@@ -474,6 +474,15 @@ pub struct EditorTab {
     pub maximize_action: Action,
 }
 
+/// Обычная виртуальная вкладка. Не имеет FileId и не участвует в сохранении файлов.
+pub struct EditorPluginBoardTab {
+    pub root: ServerRootId,
+    pub name: Arc<str>,
+    pub selected: bool,
+    pub context: [ContextCommand; 5],
+    pub model: Option<super::PluginBoardModel>,
+}
+
 pub struct EditorDocument {
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
@@ -529,6 +538,7 @@ pub struct EditorLargeText {
 }
 
 pub struct EditorModel {
+    pub plugin_board: Option<EditorPluginBoardTab>,
     pub log: Option<super::LogViewerModel>,
     pub epoch: u64,
     pub tabs: Vec<EditorTab>,
@@ -688,7 +698,8 @@ pub struct WorkbenchModel {
 impl WorkbenchModel {
     pub(super) fn from_state(state: &Presentation) -> Self {
         let logs_active = state.logs.active();
-        let current_file = if logs_active {
+        let board_active = state.plugin_board_active();
+        let current_file = if logs_active || board_active {
             None
         } else {
             state.workspace.active_file()
@@ -952,6 +963,30 @@ impl WorkbenchModel {
                 }
             }),
             editor: EditorModel {
+                plugin_board: state.plugin_board_root().map(|root| {
+                    use super::PluginBoardAction as Board;
+                    let name: Arc<str> = state.localization.text(Key::PluginBoardTitle).into();
+                    let group = |group| Action::PluginBoard(root, Board::CloseGroup(group));
+                    EditorPluginBoardTab {
+                        root,
+                        name,
+                        selected: board_active,
+                        context: [
+                            ContextCommand::new(
+                                Key::TabMenuClose,
+                                Action::PluginBoard(root, Board::Close),
+                            ),
+                            ContextCommand::new(Key::TabMenuCloseOthers, group(TabGroup::Others))
+                                .enabled(!open_files.is_empty() || log.is_some()),
+                            ContextCommand::new(Key::TabMenuCloseLeft, group(TabGroup::Left))
+                                .enabled(!open_files.is_empty() || log.is_some()),
+                            ContextCommand::new(Key::TabMenuCloseRight, group(TabGroup::Right))
+                                .enabled(false),
+                            ContextCommand::new(Key::TabMenuCloseAll, group(TabGroup::All)),
+                        ],
+                        model: state.plugin_board_model(),
+                    }
+                }),
                 log: log.clone(),
                 epoch: state.workspace.epoch(),
                 tabs: open_files
@@ -975,7 +1010,7 @@ impl WorkbenchModel {
                                     Key::TabMenuCloseOthers,
                                     Action::CloseFileGroup(id, TabGroup::Others),
                                 )
-                                .enabled(open_files.len() > 1),
+                                .enabled(open_files.len() > 1 || state.plugin_board_open()),
                                 ContextCommand::new(
                                     Key::TabMenuCloseLeft,
                                     Action::CloseFileGroup(id, TabGroup::Left),
@@ -985,7 +1020,7 @@ impl WorkbenchModel {
                                     Key::TabMenuCloseRight,
                                     Action::CloseFileGroup(id, TabGroup::Right),
                                 )
-                                .enabled(index + 1 < open_files.len()),
+                                .enabled(index + 1 < open_files.len() || state.plugin_board_open()),
                                 ContextCommand::new(
                                     Key::TabMenuCloseAll,
                                     Action::CloseFileGroup(id, TabGroup::All),
@@ -1079,6 +1114,8 @@ impl WorkbenchModel {
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
                 file_name: if logs_active {
                     log.as_ref().map(|viewer| viewer.name.clone())
+                } else if board_active {
+                    Some(state.localization.text(Key::PluginBoardTitle).into())
                 } else {
                     active.map(|doc| doc.name.clone())
                 },
@@ -1098,6 +1135,8 @@ impl WorkbenchModel {
                 },
                 notice: if logs_active {
                     Key::LogsReadOnly
+                } else if board_active {
+                    Key::PluginBoardTitle
                 } else {
                     current_file.map_or(Key::StatusPreview, |id| {
                         if let Some(edit) = state.workspace.nbt_edit(id) {

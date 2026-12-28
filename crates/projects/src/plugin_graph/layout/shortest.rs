@@ -1,0 +1,463 @@
+//! Ограниченная маршрутизация по свободным ортогональным каналам.
+//! Исходные безопасные маршруты остаются зарезервированными: перед поиском
+//! снимаем только собственную линию, при исчерпании бюджета возвращаем её.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use super::layers::Component;
+use super::{BoardLayout, LayoutError, MAX_ROUTE_POINTS, WorldPoint};
+
+// Рабочая память и число извлечений из очереди ограничены на всю доску.
+const MAX_CELLS: usize = 65_536;
+const MAX_STEPS: usize = 1_500_000;
+const MAX_QUEUE: usize = MAX_CELLS * 4;
+const CROSSING_COST: u32 = 24;
+const BEND_COST: u32 = 12;
+const H: usize = 0;
+const V: usize = 1;
+
+pub(super) struct Budget {
+    left: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self { left: MAX_STEPS }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    open_h: bool,
+    open_v: bool,
+    block_h: u16,
+    block_v: u16,
+    line_h: u16,
+    line_v: u16,
+    end: u16,
+}
+
+struct Grid {
+    xs: Vec<i32>,
+    ys: Vec<i32>,
+    cells: Vec<Cell>,
+}
+
+impl Grid {
+    fn new(component: &Component, board: &BoardLayout, height: i32) -> Option<Self> {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for &id in &component.nodes {
+            let card = board.cards[id];
+            xs.extend([card.x, card.right()]);
+            ys.extend(
+                [
+                    card.y - 6,
+                    card.y - 12,
+                    card.y - 18,
+                    card.bottom() + 6,
+                    card.bottom() + 12,
+                    card.bottom() + 18,
+                ]
+                .into_iter()
+                .filter(|&y| y >= 0 && y <= height + 12),
+            );
+        }
+        for &id in &component.edges {
+            for p in &board.routes[id].points {
+                xs.push(p.x);
+                ys.push(p.y);
+            }
+        }
+        xs.sort_unstable();
+        xs.dedup();
+        ys.sort_unstable();
+        ys.dedup();
+        let size = xs.len().checked_mul(ys.len())?;
+        if size > MAX_CELLS || size == 0 {
+            return None;
+        }
+        // Все оси исходных дорожек разделены не менее чем на шесть единиц:
+        // любой мост имеет запас до соседнего поворота/порта.
+        if xs.windows(2).any(|p| p[1] - p[0] <= 6) || ys.windows(2).any(|p| p[1] - p[0] < 6) {
+            return None;
+        }
+        let mut grid = Self {
+            xs,
+            ys,
+            cells: vec![Cell::default(); size],
+        };
+        let w = grid.xs.len();
+        let h = grid.ys.len();
+        for row in 0..h {
+            for col in 0..w {
+                let cell = &mut grid.cells[row * w + col];
+                cell.open_h = col + 1 < w;
+                cell.open_v = row + 1 < h;
+            }
+        }
+        // Заблокировать только ячейки, пересекающие расширенную карточку.
+        // В отличие от проверки всех карточек на каждом шаге, это один
+        // короткий проход по затронутым прямоугольникам.
+        for &id in &component.nodes {
+            let card = board.cards[id];
+            let xmin = card.x - 3;
+            let xmax = card.right() + 3;
+            let ymin = card.y - 3;
+            let ymax = card.bottom() + 3;
+            let x0 = grid.xs.partition_point(|&x| x <= xmin);
+            let x1 = grid.xs.partition_point(|&x| x < xmax);
+            let y0 = grid.ys.partition_point(|&y| y <= ymin);
+            let y1 = grid.ys.partition_point(|&y| y < ymax);
+            for row in y0..y1 {
+                for col in x0.saturating_sub(1)..x1.min(w - 1) {
+                    grid.cells[row * w + col].open_h = false;
+                }
+            }
+            for row in y0.saturating_sub(1)..y1.min(h - 1) {
+                for col in x0..x1 {
+                    grid.cells[row * w + col].open_v = false;
+                }
+            }
+        }
+        for &id in &component.edges {
+            grid.reserve(&board.routes[id].points, true);
+        }
+        Some(grid)
+    }
+
+    fn index(&self, point: WorldPoint) -> usize {
+        self.ys.binary_search(&point.y).expect("известная ось Y") * self.xs.len()
+            + self.xs.binary_search(&point.x).expect("известная ось X")
+    }
+
+    fn point(&self, index: usize) -> WorldPoint {
+        WorldPoint::new(
+            self.xs[index % self.xs.len()],
+            self.ys[index / self.xs.len()],
+        )
+    }
+
+    fn reserve(&mut self, points: &[WorldPoint], add: bool) {
+        fn count(value: &mut u16, add: bool) {
+            if add {
+                *value += 1;
+            } else {
+                *value -= 1;
+            }
+        }
+        let w = self.xs.len();
+        for &p in points {
+            let i = self.index(p);
+            count(&mut self.cells[i].end, add);
+        }
+        for pair in points.windows(2) {
+            let a = self.index(pair[0]);
+            let b = self.index(pair[1]);
+            let (low, high) = (a.min(b), a.max(b));
+            if pair[0].y == pair[1].y {
+                for i in low..=high {
+                    count(&mut self.cells[i].line_h, add);
+                }
+                // Общая точка на одной оси тоже склеила бы линии.
+                let start = if low % w == 0 { low } else { low - 1 };
+                let end = if high % w == w - 1 { high - 1 } else { high };
+                for i in start..=end {
+                    count(&mut self.cells[i].block_h, add);
+                }
+            } else {
+                for i in (low..=high).step_by(w) {
+                    count(&mut self.cells[i].line_v, add);
+                }
+                let start = low.checked_sub(w).unwrap_or(low);
+                let end = if high + w < self.cells.len() {
+                    high
+                } else {
+                    high - w
+                };
+                for i in (start..=end).step_by(w) {
+                    count(&mut self.cells[i].block_v, add);
+                }
+            }
+        }
+    }
+
+    fn score(&self, points: &[WorldPoint]) -> u32 {
+        let w = self.xs.len();
+        let mut score = (points.len().saturating_sub(2) as u32) * BEND_COST;
+        for pair in points.windows(2) {
+            score += distance(pair[0], pair[1]);
+            let a = self.index(pair[0]);
+            let b = self.index(pair[1]);
+            let (low, high) = (a.min(b), a.max(b));
+            if pair[0].y == pair[1].y {
+                score += ((low + 1..high)
+                    .map(|i| u32::from(self.cells[i].line_v))
+                    .sum::<u32>())
+                    * CROSSING_COST;
+            } else {
+                score += ((low + w..high)
+                    .step_by(w)
+                    .map(|i| u32::from(self.cells[i].line_h))
+                    .sum::<u32>())
+                    * CROSSING_COST;
+            }
+        }
+        score
+    }
+
+    fn find(
+        &self,
+        start: WorldPoint,
+        goal: WorldPoint,
+        upper: u32,
+        budget: &mut Budget,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<Vec<WorldPoint>>, LayoutError> {
+        let start = self.index(start);
+        let goal_i = self.index(goal);
+        let w = self.xs.len();
+        let n = self.cells.len();
+        let start_state = start * 2 + H;
+        let goal_state = goal_i * 2 + H;
+        let mut dist = vec![u32::MAX; n * 2];
+        let mut parent = vec![usize::MAX; n * 2];
+        let mut queue = BinaryHeap::new();
+        dist[start_state] = 0;
+        queue.push(Reverse((
+            distance(self.point(start), goal),
+            0_u32,
+            start_state,
+        )));
+        while let Some(Reverse((estimate, cost, state))) = queue.pop() {
+            if estimate >= upper || budget.left == 0 || queue.len() >= MAX_QUEUE {
+                break;
+            }
+            budget.left -= 1;
+            if budget.left % 512 == 0 && cancelled() {
+                return Err(LayoutError::Cancelled);
+            }
+            if cost != dist[state] {
+                continue;
+            }
+            if state == goal_state {
+                let mut path = Vec::new();
+                let mut at = state;
+                loop {
+                    let p = self.point(at / 2);
+                    // Объединяем только последовательные коллинеарные части.
+                    if path.len() >= 2 {
+                        let last: WorldPoint = path[path.len() - 1];
+                        let before: WorldPoint = path[path.len() - 2];
+                        if (before.x == last.x && last.x == p.x)
+                            || (before.y == last.y && last.y == p.y)
+                        {
+                            path.pop();
+                        }
+                    }
+                    path.push(p);
+                    if at == start_state {
+                        break;
+                    }
+                    at = parent[at];
+                }
+                path.reverse();
+                return Ok((path.len() <= MAX_ROUTE_POINTS).then_some(path));
+            }
+            let at = state / 2;
+            let axis = state % 2;
+            let cell = self.cells[at];
+            let col = at % w;
+            let neighbors = [
+                (if col + 1 < w { Some(at + 1) } else { None }, H, true),
+                (if col > 0 { Some(at - 1) } else { None }, H, false),
+                (if at + w < n { Some(at + w) } else { None }, V, true),
+                (at.checked_sub(w), V, false),
+            ];
+            for (next, movement, positive) in neighbors {
+                let Some(next) = next else { continue };
+                if next == start
+                    || (at == start && (movement != H || !positive))
+                    || (next == goal_i && (movement != H || !positive))
+                {
+                    continue;
+                }
+                let turn = axis != movement;
+                if turn && (cell.line_h != 0 || cell.line_v != 0) {
+                    continue;
+                }
+                if self.cells[next].end != 0 {
+                    continue;
+                }
+                let edge = self.cells[at.min(next)];
+                let (open, blocked, crossings) = if movement == H {
+                    (edge.open_h, edge.block_h, self.cells[next].line_v)
+                } else {
+                    (edge.open_v, edge.block_v, self.cells[next].line_h)
+                };
+                // Только внешняя горизонтальная ножка своего порта может
+                // касаться границы карточки. Направление обеих ножек проверено выше.
+                let port = at == start || next == goal_i;
+                if (!open && !port) || blocked != 0 {
+                    continue;
+                }
+                let p = self.point(next);
+                let candidate = cost
+                    + distance(self.point(at), p)
+                    + u32::from(crossings) * CROSSING_COST
+                    + if turn { BEND_COST } else { 0 };
+                let estimate = candidate + distance(p, goal);
+                let next_state = next * 2 + movement;
+                if estimate < upper && candidate < dist[next_state] {
+                    dist[next_state] = candidate;
+                    parent[next_state] = state;
+                    queue.push(Reverse((estimate, candidate, next_state)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn distance(a: WorldPoint, b: WorldPoint) -> u32 {
+    a.x.abs_diff(b.x) + a.y.abs_diff(b.y)
+}
+
+fn length(points: &[WorldPoint]) -> u32 {
+    points.windows(2).map(|p| distance(p[0], p[1])).sum()
+}
+
+pub(super) fn improve(
+    component: &Component,
+    board: &mut BoardLayout,
+    size: (i32, i32),
+    budget: &mut Budget,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(i32, i32), LayoutError> {
+    if component.edges.is_empty() || budget.left == 0 {
+        return Ok(size);
+    }
+    // Не тратим поиск на уже кратчайшие простые веера и цепочки.
+    let has_detour = component.edges.iter().any(|&id| {
+        let p = &board.routes[id].points;
+        length(p) > distance(p[0], p[p.len() - 1])
+    });
+    if !has_detour {
+        return Ok(size);
+    }
+    let Some(mut grid) = Grid::new(component, board, size.1) else {
+        return Ok(size);
+    };
+    let mut order = component.edges.clone();
+    for _ in 0..2 {
+        order.sort_unstable_by_key(|&id| {
+            let p = &board.routes[id].points;
+            (Reverse(length(p) - distance(p[0], p[p.len() - 1])), id)
+        });
+        let mut changed = false;
+        for &id in &order {
+            if budget.left == 0 {
+                break;
+            }
+            if cancelled() {
+                return Err(LayoutError::Cancelled);
+            }
+            let old = &board.routes[id].points;
+            let start = old[0];
+            let end = old[old.len() - 1];
+            grid.reserve(old, false);
+            let score = grid.score(old);
+            // Учитываем геометрический минимум и два необходимых поворота.
+            if score > distance(start, end) + BEND_COST * 2 {
+                if let Some(new) = grid.find(start, end, score, budget, cancelled)? {
+                    if new.len() >= 4 && length(&new) <= length(old) && grid.score(&new) < score {
+                        board.routes[id].points = new;
+                        changed = true;
+                    }
+                }
+            }
+            grid.reserve(&board.routes[id].points, true);
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Удаляем глобально пустые полосы после сокращения путей. Интервалы
+    // внутри любой карточки не изменяются; небольшие зазоры не сжимаем.
+    Ok(compact(component, board))
+}
+
+fn compact(component: &Component, board: &mut BoardLayout) -> (i32, i32) {
+    for axis in [H, V] {
+        let mut coordinates = vec![0];
+        let mut spans = Vec::new();
+        for &id in &component.nodes {
+            let card = board.cards[id];
+            let span = if axis == H {
+                (card.x, card.right())
+            } else {
+                (card.y, card.bottom())
+            };
+            coordinates.extend([span.0, span.1]);
+            spans.push(span);
+        }
+        for &id in &component.edges {
+            for point in &board.routes[id].points {
+                coordinates.push(if axis == H { point.x } else { point.y });
+            }
+        }
+        coordinates.sort_unstable();
+        coordinates.dedup();
+        let mut compacted = Vec::with_capacity(coordinates.len());
+        compacted.push(0);
+        for pair in coordinates.windows(2) {
+            let gap = pair[1] - pair[0];
+            let inside_card = spans
+                .iter()
+                .any(|&(low, high)| low < pair[1] && high > pair[0]);
+            let keep = if inside_card {
+                gap
+            } else {
+                gap.min(if axis == H { 16 } else { 24 })
+            };
+            compacted.push(compacted.last().copied().unwrap_or(0) + keep);
+        }
+        let convert = |value| {
+            compacted[coordinates
+                .binary_search(&value)
+                .expect("известная координата")]
+        };
+        for &id in &component.nodes {
+            let card = &mut board.cards[id];
+            if axis == H {
+                card.x = convert(card.x);
+            } else {
+                card.y = convert(card.y);
+            }
+        }
+        for &id in &component.edges {
+            for point in &mut board.routes[id].points {
+                if axis == H {
+                    point.x = convert(point.x);
+                } else {
+                    point.y = convert(point.y);
+                }
+            }
+        }
+    }
+    let mut width = 0;
+    let mut height = 0;
+    for &id in &component.nodes {
+        let card = board.cards[id];
+        width = width.max(card.right());
+        height = height.max(card.bottom());
+    }
+    for &id in &component.edges {
+        for p in &board.routes[id].points {
+            width = width.max(p.x);
+            height = height.max(p.y);
+        }
+    }
+    (width, height)
+}

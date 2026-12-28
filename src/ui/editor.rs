@@ -10,7 +10,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    presentation::{Action, EditorBatch, EditorDocument, EditorModel, EditorTab},
+    presentation::{
+        Action, ContextCommand, EditorBatch, EditorDocument, EditorModel, EditorPluginBoardTab,
+        EditorTab, FileKind, PluginBoardAction,
+    },
     theme::{EditorPalette, metrics},
     workspace::PreviewText,
 };
@@ -62,6 +65,42 @@ pub(super) fn clear_font_layout(context: &eframe::egui::Context) {
 }
 
 pub(super) type DocumentUpdate = Result<EditorBatch, crate::localization::Key>;
+
+#[derive(Clone, Copy)]
+enum TabKey {
+    File(crate::workspace::FileId),
+    Dependencies(msstudio::projects::ServerRootId),
+}
+
+impl TabKey {
+    fn persistent_id(self, ui: &Ui, prefix: &'static str) -> Id {
+        match self {
+            // Идентификаторы существующих файловых вкладок не меняются.
+            Self::File(file) => ui.make_persistent_id((prefix, file)),
+            Self::Dependencies(root) => ui.make_persistent_id((prefix, "dependencies", root)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TabPicture {
+    File(FileKind),
+    Tool(Icon),
+}
+
+/// Одна геометрия, цвета, состояния и действия для файловой и инструментальной вкладки.
+struct TabWidget<'a> {
+    id: TabKey,
+    name: &'a str,
+    picture: TabPicture,
+    selected: bool,
+    dirty: bool,
+    select_action: Action,
+    close_action: Action,
+    close_label: crate::localization::Key,
+    context: &'a [ContextCommand],
+    maximize_action: Action,
+}
 
 impl Studio {
     pub(super) fn editor(
@@ -164,6 +203,16 @@ impl Studio {
                     );
                 }
             }
+            if let Some(tab) = &model.plugin_board {
+                let rect = self.plugin_board_tab(ui, tab, tab_limit, model.active, actions);
+                if reveal_tab && tab.selected {
+                    ui.scroll_to_rect_animation(
+                        rect,
+                        None,
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
         });
 
         let mode_changed = controls.show(self, ui, actions);
@@ -175,6 +224,13 @@ impl Studio {
         let body_response = ui.interact(body, ui.make_persistent_id("editor-body"), Sense::click());
         if body_response.clicked() {
             actions.push(model.focus_action);
+        }
+        if let Some(tab) = &model.plugin_board
+            && let Some(board) = &tab.model
+        {
+            header_divider(ui, header, self.palette);
+            self.plugin_board_editor(ui, body, tab.root, board, actions);
+            return None;
         }
         if let Some(log) = &model.log
             && log.active
@@ -261,9 +317,65 @@ impl Studio {
         editor_active: bool,
         actions: &mut Vec<Action>,
     ) -> Rect {
+        self.tab_widget(
+            ui,
+            TabWidget {
+                id: TabKey::File(tab.id),
+                name: &tab.name,
+                picture: TabPicture::File(tab.kind),
+                selected: tab.selected,
+                dirty: tab.dirty,
+                select_action: tab.select_action,
+                close_action: tab.close_action,
+                close_label: tab.close_label,
+                context: &tab.context,
+                maximize_action: tab.maximize_action,
+            },
+            width_limit,
+            editor_active,
+            actions,
+        )
+    }
+
+    fn plugin_board_tab(
+        &self,
+        ui: &mut Ui,
+        tab: &EditorPluginBoardTab,
+        width_limit: f32,
+        editor_active: bool,
+        actions: &mut Vec<Action>,
+    ) -> Rect {
+        self.tab_widget(
+            ui,
+            TabWidget {
+                id: TabKey::Dependencies(tab.root),
+                name: &tab.name,
+                picture: TabPicture::Tool(Icon::DependencyGraph),
+                selected: tab.selected,
+                dirty: false,
+                select_action: Action::PluginBoard(tab.root, PluginBoardAction::Activate),
+                close_action: Action::PluginBoard(tab.root, PluginBoardAction::Close),
+                close_label: crate::localization::Key::CloseEditorTab,
+                context: &tab.context,
+                maximize_action: Action::ToggleAllPanels,
+            },
+            width_limit,
+            editor_active,
+            actions,
+        )
+    }
+
+    fn tab_widget(
+        &self,
+        ui: &mut Ui,
+        tab: TabWidget<'_>,
+        width_limit: f32,
+        editor_active: bool,
+        actions: &mut Vec<Action>,
+    ) -> Rect {
         let palette = self.palette;
         let id = tab.id;
-        let natural = tabs::natural_name(ui.painter(), &tab.name);
+        let natural = tabs::natural_name(ui.painter(), tab.name);
         let width = tabs::width(&natural, width_limit);
         let (rect, _) =
             ui.allocate_exact_size(vec2(width, metrics::TAB_LABEL_HEIGHT), Sense::hover());
@@ -281,19 +393,19 @@ impl Studio {
         let close_label = self
             .localization
             .text(tab.close_label)
-            .replace("{file}", &tab.name);
+            .replace("{file}", tab.name);
 
         // У кнопки закрытия приоритет в её зоне. Остальная строка включает
         // и поля TabLabel снизу и сбоку, но не верхний трек.
         let hit = rect.with_min_y(card.top());
-        let container = ui.interact(hit, ui.make_persistent_id(("tab-menu", id)), Sense::hover());
-        let select = ui.interact(hit, ui.make_persistent_id(("tab", id)), Sense::click());
+        let container = ui.interact(hit, id.persistent_id(ui, "tab-menu"), Sense::hover());
+        let select = ui.interact(hit, id.persistent_id(ui, "tab"), Sense::click());
         select.widget_info(|| {
-            WidgetInfo::selected(Role::Tab, ui.is_enabled(), tab.selected, &*tab.name)
+            WidgetInfo::selected(Role::Tab, ui.is_enabled(), tab.selected, tab.name)
         });
         let close = ui.interact(
             close.with_min_y(hit.top()).with_max_y(hit.bottom()),
-            ui.make_persistent_id(("close-tab", id)),
+            id.persistent_id(ui, "close-tab"),
             Sense::click(),
         );
         close.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &close_label));
@@ -309,12 +421,17 @@ impl Studio {
         let text_right = close.rect.left() - metrics::TAB_LABEL_CONTENT_RIGHT;
         let has_icon = rect.left() + tabs::TEXT_X <= text_right;
         if has_icon {
-            file_icon(
-                &icon_painter,
-                tab.kind,
-                rect.left_center() + vec2(tabs::LABEL_X + metrics::TAB_ICON_SIZE / 2., 0.),
-                palette,
-            );
+            let center = rect.left_center() + vec2(tabs::LABEL_X + metrics::TAB_ICON_SIZE / 2., 0.);
+            match tab.picture {
+                TabPicture::File(kind) => file_icon(&icon_painter, kind, center, palette),
+                TabPicture::Tool(icon) => glyph(
+                    &icon_painter,
+                    icon,
+                    center,
+                    metrics::TAB_ICON_SIZE,
+                    palette.icon,
+                ),
+            }
         }
         let text_left = rect.left()
             + if has_icon {
@@ -335,7 +452,7 @@ impl Studio {
                     scroll::tabs::label_color(palette, tab.selected, editor_active, hovered),
                 );
         }
-        let select = select.on_hover_text(tab.name.as_ref());
+        let select = select.on_hover_text(tab.name);
 
         if tab.dirty && !close.hovered() {
             ui.painter()

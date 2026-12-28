@@ -122,6 +122,12 @@ fn generated_varied_layers_and_cycles_satisfy_all_geometry_invariants() {
                 }
             }
         }
+        let topology = layers::Topology::new(count, &edges);
+        let optimized = build_layout(&topology, count, &edges, &|| false, true).unwrap();
+        assert!(
+            optimized.validate(count, &edges),
+            "недопустимый сокращённый путь в графе {case}: {edges:?}"
+        );
         checked(count, &edges);
     }
 }
@@ -172,4 +178,38 @@ fn layout_errors_are_bounded_and_cancelled_layout_is_not_published() {
         }),
         Err(LayoutError::Cancelled)
     );
+}
+
+fn total_length(board: &BoardLayout) -> u64 {
+    board
+        .routes
+        .iter()
+        .flat_map(|route| route.points.windows(2))
+        .map(|pair| u64::from(pair[0].x.abs_diff(pair[1].x) + pair[0].y.abs_diff(pair[1].y)))
+        .sum()
+}
+
+#[test]
+fn short_routes_use_free_intermediate_channels_and_remove_empty_outer_bands() {
+    // Несколько дальних связей из разных уровней. Старая схема ведёт
+    // каждую наружу над всей группой независимо от свободных коридоров.
+    let mut edges = Vec::new();
+    for row in 0..8 {
+        for rank in 0..5 {
+            edges.push(edge(rank * 8 + row, (rank + 1) * 8 + row));
+        }
+        edges.push(edge(row, 5 * 8 + row));
+        edges.push(edge(8 + row, 4 * 8 + (row + 2) % 8));
+        edges.push(edge(16 + row, 5 * 8 + (row + 1) % 8));
+    }
+    let topology = layers::Topology::new(48, &edges);
+    let old = build_layout(&topology, 48, &edges, &|| false, false).unwrap();
+    let new = build_layout(&topology, 48, &edges, &|| false, true).unwrap();
+    assert!(old.validate(48, &edges));
+    assert!(new.validate(48, &edges));
+    assert!(total_length(&new) * 100 < total_length(&old) * 80);
+    assert!(crossing_count(&new) < crossing_count(&old));
+    assert!(new.bounds.width < old.bounds.width || new.bounds.height < old.bounds.height);
+    assert_eq!(new, checked(48, &edges));
+    assert_eq!(new.routes.len(), edges.len());
 }
