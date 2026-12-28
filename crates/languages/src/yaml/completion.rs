@@ -262,12 +262,90 @@ fn merge_node<'tree>(
     None
 }
 
-fn merge_member(node: Node<'_>, remaining: &mut usize, deadline: Instant) -> bool {
-    merge_node(node, remaining, deadline)
-        .is_some_and(|node| matches!(node.kind(), "alias" | "flow_mapping" | "block_mapping"))
+/// Ближайшее предшествующее объявление якоря в том же документе.
+/// Совпадения в строках/комментариях не считаются объявлениями; новое
+/// одноимённое значение перекрывает прежнее. Без разворачивания alias.
+fn alias_mapping(
+    mut document: Node<'_>,
+    source: &str,
+    remaining: &mut usize,
+    deadline: Instant,
+) -> bool {
+    let Some(name) = document
+        .named_child(0)
+        .filter(|n| n.kind() == "alias_name")
+        .and_then(|n| source.get(n.byte_range()))
+    else {
+        return false;
+    };
+    if name.is_empty() || name.len() > MAX_KEY_BYTES {
+        return false;
+    }
+    let before = document.start_byte();
+    for _ in 0..MAX_ANCESTRY_NODES {
+        if document.kind() == "document" {
+            break;
+        }
+        let Some(parent) = document.parent() else {
+            return false;
+        };
+        document = parent;
+    }
+    if document.kind() != "document" {
+        return false;
+    }
+    let start = document.start_byte();
+    let Some(leading) = source.get(start..before) else {
+        return false;
+    };
+    let needle = format!("&{name}");
+    for (offset, _) in leading.rmatch_indices(&needle) {
+        if !visit(remaining, deadline) {
+            return false;
+        }
+        let range = (start + offset)..(start + offset + needle.len());
+        let Some(anchor) = document.descendant_for_byte_range(range.start, range.end) else {
+            continue;
+        };
+        if anchor.kind() != "anchor" || anchor.byte_range() != range {
+            continue;
+        }
+        let Some(wrapper) = anchor.parent() else {
+            return false;
+        };
+        if !matches!(wrapper.kind(), "flow_node" | "block_node") || wrapper.has_error() {
+            return false;
+        }
+        let mut mapping = false;
+        for child in wrapper.named_children(&mut wrapper.walk()) {
+            if !visit(remaining, deadline) {
+                return false;
+            }
+            if child == anchor || child.kind() == "comment" {
+                continue;
+            }
+            if mapping
+                || !matches!(child.kind(), "flow_mapping" | "block_mapping")
+                || child.has_error()
+            {
+                return false;
+            }
+            mapping = true;
+        }
+        return mapping;
+    }
+    false
 }
 
-fn merge_value(pair: Node<'_>, remaining: &mut usize, deadline: Instant) -> bool {
+fn merge_member(node: Node<'_>, source: &str, remaining: &mut usize, deadline: Instant) -> bool {
+    merge_node(node, remaining, deadline).is_some_and(|node| match node.kind() {
+        "alias" => alias_mapping(node, source, remaining, deadline),
+        "flow_mapping" | "block_mapping" => !node.has_error(),
+        _ => false,
+    })
+}
+
+fn merge_value(pair: Node<'_>, source: &str, remaining: &mut usize, deadline: Instant) -> bool {
     let Some(value) = pair
         .child_by_field_name("value")
         .and_then(|node| merge_node(node, remaining, deadline))
@@ -275,12 +353,12 @@ fn merge_value(pair: Node<'_>, remaining: &mut usize, deadline: Instant) -> bool
         return false;
     };
     if matches!(value.kind(), "alias" | "flow_mapping" | "block_mapping") {
-        return true;
+        return merge_member(value, source, remaining, deadline);
     }
     matches!(value.kind(), "flow_sequence" | "block_sequence")
         && value.named_children(&mut value.walk()).all(|member| {
             visit(remaining, deadline)
-                && (member.kind() == "comment" || merge_member(member, remaining, deadline))
+                && (member.kind() == "comment" || merge_member(member, source, remaining, deadline))
         })
 }
 
@@ -345,11 +423,10 @@ fn material_ancestry(
                             || (key
                                 .named_child(0)
                                 .is_some_and(|n| n.kind() == "plain_scalar")
-                                && !merge_value(child, &mut remaining, deadline))
+                                && !merge_value(child, source, &mut remaining, deadline))
                         {
                             return false;
                         }
-                        needs_validation = true;
                     } else if collection_key(child) {
                         needs_validation = true;
                     } else {
@@ -371,8 +448,8 @@ fn material_ancestry(
             "stream" => {
                 return current.kind() == "document"
                     && only_structure(parent, current, &mut remaining, deadline)
-                    // Проверяем ссылки и семантические дубликаты сложных
-                    // ключей один раз только для исключительных соседей.
+                    // Семантические дубликаты соседних коллекций
+                    // проверяем отдельно; нужные merge alias уже доказаны.
                     && (!needs_validation || super::validate::validate(source, deadline).is_none());
             }
             _ => return false,
@@ -676,6 +753,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected explicit material in {input:?}"));
             assert_eq!(&source[context.range], token, "{input}");
             assert_eq!(context.prefix, prefix, "{input}");
+        }
+    }
+
+    #[test]
+    fn merge_alias_proof_is_local_and_uses_the_nearest_mapping_anchor() {
+        for input in [
+            "defaults: &base {material: STONE}\nitem:\n  <<: *base\n  MATERIAL: di<caret>\nother: *unknown\n",
+            "base: &base {one: 1}\ntext: '&base'\n# &base\nitem: {<<: *base, Material: di<caret>}\n",
+            "old: &base scalar\nnew: &base {one: 1}\nitem: {<<: *base, material: di<caret>}\nother: *unknown\n",
+        ] {
+            let (source, caret) = marked(input);
+            let context = material_value_context(&source, caret)
+                .unwrap_or_else(|| panic!("expected local proof: {input}"));
+            assert_eq!(context.prefix, "di");
+        }
+        for input in [
+            "base: &base scalar\nitem: {<<: *base, material: di<caret>}\n",
+            "old: &base {one: 1}\nnew: &base scalar\nitem: {<<: *base, material: di<caret>}\n",
+            "item: {<<: *base, material: di<caret>}\nbase: &base {one: 1}\n",
+            "base: &base [1,2]\nitem: {<<: *base, material: di<caret>}\n",
+            "item: {<<: *unknown, material: di<caret>}\n",
+        ] {
+            let (source, caret) = marked(input);
+            assert!(material_value_context(&source, caret).is_none(), "{input}");
         }
     }
 
