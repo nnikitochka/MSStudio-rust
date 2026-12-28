@@ -31,6 +31,7 @@ pub(super) struct View {
     matches: Vec<usize>,
     selected: Option<usize>,
     incident: Vec<usize>,
+    compact_details: bool,
 }
 
 impl View {
@@ -55,6 +56,7 @@ impl View {
             self.focused = focused;
             self.camera = Camera::default();
             self.filter.clear();
+            self.compact_details = false;
             self.filter_graph(&board.graph);
         } else if self.focused != focused {
             self.focused = focused;
@@ -127,20 +129,30 @@ fn title(ui: &mut Ui, title: &str, root: &str, palette: &Palette) {
 struct BodyRects {
     toolbar: Rect,
     status: Rect,
-    canvas: Rect,
-    inspector: Rect,
+    canvas: Option<Rect>,
+    inspector: Option<Rect>,
 }
 
-/// Постоянная область инспектора не меняет размер карты при выборе узла.
-/// В узком окне сведения располагаются снизу, а не поверх маршрутов.
-fn body_rects(body: Rect) -> BodyRects {
+/// В просторном окне инспектор расположен рядом с картой или под ней,
+/// не меняя размеры при выборе. В тесном окне его открывают отдельной
+/// командой: он заменяет рабочую область, а не отнимает половину карты.
+fn body_rects(body: Rect, compact: bool, details: bool) -> BodyRects {
     let toolbar_height = metrics::DIALOG_CONTROL_HEIGHT.min(body.height() / 3.);
-    let status_height = 22_f32.min((body.height() - toolbar_height).max(0.) / 3.);
+    let status_height =
+        (if compact { 18. } else { 22_f32 }).min((body.height() - toolbar_height).max(0.) / 3.);
     let toolbar = body.with_max_y(body.top() + toolbar_height);
     let status = body
         .with_min_y(toolbar.bottom())
         .with_max_y(toolbar.bottom() + status_height);
     let main = body.with_min_y(status.bottom());
+    if compact {
+        return BodyRects {
+            toolbar,
+            status,
+            canvas: (!details).then_some(main),
+            inspector: details.then_some(main),
+        };
+    }
     let gap = 8_f32.min(main.height() / 6.).min(main.width() / 6.);
     let (canvas, inspector) = if main.width() >= 700. {
         let split = main.right() - 245.;
@@ -152,8 +164,8 @@ fn body_rects(body: Rect) -> BodyRects {
     BodyRects {
         toolbar,
         status,
-        canvas,
-        inspector,
+        canvas: Some(canvas),
+        inspector: Some(inspector),
     }
 }
 
@@ -231,17 +243,25 @@ fn toolbar(
     view: &mut View,
     model: &PluginBoardModel,
     scene: Option<Scene<'_>>,
+    show_zoom: bool,
     t: Localization,
     actions: &mut Vec<PluginBoardAction>,
 ) {
     if !rect.is_positive() {
         return;
     }
-    let controls_width = rect
-        .width()
-        .min(if rect.width() < 365. { 170. } else { 200. });
+    let controls_width = if show_zoom {
+        rect.width()
+            .min(if rect.width() < 365. { 170. } else { 200. })
+    } else {
+        0.
+    };
     let controls = rect.with_min_x(rect.right() - controls_width);
-    let pick = rect.with_max_x((controls.left() - 6.).max(rect.left()));
+    let pick = if show_zoom {
+        rect.with_max_x((controls.left() - 6.).max(rect.left()))
+    } else {
+        rect
+    };
     let mut chooser = section(
         ui,
         "plugin-picker",
@@ -269,6 +289,9 @@ fn toolbar(
         actions.push(PluginBoardAction::Select(choice));
     }
 
+    if !show_zoom {
+        return;
+    }
     let mut buttons = section(
         ui,
         "plugin-zoom",
@@ -381,19 +404,59 @@ fn info(ui: &mut Ui, rect: Rect, message: &str, palette: &Palette) {
     );
 }
 
-fn legend(ui: &mut Ui, t: Localization, palette: &Palette) {
-    for (key, ink, dashed) in [
-        (Key::PluginBoardHard, palette.muted, false),
-        (Key::PluginBoardSoft, palette.secondary, true),
-        (Key::PluginBoardCycle, palette.danger, false),
-    ] {
-        let label = t.text(key);
-        let width = super::widgets::text_width(ui.painter(), label, metrics::BODY_SIZE) + 27.;
+fn legend(ui: &mut Ui, t: Localization, palette: &Palette, compact: bool) {
+    let entries = [
+        (
+            Key::PluginBoardHard,
+            Key::PluginBoardHardShort,
+            palette.muted,
+            false,
+        ),
+        (
+            Key::PluginBoardSoft,
+            Key::PluginBoardSoftShort,
+            palette.secondary,
+            true,
+        ),
+        (
+            Key::PluginBoardCycle,
+            Key::PluginBoardRiskShort,
+            palette.danger,
+            false,
+        ),
+    ];
+    if compact && ui.available_width() < 88. {
+        ui.label("ⓘ").on_hover_ui(|ui| {
+            for (key, _, _, _) in entries {
+                ui.label(t.text(key));
+            }
+        });
+        return;
+    }
+    let total_width: f32 = entries
+        .iter()
+        .map(|(full, short, _, _)| {
+            super::widgets::text_width(
+                ui.painter(),
+                t.text(if compact { *short } else { *full }),
+                metrics::BODY_SIZE,
+            ) + 32.
+        })
+        .sum();
+    let show_labels = !compact || total_width <= ui.available_width();
+    for (full, short, ink, dashed) in entries {
+        let label = t.text(if compact { short } else { full });
+        let width = if show_labels {
+            super::widgets::text_width(ui.painter(), label, metrics::BODY_SIZE) + 27.
+        } else {
+            26.
+        };
         ui.allocate_ui_with_layout(
             vec2(width, 16.),
             Layout::left_to_right(Align::Center),
             |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(22., 14.), Sense::hover());
+                let (rect, response) = ui.allocate_exact_size(vec2(22., 14.), Sense::hover());
+                response.on_hover_text(t.text(full));
                 let y = rect.center().y;
                 if dashed {
                     for i in 0..3 {
@@ -409,7 +472,9 @@ fn legend(ui: &mut Ui, t: Localization, palette: &Palette) {
                         Stroke::new(1.5, color(ink)),
                     );
                 }
-                ui.weak(label);
+                if show_labels {
+                    ui.weak(label).on_hover_text(t.text(full));
+                }
             },
         );
     }
@@ -455,7 +520,8 @@ impl Studio {
                 let outer = frame.outer_rect(rect);
                 ui.set_clip_rect(ui.clip_rect().intersect(outer));
                 modal_action::dialog_style(ui);
-                let layout = chrome(ui, rect, 48., palette);
+                let compact = geometry.size.x < 700. && geometry.size.y < 360.;
+                let layout = chrome(ui, rect, if compact { 36. } else { 48. }, palette);
                 let mut header = section(
                     ui,
                     "plugin-board-header",
@@ -472,12 +538,23 @@ impl Studio {
                     layout
                         .body
                         .shrink2(vec2(10., 6.).min(layout.body.size() / 6.)),
+                    compact,
+                    view.compact_details,
                 );
                 let scene = scene(&model);
-                if let Some(scene) = scene {
-                    view.camera.prepare(body.canvas, scene.layout.bounds);
+                if let (Some(scene), Some(canvas)) = (scene, body.canvas) {
+                    view.camera.prepare(canvas, scene.layout.bounds);
                 }
-                toolbar(ui, body.toolbar, view, &model, scene, t, &mut actions);
+                toolbar(
+                    ui,
+                    body.toolbar,
+                    view,
+                    &model,
+                    scene,
+                    body.canvas.is_some(),
+                    t,
+                    &mut actions,
+                );
                 let mut status = section(
                     ui,
                     "plugin-board-status",
@@ -485,7 +562,8 @@ impl Studio {
                     Layout::left_to_right(Align::Center),
                 );
                 let mut text = status_text(&model, t);
-                if scene.is_some_and(|scene| !scene.graph.nodes.is_empty())
+                if body.canvas.is_some()
+                    && scene.is_some_and(|scene| !scene.graph.nodes.is_empty())
                     && view.camera.zoom < 0.42
                     && !model.updating
                     && model.failure.is_none()
@@ -501,79 +579,102 @@ impl Studio {
                 status
                     .add(Label::new(RichText::new(&text).color(color(ink))).truncate())
                     .on_hover_text(format!("{}\n{}", text, t.text(Key::PluginBoardCanvasHint)));
-                if let Some(scene) = scene {
-                    if scene.graph.nodes.is_empty() {
-                        info(ui, body.canvas, t.text(Key::PluginBoardNoPlugins), palette);
-                    } else if let Some(picked) = canvas::show(
-                        ui,
-                        body.canvas,
-                        scene,
-                        &mut view.camera,
-                        palette,
-                        t,
-                        model.selected,
-                        marks,
-                        !model.updating && model.failure.is_none(),
-                    ) {
-                        actions.push(PluginBoardAction::Select(picked));
-                    }
-                } else {
-                    let message = if let Some(key) = model.failure {
-                        key
-                    } else if model.focused.as_ref().is_some_and(Result::is_err) {
-                        Key::PluginBoardFocusFailed
-                    } else if model.board.is_some() && !model.updating && !model.focus_pending {
-                        Key::PluginBoardFocusPrompt
+                if let Some(canvas_rect) = body.canvas {
+                    if let Some(scene) = scene {
+                        if scene.graph.nodes.is_empty() {
+                            info(ui, canvas_rect, t.text(Key::PluginBoardNoPlugins), palette);
+                        } else if let Some(picked) = canvas::show(
+                            ui,
+                            canvas_rect,
+                            scene,
+                            &mut view.camera,
+                            palette,
+                            t,
+                            model.selected,
+                            marks,
+                            !model.updating && model.failure.is_none(),
+                        ) {
+                            actions.push(PluginBoardAction::Select(picked));
+                        }
                     } else {
-                        Key::PluginBoardLoading
-                    };
-                    info(ui, body.canvas, t.text(message), palette);
+                        let message = if let Some(key) = model.failure {
+                            key
+                        } else if model.focused.as_ref().is_some_and(Result::is_err) {
+                            Key::PluginBoardFocusFailed
+                        } else if model.board.is_some() && !model.updating && !model.focus_pending {
+                            Key::PluginBoardFocusPrompt
+                        } else {
+                            Key::PluginBoardLoading
+                        };
+                        info(ui, canvas_rect, t.text(message), palette);
+                    }
                 }
-
-                let mut inspector = section(
-                    ui,
-                    "plugin-board-inspector",
-                    body.inspector.shrink(3.),
-                    Layout::top_down(Align::Min),
-                );
-                if let (Some(board), Some(selected)) = (&model.board, model.selected) {
-                    details::inspector(
-                        &mut inspector,
-                        &board.graph,
-                        selected,
-                        &view.incident,
-                        marks,
-                        t,
-                        palette,
+                if let Some(inspector_rect) = body.inspector {
+                    let mut inspector = section(
+                        ui,
+                        "plugin-board-inspector",
+                        inspector_rect.shrink(3.),
+                        Layout::top_down(Align::Min),
                     );
-                } else {
-                    inspector.add(
-                        Label::new(RichText::new(t.text(Key::PluginBoardFocusPrompt)).weak())
-                            .wrap(),
-                    );
+                    if let (Some(board), Some(selected)) = (&model.board, model.selected) {
+                        details::inspector(
+                            &mut inspector,
+                            &board.graph,
+                            selected,
+                            &view.incident,
+                            marks,
+                            t,
+                            palette,
+                        );
+                    } else {
+                        inspector.add(
+                            Label::new(RichText::new(t.text(Key::PluginBoardFocusPrompt)).weak())
+                                .wrap(),
+                        );
+                    }
                 }
 
                 let footer_rect = layout.footer.shrink2(vec2(12., 0.));
                 let close_width = metrics::DIALOG_BUTTON_WIDTH + 4.;
+                let switch_width = if compact { 72. } else { 0. };
+                let controls_width = close_width + switch_width;
                 let mut footer = section(
                     ui,
                     "plugin-board-footer",
-                    footer_rect.with_min_x(footer_rect.right() - close_width),
+                    footer_rect.with_min_x(footer_rect.right() - controls_width),
                     Layout::right_to_left(Align::Center),
                 );
                 let close = t.text(Key::ProjectsClose);
                 let (_, activated) =
                     primary.secondary(&mut footer, close, true, modal_action::dialog_button(close));
+                if compact {
+                    let switch = t.text(if view.compact_details {
+                        Key::PluginBoardMapShort
+                    } else {
+                        Key::PluginBoardRelationsShort
+                    });
+                    let enabled = view.compact_details || model.selected.is_some();
+                    let (_, clicked) = primary.secondary(
+                        &mut footer,
+                        switch,
+                        enabled,
+                        Button::new(switch).min_size(vec2(64., metrics::DIALOG_CONTROL_HEIGHT)),
+                    );
+                    if clicked {
+                        view.compact_details = !view.compact_details;
+                        ui.ctx().request_repaint();
+                    }
+                }
                 let mut symbols = section(
                     ui,
                     "plugin-board-legend",
                     footer_rect.with_max_x(
-                        (footer_rect.right() - close_width - 8.).max(footer_rect.left()),
+                        (footer_rect.right() - controls_width - 8.).max(footer_rect.left()),
                     ),
-                    Layout::left_to_right(Align::Center).with_main_wrap(true),
+                    Layout::left_to_right(Align::Center).with_main_wrap(!compact),
                 );
                 symbols.spacing_mut().item_spacing = vec2(5., 3.);
-                legend(&mut symbols, t, palette);
+                legend(&mut symbols, t, palette, compact);
                 let _ = geometry.handles(ui, id, outer, layout.header, None);
                 activated
             },
@@ -596,16 +697,29 @@ mod tests {
     fn board_regions_do_not_overlap_on_compact_or_full_dialog() {
         for size in [vec2(400., 135.), vec2(980., 535.), vec2(290., 90.)] {
             let outer = Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
-            let r = body_rects(outer);
-            let regions = [r.toolbar, r.status, r.canvas, r.inspector];
-            assert!(
-                regions
-                    .iter()
-                    .all(|r| r.is_positive() && outer.contains_rect(*r))
-            );
-            for (i, a) in regions.iter().enumerate() {
-                for b in &regions[i + 1..] {
-                    assert!(!a.intersect(*b).is_positive());
+            for compact in [false, true] {
+                for details in [false, true] {
+                    let r = body_rects(outer, compact, details);
+                    let regions = [Some(r.toolbar), Some(r.status), r.canvas, r.inspector]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    assert!(
+                        regions
+                            .iter()
+                            .all(|r| r.is_positive() && outer.contains_rect(*r))
+                    );
+                    for (i, a) in regions.iter().enumerate() {
+                        for b in &regions[i + 1..] {
+                            assert!(!a.intersect(*b).is_positive());
+                        }
+                    }
+                    if compact {
+                        assert_ne!(r.canvas.is_some(), r.inspector.is_some());
+                        if let Some(canvas) = r.canvas {
+                            assert!(canvas.height() >= outer.height() / 3.);
+                        }
+                    }
                 }
             }
         }

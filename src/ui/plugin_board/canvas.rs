@@ -68,7 +68,8 @@ impl Camera {
                 bounds.x as f32 + 0.5 * bounds.width as f32,
                 bounds.y as f32 + 0.5 * bounds.height as f32,
             );
-            let available = (view.size() - Vec2::splat(2. * WORLD_INSET)).max(Vec2::splat(1.));
+            let inset = WORLD_INSET.min(view.size().min_elem() * 0.07);
+            let available = (view.size() - Vec2::splat(2. * inset)).max(Vec2::splat(1.));
             self.zoom = (available.x / (bounds.width.max(1) as f32))
                 .min(available.y / (bounds.height.max(1) as f32))
                 .clamp(MIN_ZOOM, 1.);
