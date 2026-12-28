@@ -12,13 +12,16 @@ use msstudio::{
     folding::{CollectionStyle, FoldLabel, FoldProjection, MarkdownLabel, RowPart},
 };
 
-use super::{color, document_layout, markdown, viewport::VisualLine};
+use super::{color, document_layout, markdown, numeric_preview, viewport::VisualLine};
+
+mod inline;
 use crate::{
     localization::{Key, Localization},
     presentation::{Action, EditorDocument},
     theme::EditorPalette,
     workspace::TextSource,
 };
+pub(super) use inline::grouped_line;
 
 pub(super) fn projection(active: &EditorDocument) -> Option<&Arc<FoldProjection>> {
     active
@@ -124,6 +127,7 @@ enum PartKind {
         markdown: Option<(Arc<markdown::SourceMap>, usize)>,
     },
     Placeholder,
+    GroupedNumber(numeric_preview::Grouping),
     Preview {
         bitmap: Option<super::color_preview::BitmapLayout>,
         boundaries: Arc<[msstudio_app::workspace::color_preview_value::SourceBoundary]>,
@@ -157,6 +161,9 @@ impl RowMap {
                 } else {
                     None
                 }
+            }
+            PartKind::GroupedNumber(grouping) => {
+                Some(part.glyphs.start + grouping.display(byte - part.source.start))
             }
             PartKind::Preview {
                 boundaries,
@@ -219,6 +226,10 @@ impl RowMap {
                 } else {
                     (p.source.end, p.end_col)
                 }
+            }
+            PartKind::GroupedNumber(grouping) => {
+                let raw = grouping.raw(local);
+                (p.source.start + raw, p.start_col + raw)
             }
             PartKind::Preview { boundaries, .. } => {
                 // Текстовый inlay имеет один пробел отступа с каждой стороны.
@@ -299,16 +310,20 @@ impl RowMap {
         None
     }
     pub(super) fn source_glyph_index(&self, byte: usize, rendered: &str) -> Option<usize> {
-        let part = self
-            .parts
-            .iter()
-            .find(|p| p.source.contains(&byte) && matches!(p.kind, PartKind::Source { .. }))?;
+        let part = self.parts.iter().find(|p| {
+            p.source.contains(&byte)
+                && matches!(p.kind, PartKind::Source { .. } | PartKind::GroupedNumber(_))
+        })?;
         Self::to_display(part, byte, rendered).filter(|at| part.glyphs.contains(at))
     }
     pub(super) fn glyph(&self, index: usize, rendered: &str) -> Option<usize> {
         let p = self.parts.iter().find(|p| p.glyphs.contains(&index))?;
         match &p.kind {
             PartKind::Placeholder | PartKind::Preview { .. } => None,
+            PartKind::GroupedNumber(grouping) => {
+                let local = index - p.glyphs.start;
+                (!grouping.synthetic(local)).then_some(p.source.start + grouping.raw(local))
+            }
             PartKind::Source {
                 markdown: Some((map, base)),
             } => map
@@ -316,6 +331,18 @@ impl RowMap {
                 .filter(|at| p.source.contains(at)),
             _ => Some(self.hit(index, rendered).0),
         }
+    }
+    pub(super) fn number_at_separator(&self, index: usize) -> Option<Range<usize>> {
+        let part = self
+            .parts
+            .iter()
+            .find(|part| part.glyphs.contains(&index))?;
+        let PartKind::GroupedNumber(grouping) = &part.kind else {
+            return None;
+        };
+        grouping
+            .synthetic(index - part.glyphs.start)
+            .then(|| part.source.clone())
     }
     pub(super) fn placeholders(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
         self.parts
@@ -383,6 +410,10 @@ impl RowMap {
             }
             let glyphs = match &p.kind {
                 PartKind::Placeholder | PartKind::Preview { .. } => p.glyphs.clone(),
+                PartKind::GroupedNumber(grouping) => {
+                    p.glyphs.start + grouping.display(start - p.source.start)
+                        ..p.glyphs.start + grouping.display_end(end - p.source.start)
+                }
                 _ => {
                     let Some(a) = Self::to_display(p, start, galley.text()) else {
                         continue;
@@ -445,7 +476,13 @@ fn byte_at(text: &str, chars: usize) -> usize {
 }
 
 fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize>) {
-    for section in &original.sections {
+    let first = original
+        .sections
+        .partition_point(|section| section.byte_range.end.0 <= bytes.start);
+    for section in &original.sections[first..] {
+        if section.byte_range.start.0 >= bytes.end {
+            break;
+        }
         let start = bytes.start.max(section.byte_range.start.0);
         let end = bytes.end.min(section.byte_range.end.0);
         if start < end {
@@ -465,102 +502,6 @@ fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize
     }
 }
 
-/// Разделяем только подтверждённые значения; остальной текст и подсветка
-/// сохраняются. Попадание в проекцию переводится в точную позицию
-/// исходника и раскрывает значение для обычного редактирования.
-fn inline_row(
-    painter: &Painter,
-    active: &EditorDocument,
-    physical: usize,
-    palette: &EditorPalette,
-) -> Option<VisualLine> {
-    let (cached, focused) = super::color_preview::row(painter.ctx(), active, physical)?;
-    let doc = &active.document;
-    let range = doc.line_range(physical);
-    let primary = active.editor_buffer.as_ref()?.primary;
-    let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
-    let values = cached.values().iter().filter(|value| {
-        let r = range.start + value.range.start..range.start + value.range.end;
-        !focused || (!contains(&r, primary.head) && !contains(&r, primary.anchor))
-    });
-    let mut values = values.peekable();
-    values.peek()?;
-    let typography = super::typography::Typography::from_context(painter.ctx());
-    let original = typography.scale_job(document_layout(
-        doc,
-        &doc.text[range.clone()],
-        range.start,
-        palette,
-        false,
-    ));
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let mut map = RowMap {
-        last: physical,
-        live: false,
-        height: typography.line_height(),
-        inset: 0.,
-        source: range.clone(),
-        parts: Vec::new(),
-    };
-    let mut glyphs = 0;
-    let mut cursor = 0;
-    let mut push = |job: &LayoutJob, start_display: usize, local: Range<usize>, kind: PartKind| {
-        let source = range.start + local.start..range.start + local.end;
-        let count = job.text[start_display..].chars().count();
-        map.parts.push(Part {
-            start_col: doc.line_column(source.start).1,
-            end_col: doc.line_column(source.end).1,
-            source,
-            glyphs: glyphs..glyphs + count,
-            rendered: start_display..job.text.len(),
-            kind,
-        });
-        glyphs += count;
-    };
-    for value in values {
-        let start = job.text.len();
-        if cursor < value.interior.start {
-            append_fragment(&mut job, &original, cursor..value.interior.start);
-            push(
-                &job,
-                start,
-                cursor..value.interior.start,
-                PartKind::Source { markdown: None },
-            );
-        }
-        let start = job.text.len();
-        let bitmap = value.append(painter, &mut job, typography);
-        push(
-            &job,
-            start,
-            value.interior.clone(),
-            PartKind::Preview {
-                bitmap,
-                boundaries: value.boundaries.clone(),
-            },
-        );
-        cursor = value.interior.end;
-    }
-    if cursor < range.len() {
-        let start = job.text.len();
-        append_fragment(&mut job, &original, cursor..range.len());
-        push(
-            &job,
-            start,
-            cursor..range.len(),
-            PartKind::Source { markdown: None },
-        );
-    }
-    // Растровая вставка резервирует полную высоту строки. Обычные
-    // глифы и текстовые вставки центрируются внутри той же рамки,
-    // иначе стандартный Align::BOTTOM сдвигает ключи и кавычки вниз.
-    for section in &mut job.sections {
-        section.format.valign = eframe::egui::Align::Center;
-    }
-    Some(VisualLine::folded(painter.layout_job(job), map))
-}
-
 /// Non-folded rows reuse the existing exact source or Markdown live path.
 /// Only an effective collapsed row composes a new row from visible fragments.
 pub(super) fn layout(
@@ -572,20 +513,59 @@ pub(super) fn layout(
     palette: &EditorPalette,
     language: Localization,
 ) -> VisualLine {
+    layout_mode(
+        painter,
+        active,
+        row,
+        column,
+        (live, numeric_preview::Reveal::for_editor(active)),
+        palette,
+        language,
+    )
+}
+
+pub(super) fn layout_for_width(
+    painter: &Painter,
+    active: &EditorDocument,
+    row: usize,
+    palette: &EditorPalette,
+    language: Localization,
+) -> VisualLine {
+    layout_mode(
+        painter,
+        active,
+        row,
+        None,
+        (None, numeric_preview::Reveal::default()),
+        palette,
+        language,
+    )
+}
+
+fn layout_mode(
+    painter: &Painter,
+    active: &EditorDocument,
+    row: usize,
+    column: Option<usize>,
+    (live, reveal): (Option<markdown::View>, numeric_preview::Reveal),
+    palette: &EditorPalette,
+    language: Localization,
+) -> VisualLine {
     let source_row = physical(active, row);
     let ordinary = || {
         live.map_or_else(
             || {
-                if let Some(inline) = inline_row(painter, active, source_row, palette) {
+                if let Some(inline) = inline::row(painter, active, source_row, palette, reveal) {
                     return inline;
                 }
-                VisualLine::layout(
+                VisualLine::layout_source(
                     painter,
                     &active.document,
                     source_row,
                     column,
                     palette,
                     active.epoch == 0,
+                    active.editor_buffer.is_none(),
                 )
             },
             |view| view.layout(painter, &active.document, source_row, palette),
@@ -688,7 +668,20 @@ pub(super) fn layout(
                             false,
                         );
                         let raw = typography.scale_job(raw);
-                        append_fragment(&mut job, &raw, 0..raw.text.len());
+                        inline::Composer {
+                            doc,
+                            job: &mut job,
+                            map: &mut map,
+                            glyphs: &mut glyphs,
+                        }
+                        .source(
+                            &raw,
+                            range.start,
+                            range,
+                            reveal,
+                            numeric_preview::enabled(painter.ctx()),
+                        );
+                        continue;
                     }
                     (range, PartKind::Source { markdown: None })
                 }

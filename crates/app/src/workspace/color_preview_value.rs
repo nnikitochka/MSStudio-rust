@@ -27,7 +27,7 @@ pub struct ValueRange {
     pub kind: ValueKind,
 }
 
-trait Span {
+pub(super) trait Span {
     type Kind: Copy;
     fn range(&self) -> &Range<usize>;
     fn kind(&self) -> Self::Kind;

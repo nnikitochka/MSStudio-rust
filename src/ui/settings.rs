@@ -752,6 +752,13 @@ impl Studio {
                                 actions
                                     .push(SettingsAction::HighlightSelectionOccurrences(highlight));
                             }
+                            let mut group = model.draft.group_numeric_literals;
+                            if ui
+                                .checkbox(&mut group, t.text(Key::SettingsGroupNumericLiterals))
+                                .changed()
+                            {
+                                actions.push(SettingsAction::GroupNumericLiterals(group));
+                            }
                         });
                 } else if model.page == Some(SettingsPage::ColorPreview) {
                     let mut page = section(

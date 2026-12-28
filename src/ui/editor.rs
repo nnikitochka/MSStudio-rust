@@ -46,6 +46,7 @@ pub(in crate::ui) mod keyboard_commands;
 pub(super) mod links;
 mod markdown;
 mod nbt;
+mod numeric_preview;
 mod overlay_hit;
 mod selection;
 mod selection_occurrences;

@@ -39,9 +39,8 @@ pub enum PropertiesDiagnosticReason {
 /// Не декодирует значения и не изменяет исходные байты.
 pub fn analyze(source: &str) -> PropertiesAnalysis {
     if source.len() <= MAX_SOURCE_BYTES
-        && let Ok(mut result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
+        && let Ok(result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
     {
-        mark_numeric_values(source, &mut result.highlights);
         return result;
     }
     PropertiesAnalysis {

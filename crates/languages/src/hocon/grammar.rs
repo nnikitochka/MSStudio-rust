@@ -24,6 +24,7 @@ pub(super) struct Parsed {
     pub(super) ranges: Vec<(Range<usize>, bool)>,
     pub(super) folds: FoldBuilder,
     pub(super) literals: Vec<Range<usize>>,
+    pub(super) numbers: Vec<Range<usize>>,
     pub(super) error: Option<HoconDiagnostic>,
     pub(super) recovered: Vec<Range<usize>>,
 }
@@ -37,6 +38,7 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         arrays: 0,
         ranges: Vec::new(),
         literals: Vec::new(),
+        numbers: Vec::new(),
         recovered: Vec::new(),
         folds: FoldBuilder::default(),
     };
@@ -80,6 +82,7 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         ranges: parser.ranges,
         folds: parser.folds,
         literals: parser.literals,
+        numbers: parser.numbers,
         error,
         recovered,
     })
@@ -96,6 +99,7 @@ enum ValueKind {
 #[derive(Default)]
 struct ValueEvidence {
     literal: Option<Range<usize>>,
+    number: Option<Range<usize>>,
     sticky: Option<Range<usize>>,
     recovered: bool,
 }
@@ -108,6 +112,7 @@ struct Parser<'a> {
     arrays: usize,
     ranges: Vec<(Range<usize>, bool)>,
     literals: Vec<Range<usize>>,
+    numbers: Vec<Range<usize>>,
     recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
 }
@@ -205,6 +210,7 @@ impl Parser<'_> {
                 }
                 if !valid_key {
                     evidence.literal = None;
+                    evidence.number = None;
                     evidence.sticky = None;
                 }
             }
@@ -309,6 +315,11 @@ impl Parser<'_> {
         {
             self.literals.push(literal);
         }
+        if let Some(number) = evidence.number
+            && self.numbers.len() < crate::syntax::MAX_HIGHLIGHTS
+        {
+            self.numbers.push(number);
+        }
     }
 
     fn value(&mut self, depth: usize, anchor: usize) -> Result<ValueEvidence> {
@@ -317,6 +328,7 @@ impl Parser<'_> {
         let mut compound = false;
         let mut only_compounds = true;
         let mut literal = None;
+        let mut number = None;
         loop {
             let at = self.range();
             let quoted = self.kind() == Some(Kind::Quoted);
@@ -351,6 +363,10 @@ impl Parser<'_> {
             {
                 return Err(syntax(at, R::IncompatibleConcatenation));
             }
+            number = (previous.is_none()
+                && kind == ValueKind::Simple
+                && token.is_some_and(|token| token.valid && token.style == Some(H::Number)))
+            .then(|| at.clone());
             // Конкатенация не является одним самостоятельным литералом.
             // Подтверждение публикуется только после разделителя поля/элемента.
             literal = if previous.is_none()
@@ -381,6 +397,7 @@ impl Parser<'_> {
             self.record(start);
             Ok(ValueEvidence {
                 literal,
+                number,
                 sticky: (compound && only_compounds)
                     .then(|| self.sticky_range(anchor))
                     .flatten(),

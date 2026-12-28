@@ -93,3 +93,140 @@ fn collapsed_row_contains_exact_visible_suffix_and_atomic_source_mapping() {
     })
     .drop_without_applying_deltas();
 }
+
+#[test]
+fn grouped_number_hit_reveals_raw_and_setting_does_not_change_source() {
+    use crate::ui::editor::test_fixture;
+    use msstudio::editor_engine::Selection;
+    let ctx = Context::default();
+    let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+    let source = "ключ: -128000.25e+3\nother: 9000000\n";
+    let (mut workspace, mut active) = test_fixture::editor(source, "probe.yml", true);
+    let raw = source.find("-128000.25e+3").unwrap();
+    let boundary = raw + 4;
+    let draw = |ui: &egui::Ui, active: &EditorDocument| {
+        layout(
+            ui.painter(),
+            active,
+            0,
+            None,
+            None,
+            &ISLAND_DARK.editor,
+            Localization::russian(),
+        )
+    };
+    ctx.run_ui(RawInput::default(), |ui| {
+        let line = draw(ui, &active);
+        assert_eq!(line.galley.text(), "ключ: -128,000.25e+3");
+        let map = line.fold_map().unwrap();
+        let comma = line.galley.text()[..line.galley.text().find(',').unwrap()]
+            .chars()
+            .count();
+        assert_eq!(map.glyph(comma, line.galley.text()), None);
+        assert_eq!(map.hit(comma, line.galley.text()).0, boundary);
+        assert_eq!(map.hit(comma + 1, line.galley.text()).0, boundary);
+        let rect = glyph_rects(&line.galley, comma..comma + 1, Pos2::ZERO)[0];
+        for factor in [0.2, 0.8] {
+            let click = egui::pos2(rect.left() + rect.width() * factor, rect.center().y);
+            assert_eq!(line.hit(click, Pos2::ZERO).0, boundary);
+            assert_eq!(
+                line.number_at_separator(click, Pos2::ZERO),
+                Some(raw..raw + "-128000.25e+3".len())
+            );
+        }
+        assert_eq!(map.cursor(boundary, line.galley.text()), Some(comma + 1));
+        assert_eq!(
+            map.source_glyph_index(boundary, line.galley.text()),
+            Some(comma + 1)
+        );
+        let selected = line.range_rects(raw..boundary, Pos2::ZERO, 0.);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].right(), rect.left());
+    })
+    .drop_without_applying_deltas();
+    test_fixture::select(&mut workspace, &mut active, Selection::caret(boundary));
+    // Временная модальная блокировка не меняет раскрытие текущего числа.
+    active.editable = false;
+    ctx.run_ui(RawInput::default(), |ui| {
+        assert_eq!(draw(ui, &active).galley.text(), "ключ: -128000.25e+3");
+        let other = layout(
+            ui.painter(),
+            &active,
+            1,
+            None,
+            None,
+            &ISLAND_DARK.editor,
+            Localization::russian(),
+        );
+        assert_eq!(other.galley.text(), "other: 9,000,000");
+    })
+    .drop_without_applying_deltas();
+    test_fixture::select(&mut workspace, &mut active, Selection::caret(0));
+    crate::ui::widgets::apply_appearance(
+        &ctx,
+        msstudio::appearance::AppearanceSettings {
+            group_numeric_literals: false,
+            ..Default::default()
+        },
+    );
+    ctx.run_ui(RawInput::default(), |ui| {
+        assert_eq!(draw(ui, &active).galley.text(), "ключ: -128000.25e+3");
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(active.document.text.as_ref(), source);
+}
+
+#[test]
+fn grouped_number_shares_folded_visible_source_without_touching_hidden_values() {
+    let ctx = Context::default();
+    let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+    let source = "{\"items\": [\n  999999,\n  2\n], \"next\": -1234567}\n";
+    let (mut workspace, mut active) =
+        super::super::test_fixture::editor(source, "probe.json", true);
+    let view = workspace.editor_folding(active.id).unwrap();
+    let id = view
+        .index
+        .regions()
+        .iter()
+        .position(|r| {
+            matches!(
+                r.label,
+                FoldLabel::Collection {
+                    style: CollectionStyle::JsonArray,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(workspace.toggle_editor_fold(
+        active.id,
+        active.epoch,
+        active.generation,
+        view.revision,
+        view.index.token(),
+        id
+    ));
+    active.folding = workspace.editor_folding(active.id);
+    ctx.run_ui(RawInput::default(), |ui| {
+        let line = layout(
+            ui.painter(),
+            &active,
+            0,
+            None,
+            None,
+            &ISLAND_DARK.editor,
+            Localization::russian(),
+        );
+        assert_eq!(line.fold_map().unwrap().placeholders().count(), 1);
+        assert!(!line.galley.text().contains("999,999"));
+        assert!(line.galley.text().contains("-1,234,567"));
+        let raw = source.find("-1234567").unwrap();
+        let map = line.fold_map().unwrap();
+        for byte in raw..raw + 8 {
+            let glyph = map.source_glyph_index(byte, line.galley.text()).unwrap();
+            assert_eq!(map.glyph(glyph, line.galley.text()), Some(byte));
+        }
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(active.document.text.as_ref(), source);
+}

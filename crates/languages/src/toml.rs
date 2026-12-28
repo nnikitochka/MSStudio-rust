@@ -151,6 +151,9 @@ pub fn analyze(source: &str) -> TomlAnalysis {
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);
+    if result.diagnostics.is_empty() {
+        result.set_numeric_highlights(TomlHighlightKind::Number);
+    }
     result
 }
 

@@ -160,6 +160,9 @@ pub fn analyze(source: &str) -> JsonAnalysis {
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);
+    if result.diagnostics.is_empty() {
+        result.set_numeric_highlights(JsonHighlightKind::Number);
+    }
     result
 }
 

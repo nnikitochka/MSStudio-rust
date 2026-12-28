@@ -25,6 +25,7 @@ mod nbt;
 pub(crate) use large_text::LargeTab;
 pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_snbt_notice};
 pub mod navigation;
+pub mod numeric_preview_value;
 mod project;
 mod selection;
 pub use selection::word_char;

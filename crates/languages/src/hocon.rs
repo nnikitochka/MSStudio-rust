@@ -171,6 +171,9 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             );
         }
     }
+    if result.diagnostics.is_empty() {
+        result.set_numeric_values(parsed.numbers);
+    }
     result
 }
 

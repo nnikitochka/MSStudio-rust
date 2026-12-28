@@ -99,6 +99,17 @@ fn prioritize_appearance_fonts(
     }
 }
 
+pub(super) fn group_numeric_literals(context: &egui::Context) -> bool {
+    context
+        .data(|data| {
+            data.get_temp::<msstudio::appearance::AppearanceSettings>(egui::Id::unique(
+                "applied-appearance",
+            ))
+        })
+        .unwrap_or_default()
+        .group_numeric_literals
+}
+
 pub(super) fn apply_appearance(
     context: &egui::Context,
     appearance: msstudio::appearance::AppearanceSettings,

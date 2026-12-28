@@ -21,6 +21,22 @@ use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
     let mut scanner = Scanner::default();
     scan_source(source, deadline, &mut scanner)?;
+    super::mark_numeric_values(source, &mut scanner.result.highlights);
+    if scanner.result.diagnostics.is_empty() {
+        let spans = &scanner.result.highlights;
+        let numbers: Vec<_> = scanner
+            .literals
+            .iter()
+            .filter(|range| {
+                spans
+                    .get(spans.partition_point(|span| span.range.end <= range.start))
+                    .is_some_and(|span| span.kind == Number && span.range == **range)
+            })
+            .cloned()
+            .collect();
+        scanner.result.set_numeric_values(numbers);
+    }
+
     let mut structure = crate::syntax::Structure::from_inspected_ranges(
         scanner.ranges,
         scanner.result.diagnostics.is_empty(),

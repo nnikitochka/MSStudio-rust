@@ -3,6 +3,7 @@
 mod braces;
 pub(crate) use braces::BraceIndex;
 mod numeric;
+pub use numeric::decimal_integer_range;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
 use projection::VisualEvidence;
@@ -169,6 +170,20 @@ impl<H, D> Analysis<H, D> {
         self.braces.adjacent(caret)
     }
 
+    /// Точный диапазон числа, роль которого доказана существующим разбором.
+    /// Проекция нейтральной правки переносит только это визуальное доказательство.
+    pub fn has_numeric_value(&self, range: &Range<usize>) -> bool {
+        let values = &self.visual_evidence.numbers;
+        let index = values.partition_point(|value| (value.start as usize) < range.start);
+        values.get(index).is_some_and(|value| {
+            value.start as usize == range.start && value.end as usize == range.end
+        })
+    }
+
+    pub(crate) fn set_numeric_values(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        self.visual_evidence.numbers = confirmed_numbers(ranges, &self.diagnostics);
+    }
+
     /// Только визуальные ошибки; данные проекции не становятся результатом
     /// нового анализа и не должны использоваться для семантических действий.
     pub fn display_diagnostics(&self) -> &[Diagnostic<D>] {
@@ -189,7 +204,43 @@ impl<H, D> Analysis<H, D> {
     }
 }
 
+fn confirmed_numbers<D>(
+    ranges: impl IntoIterator<Item = Range<usize>>,
+    diagnostics: &[Diagnostic<D>],
+) -> Vec<Range<u32>> {
+    let mut values: Vec<_> = ranges
+        .into_iter()
+        .take(MAX_HIGHLIGHTS)
+        .filter(|range| {
+            !range.is_empty()
+                && range.end <= MAX_SOURCE_BYTES
+                && !diagnostics.iter().any(|d| {
+                    if d.range.is_empty() {
+                        range.contains(&d.range.start)
+                    } else {
+                        range.start < d.range.end && d.range.start < range.end
+                    }
+                })
+        })
+        .map(|range| range.start as u32..range.end as u32)
+        .collect();
+    values.sort_unstable_by_key(|range| (range.start, range.end));
+    values.dedup();
+    values
+}
+
 impl<H: Copy + Eq, D> Analysis<H, D> {
+    /// Вызывать только после полной строгой проверки грамматики, если цвет
+    /// Number в данном формате сам означает самостоятельное значение.
+    pub(crate) fn set_numeric_highlights(&mut self, number: H) {
+        let ranges = self
+            .highlights
+            .iter()
+            .filter(|span| span.kind == number)
+            .map(|span| span.range.clone());
+        self.visual_evidence.numbers = confirmed_numbers(ranges, &self.diagnostics);
+    }
+
     pub(crate) fn index_braces(&mut self, source: &str, punctuation: H) {
         self.braces = BraceIndex::build(
             self.highlights
