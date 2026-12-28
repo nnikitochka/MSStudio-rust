@@ -58,6 +58,42 @@ fn tabs_for(model: &ResourcesModel, pane: &Ui, header: Rect) -> bool {
     })
 }
 
+/// Egui Slider горизонтально объединяет дорожку и DragValue, поэтому сам
+/// компонент не умеет переноситься после подписи. Проверяем оставшееся
+/// место для обеих частей по фактическим метрикам числового поля.
+fn resource_volume_control(
+    ui: &mut Ui,
+    label: &str,
+    volume: &mut u8,
+    stop: impl FnOnce(&mut Ui),
+) -> eframe::egui::Response {
+    const MIN_RAIL: f32 = 24.;
+    const MAX_RAIL: f32 = 110.;
+    let value_font = ui.style().drag_value_text_style.resolve(ui.style());
+    let value_text = ui.painter().layout_no_wrap(
+        "100%".to_owned(),
+        value_font,
+        eframe::egui::Color32::PLACEHOLDER,
+    );
+    let value_width = (value_text.size().x + 2. * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+        + ui.spacing().item_spacing.x;
+    let mut draw_slider = |ui: &mut Ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - value_width).clamp(1., MAX_RAIL);
+        ui.add(Slider::new(volume, 0..=100).suffix("%"))
+            .on_hover_text(label)
+    };
+    let mut inline = None;
+    ui.horizontal_wrapped(|ui| {
+        stop(ui);
+        ui.label(label);
+        if ui.available_width() >= MIN_RAIL + value_width {
+            inline = Some(draw_slider(ui));
+        }
+    });
+    inline.unwrap_or_else(|| ui.horizontal(draw_slider).inner)
+}
+
 impl Studio {
     pub(super) fn resource_browser_panel(
         &self,
@@ -202,38 +238,35 @@ impl Studio {
                         t.text(notice),
                     );
                 }
-                controls.horizontal_wrapped(|ui| {
-                    let enabled = model.playing.is_some();
-                    let (hit, _) = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover());
-                    actions.extend(control_action(
-                        ui,
-                        "resource-stop",
-                        hit,
-                        control(
-                            Key::ResourcesStop,
-                            Icon::Stop,
-                            ResourceAction::Stop,
-                            false,
-                            enabled,
-                        ),
-                        t,
-                        self.palette,
-                        15.,
-                    ));
-                    ui.label(t.text(Key::ResourcesVolume));
-                    let mut volume = model.volume;
-                    // У узкой панели регулятор переносится целиком на свою
-                    // строку, а не выходит за clip рядом с подписью.
-                    let width = (ui.available_width() - 42.).clamp(24., 110.);
-                    ui.spacing_mut().slider_width = width;
-                    if ui
-                        .add(Slider::new(&mut volume, 0..=100).suffix("%"))
-                        .on_hover_text(t.text(Key::ResourcesVolume))
-                        .changed()
-                    {
-                        actions.push(Action::Resource(ResourceAction::Volume(volume)));
-                    }
-                });
+                let mut volume = model.volume;
+                if resource_volume_control(
+                    controls,
+                    t.text(Key::ResourcesVolume),
+                    &mut volume,
+                    |ui| {
+                        let enabled = model.playing.is_some();
+                        let (hit, _) = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover());
+                        actions.extend(control_action(
+                            ui,
+                            "resource-stop",
+                            hit,
+                            control(
+                                Key::ResourcesStop,
+                                Icon::Stop,
+                                ResourceAction::Stop,
+                                false,
+                                enabled,
+                            ),
+                            t,
+                            self.palette,
+                            15.,
+                        ));
+                    },
+                )
+                .changed()
+                {
+                    actions.push(Action::Resource(ResourceAction::Volume(volume)));
+                }
                 if model.play_loading || model.playing.is_some() {
                     controls.horizontal_wrapped(|ui| {
                         if model.play_loading {
@@ -524,6 +557,49 @@ impl Studio {
             label
                 .add(eframe::egui::Label::new(name).truncate())
                 .on_hover_text(variant.id.as_ref());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
+    use eframe::egui::{Context, RawInput, pos2};
+
+    #[test]
+    fn resource_volume_keeps_rail_and_numeric_field_inside_narrow_and_wide_panel() {
+        let ctx = Context::default();
+        for (width, compact) in [(114., true), (260., false)] {
+            let _output = ctx.run_headless_ui(RawInput::default(), |root| {
+                let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, 120.));
+                let mut panel = section(
+                    root,
+                    ("volume-fixture", width as u32),
+                    bounds,
+                    Layout::top_down(Align::Min),
+                );
+                let mut volume = 100;
+                let mut stop_rect = Rect::NOTHING;
+                let slider =
+                    resource_volume_control(&mut panel, "Громкость", &mut volume, |ui| {
+                        stop_rect = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover()).0;
+                    });
+                assert!(
+                    slider.rect.right() <= bounds.right() + 0.1,
+                    "slider {:?}, panel {:?}",
+                    slider.rect,
+                    bounds
+                );
+                assert!(slider.rect.width() > 40.);
+                if compact {
+                    assert!(slider.rect.top() >= stop_rect.bottom() - 0.1);
+                } else {
+                    assert!(slider.rect.left() >= stop_rect.right());
+                    assert!(slider.rect.top() < stop_rect.bottom());
+                }
+                assert!(panel.cursor().min.y >= slider.rect.bottom() - 0.1);
+            });
         }
     }
 }
