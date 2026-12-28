@@ -20,6 +20,7 @@ pub(super) struct Job {
 fn failed(work: &BoardWork) -> BoardOutcome {
     match work {
         BoardWork::Full { .. } => BoardOutcome::Full(Err(GraphError::InvalidInput)),
+        BoardWork::Overview { .. } => BoardOutcome::Overview(Err(LayoutError::InvalidInput)),
         BoardWork::Focus { .. } => BoardOutcome::Focus(Err(LayoutError::InvalidInput)),
     }
 }
@@ -65,9 +66,12 @@ impl ProjectIo {
                         };
                         BoardOutcome::Full(outcome)
                     }
-                    BoardWork::Focus { board, center } => {
-                        BoardOutcome::Focus(board.focus(*center, cancelled).map(Arc::new))
+                    BoardWork::Overview { board, mode } => {
+                        BoardOutcome::Overview(board.overview(*mode, cancelled).map(Arc::new))
                     }
+                    BoardWork::Focus { board, center } => BoardOutcome::Focus(
+                        board.dependency_chain(*center, cancelled).map(Arc::new),
+                    ),
                 })
                 .unwrap_or_else(|_| failed(&worker.work));
                 let _ = sender.send(result);
