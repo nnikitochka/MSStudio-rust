@@ -279,6 +279,23 @@ enum CandidateInsertion {
     },
 }
 
+#[cfg(feature = "test-support")]
+impl CompletionCandidate {
+    pub fn sound_catalog_fixture(name: &str, value: bool) -> Self {
+        assert!(msstudio_extensions::canonical_resource_id(name));
+        Self {
+            name: name.to_owned(),
+            right_text: None,
+            insertion: CandidateInsertion::Catalog {
+                source: CatalogSource::MinecraftSounds,
+                value,
+                uppercase: true,
+                lowercase: true,
+            },
+        }
+    }
+}
+
 impl From<String> for CompletionCandidate {
     fn from(name: String) -> Self {
         Self {
@@ -552,6 +569,30 @@ impl CompletionItems {
         self.candidates
             .first()
             .map(|candidate| &candidate.insertion)
+    }
+
+    /// Предварительный допуск клавиатурного текста. После изменения
+    /// `refresh_completion` подтверждает весь неизменный внешний диапазон
+    /// и полный допустимый токен; никакая структурная вставка не наследует
+    /// открытый lookup. Старый ASCII-фильтр материалов сохранён.
+    pub fn accepts_typing(&self, text: &str) -> bool {
+        if text.len() > 256 || text.chars().any(char::is_control) {
+            return false;
+        }
+        match self.insertion() {
+            Some(CandidateInsertion::Catalog {
+                source: CatalogSource::MinecraftSounds,
+                ..
+            }) => text.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'_' | b'-' | b'.' | b':' | b'/')
+            }),
+            Some(CandidateInsertion::Literal(_)) => true,
+            _ => text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        }
     }
 
     fn lowercase(&self) -> bool {

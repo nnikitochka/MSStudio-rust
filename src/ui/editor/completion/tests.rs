@@ -320,6 +320,61 @@ fn lookup_pointer(pos: egui::Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn lookup_resource_id_keeps_live_filter_through_namespace_path_and_dot() {
+    for (source, value, range, caret) in [
+        ("sounds:\n  m\n", false, 10..11, 4),
+        ("sounds:\n  sound: m\n", true, 17..18, 11),
+    ] {
+        let (ctx, mut studio) = seeded_lookup(
+            source,
+            caret,
+            CompletionItems {
+                range,
+                needs_colon: !value,
+                prefix: "m".into(),
+                case: CompletionCase::Preserve,
+                candidates: vec![
+                    CompletionCandidate::sound_catalog_fixture(
+                        "minecraft:entity/foo.bar-baz",
+                        value,
+                    ),
+                    CompletionCandidate::sound_catalog_fixture(
+                        "minecraft:block.stone.break",
+                        value,
+                    ),
+                ],
+            },
+        );
+        for part in [
+            "inecraft", ":", "entity", "/", "foo", ".", "bar", "-", "baz",
+        ] {
+            lookup_frame(&ctx, &mut studio, vec![Event::Text(part.into())])
+                .drop_without_applying_deltas();
+            assert!(
+                studio.completion.popup.is_some(),
+                "lookup closed on {part} (value={value})"
+            );
+        }
+        assert_eq!(studio.completion.popup.as_ref().unwrap().matches, [0]);
+        lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::Tab)]).drop_without_applying_deltas();
+        let text = studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .text;
+        let expected = if value {
+            "sounds:\n  sound: 'minecraft:entity/foo.bar-baz'\n"
+        } else {
+            "sounds:\n  minecraft:entity/foo.bar-baz: \n"
+        };
+        assert_eq!(text.as_ref(), expected);
+    }
+}
+
+#[test]
 fn lookup_mixed_right_metadata_uses_only_that_rows_space() {
     let name_without = "first_synthetic_material_identifier";
     let name_with = "other_synthetic_material_identifier";

@@ -271,7 +271,7 @@ impl Studio {
             return None;
         }
         let allowed = input.commands.iter().all(|command| match command {
-            EditorInput::Type(text) => text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            EditorInput::Type(text) => popup.items.accepts_typing(text),
             EditorInput::Backspace => target.caret > popup.items.range.start,
             EditorInput::Move {
                 direction: EditorMove::Left | EditorMove::Right,
