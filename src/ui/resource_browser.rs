@@ -1,0 +1,530 @@
+//! Браузер ресурсов: типизированные действия, виртуализированные строки,
+//! общая геометрия боковых инструментов. Ни файлового I/O, ни аудиодекода.
+use eframe::egui::{
+    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, Rect, RichText,
+    ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
+};
+
+use super::{
+    Studio,
+    scroll::{self, IslandScrollArea, panel_bottom_margin, tabs},
+    tool_windows::Heading,
+    widgets::{color, control_action, header_divider, section},
+};
+use crate::{
+    localization::Key,
+    presentation::{
+        Action, Control, Icon, PanelId, ResourceAction, ResourceHandle, ResourceTab, ResourcesModel,
+    },
+    theme::metrics,
+};
+
+const ROW: f32 = 26.;
+const INSET: f32 = 8.;
+const TAB_ROLE: &str = "resource-groups";
+
+fn row_id(handle: ResourceHandle) -> (&'static str, u64, u32) {
+    ("resource-row", handle.revision, handle.index)
+}
+
+fn control(
+    label: Key,
+    icon: Icon,
+    action: ResourceAction,
+    selected: bool,
+    enabled: bool,
+) -> Control {
+    Control {
+        label,
+        icon,
+        action: Action::Resource(action),
+        enabled,
+        selected,
+        active: false,
+    }
+}
+
+fn tabs_for(model: &ResourcesModel, pane: &Ui, header: Rect) -> bool {
+    if !pane.is_enabled() {
+        return false;
+    }
+    let scale = pane.pixels_per_point();
+    let key = (model.tab, (header.width() * scale).round(), scale);
+    pane.ctx().data_mut(|data| {
+        let id = eframe::egui::Id::unique("resource-groups-last");
+        let previous = data.get_temp::<(ResourceTab, f32, f32)>(id);
+        data.insert_temp(id, key);
+        previous != Some(key)
+    })
+}
+
+impl Studio {
+    pub(super) fn resource_browser_panel(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        model: &ResourcesModel,
+        actions: &mut Vec<Action>,
+        query_edit: &mut Option<String>,
+    ) {
+        let t = self.localization;
+        let mut pane = section(ui, "resources-pane", rect, Layout::top_down(Align::Min));
+        let header = self.tool_window_heading(
+            &mut pane,
+            rect,
+            Heading {
+                title: t.text(Key::ResourcesTitle),
+                hide: Control {
+                    label: Key::ResourcesHide,
+                    icon: Icon::HideToolWindow,
+                    action: Action::HidePanel(PanelId::Resources),
+                    enabled: true,
+                    selected: false,
+                    active: false,
+                },
+                focus: Action::FocusPanel(PanelId::Resources),
+                maximize: Action::TogglePanelMaximized(PanelId::Resources),
+                active: model.active,
+                title_width: None,
+            },
+            actions,
+        );
+        header_divider(&pane, header, self.palette);
+        let body = rect.with_min_y(header.bottom());
+        let Some(header) = tabs::label_header(&pane, body) else {
+            return;
+        };
+        let reveal = tabs_for(model, &pane, header);
+        tabs::LabelStrip {
+            role: TAB_ROLE,
+            header,
+            palette: self.palette,
+            active: model.active,
+            reveal,
+        }
+        .show(
+            &mut pane,
+            (),
+            [
+                (
+                    ResourceTab::Sounds,
+                    t.text(Key::ResourcesSounds),
+                    model.tab == ResourceTab::Sounds,
+                ),
+                (
+                    ResourceTab::Favorites,
+                    t.text(Key::ResourcesFavorites),
+                    model.tab == ResourceTab::Favorites,
+                ),
+            ],
+            |tab, clicked| {
+                actions.push(if clicked {
+                    Action::Resource(ResourceAction::Tab(tab))
+                } else {
+                    Action::FocusPanel(PanelId::Resources)
+                });
+            },
+        );
+        let body = body.with_min_y(header.bottom()).shrink2(vec2(INSET, INSET));
+        // Поддерживаем общую компрессию островов. При экстремальной ширине
+        // не создаём невидимые активные кнопки, остаются заголовок и лента.
+        if !body.is_positive() || body.width() < 76. || body.height() < ROW {
+            return;
+        }
+        let mut controls = section(
+            &mut pane,
+            "resource-controls",
+            body,
+            Layout::top_down(Align::Min),
+        );
+        let controls_max = (body.height() - 2. * ROW).max(ROW);
+        ScrollArea::vertical()
+            .id_salt("resources-controls-scroll")
+            .max_height(controls_max)
+            .auto_shrink([false, true])
+            .show_island(&mut controls, |controls| {
+                controls.spacing_mut().item_spacing.y = 5.;
+                controls.horizontal_wrapped(|ui| {
+                    if let Some(version) = &model.version {
+                        let caption = format!("{} {version}", t.text(Key::ResourcesVersion));
+                        ui.label(RichText::new(caption).color(color(self.palette.muted)))
+                            .on_hover_text(version.as_ref());
+                        let label = t.text(if model.catalog_ready {
+                            Key::ResourcesReload
+                        } else {
+                            Key::ResourcesRefresh
+                        });
+                        if ui
+                            .add_enabled(!model.loading, Button::new(label).wrap())
+                            .on_hover_text(label)
+                            .clicked()
+                        {
+                            actions.push(Action::Resource(ResourceAction::Refresh));
+                        }
+                    } else {
+                        ui.label(t.text(Key::ResourcesNoVersion));
+                    }
+                });
+                let mut query = model.query.to_string();
+                let search = controls.add_sized(
+                    vec2(controls.available_width(), metrics::DIALOG_CONTROL_HEIGHT),
+                    TextEdit::singleline(&mut query)
+                        .id_salt("resources-search")
+                        .hint_text(t.text(Key::ResourcesSearch))
+                        .char_limit(256),
+                );
+                if search.changed() {
+                    *query_edit = Some(query);
+                    controls.ctx().data_mut(|data| {
+                        data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
+                            "resource-events",
+                            model.tab,
+                        ))
+                    });
+                }
+                if search.has_focus() && !model.active {
+                    actions.push(Action::FocusPanel(PanelId::Resources));
+                }
+                if model.loading {
+                    controls.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(t.text(Key::ResourcesLoading));
+                    });
+                } else if let Some(notice) = model.notice {
+                    controls.colored_label(
+                        color(
+                            if matches!(
+                                notice,
+                                Key::ResourcesLoadFailed | Key::ResourcesPlaybackFailed
+                            ) {
+                                self.palette.danger
+                            } else {
+                                self.palette.muted
+                            },
+                        ),
+                        t.text(notice),
+                    );
+                }
+                controls.horizontal_wrapped(|ui| {
+                    let enabled = model.playing.is_some();
+                    let (hit, _) = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover());
+                    actions.extend(control_action(
+                        ui,
+                        "resource-stop",
+                        hit,
+                        control(
+                            Key::ResourcesStop,
+                            Icon::Stop,
+                            ResourceAction::Stop,
+                            false,
+                            enabled,
+                        ),
+                        t,
+                        self.palette,
+                        15.,
+                    ));
+                    ui.label(t.text(Key::ResourcesVolume));
+                    let mut volume = model.volume;
+                    // У узкой панели регулятор переносится целиком на свою
+                    // строку, а не выходит за clip рядом с подписью.
+                    let width = (ui.available_width() - 42.).clamp(24., 110.);
+                    ui.spacing_mut().slider_width = width;
+                    if ui
+                        .add(Slider::new(&mut volume, 0..=100).suffix("%"))
+                        .on_hover_text(t.text(Key::ResourcesVolume))
+                        .changed()
+                    {
+                        actions.push(Action::Resource(ResourceAction::Volume(volume)));
+                    }
+                });
+                if model.play_loading || model.playing.is_some() {
+                    controls.horizontal_wrapped(|ui| {
+                        if model.play_loading {
+                            ui.spinner();
+                        }
+                        ui.label(t.text(if model.play_loading {
+                            Key::ResourcesVariantLoading
+                        } else {
+                            Key::ResourcesPlaying
+                        }));
+                    });
+                }
+            });
+        let content = body.with_min_y(controls.cursor().min.y.max(body.top()).min(body.bottom()));
+        if content.height() < ROW {
+            return;
+        }
+        self.resource_events(&mut pane, content, model, actions);
+    }
+
+    fn resource_events(
+        &self,
+        pane: &mut Ui,
+        rect: Rect,
+        model: &ResourcesModel,
+        actions: &mut Vec<Action>,
+    ) {
+        if !rect.is_positive() {
+            return;
+        }
+        let owner = model.tab;
+        let (mut list, area) = scroll::section(
+            pane,
+            "resource-events",
+            owner,
+            rect,
+            Layout::top_down(Align::Min),
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .content_margin(Margin {
+                    right: (metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET) as i8,
+                    ..panel_bottom_margin()
+                }),
+            None,
+        );
+        list.spacing_mut().item_spacing.y = 0.;
+        if model.rows.is_empty() {
+            if model.catalog_ready && !model.loading {
+                list.label(self.localization.text(Key::ResourcesNoMatches));
+            }
+            return;
+        }
+        let expanded = model.selected_row.filter(|&index| {
+            model
+                .rows
+                .get(index)
+                .is_some_and(|row| Some(row.handle) == model.selected)
+        });
+        let extra = expanded.map_or(0, |_| model.variants.len().max(1));
+        let count = model.rows.len().saturating_add(extra);
+        area.show_island_rows(&mut list, ROW, count, |ui, rows| {
+            for virtual_index in rows {
+                let i = if let Some(selected) = expanded {
+                    if (selected + 1..=selected + extra).contains(&virtual_index) {
+                        self.resource_variant(ui, model, virtual_index - selected - 1, actions);
+                        continue;
+                    }
+                    if virtual_index > selected + extra {
+                        virtual_index - extra
+                    } else {
+                        virtual_index
+                    }
+                } else {
+                    virtual_index
+                };
+                let Some(row) = model.rows.get(i) else {
+                    break;
+                };
+                let (bounds, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                if !bounds.is_positive() {
+                    continue;
+                }
+                let action_left = (bounds.right() - 2. * ROW).max(bounds.left());
+                let label_rect = bounds.with_max_x(action_left);
+                let response = ui.interact(
+                    label_rect,
+                    ui.make_persistent_id(row_id(row.handle)),
+                    Sense::click(),
+                );
+                let selected = model.selected == Some(row.handle);
+                response.widget_info(|| {
+                    eframe::egui::WidgetInfo::selected(
+                        eframe::egui::Role::Button,
+                        ui.is_enabled(),
+                        selected,
+                        row.id.as_ref(),
+                    )
+                });
+                if selected || response.hovered() {
+                    let fill = if selected {
+                        if model.active {
+                            self.palette.selection
+                        } else {
+                            self.palette.inactive_selection
+                        }
+                    } else {
+                        self.palette.row_hover
+                    };
+                    ui.painter()
+                        .rect_filled(bounds, metrics::CONTROL_RADIUS, color(fill));
+                }
+                if label_rect.width() > 8. {
+                    // Clipped galley avoids changing layout to fit a long namespace.
+                    let text = ui.painter().layout_no_wrap(
+                        row.id.to_string(),
+                        FontId::proportional(metrics::BODY_SIZE),
+                        color(if row.available {
+                            self.palette.primary
+                        } else {
+                            self.palette.muted
+                        }),
+                    );
+                    ui.painter()
+                        .with_clip_rect(label_rect.shrink2(vec2(4., 0.)).intersect(ui.clip_rect()))
+                        .galley(
+                            label_rect.left_center() + vec2(4., -text.size().y * 0.5),
+                            text,
+                            color(self.palette.primary),
+                        );
+                }
+                if response.clicked_by(eframe::egui::PointerButton::Primary) {
+                    response.request_focus();
+                }
+                if response.clicked() {
+                    actions.push(Action::Resource(ResourceAction::Select(row.handle)));
+                } else if response.has_focus() && !model.active {
+                    actions.push(Action::FocusPanel(PanelId::Resources));
+                }
+                if response.has_focus() && ui.is_enabled() {
+                    let target = ui.input_mut(|input| {
+                        if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowUp) {
+                            Some(i.saturating_sub(1))
+                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowDown) {
+                            Some((i + 1).min(model.rows.len() - 1))
+                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::Home) {
+                            Some(0)
+                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::End) {
+                            Some(model.rows.len() - 1)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(target) = target.filter(|&target| target != i) {
+                        let handle = model.rows[target].handle;
+                        actions.push(Action::Resource(ResourceAction::Select(handle)));
+                        let id = ui.make_persistent_id(row_id(handle));
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                        ui.scroll_to_rect_animation(
+                            bounds
+                                .translate(vec2(0., (target as f32 - virtual_index as f32) * ROW)),
+                            None,
+                            ScrollAnimation::none(),
+                        );
+                    }
+                }
+                response.on_hover_text(row.id.as_ref());
+                let copy_rect = bounds
+                    .with_min_x(action_left)
+                    .with_max_x((action_left + ROW).min(bounds.right()));
+                let favorite_rect = bounds.with_min_x(copy_rect.right());
+                for (id, hit, spec) in [
+                    (
+                        "copy",
+                        copy_rect,
+                        control(
+                            Key::ResourcesCopyId,
+                            Icon::Copy,
+                            ResourceAction::CopyId(row.handle),
+                            false,
+                            true,
+                        ),
+                    ),
+                    (
+                        "favorite",
+                        favorite_rect,
+                        control(
+                            if row.favorite {
+                                Key::ResourcesFavoriteRemove
+                            } else {
+                                Key::ResourcesFavoriteAdd
+                            },
+                            Icon::Favorite,
+                            ResourceAction::ToggleFavorite(row.handle),
+                            row.favorite,
+                            row.favorite || row.available,
+                        ),
+                    ),
+                ] {
+                    if hit.width() >= 16. {
+                        actions.extend(control_action(
+                            ui,
+                            (id, row.handle.revision, row.handle.index),
+                            hit,
+                            spec,
+                            self.localization,
+                            self.palette,
+                            15.,
+                        ));
+                    }
+                }
+            }
+        });
+    }
+
+    fn resource_variant(
+        &self,
+        ui: &mut Ui,
+        model: &ResourcesModel,
+        index: usize,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(handle) = model.selected else {
+            return;
+        };
+        let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let bounds = bounds.with_min_x((bounds.left() + INSET).min(bounds.right()));
+        let Some(variant) = model.variants.get(index) else {
+            let mut label = section(
+                ui,
+                "resource-variant-empty",
+                bounds,
+                Layout::left_to_right(Align::Center),
+            );
+            label.add(
+                eframe::egui::Label::new(self.localization.text(Key::ResourcesVariantUnavailable))
+                    .truncate(),
+            );
+            return;
+        };
+        let active = model.playing == Some((handle, variant.index));
+        let button = bounds.with_max_x((bounds.left() + ROW).min(bounds.right()));
+        actions.extend(control_action(
+            ui,
+            ("variant-play", handle.revision, handle.index, variant.index),
+            button,
+            control(
+                if active {
+                    Key::ResourcesStop
+                } else if variant.available {
+                    Key::ResourcesPlay
+                } else {
+                    Key::ResourcesVariantUnavailable
+                },
+                if active { Icon::Stop } else { Icon::Run },
+                if active {
+                    ResourceAction::Stop
+                } else {
+                    ResourceAction::Play(handle, variant.index)
+                },
+                active,
+                active || variant.available,
+            ),
+            self.localization,
+            self.palette,
+            14.,
+        ));
+        let label_rect = bounds.with_min_x(button.right());
+        if label_rect.is_positive() {
+            let mut label = section(
+                ui,
+                (
+                    "variant-label",
+                    handle.revision,
+                    handle.index,
+                    variant.index,
+                ),
+                label_rect,
+                Layout::left_to_right(Align::Center),
+            );
+            let name = RichText::new(variant.id.as_ref()).color(color(if variant.available {
+                self.palette.primary
+            } else {
+                self.palette.muted
+            }));
+            label
+                .add(eframe::egui::Label::new(name).truncate())
+                .on_hover_text(variant.id.as_ref());
+        }
+    }
+}

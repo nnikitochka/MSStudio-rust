@@ -162,6 +162,14 @@ impl Presentation {
                     .restore_panels
                     .is_some_and(|(visible, _)| visible[PanelId::Configuration.index()]),
             },
+            resources: crate::domain::session::SidePanelState {
+                visible: self.panel_visible(PanelId::Resources),
+                width: self.sizes.resources_width,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Resources.index()]),
+            },
+            resource_tab: self.resource_tab(),
             plugins: crate::domain::session::SidePanelState {
                 visible: self.visible[3],
                 width: self.sizes.plugins_width,
@@ -214,13 +222,14 @@ impl Presentation {
                 && !state.problems.visible
                 && !state.server.visible
                 && !state.colors.visible,
-            state.logs.visible && !state.configuration.visible,
+            state.logs.visible && !state.configuration.visible && !state.resources.visible,
             state.plugins.visible,
             false,
             state.problems.visible && !state.server.visible && !state.colors.visible,
             state.server.visible && !state.colors.visible,
-            state.configuration.visible,
+            state.configuration.visible && !state.resources.visible,
             state.colors.visible,
+            state.resources.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -236,6 +245,8 @@ impl Presentation {
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.sizes
             .resize(PanelId::Configuration, state.configuration.width);
+        self.sizes.resize(PanelId::Resources, state.resources.width);
+        self.restore_resource_tab(state.resource_tab);
         self.maximized_panel = state
             .maximized
             .and_then(from_saved_panel)
@@ -256,15 +267,18 @@ impl Presentation {
                     && !state.problems.restore_visible
                     && !state.server.restore_visible
                     && !state.colors.restore_visible,
-                state.logs.restore_visible && !state.configuration.restore_visible,
+                state.logs.restore_visible
+                    && !state.configuration.restore_visible
+                    && !state.resources.restore_visible,
                 state.plugins.restore_visible,
                 false,
                 state.problems.restore_visible
                     && !state.server.restore_visible
                     && !state.colors.restore_visible,
                 state.server.restore_visible && !state.colors.restore_visible,
-                state.configuration.restore_visible,
+                state.configuration.restore_visible && !state.resources.restore_visible,
                 state.colors.restore_visible,
+                state.resources.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -345,6 +359,7 @@ impl Presentation {
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
         self.color_presets = state.color_presets;
+        self.restore_resource_favorites(state.resource_favorites);
         self.colors = None;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
@@ -385,6 +400,7 @@ impl Presentation {
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             color_presets: self.color_presets.clone(),
+            resource_favorites: self.resource_favorites().to_vec(),
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),
@@ -430,6 +446,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
         PanelId::Configuration => SessionPanel::Configuration,
+        PanelId::Resources => SessionPanel::Resources,
         PanelId::Plugins => SessionPanel::Plugins,
         PanelId::Problems => SessionPanel::Problems,
         PanelId::Server => SessionPanel::Server,
@@ -443,6 +460,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Terminal => Some(PanelId::Terminal),
         SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Configuration => Some(PanelId::Configuration),
+        SessionPanel::Resources => Some(PanelId::Resources),
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Problems => Some(PanelId::Problems),
         SessionPanel::Server => Some(PanelId::Server),
@@ -528,6 +546,54 @@ mod tests {
             ),
             (2700, 3900, 5100)
         );
+    }
+
+    #[test]
+    fn resource_panel_keeps_width_tab_and_favorites_across_hide_and_restore() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Configuration, 377));
+        state.dispatch(Action::ResizePanel(PanelId::Logs, 285));
+        state.dispatch(Action::ActivatePanel(PanelId::Resources));
+        state.dispatch(Action::ResizePanel(PanelId::Resources, 428));
+        state.restore_resource_tab(crate::domain::session::ResourceTab::Favorites);
+        state.restore_resource_favorites(vec!["minecraft:entity.generic.eat".into()]);
+        let model = state.model();
+        assert!(model.resources.is_some());
+        assert!(
+            model.configuration.is_none() && model.logs.is_none() && model.notifications.is_none()
+        );
+        assert_eq!(model.focus, FocusTarget::Panel(PanelId::Resources));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Resources));
+        state.dispatch(Action::ToggleAllPanels);
+        let saved = state.panel_session();
+        assert!(saved.resources.restore_visible && !saved.resources.visible);
+        assert_eq!(
+            saved.resource_tab,
+            crate::domain::session::ResourceTab::Favorites
+        );
+        assert_eq!(
+            state
+                .session_snapshot(WindowState::default())
+                .resource_favorites,
+            vec![String::from("minecraft:entity.generic.eat")]
+        );
+        let mut restored = Presentation::default();
+        restored.apply_panel_session(&saved);
+        restored.dispatch(Action::ToggleAllPanels);
+        let model = restored.model();
+        assert!(model.resources.is_some());
+        assert_eq!(model.maximized_panel, Some(PanelId::Resources));
+        assert_eq!(model.sizes.resources_width, 428);
+        assert_eq!(
+            restored.resource_tab(),
+            crate::domain::session::ResourceTab::Favorites
+        );
+        restored.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        assert!(restored.model().resources.is_none());
+        assert_eq!(restored.model().sizes.configuration_width, 377);
+        restored.dispatch(Action::ActivatePanel(PanelId::Resources));
+        assert_eq!(restored.model().sizes.resources_width, 428);
+        assert_eq!(restored.model().sizes.logs_width, 285);
     }
 
     #[test]

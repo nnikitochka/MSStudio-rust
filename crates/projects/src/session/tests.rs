@@ -62,6 +62,7 @@ fn example(project: &Project) -> SessionState {
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
+        resource_favorites: Vec::new(),
         color_presets: Default::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
@@ -110,6 +111,8 @@ fn example(project: &Project) -> SessionState {
             details_size: 190,
             logs: Default::default(),
             configuration: Default::default(),
+            resources: Default::default(),
+            resource_tab: Default::default(),
             plugins: Default::default(),
             problems: Default::default(),
             server: Default::default(),
@@ -518,6 +521,57 @@ fn configuration_session_is_optional_and_normalizes_right_panel_conflicts() {
     assert_eq!(state, loaded);
     state.configuration.width = MAX_SIDE_WIDTH + 1;
     assert!(!state.valid_sizes());
+}
+
+#[test]
+fn resources_right_island_restores_only_owner_and_keeps_old_profiles() {
+    let mut old = serde_json::to_value(SessionState::default()).unwrap();
+    let object = old["panels"].as_object_mut().unwrap();
+    object.remove("resources");
+    object.remove("resource_tab");
+    old.as_object_mut().unwrap().remove("resource_favorites");
+    let old: SessionState = serde_json::from_value(old).unwrap();
+    assert_eq!(old.panels.resources, SidePanelState::default());
+    assert_eq!(old.panels.resource_tab, ResourceTab::Sounds);
+    assert!(old.resource_favorites.is_empty());
+
+    let mut state = old;
+    state.panels.resources = SidePanelState {
+        visible: true,
+        width: 437,
+        restore_visible: true,
+    };
+    state.panels.configuration = SidePanelState {
+        visible: true,
+        width: 321,
+        restore_visible: true,
+    };
+    state.panels.logs = SidePanelState {
+        visible: true,
+        width: 295,
+        restore_visible: true,
+    };
+    state.panels.focus = Some(SessionPanel::Resources);
+    state.panels.maximized = Some(SessionPanel::Resources);
+    state.panels.resource_tab = ResourceTab::Favorites;
+    state.panels.restore = Some(([false, false, false], Some(SessionPanel::Resources)));
+    state.resource_favorites = vec![
+        "minecraft:entity.generic.eat".into(),
+        "minecraft:entity.generic.drink".into(),
+    ];
+    assert!(state.retire_file_details());
+    assert!(state.panels.resources.visible && state.panels.resources.restore_visible);
+    assert!(!state.panels.logs.visible && !state.panels.configuration.visible);
+    assert!(!state.panels.logs.restore_visible && !state.panels.configuration.restore_visible);
+    assert_eq!(state.panels.resources.width, 437);
+    assert_eq!(state.panels.configuration.width, 321);
+    assert_eq!(state.panels.logs.width, 295);
+    assert!(state.validate().is_ok());
+    let restored: SessionState =
+        serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(restored, state);
+    state.panels.resources.width = MAX_SIDE_WIDTH + 1;
+    assert!(!state.panels.valid_sizes());
 }
 
 #[test]

@@ -12,6 +12,7 @@ use super::{
 struct WorkbenchInputs {
     log_queries: Vec<crate::presentation::LogQueryEdit>,
     configuration_secrets: Vec<crate::presentation::ConfigurationSecretInput>,
+    resource_query: Option<String>,
     color_actions: Vec<msstudio_app::color_workbench::Action>,
 }
 
@@ -614,6 +615,12 @@ impl Studio {
         } else {
             self.presentation.dismiss_configuration_context();
         }
+        if !project::drag::captured(ui.ctx())
+            && let Some(query) = inputs.resource_query
+        {
+            let effect = self.presentation.set_resource_query(query);
+            self.apply_effect(ui.ctx(), effect);
+        }
         for action in inputs.color_actions {
             let effect = self.presentation.dispatch_colors(action);
             self.apply_effect(ui.ctx(), effect);
@@ -708,6 +715,7 @@ impl Studio {
                 ("workbench.right-rail", Some(layout.right_rail)),
                 ("workbench.project", layout.project),
                 ("workbench.configuration", layout.configuration),
+                ("workbench.resources", layout.resources),
                 ("workbench.logs", layout.logs),
                 ("workbench.editor", Some(layout.editor)),
                 ("workbench.terminal", layout.terminal),
@@ -741,6 +749,9 @@ impl Studio {
         }
         if let (Some(rect), Some(panel)) = (layout.configuration, &model.configuration) {
             self.configuration_panel(ui, rect, panel, actions, &mut inputs.configuration_secrets);
+        }
+        if let (Some(rect), Some(panel)) = (layout.resources, &model.resources) {
+            self.resource_browser_panel(ui, rect, panel, actions, &mut inputs.resource_query);
         }
         if let (Some(rect), Some(panel)) = (layout.logs, &model.logs) {
             self.logs_panel(ui, rect, panel, actions, &mut inputs.log_queries);
