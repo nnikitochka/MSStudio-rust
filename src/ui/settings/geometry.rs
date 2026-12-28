@@ -522,9 +522,7 @@ impl Geometry {
         }
         // Заголовок не отбирает захват у рамки и углов. Полоса разделителя
         // касается только тела диалога, а не заголовка или кнопок.
-        let title = header
-            .intersect(outer.shrink(EDGE))
-            .with_min_y(header.top().max(outer.top() + CORNER));
+        let title = header.intersect(outer.shrink2(vec2(CORNER, EDGE)));
         ui.interact(title, Gesture::Move.id(id), Sense::DRAG)
             .on_hover_and_drag_cursor(CursorIcon::Move);
         if divider.is_positive() && self.sidebar.max > self.sidebar.min {

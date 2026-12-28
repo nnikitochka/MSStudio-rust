@@ -976,6 +976,10 @@ mod tests {
             let rect = Rect::from_min_size(pos2(10., 10.), default_size(viewport));
             let layout = settings_layout(rect, geometry::Sidebar::new(rect.width(), 193., None));
             assert!(layout.side.right() < layout.main.left());
+            assert_eq!(layout.divider.left(), layout.side.right());
+            assert_eq!(layout.divider.right(), layout.main.left());
+            assert_eq!(layout.divider.top(), layout.main.top());
+            assert_eq!(layout.divider.bottom(), layout.main.bottom());
             assert!(layout.main.bottom() <= layout.footer.top());
             assert!(layout.header.bottom() < layout.main.top());
             for (i, button) in layout.buttons.iter().enumerate() {
