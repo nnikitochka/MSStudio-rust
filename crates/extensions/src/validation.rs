@@ -157,7 +157,7 @@ pub(crate) fn scalar_violation(scalar: &Scalar<'_>, constraint: &Constraint) -> 
         }))
         .then_some(Reason::OneOf),
         (Constraint::Integer { min, max }, Scalar::Integer(value)) => {
-            (!(min..=max).contains(value)).then_some(Reason::OutOfRange)
+            (!(*min..=*max).contains(value)).then_some(Reason::OutOfRange)
         }
         (Constraint::Number { min, max }, Scalar::Integer(value)) => {
             (!(*min..=*max).contains(&(*value as f64))).then_some(Reason::OutOfRange)
