@@ -76,7 +76,10 @@ fn java_path(root: &PinnedDir, configured: Option<&JavaRuntime>) -> Result<Execu
         Some(JavaRuntime::Local(path)) => resolve(path)
             .filter(|exe| inside(&exe.path, path) && inside(path, &exe.path))
             .ok_or(Failure::Java),
-        _ => env::var_os("PATH")
+        // Не разрешаем reparse-ссылки обходом проверки закреплённых компонентов
+        // и не подменяем явный выбор запуском из PATH.
+        Some(JavaRuntime::Alias(_)) => Err(Failure::Java),
+        None | Some(JavaRuntime::Path) => env::var_os("PATH")
             .into_iter()
             .flat_map(|paths| env::split_paths(&paths).take(128).collect::<Vec<_>>())
             .filter(|directory| directory.is_absolute())

@@ -1,6 +1,8 @@
 //! Настройки конкретной сборки; аргументы — отдельные строки argv, не shell.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use super::JavaCandidate;
 
 pub const MIN_MEMORY_MB: u32 = 128;
 pub const MAX_MEMORY_MB: u32 = 65536;
@@ -36,6 +38,33 @@ pub enum JavaRuntime {
     #[default]
     Path,
     Local(#[serde(with = "super::stored_path")] PathBuf),
+    /// Явно выбранная стабильная ссылка на каталог установленной JVM.
+    Alias(#[serde(with = "super::stored_path")] PathBuf),
+}
+
+impl JavaRuntime {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Path => None,
+            Self::Local(path) | Self::Alias(path) => Some(path.as_path()),
+        }
+    }
+
+    pub fn for_candidate(candidate: &JavaCandidate) -> Self {
+        if candidate.alias {
+            Self::Alias(candidate.path.clone())
+        } else {
+            Self::Local(candidate.path.clone())
+        }
+    }
+
+    pub fn matches_candidate(&self, candidate: &JavaCandidate) -> bool {
+        match self {
+            Self::Path => false,
+            Self::Local(path) => !candidate.alias && path == &candidate.path,
+            Self::Alias(path) => candidate.alias && path == &candidate.path,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -144,7 +173,7 @@ impl ServerRunSettings {
         {
             return Err(RunSettingsError::Arguments);
         }
-        if let JavaRuntime::Local(path) = &self.java
+        if let Some(path) = self.java.path()
             && (!path.is_absolute()
                 || path.as_os_str().len() > MAX_RUN_ROW_BYTES
                 || path
@@ -228,6 +257,9 @@ fn jvm_option(value: &str) -> bool {
             .is_some_and(|tail| !tail.is_empty())
     })
 }
+
+#[cfg(test)]
+mod alias_tests;
 
 #[cfg(test)]
 mod tests {

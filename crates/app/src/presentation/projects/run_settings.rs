@@ -52,7 +52,7 @@ pub enum RunSettingsAction {
     Add(ArgumentTable),
     Remove(ArgumentTable),
     Move(ArgumentTable, i8),
-    SelectJava(Option<PathBuf>),
+    SelectJava(JavaRuntime),
     RefreshJava,
     Browse(&'static str),
     JavaPath(String),
@@ -326,15 +326,15 @@ impl Presentation {
                     }
                 }
             }
-            RunSettingsAction::SelectJava(None) => dialog.draft.java = JavaRuntime::Path,
-            RunSettingsAction::SelectJava(Some(path)) => {
+            RunSettingsAction::SelectJava(selection) => {
                 let found = dialog.candidates.as_deref().map_or(&[][..], Vec::as_slice);
-                if found
-                    .iter()
-                    .chain(&dialog.manually_added)
-                    .any(|candidate| candidate.path == path)
+                if selection == JavaRuntime::Path
+                    || found
+                        .iter()
+                        .chain(&dialog.manually_added)
+                        .any(|candidate| selection.matches_candidate(candidate))
                 {
-                    dialog.draft.java = JavaRuntime::Local(path);
+                    dialog.draft.java = selection;
                 }
             }
             RunSettingsAction::JavaPath(path) => {
@@ -393,6 +393,7 @@ impl Presentation {
         &mut self,
         task: RunSettingsTask,
         result: Result<Option<ServerRunSettings>, ProjectError>,
+        configured_java: Option<JavaCandidate>,
     ) -> Effect {
         if !self.accepts_run_settings(&task) {
             return Effect::Changed;
@@ -409,6 +410,20 @@ impl Presentation {
             {
                 dialog.expected = settings.clone();
                 dialog.draft = settings.unwrap_or_else(ServerRunSettings::legacy);
+                if let JavaRuntime::Local(path) = &dialog.draft.java {
+                    let candidate = configured_java
+                        .filter(|candidate| dialog.draft.java.matches_candidate(candidate))
+                        .unwrap_or_else(|| JavaCandidate {
+                            path: path.clone(),
+                            label: self
+                                .localization
+                                .text(Key::RunSettingsJavaSavedUnknown)
+                                .to_owned(),
+                            release: None,
+                            alias: false,
+                        });
+                    dialog.manually_added.push(candidate);
+                }
                 if dialog.draft.program.is_empty() {
                     dialog.draft.program.clone_from(&dialog.default_program);
                 }
@@ -569,6 +584,7 @@ mod tests {
         state.complete_project(crate::presentation::ProjectCompletion::RunSettingsLoaded {
             task: task.clone(),
             result: repo.load_run_settings(project.id(), &binding),
+            configured_java: None,
         });
         assert_eq!(
             state.run_settings_model().unwrap().draft.jvm,
@@ -606,6 +622,7 @@ mod tests {
         state.complete_project(crate::presentation::ProjectCompletion::RunSettingsLoaded {
             task,
             result: Ok(None),
+            configured_java: None,
         });
         assert!(!state.run_settings_model().unwrap().draft.maximum.enabled);
         state.dispatch_run_settings(RunSettingsAction::Reset);

@@ -5,8 +5,8 @@ use super::documents::{
 };
 use super::{ChooseDirectory, batch, deletion, file_copy, movement, naming, undo};
 use crate::domain::projects::{
-    MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId, ProjectRepository,
-    RecoveryRepository, RootMaintenance, TrashRepository,
+    JavaRuntime, MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId,
+    ProjectRepository, RecoveryRepository, RootMaintenance, TrashRepository, validate_local_java,
 };
 use crate::presentation::{ProjectCompletion, ProjectOperation, RootChange, RootUpdate};
 use crate::workspace::{LoadedDocument, Workspace};
@@ -24,7 +24,24 @@ pub(super) fn execute(
         ProjectOperation::LoadRunSettings(task) => {
             let result =
                 repository.and_then(|repo| repo.load_run_settings(task.project, &task.binding));
-            ProjectCompletion::RunSettingsLoaded { task, result }
+            // Переоткрытие настроек знает ровно один уже сохранённый путь.
+            // Это не системное сканирование и не разрешение на запуск.
+            let configured_java =
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|settings| match &settings.java {
+                        JavaRuntime::Local(path) => validate_local_java(path, task.binding.path())
+                            .ok()
+                            .filter(|candidate| candidate.path == *path),
+                        JavaRuntime::Path | JavaRuntime::Alias(_) => None,
+                    });
+            ProjectCompletion::RunSettingsLoaded {
+                task,
+                result,
+                configured_java,
+            }
         }
         ProjectOperation::DiscoverRunJava(task) => {
             let candidates = crate::domain::projects::discover_java(task.binding.path());

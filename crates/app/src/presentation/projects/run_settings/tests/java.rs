@@ -61,6 +61,7 @@ fn open(state: &mut Presentation, root: ServerRootId) -> RunSettingsTask {
     state.complete_project(ProjectCompletion::RunSettingsLoaded {
         task: task.clone(),
         result: Ok(None),
+        configured_java: None,
     });
     task
 }
@@ -70,6 +71,7 @@ fn found(path: PathBuf, label: &str) -> JavaCandidate {
         path,
         label: label.to_owned(),
         release: None,
+        alias: false,
     }
 }
 
@@ -133,7 +135,9 @@ fn java_refresh_preserves_explicit_selection_without_reintroducing_missing_insta
         task: task.clone(),
         candidates: vec![old.clone()],
     });
-    state.dispatch_run_settings(RunSettingsAction::SelectJava(Some(old.path.clone())));
+    state.dispatch_run_settings(RunSettingsAction::SelectJava(JavaRuntime::Local(
+        old.path.clone(),
+    )));
     assert!(matches!(
         state.dispatch_run_settings(RunSettingsAction::RefreshJava),
         Effect::Project(ProjectOperation::DiscoverRunJava(ref current)) if current == &task
@@ -163,4 +167,80 @@ fn java_refresh_preserves_explicit_selection_without_reintroducing_missing_insta
     assert_eq!(model.candidates, Some(std::slice::from_ref(&newer)));
     assert_eq!(model.manually_added, std::slice::from_ref(&explicit));
     assert_eq!(model.draft.java, JavaRuntime::Local(explicit.path));
+}
+
+#[test]
+fn java_alias_choice_is_typed_and_does_not_change_on_refresh() {
+    let area = TestArea::new();
+    let (mut state, root) = setup(area.path());
+    let task = open(&mut state, root);
+    state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+    let mut alias = found(area.path().join("current/bin/java"), "Java 21");
+    alias.alias = true;
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: task.clone(),
+        candidates: vec![alias.clone()],
+    });
+    state.dispatch_run_settings(RunSettingsAction::SelectJava(JavaRuntime::Local(
+        alias.path.clone(),
+    )));
+    assert_eq!(
+        state.run_settings_model().unwrap().draft.java,
+        JavaRuntime::Path
+    );
+    let selection = JavaRuntime::Alias(alias.path.clone());
+    state.dispatch_run_settings(RunSettingsAction::SelectJava(selection.clone()));
+    assert_eq!(state.run_settings_model().unwrap().draft.java, selection);
+
+    state.dispatch_run_settings(RunSettingsAction::RefreshJava);
+    alias.label = "Java 25".to_owned();
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task,
+        candidates: vec![alias],
+    });
+    let Effect::Project(ProjectOperation::SaveRunSettings { settings, .. }) =
+        state.dispatch_run_settings(RunSettingsAction::Save)
+    else {
+        panic!("сохранение должно передать выбранную ссылку");
+    };
+    assert_eq!(settings.java, selection);
+}
+
+#[test]
+fn saved_concrete_java_remains_selectable_even_outside_scan_or_if_missing() {
+    let area = TestArea::new();
+    let (mut state, root) = setup(area.path());
+    let path = area.path().join("custom/bin/java");
+    let selection = JavaRuntime::Local(path.clone());
+    for available in [true, false] {
+        let Effect::Project(ProjectOperation::LoadRunSettings(task)) =
+            state.dispatch(Action::OpenRunSettings(root))
+        else {
+            panic!("переоткрытие должно прочитать сохранённый выбор");
+        };
+        let configured_java = available.then(|| found(path.clone(), "Stored VM"));
+        state.complete_project(ProjectCompletion::RunSettingsLoaded {
+            task: task.clone(),
+            result: Ok(Some(ServerRunSettings {
+                java: selection.clone(),
+                ..Default::default()
+            })),
+            configured_java,
+        });
+        state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+        state.complete_project(ProjectCompletion::RunJavaDiscovered {
+            task,
+            candidates: Vec::new(),
+        });
+        let model = state.run_settings_model().unwrap();
+        assert_eq!(model.draft.java, selection);
+        assert!(model.candidates.unwrap().is_empty());
+        assert_eq!(model.manually_added.len(), 1);
+        assert!(selection.matches_candidate(&model.manually_added[0]));
+        assert_eq!(model.manually_added[0].label == "Stored VM", available);
+        state.dispatch_run_settings(RunSettingsAction::SelectJava(JavaRuntime::Path));
+        state.dispatch_run_settings(RunSettingsAction::SelectJava(selection.clone()));
+        assert_eq!(state.run_settings_model().unwrap().draft.java, selection);
+        state.dispatch_run_settings(RunSettingsAction::Cancel);
+    }
 }

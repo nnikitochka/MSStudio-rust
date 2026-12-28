@@ -546,6 +546,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                 path: candidate.clone(),
                 label: "JDK 21 (fixture)".into(),
                 release: None,
+                alias: false,
             }];
             let java_path = if run.variant == "long-path" {
                 draft.java = msstudio::projects::JavaRuntime::Local(candidate);

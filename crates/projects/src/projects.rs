@@ -52,7 +52,8 @@ pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCop
 pub use file_entry::same_name as same_entry_name;
 pub use import::{ImportConflicts, ImportMode};
 pub use java_discovery::{
-    JavaCandidate, JavaRelease, discover_java, sort_java_candidates, validate_local_java,
+    JavaCandidate, JavaRelease, discover_java, resolve_alias_java, sort_java_candidates,
+    validate_local_java,
 };
 pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,

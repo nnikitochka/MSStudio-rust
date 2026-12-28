@@ -25,7 +25,7 @@ impl Studio {
         let t = self.localization;
         ui.label(t.text(Key::RunSettingsJavaHint));
         self.java_choices(ui, model, actions);
-        if let JavaRuntime::Local(path) = &model.draft.java {
+        if let Some(path) = model.draft.java.path() {
             let path = display_native_path(path);
             ui.add(egui::Label::new(&path).truncate())
                 .on_hover_text(&path);
@@ -57,11 +57,10 @@ impl Studio {
         let detected = model.candidates.unwrap_or_default();
         let label = match &model.draft.java {
             JavaRuntime::Path => t.text(Key::RunSettingsJavaNone).to_owned(),
-            JavaRuntime::Local(path) => model
-                .manually_added
+            JavaRuntime::Local(path) | JavaRuntime::Alias(path) => detected
                 .iter()
-                .chain(detected)
-                .find(|row| row.path == *path)
+                .chain(model.manually_added)
+                .find(|row| model.draft.java.matches_candidate(row))
                 .map_or_else(|| display_native_path(path), |row| row.label.clone()),
         };
         const COMBO: &str = "run-settings-java";
@@ -104,15 +103,19 @@ impl Studio {
         let manual: Vec<_> = model
             .manually_added
             .iter()
-            .filter(|candidate| !detected.iter().any(|row| row.path == candidate.path))
+            .filter(|candidate| {
+                !detected
+                    .iter()
+                    .any(|row| row.path == candidate.path && row.alias == candidate.alias)
+            })
             .collect();
         let installations = || detected.iter().chain(manual.iter().copied());
         let last = detected.len() + manual.len(); // Строка 0 — PATH.
         let saved = ui.ctx().data(|data| data.get_temp::<usize>(cursor_id));
         let current = match &model.draft.java {
             JavaRuntime::Path => 0,
-            JavaRuntime::Local(path) => installations()
-                .position(|candidate| &candidate.path == path)
+            selection => installations()
+                .position(|candidate| selection.matches_candidate(candidate))
                 .map_or(0, |index| index + 1),
         };
         let mut cursor = saved.unwrap_or(current).min(last);
@@ -139,39 +142,43 @@ impl Studio {
         if cursor == 0 && reveal {
             reveal_java_row(&path);
         }
-        let mut choice = path.clicked().then_some(None);
+        let mut choice = path.clicked().then_some(JavaRuntime::Path);
+        let style = JavaRowStyle {
+            icon_color: self.palette.icon,
+            alias_hint: t.text(Key::RunSettingsJavaAlias),
+        };
         ui.separator();
         ui.weak(t.text(Key::RunSettingsJavaDetected));
         if detected.is_empty() {
             ui.add(egui::Label::new(t.text(Key::RunSettingsJavaNotFound)).truncate());
-        } else if let Some(path) =
-            show_java_rows(ui, detected.iter(), 1, cursor, reveal, self.palette.icon)
+        } else if let Some(selection) =
+            show_java_rows(ui, detected.iter(), 1, cursor, reveal, style)
         {
-            choice = Some(Some(path));
+            choice = Some(selection);
         }
         if !manual.is_empty() {
             ui.separator();
             ui.weak(t.text(Key::RunSettingsJavaManual));
-            if let Some(path) = show_java_rows(
+            if let Some(selection) = show_java_rows(
                 ui,
                 manual.iter().copied(),
                 detected.len() + 1,
                 cursor,
                 reveal,
-                self.palette.icon,
+                style,
             ) {
-                choice = Some(Some(path));
+                choice = Some(selection);
             }
         }
         if enter && choice.is_none() {
-            choice = Some(
-                cursor
-                    .checked_sub(1)
-                    .and_then(|index| installations().nth(index).map(|row| row.path.clone())),
-            );
+            choice = if let Some(index) = cursor.checked_sub(1) {
+                installations().nth(index).map(JavaRuntime::for_candidate)
+            } else {
+                Some(JavaRuntime::Path)
+            };
         }
-        if let Some(path) = choice {
-            actions.push(RunSettingsAction::SelectJava(path));
+        if let Some(selection) = choice {
+            actions.push(RunSettingsAction::SelectJava(selection));
             ui.close();
         }
     }
@@ -282,26 +289,32 @@ fn reveal_java_row(response: &egui::Response) {
     response.scroll_to_me(None);
 }
 
+#[derive(Clone, Copy)]
+struct JavaRowStyle<'a> {
+    icon_color: u32,
+    alias_hint: &'a str,
+}
+
 fn show_java_rows<'a>(
     ui: &mut Ui,
     candidates: impl Iterator<Item = &'a JavaCandidate>,
     first: usize,
     cursor: usize,
     reveal: bool,
-    icon_color: u32,
-) -> Option<std::path::PathBuf> {
+    style: JavaRowStyle<'_>,
+) -> Option<JavaRuntime> {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
         ui.spacing_mut().button_padding.y = 2.;
         let mut chosen = None;
         for (index, candidate) in candidates.enumerate() {
             let selected = first + index == cursor;
-            let response = java_row(ui, candidate, selected, icon_color);
+            let response = java_row(ui, candidate, selected, style);
             if selected && reveal {
                 reveal_java_row(&response);
             }
             if response.clicked() {
-                chosen = Some(candidate.path.clone());
+                chosen = Some(JavaRuntime::for_candidate(candidate));
             }
         }
         chosen
@@ -313,9 +326,9 @@ fn java_row(
     ui: &mut Ui,
     candidate: &JavaCandidate,
     selected: bool,
-    icon_color: u32,
+    style: JavaRowStyle<'_>,
 ) -> egui::Response {
-    let path = display_native_path(&candidate.path);
+    let mut tooltip = display_native_path(&candidate.path);
     let home = candidate
         .path
         .parent()
@@ -334,23 +347,32 @@ fn java_row(
         6.,
         TextFormat::simple(font, ui.visuals().weak_text_color()),
     );
-    let tooltip = if let Some(architecture) = candidate
-        .release
-        .as_ref()
-        .and_then(|release| release.architecture.as_deref())
-    {
-        format!("{path}\n{architecture}")
+    if let Some(release) = &candidate.release {
+        for value in [
+            release
+                .vendor
+                .as_deref()
+                .filter(|vendor| !candidate.label.contains(vendor)),
+            Some(release.version.as_str()).filter(|version| !candidate.label.contains(version)),
+            release.architecture.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tooltip.push('\n');
+            tooltip.push_str(value);
+        }
+    }
+    let glyph = if candidate.alias {
+        tooltip.push('\n');
+        tooltip.push_str(style.alias_hint);
+        Icon::Related
     } else {
-        path
+        Icon::Folder
     };
+    let color = style.icon_color;
     let icon = egui::Atom::paint(vec2(16., 16.), move |ui, args| {
-        icons::glyph(
-            ui.painter(),
-            Icon::Folder,
-            args.rect.center(),
-            16.,
-            icon_color,
-        );
+        icons::glyph(ui.painter(), glyph, args.rect.center(), 16., color);
     });
     ui.add_sized(
         vec2(ui.available_width(), metrics::TREE_ROW_HEIGHT),

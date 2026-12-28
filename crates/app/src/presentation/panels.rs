@@ -26,6 +26,7 @@ pub enum Icon {
     ChevronRight,
     Plus,
     Folder,
+    Related,
     LogFolder,
     Configuration,
     File,

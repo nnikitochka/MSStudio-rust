@@ -88,6 +88,29 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 }
             }
         }
+        Icon::Related => {
+            // IDEA expui/nodes/related_dark.svg: два открытых звена и перемычка.
+            let curve = |points: [(f32, f32); 4]| {
+                painter.add(eframe::egui::epaint::CubicBezierShape::from_points_stroke(
+                    points.map(point),
+                    false,
+                    eframe::egui::Color32::TRANSPARENT,
+                    stroke,
+                ));
+            };
+            let link = |mirror: bool| {
+                let p = |(x, y): (f32, f32)| {
+                    if mirror { (20. - x, 20. - y) } else { (x, y) }
+                };
+                path(&[(8.4, 4.9), (10.15, 3.15)].map(p));
+                curve([(10.15, 3.15), (11.85, 1.45), (14.5, 1.45), (16.15, 3.1)].map(p));
+                curve([(16.15, 3.1), (17.85, 4.8), (17.85, 7.4), (16.15, 9.1)].map(p));
+                path(&[(16.15, 9.1), (14.45, 10.8)].map(p));
+            };
+            link(false);
+            link(true);
+            path(&[(6.85, 13.15), (13.15, 6.85)]);
+        }
         Icon::File => {
             path(&[
                 (5., 3.2),

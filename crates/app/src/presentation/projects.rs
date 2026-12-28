@@ -233,6 +233,7 @@ pub enum ProjectCompletion {
     RunSettingsLoaded {
         task: RunSettingsTask,
         result: Result<Option<crate::domain::projects::ServerRunSettings>, ProjectError>,
+        configured_java: Option<crate::domain::projects::JavaCandidate>,
     },
     RunJavaDiscovered {
         task: RunSettingsTask,
@@ -1192,8 +1193,12 @@ impl Presentation {
             }
             ProjectCompletion::Named(update) => return self.complete_name(update),
             ProjectCompletion::Failed if self.name_worker_failed() => return Effect::Changed,
-            ProjectCompletion::RunSettingsLoaded { task, result } => {
-                return self.complete_run_settings_load(task, result);
+            ProjectCompletion::RunSettingsLoaded {
+                task,
+                result,
+                configured_java,
+            } => {
+                return self.complete_run_settings_load(task, result, configured_java);
             }
             ProjectCompletion::RunJavaDiscovered { task, candidates } => {
                 return self.complete_run_java(task, candidates);
