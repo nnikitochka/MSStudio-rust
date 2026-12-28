@@ -14,6 +14,8 @@ use crate::{
     theme::metrics,
 };
 
+const JAVA_POPUP_HEIGHT: f32 = 238.;
+
 impl Studio {
     pub(super) fn run_java_settings(
         &self,
@@ -67,13 +69,14 @@ impl Studio {
         ) {
             close_tracked_java_choices(ui.ctx(), cursor, model.target.serial, actions);
         }
+        let owner_layer = combo_ui.layer_id();
         let response = ComboBox::from_id_salt(salt)
             .width(combo_rect.width())
-            .height(238.)
+            .height(JAVA_POPUP_HEIGHT)
             .truncate()
             .selected_text(&single_line)
             .show_ui(&mut combo_ui, |ui| {
-                self.java_popup(ui, model, detected, cursor, actions);
+                self.java_popup(ui, model, detected, cursor, owner_layer, actions);
             });
         if response.inner.is_none() {
             close_tracked_java_choices(ui.ctx(), cursor, model.target.serial, actions);
@@ -95,6 +98,7 @@ impl Studio {
         model: &RunSettingsModel<'_>,
         detected: &[JavaCandidate],
         cursor_id: egui::Id,
+        owner_layer: egui::LayerId,
         actions: &mut Vec<RunSettingsAction>,
     ) {
         let t = self.localization;
@@ -119,6 +123,11 @@ impl Studio {
         if opening {
             actions.push(RunSettingsAction::OpenJavaChoices);
         }
+        prepare_java_popup_layout(
+            ui,
+            owner_layer,
+            opening || model.busy == Some(Key::RunSettingsDiscovering),
+        );
         let mut cursor = saved.unwrap_or_else(|| JavaPopupCursor {
             dialog: model.target.serial,
             selection: Some(model.draft.java.clone()),
@@ -306,6 +315,21 @@ fn close_tracked_java_choices(
     });
     if closed {
         actions.push(RunSettingsAction::CloseJavaChoices);
+    }
+}
+
+fn prepare_java_popup_layout(ui: &mut Ui, owner_layer: egui::LayerId, refreshing: bool) {
+    // Диалог и меню ComboBox используют один Foreground order. Вложенное
+    // меню должно принадлежать слою диалога, даже если его ранее подняли
+    // поверх закрытого меню при переходе на другую вкладку.
+    ui.ctx().set_sublayer(owner_layer, ui.layer_id());
+
+    // ComboBox использует ScrollArea с auto_shrink: высота короткого
+    // содержимого становится доступной высотой следующего кадра. Пока
+    // поиск может добавить строки, резервируем ограниченный самим ComboBox
+    // viewport. После результата egui снова подбирает высоту по содержимому.
+    if refreshing {
+        ui.take_available_height();
     }
 }
 
@@ -543,6 +567,131 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn popup_fits_async_results_without_reopening_and_shrinks_when_finished() {
+        for screen_height in [760., 180.] {
+            let context = egui::Context::default();
+            // ComboBox — реальный контейнер egui, включая первый sizing pass.
+            // Прямое открытие через API Popup делает порядок кадров воспроизводимым.
+            let frame = |open, refreshing, count| {
+                let mut geometry = None;
+                let _ = context.run_headless_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            pos2(0., 0.),
+                            vec2(320., screen_height),
+                        )),
+                        ..Default::default()
+                    },
+                    |_| {
+                        egui::Modal::new(egui::Id::unique("java-dialog")).show(&context, |ui| {
+                            let owner_layer = ui.layer_id();
+                            let id = ui.make_persistent_id(egui::IdSalt::new("async-java"));
+                            let popup = id.with("popup");
+                            if open {
+                                egui::Popup::open_id(ui.ctx(), popup);
+                            }
+                            let response = ComboBox::from_id_salt("async-java")
+                                .width(240.)
+                                .height(JAVA_POPUP_HEIGHT)
+                                .selected_text("Java")
+                                .show_ui(ui, |ui| {
+                                    prepare_java_popup_layout(ui, owner_layer, refreshing);
+                                    ui.label("PATH");
+                                    ui.label("Найденные установки");
+                                    if count == 0 {
+                                        ui.label("Нет установок");
+                                    }
+                                    for index in 0..count {
+                                        ui.add_sized(
+                                            vec2(ui.available_width(), 24.),
+                                            Button::new(index.to_string()),
+                                        );
+                                    }
+                                });
+                            assert!(response.inner.is_some());
+                            geometry = context.memory(|memory| memory.area_rect(popup));
+                        });
+                    },
+                );
+                geometry.unwrap()
+            };
+            let loading = frame(true, true, 0);
+            let loading = frame(false, true, 0).height().max(loading.height());
+            let loaded = frame(false, false, 20);
+            let settled = frame(false, false, 20);
+            assert!((loaded.height() - settled.height()).abs() < 1.);
+            assert!((loading - settled.height()).abs() < 1.);
+            assert!(settled.height() > 0. && settled.height() <= screen_height + 1.);
+            if screen_height > JAVA_POPUP_HEIGHT {
+                assert!(settled.height() >= JAVA_POPUP_HEIGHT);
+            }
+            // Без незавершённых запросов пустой или короткий список не
+            // должен оставлять постоянную пустую область максимальной высоты.
+            let one = frame(false, false, 1);
+            let empty = frame(false, false, 0);
+            assert!(one.height() < settled.height());
+            assert!(empty.height() <= one.height());
+        }
+    }
+
+    #[test]
+    fn reopened_java_popup_is_a_sublayer_of_its_dialog_even_after_tab_switch() {
+        let context = egui::Context::default();
+        let modal_id = egui::Id::unique("java-dialog-layer");
+        let frame = |show_java: bool, open: bool| {
+            let mut popup_geometry = None;
+            let _ = context.run_headless_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |_| {
+                    egui::Modal::new(modal_id).show(&context, |ui| {
+                        let owner_layer = ui.layer_id();
+                        // Нажатие на вкладку/стрелку поднимает Area диалога.
+                        if !show_java || open {
+                            context.move_to_top(owner_layer);
+                        }
+                        if !show_java {
+                            egui::Popup::close_all(&context);
+                            ui.label("JVM");
+                            return;
+                        }
+                        let id = ui.make_persistent_id(egui::IdSalt::new("layer-java"));
+                        let popup = id.with("popup");
+                        if open {
+                            egui::Popup::open_id(ui.ctx(), popup);
+                        }
+                        let mut popup_layer = None;
+                        let response = ComboBox::from_id_salt("layer-java")
+                            .width(240.)
+                            .height(JAVA_POPUP_HEIGHT)
+                            .selected_text("Java")
+                            .show_ui(ui, |ui| {
+                                prepare_java_popup_layout(ui, owner_layer, open);
+                                popup_layer = Some(ui.layer_id());
+                                ui.label("PATH");
+                                ui.label("JDK 21");
+                            });
+                        assert!(response.inner.is_some());
+                        popup_geometry = popup_layer.zip(context.memory(|m| m.area_rect(popup)));
+                    });
+                },
+            );
+            popup_geometry
+        };
+        frame(true, true);
+        let (layer, rect) = frame(true, false).unwrap();
+        assert_eq!(context.layer_id_at(rect.center()), Some(layer));
+        frame(false, false);
+        frame(false, false);
+        frame(true, true);
+        let (layer, rect) = frame(true, false).unwrap();
+        assert_eq!(context.layer_id_at(rect.center()), Some(layer));
+        assert_ne!(layer.id, modal_id);
     }
 
     #[test]
