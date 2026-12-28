@@ -185,7 +185,7 @@ impl Status {
         self.docked.set(true);
     }
 
-    pub(super) fn close(&self) {
+    pub(in crate::ui) fn close(&self) {
         self.docked.set(false);
     }
 
