@@ -59,6 +59,22 @@ impl<'a> Options<'a> {
     }
 }
 
+fn options_for_launch<'a>(args: &'a [String], contract: LaunchContract) -> Option<Options<'a>> {
+    if contract == LaunchContract::VerifiedPaper {
+        Options::parse(args)
+    } else {
+        match args {
+            [] => Some(Options::default()),
+            [flag] if matches!(flag.as_str(), "nogui" | "--nogui") => Some(Options::default()),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn standard_plugin_directory(args: &[String], contract: LaunchContract) -> bool {
+    contract != LaunchContract::ConventionalVanilla && options_for_launch(args, contract).is_some()
+}
+
 #[derive(Eq, PartialEq)]
 pub(super) struct Settings {
     pub(super) config: Option<PathBuf>,
@@ -69,15 +85,7 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn read(root: &Path, args: &[String], contract: LaunchContract) -> Option<Self> {
-        let options = if contract == LaunchContract::VerifiedPaper {
-            Options::parse(args)?
-        } else {
-            match args {
-                [] => Options::default(),
-                [flag] if matches!(flag.as_str(), "nogui" | "--nogui") => Options::default(),
-                _ => return None,
-            }
-        };
+        let options = options_for_launch(args, contract)?;
         let config = relative(options.config.unwrap_or("server.properties"), false)?;
         let bytes = read_optional(root, &config).ok()?;
         let properties = match &bytes {

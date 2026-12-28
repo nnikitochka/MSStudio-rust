@@ -38,8 +38,8 @@ fn preflight_worker_rejects_replaced_catalog_settings_and_preserves_request_id()
         ..IoHost::headless()
     };
     let mut io = ProjectIo::new(Ok(repo));
-    assert!(io.submit_server_preflight(&host, 19, older.clone(), LaunchWarning::default()));
-    assert!(!io.submit_server_preflight(&host, 20, older, LaunchWarning::default()));
+    assert!(io.submit_server_preflight(&host, 19, older.clone(), LaunchWarning::default(), false));
+    assert!(!io.submit_server_preflight(&host, 20, older, LaunchWarning::default(), false));
     completions.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         io.take_server_preflight(),
@@ -49,7 +49,8 @@ fn preflight_worker_rejects_replaced_catalog_settings_and_preserves_request_id()
         &host,
         21,
         launch(Some(settings)),
-        LaunchWarning::default()
+        LaunchWarning::default(),
+        false
     ));
     completions.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(

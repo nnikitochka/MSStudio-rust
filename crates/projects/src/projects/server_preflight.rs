@@ -1,10 +1,20 @@
 //! Одноразовая диагностика перед запуском. Наблюдение не резервирует порт
 //! и не меняет файлы мира; право запуска проверяется отдельно.
-use std::{net::IpAddr, path::PathBuf};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use crate::project_files::file_identity::FileIdentity;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::project_files::safe_open;
+use crate::{
+    plugin_graph::{GraphIssueKind, PluginIssueReport, plugin_launch_issues},
+    project_files::file_identity::FileIdentity,
+};
 
 use super::{ProjectError, ProjectRepository, ServerCoreKind, ServerLaunch};
 
@@ -136,6 +146,7 @@ pub struct WorldConflict {
 pub struct ServerPreflight {
     pub tcp: Check<TcpConflict>,
     pub world: Check<WorldConflict>,
+    pub plugins: Check<Arc<PluginIssueReport>>,
     pub config: Option<PathBuf>,
     pub world_config: Option<PathBuf>,
 }
@@ -144,6 +155,7 @@ pub struct ServerPreflight {
 pub struct LaunchWarning {
     pub tcp: Option<TcpConflict>,
     pub world: Option<WorldConflict>,
+    pub plugins: Option<Arc<PluginIssueReport>>,
 }
 
 impl ServerPreflight {
@@ -152,7 +164,7 @@ impl ServerPreflight {
     }
 
     pub fn needs_input(&self) -> bool {
-        self.tcp.needs_input() || self.world.needs_input()
+        self.tcp.needs_input() || self.world.needs_input() || self.plugins.needs_input()
     }
 
     /// Повтор сохраняет только согласованные наблюдения, подтвердившиеся
@@ -161,6 +173,7 @@ impl ServerPreflight {
         LaunchWarning {
             tcp: self.tcp.accepted().cloned(),
             world: self.world.accepted().cloned(),
+            plugins: self.plugins.accepted().cloned(),
         }
     }
 
@@ -176,6 +189,9 @@ impl ServerPreflight {
         }
         if let Some(world) = self.world.possible() {
             approval.world = Some(world.clone());
+        }
+        if let Some(plugins) = self.plugins.possible() {
+            approval.plugins = Some(Arc::clone(plugins));
         }
         Some(approval)
     }
@@ -196,6 +212,84 @@ fn ordered_checks<T: PartialEq, W: PartialEq>(
         probe_world().accept(approved_world)
     };
     (tcp, world)
+}
+
+/// Плагинам не нужен доступ к JAR, пока есть нерешённый конфликт порта или мира.
+fn ordered_plugin_check<T, W, P: PartialEq>(
+    tcp: &Check<T>,
+    world: &Check<W>,
+    approval: Option<&P>,
+    probe: impl FnOnce() -> Check<P>,
+) -> Check<P> {
+    if tcp.needs_input() || world.needs_input() {
+        Check::Skipped
+    } else {
+        probe().accept(approval)
+    }
+}
+
+fn classify_plugins(mut report: PluginIssueReport) -> Check<Arc<PluginIssueReport>> {
+    if !report.runtime_known {
+        return Check::Unknown;
+    }
+    // Неизвестный поставщик при неполном снимке не доказательство отсутствия.
+    // Сохраняем наблюдаемые циклы/неоднозначность, явным образом отмечая неполноту.
+    let mut unknown = !report.complete;
+    report.issues.retain(|issue| {
+        let missing_without_proof = !report.complete
+            && matches!(
+                issue.kind,
+                GraphIssueKind::MissingRequired
+                    | GraphIssueKind::DisabledRequired
+                    | GraphIssueKind::MissingBootstrapProvider
+            );
+        let known = !missing_without_proof && issue.kind != GraphIssueKind::UnknownRequired;
+        unknown |= !known;
+        known
+    });
+    if report.issues.is_empty() {
+        if unknown {
+            Check::Unknown
+        } else {
+            Check::NotObserved
+        }
+    } else {
+        report.complete &= !unknown;
+        Check::Possible(Arc::new(report))
+    }
+}
+
+fn legacy_paper(launch: &ServerLaunch) -> bool {
+    launch.settings().is_some_and(|settings| {
+        settings
+            .jvm
+            .iter()
+            .filter_map(|arg| {
+                let property = arg.strip_prefix("-D")?;
+                let (name, value) = property.split_once('=').unwrap_or((property, ""));
+                (name == "paper.useLegacyPluginLoading").then(|| value.eq_ignore_ascii_case("true"))
+            })
+            .next_back()
+            .unwrap_or(false)
+    })
+}
+
+fn probe_plugins(launch: &ServerLaunch, cancel: &AtomicBool) -> Check<Arc<PluginIssueReport>> {
+    // Та же ограниченная инспекция метаданных, что у панели плагинов.
+    // Уже проверенная привязка будет сопоставлена заново после инспекции.
+    // Не держим блокировку каталога на всё чтение JAR и не открываем кэш доски.
+    let Some(artifacts) =
+        super::server_artifacts::refresh_cancellable(launch.binding().path(), cancel)
+    else {
+        return Check::Unknown;
+    };
+    if !launch.matches_core(artifacts.core()) {
+        return Check::Unknown;
+    }
+    plugin_launch_issues(&artifacts, legacy_paper(launch), || {
+        cancel.load(Ordering::Relaxed)
+    })
+    .map_or(Check::Unknown, classify_plugins)
 }
 
 /// Фактический порт/record lock — наблюдения ОС; жёсткая остановка
@@ -241,12 +335,19 @@ impl ProjectRepository {
         &self,
         launch: &ServerLaunch,
         approval: &LaunchWarning,
+        check_plugins: bool,
+        cancel: &AtomicBool,
     ) -> Result<ServerPreflight, ProjectError> {
         self.with_project(&launch.project(), |project| {
             project.check_run_settings(launch.binding(), launch.settings())
         })?;
         // Дорогие чтения и обход procfs не держат блокировку каталога.
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        if cancelled() {
+            return Err(ProjectError::Io(std::io::ErrorKind::Interrupted));
+        }
+        let inspect_os = cfg!(any(target_os = "linux", target_os = "macos"));
+        if !inspect_os && !check_plugins {
             return Ok(ServerPreflight::default());
         }
         let Some(contract) = LaunchContract::for_launch(launch) else {
@@ -256,48 +357,93 @@ impl ProjectRepository {
         let args = launch
             .settings()
             .map_or(&[][..], |settings| &settings.program);
-        let Some(settings) = settings::Settings::read(root, args, contract) else {
+        let settings = inspect_os
+            .then(|| settings::Settings::read(root, args, contract))
+            .flatten();
+        if settings.is_none() && !check_plugins {
             return Ok(ServerPreflight::default());
-        };
-        let tcp = settings.address.map_or(Check::Unknown, |target| {
-            contract.result(tcp::check(target)).map(|tcp| TcpConflict {
-                port: target.1,
-                address: tcp.address,
-                owner: tcp.owner,
-                evidence_inode: tcp.inode,
-            })
-        });
-        let (tcp, world) = ordered_checks(
-            tcp,
-            approval.tcp.as_ref(),
-            || {
-                settings.world.as_ref().map_or(Check::Unknown, |path| {
-                    contract
-                        .result(world::check(root, path))
-                        .map(|observation| WorldConflict {
-                            path: path.clone(),
-                            owner: observation.owner,
-                            evidence_file: observation.file,
+        }
+        let probe_system = || {
+            let tcp = settings
+                .as_ref()
+                .and_then(|settings| settings.address)
+                .map_or(Check::Unknown, |target| {
+                    contract.result(tcp::check(target)).map(|tcp| TcpConflict {
+                        port: target.1,
+                        address: tcp.address,
+                        owner: tcp.owner,
+                        evidence_inode: tcp.inode,
+                    })
+                });
+            ordered_checks(
+                tcp,
+                approval.tcp.as_ref(),
+                || {
+                    settings
+                        .as_ref()
+                        .and_then(|settings| settings.world.as_ref())
+                        .map_or(Check::Unknown, |path| {
+                            contract
+                                .result(world::check(root, path))
+                                .map(|observation| WorldConflict {
+                                    path: path.clone(),
+                                    owner: observation.owner,
+                                    evidence_file: observation.file,
+                                })
                         })
-                })
-            },
-            approval.world.as_ref(),
-        );
+                },
+                approval.world.as_ref(),
+            )
+        };
+        let (mut tcp, mut world) = probe_system();
+        let mut scanned_plugins = false;
+        let mut plugins = ordered_plugin_check(&tcp, &world, approval.plugins.as_ref(), || {
+            if check_plugins && !cancelled() && settings::standard_plugin_directory(args, contract)
+            {
+                scanned_plugins = true;
+                probe_plugins(launch, cancel)
+            } else {
+                Check::Unknown
+            }
+        });
+        if cancelled() {
+            return Err(ProjectError::Io(std::io::ErrorKind::Interrupted));
+        }
+        // Чтение JAR может идти заметно дольше системной проверки. Когда
+        // ещё требуется ответ — запуска нет. Иначе перед передачей управления
+        // повторяем порт и мир (без вторичного чтения JAR), чтобы не использовать
+        // давнее наблюдение. Новое препятствие возвращает поток на ранний этап.
+        if scanned_plugins && !plugins.needs_input() {
+            (tcp, world) = probe_system();
+            if tcp.needs_input() || world.needs_input() {
+                plugins = Check::Skipped;
+            }
+        }
+        if cancelled() {
+            return Err(ProjectError::Io(std::io::ErrorKind::Interrupted));
+        }
         let world_config = (!matches!(world, Check::Skipped))
-            .then(|| settings.world_config.clone())
+            .then(|| {
+                settings
+                    .as_ref()
+                    .and_then(|settings| settings.world_config.clone())
+            })
             .flatten();
         let result = ServerPreflight {
             tcp,
             world,
-            config: settings.config.clone(),
+            plugins,
+            config: settings
+                .as_ref()
+                .and_then(|settings| settings.config.clone()),
             world_config,
         };
         // Не принимаем ответ, если параметры изменились за время системной
         // проверки (в том числе из стороннего редактора).
-        if settings::Settings::read(root, args, contract).as_ref() != Some(&settings) {
+        if inspect_os && settings::Settings::read(root, args, contract) != settings {
             return Err(ProjectError::RunSettingsChanged);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if result.needs_input()
             && !safe_open::open_regular_file(root, launch.jar())
                 .is_ok_and(|jar| launch.matches_jar(&jar))
@@ -339,94 +485,4 @@ fn known_jvm(launch: &ServerLaunch) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::*;
-
-    #[test]
-    fn port_gate_never_calls_world_before_resolving_current_evidence() {
-        let calls = Cell::new(0);
-        let lock = || {
-            calls.set(calls.get() + 1);
-            Check::Conflict("world")
-        };
-        assert_eq!(
-            ordered_checks(Check::Conflict(101), Some(&101), lock, Some(&"world")),
-            (Check::Conflict(101), Check::Skipped)
-        );
-        assert_eq!(
-            ordered_checks(Check::Possible(102), Some(&101), lock, None),
-            (Check::Possible(102), Check::Skipped)
-        );
-        assert_eq!(calls.get(), 0);
-        assert_eq!(
-            ordered_checks(Check::Possible(101), Some(&101), lock, None),
-            (Check::Accepted(101), Check::Conflict("world"))
-        );
-        assert_eq!(
-            ordered_checks(Check::<u16>::NotObserved, None, lock, None),
-            (Check::NotObserved, Check::Conflict("world"))
-        );
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn accepting_a_world_warning_preserves_only_a_freshly_accepted_port() {
-        let tcp = TcpConflict {
-            port: 25565,
-            address: None,
-            owner: None,
-            evidence_inode: 42,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let file = std::fs::File::create(dir.path().join("fixture")).unwrap();
-        let world = WorldConflict {
-            path: "world".into(),
-            owner: None,
-            evidence_file: FileIdentity::from_file(&file).unwrap(),
-        };
-        let first = ServerPreflight {
-            tcp: Check::Possible(tcp.clone()),
-            world: Check::Skipped,
-            ..Default::default()
-        };
-        let approval = first.accept_current_warning().unwrap();
-        assert_eq!(approval.tcp.as_ref(), Some(&tcp));
-        assert!(approval.world.is_none());
-        let (tcp_result, world_result) = ordered_checks(
-            Check::Possible(tcp.clone()),
-            approval.tcp.as_ref(),
-            || Check::Possible(world.clone()),
-            approval.world.as_ref(),
-        );
-        let second = ServerPreflight {
-            tcp: tcp_result,
-            world: world_result,
-            ..Default::default()
-        };
-        assert_eq!(second.acknowledged(), approval);
-        let approval = second.accept_current_warning().unwrap();
-        assert_eq!(approval.tcp.as_ref(), Some(&tcp));
-        assert_eq!(approval.world.as_ref(), Some(&world));
-        let (tcp_result, world_result) = ordered_checks(
-            Check::Possible(tcp.clone()),
-            approval.tcp.as_ref(),
-            || Check::Possible(world.clone()),
-            approval.world.as_ref(),
-        );
-        let ready = ServerPreflight {
-            tcp: tcp_result,
-            world: world_result,
-            ..Default::default()
-        };
-        assert!(!ready.needs_input());
-        let changed = ServerPreflight {
-            tcp: Check::Conflict(tcp),
-            world: Check::Skipped,
-            ..Default::default()
-        };
-        assert_eq!(changed.acknowledged(), LaunchWarning::default());
-        assert!(changed.accept_current_warning().is_none());
-    }
-}
+mod tests;
