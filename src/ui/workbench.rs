@@ -474,19 +474,30 @@ impl Studio {
             !matches!(a, Action::FocusPanel(panel) if Some(*panel) == self.presentation.console_panel())
                 && !passive_action(a)
         });
+        let console = self.presentation.console_panel();
+        let focuses_console =
+            |a: &Action| matches!(a, Action::FocusPanel(panel) if Some(*panel) == console);
+        let terminal_action_safe = actions
+            .iter()
+            .all(|a| focuses_console(a) || passive_action(a));
+        let frame_owner = if main_menu_open {
+            terminal::FrameOwner::None
+        } else if terminal_owner {
+            terminal::FrameOwner::Active
+        } else if terminal_action_safe && actions.iter().any(focuses_console) {
+            terminal::FrameOwner::TakingFocus
+        } else {
+            terminal::FrameOwner::None
+        };
         self.terminal.keyboard_after_draw(
             ui.ctx(),
-            terminal_owner && !main_menu_open,
+            frame_owner,
             terminal_ambiguity || self.terminal.changes_owner(),
             popup_was_open,
         );
         // A tab click can coexist with the pointer batch, but not a competing
         // panel/window action. Keep the owner switch and the following input
         // tied to an explicit, stable tab id.
-        let console = self.presentation.console_panel();
-        let terminal_action_safe = actions.iter().all(|a| {
-            matches!(a, Action::FocusPanel(panel) if Some(*panel) == console) || passive_action(a)
-        });
         if let Some(request) = self.terminal.take_request()
             && terminal_action_safe
             && let Some(panel) = console

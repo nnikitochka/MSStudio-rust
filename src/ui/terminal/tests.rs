@@ -216,16 +216,171 @@ fn closing_popup_owns_escape_until_end_of_frame() {
         // Popup::show закрывает меню, не изымая событие из очереди.
         egui::Popup::close_id(ui.ctx(), popup);
         assert!(!egui::Popup::is_any_open(ui.ctx()));
-        pane.keyboard_after_draw(ui.ctx(), true, false, was_open);
+        pane.keyboard_after_draw(ui.ctx(), FrameOwner::Active, false, was_open);
         assert!(ui.input(|input| input.events.contains(&escape())));
     })
     .drop_without_applying_deltas();
     ctx.run_headless_ui(raw(), |ui| {
         assert!(!egui::Popup::is_any_open(ui.ctx()));
-        pane.keyboard_after_draw(ui.ctx(), true, false, false);
+        pane.keyboard_after_draw(ui.ctx(), FrameOwner::Active, false, false);
         assert!(!ui.input(|input| input.events.contains(&escape())));
     })
     .drop_without_applying_deltas();
+}
+
+#[test]
+fn first_server_console_drag_selects_while_taking_focus() {
+    use crate::{
+        presentation::{Action, PanelId, Presentation},
+        theme::ISLAND_DARK,
+    };
+    use std::time::Instant;
+
+    let ctx = Context::default();
+    let mut pane = Pane::default();
+    pane.show_group(&ctx, Some(SessionGroup::Server));
+    let body = Rect::from_min_size(pos2(40., 40.), vec2(400., 160.));
+    let mut state = Presentation::default();
+    state.dispatch(Action::ActivatePanel(PanelId::Server));
+    state.dispatch(Action::FocusEditor);
+    let frame = |pane: &Pane, state: &Presentation, events| {
+        let model = state.model().server.unwrap();
+        let mut actions = Vec::new();
+        ctx.run_headless_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                pane.draw(
+                    ui,
+                    body,
+                    &model,
+                    Localization::russian(),
+                    &ISLAND_DARK,
+                    &mut actions,
+                );
+                let owner = if model.input_owner {
+                    FrameOwner::Active
+                } else if actions.contains(&model.focus_action) {
+                    FrameOwner::TakingFocus
+                } else {
+                    FrameOwner::None
+                };
+                pane.keyboard_after_draw(ui.ctx(), owner, true, false);
+            },
+        )
+        .drop_without_applying_deltas();
+        actions
+    };
+    frame(&pane, &state, vec![]);
+    let size = pane.size.get();
+    // Готовая VT-сетка без дочернего процесса: недоступный каталог
+    // отклоняется ещё до поиска оболочки или запуска программы.
+    pane.sessions
+        .open(SessionGroup::Server, || TerminalTab {
+            session: Session::start(
+                Program::Shell(Directory::Unavailable),
+                Err(ProjectError::RootNotFound),
+                size,
+                ISLAND_DARK.terminal,
+                || {},
+            ),
+            server: None,
+            notice: Cell::new(None),
+            failure_reported: false,
+        })
+        .unwrap();
+    let session = pane.session().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !session.worker_done() {
+        assert!(
+            Instant::now() < deadline,
+            "тестовая сетка не завершила инициализацию"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let grid = pane.grid.get().unwrap();
+    let start = grid.rect.min + vec2(grid.cell.x * 0.1, grid.cell.y * 1.5);
+    let end = start + vec2(grid.cell.x * 4.7, 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&pane, &state, vec![Event::PointerMoved(start)]);
+    assert!(!state.console_focus());
+    let actions = frame(&pane, &state, vec![button(start, true)]);
+    assert!(actions.contains(&Action::FocusPanel(PanelId::Server)));
+    assert!(pane.drag.get().is_some_and(|drag| drag.selection.is_some()));
+    for action in actions {
+        state.dispatch(action);
+    }
+    assert!(state.console_focus());
+    frame(&pane, &state, vec![Event::PointerMoved(end)]);
+    frame(&pane, &state, vec![button(end, false)]);
+    assert!(pane.drag.get().is_none());
+    let highlighted = session
+        .screen(true)
+        .unwrap()
+        .cells
+        .into_iter()
+        .filter(|cell| cell.row == 1 && cell.background == ISLAND_DARK.terminal.selection)
+        .map(|cell| cell.column)
+        .collect::<Vec<_>>();
+    assert_eq!(highlighted, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn taking_console_focus_keeps_local_selection_but_not_keyboard_ownership() {
+    let ctx = Context::default();
+    let mut pane = Pane::default();
+    pane.show_group(&ctx, Some(SessionGroup::Server));
+    let modifiers = Modifiers::CTRL | Modifiers::SHIFT;
+    let copy = Event::Key {
+        key: KeyboardKey::C,
+        physical_key: Some(KeyboardKey::C),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for (owner, popup, focused, keep) in [
+        (FrameOwner::TakingFocus, false, true, true),
+        (FrameOwner::TakingFocus, true, true, false),
+        (FrameOwner::TakingFocus, false, false, false),
+        (FrameOwner::None, false, true, false),
+    ] {
+        pane.drag.set(Some(MouseDrag {
+            button: PointerButton::Primary,
+            report: false,
+            mode: Mode::NONE,
+            last: CellPosition {
+                row: 0,
+                column: 0,
+                right_half: false,
+            },
+            selection: None,
+        }));
+        ctx.run_headless_ui(
+            egui::RawInput {
+                focused,
+                events: vec![
+                    Event::ModifiersChanged(modifiers),
+                    copy.clone(),
+                    release(KeyboardKey::C, modifiers),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                pane.keyboard_after_draw(ui.ctx(), owner, false, popup);
+                assert!(ui.input(|input| input.events.contains(&copy)));
+                assert_eq!(pane.drag.get().is_some(), keep);
+            },
+        )
+        .drop_without_applying_deltas();
+    }
 }
 
 #[test]
@@ -279,6 +434,28 @@ fn new_tab_shortcut_is_shell_only_and_group_switch_discards_old_request() {
     frame(&pane, events());
     assert!(pane.take_request().is_none());
     assert!(pane.metrics().is_none());
+}
+
+#[test]
+fn copy_shortcut_does_not_send_etx_but_plain_ctrl_c_does() {
+    let mut state = KeyState::default();
+    let shifted = Modifiers::CTRL | Modifiers::SHIFT;
+    let mut events = vec![
+        Event::Key {
+            key: KeyboardKey::C,
+            physical_key: Some(KeyboardKey::C),
+            pressed: true,
+            repeat: false,
+            modifiers: shifted,
+        },
+        release(KeyboardKey::C, shifted),
+        Event::ModifiersChanged(Modifiers::CTRL),
+        Event::Copy,
+    ];
+    assert_eq!(
+        reduce_input(&mut state, &mut events, Modifiers::CTRL, Mode::NONE),
+        vec![Intent::Copy, Intent::Bytes(vec![3])]
+    );
 }
 
 #[test]

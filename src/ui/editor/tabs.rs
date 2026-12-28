@@ -1,9 +1,7 @@
 //! Геометрия прокручиваемой ленты вкладок и сокращение имён файлов.
 use std::sync::Arc;
 
-use eframe::egui::{
-    Color32, FontId, Galley, Id, Painter, Rect, Ui, epaint::text::CharIndex, scroll_area::State,
-};
+use eframe::egui::{Color32, FontId, Galley, Id, Painter, Rect, Ui, epaint::text::CharIndex};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{presentation::EditorModel, theme::metrics, workspace::FileId};
@@ -58,8 +56,7 @@ pub(super) fn reveal(ui: &Ui, model: &EditorModel, rect: Rect) -> bool {
         if let Some(previous) = previous
             && previous.epoch != key.epoch
         {
-            data.remove::<State>(scroll::state_id("editor-tabs", previous.epoch));
-            scroll::tabs::clear(data, previous.epoch);
+            scroll::tabs::clear(data, "editor-tabs", previous.epoch);
         }
         data.insert_temp(id, key);
         previous != Some(key)

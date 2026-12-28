@@ -52,9 +52,16 @@ impl Strip {
                 if let Some(start) = self.start.take() {
                     area = area.horizontal_scroll_offset(start);
                 }
-                offset = show(&mut tabs, area, ui, header, 77, |ui| {
-                    ui.allocate_exact_size(vec2(self.width, 30.), Sense::hover());
-                })
+                offset = show_viewport(
+                    &mut tabs,
+                    area,
+                    ui,
+                    header,
+                    Id::unique("tab-strip-test"),
+                    |ui| {
+                        ui.allocate_exact_size(vec2(self.width, 30.), Sense::hover());
+                    },
+                )
                 .state
                 .clamped_offset()
                 .x;

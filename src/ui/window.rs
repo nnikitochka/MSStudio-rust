@@ -13,8 +13,12 @@ use eframe::egui::{
 };
 
 fn title_button(right: f32, middle: f32) -> Rect {
-    let side = metrics::TITLE_BUTTON_SIZE;
-    Rect::from_min_size(pos2(right - side, middle - side * 0.5), vec2(side, side))
+    let width = metrics::TITLE_BUTTON_SIZE;
+    let height = metrics::HEADER_HEIGHT;
+    Rect::from_min_size(
+        pos2(right - width, middle - height * 0.5),
+        vec2(width, height),
+    )
 }
 
 impl Studio {
@@ -436,10 +440,14 @@ mod tests {
             assert_eq!(button.right(), right);
             assert_eq!(
                 button.center(),
-                pos2(rect.right() - offset, rect.top() + 20.)
+                pos2(
+                    rect.right() - offset,
+                    rect.top() + metrics::HEADER_HEIGHT * 0.5
+                )
             );
             assert_eq!(button.top(), rect.top());
             assert_eq!(button.height(), metrics::HEADER_HEIGHT);
+            assert_eq!(button.width(), metrics::TITLE_BUTTON_SIZE);
             right = button.left();
         }
     }
