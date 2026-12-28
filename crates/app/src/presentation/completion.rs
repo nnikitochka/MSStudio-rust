@@ -550,6 +550,7 @@ mod tests {
                 bootstrapper: None,
                 loader: None,
                 authors: vec![],
+                provides: vec![],
                 dependencies: vec![],
             }],
         }

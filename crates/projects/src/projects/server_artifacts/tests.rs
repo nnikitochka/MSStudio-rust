@@ -438,7 +438,7 @@ fn previous_format_and_malformed_digest_are_rebuilt_in_place() {
     fs::write(&cache_path, version_one).unwrap();
     assert_eq!(refresh(&root), expected);
     let mut cache = stored_cache(&root);
-    assert_eq!(cache.version, 2);
+    assert_eq!(cache.version, FORMAT_VERSION);
     cache.plugin_jars[0].file.sha256.replace_range(..1, "X");
     cache.plugin_jars[0].manifests[0].name = "Stale".into();
     write_fixture_cache(&root, &cache);

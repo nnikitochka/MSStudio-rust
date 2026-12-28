@@ -3,8 +3,8 @@ use saphyr_parser::{Event, Parser, ScalarStyle, SpannedEventReceiver};
 use serde::Deserialize;
 
 use super::{
-    MAX_AUTHORS, MAX_DEPENDENCIES, PluginDependency, PluginLoadOrder, PluginLoadPhase,
-    PluginManifest, PluginPlatform, description, field,
+    MAX_AUTHORS, MAX_DEPENDENCIES, MAX_PROVIDES, PluginDependency, PluginLoadOrder,
+    PluginLoadPhase, PluginManifest, PluginPlatform, description, field,
 };
 
 // Размер дескриптора ограничен отдельно; большой список команд и прав
@@ -173,6 +173,23 @@ fn yaml(platform: PluginPlatform, source: &str) -> Option<PluginManifest> {
                 .map(str::to_owned),
         )
     };
+    let provides = if matches!(platform, PluginPlatform::Bukkit | PluginPlatform::Paper) {
+        match value(document, "provides")? {
+            None => Vec::new(),
+            Some(node) => {
+                let names = node.as_vec()?;
+                if names.len() > MAX_PROVIDES {
+                    return None;
+                }
+                names
+                    .iter()
+                    .map(|name| field(yaml_text(name)?).map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?
+            }
+        }
+    } else {
+        Vec::new()
+    };
     Some(PluginManifest {
         platform,
         name: text("name")??,
@@ -188,6 +205,7 @@ fn yaml(platform: PluginPlatform, source: &str) -> Option<PluginManifest> {
         bootstrapper: text("bootstrapper")?,
         loader: text("loader")?,
         authors,
+        provides,
         dependencies,
     })
 }
@@ -287,6 +305,7 @@ fn velocity(source: &str) -> Option<PluginManifest> {
             .filter_map(|name| field(name))
             .map(str::to_owned)
             .collect(),
+        provides: Vec::new(),
         dependencies: manifest
             .dependencies
             .iter()

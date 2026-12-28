@@ -1,0 +1,497 @@
+use super::*;
+use crate::projects::{
+    CoreDetection, CoreEvidence, PluginDependency, PluginFileState, PluginJar, PluginLoadOrder,
+    PluginLoadPhase, PluginManifest, PluginPlatform, ServerCore, ServerCoreKind, WatchScope,
+};
+use std::fs;
+
+fn manifest(name: &str, platform: PluginPlatform, deps: Vec<PluginDependency>) -> PluginManifest {
+    PluginManifest {
+        platform,
+        name: name.into(),
+        main_class: "fixture.Plugin".into(),
+        id: (platform == PluginPlatform::Velocity).then(|| name.to_owned()),
+        version: Some("1".into()),
+        api_version: None,
+        description: None,
+        website: None,
+        bootstrapper: (platform == PluginPlatform::Paper).then(|| "fixture.Bootstrap".to_owned()),
+        loader: None,
+        authors: Vec::new(),
+        provides: Vec::new(),
+        dependencies: deps,
+    }
+}
+fn jar(name: &str, deps: &[(&str, bool)]) -> PluginJar {
+    PluginJar {
+        relative_path: format!("plugins/{name}.jar").into(),
+        file_state: PluginFileState::Jar,
+        manifests: vec![manifest(
+            name,
+            PluginPlatform::Bukkit,
+            deps.iter()
+                .map(|&(name, required)| PluginDependency {
+                    name: name.into(),
+                    required: Some(required),
+                    phase: None,
+                    load: Some(PluginLoadOrder::Before),
+                    join_classpath: None,
+                })
+                .collect(),
+        )],
+    }
+}
+fn artifacts(kind: ServerCoreKind, jars: Vec<PluginJar>, complete: bool) -> BuildArtifacts {
+    BuildArtifacts::fixture(
+        CoreDetection::Detected {
+            core: ServerCore {
+                kind,
+                evidence: CoreEvidence::Launcher,
+                jar: "server.jar".into(),
+                minecraft_version: None,
+                implementation_version: None,
+                build_number: None,
+                git_commit: None,
+                protocol_version: None,
+                minecraft_java_version: None,
+            },
+        },
+        jars,
+        complete,
+    )
+}
+fn relation(graph: &DependencyGraph, source: &str, target: &str) -> usize {
+    graph
+        .relations
+        .iter()
+        .position(|r| graph.nodes[r.source].name == source && graph.nodes[r.target].name == target)
+        .unwrap()
+}
+fn visible(graph: &DependencyGraph, source: &str, target: &str) -> bool {
+    graph.displayed.contains(&relation(graph, source, target))
+}
+fn build(jars: Vec<PluginJar>) -> DependencyGraph {
+    build_graph(&artifacts(ServerCoreKind::Spigot, jars, true), || false).unwrap()
+}
+
+#[test]
+fn reduction_never_removes_hard_using_soft_witness_and_stays_deterministic() {
+    let jars = vec![
+        jar("A", &[("B", true), ("C", true), ("D", false)]),
+        jar("B", &[("C", false), ("D", true)]),
+        jar("C", &[]),
+        jar("D", &[]),
+    ];
+    let graph = build(jars.clone());
+    assert!(visible(&graph, "A", "C"));
+    assert!(!visible(&graph, "A", "D"));
+    assert!(visible(&graph, "A", "B") && visible(&graph, "B", "D"));
+    assert_eq!(graph.relations.len(), 5);
+    let mut reversed = jars;
+    reversed.reverse();
+    reversed.last_mut().unwrap().manifests[0]
+        .dependencies
+        .reverse();
+    assert_eq!(graph, build(reversed));
+    let hard = build(vec![
+        jar("A", &[("B", true), ("C", true)]),
+        jar("B", &[("C", true)]),
+        jar("C", &[]),
+    ]);
+    assert!(!visible(&hard, "A", "C"));
+}
+
+#[test]
+fn reciprocal_hard_cycle_is_one_route_soft_and_longer_cycles_are_not_collapsed() {
+    let graph = build(vec![
+        jar("A", &[("B", true)]),
+        jar("B", &[("A", true)]),
+        jar("C", &[("D", false)]),
+        jar("D", &[("C", false)]),
+        jar("E", &[("F", true)]),
+        jar("F", &[("G", true)]),
+        jar("G", &[("E", true)]),
+    ]);
+    let a = relation(&graph, "A", "B");
+    let b = relation(&graph, "B", "A");
+    assert_eq!(graph.relations[a].reciprocal, Some(b));
+    assert_eq!(graph.relations[b].reciprocal, Some(a));
+    assert_eq!(
+        graph
+            .displayed
+            .iter()
+            .filter(|&&id| id == a || id == b)
+            .count(),
+        1
+    );
+    assert!(!graph.relations[relation(&graph, "C", "D")].cyclic);
+    assert!(visible(&graph, "C", "D") && visible(&graph, "D", "C"));
+    for (from, to) in [("E", "F"), ("F", "G"), ("G", "E")] {
+        let r = &graph.relations[relation(&graph, from, to)];
+        assert!(r.cyclic && r.reciprocal.is_none() && visible(&graph, from, to));
+    }
+}
+
+#[test]
+fn exact_aliases_and_disabled_duplicates_never_invent_missing_dependencies() {
+    let mut a = jar(
+        "A",
+        &[
+            ("Alias", true),
+            ("alias", true),
+            ("Unavailable", true),
+            ("Duplicate", true),
+            ("Unseen", true),
+        ],
+    );
+    let mut order = PluginDependency {
+        name: "Alias".into(),
+        required: Some(false),
+        phase: None,
+        load: Some(PluginLoadOrder::After),
+        join_classpath: None,
+    };
+    a.manifests[0].dependencies.push(order.clone());
+    order.name = "OrderOnly".to_owned();
+    a.manifests[0].dependencies.push(order);
+    let mut provider = jar("Provider", &[]);
+    provider.manifests[0].provides = vec!["Alias".into(), "Duplicate".into()];
+    let mut other = jar("Other", &[]);
+    other.manifests[0].provides = vec!["Duplicate".into()];
+    let mut disabled = jar("Unavailable", &[]);
+    disabled.file_state = PluginFileState::DisabledSuffix;
+    disabled.relative_path = "plugins/Unavailable.jar.disabled".into();
+    let jars = vec![a, provider, other, disabled];
+    let graph = build(jars.clone());
+    let get = |name| graph.nodes.iter().find(|node| node.name == name).unwrap();
+    assert_eq!(get("alias").status, NodeStatus::Missing);
+    assert_eq!(get("Unavailable").status, NodeStatus::Disabled);
+    assert_eq!(get("Duplicate").status, NodeStatus::Ambiguous);
+    assert_eq!(get("Duplicate").candidates.len(), 2);
+    let combined = &graph.relations[relation(&graph, "A", "Provider")];
+    assert_eq!(combined.strength, Strength::Hard);
+    assert_eq!(combined.declarations.len(), 2);
+    assert!(!visible(&graph, "A", "OrderOnly"));
+    assert_eq!(
+        graph.relations[relation(&graph, "A", "OrderOnly")].strength,
+        Strength::OrderOnly
+    );
+    let incomplete =
+        build_graph(&artifacts(ServerCoreKind::Spigot, jars, false), || false).unwrap();
+    assert_eq!(
+        incomplete
+            .nodes
+            .iter()
+            .find(|n| n.name == "Unseen")
+            .unwrap()
+            .status,
+        NodeStatus::Unknown
+    );
+    assert!(!incomplete.issues().iter().any(|issue| matches!(
+        issue.kind,
+        GraphIssueKind::MissingRequired | GraphIssueKind::DisabledRequired
+    )));
+}
+
+fn paper(name: &str, deps: Vec<PluginDependency>) -> PluginJar {
+    PluginJar {
+        relative_path: format!("plugins/{name}.jar").into(),
+        file_state: PluginFileState::Jar,
+        manifests: vec![manifest(name, PluginPlatform::Paper, deps)],
+    }
+}
+fn pd(name: &str, phase: PluginLoadPhase, load: PluginLoadOrder) -> PluginDependency {
+    PluginDependency {
+        name: name.into(),
+        required: None,
+        phase: Some(phase),
+        load: Some(load),
+        join_classpath: None,
+    }
+}
+
+#[test]
+fn paper_selects_real_descriptor_preserves_phase_and_distinguishes_presence_from_order() {
+    use PluginLoadOrder::{After, Before, Omit};
+    use PluginLoadPhase::{Bootstrap, Server};
+    let mut a = paper(
+        "A",
+        vec![pd("B", Bootstrap, Before), pd("C", Bootstrap, Before)],
+    );
+    a.manifests.push(manifest(
+        "A",
+        PluginPlatform::Bukkit,
+        jar("A", &[("NotThePaperDep", true)])
+            .manifests
+            .remove(0)
+            .dependencies,
+    ));
+    let graph = build_graph(
+        &artifacts(
+            ServerCoreKind::Paper,
+            vec![
+                a,
+                paper("B", vec![pd("C", Server, Before)]),
+                paper("C", vec![]),
+                paper("X", vec![pd("Y", Server, Omit)]),
+                paper("Y", vec![pd("X", Server, Omit)]),
+                paper("M", vec![pd("N", Server, After)]),
+                paper("N", vec![pd("M", Server, Before)]),
+            ],
+            true,
+        ),
+        || false,
+    )
+    .unwrap();
+    assert!(!graph.nodes.iter().any(|n| n.name == "NotThePaperDep"));
+    assert!(visible(&graph, "A", "C"));
+    assert!(!graph.relations[relation(&graph, "X", "Y")].cyclic);
+    assert!(graph.relations[relation(&graph, "X", "Y")].hard_presence_cycle);
+    let x = relation(&graph, "X", "Y");
+    let y = relation(&graph, "Y", "X");
+    assert_eq!(graph.relations[x].reciprocal, Some(y));
+    assert_eq!(
+        graph
+            .displayed
+            .iter()
+            .filter(|&&id| id == x || id == y)
+            .count(),
+        1
+    );
+    assert!(
+        graph
+            .issues()
+            .iter()
+            .any(|issue| issue.kind == GraphIssueKind::HardDependencyCycle
+                && issue.relations.contains(&x))
+    );
+
+    assert!(!graph.relations[relation(&graph, "M", "N")].cyclic);
+}
+
+#[test]
+fn modern_paper_optional_order_cycle_is_advisory_and_bukkit_names_normalize() {
+    let optional = |name| PluginDependency {
+        required: Some(false),
+        ..pd(name, PluginLoadPhase::Server, PluginLoadOrder::Before)
+    };
+    let graph = build_graph(
+        &artifacts(
+            ServerCoreKind::Paper,
+            vec![
+                paper("A", vec![optional("B")]),
+                paper("B", vec![optional("A")]),
+            ],
+            true,
+        ),
+        || false,
+    )
+    .unwrap();
+    let a = relation(&graph, "A", "B");
+    assert!(!graph.relations[a].cyclic);
+    assert!(graph.relations[a].reciprocal.is_none());
+    assert!(
+        graph
+            .issues()
+            .iter()
+            .any(|issue| issue.kind == GraphIssueKind::PaperOptionalOrderCycle)
+    );
+    let mut provider = jar("Foo Bar", &[]);
+    provider.manifests[0].provides.push("Other Name".into());
+    let graph = build(vec![
+        provider,
+        jar("C", &[("Foo Bar", true), ("Other Name", true)]),
+    ]);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .all(|node| node.status == NodeStatus::Present)
+    );
+    assert_eq!(
+        graph.relations[relation(&graph, "C", "Foo Bar")]
+            .declarations
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn legacy_paper_keeps_paper_descriptor_and_checks_loader_hard_classpath_only() {
+    let mut non_classpath = pd(
+        "IgnoredInLegacy",
+        PluginLoadPhase::Server,
+        PluginLoadOrder::Before,
+    );
+    non_classpath.join_classpath = Some(false);
+    let mut a = paper(
+        "A",
+        vec![
+            non_classpath,
+            pd("Required", PluginLoadPhase::Server, PluginLoadOrder::Omit),
+        ],
+    );
+    a.manifests.push(manifest(
+        "A",
+        PluginPlatform::Bukkit,
+        jar("A", &[("WrongDescriptor", true)])
+            .manifests
+            .remove(0)
+            .dependencies,
+    ));
+    let artifact = artifacts(ServerCoreKind::Paper, vec![a], true);
+    let modern = plugin_launch_issues(&artifact, false, || false).unwrap();
+    let legacy = plugin_launch_issues(&artifact, true, || false).unwrap();
+    assert!(
+        modern
+            .issues
+            .iter()
+            .any(|issue| issue.target == "IgnoredInLegacy")
+    );
+    assert!(legacy.issues.iter().any(|issue| issue.target == "Required"));
+    assert!(
+        legacy
+            .issues
+            .iter()
+            .all(|issue| issue.target != "WrongDescriptor" && issue.target != "IgnoredInLegacy")
+    );
+    assert_ne!(modern.signature, legacy.signature);
+}
+
+#[test]
+fn fingerprint_changes_on_actual_inputs_but_not_jar_or_declaration_order() {
+    let mut jars = vec![jar("A", &[("B", true), ("C", false)]), jar("B", &[])];
+    let signature = |jars: Vec<PluginJar>, complete| {
+        graph_signature(&artifacts(ServerCoreKind::Paper, jars, complete))
+    };
+    let base = signature(jars.clone(), true);
+    jars.reverse();
+    jars[1].manifests[0].dependencies.reverse();
+    assert_eq!(signature(jars.clone(), true), base);
+    assert_ne!(signature(jars.clone(), false), base);
+    jars[0].file_state = PluginFileState::DisabledSuffix;
+    assert_ne!(signature(jars.clone(), true), base);
+    let a = graph_signature(&artifacts(ServerCoreKind::Spigot, jars.clone(), true));
+    assert_ne!(signature(jars.clone(), true), a);
+    jars[1].manifests[0].provides.push("Alias".into());
+    assert_ne!(signature(jars, true), base);
+}
+
+#[test]
+fn persistent_cache_hits_without_rewrite_and_never_uses_stale_scope_or_corrupt_record() {
+    let area = tempfile::tempdir().unwrap();
+    let storage = area.path().join("metadata");
+    let root = area.path().join("server");
+    fs::create_dir(&root).unwrap();
+    let repo = ProjectRepository::new(storage.clone());
+    let project = repo.create("Fixture").unwrap();
+    let project = repo.add_root(&project.id(), "Server", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let artifact = artifacts(
+        ServerCoreKind::Spigot,
+        vec![jar("A", &[("B", true)]), jar("B", &[])],
+        true,
+    );
+    let cancel = AtomicBool::new(false);
+    let first = repo.plugin_graph_board(&scope, &artifact, &cancel).unwrap();
+    assert!(!first.cache_hit && first.layout.is_ok());
+    let file = storage.join("plugin-graph.json");
+    let bytes = fs::read(&file).unwrap();
+    let second = repo.plugin_graph_board(&scope, &artifact, &cancel).unwrap();
+    assert!(second.cache_hit);
+    assert_eq!(second.graph, first.graph);
+    assert_eq!(second.layout, first.layout);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    let changed = artifacts(
+        ServerCoreKind::Spigot,
+        vec![jar("A", &[("B", false)]), jar("B", &[])],
+        true,
+    );
+    assert!(
+        !repo
+            .plugin_graph_board(&scope, &changed, &cancel)
+            .unwrap()
+            .cache_hit
+    );
+    fs::write(&file, b"{broken json").unwrap();
+    assert!(
+        !repo
+            .plugin_graph_board(&scope, &artifact, &cancel)
+            .unwrap()
+            .cache_hit
+    );
+    assert!(
+        repo.plugin_graph_board(&scope, &artifact, &cancel)
+            .unwrap()
+            .cache_hit
+    );
+    let future = br#"{"version":1234,"future":[]}"#;
+    fs::write(&file, future).unwrap();
+    assert!(
+        !repo
+            .plugin_graph_board(&scope, &artifact, &cancel)
+            .unwrap()
+            .cache_hit
+    );
+    assert_eq!(fs::read(&file).unwrap(), future);
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        repo.plugin_graph_board(&scope, &artifact, &cancel),
+        Err(GraphError::Cancelled)
+    ));
+}
+
+#[test]
+fn cache_is_bounded_and_linked_file_is_not_followed() {
+    let area = tempfile::tempdir().unwrap();
+    let root = area.path();
+    let cancel = || false;
+    for i in 0..12 {
+        let a = artifacts(
+            ServerCoreKind::Spigot,
+            vec![jar(&format!("A{i}"), &[])],
+            true,
+        );
+        let board = prepare_board(root, &a, cancel).unwrap();
+        cache::store(
+            root,
+            board.signature,
+            &board.graph,
+            &board.layout.unwrap(),
+            cancel,
+        );
+    }
+    let file = root.join("plugin-graph.json");
+    let content = fs::read(&file).unwrap();
+    assert!(content.len() < 4 * 1024 * 1024);
+    let value: serde_json::Value = serde_json::from_slice(&content).unwrap();
+    assert_eq!(value["records"].as_array().unwrap().len(), 8);
+    fs::write(&file, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let a = artifacts(ServerCoreKind::Spigot, vec![jar("X", &[])], true);
+    assert!(!prepare_board(root, &a, cancel).unwrap().cache_hit);
+    #[cfg(unix)]
+    {
+        let external = root.join("external.json");
+        fs::remove_file(&file).unwrap();
+        fs::write(&external, b"do not replace").unwrap();
+        std::os::unix::fs::symlink(&external, &file).unwrap();
+        let board = prepare_board(root, &a, cancel).unwrap();
+        cache::store(
+            root,
+            board.signature,
+            &board.graph,
+            &board.layout.unwrap(),
+            cancel,
+        );
+        assert!(
+            fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(external).unwrap(), b"do not replace");
+    }
+}
