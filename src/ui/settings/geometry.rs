@@ -172,8 +172,8 @@ impl Gesture {
     fn id(self, dialog: Id) -> Id {
         match self {
             Self::Resize(edges) => edges.id(dialog),
-            Self::Move => dialog.with("move"),
-            Self::Divider => dialog.with("divider"),
+            Self::Move => dialog.with(("settings-geometry", "move")),
+            Self::Divider => dialog.with(("settings-geometry", "divider")),
         }
     }
 
