@@ -95,8 +95,9 @@ pub use projects::{
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
-    ResourceAction, ResourceCatalogRequest, ResourceHandle, ResourcePlayRequest, ResourceRow,
-    ResourceTab, ResourceVariantRow, ResourcesModel, resource_error_key,
+    ResourceAction, ResourceCatalogRequest, ResourceHandle, ResourcePlayRequest,
+    ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest, ResourceRow, ResourceTab,
+    ResourceVariantRow, ResourcesModel, resource_error_key,
 };
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -876,6 +877,9 @@ third: value
         self.panel_history.retain(|&id| id != panel);
         self.panel_history.insert(0, panel);
         let mut changed = self.set_focus(FocusTarget::Panel(panel));
+        if panel == PanelId::Resources {
+            changed |= self.resources.activate_browser();
+        }
         if self.maximized_panel.is_some_and(|id| id != panel) {
             self.maximized_panel = None;
             changed = true;
@@ -929,6 +933,9 @@ third: value
             return false;
         }
         self.visible[panel.index()] = false;
+        if panel == PanelId::Resources {
+            self.resources.reset_browser();
+        }
         if panel == PanelId::Configuration {
             self.dismiss_configuration_context();
         }
@@ -954,6 +961,7 @@ third: value
                 self.notifications.mark_all_read();
             }
             self.visible = [false; PanelId::ALL.len()];
+            self.resources.reset_browser();
             self.dismiss_configuration_context();
             self.refresh_colors();
             self.focus = FocusTarget::Editor;
@@ -961,6 +969,9 @@ third: value
             true
         } else if let Some((restore, maximized)) = self.restore_panels.take() {
             self.visible = restore;
+            if self.panel_visible(PanelId::Resources) {
+                self.resources.activate_browser();
+            }
             self.refresh_colors();
             self.maximized_panel = maximized;
             true

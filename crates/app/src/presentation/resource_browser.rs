@@ -15,6 +15,10 @@ use msstudio_projects::resource_browser::{
 };
 
 pub use crate::domain::session::ResourceTab;
+mod preload;
+use msstudio_projects::resource_browser::SoundPreloadProgress;
+use preload::PreloadState;
+pub use preload::{ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest};
 
 /// Ошибки транспорта остаются различимы и в панели, и в уведомлениях.
 pub fn resource_error_key(error: SoundError) -> Option<Key> {
@@ -47,6 +51,8 @@ pub enum ResourceAction {
     Play(ResourceHandle, u16),
     Stop,
     Volume(u8),
+    CancelPreload,
+    ResumePreload,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +85,7 @@ pub struct ResourcesModel {
     pub loading: bool,
     pub catalog_ready: bool,
     pub notice: Option<Key>,
+    pub preload: Option<ResourcePreloadModel>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +101,7 @@ pub struct ResourceCatalogRequest {
     scope: Scope,
     serial: u64,
     pub refresh: bool,
+    pub allow_network_if_missing: bool,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -122,6 +130,7 @@ struct Playing {
     variant: u16,
     serial: u64,
     loading: bool,
+    priority: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -138,6 +147,8 @@ pub(super) struct ResourcesState {
     playing: Option<Playing>,
     request_catalog: Option<ResourceCatalogRequest>,
     catalog_cancel: Option<Arc<AtomicBool>>,
+    catalog_network_allowed: bool,
+    preload: PreloadState,
     request_play: Option<ResourcePlayRequest>,
     catalog_serial: u64,
     play_serial: u64,
@@ -162,6 +173,8 @@ impl Default for ResourcesState {
             playing: None,
             request_catalog: None,
             catalog_cancel: None,
+            catalog_network_allowed: false,
+            preload: PreloadState::default(),
             request_play: None,
             catalog_serial: 0,
             play_serial: 0,
@@ -182,23 +195,34 @@ impl ResourcesState {
         }
     }
 
-    fn change_scope(&mut self, scope: Option<Scope>) {
-        self.stop();
+    fn cancel_catalog(&mut self) {
         self.catalog_serial = self.catalog_serial.wrapping_add(1);
         self.request_catalog = None;
         if let Some(cancel) = self.catalog_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
-        self.catalog = None;
+        self.catalog_network_allowed = false;
         self.loading = false;
+    }
+
+    pub(super) fn reset_browser(&mut self) {
+        self.preload.hide();
+        self.change_scope(None);
+    }
+
+    fn change_scope(&mut self, scope: Option<Scope>) {
+        self.stop();
+        self.cancel_catalog();
+        self.preload.reset_scope(scope.is_some());
+        self.catalog = None;
         self.notice = None;
         self.scope = scope;
         self.selected = None;
         self.reproject();
-        self.request_catalog(false);
+        self.request_catalog(false, self.preload.opened());
     }
 
-    fn request_catalog(&mut self, refresh: bool) {
+    fn request_catalog(&mut self, refresh: bool, allow_network_if_missing: bool) {
         let Some(scope) = &self.scope else { return };
         self.catalog_serial = self.catalog_serial.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -209,10 +233,79 @@ impl ResourcesState {
             scope: scope.clone(),
             serial: self.catalog_serial,
             refresh,
+            allow_network_if_missing,
             cancel,
         });
+        self.catalog_network_allowed = refresh || allow_network_if_missing;
         self.loading = true;
         self.notice = None;
+    }
+
+    /// Вызывается только при пользовательском показе/фокусировке панели.
+    /// Повторный фокус не отменяет явную кнопку «Приостановить».
+    pub(super) fn activate_browser(&mut self) -> bool {
+        if !self.preload.mark_opened() {
+            return false;
+        }
+        self.begin_preload();
+        true
+    }
+
+    fn begin_preload(&mut self) {
+        let Some(scope) = &self.scope else { return };
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|playing| playing.priority)
+        {
+            self.preload.pause(ResourcePreloadPhase::PausedForPlayback);
+            return;
+        }
+        if !self.loading
+            && let Some(catalog) = &self.catalog
+        {
+            self.preload.begin(scope, catalog);
+        } else {
+            self.preload.prepare();
+            if !self.loading || !self.catalog_network_allowed {
+                self.request_catalog(false, true);
+            }
+        }
+    }
+
+    fn cancel_preload_by_user(&mut self) -> bool {
+        if !self.preload.active()
+            && self.preload.phase() != Some(ResourcePreloadPhase::PausedForPlayback)
+        {
+            return false;
+        }
+        self.preload.mark_opened();
+        self.cancel_catalog();
+        self.preload.pause(ResourcePreloadPhase::Paused);
+        true
+    }
+
+    fn resume_preload_by_user(&mut self) -> bool {
+        if !matches!(
+            self.preload.phase(),
+            Some(ResourcePreloadPhase::Paused | ResourcePreloadPhase::Failed)
+        ) {
+            return false;
+        }
+        self.preload.mark_opened();
+        self.begin_preload();
+        true
+    }
+
+    fn resume_after_playback(&mut self) {
+        if self.preload.phase() == Some(ResourcePreloadPhase::PausedForPlayback)
+            && self
+                .playing
+                .as_ref()
+                .is_none_or(|playing| !playing.loading && !playing.priority)
+        {
+            self.begin_preload();
+        }
     }
 
     fn reproject(&mut self) {
@@ -264,6 +357,7 @@ impl ResourcesState {
         if self.selected_row.is_none() {
             self.selected = None;
             self.stop();
+            self.resume_after_playback();
         }
         self.refresh_variants();
     }
@@ -311,6 +405,7 @@ impl ResourcesState {
         self.selected = Some(id);
         self.selected_row = Some(handle.index as usize);
         self.refresh_variants();
+        self.resume_after_playback();
         true
     }
 
@@ -338,6 +433,7 @@ impl ResourcesState {
             variant,
             serial: self.play_serial,
             loading: true,
+            priority: false,
             cancel: Arc::clone(&cancel),
         });
         self.request_play = Some(ResourcePlayRequest {
@@ -426,6 +522,7 @@ impl Presentation {
             notice: state
                 .notice
                 .or_else(|| state.scope.is_none().then_some(Key::ResourcesNoVersion)),
+            preload: state.preload.model(),
         })
     }
 
@@ -442,6 +539,7 @@ impl Presentation {
         if self.resources.query.as_ref() == query {
             return Effect::None;
         }
+        self.resources.activate_browser();
         self.resources.query = Arc::from(query);
         self.resources.reproject();
         Effect::Changed
@@ -463,7 +561,19 @@ impl Presentation {
             }
             ResourceAction::Refresh if !state.loading && state.scope.is_some() => {
                 state.stop();
-                state.request_catalog(true);
+                state.preload.mark_opened();
+                state.preload.prepare();
+                state.request_catalog(true, true);
+            }
+            ResourceAction::CancelPreload => {
+                if !state.cancel_preload_by_user() {
+                    return Effect::None;
+                }
+            }
+            ResourceAction::ResumePreload => {
+                if !state.resume_preload_by_user() {
+                    return Effect::None;
+                }
             }
             ResourceAction::Select(handle) => {
                 if state.row(handle).is_none() {
@@ -503,7 +613,10 @@ impl Presentation {
                     return Effect::None;
                 }
             }
-            ResourceAction::Stop if state.playing.is_some() => state.stop(),
+            ResourceAction::Stop if state.playing.is_some() => {
+                state.stop();
+                state.resume_after_playback();
+            }
             ResourceAction::Volume(value) if value <= 100 && value != state.volume => {
                 state.volume = value
             }
@@ -560,8 +673,14 @@ impl Presentation {
                 state.catalog = Some(catalog);
                 state.notice = None;
                 state.reproject();
+                if state.preload.active() {
+                    state.begin_preload();
+                }
             }
-            Ok(None) => state.notice = Some(Key::ResourcesNoAssets),
+            Ok(None) => {
+                state.notice = Some(Key::ResourcesNoAssets);
+                state.preload.pause(ResourcePreloadPhase::Paused);
+            }
             failed => {
                 let error = match failed {
                     Err(error) => resource_error_key(error),
@@ -569,11 +688,73 @@ impl Presentation {
                 };
                 state.notice = error;
                 if let Some(error) = error {
+                    state.preload.fail(error);
+                    self.notify_error(NotificationSource::Projects, error);
+                } else {
+                    state.preload.pause(ResourcePreloadPhase::Paused);
+                }
+            }
+        }
+    }
+    pub fn take_resource_preload_request(&mut self) -> Option<ResourcePreloadRequest> {
+        self.resources.preload.take_request()
+    }
+
+    pub fn resource_preload_current(&self, request: &ResourcePreloadRequest) -> bool {
+        self.resources
+            .preload
+            .current(self.resources.scope.as_ref(), request)
+    }
+
+    pub fn resource_preload_progress(
+        &mut self,
+        request: &ResourcePreloadRequest,
+        progress: SoundPreloadProgress,
+    ) {
+        if self.resource_preload_current(request) {
+            self.resources.preload.progress(progress);
+        }
+    }
+
+    pub fn complete_resource_preload(
+        &mut self,
+        request: &ResourcePreloadRequest,
+        result: Result<(), SoundError>,
+    ) {
+        if !self.resource_preload_current(request) {
+            return;
+        }
+        match result {
+            Ok(()) => self.resources.preload.ready(),
+            Err(SoundError::Cancelled) => {
+                self.resources.preload.pause(ResourcePreloadPhase::Paused)
+            }
+            Err(error) => {
+                if let Some(error) = resource_error_key(error) {
+                    self.resources.preload.fail(error);
                     self.notify_error(NotificationSource::Projects, error);
                 }
             }
         }
     }
+
+    /// Сигнал только после доказанного локального промаха. Попадание в кэш
+    /// не прерывает фоновые загрузки и воспроизводится сразу.
+    pub fn resource_needs_priority(&mut self, request: &ResourcePlayRequest) -> bool {
+        if !self.resource_play_current(request) {
+            return false;
+        }
+        if let Some(playing) = &mut self.resources.playing {
+            playing.priority = true;
+        }
+        if self.resources.preload.active() {
+            self.resources
+                .preload
+                .pause(ResourcePreloadPhase::PausedForPlayback);
+        }
+        true
+    }
+
     pub fn take_resource_play_request(&mut self) -> Option<ResourcePlayRequest> {
         self.resources.request_play.take()
     }
@@ -590,6 +771,7 @@ impl Presentation {
             && let Some(playing) = &mut self.resources.playing
         {
             playing.loading = false;
+            self.resources.resume_after_playback();
         }
     }
     pub fn resource_finished(&mut self, request: &ResourcePlayRequest, error: Option<Key>) {
@@ -597,6 +779,7 @@ impl Presentation {
             return;
         }
         self.resources.stop();
+        self.resources.resume_after_playback();
         if let Some(error) = error {
             self.resources.notice = Some(error);
             self.notify_error(NotificationSource::Projects, error);
@@ -641,6 +824,135 @@ mod tests {
             version: Arc::from("26.2"),
         };
         (area, scope(0), scope(1))
+    }
+
+    fn test_progress(completed: u32) -> SoundPreloadProgress {
+        SoundPreloadProgress {
+            completed,
+            total: 2,
+            ready_bytes: u64::from(completed) * 128,
+            total_bytes: 256,
+        }
+    }
+
+    #[test]
+    fn restored_browser_is_cache_only_until_deliberate_activation_and_cancel_resumes_safely() {
+        let (_area, a, b) = scopes();
+        let mut presentation = Presentation::new(crate::localization::Localization::russian());
+        presentation.resources.change_scope(Some(a));
+        let restored = presentation.take_resource_catalog_request().unwrap();
+        assert!(!restored.refresh && !restored.allow_network_if_missing);
+        presentation.complete_resource_catalog(&restored, Ok(Some(fixture_catalog("26.2"))));
+        assert_eq!(
+            presentation.resources.preload.phase(),
+            Some(ResourcePreloadPhase::Paused)
+        );
+        assert!(presentation.take_resource_preload_request().is_none());
+        assert!(presentation.resources.activate_browser());
+        let request = presentation.take_resource_preload_request().unwrap();
+        assert!(presentation.resource_preload_current(&request));
+        presentation.resource_preload_progress(&request, test_progress(1));
+        assert_eq!(
+            presentation
+                .resources
+                .preload
+                .model()
+                .unwrap()
+                .progress
+                .completed,
+            1
+        );
+        presentation.resource_preload_progress(&request, test_progress(0));
+        assert_eq!(
+            presentation
+                .resources
+                .preload
+                .model()
+                .unwrap()
+                .progress
+                .completed,
+            1
+        );
+        assert!(presentation.resources.cancel_preload_by_user());
+        assert!(request.cancel.load(Ordering::Acquire));
+        assert!(!presentation.resources.activate_browser()); // повторный фокус не отменяет паузу
+        assert!(presentation.take_resource_preload_request().is_none());
+        presentation.complete_resource_preload(&request, Ok(())); // поздний результат
+        assert_eq!(
+            presentation.resources.preload.phase(),
+            Some(ResourcePreloadPhase::Paused)
+        );
+        assert!(presentation.resources.resume_preload_by_user());
+        let resumed = presentation.take_resource_preload_request().unwrap();
+        assert!(presentation.resource_preload_current(&resumed));
+        presentation.resources.change_scope(Some(b));
+        assert!(resumed.cancel.load(Ordering::Acquire));
+        let switched = presentation.take_resource_catalog_request().unwrap();
+        assert!(switched.allow_network_if_missing);
+        presentation.complete_resource_catalog(&switched, Ok(Some(fixture_catalog("26.2"))));
+        let new = presentation.take_resource_preload_request().unwrap();
+        assert!(presentation.resource_preload_current(&new));
+        presentation.resource_preload_progress(&resumed, test_progress(2));
+        assert_eq!(
+            presentation
+                .resources
+                .preload
+                .model()
+                .unwrap()
+                .progress
+                .completed,
+            0
+        );
+        presentation.resources.reset_browser();
+        assert!(new.cancel.load(Ordering::Acquire));
+        assert!(presentation.resources.preload.model().is_none());
+    }
+
+    #[test]
+    fn only_a_missing_preview_preempts_prefetch_and_manual_pause_is_not_overridden() {
+        let (_area, a, _) = scopes();
+        let mut presentation = Presentation::new(crate::localization::Localization::russian());
+        presentation.resources.activate_browser();
+        presentation.resources.change_scope(Some(a));
+        let open = presentation.take_resource_catalog_request().unwrap();
+        assert!(open.allow_network_if_missing);
+        presentation.complete_resource_catalog(&open, Ok(Some(fixture_catalog("26.2"))));
+        let preload = presentation.take_resource_preload_request().unwrap();
+        let handle = presentation.resources.rows[0].handle;
+        assert!(presentation.resources.select(handle));
+        assert!(presentation.resources.play(handle, 0));
+        let cached = presentation.take_resource_play_request().unwrap();
+        presentation.resource_started(&cached);
+        assert!(presentation.resource_preload_current(&preload));
+        assert!(!preload.cancel.load(Ordering::Acquire));
+        presentation.resource_finished(&cached, None);
+        assert!(presentation.resource_preload_current(&preload));
+
+        assert!(presentation.resources.play(handle, 0));
+        let missing = presentation.take_resource_play_request().unwrap();
+        assert!(!presentation.resource_needs_priority(&cached));
+        assert!(presentation.resource_needs_priority(&missing));
+        assert!(preload.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            presentation.resources.preload.phase(),
+            Some(ResourcePreloadPhase::PausedForPlayback)
+        );
+        presentation.resource_started(&missing);
+        assert!(presentation.take_resource_preload_request().is_none());
+        presentation.resource_finished(&missing, None);
+        let resumed = presentation.take_resource_preload_request().unwrap();
+        assert!(presentation.resource_preload_current(&resumed));
+        assert!(presentation.resources.play(handle, 0));
+        let another = presentation.take_resource_play_request().unwrap();
+        assert!(presentation.resource_needs_priority(&another));
+        assert!(resumed.cancel.load(Ordering::Acquire));
+        assert!(presentation.resources.cancel_preload_by_user());
+        presentation.resource_finished(&another, None);
+        assert_eq!(
+            presentation.resources.preload.phase(),
+            Some(ResourcePreloadPhase::Paused)
+        );
+        assert!(presentation.take_resource_preload_request().is_none());
     }
 
     #[test]

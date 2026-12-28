@@ -215,6 +215,8 @@ impl Presentation {
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
+        // Восстановление сохранённой видимости не является запросом сети.
+        self.resources.reset_browser();
         if self.panel_visible(PanelId::Notifications) {
             self.notifications.mark_all_read();
         }
