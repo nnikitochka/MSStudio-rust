@@ -113,8 +113,14 @@ fn resource_preload_controls(
     t: Localization,
     palette: &Palette,
 ) -> Option<(Response, ResourceAction)> {
-    use ResourcePreloadPhase::{Downloading, Failed, Paused, PausedForPlayback, Preparing, Ready};
+    use ResourcePreloadPhase::{
+        Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
+    };
     let (label, action) = match model.phase {
+        Idle => (
+            Key::ResourcesPreloadIdle,
+            Some((Key::ResourcesPreloadStart, ResourceAction::StartPreload)),
+        ),
         Preparing => (
             Key::ResourcesPreloadPreparing,
             Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
@@ -183,7 +189,7 @@ fn resource_preload_controls(
             ui.label(count);
             ui.label(bytes);
         });
-        if !matches!(model.phase, Ready) {
+        if !matches!(model.phase, Idle | Ready) {
             let fraction = if progress.total_bytes > 0 {
                 progress.ready_bytes.min(progress.total_bytes) as f64 / progress.total_bytes as f64
             } else {
@@ -309,17 +315,18 @@ impl Studio {
                         let caption = format!("{} {version}", t.text(Key::ResourcesVersion));
                         ui.label(RichText::new(caption).color(color(self.palette.muted)))
                             .on_hover_text(version.as_ref());
-                        let label = t.text(if model.catalog_ready {
-                            Key::ResourcesReload
-                        } else {
-                            Key::ResourcesRefresh
-                        });
-                        if ui
-                            .add_enabled(!model.loading, Button::new(label).wrap())
-                            .on_hover_text(label)
-                            .clicked()
-                        {
-                            actions.push(Action::Resource(ResourceAction::Refresh));
+                        // Метаданные автоматически приходят с анализом сборки.
+                        // Кнопка повторяет только неудавшийся запрос каталога,
+                        // а загрузка файлов звука — отдельное явное действие.
+                        if !model.catalog_ready && !model.loading {
+                            let label = t.text(Key::ResourcesRetryCatalog);
+                            if ui
+                                .add(Button::new(label).wrap())
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                actions.push(Action::Resource(ResourceAction::Refresh));
+                            }
                         }
                     } else {
                         ui.label(t.text(Key::ResourcesNoVersion));
@@ -356,7 +363,12 @@ impl Studio {
                 } else if let Some(notice) = model.notice {
                     controls.colored_label(
                         color(
-                            if !matches!(notice, Key::ResourcesNoAssets | Key::ResourcesNoVersion) {
+                            if !matches!(
+                                notice,
+                                Key::ResourcesNoAssets
+                                    | Key::ResourcesNoVersion
+                                    | Key::ResourcesPreloadNeedDownload
+                            ) {
                                 self.palette.danger
                             } else {
                                 self.palette.muted
@@ -365,15 +377,21 @@ impl Studio {
                         t.text(notice),
                     );
                 }
-                if let Some(preload) = &model.preload
-                    && let Some((response, action)) = resource_preload_controls(
-                        controls,
-                        preload,
-                        model.notice.filter(|_| !model.loading),
-                        t,
-                        self.palette,
-                    )
-                    && response.clicked()
+                if model.cache_checking {
+                    controls.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(t.text(Key::ResourcesCacheChecking));
+                    });
+                }
+                if let Some(preload) = model.preload.as_ref().filter(|preload| {
+                    preload.phase != ResourcePreloadPhase::Idle || model.tab == ResourceTab::Sounds
+                }) && let Some((response, action)) = resource_preload_controls(
+                    controls,
+                    preload,
+                    model.notice.filter(|_| !model.loading),
+                    t,
+                    self.palette,
+                ) && response.clicked()
                 {
                     actions.push(Action::Resource(action));
                 }
@@ -657,10 +675,14 @@ impl Studio {
                     Key::ResourcesStop
                 } else if model.loading {
                     Key::ResourcesLoading
-                } else if variant.available {
-                    Key::ResourcesPlay
-                } else {
+                } else if !variant.available {
                     Key::ResourcesVariantUnavailable
+                } else if variant.playable {
+                    Key::ResourcesPlay
+                } else if model.cache_checking {
+                    Key::ResourcesCacheChecking
+                } else {
+                    Key::ResourcesPreloadNeedDownload
                 },
                 if active { Icon::Stop } else { Icon::Run },
                 if active {
@@ -669,7 +691,7 @@ impl Studio {
                     ResourceAction::Play(handle, variant.index)
                 },
                 active,
-                active || (variant.available && !model.loading),
+                active || (variant.available && variant.playable && !model.loading),
             ),
             self.localization,
             self.palette,
@@ -733,10 +755,11 @@ mod tests {
     #[test]
     fn preload_controls_fit_narrow_and_wide_panel_and_keep_distinct_actions() {
         use ResourcePreloadPhase::{
-            Downloading, Failed, Paused, PausedForPlayback, Preparing, Ready,
+            Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
         };
         let t = Localization::russian();
         let cases = [
+            (Idle, Some(ResourceAction::StartPreload)),
             (Preparing, Some(ResourceAction::CancelPreload)),
             (Downloading, Some(ResourceAction::CancelPreload)),
             (Paused, Some(ResourceAction::ResumePreload)),
@@ -775,6 +798,7 @@ mod tests {
                     );
                     let following = panel.allocate_exact_size(vec2(1., ROW), Sense::hover()).0;
                     if let Some((button, _)) = control {
+                        assert!(!button.clicked());
                         assert!(bounds.expand(0.1).contains_rect(button.rect));
                         assert!(following.top() >= button.rect.bottom() - 0.1);
                     }
