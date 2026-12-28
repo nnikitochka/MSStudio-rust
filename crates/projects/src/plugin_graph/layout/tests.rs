@@ -247,7 +247,13 @@ fn short_routes_use_free_intermediate_channels_and_remove_empty_outer_bands() {
     assert!(total_length(&new) * 100 < total_length(&old) * 80);
     assert!(crossing_count(&new) < crossing_count(&old));
     assert!(new.bounds.width < old.bounds.width || new.bounds.height < old.bounds.height);
-    assert_eq!(new, checked(48, &edges));
+    let candidate = checked(48, &edges);
+    if candidate != new {
+        assert!(
+            quality::measure(candidate.routes.iter())
+                .substantially_clearer(quality::measure(new.routes.iter()))
+        );
+    }
     assert_eq!(new.routes.len(), edges.len());
 }
 
@@ -379,25 +385,28 @@ fn interlinked_build_shortens_both_routes_and_crossings_without_shrinking_cards(
         (44, 63),
     ]
     .map(|(s, t)| edge(s, t));
+    let topology = layers::Topology::new(64, &edges);
+    let baseline = build_layout(&topology, 64, &edges, &|| false, true).unwrap();
+    assert!(baseline.validate(64, &edges));
+    // Не теряем предыдущую компактную раскладку: она остаётся безопасным
+    // вариантом, если дополнительная оптимизация не имеет выигрыша.
+    assert!(total_length(&baseline) < 35_500 && crossing_count(&baseline) < 160);
     let board = checked(64, &edges);
-    assert!(board.cards.iter().all(|c| c.width == 208 && c.height >= 60));
-    // Предыдущая свободная схема: 33850 / 294, P90 602, max 882.
-    // Приоритет теперь у числа пересечений и свободных коридоров.
-    assert!(total_length(&board) < 35_500);
-    assert!(crossing_count(&board) < 160);
-    let mut lengths: Vec<u32> = board
-        .routes
-        .iter()
-        .map(|route| {
-            route
-                .points
-                .windows(2)
-                .map(|p| p[0].x.abs_diff(p[1].x) + p[0].y.abs_diff(p[1].y))
-                .sum()
-        })
-        .collect();
-    lengths.sort_unstable();
-    assert!(lengths[85] < 740 && lengths[94] * 2 <= 882 * 3);
+    assert!(
+        board
+            .cards
+            .iter()
+            .zip(&baseline.cards)
+            .all(|(a, b)| a.width == b.width && a.height == b.height)
+    );
+    assert!(
+        crossing_count(&board) <= 81,
+        "цель реальной обезличенной топологии −40% пересечений"
+    );
+    assert!(
+        quality::measure(board.routes.iter())
+            .substantially_clearer(quality::measure(baseline.routes.iter()))
+    );
     assert_eq!(board, checked(64, &edges));
 }
 
@@ -674,4 +683,13 @@ fn alternate_ports_choose_cleaner_side_of_fixed_obstacle() {
     assert!(total_length(&board) < before);
     assert_eq!(board.routes[0].points.len(), 4);
     assert!(board.routes[0].points.iter().all(|p| p.y >= 160));
+}
+
+#[test]
+fn candidate_leaves_planar_large_components_unchanged() {
+    let edges: Vec<_> = (1..40).map(|id| edge(0, id)).collect();
+    let topology = layers::Topology::new(40, &edges);
+    let previous = build_layout(&topology, 40, &edges, &|| false, true).unwrap();
+    assert_eq!(crossing_count(&previous), 0);
+    assert_eq!(checked(40, &edges), previous);
 }

@@ -11,6 +11,15 @@ pub(super) struct Quality {
     longest: u32,
 }
 impl Quality {
+    /// Пересчитывать всю геометрию имеет смысл только при заметном выигрыше
+    /// в читаемости и без неограниченного увеличения длины стрелок.
+    pub(super) fn substantially_clearer(&self, old: Self) -> bool {
+        self.crossings * 5 < old.crossings * 4
+            && self.length * 2 <= old.length * 3
+            && u64::from(self.tail) * 20 <= u64::from(old.tail) * 27
+            && u64::from(self.longest) * 20 <= u64::from(old.longest) * 27
+    }
+
     /// На малой карте при равном числе пересечений предпочитаем более
     /// понятное направление цепочки вместо нескольких лишних поворотов.
     pub(super) fn more_readable(&self, old: Self) -> bool {
@@ -36,7 +45,6 @@ impl Quality {
             && self.longest * 2 <= old.longest * 3
     }
 
-    #[cfg(test)]
     pub(super) fn crossings(&self) -> usize {
         self.crossings
     }
@@ -103,4 +111,48 @@ pub(super) fn measure<'a>(routes: impl Iterator<Item = &'a Route>) -> Quality {
         total.longest = lengths[lengths.len() - 1];
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crossing_reduction_cannot_buy_excessively_long_routes() {
+        let q = || Quality {
+            length: 10000,
+            crossings: 100,
+            bends: 100,
+            tail: 500,
+            longest: 1000,
+        };
+        let candidate = Quality {
+            length: 13000,
+            crossings: 61,
+            bends: 120,
+            tail: 660,
+            longest: 1300,
+        };
+        assert!(candidate.substantially_clearer(q()));
+        assert!(
+            !Quality {
+                longest: 1500,
+                ..candidate
+            }
+            .substantially_clearer(q())
+        );
+        assert!(
+            !Quality {
+                tail: 800,
+                ..candidate
+            }
+            .substantially_clearer(q())
+        );
+        assert!(
+            !Quality {
+                crossings: 100,
+                ..candidate
+            }
+            .substantially_clearer(q())
+        );
+    }
 }

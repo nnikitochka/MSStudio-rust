@@ -2,6 +2,7 @@
 
 mod alternatives;
 mod channels;
+mod crossing_candidate;
 mod direct;
 mod hub;
 mod layers;
@@ -106,7 +107,7 @@ pub fn layout<F: Fn() -> bool>(
     let topology = layers::Topology::new(node_count, edges);
     let result = build_layout(&topology, node_count, edges, &cancelled, true)?;
     if result.validate(node_count, edges) {
-        return Ok(result);
+        return crossing_candidate::improve(&topology, edges, result, &cancelled);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
     // безопасная геометрия гарантированно сохраняет все связи.
