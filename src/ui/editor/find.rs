@@ -447,6 +447,7 @@ pub(super) fn render(
         project_epoch: Some(doc.epoch),
         source: &doc.document.text,
         editor_active,
+        document_editable: doc.document_editable,
         editable: doc.editable,
         edit_limit: doc.document.editor_limit(),
         replace_shortcut: true,
@@ -464,6 +465,7 @@ struct FindTarget<'a> {
     project_epoch: Option<u64>,
     source: &'a TextSource,
     editor_active: bool,
+    document_editable: bool,
     editable: bool,
     edit_limit: usize,
     replace_shortcut: bool,
@@ -487,6 +489,7 @@ fn render_target<'a>(
         project_epoch,
         source,
         editor_active,
+        document_editable,
         editable,
         edit_limit,
         replace_shortcut,
@@ -517,14 +520,14 @@ fn render_target<'a>(
 
     // Не вычисляем координаты каретки, пока запрос и снимок неизменны.
     let mut caret = None;
-    if !editable && state.mode == Some(Mode::Replace) {
+    if !document_editable && state.mode == Some(Mode::Replace) {
         state.mode = Some(Mode::Find);
     }
     if let Some(mode) = open {
         if let Some(epoch) = project_epoch {
             state.options = occurrence_options(ui.ctx(), epoch);
         }
-        state.mode = Some(if mode == Mode::Replace && !editable {
+        state.mode = Some(if mode == Mode::Replace && !document_editable {
             Mode::Find
         } else {
             mode
@@ -596,6 +599,7 @@ fn render_target<'a>(
                 widget,
                 language,
                 theme,
+                document_editable,
                 editable,
                 composing,
                 loaded_scope,
@@ -803,6 +807,7 @@ pub(in crate::ui) fn render_log(
         project_epoch: None,
         source: &source,
         editor_active,
+        document_editable: false,
         editable: false,
         edit_limit: MAX_EDIT_BYTES,
         replace_shortcut: false,

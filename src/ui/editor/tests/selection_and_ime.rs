@@ -22,6 +22,7 @@ fn modal_editor_preserves_scroll_selection_and_pending_reveal() {
         epoch: 1,
         id: FileId::Live(7),
         generation: 1,
+        document_editable: true,
         editable: true,
         editor_buffer: Some(BufferView {
             revision: buffer.revision(),
@@ -147,6 +148,7 @@ fn custom_selection_has_idea_seams_newline_width_and_unmodified_glyph_colors() {
         epoch: 1,
         id: FileId::Live(7),
         generation: 1,
+        document_editable: true,
         editable: true,
         editor_buffer: Some(BufferView {
             revision: buffer.revision(),
@@ -399,6 +401,7 @@ fn multiline_ime_projects_visible_rows_without_persisting_scroll_or_editing_then
         epoch: 1,
         id: FileId::Live(7),
         generation: 1,
+        document_editable: true,
         editable: true,
         editor_buffer: Some(BufferView {
             revision: buffer.revision(),

@@ -471,7 +471,7 @@ impl Presentation {
         &self,
     ) -> Option<(u64, FileId, u64, crate::domain::editor_engine::Revision)> {
         let id = self.workspace.active_file()?;
-        if self.logs.active() || self.project_busy() || !self.workspace.can_edit(id) {
+        if self.logs.active() || !self.workspace.can_edit(id) {
             return None;
         }
         Some((

@@ -315,6 +315,7 @@ impl RcDoc {
             epoch: doc.epoch,
             generation: doc.generation,
             id,
+            document_editable: doc.document_editable,
             editable: doc.editable,
             editor_buffer: None,
             document: PreviewText::new(text.into()),
@@ -366,6 +367,40 @@ fn replace_selected_result_and_replace_all_each_have_one_atomic_undo() {
     assert_eq!(h.source(), original);
     h.key(KeyboardKey::Z, CTRL | Modifiers::SHIFT);
     assert_eq!(h.source(), " \n");
+}
+
+#[test]
+fn temporary_write_lock_preserves_replace_bar_without_allowing_writes() {
+    let source = "alpha alpha";
+    let mut h = Harness::new(source, true);
+    h.select(5);
+    h.key(KeyboardKey::R, CTRL);
+    h.focus("find-replacement");
+    h.text("beta");
+    let replacement = h.widget().with("find-replacement");
+    let geometry = h.context.read_response(replacement).unwrap().rect;
+    h.doc.editable = false;
+    h.frame(vec![], Modifiers::NONE);
+    assert_eq!(h.state().mode, Some(Mode::Replace));
+    assert_eq!(h.context.read_response(replacement).unwrap().rect, geometry);
+    h.focus("find-replacement");
+    h.key(KeyboardKey::Enter, Modifiers::NONE);
+    h.click_control("replace-all-button");
+    assert_eq!(h.source(), source);
+    assert_eq!(h.state().mode, Some(Mode::Replace));
+    assert_eq!(h.state().replacement, "beta");
+    h.doc.editable = true;
+    h.frame(vec![], Modifiers::NONE);
+    assert_eq!(h.context.read_response(replacement).unwrap().rect, geometry);
+    h.click_control("replace-all-button");
+    assert_eq!(h.source(), "beta beta");
+
+    // Настоящий переход к документу только для чтения, в отличие от
+    // временной блокировки ввода, по-прежнему убирает режим замены.
+    h.doc.editable = false;
+    h.doc.document_editable = false;
+    h.frame(vec![], Modifiers::NONE);
+    assert_eq!(h.state().mode, Some(Mode::Find));
 }
 
 #[test]

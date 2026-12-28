@@ -20,6 +20,7 @@ fn fixture() -> EditorDocument {
         epoch: 1,
         id: FileId::Live(7),
         generation: 1,
+        document_editable: true,
         editable: true,
         editor_buffer: Some(BufferView {
             revision: buffer.revision(),
