@@ -335,6 +335,81 @@ pub(super) fn reserve_single(
     )
 }
 
+/// Из ранее проверенных дескрипторов сохраняем только записи, которые
+/// по-прежнему присутствуют под общим lock. Дисковый снимок нельзя
+/// использовать для вытеснения: этот резерв защищает лишь найденное.
+fn present_objects(files: &Inventory, objects: &BTreeMap<String, u64>) -> BTreeSet<String> {
+    objects
+        .iter()
+        .filter(|(name, size)| {
+            files
+                .get(name.as_str())
+                .is_some_and(|entry| entry.size == **size)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn publish_plan(
+    directory: &Path,
+    files: &mut Inventory,
+    plan: &PinPlan,
+    allow_eviction: bool,
+    cancel: &AtomicBool,
+) -> Result<(), SoundError> {
+    plan.validate()?;
+    // Старый plan-файл можно заменить только как собственную обычную
+    // запись. Его содержимое не авторизует загрузку новых ресурсов.
+    let existing = open_cache_file(directory, PLAN_FILE)?;
+    let bytes = local_metadata::encode_json(plan, PLAN_LIMIT).map_err(|error| {
+        if error.kind() == io::ErrorKind::FileTooLarge {
+            SoundError::Limit
+        } else {
+            SoundError::Storage
+        }
+    })?;
+    ensure_capacity(
+        directory,
+        files,
+        Some(plan),
+        (PLAN_FILE, bytes.len() as u64),
+        budget(),
+        allow_eviction,
+        cancel,
+    )?;
+    check_cancel(cancel)?;
+    drop(existing);
+    local_metadata::atomic_write(directory, PLAN_FILE, &bytes).map_err(|_| SoundError::Storage)
+}
+
+/// Закрепляем подтверждённое локальное подмножество перед возможным
+/// сетевым ожиданием. Оно не выдаёт Reservation для сетевой публикации,
+/// не резервирует отсутствующие файлы и никогда не вытесняет записи.
+pub(super) fn reserve_ready(
+    directory: &Path,
+    version: &str,
+    ready: &BTreeMap<String, u64>,
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<String>, SoundError> {
+    if ready.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut files = inventory(directory, cancel)?;
+    let present = present_objects(&files, ready);
+    if !present.is_empty() {
+        let plan = PinPlan {
+            version: version.to_owned(),
+            objects: ready
+                .iter()
+                .filter(|(name, _)| present.contains(*name))
+                .map(|(name, size)| (name.clone(), *size))
+                .collect(),
+        };
+        publish_plan(directory, &mut files, &plan, false, cancel)?;
+    }
+    Ok(present)
+}
+
 /// Вызывается под общим lock и отдельным preload lease. План сохраняется
 /// в кэше после отмены/падения, но следующий владелец lease может заменить
 /// его. Возврат None означает, что считавшийся полностью локальным снимок
@@ -347,41 +422,11 @@ pub(super) fn reserve_plan(
 ) -> Result<Option<(Reservation, BTreeSet<String>)>, SoundError> {
     plan.validate()?;
     let mut files = inventory(directory, cancel)?;
-    let present: BTreeSet<_> = plan
-        .objects
-        .iter()
-        .filter(|(name, size)| {
-            files
-                .get(name.as_str())
-                .is_some_and(|entry| entry.size == **size)
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
+    let present = present_objects(&files, &plan.objects);
     if require_complete && present.len() != plan.objects.len() {
         return Ok(None);
     }
-    // Старый plan-файл можно заменить только как собственную обычную
-    // запись. Его содержимое не авторизует загрузку новых ресурсов.
-    let _existing = open_cache_file(directory, PLAN_FILE)?;
-    let bytes = local_metadata::encode_json(&plan, PLAN_LIMIT).map_err(|error| {
-        if error.kind() == io::ErrorKind::FileTooLarge {
-            SoundError::Limit
-        } else {
-            SoundError::Storage
-        }
-    })?;
-    ensure_capacity(
-        directory,
-        &mut files,
-        Some(&plan),
-        (PLAN_FILE, bytes.len() as u64),
-        budget(),
-        !require_complete,
-        cancel,
-    )?;
-    check_cancel(cancel)?;
-    drop(_existing);
-    local_metadata::atomic_write(directory, PLAN_FILE, &bytes).map_err(|_| SoundError::Storage)?;
+    publish_plan(directory, &mut files, &plan, !require_complete, cancel)?;
     Ok(Some((Reservation(plan), present)))
 }
 
@@ -431,6 +476,30 @@ mod tests {
         assert!(!directory.join(old).exists());
         assert!(directory.join(damaged).exists());
         assert!(directory.join("unrelated.txt").exists());
+    }
+
+    #[test]
+    fn ready_subset_excludes_disappeared_or_replaced_files_without_evicting_anything() {
+        let area = tempfile::tempdir().unwrap();
+        let directory = area.path();
+        let cancel = AtomicBool::new(false);
+        let present = store(directory, b"OggS-present");
+        let old = store(directory, b"OggS-old");
+        let different_size = store(directory, b"OggS-changed");
+        let disappeared = format!("{}.ogg", "b".repeat(40));
+        let ready = BTreeMap::from([
+            (present.clone(), 12),
+            (different_size.clone(), 99),
+            (disappeared, 11),
+        ]);
+        assert_eq!(
+            reserve_ready(directory, "26.4", &ready, &cancel).unwrap(),
+            BTreeSet::from([present.clone()])
+        );
+        let current = current_plan(directory, &cancel).unwrap().unwrap();
+        assert_eq!(current.objects, BTreeMap::from([(present, 12)]));
+        assert!(directory.join(old).exists());
+        assert!(directory.join(different_size).exists());
     }
 
     #[test]

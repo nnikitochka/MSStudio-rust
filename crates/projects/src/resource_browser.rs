@@ -14,7 +14,7 @@ use serde::{
 
 mod repository;
 pub use crate::minecraft_resources::ResourceError as SoundError;
-pub use repository::{SoundPreloadProgress, SoundRepository};
+pub use repository::{SoundCacheSnapshot, SoundPreloadProgress, SoundRepository};
 
 const MAX_ID_BYTES: usize = 192;
 const MAX_EVENTS: usize = 10_000;

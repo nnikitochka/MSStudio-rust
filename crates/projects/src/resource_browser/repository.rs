@@ -41,7 +41,7 @@ const STAGE_RANDOM_LEN: usize = 12;
 
 mod preload;
 mod quota;
-pub use preload::SoundPreloadProgress;
+pub use preload::{SoundCacheSnapshot, SoundPreloadProgress};
 
 #[derive(Clone, Debug)]
 pub struct SoundRepository {

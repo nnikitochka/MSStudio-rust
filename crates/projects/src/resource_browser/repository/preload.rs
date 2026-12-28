@@ -1,7 +1,8 @@
 //! Предзагрузка одного подтверждённого набора, с проверяемым возобновлением.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -27,6 +28,26 @@ pub struct SoundPreloadProgress {
     pub total: u32,
     pub ready_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// Проверенное состояние локального кэша одного точного каталога на момент
+/// сканирования. Снимок не разрешает сеть; Play повторно проверяет файл.
+#[derive(Clone, Debug)]
+pub struct SoundCacheSnapshot {
+    version: Arc<str>,
+    ready: Arc<BTreeMap<String, u64>>,
+    progress: SoundPreloadProgress,
+}
+
+impl SoundCacheSnapshot {
+    pub fn progress(&self) -> SoundPreloadProgress {
+        self.progress
+    }
+
+    pub fn contains(&self, preview: &SoundPreview) -> bool {
+        self.version == preview.version
+            && self.ready.get(&preview.asset.hash).copied() == Some(preview.asset.size)
+    }
 }
 
 struct Progress {
@@ -85,6 +106,36 @@ fn plan_entries(catalog: &SoundCatalog) -> Result<BTreeMap<String, SoundPreview>
     Ok(entries)
 }
 
+fn empty_progress(
+    entries: &BTreeMap<String, SoundPreview>,
+) -> Result<SoundPreloadProgress, SoundError> {
+    Ok(SoundPreloadProgress {
+        completed: 0,
+        total: u32::try_from(entries.len()).map_err(|_| SoundError::Limit)?,
+        ready_bytes: 0,
+        total_bytes: entries
+            .values()
+            .try_fold(0u64, |sum, request| sum.checked_add(request.asset.size))
+            .ok_or(SoundError::Limit)?,
+    })
+}
+
+fn verified_ready(
+    directory: &Path,
+    entries: &BTreeMap<String, SoundPreview>,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<String, u64>, SoundError> {
+    let mut ready = BTreeMap::new();
+    for (hash, request) in entries {
+        check_cancel(cancel)?;
+        let name = preview_filename(request)?;
+        if usable(open_verified(directory, &name, &request.asset, cancel))?.is_some() {
+            ready.insert(hash.clone(), request.asset.size);
+        }
+    }
+    Ok(ready)
+}
+
 fn confirmed_plan(
     catalog: &SoundCatalog,
     entries: &BTreeMap<String, SoundPreview>,
@@ -126,6 +177,32 @@ fn pin_plan(
 }
 
 impl SoundRepository {
+    /// Только локальная проверка доступности разрешённых вариантов при
+    /// открытой панели. Не создаёт хранилище, не закрепляет и не вытесняет
+    /// файлы, не запрашивает сеть и не запускает проигрыватель.
+    pub fn inspect_cache(
+        &self,
+        catalog: &SoundCatalog,
+        cancel: &AtomicBool,
+    ) -> Result<SoundCacheSnapshot, SoundError> {
+        check_cancel(cancel)?;
+        let entries = plan_entries(catalog)?;
+        let mut progress = empty_progress(&entries)?;
+        let ready = if let Some(directory) = self.directory(false)? {
+            verified_ready(directory.path(), &entries, cancel)?
+        } else {
+            BTreeMap::new()
+        };
+        check_cancel(cancel)?;
+        progress.completed = ready.len() as u32;
+        progress.ready_bytes = ready.values().copied().sum();
+        Ok(SoundCacheSnapshot {
+            version: Arc::clone(&catalog.version),
+            ready: Arc::new(ready),
+            progress,
+        })
+    }
+
     /// Предзаполняет общий кэш только положительно классифицированными
     /// эффектами версии. Повторный запуск проверяет уже сохранённые записи
     /// и получает лишь недостающие, без запуска проигрывателя.
@@ -164,16 +241,7 @@ impl SoundRepository {
         check_cancel(cancel)?;
         let entries = plan_entries(catalog)?;
         let pins = pin_plan(catalog, &entries)?;
-        let mut initial = SoundPreloadProgress {
-            completed: 0,
-            total: u32::try_from(entries.len()).map_err(|_| SoundError::Limit)?,
-            ready_bytes: 0,
-            total_bytes: pins
-                .objects
-                .values()
-                .try_fold(0u64, |sum, &size| sum.checked_add(size))
-                .ok_or(SoundError::Limit)?,
-        };
+        let mut initial = empty_progress(&entries)?;
         report(initial);
         if entries.is_empty() {
             return Ok(());
@@ -186,21 +254,10 @@ impl SoundRepository {
             .map_err(|_| SoundError::Storage)?
             .ok_or(SoundError::Storage)?;
         verify_private_file(&lease).map_err(|_| SoundError::Storage)?;
-        let mut ready = BTreeMap::new();
-        for request in entries.values() {
-            check_cancel(cancel)?;
-            let name = preview_filename(request)?;
-            if usable(open_verified(
-                directory.path(),
-                &name,
-                &request.asset,
-                cancel,
-            ))?
-            .is_some()
-            {
-                ready.insert(name, request.asset.size);
-            }
-        }
+        let ready: BTreeMap<String, u64> = verified_ready(directory.path(), &entries, cancel)?
+            .into_iter()
+            .map(|(hash, size)| (format!("{hash}.ogg"), size))
+            .collect();
         let mut refresh = Some(refresh);
         let mut trusted = catalog.verified_in_process;
         let mut confirm = || -> Result<(), SoundError> {
@@ -208,7 +265,28 @@ impl SoundRepository {
             let current = refresh(catalog.version())?;
             confirmed_plan(catalog, &entries, &current)
         };
+        // Если проверенная локальная часть уже есть, показать её до DNS,
+        // но сначала защитить найденное от параллельного вытеснения.
+        // На ошибке подтверждения этот честный промежуточный прогресс
+        // сохраняется; никаких прав на загрузку остальных он не даёт.
+        let publish_ready = |progress: &mut SoundPreloadProgress| -> Result<_, SoundError> {
+            if ready.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            let present = {
+                let _lock = lock(directory.path(), cancel)?;
+                quota::reserve_ready(directory.path(), catalog.version(), &ready, cancel)?
+            };
+            progress.completed = present.len() as u32;
+            progress.ready_bytes = present.iter().map(|name| ready[name]).sum();
+            if !present.is_empty() {
+                report(*progress);
+            }
+            Ok(present)
+        };
+        let mut pinned_ready = BTreeSet::new();
         if !trusted && ready.len() != entries.len() {
+            pinned_ready = publish_ready(&mut initial)?;
             confirm()?;
             trusted = true;
         }
@@ -220,7 +298,9 @@ impl SoundRepository {
             Some(reserved) => reserved,
             None => {
                 // Пока проверяли локальный снимок, другая операция могла
-                // вытеснить запись. До сетевой выдачи подтверждаем карту.
+                // вытеснить запись. Сохраняем действительно найденное,
+                // прежде чем подтверждать карту и получать недостающее.
+                pinned_ready = publish_ready(&mut initial)?;
                 confirm()?;
                 let _lock = lock(directory.path(), cancel)?;
                 quota::reserve_plan(
@@ -232,6 +312,14 @@ impl SoundRepository {
                 .ok_or(SoundError::Integrity)?
             }
         };
+        // Полный резерв обязан включать ранее опубликованную локальную
+        // часть: она уже закреплена тем же lease. Не допускаем повторного
+        // начисления и регрессии счётчика при переходе к полному набору.
+        if !pinned_ready.is_subset(&present) {
+            return Err(SoundError::Integrity);
+        }
+        initial.completed = 0;
+        initial.ready_bytes = 0;
         let mut pending = Vec::new();
         for request in entries.into_values() {
             let name = preview_filename(&request)?;
@@ -453,6 +541,94 @@ mod tests {
                 || |_: &Asset, _: &mut dyn Write| panic!("no audio network"),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn partial_ready_progress_is_reported_before_failed_metadata_refresh_without_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repository = SoundRepository::new(tmp.path().join("sounds"));
+        let cancel = AtomicBool::new(false);
+        let trusted = sample_catalog(true, A);
+        let a = trusted.preview("minecraft:block.example.one", 0).unwrap();
+        repository
+            .open_preview_with(&a, &cancel, |_| panic!("trusted"), write_sample)
+            .unwrap();
+        let disk = sample_catalog(false, A);
+        let events = Mutex::new(Vec::new());
+        let expected = SoundPreloadProgress {
+            completed: 1,
+            total: 2,
+            ready_bytes: A.len() as u64,
+            total_bytes: (A.len() + B.len()) as u64,
+        };
+        let result = repository.preload_with(
+            &disk,
+            &cancel,
+            &|value| events.lock().unwrap().push(value),
+            |_| {
+                // DNS/metadata failure happens after verified local progress.
+                assert_eq!(events.lock().unwrap().last(), Some(&expected));
+                Err(SoundError::Network)
+            },
+            || |_: &Asset, _: &mut dyn Write| panic!("no audio fetch after metadata failure"),
+        );
+        assert_eq!(result, Err(SoundError::Network));
+        assert_eq!(events.into_inner().unwrap().last(), Some(&expected));
+        assert_eq!(
+            repository.inspect_cache(&disk, &cancel).unwrap().progress(),
+            expected
+        );
+        assert!(
+            !repository
+                .root
+                .join(format!("{}.ogg", asset(B).hash))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn local_inspection_is_lazy_exact_and_marks_only_hash_verified_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repository = SoundRepository::new(tmp.path().join("sounds"));
+        let cancel = AtomicBool::new(false);
+        let cat = sample_catalog(true, A);
+        let a = cat.preview("minecraft:block.example.one", 0).unwrap();
+        let b = cat.preview("minecraft:block.example.two", 1).unwrap();
+        assert_eq!(b.asset.hash, asset(B).hash);
+        let absent = repository.inspect_cache(&cat, &cancel).unwrap();
+        assert_eq!(
+            absent.progress(),
+            SoundPreloadProgress {
+                completed: 0,
+                total: 2,
+                ready_bytes: 0,
+                total_bytes: (A.len() + B.len()) as u64,
+            }
+        );
+        assert!(!absent.contains(&a));
+        assert!(!repository.root.exists());
+        repository
+            .open_preview_with(&a, &cancel, |_| panic!("trusted"), write_sample)
+            .unwrap();
+        let partial = repository.inspect_cache(&cat, &cancel).unwrap();
+        assert_eq!(partial.progress().completed, 1);
+        assert_eq!(partial.progress().ready_bytes, A.len() as u64);
+        assert!(partial.contains(&a));
+        assert!(partial.contains(&cat.preview("minecraft:block.example.one", 1).unwrap()));
+        assert!(!partial.contains(&b));
+        let mut wrong = a.clone();
+        wrong.version = Arc::from("26.3");
+        assert!(!partial.contains(&wrong));
+        wrong.version = Arc::clone(&a.version);
+        wrong.asset.size += 1;
+        assert!(!partial.contains(&wrong));
+        let file = repository.root.join(format!("{}.ogg", a.asset.hash));
+        std::fs::write(&file, b"corrupt").unwrap();
+        let checked = repository.inspect_cache(&cat, &cancel).unwrap();
+        assert_eq!(checked.progress().completed, 0);
+        assert!(!checked.contains(&a));
+        // Inspection does not repair or remove even a known bad cache file.
+        assert_eq!(std::fs::read(file).unwrap(), b"corrupt");
     }
 
     #[test]
