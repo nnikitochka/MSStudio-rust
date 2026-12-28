@@ -377,9 +377,14 @@ impl StorageState {
                     active.cancel.store(true, Ordering::Release);
                 }
                 self.request = None;
-                self.phase = StoragePhase::Idle;
-                self.reproject();
             }
+            // Подтверждённый worker уже владеет своим планом. Закрытая
+            // страница не удерживает десятки тысяч штампов и старые строки.
+            self.inventory = None;
+            if self.phase != StoragePhase::Clearing {
+                self.phase = StoragePhase::Idle;
+            }
+            self.reproject();
         }
     }
 
@@ -694,6 +699,11 @@ mod tests {
             state.settings_model().unwrap().storage.phase,
             StoragePhase::Ready
         );
+        assert!(state.take_storage_request().is_none());
+        state.dispatch_settings(SettingsAction::Cancel);
+        state.sync_storage_page();
+        assert!(state.settings.storage.inventory.is_none());
+        assert!(state.settings.storage.rows.is_empty());
         assert!(state.take_storage_request().is_none());
     }
 
