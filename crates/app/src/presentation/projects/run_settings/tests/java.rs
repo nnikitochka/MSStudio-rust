@@ -76,21 +76,24 @@ fn found(path: PathBuf, label: &str) -> JavaCandidate {
 }
 
 #[test]
-fn java_scan_is_lazy_and_reopening_reuses_only_fresh_matching_snapshot() {
+fn java_scan_is_lazy_and_each_open_refreshes_cached_rows_without_clearing_them() {
     let area = TestArea::new();
     let (mut state, root) = setup(area.path());
     let first = open(&mut state, root);
     assert!(state.run_settings_model().unwrap().candidates.is_none());
     assert!(state.projects.java_cache.is_none());
-    assert!(matches!(
-        state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Program)),
-        Effect::Changed
-    ));
-    assert!(state.projects.java_cache.is_none());
+    for tab in [RunSettingsTab::Program, RunSettingsTab::Java] {
+        assert!(matches!(
+            state.dispatch_run_settings(RunSettingsAction::Tab(tab)),
+            Effect::Changed
+        ));
+        assert!(state.projects.java_cache.is_none());
+        assert!(state.projects.busy.is_none());
+    }
     let Effect::Project(ProjectOperation::DiscoverRunJava(task)) =
-        state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java))
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices)
     else {
-        panic!("первый вход на Java должен начать поиск");
+        panic!("раскрытие списка должно начать поиск");
     };
     assert_eq!(task, first);
     let candidate = found(area.path().join("detected/bin/java"), "Java 21");
@@ -98,10 +101,6 @@ fn java_scan_is_lazy_and_reopening_reuses_only_fresh_matching_snapshot() {
         task,
         candidates: vec![candidate.clone()],
     });
-    assert!(matches!(
-        state.run_settings_model().unwrap().draft.java,
-        JavaRuntime::Path
-    ));
     let cached = Arc::clone(&state.projects.java_cache.as_ref().unwrap().candidates);
 
     state.dispatch_run_settings(RunSettingsAction::Cancel);
@@ -115,12 +114,111 @@ fn java_scan_is_lazy_and_reopening_reuses_only_fresh_matching_snapshot() {
     ));
     let visible = &state.projects.run_settings.as_ref().unwrap().candidates;
     assert!(Arc::ptr_eq(visible.as_ref().unwrap(), &cached));
-    state.projects.java_cache.as_mut().unwrap().completed_at = Instant::now() - JAVA_DISCOVERY_TTL;
-    state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Jvm));
+
     assert!(matches!(
-        state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java)),
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices),
         Effect::Project(ProjectOperation::DiscoverRunJava(task)) if task == second
     ));
+    assert_eq!(
+        state.run_settings_model().unwrap().candidates,
+        Some(std::slice::from_ref(&candidate))
+    );
+    let selection = JavaRuntime::Local(candidate.path.clone());
+    state.dispatch_run_settings(RunSettingsAction::SelectJava(selection.clone()));
+    assert_eq!(state.run_settings_model().unwrap().draft.java, selection);
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: second.clone(),
+        candidates: vec![candidate],
+    });
+    let visible = &state.projects.run_settings.as_ref().unwrap().candidates;
+    assert!(Arc::ptr_eq(visible.as_ref().unwrap(), &cached));
+
+    state.dispatch_run_settings(RunSettingsAction::CloseJavaChoices);
+    let Effect::Project(ProjectOperation::DiscoverRunJava(task)) =
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices)
+    else {
+        panic!("повторное раскрытие снова запускает поиск");
+    };
+    assert_eq!(task, second);
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task,
+        candidates: Vec::new(),
+    });
+    assert!(
+        state
+            .run_settings_model()
+            .unwrap()
+            .candidates
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.run_settings_model().unwrap().draft.java, selection);
+}
+
+#[test]
+fn reopening_while_a_scan_is_active_coalesces_latest_request_and_closed_popup_cancels_it() {
+    let area = TestArea::new();
+    let (mut state, root) = setup(area.path());
+    let task = open(&mut state, root);
+    state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+    assert!(matches!(
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices),
+        Effect::Project(ProjectOperation::DiscoverRunJava(_))
+    ));
+    for _ in 0..3 {
+        state.dispatch_run_settings(RunSettingsAction::CloseJavaChoices);
+        assert!(matches!(
+            state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices),
+            Effect::None
+        ));
+    }
+    let first = found(area.path().join("old/bin/java"), "Java 17");
+    let new = found(area.path().join("new/bin/java"), "Java 25");
+    let effect = state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: task.clone(),
+        candidates: vec![first],
+    });
+    assert!(matches!(
+        effect,
+        Effect::Project(ProjectOperation::DiscoverRunJava(ref current)) if current == &task
+    ));
+    assert!(state.run_settings_model().unwrap().candidates.is_none());
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: task.clone(),
+        candidates: vec![new.clone()],
+    });
+    assert!(state.projects.busy.is_none());
+    assert_eq!(
+        state.run_settings_model().unwrap().candidates,
+        Some(std::slice::from_ref(&new))
+    );
+
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
+    state.dispatch_run_settings(RunSettingsAction::CloseJavaChoices);
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
+    state.dispatch_run_settings(RunSettingsAction::CloseJavaChoices);
+    let effect = state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task: task.clone(),
+        candidates: vec![],
+    });
+    assert_eq!(effect, Effect::Changed);
+    assert!(state.projects.busy.is_none());
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
+    state.dispatch_run_settings(RunSettingsAction::Cancel);
+    state.complete_project(ProjectCompletion::RunJavaDiscovered {
+        task,
+        candidates: vec![new],
+    });
+    assert!(state.run_settings_model().is_none());
+    assert!(
+        state
+            .projects
+            .java_cache
+            .as_ref()
+            .unwrap()
+            .candidates
+            .is_empty()
+    );
 }
 
 #[test]
@@ -129,6 +227,7 @@ fn java_refresh_preserves_explicit_selection_without_reintroducing_missing_insta
     let (mut state, root) = setup(area.path());
     let task = open(&mut state, root);
     state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
     let old = found(area.path().join("old/bin/java"), "Java 17");
     let newer = found(area.path().join("new/bin/java"), "Java 25");
     state.complete_project(ProjectCompletion::RunJavaDiscovered {
@@ -139,7 +238,7 @@ fn java_refresh_preserves_explicit_selection_without_reintroducing_missing_insta
         old.path.clone(),
     )));
     assert!(matches!(
-        state.dispatch_run_settings(RunSettingsAction::RefreshJava),
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices),
         Effect::Project(ProjectOperation::DiscoverRunJava(ref current)) if current == &task
     ));
     state.complete_project(ProjectCompletion::RunJavaDiscovered {
@@ -175,6 +274,7 @@ fn java_alias_choice_is_typed_and_does_not_change_on_refresh() {
     let (mut state, root) = setup(area.path());
     let task = open(&mut state, root);
     state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
     let mut alias = found(area.path().join("current/bin/java"), "Java 21");
     alias.alias = true;
     state.complete_project(ProjectCompletion::RunJavaDiscovered {
@@ -192,7 +292,7 @@ fn java_alias_choice_is_typed_and_does_not_change_on_refresh() {
     state.dispatch_run_settings(RunSettingsAction::SelectJava(selection.clone()));
     assert_eq!(state.run_settings_model().unwrap().draft.java, selection);
 
-    state.dispatch_run_settings(RunSettingsAction::RefreshJava);
+    state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
     alias.label = "Java 25".to_owned();
     state.complete_project(ProjectCompletion::RunJavaDiscovered {
         task,
@@ -236,6 +336,7 @@ fn saved_java_remains_selectable_even_outside_scan_or_if_missing() {
             configured_java,
         });
         state.dispatch_run_settings(RunSettingsAction::Tab(RunSettingsTab::Java));
+        state.dispatch_run_settings(RunSettingsAction::OpenJavaChoices);
         state.complete_project(ProjectCompletion::RunJavaDiscovered {
             task,
             candidates: Vec::new(),

@@ -77,11 +77,9 @@ fn scroll_parent(run: &CaseRun, id: &str) -> Option<ScrollParent> {
     match (run.case.as_str(), id) {
         ("run.jvm", "run.jvm.initial" | "run.jvm.maximum")
         | ("run.program", "run.program.arguments")
-        | (
-            "run.java",
-            "run.java.combo" | "run.java.refresh" | "run.java.path" | "run.java.add"
-            | "run.java.browse",
-        ) => Some(ScrollParent::Run),
+        | ("run.java", "run.java.combo" | "run.java.path" | "run.java.add" | "run.java.browse") => {
+            Some(ScrollParent::Run)
+        }
         ("materials", "materials.list") => Some(ScrollParent::Materials),
         _ => None,
     }
@@ -177,7 +175,6 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
         ("run.program", _) => required.push("run.program.arguments"),
         ("run.java", _) => required.extend([
             "run.java.combo",
-            "run.java.refresh",
             "run.java.path",
             "run.java.add",
             "run.java.browse",
@@ -654,21 +651,15 @@ pub(super) fn verify_with_history(
         );
     }
     if run.case == "run.java" {
-        if let (Some(combo), Some(refresh), Some(path)) = (
-            get("run.java.combo"),
-            get("run.java.refresh"),
-            get("run.java.path"),
-        ) && (combo.right() > refresh.left() + 0.1
-            || (combo.top() - refresh.top()).abs() > 1.
-            || (combo.bottom() - refresh.bottom()).abs() > 1.
-            || (refresh.width() - refresh.height()).abs() > 1.
-            || path.top() < refresh.bottom() - 0.1)
+        let combo = get("run.java.combo");
+        if let (Some(combo), Some(path)) = (combo, get("run.java.path"))
+            && path.top() < combo.bottom() - 0.1
         {
             failure(
                 &mut out,
                 "layout",
-                "run.java.refresh",
-                "Refresh must be square and share the Java selector's row",
+                "run.java.combo",
+                "Java selector overlaps the explicit path input",
             );
         }
         let ids = ["run.java.path", "run.java.add", "run.java.browse"];

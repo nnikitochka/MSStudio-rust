@@ -1,8 +1,5 @@
 //! Черновик диалога запуска; домен и worker не зависят от egui.
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use super::error_key;
 use crate::domain::projects::{
@@ -52,7 +49,8 @@ pub enum RunSettingsAction {
     Remove(ArgumentTable),
     Move(ArgumentTable, i8),
     SelectJava(JavaRuntime),
-    RefreshJava,
+    OpenJavaChoices,
+    CloseJavaChoices,
     Browse(&'static str),
     JavaPath(String),
     AddJavaPath,
@@ -71,27 +69,24 @@ pub(crate) struct RunSettingsDialog {
     tab: RunSettingsTab,
     selected: [Option<usize>; 2],
     candidates: Option<Arc<Vec<JavaCandidate>>>,
+    java_refresh_pending: bool,
     manually_added: Vec<JavaCandidate>,
     java_path: String,
     notice: Option<Key>,
     focus_row: Option<(ArgumentTable, usize)>,
 }
 
-const JAVA_DISCOVERY_TTL: Duration = Duration::from_secs(30);
 const MAX_MANUAL_CANDIDATES: usize = 16;
 
 pub(super) struct JavaDiscoverySnapshot {
     project: ProjectId,
     binding: RootBinding,
-    completed_at: Instant,
     candidates: Arc<Vec<JavaCandidate>>,
 }
 
 impl JavaDiscoverySnapshot {
-    fn fresh_for(&self, task: &RunSettingsTask, now: Instant) -> bool {
-        self.project == task.project
-            && self.binding == task.binding
-            && now.saturating_duration_since(self.completed_at) < JAVA_DISCOVERY_TTL
+    fn matches(&self, task: &RunSettingsTask) -> bool {
+        self.project == task.project && self.binding == task.binding
     }
 }
 
@@ -194,6 +189,7 @@ impl Presentation {
             tab: RunSettingsTab::Jvm,
             selected: [None, None],
             candidates: None,
+            java_refresh_pending: false,
             manually_added: Vec::new(),
             java_path: String::new(),
             notice: None,
@@ -238,12 +234,38 @@ impl Presentation {
                 self.projects.run_settings = None;
                 return Effect::Changed;
             }
-            return Effect::None;
+            // Если после запуска поиска список закрыли и открыли снова,
+            // прежний проход мог уже пропустить новую установку. Объединяем
+            // все такие раскрытия в один следующий проход, не ставим очередь.
+            if self.projects.busy == Some(Key::RunSettingsDiscovering)
+                && dialog.tab == RunSettingsTab::Java
+                && matches!(action, RunSettingsAction::OpenJavaChoices)
+            {
+                dialog.java_refresh_pending = true;
+                return Effect::None;
+            }
+            // Поиск не останавливает ввод и выбор в раскрытом списке;
+            // остальные операции worker ждут завершения.
+            if self.projects.busy != Some(Key::RunSettingsDiscovering)
+                || matches!(
+                    action,
+                    RunSettingsAction::Browse(_)
+                        | RunSettingsAction::AddJavaPath
+                        | RunSettingsAction::Save
+                )
+            {
+                return Effect::None;
+            }
         }
         if !dialog.loaded && !matches!(action, RunSettingsAction::Cancel) {
             return Effect::None;
         }
-        if !matches!(action, RunSettingsAction::FocusDone) {
+        if !matches!(
+            action,
+            RunSettingsAction::FocusDone
+                | RunSettingsAction::OpenJavaChoices
+                | RunSettingsAction::CloseJavaChoices
+        ) {
             dialog.notice = None;
         }
         match action {
@@ -251,28 +273,32 @@ impl Presentation {
             RunSettingsAction::Tab(tab) => {
                 let entering_java = tab == RunSettingsTab::Java && dialog.tab != tab;
                 dialog.tab = tab;
-                if entering_java {
-                    let task = dialog.task.clone();
-                    if let Some(snapshot) = &self.projects.java_cache
-                        && snapshot.fresh_for(&task, Instant::now())
-                    {
-                        if dialog.candidates.is_none() {
-                            dialog.candidates = Some(Arc::clone(&snapshot.candidates));
-                        }
-                    } else {
-                        return self
-                            .projects
-                            .request(ProjectOperation::DiscoverRunJava(task));
-                    }
+                if tab != RunSettingsTab::Java {
+                    dialog.java_refresh_pending = false;
+                }
+                if entering_java
+                    && dialog.candidates.is_none()
+                    && let Some(snapshot) = &self.projects.java_cache
+                    && snapshot.matches(&dialog.task)
+                {
+                    dialog.candidates = Some(Arc::clone(&snapshot.candidates));
                 }
             }
-            RunSettingsAction::RefreshJava if dialog.tab == RunSettingsTab::Java => {
+            RunSettingsAction::OpenJavaChoices if dialog.tab == RunSettingsTab::Java => {
+                dialog.java_refresh_pending = false;
+                if dialog.notice == Some(Key::ProjectIoError) {
+                    dialog.notice = None;
+                }
                 let task = dialog.task.clone();
                 return self
                     .projects
                     .request(ProjectOperation::DiscoverRunJava(task));
             }
-            RunSettingsAction::RefreshJava => return Effect::None,
+            RunSettingsAction::OpenJavaChoices => return Effect::None,
+            RunSettingsAction::CloseJavaChoices => {
+                dialog.java_refresh_pending = false;
+                return Effect::None;
+            }
             RunSettingsAction::ToggleHeap(kind, enabled) => dialog.heap(kind).enabled = enabled,
             RunSettingsAction::Memory(kind, mb) => {
                 dialog.heap(kind).mb = mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB)
@@ -442,14 +468,29 @@ impl Presentation {
         candidates: Vec<JavaCandidate>,
     ) -> Effect {
         if self.accepts_run_settings(&task) {
-            let candidates = Arc::new(candidates);
+            let dialog = self.projects.run_settings.as_mut().unwrap();
+            if std::mem::take(&mut dialog.java_refresh_pending)
+                && dialog.tab == RunSettingsTab::Java
+            {
+                // Текущее раскрытие произошло после начала завершившегося
+                // прохода. Оставляем видимый снимок и перечитываем один раз.
+                return self
+                    .projects
+                    .request(ProjectOperation::DiscoverRunJava(task));
+            }
+            // При неизменных данных остаётся тот же снимок и те же строки.
+            let candidates = match &dialog.candidates {
+                Some(previous) if previous.as_slice() == candidates.as_slice() => {
+                    Arc::clone(previous)
+                }
+                _ => Arc::new(candidates),
+            };
             self.projects.java_cache = Some(JavaDiscoverySnapshot {
                 project: task.project,
                 binding: task.binding,
-                completed_at: Instant::now(),
                 candidates: Arc::clone(&candidates),
             });
-            self.projects.run_settings.as_mut().unwrap().candidates = Some(candidates);
+            dialog.candidates = Some(candidates);
         }
         Effect::Changed
     }
@@ -460,6 +501,9 @@ impl Presentation {
     ) -> Effect {
         if !self.accepts_run_settings(&task) {
             return Effect::Changed;
+        }
+        if matches!(&result, Ok(Some(_))) {
+            self.projects.invalidate_java_discovery();
         }
         let dialog = self.projects.run_settings.as_mut().unwrap();
         match result {
@@ -525,6 +569,7 @@ impl Presentation {
     }
     pub(super) fn run_settings_worker_failed(&mut self) -> Effect {
         if let Some(dialog) = &mut self.projects.run_settings {
+            dialog.java_refresh_pending = false;
             dialog.notice = Some(Key::ProjectIoError);
         }
         Effect::Changed
