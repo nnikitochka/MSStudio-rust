@@ -1,10 +1,12 @@
-//! Локальный версионный каталог и кэш только явно выбранных эффектов.
+//! Локальный версионный каталог и общий кэш подтверждённых эффектов.
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    thread,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -32,8 +34,14 @@ use super::{
 const CACHE_LOCK: &str = "sound-cache.lock";
 const CACHE_FORMAT: &str = "v1-";
 const CATALOG_LIMIT: u64 = 6 * 1024 * 1024;
-const CACHE_LIMIT: u64 = 128 * 1024 * 1024;
-const CACHE_ENTRIES: usize = 2048;
+const CACHE_LIMIT: u64 = 512_000_000;
+const CACHE_ENTRIES: usize = 32_000;
+const STAGE_PREFIX: &str = ".sound-stage-";
+const STAGE_RANDOM_LEN: usize = 12;
+
+mod preload;
+mod quota;
+pub use preload::SoundPreloadProgress;
 
 #[derive(Clone, Debug)]
 pub struct SoundRepository {
@@ -197,18 +205,42 @@ impl SoundRepository {
             })?;
         check_cancel(cancel)?;
         let directory = self.directory(true)?.ok_or(SoundError::Storage)?;
-        let _lock = lock(directory.path())?;
-        check_quota(directory.path(), &filename, bytes.len() as u64)?;
+        let _lock = lock(directory.path(), cancel)?;
+        quota::reserve_single(
+            directory.path(),
+            &filename,
+            bytes.len() as u64,
+            None,
+            cancel,
+        )?;
         check_cancel(cancel)?;
         local_metadata::atomic_write(directory.path(), &filename, &bytes)
             .map_err(|_| SoundError::Storage)?;
         Ok(catalog)
     }
 
-    /// Возвращает тот же проверенный открытый файл, перемотанный в начало.
-    /// При локальном попадании нет сетевого запроса. Для отсутствующего
-    /// объекта из дискового каталога сначала вновь подтверждаем его точную
-    /// запись на официальном источнике, а не доверяем локальному хэшу.
+    /// Только локальное проверенное попадание, без сетевого обращения или
+    /// ожидания предзагрузки. Возвращаем именно проверенный дескриптор файла.
+    pub fn open_cached_preview(
+        &self,
+        request: &SoundPreview,
+        cancel: &AtomicBool,
+    ) -> Result<Option<File>, SoundError> {
+        let filename = preview_filename(request)?;
+        check_cancel(cancel)?;
+        let Some(directory) = self.directory(false)? else {
+            return Ok(None);
+        };
+        usable(open_verified(
+            directory.path(),
+            &filename,
+            &request.asset,
+            cancel,
+        ))
+    }
+
+    /// Отсутствующий объект из дискового каталога требует повторного
+    /// подтверждения точного события, записи и хэша официальным источником.
     pub fn open_preview(
         &self,
         request: &SoundPreview,
@@ -229,16 +261,7 @@ impl SoundRepository {
         refresh: impl FnOnce(&str) -> Result<SoundCatalog, SoundError>,
         fetch: impl FnOnce(&Asset, &mut dyn Write) -> Result<(), SoundError>,
     ) -> Result<File, SoundError> {
-        let filename = preview_filename(request)?;
-        check_cancel(cancel)?;
-        if let Some(directory) = self.directory(false)?
-            && let Some(file) = usable(open_verified(
-                directory.path(),
-                &filename,
-                &request.asset,
-                cancel,
-            ))?
-        {
+        if let Some(file) = self.open_cached_preview(request, cancel)? {
             return Ok(file);
         }
         if !request.verified_in_process {
@@ -249,33 +272,7 @@ impl SoundRepository {
         }
         check_cancel(cancel)?;
         let directory = self.directory(true)?.ok_or(SoundError::Storage)?;
-        let _lock = lock(directory.path())?;
-        if let Some(file) = usable(open_verified(
-            directory.path(),
-            &filename,
-            &request.asset,
-            cancel,
-        ))? {
-            return Ok(file);
-        }
-        check_quota(directory.path(), &filename, request.asset.size)?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(directory.path()).map_err(|_| SoundError::Storage)?;
-        fetch(&request.asset, temporary.as_file_mut())?;
-        temporary
-            .as_file_mut()
-            .flush()
-            .map_err(|_| SoundError::Storage)?;
-        verify_open(temporary.as_file_mut(), &request.asset, cancel)?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|_| SoundError::Storage)?;
-        check_cancel(cancel)?;
-        // Временный файл целиком проверен, а не опубликован по частям.
-        temporary
-            .persist(directory.path().join(filename))
-            .map_err(|_| SoundError::Storage)
+        download_one(directory.path(), request, cancel, fetch, None)
     }
 }
 
@@ -306,10 +303,82 @@ fn preview_filename(request: &SoundPreview) -> Result<String, SoundError> {
     Ok(format!("{}.ogg", request.asset.hash))
 }
 
-fn lock(directory: &Path) -> Result<File, SoundError> {
-    local_metadata::try_cache_lock(directory, CACHE_LOCK, true)
-        .map_err(|_| SoundError::Storage)?
-        .ok_or(SoundError::Storage)
+/// Ни DNS, ни скачивание не происходят под этим lock. Короткая
+/// отменяемая повторная попытка нужна при почти одновременной публикации.
+fn lock(directory: &Path, cancel: &AtomicBool) -> Result<File, SoundError> {
+    for _ in 0..100 {
+        check_cancel(cancel)?;
+        match local_metadata::try_cache_lock(directory, CACHE_LOCK, true) {
+            Ok(Some(file)) => {
+                verify_private_file(&file).map_err(|_| SoundError::Storage)?;
+                return Ok(file);
+            }
+            Err(error)
+                if error.get_ref().is_some_and(|source| {
+                    matches!(
+                        source.downcast_ref::<fs::TryLockError>(),
+                        Some(fs::TryLockError::WouldBlock)
+                    )
+                }) =>
+            {
+                thread::sleep(Duration::from_millis(10))
+            }
+            _ => return Err(SoundError::Storage),
+        }
+    }
+    Err(SoundError::Storage)
+}
+
+/// Данные передаются и проверяются во временном файле без общего lock.
+/// Для фонового набора место зарезервировано единожды активным планом;
+/// обычная одиночная загрузка проверяет квоту при атомарной публикации.
+fn download_one(
+    directory: &Path,
+    request: &SoundPreview,
+    cancel: &AtomicBool,
+    fetch: impl FnOnce(&Asset, &mut dyn Write) -> Result<(), SoundError>,
+    reserved: Option<&quota::Reservation>,
+) -> Result<File, SoundError> {
+    let filename = preview_filename(request)?;
+    check_cancel(cancel)?;
+    if let Some(file) = usable(open_verified(directory, &filename, &request.asset, cancel))? {
+        return Ok(file);
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_RANDOM_LEN)
+        .tempfile_in(directory)
+        .map_err(|_| SoundError::Storage)?;
+    fetch(&request.asset, temporary.as_file_mut())?;
+    temporary
+        .as_file_mut()
+        .flush()
+        .map_err(|_| SoundError::Storage)?;
+    verify_open(temporary.as_file_mut(), &request.asset, cancel)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|_| SoundError::Storage)?;
+    check_cancel(cancel)?;
+    let _lock = lock(directory, cancel)?;
+    if let Some(file) = usable(open_verified(directory, &filename, &request.asset, cancel))? {
+        return Ok(file);
+    }
+    match reserved {
+        Some(reservation) if reservation.contains(&filename, request.asset.size) => {}
+        Some(_) => return Err(SoundError::Integrity),
+        None => quota::reserve_single(
+            directory,
+            &filename,
+            request.asset.size,
+            temporary.path().file_name().and_then(|name| name.to_str()),
+            cancel,
+        )?,
+    }
+    check_cancel(cancel)?;
+    temporary
+        .persist(directory.join(filename))
+        .map_err(|_| SoundError::Storage)
 }
 
 fn open_cache_file(directory: &Path, filename: &str) -> Result<Option<File>, SoundError> {
@@ -355,50 +424,6 @@ fn usable(result: Result<Option<File>, SoundError>) -> Result<Option<File>, Soun
         Err(SoundError::Integrity | SoundError::Limit | SoundError::Format) => Ok(None),
         other => other,
     }
-}
-
-fn owned_name(name: &str) -> bool {
-    name.strip_suffix(".ogg").is_some_and(valid_hash)
-        || name
-            .strip_prefix(CACHE_FORMAT)
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(valid_version)
-}
-
-fn check_quota(directory: &Path, replaces: &str, size: u64) -> Result<(), SoundError> {
-    if size > CACHE_LIMIT {
-        return Err(SoundError::Limit);
-    }
-    let mut total = size;
-    let mut count = 1;
-    for (number, entry) in fs::read_dir(directory)
-        .map_err(|_| SoundError::Storage)?
-        .enumerate()
-    {
-        if number >= CACHE_ENTRIES {
-            return Err(SoundError::Limit);
-        }
-        let entry = entry.map_err(|_| SoundError::Storage)?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !owned_name(name) {
-            continue;
-        }
-        let Some(file) = open_cache_file(directory, name)? else {
-            continue;
-        };
-        if name == replaces {
-            continue;
-        }
-        total = total
-            .checked_add(file.metadata().map_err(|_| SoundError::Storage)?.len())
-            .ok_or(SoundError::Limit)?;
-        count += 1;
-        if total > CACHE_LIMIT || count > CACHE_ENTRIES {
-            return Err(SoundError::Limit);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -558,7 +583,7 @@ mod tests {
         );
         // Ограничение учитывает все существующие записи, не удаляя их.
         assert_eq!(
-            check_quota(directory.path(), "new", CACHE_LIMIT),
+            quota::reserve_single(directory.path(), "new", CACHE_LIMIT, None, &cancel),
             Err(SoundError::Limit)
         );
         assert_eq!(fs::read(directory.path().join(name)).unwrap(), invalid);

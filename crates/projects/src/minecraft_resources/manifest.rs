@@ -448,6 +448,19 @@ impl<'a> Transfer<'a> {
         Ok(data)
     }
 
+    /// Явная последовательность отдельных объектов использует тот же Agent,
+    /// но получает самостоятельный сетевой срок на каждое обращение.
+    /// Загрузчик шрифта и метаданных сохраняет общий deadline операции.
+    pub(crate) fn asset_into_next(
+        &mut self,
+        asset: &Asset,
+        limit: u64,
+        out: &mut dyn Write,
+    ) -> Result<(), ResourceError> {
+        self.deadline = Instant::now() + TOTAL_TIME;
+        self.asset_into(asset, limit, out)
+    }
+
     /// Вызывается только после выбора разрешённого ресурса доменной логикой.
     /// Произвольные URL не принимаются; ошибка не позволяет публиковать поток.
     pub(crate) fn asset_into(

@@ -1,5 +1,5 @@
-//! Версионный каталог событий Minecraft. Только явно запрошенные
-//! немузикальные звуковые эффекты могут стать удалённым предпросмотром.
+//! Версионный каталог событий Minecraft. Только подтверждённые
+//! немузикальные эффекты допускаются к предзагрузке и предпросмотру.
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
@@ -14,7 +14,7 @@ use serde::{
 
 mod repository;
 pub use crate::minecraft_resources::ResourceError as SoundError;
-pub use repository::SoundRepository;
+pub use repository::{SoundPreloadProgress, SoundRepository};
 
 const MAX_ID_BYTES: usize = 192;
 const MAX_EVENTS: usize = 10_000;
