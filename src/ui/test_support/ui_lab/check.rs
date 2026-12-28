@@ -649,15 +649,17 @@ pub(super) fn verify_with_history(
             get("run.java.combo"),
             get("run.java.refresh"),
             get("run.java.path"),
-        ) && (refresh.top() < combo.bottom() - 0.1
-            || path.top() < refresh.bottom() - 0.1
-            || path.top() - combo.bottom() >= 3. * crate::theme::metrics::DIALOG_CONTROL_HEIGHT)
+        ) && (combo.right() > refresh.left() + 0.1
+            || (combo.top() - refresh.top()).abs() > 1.
+            || (combo.bottom() - refresh.bottom()).abs() > 1.
+            || (refresh.width() - refresh.height()).abs() > 1.
+            || path.top() < refresh.bottom() - 0.1)
         {
             failure(
                 &mut out,
                 "layout",
                 "run.java.refresh",
-                "Refresh should occupy one row between Java selector and manual path",
+                "Refresh must be square and share the Java selector's row",
             );
         }
         let ids = ["run.java.path", "run.java.add", "run.java.browse"];
