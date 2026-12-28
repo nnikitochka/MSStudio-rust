@@ -14,9 +14,11 @@ use eframe::egui::{
     self, Align, Frame, Id, Layout, Modal, Rect, ScrollArea, Sense, TextEdit, Ui, pos2, vec2,
 };
 use msstudio::projects::{
-    HeapSize, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB,
-    MIN_MEMORY_MB, MemoryUnit,
+    HeapSize, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB, MIN_MEMORY_MB,
+    MemoryUnit,
 };
+
+mod java;
 
 impl Studio {
     pub(super) fn run_settings_modal(
@@ -35,6 +37,7 @@ impl Studio {
             target.binding.id(),
             target.binding.revision(),
             target.epoch,
+            target.serial,
             model.tab as u8,
         ));
         let response = modal_action::show(
@@ -72,105 +75,75 @@ impl Studio {
                         });
                     }
                     ui.add_enabled_ui(editable, |ui| {
-                    // Завершить ввод текущей вкладки до перехода на Java:
-                    // её async discovery блокирует следующие действия.
-                    let mut tab_action = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (tab, key) in [(RunSettingsTab::Jvm, Key::RunSettingsJvm), (RunSettingsTab::Program, Key::RunSettingsProgram), (RunSettingsTab::Java, Key::RunSettingsJava)] {
-                            if ui.selectable_label(model.tab == tab, t.text(key)).clicked() && model.tab != tab { tab_action = Some(RunSettingsAction::Tab(tab)); }
+                        // Завершить ввод текущей вкладки до перехода на Java:
+                        // её async discovery блокирует следующие действия.
+                        let mut tab_action = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (tab, key) in [
+                                (RunSettingsTab::Jvm, Key::RunSettingsJvm),
+                                (RunSettingsTab::Program, Key::RunSettingsProgram),
+                                (RunSettingsTab::Java, Key::RunSettingsJava),
+                            ] {
+                                if ui.selectable_label(model.tab == tab, t.text(key)).clicked()
+                                    && model.tab != tab
+                                {
+                                    tab_action = Some(RunSettingsAction::Tab(tab));
+                                }
+                            }
+                        });
+                        ui.separator();
+                        let max_body = (ui.ctx().content_rect().height() - 210.).max(100.);
+                        let mut draw_tab = |ui: &mut Ui| match model.tab {
+                            RunSettingsTab::Jvm => {
+                                ui.weak(t.text(Key::RunSettingsMemory));
+                                self.heap_adjuster(
+                                    ui,
+                                    HeapKind::Initial,
+                                    model.draft.initial,
+                                    Key::RunSettingsInitial,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.heap_adjuster(
+                                    ui,
+                                    HeapKind::Maximum,
+                                    model.draft.maximum,
+                                    Key::RunSettingsMaximum,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.arguments_table(
+                                    ui,
+                                    ArgumentTable::Jvm,
+                                    &model,
+                                    primary,
+                                    &mut actions,
+                                );
+                            }
+                            RunSettingsTab::Program => self.arguments_table(
+                                ui,
+                                ArgumentTable::Program,
+                                &model,
+                                primary,
+                                &mut actions,
+                            ),
+                            RunSettingsTab::Java => {
+                                self.run_java_settings(ui, &model, primary, &mut actions);
+                            }
+                        };
+                        if compact {
+                            draw_tab(ui);
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt("run-settings-body")
+                                .max_height(max_body)
+                                .auto_shrink([false, true])
+                                .show_island(ui, draw_tab);
+                        }
+                        if let Some(action) = tab_action {
+                            actions.push(action);
                         }
                     });
-                    ui.separator();
-                    let max_body = (ui.ctx().content_rect().height() - 210.).max(100.);
-                    let mut draw_tab = |ui: &mut Ui| match model.tab {
-                        RunSettingsTab::Jvm => {
-                            ui.weak(t.text(Key::RunSettingsMemory));
-                            self.heap_adjuster(ui, HeapKind::Initial, model.draft.initial, Key::RunSettingsInitial, primary, &mut actions);
-                            self.heap_adjuster(ui, HeapKind::Maximum, model.draft.maximum, Key::RunSettingsMaximum, primary, &mut actions);
-                            self.arguments_table(ui, ArgumentTable::Jvm, &model, primary, &mut actions);
-                        }
-                        RunSettingsTab::Program => self.arguments_table(ui, ArgumentTable::Program, &model, primary, &mut actions),
-                        RunSettingsTab::Java => {
-                            ui.label(t.text(Key::RunSettingsJavaHint));
-                            let label = match &model.draft.java {
-                                JavaRuntime::Path => t.text(Key::RunSettingsJavaNone).to_owned(),
-                                JavaRuntime::Local(path) => model.candidates.and_then(|rows| rows.iter().find(|row| row.path == *path)).map_or_else(|| short_java_path(path), |row| format!("{} · {}", row.label, short_java_path(path))),
-                            };
-                            let combo_response = egui::ComboBox::from_id_salt("run-settings-java")
-                                .width(ui.available_width())
-                                .truncate()
-                                .selected_text(&label)
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_label(matches!(model.draft.java, JavaRuntime::Path), t.text(Key::RunSettingsJavaNone)).clicked() { actions.push(RunSettingsAction::SelectJava(None)); }
-                                    if let Some(candidates) = model.candidates {
-                                        for (index, candidate) in candidates.iter().enumerate() {
-                                            let selected = matches!(&model.draft.java, JavaRuntime::Local(path) if path == &candidate.path);
-                                            if ui.selectable_label(selected, format!("{} · {}", candidate.label, short_java_path(&candidate.path))).on_hover_text(crate::presentation::display_native_path(&candidate.path)).clicked() {
-                                                actions.push(RunSettingsAction::SelectJava(Some(index)));
-                                            }
-                                        }
-                                    }
-                                }).response;
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.combo", &combo_response);
-                            let _ = combo_response;
-                            if let JavaRuntime::Local(path) = &model.draft.java {
-                                ui.add(egui::Label::new(crate::presentation::display_native_path(path)).truncate()).on_hover_text(crate::presentation::display_native_path(path));
-                            }
-                            let add = t.text(Key::RunSettingsAddJava);
-                            let browse = t.text(Key::RunSettingsBrowseJava);
-                            let button_width = |text: &str| {
-                                let font = egui::TextStyle::Button.resolve(ui.style());
-                                let text_width = ui.painter().layout_no_wrap(
-                                    text.to_owned(), font, egui::Color32::WHITE,
-                                ).size().x;
-                                (text_width + 2. * ui.spacing().button_padding.x + 4.)
-                                    .ceil().max(metrics::DIALOG_BUTTON_WIDTH)
-                            };
-                            let add_width = button_width(add);
-                            let browse_width = button_width(browse);
-                            let width = ui.available_width();
-                            let rects = java_path_rects(pos2(0., 0.), width, add_width, browse_width);
-                            let (row, _) = ui.allocate_exact_size(
-                                vec2(width, rects[2].bottom()), Sense::hover(),
-                            );
-                            let [path_rect, add_rect, browse_rect] =
-                                rects.map(|rect| rect.translate(row.min.to_vec2()));
-                            let mut path = model.java_path.to_owned();
-                            let response = section(ui, "java-path", path_rect, Layout::left_to_right(Align::Center))
-                                .add(TextEdit::singleline(&mut path)
-                                    .desired_width(path_rect.width())
-                                    .margin(egui::Margin::symmetric(8, 4))
-                                    .min_size(path_rect.size())
-                                    .hint_text(t.text(Key::RunSettingsJavaPath)).char_limit(MAX_RUN_ROW_BYTES));
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.path", &response);
-                            if response.changed() { actions.push(RunSettingsAction::JavaPath(path.clone())); }
-                            let mut add_ui = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center));
-                            let (_add_response, add_clicked) = primary.secondary(&mut add_ui, add, std::path::Path::new(&path).is_absolute(), egui::Button::new(add).min_size(add_rect.size()).truncate());
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.add", &_add_response);
-                            if add_clicked {
-                                actions.push(RunSettingsAction::AddJavaPath);
-                            }
-                            let mut browse_ui = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center));
-                            let (_browse_response, browse_clicked) = primary.secondary(&mut browse_ui, browse, true, egui::Button::new(browse).min_size(browse_rect.size()).truncate());
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.browse", &_browse_response);
-                            if browse_clicked {
-                                actions.push(RunSettingsAction::Browse(t.text(Key::RunSettingsChoosingJava)));
-                            }
-                        }
-                    };
-                    if compact {
-                        draw_tab(ui);
-                    } else {
-                        ScrollArea::vertical().id_salt("run-settings-body")
-                            .max_height(max_body).auto_shrink([false, true])
-                            .show_island(ui, draw_tab);
-                    }
-                    if let Some(action) = tab_action { actions.push(action); }
-                });
                     ui.weak(t.text(Key::RunSettingsHint));
                 };
                 if compact {
@@ -575,23 +548,6 @@ fn java_path_rects(origin: egui::Pos2, width: f32, add: f32, browse: f32) -> [Re
             at(origin.x, origin.y + 2. * (h + gap), width),
         ]
     }
-}
-
-fn short_java_path(path: &std::path::Path) -> String {
-    let path = crate::presentation::display_native_path(path);
-    const MAX: usize = 48;
-    if path.chars().count() <= MAX {
-        return path;
-    }
-    let suffix: String = path
-        .chars()
-        .rev()
-        .take(MAX - 1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{suffix}")
 }
 
 fn run_button(label: &str) -> egui::Button<'_> {

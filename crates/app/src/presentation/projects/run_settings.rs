@@ -1,4 +1,10 @@
 //! Черновик диалога запуска; домен и worker не зависят от egui.
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use super::error_key;
 use crate::domain::projects::{
     CoreDetection, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
@@ -15,6 +21,7 @@ pub struct RunSettingsTask {
     pub project: ProjectId,
     pub binding: RootBinding,
     pub epoch: u64,
+    pub serial: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +52,8 @@ pub enum RunSettingsAction {
     Add(ArgumentTable),
     Remove(ArgumentTable),
     Move(ArgumentTable, i8),
-    SelectJava(Option<usize>),
+    SelectJava(Option<PathBuf>),
+    RefreshJava,
     Browse(&'static str),
     JavaPath(String),
     AddJavaPath,
@@ -63,10 +71,29 @@ pub(crate) struct RunSettingsDialog {
     default_program: Vec<String>,
     tab: RunSettingsTab,
     selected: [Option<usize>; 2],
-    candidates: Option<Vec<JavaCandidate>>,
+    candidates: Option<Arc<Vec<JavaCandidate>>>,
+    manually_added: Vec<JavaCandidate>,
     java_path: String,
     notice: Option<Key>,
     focus_row: Option<(ArgumentTable, usize)>,
+}
+
+const JAVA_DISCOVERY_TTL: Duration = Duration::from_secs(30);
+const MAX_MANUAL_CANDIDATES: usize = 16;
+
+pub(super) struct JavaDiscoverySnapshot {
+    project: ProjectId,
+    binding: RootBinding,
+    completed_at: Instant,
+    candidates: Arc<Vec<JavaCandidate>>,
+}
+
+impl JavaDiscoverySnapshot {
+    fn fresh_for(&self, task: &RunSettingsTask, now: Instant) -> bool {
+        self.project == task.project
+            && self.binding == task.binding
+            && now.saturating_duration_since(self.completed_at) < JAVA_DISCOVERY_TTL
+    }
 }
 
 pub struct RunSettingsModel<'a> {
@@ -78,6 +105,7 @@ pub struct RunSettingsModel<'a> {
     pub tab: RunSettingsTab,
     pub selected: [Option<usize>; 2],
     pub candidates: Option<&'a [JavaCandidate]>,
+    pub manually_added: &'a [JavaCandidate],
     pub java_path: &'a str,
     pub busy: Option<Key>,
     pub notice: Option<Key>,
@@ -134,11 +162,7 @@ impl Presentation {
         if server.artifacts().is_none() || self.workspace.root_binding(root) != Some(&binding) {
             return Effect::None;
         }
-        let task = RunSettingsTask {
-            project: project.id(),
-            binding,
-            epoch: self.workspace.epoch(),
-        };
+        let project_id = project.id();
         let expected = server.run_settings().cloned();
         let no_gui = !matches!(server.core(), Some(CoreDetection::Detected { core }) if matches!(core.kind, ServerCoreKind::Velocity | ServerCoreKind::BungeeCord | ServerCoreKind::Waterfall));
         let default_program = if no_gui {
@@ -151,6 +175,13 @@ impl Presentation {
             draft.program.clone_from(&default_program);
         }
         let name = server.name().to_owned();
+        self.projects.run_settings_serial = self.projects.run_settings_serial.wrapping_add(1);
+        let task = RunSettingsTask {
+            project: project_id,
+            binding,
+            epoch: self.workspace.epoch(),
+            serial: self.projects.run_settings_serial,
+        };
         self.close_search();
         self.switcher = None;
         self.show_menu = false;
@@ -164,6 +195,7 @@ impl Presentation {
             tab: RunSettingsTab::Jvm,
             selected: [None, None],
             candidates: None,
+            manually_added: Vec::new(),
             java_path: String::new(),
             notice: None,
             focus_row: None,
@@ -182,7 +214,8 @@ impl Presentation {
             draft: &dialog.draft,
             tab: dialog.tab,
             selected: dialog.selected,
-            candidates: dialog.candidates.as_deref(),
+            candidates: dialog.candidates.as_deref().map(Vec::as_slice),
+            manually_added: &dialog.manually_added,
             java_path: &dialog.java_path,
             busy: self.projects.busy,
             notice: dialog.notice.or_else(|| {
@@ -217,14 +250,30 @@ impl Presentation {
         match action {
             RunSettingsAction::Cancel => self.projects.run_settings = None,
             RunSettingsAction::Tab(tab) => {
+                let entering_java = tab == RunSettingsTab::Java && dialog.tab != tab;
                 dialog.tab = tab;
-                if tab == RunSettingsTab::Java && dialog.candidates.is_none() {
+                if entering_java {
                     let task = dialog.task.clone();
-                    return self
-                        .projects
-                        .request(ProjectOperation::DiscoverRunJava(task));
+                    if let Some(snapshot) = &self.projects.java_cache
+                        && snapshot.fresh_for(&task, Instant::now())
+                    {
+                        if dialog.candidates.is_none() {
+                            dialog.candidates = Some(Arc::clone(&snapshot.candidates));
+                        }
+                    } else {
+                        return self
+                            .projects
+                            .request(ProjectOperation::DiscoverRunJava(task));
+                    }
                 }
             }
+            RunSettingsAction::RefreshJava if dialog.tab == RunSettingsTab::Java => {
+                let task = dialog.task.clone();
+                return self
+                    .projects
+                    .request(ProjectOperation::DiscoverRunJava(task));
+            }
+            RunSettingsAction::RefreshJava => return Effect::None,
             RunSettingsAction::ToggleHeap(kind, enabled) => dialog.heap(kind).enabled = enabled,
             RunSettingsAction::Memory(kind, mb) => {
                 dialog.heap(kind).mb = mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB)
@@ -278,10 +327,14 @@ impl Presentation {
                 }
             }
             RunSettingsAction::SelectJava(None) => dialog.draft.java = JavaRuntime::Path,
-            RunSettingsAction::SelectJava(Some(index)) => {
-                if let Some(candidate) = dialog.candidates.as_ref().and_then(|list| list.get(index))
+            RunSettingsAction::SelectJava(Some(path)) => {
+                let found = dialog.candidates.as_deref().map_or(&[][..], Vec::as_slice);
+                if found
+                    .iter()
+                    .chain(&dialog.manually_added)
+                    .any(|candidate| candidate.path == path)
                 {
-                    dialog.draft.java = JavaRuntime::Local(candidate.path.clone());
+                    dialog.draft.java = JavaRuntime::Local(path);
                 }
             }
             RunSettingsAction::JavaPath(path) => {
@@ -375,6 +428,13 @@ impl Presentation {
         candidates: Vec<JavaCandidate>,
     ) -> Effect {
         if self.accepts_run_settings(&task) {
+            let candidates = Arc::new(candidates);
+            self.projects.java_cache = Some(JavaDiscoverySnapshot {
+                project: task.project,
+                binding: task.binding,
+                completed_at: Instant::now(),
+                candidates: Arc::clone(&candidates),
+            });
             self.projects.run_settings.as_mut().unwrap().candidates = Some(candidates);
         }
         Effect::Changed
@@ -390,12 +450,19 @@ impl Presentation {
         let dialog = self.projects.run_settings.as_mut().unwrap();
         match result {
             Ok(Some(candidate)) => {
-                let candidates = dialog.candidates.get_or_insert_with(Vec::new);
                 dialog.draft.java = JavaRuntime::Local(candidate.path.clone());
                 dialog.java_path.clear();
-                if !candidates.iter().any(|c| c.path == candidate.path) {
-                    candidates.push(candidate);
-                    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+                let manually_added = &mut dialog.manually_added;
+                if let Some(row) = manually_added
+                    .iter_mut()
+                    .find(|row| row.path == candidate.path)
+                {
+                    *row = candidate;
+                } else {
+                    if manually_added.len() == MAX_MANUAL_CANDIDATES {
+                        manually_added.remove(0);
+                    }
+                    manually_added.push(candidate);
                 }
             }
             Ok(None) => {}
@@ -452,6 +519,8 @@ impl Presentation {
 
 #[cfg(test)]
 mod tests {
+    mod java;
+
     use super::*;
     use crate::domain::projects::ProjectRepository;
     use crate::{presentation::Action, workspace::Workspace};

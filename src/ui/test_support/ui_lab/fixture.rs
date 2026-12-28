@@ -528,6 +528,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                 project: serde_json::from_value(serde_json::json!(1)).unwrap(),
                 binding: root.binding(),
                 epoch: 1,
+                serial: 1,
             };
             let mut draft = ServerRunSettings::default();
             if run.variant == "populated" {
@@ -542,6 +543,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
             let candidates = [JavaCandidate {
                 path: candidate.clone(),
                 label: "JDK 21 (fixture)".into(),
+                release: None,
             }];
             let java_path = if run.variant == "long-path" {
                 draft.java = msstudio::projects::JavaRuntime::Local(candidate);
@@ -565,6 +567,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                     tab,
                     selected: [None, None],
                     candidates: Some(&candidates),
+                    manually_added: &[],
                     java_path,
                     busy: (run.variant == "loading").then_some(Key::RunSettingsLoading),
                     notice: (run.variant == "invalid").then_some(Key::RunSettingsInvalidMemory),

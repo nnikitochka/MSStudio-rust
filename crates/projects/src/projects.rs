@@ -20,6 +20,7 @@ mod file_copy;
 mod file_entry;
 mod images;
 mod import;
+mod java_discovery;
 mod large_text;
 mod logger_profile;
 mod logs;
@@ -50,6 +51,9 @@ pub use directory_watch::{DirectoryWatcher, WatchDirectory, WatchEvent, WatchSco
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use file_entry::same_name as same_entry_name;
 pub use import::{ImportConflicts, ImportMode};
+pub use java_discovery::{
+    JavaCandidate, JavaRelease, discover_java, sort_java_candidates, validate_local_java,
+};
 pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,
 };
@@ -69,9 +73,8 @@ pub use recovery::{FULL_EDIT_SUPPORTED, RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
 pub use run_settings::{
-    HeapSize, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
-    MEMORY_STEP_MB, MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings, discover_java,
-    validate_local_java,
+    HeapSize, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB,
+    MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings,
 };
 pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub(crate) use server_artifacts::{CACHE_DIR as BUILD_CACHE_DIR, is_build_cache_name};

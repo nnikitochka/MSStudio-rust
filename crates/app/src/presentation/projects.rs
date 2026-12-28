@@ -378,6 +378,8 @@ pub(super) struct Projects {
     root_dialog: Option<RootDialog>,
     pub(super) materials: Option<materials::MaterialDialog>,
     pub(super) run_settings: Option<run_settings::RunSettingsDialog>,
+    run_settings_serial: u64,
+    java_cache: Option<run_settings::JavaDiscoverySnapshot>,
     project_name: String,
     root_name: String,
     root_path: String,
