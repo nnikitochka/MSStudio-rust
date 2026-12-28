@@ -666,6 +666,12 @@ impl Studio {
     }
 
     fn poll_project(&mut self, context: &Context) {
+        // Обе независимые очереди могут завершиться до одного кадра.
+        // Обрабатываем все готовые события, не теряя пробуждение worker.
+        while let Some(event) = self.project_io.take_java_catalog_completed(&self.io_host) {
+            let effect = self.presentation.complete_java_catalog_event(event);
+            self.apply_effect(context, effect);
+        }
         if let Some(result) = self.project_io.take_external_opened() {
             self.presentation.complete_external_open(result);
         }

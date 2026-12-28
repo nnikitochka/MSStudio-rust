@@ -41,7 +41,8 @@ use crate::domain::projects::{
 use crate::{
     presentation::{
         BuildRequest, DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest,
-        LargeReadRequest, LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation,
+        JavaCatalogEvent, JavaCatalogRequest, LargeReadRequest, LogOperation, LogRequest,
+        LogResult, ProjectCompletion, ProjectOperation,
     },
     workspace::{NbtJob, NbtJobId, NbtOutcome, SaveJob, SaveResult},
 };
@@ -50,6 +51,7 @@ mod batch;
 mod deletion;
 mod documents;
 mod file_copy;
+mod java_catalog;
 mod movement;
 mod naming;
 mod nbt;
@@ -67,6 +69,7 @@ use operations::execute;
 pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
+    java_catalog: java_catalog::CatalogIo,
     server_preflight_pending: Option<(u64, Receiver<Result<ServerPreflight, ProjectError>>)>,
     completion_pending: Option<(
         crate::presentation::CompletionTarget,
@@ -137,6 +140,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            java_catalog: java_catalog::CatalogIo::default(),
             server_preflight_pending: None,
             completion_pending: None,
             large_pending: None,
@@ -203,6 +207,28 @@ impl ProjectIo {
     }
 
     pub fn submit(&mut self, context: &IoHost, operation: ProjectOperation) {
+        let operation = match operation {
+            ProjectOperation::LoadJavaCatalog {
+                task,
+                kind,
+                feature,
+                force,
+                signal,
+            } => {
+                self.java_catalog.submit(
+                    context,
+                    JavaCatalogRequest {
+                        task,
+                        kind,
+                        feature,
+                        force,
+                        signal,
+                    },
+                );
+                return;
+            }
+            operation => operation,
+        };
         // Приоритет явной операции, изменяющей каталог/файлы. Одна
         // отложенная проверка JAR не удерживает общую блокировку до
         // конца большого архива, если пользователь уже выбрал действие.
@@ -258,6 +284,10 @@ impl ProjectIo {
         {
             (context.wake)();
         }
+    }
+
+    pub fn take_java_catalog_completed(&mut self, context: &IoHost) -> Option<JavaCatalogEvent> {
+        self.java_catalog.take_completed(context)
     }
 
     pub fn large_pending(&self) -> bool {
