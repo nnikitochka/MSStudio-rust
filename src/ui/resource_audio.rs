@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::Context;
@@ -215,12 +215,23 @@ fn play(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-    let Ok(mut output) = DeviceSinkBuilder::open_default_sink() else {
+    // Остаёмся на выбранном системой устройстве. Стандартный
+    // open_default_sink() при ошибке перебирает в том числе другие устройства.
+    let stream_failed = Arc::new(AtomicBool::new(false));
+    let callback_failed = Arc::clone(&stream_failed);
+    let Ok(mut output) = DeviceSinkBuilder::from_default_device().and_then(|builder| {
+        builder
+            .with_error_callback(move |_| callback_failed.store(true, Ordering::Release))
+            .open_sink_or_fallback()
+    }) else {
         return Some(Key::ResourcesErrorDevice);
     };
     output.log_on_drop(false);
     if cancel.load(Ordering::Acquire) {
         return None;
+    }
+    if stream_failed.load(Ordering::Acquire) {
+        return Some(Key::ResourcesErrorDevice);
     }
     let player = Player::connect_new(output.mixer());
     let mut previous = volume.load(Ordering::Acquire);
@@ -236,10 +247,18 @@ fn play(
     started();
     // Ограниченное ожидание только пока активна запись; после Stop/EOF
     // уничтожаются очередь, декодер, File и сам системный аудиовыход.
+    // Ограничение количества декодированных кадров само по себе не
+    // гарантирует EOF у зависшего системного устройства. Оно не должно
+    // оставлять активный worker/опрос в состоянии воспроизведения навечно.
+    let deadline = Instant::now() + Duration::from_secs(35);
     while !player.empty() {
         if cancel.load(Ordering::Acquire) {
             player.stop();
-            break;
+            return None;
+        }
+        if stream_failed.load(Ordering::Acquire) || Instant::now() >= deadline {
+            player.stop();
+            return Some(Key::ResourcesErrorDevice);
         }
         let current = volume.load(Ordering::Acquire);
         if current != previous {
@@ -248,7 +267,11 @@ fn play(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    None
+    if !cancel.load(Ordering::Acquire) && stream_failed.load(Ordering::Acquire) {
+        Some(Key::ResourcesErrorDevice)
+    } else {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
