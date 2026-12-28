@@ -12,7 +12,7 @@ enum NativePath {
     Windows { windows_wide: Vec<u16> },
 }
 
-pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
     if let Some(text) = path.to_str() {
         return serializer.serialize_str(text);
     }
@@ -36,7 +36,7 @@ pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::
     Err(serde::ser::Error::custom("unsupported native path"))
 }
 
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
     Ok(match NativePath::deserialize(deserializer)? {
         NativePath::Text(text) => PathBuf::from(text),
         #[cfg(unix)]

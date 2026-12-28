@@ -21,6 +21,7 @@ serde_json.workspace = true
 test-support = ["dep:flate2"]
 
 [dev-dependencies]
+msstudio-projects = { workspace = true, features = ["test-support"] }
 flate2.workspace = true
 zip.workspace = true
 

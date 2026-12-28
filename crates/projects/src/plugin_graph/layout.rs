@@ -1,0 +1,179 @@
+//! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
+
+mod layers;
+mod router;
+mod validation;
+
+use serde::{Deserialize, Serialize};
+
+const MAX_NODES: usize = 768;
+const MAX_EDGES: usize = 4_096;
+const MAX_COORDINATE: i32 = 1_000_000;
+const COMPONENT_GAP: i32 = 24;
+const SHELF_PADDING: i32 = 16;
+/// Отсекаем концы горизонтальных масок, чтобы маска не закрывала собственный поворот.
+pub const BRIDGE_TRIM: i32 = 3;
+/// Половина высоты маски над вертикальной стрелкой в месте пересечения.
+/// При зазоре шесть между горизонталями соседние маски не сливаются.
+pub const BRIDGE_HALF_HEIGHT: i32 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayoutEdge {
+    pub source: usize,
+    pub target: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorldPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl WorldPoint {
+    pub(crate) fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorldRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl WorldRect {
+    pub(crate) fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> i32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub fn bottom(self) -> i32 {
+        self.y.saturating_add(self.height)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Route {
+    /// Индекс ребра во входном массиве; направление всегда от зависимого плагина.
+    pub edge: usize,
+    pub points: Vec<WorldPoint>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BoardLayout {
+    /// Индекс карточки совпадает с индексом узла, даже после упаковки компонент.
+    pub cards: Vec<WorldRect>,
+    /// Маршруты выходят в исходном порядке рёбер.
+    pub routes: Vec<Route>,
+    pub bounds: WorldRect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutError {
+    TooLarge,
+    InvalidInput,
+    Cancelled,
+}
+
+pub fn layout<F: Fn() -> bool>(
+    node_count: usize,
+    edges: &[LayoutEdge],
+    cancelled: F,
+) -> Result<BoardLayout, LayoutError> {
+    validation::check_input(node_count, edges)?;
+    if cancelled() {
+        return Err(LayoutError::Cancelled);
+    }
+    let topology = layers::Topology::new(node_count, edges);
+    let mut result = BoardLayout {
+        cards: vec![WorldRect::default(); node_count],
+        routes: (0..edges.len())
+            .map(|edge| Route {
+                edge,
+                points: Vec::new(),
+            })
+            .collect(),
+        bounds: WorldRect::default(),
+    };
+    let mut component_sizes = Vec::with_capacity(topology.components.len());
+    for component in &topology.components {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        component_sizes.push(router::place(component, &topology, edges, &mut result));
+    }
+    pack(&topology.components, &component_sizes, &mut result);
+    if cancelled() {
+        return Err(LayoutError::Cancelled);
+    }
+    Ok(result)
+}
+
+impl BoardLayout {
+    /// Диск — только подсказка. Порченый кэш не может провести стрелку сквозь карточку
+    /// или подменить соответствие между ребром, портами и маршрутом.
+    pub fn validate(&self, node_count: usize, edges: &[LayoutEdge]) -> bool {
+        validation::validate(self, node_count, edges)
+    }
+}
+
+fn pack(components: &[layers::Component], sizes: &[(i32, i32)], result: &mut BoardLayout) {
+    if components.is_empty() {
+        return;
+    }
+    let mut order: Vec<_> = (0..components.len()).collect();
+    order.sort_unstable_by_key(|&index| {
+        let (width, height) = sizes[index];
+        (std::cmp::Reverse(height), std::cmp::Reverse(width), index)
+    });
+    let total_area: u64 = sizes
+        .iter()
+        .map(|&(width, height)| (width + COMPONENT_GAP) as u64 * (height + COMPONENT_GAP) as u64)
+        .sum();
+    let widest = sizes.iter().map(|size| size.0).max().unwrap_or(0);
+    let shelf_width = ((total_area * 3 / 2).isqrt() as i32).max(widest);
+    let mut x = SHELF_PADDING;
+    let mut y = SHELF_PADDING;
+    let mut shelf_height = 0;
+    let mut right = 0;
+    for index in order {
+        let (width, height) = sizes[index];
+        if x > SHELF_PADDING && x + width > SHELF_PADDING + shelf_width {
+            x = SHELF_PADDING;
+            y += shelf_height + COMPONENT_GAP;
+            shelf_height = 0;
+        }
+        for &node in &components[index].nodes {
+            result.cards[node].x += x;
+            result.cards[node].y += y;
+        }
+        for &edge in &components[index].edges {
+            for point in &mut result.routes[edge].points {
+                point.x += x;
+                point.y += y;
+            }
+        }
+        right = right.max(x + width);
+        x += width + COMPONENT_GAP;
+        shelf_height = shelf_height.max(height);
+    }
+    result.bounds = WorldRect::new(
+        0,
+        0,
+        right + SHELF_PADDING,
+        y + shelf_height + SHELF_PADDING,
+    );
+}
+
+#[cfg(test)]
+mod tests;

@@ -367,7 +367,7 @@ fn compare_version(a: &JavaPackage, b: &JavaPackage) -> std::cmp::Ordering {
         .then_with(|| a.version.cmp(&b.version))
 }
 
-fn groups(
+pub(super) fn groups(
     packages: &[JavaPackage],
     features: &[u32],
     recommended: &[usize],
@@ -474,6 +474,27 @@ struct CatalogFetch<'a> {
 }
 
 impl CatalogFetch<'_> {
+    fn read<T>(
+        &self,
+        key: CacheKey,
+        max: u64,
+        parse: &impl Fn(&[u8]) -> Result<T, Error>,
+        negative: &impl Fn(&T) -> bool,
+    ) -> Result<Option<(T, Freshness)>, Error> {
+        check_cancel(self.cancel)?;
+        let cached = self.cache.read(key, max, self.now).and_then(|entry| {
+            let value = parse(&entry.payload).ok()?;
+            let freshness = if entry.age < if negative(&value) { NEGATIVE } else { FRESH } {
+                Freshness::Cached
+            } else {
+                Freshness::Expired
+            };
+            Some((value, freshness))
+        });
+        check_cancel(self.cancel)?;
+        Ok(cached)
+    }
+
     fn get<T>(
         &self,
         key: CacheKey,
@@ -482,18 +503,13 @@ impl CatalogFetch<'_> {
         negative: impl Fn(&T) -> bool,
         fetch: impl FnOnce() -> Result<Vec<u8>, Error>,
     ) -> Result<(T, Freshness), Error> {
-        check_cancel(self.cancel)?;
-        let cached = self.cache.read(key, max, self.now).and_then(|entry| {
-            let value = parse(&entry.payload).ok()?;
-            Some((value, entry.age))
-        });
-        check_cancel(self.cancel)?;
+        let cached = self.read(key, max, &parse, &negative)?;
         if !self.force
             && cached
                 .as_ref()
-                .is_some_and(|(value, age)| *age < if negative(value) { NEGATIVE } else { FRESH })
+                .is_some_and(|(_, freshness)| *freshness == Freshness::Cached)
         {
-            return Ok((cached.unwrap().0, Freshness::Cached));
+            return Ok(cached.unwrap());
         }
         match fetch() {
             Ok(bytes) => {
@@ -517,11 +533,26 @@ impl CatalogFetch<'_> {
             }
         }
     }
+
+    fn select<T>(
+        &self,
+        key: CacheKey,
+        max: u64,
+        parse: impl Fn(&[u8]) -> Result<T, Error>,
+        negative: impl Fn(&T) -> bool,
+        fetch: Option<impl FnOnce() -> Result<Vec<u8>, Error>>,
+    ) -> Result<Option<(T, Freshness)>, Error> {
+        match fetch {
+            Some(fetch) => self.get(key, max, parse, negative, fetch).map(Some),
+            None => self.read(key, max, &parse, &negative),
+        }
+    }
 }
 
 fn combined(a: Freshness, b: Freshness) -> Freshness {
     match (a, b) {
         (_, Freshness::Stale(error)) | (Freshness::Stale(error), _) => Freshness::Stale(error),
+        (Freshness::Expired, _) | (_, Freshness::Expired) => Freshness::Expired,
         (Freshness::Cached, _) | (_, Freshness::Cached) => Freshness::Cached,
         (Freshness::Live, Freshness::Live) => Freshness::Live,
     }
@@ -541,6 +572,22 @@ fn parse_jre_features(data: &[u8]) -> Result<JreFeatures, Error> {
     Ok(releases)
 }
 
+pub(super) fn read_cached(
+    kind: JavaKind,
+    feature: Option<u32>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<JavaCatalog>, Error> {
+    let platform = Platform::current()?;
+    let cache = Cache::new(platform.jdk_os, platform.jdk_arch);
+    let request = CatalogFetch {
+        cache: &cache,
+        force: false,
+        now: SystemTime::now(),
+        cancel,
+    };
+    assemble(kind, feature, platform, &request, None, install_base())
+}
+
 pub(super) fn load(
     kind: JavaKind,
     feature: Option<u32>,
@@ -558,105 +605,162 @@ pub(super) fn load(
     // Даже TLS/transport object не создаём, если все нужные снимки свежие.
     // Для нескольких запросов JRE сохраняем один общий сетевой deadline.
     let transport = std::cell::OnceCell::new();
-    let transfer = || transport.get_or_init(|| Transfer::new(cancel, CATALOG_TIME));
-    let (packages, mut features, default_feature, default_package, recommended, freshness) =
-        match kind {
-            JavaKind::Jdk => {
-                let ((packages, recommended), freshness) = request.get(
-                    CacheKey::Jdk,
-                    FEED_LIMIT,
-                    |bytes| parse_jdk_feed(bytes, platform),
-                    |(packages, _)| packages.is_empty(),
-                    || transfer().metadata(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false),
-                )?;
-                let latest = packages
-                    .iter()
-                    .filter(|package| !package.preview)
-                    .map(|package| package.feature)
-                    .max();
-                let default = recommended
-                    .iter()
-                    .copied()
-                    .filter(|&index| !packages[index].preview)
-                    .max_by_key(|&index| packages[index].feature)
-                    .or_else(|| {
-                        packages
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, package)| {
-                                Some(package.feature) == latest && !package.preview
-                            })
-                            .min_by_key(|(_, package)| package.archive_size)
-                            .map(|(index, _)| index)
-                    })
-                    .or_else(|| (!packages.is_empty()).then_some(0));
-                let features = packages
-                    .iter()
-                    .map(|package| package.feature)
-                    .collect::<Vec<_>>();
-                let default_feature = default.map(|index| packages[index].feature);
-                (
-                    packages,
-                    features,
-                    default_feature,
-                    default,
-                    recommended,
-                    freshness,
-                )
+    let transfer = |url: &str, hosts: &[&str], max: u64, missing_ok: bool| {
+        transport
+            .get_or_init(|| Transfer::new(cancel, CATALOG_TIME))
+            .metadata(url, hosts, max, missing_ok)
+    };
+    assemble(
+        kind,
+        feature,
+        platform,
+        &request,
+        Some(&transfer),
+        install_base(),
+    )?
+    .ok_or(Error::Catalog)
+}
+
+type FetchBytes<'a> = dyn Fn(&str, &[&str], u64, bool) -> Result<Vec<u8>, Error> + 'a;
+
+/// Доменная сборка одинакова для проверенного кэша и свежих ответов.
+/// None означает исключительно локальное чтение, без сетевого объекта.
+fn assemble(
+    kind: JavaKind,
+    feature: Option<u32>,
+    platform: Platform,
+    request: &CatalogFetch<'_>,
+    provider: Option<&FetchBytes<'_>>,
+    base: Option<PathBuf>,
+) -> Result<Option<JavaCatalog>, Error> {
+    let (
+        packages,
+        mut features,
+        default_feature,
+        default_package,
+        recommended,
+        freshness,
+        packages_complete,
+    ) = match kind {
+        JavaKind::Jdk => {
+            let Some(((packages, recommended), freshness)) = request.select(
+                CacheKey::Jdk,
+                FEED_LIMIT,
+                |bytes| parse_jdk_feed(bytes, platform),
+                |(packages, _)| packages.is_empty(),
+                provider.map(|fetch| move || fetch(JDK_FEED, JETBRAINS_HOSTS, FEED_LIMIT, false)),
+            )?
+            else {
+                return Ok(None);
+            };
+            let latest = packages
+                .iter()
+                .filter(|package| !package.preview)
+                .map(|package| package.feature)
+                .max();
+            let default = recommended
+                .iter()
+                .copied()
+                .filter(|&index| !packages[index].preview)
+                .max_by_key(|&index| packages[index].feature)
+                .or_else(|| {
+                    packages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, package)| Some(package.feature) == latest && !package.preview)
+                        .min_by_key(|(_, package)| package.archive_size)
+                        .map(|(index, _)| index)
+                })
+                .or_else(|| (!packages.is_empty()).then_some(0));
+            let features = packages
+                .iter()
+                .map(|package| package.feature)
+                .collect::<Vec<_>>();
+            let default_feature = default.map(|index| packages[index].feature);
+            (
+                packages,
+                features,
+                default_feature,
+                default,
+                recommended,
+                freshness,
+                true,
+            )
+        }
+        JavaKind::Jre => {
+            if feature.is_some_and(|version| !(1..=99).contains(&version)) {
+                return Err(Error::Catalog);
             }
-            JavaKind::Jre => {
-                let (releases, releases_freshness) = request.get(
-                    CacheKey::JreFeatures,
-                    INFO_LIMIT,
-                    parse_jre_features,
-                    |_| false,
-                    || transfer().metadata(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false),
-                )?;
-                let selected = feature
-                    .filter(|version| releases.available_releases.contains(version))
-                    .or_else(|| {
-                        releases
-                            .available_releases
-                            .contains(&releases.most_recent_lts)
-                            .then_some(releases.most_recent_lts)
-                    })
-                    .or_else(|| releases.available_releases.iter().copied().max());
-                let (packages, packages_freshness) = if let Some(version) = selected {
+            let Some((releases, releases_freshness)) = request.select(
+                CacheKey::JreFeatures,
+                INFO_LIMIT,
+                parse_jre_features,
+                |_| false,
+                provider
+                    .map(|fetch| move || fetch(JRE_FEATURES, ADOPTIUM_HOSTS, INFO_LIMIT, false)),
+            )?
+            else {
+                return Ok(None);
+            };
+            // Если выбранный major исчез после обновления списка, не
+            // подменяем явный выбор LTS и не загружаем другой major.
+            let selected = feature
+                .or_else(|| {
+                    releases
+                        .available_releases
+                        .contains(&releases.most_recent_lts)
+                        .then_some(releases.most_recent_lts)
+                })
+                .or_else(|| releases.available_releases.iter().copied().max());
+            let (packages, freshness, packages_complete) = match selected {
+                Some(version) if releases.available_releases.contains(&version) => {
                     let url = format!(
                         "https://api.adoptium.net/v3/assets/feature_releases/{version}/ga?architecture={}&image_type=jre&jvm_impl=hotspot&os={}&page=0&page_size=20&project=jdk&sort_method=DATE&sort_order=DESC&vendor=eclipse",
                         platform.jre_arch, platform.jre_os
                     );
-                    request.get(
+                    match request.select(
                         CacheKey::Jre(version),
                         FEED_LIMIT,
                         |bytes| parse_jre(bytes, version, platform),
                         Vec::is_empty,
-                        || transfer().metadata(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true),
-                    )?
-                } else {
-                    (Vec::new(), Freshness::Live)
-                };
-                let default = (!packages.is_empty()).then_some(0);
-                (
-                    packages,
-                    releases.available_releases,
-                    selected,
-                    default,
-                    Vec::new(),
-                    combined(releases_freshness, packages_freshness),
-                )
-            }
-        };
-    check_cancel(cancel)?;
+                        provider.map(|fetch| move || fetch(&url, ADOPTIUM_HOSTS, FEED_LIMIT, true)),
+                    )? {
+                        Some((packages, packages_freshness)) => (
+                            packages,
+                            combined(releases_freshness, packages_freshness),
+                            true,
+                        ),
+                        // Версии известны, пакеты ещё нет. Это не
+                        // подтверждённый пустой ответ от поставщика.
+                        None => (Vec::new(), releases_freshness, false),
+                    }
+                }
+                // Официальный список не содержит выбранную версию.
+                // Это полный результат для данного снимка версий.
+                _ => (Vec::new(), releases_freshness, true),
+            };
+            let default = (!packages.is_empty()).then_some(0);
+            (
+                packages,
+                releases.available_releases,
+                selected,
+                default,
+                Vec::new(),
+                freshness,
+                packages_complete,
+            )
+        }
+    };
+    check_cancel(request.cancel)?;
     features.sort_unstable_by(|a, b| b.cmp(a));
     features.dedup();
     let groups = groups(&packages, &features, &recommended);
-    let base = install_base();
     let occupied = occupied(base.as_deref());
-    check_cancel(cancel)?;
-    Ok(JavaCatalog {
+    check_cancel(request.cancel)?;
+    Ok(Some(JavaCatalog {
         kind,
         freshness,
+        packages_complete,
         packages,
         features,
         default_feature,
@@ -664,7 +768,7 @@ pub(super) fn load(
         install_base: base,
         occupied,
         groups,
-    })
+    }))
 }
 
 #[cfg(test)]

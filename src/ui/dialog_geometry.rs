@@ -472,6 +472,7 @@ pub(super) fn dialog_id(kind: DialogWindowKind) -> Id {
         DialogWindowKind::JavaDownload => "server-java-download",
         DialogWindowKind::Projects => "project-manager",
         DialogWindowKind::Materials => "material-catalog",
+        DialogWindowKind::PluginDependencies => "plugin-dependencies",
     })
 }
 

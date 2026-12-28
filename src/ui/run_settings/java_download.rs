@@ -45,7 +45,8 @@ impl Studio {
         );
         geometry.suppress_confirmation(ctx);
         let mut actions = Vec::new();
-        let busy = model.loading || model.installing || model.browsing;
+        let busy = model.installing || model.browsing;
+        let pending = model.loading || model.refreshing;
         let response = modal_action::show(
             Modal::new(id).area(geometry.area(id)).frame(frame),
             ctx,
@@ -55,6 +56,7 @@ impl Studio {
                 model.installing,
                 model.catalog_ready,
                 model.catalog_stale,
+                model.refreshing,
             ))),
             Fields::Preserve,
             |ui, primary| {
@@ -99,7 +101,11 @@ impl Studio {
                             ui.horizontal_wrapped(|ui| {
                                 ui.colored_label(
                                     color(self.palette.warning),
-                                    t.text(Key::JavaDownloadCachedStale),
+                                    t.text(if model.catalog_expired {
+                                        Key::JavaDownloadCachedExpired
+                                    } else {
+                                        Key::JavaDownloadCachedStale
+                                    }),
                                 );
                                 let refresh = t.text(Key::JavaDownloadRefresh);
                                 if primary
@@ -119,17 +125,20 @@ impl Studio {
                         }
                         if let Some(key) = model.notice
                             && key != Key::JavaDownloadCachedStale
+                            && key != Key::JavaDownloadCachedExpired
                         {
                             ui.colored_label(color(self.palette.danger), t.text(key));
                         }
                         ui.add_enabled_ui(!busy, |ui| {
                             self.java_download_fields(ui, model, &mut actions)
                         });
-                        if model.loading || model.browsing {
+                        if pending || model.browsing {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(t.text(if model.cancelled {
                                     Key::JavaDownloadCancelling
+                                } else if model.refreshing {
+                                    Key::JavaDownloadCatalogUpdating
                                 } else if model.loading {
                                     Key::JavaDownloadCatalogLoading
                                 } else {
@@ -158,7 +167,10 @@ impl Studio {
                 });
                 // Обе кнопки занимают фиксированное место независимо от
                 // состояния worker; на тесном экране размещаем их столбцом.
-                let retry = !model.catalog_ready && model.notice.is_some();
+                let retry = !pending
+                    && !model.catalog_ready
+                    && model.notice.is_some()
+                    && !model.catalog_stale;
                 let key = if retry {
                     Key::JavaDownloadRetry
                 } else {
@@ -244,7 +256,7 @@ impl Studio {
             };
             if let Some(kind) = choice(
                 ui,
-                ("download-kind", 72.),
+                ("download-kind", 72., 0),
                 Some(model.kind),
                 name(model.kind).into(),
                 &kinds,
@@ -264,7 +276,7 @@ impl Studio {
             );
             if let Some(feature) = choice(
                 ui,
-                ("download-version", 210.),
+                ("download-version", 210., model.catalog_revision),
                 model.feature,
                 label.into(),
                 features,
@@ -305,16 +317,17 @@ impl Studio {
                 .then_some((group.current.len(), t.text(Key::JavaDownloadOtherVersions)));
             if let Some(index) = choice(
                 ui,
-                ("download-vendor", 315.),
+                ("download-vendor", 315., model.catalog_revision),
                 model.selected,
                 label,
                 &rows,
                 separator,
                 |ui, index| vendor_text(ui, &catalog.packages[index]),
             ) {
-                actions.push(RunSettingsAction::Download(JavaDownloadAction::Package(
+                actions.push(RunSettingsAction::Download(JavaDownloadAction::Package {
                     index,
-                )));
+                    revision: model.catalog_revision,
+                }));
             }
         });
         form_row(ui, label_width, t.text(Key::JavaDownloadLocation), |ui| {
@@ -452,11 +465,17 @@ fn vendor_text(ui: &Ui, package: &JavaPackage) -> WidgetText {
     job.into()
 }
 
+#[derive(Clone, Copy)]
+struct ChoiceCursor {
+    revision: u64,
+    index: usize,
+}
+
 /// Однотипная навигация выпадающих полей как у выбора установленной Java:
 /// стрелки и Home/End перемещают курсор, Enter подтверждает отдельную строку.
 fn choice<T: Copy + PartialEq>(
     ui: &mut Ui,
-    menu: (&str, f32),
+    menu: (&str, f32, u64),
     current: Option<T>,
     label: WidgetText,
     items: &[T],
@@ -472,7 +491,7 @@ fn choice<T: Copy + PartialEq>(
         );
         return None;
     }
-    let (id, height) = menu;
+    let (id, height, revision) = menu;
     let cursor_id = ui.make_persistent_id((id, "cursor"));
     let last = items.len() - 1;
     let owner = ui.layer_id();
@@ -483,7 +502,14 @@ fn choice<T: Copy + PartialEq>(
         .truncate()
         .show_ui(ui, |ui| {
             ui.ctx().set_sublayer(owner, ui.layer_id());
-            let saved = ui.ctx().data(|data| data.get_temp::<usize>(cursor_id));
+            let previous = ui
+                .ctx()
+                .data(|data| data.get_temp::<ChoiceCursor>(cursor_id));
+            // Событие мыши из кадра старого порядка не выбирает новую строку.
+            let invalidated = previous.is_some_and(|cursor| cursor.revision != revision);
+            let saved = previous
+                .filter(|cursor| cursor.revision == revision)
+                .map(|cursor| cursor.index);
             let mut cursor = saved
                 .or_else(|| current.and_then(|value| items.iter().position(|row| *row == value)))
                 .unwrap_or(0)
@@ -505,8 +531,15 @@ fn choice<T: Copy + PartialEq>(
                 let space = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
                 saved.is_some() && (enter || space)
             });
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(cursor_id, cursor));
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    cursor_id,
+                    ChoiceCursor {
+                        revision,
+                        index: cursor,
+                    },
+                )
+            });
             let mut selection = None;
             for (index, &item) in items.iter().enumerate() {
                 if let Some((at, text)) = separator
@@ -524,7 +557,7 @@ fn choice<T: Copy + PartialEq>(
                     response.request_focus();
                     response.scroll_to_me(None);
                 }
-                if response.clicked() {
+                if response.clicked() && !invalidated {
                     selection = Some(item);
                 }
             }
@@ -537,7 +570,8 @@ fn choice<T: Copy + PartialEq>(
             selection
         });
     if response.inner.is_none() {
-        ui.ctx().data_mut(|data| data.remove::<usize>(cursor_id));
+        ui.ctx()
+            .data_mut(|data| data.remove::<ChoiceCursor>(cursor_id));
     }
     let selected = response.inner.flatten();
     if selected.is_some() {

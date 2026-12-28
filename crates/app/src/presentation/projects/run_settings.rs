@@ -13,7 +13,9 @@ use crate::{
 };
 
 mod download;
-pub use download::{JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal};
+pub use download::{
+    JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunSettingsTask {

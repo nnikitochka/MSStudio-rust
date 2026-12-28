@@ -48,21 +48,8 @@ pub(super) fn execute(
                 configured_java,
             }
         }
-        ProjectOperation::LoadJavaCatalog {
-            task,
-            kind,
-            feature,
-            force,
-            signal,
-        } => {
-            let result = crate::domain::java_download::load_java_catalog_with_policy(
-                kind,
-                feature,
-                force,
-                signal.cancel_token(),
-            )
-            .map(Box::new);
-            ProjectCompletion::JavaCatalogLoaded { task, result }
+        ProjectOperation::LoadJavaCatalog { .. } => {
+            unreachable!("catalog has an independent worker")
         }
         ProjectOperation::ChooseJavaInstallLocation { task, title } => {
             ProjectCompletion::JavaInstallLocationPicked {

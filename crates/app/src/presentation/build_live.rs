@@ -93,9 +93,10 @@ impl BuildLive {
 
 impl Presentation {
     fn needs_build_watch(&self) -> bool {
-        [PanelId::Project, PanelId::Plugins, PanelId::Configuration]
-            .into_iter()
-            .any(|panel| self.panel_visible(panel))
+        self.plugin_board_open()
+            || [PanelId::Project, PanelId::Plugins, PanelId::Configuration]
+                .into_iter()
+                .any(|panel| self.panel_visible(panel))
     }
 
     /// Scope подписки учитывает и логическую привязку, и конкретное
@@ -136,7 +137,7 @@ impl Presentation {
     pub fn build_refresh_allowed(&self) -> bool {
         // Не меняем snapshot под файловой транзакцией/диалогом;
         // накопившееся событие обработается после завершения.
-        !self.project_busy() && !self.project_is_modal()
+        !self.project_busy() && !self.project_has_blocking_modal()
     }
 
     /// Явная файловая операция уже завершилась, пока фоновый

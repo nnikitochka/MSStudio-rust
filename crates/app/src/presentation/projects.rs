@@ -52,8 +52,9 @@ pub use movement::{
     TreeMoveSeed,
 };
 pub use run_settings::{
-    ArgumentTable, HeapKind, JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal,
-    RunSettingsAction, RunSettingsModel, RunSettingsTab, RunSettingsTask,
+    ArgumentTable, HeapKind, JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction,
+    JavaDownloadModel, JavaDownloadSignal, RunSettingsAction, RunSettingsModel, RunSettingsTab,
+    RunSettingsTask,
 };
 pub use undo::{UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate};
 
@@ -256,13 +257,6 @@ pub enum ProjectCompletion {
     RunJavaDiscovered {
         task: RunSettingsTask,
         candidates: Vec<crate::domain::projects::JavaCandidate>,
-    },
-    JavaCatalogLoaded {
-        task: RunSettingsTask,
-        result: Result<
-            Box<crate::domain::java_download::JavaCatalog>,
-            crate::domain::java_download::JavaDownloadError,
-        >,
     },
     JavaInstallLocationPicked {
         task: RunSettingsTask,
@@ -492,6 +486,10 @@ impl Projects {
     }
 
     pub(super) fn request(&mut self, operation: ProjectOperation) -> Effect {
+        // Каталог не изменяет файлы проекта и имеет отдельные worker-очереди.
+        if matches!(&operation, ProjectOperation::LoadJavaCatalog { .. }) {
+            return Effect::Project(operation);
+        }
         if self.busy.is_some() {
             return Effect::None;
         }
@@ -501,7 +499,9 @@ impl Projects {
             ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
             ProjectOperation::LoadRunSettings(_) => Key::RunSettingsLoading,
             ProjectOperation::DiscoverRunJava(_) => Key::RunSettingsDiscovering,
-            ProjectOperation::LoadJavaCatalog { .. } => Key::JavaDownloadCatalogLoading,
+            ProjectOperation::LoadJavaCatalog { .. } => {
+                unreachable!("catalog has an independent worker")
+            }
             ProjectOperation::ChooseJavaInstallLocation { .. } => Key::JavaDownloadChoosingLocation,
             ProjectOperation::InstallDownloadedJava { .. } => Key::JavaDownloadInstalling,
             ProjectOperation::AddRunJavaPath { .. } => Key::RunSettingsCheckingJava,
@@ -718,6 +718,10 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
+        self.plugin_board_open() || self.project_has_blocking_modal()
+    }
+
+    pub(super) fn project_has_blocking_modal(&self) -> bool {
         self.settings_open()
             || self.projects.visible
             || self.pending_import.is_some()
@@ -1247,9 +1251,6 @@ impl Presentation {
             ProjectCompletion::RunJavaDiscovered { task, candidates } => {
                 return self.complete_run_java(task, candidates);
             }
-            ProjectCompletion::JavaCatalogLoaded { task, result } => {
-                return self.complete_java_catalog(task, result);
-            }
             ProjectCompletion::JavaInstallLocationPicked { task, result } => {
                 return self.complete_java_location(task, result);
             }
@@ -1259,9 +1260,7 @@ impl Presentation {
             ProjectCompletion::Failed
                 if matches!(
                     busy,
-                    Key::JavaDownloadCatalogLoading
-                        | Key::JavaDownloadChoosingLocation
-                        | Key::JavaDownloadInstalling
+                    Key::JavaDownloadChoosingLocation | Key::JavaDownloadInstalling
                 ) =>
             {
                 return self.java_download_worker_failed();
@@ -1377,7 +1376,6 @@ impl Presentation {
             | ProjectCompletion::RunJavaDiscovered { .. }
             | ProjectCompletion::RunJavaPicked { .. }
             | ProjectCompletion::RunSettingsSaved { .. }
-            | ProjectCompletion::JavaCatalogLoaded { .. }
             | ProjectCompletion::JavaInstallLocationPicked { .. }
             | ProjectCompletion::JavaInstalled { .. } => {
                 unreachable!("run settings completion handled above")

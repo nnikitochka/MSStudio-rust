@@ -62,6 +62,7 @@ fn default_destination_keeps_occupied_installations_without_filesystem_in_ui() {
     let catalog = JavaCatalog {
         kind: JavaKind::Jdk,
         freshness: Freshness::Live,
+        packages_complete: true,
         groups: groups(&packages, &[27], &recommended),
         packages,
         features: vec![27],
@@ -237,4 +238,305 @@ fn negative_jre_cache_is_version_scoped_and_expires_after_one_hour() {
             .1,
         Freshness::Live
     );
+}
+
+fn fixture_jdk() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "jdks": [{
+            "vendor": "Fixture", "jdk_version_major": 21, "jdk_version": "21",
+            "packages": [archive("linux", "x86_64", "21", "fixture-21")]
+        }]
+    }))
+    .unwrap()
+}
+
+fn fixture_features(features: &[u32], lts: u32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "available_releases": features,
+        "most_recent_lts": lts
+    }))
+    .unwrap()
+}
+
+fn fixture_jre(version: u32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([{
+        "release_type": "ga",
+        "version_data": { "major": version, "openjdk_version": format!("{version}.0.1+2") },
+        "binaries": [{
+            "architecture": "x64", "os": "linux", "image_type": "jre",
+            "jvm_impl": "hotspot", "project": "jdk", "heap_size": "normal",
+            "package": {
+                "name": "jre.tar.gz", "link": "https://github.com/adoptium/example/jre.tar.gz",
+                "size": 99, "checksum": "ff".repeat(32)
+            }
+        }]
+    }]))
+    .unwrap()
+}
+
+#[test]
+fn preview_reads_fresh_or_expired_verified_jdk_without_network_and_rejects_old_record() {
+    use super::super::cache::MAX_STALE;
+    use std::time::{Duration, UNIX_EPOCH};
+    let area = tempfile::tempdir().unwrap();
+    let base = area.path().join("data");
+    let cache = Cache::at(Some(base.clone()), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let request = CatalogFetch {
+        cache: &cache,
+        force: false,
+        now,
+        cancel: &cancel,
+    };
+    assert!(
+        assemble(JavaKind::Jdk, None, linux(), &request, None, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !base.exists(),
+        "cached-only miss must not create data directory"
+    );
+
+    let data = fixture_jdk();
+    cache.write(CacheKey::Jdk, &data, FEED_LIMIT, now);
+    let fresh = assemble(JavaKind::Jdk, None, linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.freshness, Freshness::Cached);
+    assert!(fresh.packages_complete);
+    assert_eq!(fresh.packages.len(), 1);
+    assert_eq!(fresh.default_feature, Some(21));
+    let expired = CatalogFetch {
+        now: now + FRESH,
+        ..request
+    };
+    let stale = assemble(JavaKind::Jdk, None, linux(), &expired, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.freshness, Freshness::Expired);
+    assert!(stale.packages_complete);
+    assert_eq!(stale.packages, fresh.packages);
+    let too_old = CatalogFetch {
+        now: now + MAX_STALE + Duration::from_secs(1),
+        ..expired
+    };
+    assert!(
+        assemble(JavaKind::Jdk, None, linux(), &too_old, None, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        cache.read(CacheKey::Jdk, FEED_LIMIT, now).unwrap().age,
+        Duration::ZERO,
+        "preview must not rewrite TTL"
+    );
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        assemble(JavaKind::Jdk, None, linux(), &too_old, None, None),
+        Err(Error::Cancelled)
+    );
+}
+
+#[test]
+fn preview_partial_jre_is_distinct_from_cached_negative_and_expired_negative() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let area = tempfile::tempdir().unwrap();
+    let cache = Cache::at(Some(area.path().join("data")), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let request = CatalogFetch {
+        cache: &cache,
+        force: false,
+        now,
+        cancel: &cancel,
+    };
+    cache.write(
+        CacheKey::JreFeatures,
+        &fixture_features(&[17, 21, 25], 25),
+        INFO_LIMIT,
+        now,
+    );
+    let partial = assemble(JavaKind::Jre, Some(21), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial.freshness, Freshness::Cached);
+    assert_eq!(partial.features, [25, 21, 17]);
+    assert_eq!(partial.default_feature, Some(21));
+    assert!(partial.packages.is_empty());
+    assert!(!partial.packages_complete);
+    assert_eq!(partial.default_package, None);
+
+    // Empty payload comes only from confirmed absent provider response.
+    cache.write(CacheKey::Jre(21), b"", FEED_LIMIT, now);
+    let negative = assemble(JavaKind::Jre, Some(21), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(negative.freshness, Freshness::Cached);
+    assert!(negative.packages_complete);
+    assert!(negative.packages.is_empty());
+    let expired = CatalogFetch {
+        now: now + NEGATIVE,
+        ..request
+    };
+    let expired_negative = assemble(JavaKind::Jre, Some(21), linux(), &expired, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired_negative.freshness, Freshness::Expired);
+    assert!(expired_negative.packages_complete);
+
+    let different = assemble(JavaKind::Jre, Some(17), linux(), &expired, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !different.packages_complete,
+        "negative cache must remain version scoped"
+    );
+    assert_eq!(different.default_feature, Some(17));
+}
+
+#[test]
+fn combined_preview_freshness_prefers_expired_or_error_over_cached_component() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let area = tempfile::tempdir().unwrap();
+    let cache = Cache::at(Some(area.path().join("data")), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let later = now + FRESH;
+    let request = CatalogFetch {
+        cache: &cache,
+        force: false,
+        now: later,
+        cancel: &cancel,
+    };
+    cache.write(
+        CacheKey::JreFeatures,
+        &fixture_features(&[21, 25], 25),
+        INFO_LIMIT,
+        now,
+    );
+    cache.write(CacheKey::Jre(21), &fixture_jre(21), FEED_LIMIT, later);
+    let features_expired = assemble(JavaKind::Jre, Some(21), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(features_expired.freshness, Freshness::Expired);
+    assert!(features_expired.packages_complete);
+    assert_eq!(features_expired.packages.len(), 1);
+
+    cache.write(
+        CacheKey::JreFeatures,
+        &fixture_features(&[21, 25], 25),
+        INFO_LIMIT,
+        later,
+    );
+    cache.write(CacheKey::Jre(21), &fixture_jre(21), FEED_LIMIT, now);
+    let assets_expired = assemble(JavaKind::Jre, Some(21), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(assets_expired.freshness, Freshness::Expired);
+    assert!(assets_expired.packages_complete);
+
+    let provider = |url: &str, _: &[&str], _: u64, _: bool| {
+        assert!(
+            url.contains("/feature_releases/21/"),
+            "fresh info requires no request"
+        );
+        Err(Error::Timeout)
+    };
+    let stale = assemble(
+        JavaKind::Jre,
+        Some(21),
+        linux(),
+        &request,
+        Some(&provider),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stale.freshness, Freshness::Stale(Error::Timeout));
+    assert_eq!(
+        combined(Freshness::Stale(Error::Dns), Freshness::Expired),
+        Freshness::Stale(Error::Dns)
+    );
+    assert_eq!(
+        combined(Freshness::Expired, Freshness::Live),
+        Freshness::Expired
+    );
+}
+
+#[test]
+fn refreshed_feature_catalog_does_not_replace_removed_explicit_major_with_lts() {
+    use std::{
+        cell::Cell,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let area = tempfile::tempdir().unwrap();
+    let cache = Cache::at(Some(area.path().join("data")), "linux", "x86_64");
+    let now = UNIX_EPOCH + Duration::from_secs(5_000_000);
+    let cancel = AtomicBool::new(false);
+    let request = CatalogFetch {
+        cache: &cache,
+        force: true,
+        now,
+        cancel: &cancel,
+    };
+    cache.write(
+        CacheKey::JreFeatures,
+        &fixture_features(&[17, 21], 21),
+        INFO_LIMIT,
+        now,
+    );
+    cache.write(CacheKey::Jre(17), &fixture_jre(17), FEED_LIMIT, now);
+    let preview = assemble(JavaKind::Jre, Some(17), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.default_feature, Some(17));
+    assert_eq!(preview.packages.len(), 1);
+
+    let calls = Cell::new(0);
+    let provider = |url: &str, _: &[&str], _: u64, _: bool| {
+        calls.set(calls.get() + 1);
+        assert_eq!(
+            url, JRE_FEATURES,
+            "no package download for removed major or incorrect LTS"
+        );
+        Ok(fixture_features(&[21, 25], 25))
+    };
+    let refreshed = assemble(
+        JavaKind::Jre,
+        Some(17),
+        linux(),
+        &request,
+        Some(&provider),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(refreshed.default_feature, Some(17));
+    assert_eq!(refreshed.default_package, None);
+    assert_eq!(refreshed.features, [25, 21]);
+    assert!(refreshed.packages_complete);
+    assert!(refreshed.packages.is_empty());
+    assert_eq!(refreshed.freshness, Freshness::Live);
+
+    let preview = assemble(JavaKind::Jre, Some(17), linux(), &request, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.default_feature, Some(17));
+    assert!(preview.packages_complete);
+    assert!(preview.packages.is_empty());
+    assert_eq!(
+        assemble(
+            JavaKind::Jre,
+            Some(100),
+            linux(),
+            &request,
+            Some(&provider),
+            None
+        ),
+        Err(Error::Catalog)
+    );
+    assert_eq!(calls.get(), 1);
 }

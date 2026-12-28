@@ -88,6 +88,14 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 }
             }
         }
+        Icon::DependencyGraph => {
+            // Геометрия пиктограммы иерархии IDEA expui/toolwindows/hierarchy_dark.svg.
+            rect(6.875, 1.875, 13.125, 6.875, 0.6);
+            path(&[(10., 6.875), (10., 9.375), (5.625, 9.375), (5.625, 13.125)]);
+            path(&[(10., 9.375), (14.375, 9.375), (14.375, 13.125)]);
+            rect(1.875, 13.125, 8.125, 18.125, 0.6);
+            rect(11.875, 13.125, 18.125, 18.125, 0.6);
+        }
         Icon::Related => {
             // IDEA expui/nodes/related_dark.svg: два открытых звена и перемычка.
             let curve = |points: [(f32, f32); 4]| {

@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc,
-    atomic::Ordering,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 
@@ -41,7 +41,8 @@ use crate::domain::projects::{
 use crate::{
     presentation::{
         BuildRequest, DisplayLogPage, ExternalOpenError, ExternalOpenOutcome, ExternalOpenRequest,
-        LargeReadRequest, LogOperation, LogRequest, LogResult, ProjectCompletion, ProjectOperation,
+        JavaCatalogEvent, JavaCatalogRequest, LargeReadRequest, LogOperation, LogRequest,
+        LogResult, ProjectCompletion, ProjectOperation,
     },
     workspace::{NbtJob, NbtJobId, NbtOutcome, SaveJob, SaveResult},
 };
@@ -50,10 +51,12 @@ mod batch;
 mod deletion;
 mod documents;
 mod file_copy;
+mod java_catalog;
 mod movement;
 mod naming;
 mod nbt;
 mod operations;
+mod plugin_board;
 mod undo;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -67,7 +70,8 @@ use operations::execute;
 pub struct ProjectIo {
     repository: Result<ProjectRepository, ProjectError>,
     pending: Option<Receiver<ProjectCompletion>>,
-    server_preflight_pending: Option<(u64, Receiver<Result<ServerPreflight, ProjectError>>)>,
+    java_catalog: java_catalog::CatalogIo,
+    server_preflight_pending: Option<ServerPreflightJob>,
     completion_pending: Option<(
         crate::presentation::CompletionTarget,
         Receiver<crate::presentation::CompletionOutcome>,
@@ -80,12 +84,25 @@ pub struct ProjectIo {
     log_watch: DirectorySubscription,
     build_watch: DirectorySubscription,
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
+    plugin_board_pending: Option<plugin_board::Job>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
     saving: Option<(SaveJob, Receiver<SaveResult>)>,
     nbt_pending: Option<(NbtJobId, Receiver<NbtOutcome>)>,
     queued: Option<ProjectOperation>,
+}
+
+struct ServerPreflightJob {
+    id: u64,
+    receiver: Receiver<Result<ServerPreflight, ProjectError>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ServerPreflightJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -137,6 +154,7 @@ impl ProjectIo {
         Self {
             repository,
             pending: None,
+            java_catalog: java_catalog::CatalogIo::default(),
             server_preflight_pending: None,
             completion_pending: None,
             large_pending: None,
@@ -144,6 +162,7 @@ impl ProjectIo {
             log_watch: DirectorySubscription::default(),
             build_watch: DirectorySubscription::default(),
             build_pending: None,
+            plugin_board_pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),
@@ -163,6 +182,7 @@ impl ProjectIo {
         id: u64,
         launch: ServerLaunch,
         approval: LaunchWarning,
+        check_plugins: bool,
     ) -> bool {
         if self.server_preflight_pending.is_some() {
             return false;
@@ -170,11 +190,18 @@ impl ProjectIo {
         let (sender, receiver) = mpsc::channel();
         let wake = context.wake.clone();
         let repository = self.repository.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         if std::thread::Builder::new()
             .name("msstudio-project-preflight".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
-                    repository?.probe_server_launch(&launch, &approval)
+                    repository?.probe_server_launch(
+                        &launch,
+                        &approval,
+                        check_plugins,
+                        &worker_cancel,
+                    )
                 })
                 .unwrap_or(Err(ProjectError::Io(std::io::ErrorKind::Other)));
                 let _ = sender.send(result);
@@ -184,25 +211,57 @@ impl ProjectIo {
         {
             return false;
         }
-        self.server_preflight_pending = Some((id, receiver));
+        self.server_preflight_pending = Some(ServerPreflightJob {
+            id,
+            receiver,
+            cancel,
+        });
         true
+    }
+
+    pub fn cancel_server_preflight(&self) {
+        if let Some(job) = &self.server_preflight_pending {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn take_server_preflight(
         &mut self,
     ) -> Option<(u64, Result<ServerPreflight, ProjectError>)> {
-        let (id, receiver) = self.server_preflight_pending.as_ref()?;
-        let result = match receiver.try_recv() {
+        let job = self.server_preflight_pending.as_ref()?;
+        let result = match job.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Disconnected) => Err(ProjectError::Io(std::io::ErrorKind::Other)),
             Err(TryRecvError::Empty) => return None,
         };
-        let id = *id;
+        let id = job.id;
         self.server_preflight_pending = None;
         Some((id, result))
     }
 
     pub fn submit(&mut self, context: &IoHost, operation: ProjectOperation) {
+        let operation = match operation {
+            ProjectOperation::LoadJavaCatalog {
+                task,
+                kind,
+                feature,
+                force,
+                signal,
+            } => {
+                self.java_catalog.submit(
+                    context,
+                    JavaCatalogRequest {
+                        task,
+                        kind,
+                        feature,
+                        force,
+                        signal,
+                    },
+                );
+                return;
+            }
+            operation => operation,
+        };
         // Приоритет явной операции, изменяющей каталог/файлы. Одна
         // отложенная проверка JAR не удерживает общую блокировку до
         // конца большого архива, если пользователь уже выбрал действие.
@@ -258,6 +317,10 @@ impl ProjectIo {
         {
             (context.wake)();
         }
+    }
+
+    pub fn take_java_catalog_completed(&mut self, context: &IoHost) -> Option<JavaCatalogEvent> {
+        self.java_catalog.take_completed(context)
     }
 
     pub fn large_pending(&self) -> bool {

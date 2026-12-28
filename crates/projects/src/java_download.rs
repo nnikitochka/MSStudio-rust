@@ -50,7 +50,7 @@ pub enum JavaDownloadError {
 }
 
 impl JavaDownloadError {
-    pub(super) fn is_transient(self) -> bool {
+    pub fn is_transient(self) -> bool {
         matches!(
             self,
             Self::Network
@@ -67,6 +67,8 @@ impl JavaDownloadError {
 pub enum JavaCatalogFreshness {
     Live,
     Cached,
+    /// Проверенный, но просроченный снимок до получения свежего результата.
+    Expired,
     Stale(JavaDownloadError),
 }
 
@@ -127,6 +129,9 @@ pub struct JavaVersionGroup {
 pub struct JavaCatalog {
     pub kind: JavaKind,
     pub freshness: JavaCatalogFreshness,
+    /// true также для подтверждённого пустого списка. false означает,
+    /// что пока доступны только версии JRE, а не их пакеты.
+    pub packages_complete: bool,
     pub packages: Vec<JavaPackage>,
     pub features: Vec<u32>,
     pub default_feature: Option<u32>,
@@ -139,6 +144,35 @@ pub struct JavaCatalog {
 impl JavaCatalog {
     pub fn group(&self, feature: u32) -> Option<&JavaVersionGroup> {
         self.groups.iter().find(|group| group.feature == feature)
+    }
+
+    /// Синтетический снимок для тестов моделей других crates без доступа к сети.
+    #[cfg(feature = "test-support")]
+    pub fn test_snapshot(
+        kind: JavaKind,
+        freshness: JavaCatalogFreshness,
+        packages_complete: bool,
+        packages: Vec<JavaPackage>,
+        features: Vec<u32>,
+        default_feature: Option<u32>,
+        install_base: Option<PathBuf>,
+    ) -> Self {
+        let default_package = packages
+            .iter()
+            .position(|package| Some(package.feature) == default_feature);
+        let recommended: Vec<_> = default_package.into_iter().collect();
+        Self {
+            kind,
+            freshness,
+            packages_complete,
+            groups: catalog::groups(&packages, &features, &recommended),
+            packages,
+            features,
+            default_feature,
+            default_package,
+            install_base,
+            occupied: Vec::new(),
+        }
     }
 
     /// Суффикс как у IDEA, по одному снимку имён с рабочего потока, без I/O в интерфейсе.
@@ -173,6 +207,18 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), JavaDownloadError> {
     } else {
         Ok(())
     }
+}
+
+/// Немедленный проверенный локальный снимок: без сети и записи кэша.
+/// Возвращает None при отсутствии пригодных байтов. Для JRE доступен
+/// частичный список версий с packages_complete=false, если пакеты
+/// выбранной версии ещё не кэшированы.
+pub fn read_cached_java_catalog(
+    kind: JavaKind,
+    feature: Option<u32>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<JavaCatalog>, JavaDownloadError> {
+    catalog::read_cached(kind, feature, cancel)
 }
 
 /// Одно сетевое обращение к каталогу JDK либо ленивый каталог JRE выбранной версии.
