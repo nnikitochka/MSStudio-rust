@@ -3,7 +3,8 @@
 use crate::domain::projects::{BuildArtifacts, ServerRoot, ServerRootId, WatchScope};
 use crate::localization::Key;
 use msstudio_projects::plugin_graph::{
-    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, layout::LayoutError,
+    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, GraphSignature,
+    layout::LayoutError,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -208,6 +209,7 @@ pub(super) struct PluginBoard {
     active: bool,
     return_to_log: Option<u64>,
     cached: Option<Cached>,
+    signature: Option<GraphSignature>,
     deadline: Option<Instant>,
     confirmed: Option<Arc<BuildArtifacts>>,
     pending: Option<Pending>,
@@ -240,6 +242,10 @@ impl PluginBoard {
         }
         self.deadline = None;
         self.open = Some(scope);
+        self.signature = self
+            .cached
+            .as_ref()
+            .map(|cache| cache.ready.board.signature);
         self.active = false;
         self.return_to_log = None;
         self.failed = None;
@@ -249,13 +255,15 @@ impl PluginBoard {
         self.focused = None;
     }
 
-    fn blur(&mut self) -> bool {
+    fn blur(&mut self, now: Instant) -> bool {
         if !std::mem::replace(&mut self.active, false) {
             return false;
         }
         self.cancel();
         self.confirmed = None;
         self.failed = None;
+        // Вкладка под другим редактором так же не требует резидентной карты.
+        self.deadline = self.cached.as_ref().map(|_| now + MEMORY_TTL);
         true
     }
 
@@ -263,18 +271,22 @@ impl PluginBoard {
         if self.open.take().is_none() {
             return false;
         }
-        self.blur();
+        self.blur(now);
         self.return_to_log = None;
         self.selected = None;
         self.selected_edge = None;
         self.focused = None;
-        self.deadline = self.cached.as_ref().map(|_| now + MEMORY_TTL);
+        self.deadline = self
+            .cached
+            .as_ref()
+            .map(|_| self.deadline.unwrap_or(now + MEMORY_TTL));
         true
     }
 
     fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             self.cached = None;
+            self.focused = None;
             self.deadline = None;
         }
     }
@@ -356,15 +368,12 @@ impl PluginBoard {
         self.pending = None;
         match result.outcome {
             BoardOutcome::Full(Ok(ready)) => {
-                if !self
-                    .cached
-                    .as_ref()
-                    .is_some_and(|cache| cache.ready.board.signature == ready.board.signature)
-                {
+                if self.signature != Some(ready.board.signature) {
                     self.selected = None;
                     self.selected_edge = None;
                     self.focused = None;
                 }
+                self.signature = Some(ready.board.signature);
                 self.cached = Some(Cached {
                     scope: result.request.scope,
                     source: Arc::downgrade(&result.request.source),
@@ -450,7 +459,7 @@ impl Presentation {
     }
 
     pub(super) fn blur_plugin_board(&mut self) -> bool {
-        self.plugin_board.blur()
+        self.plugin_board.blur(Instant::now())
     }
 
     pub(super) fn close_plugin_board(&mut self) -> bool {
@@ -474,6 +483,8 @@ impl Presentation {
             return false;
         }
         let changed = !self.plugin_board.active;
+        self.plugin_board.expire(Instant::now());
+        self.plugin_board.deadline = None;
         if changed {
             self.plugin_board.return_to_log = self.logs.active_viewer_id();
         }
@@ -793,6 +804,51 @@ mod tests {
         assert!(!state.plugin_board_open());
         assert!(state.workspace.open_files().contains(&file));
         assert_eq!(state.workspace.active_file(), Some(file));
+    }
+
+    #[test]
+    fn inactive_tab_releases_board_at_deadline_and_cancels_deadline_on_return() {
+        let fixture = EditingFixture::config();
+        let mut state = fixture.state;
+        let root = state.workspace.active_root().unwrap();
+        let file = state.workspace.active_file().unwrap();
+        let now = Instant::now();
+        state.dispatch(Action::OpenPluginDependencies(root));
+        state.sync_plugin_board(now);
+        let request = state.take_plugin_board_request().unwrap();
+        let board = ReadyBoard::new(
+            fixture
+                .repo
+                .plugin_graph_board(&request.scope.watch, &request.source, &request.cancel)
+                .unwrap(),
+        );
+        let signature = board.board.signature;
+        let weak = Arc::downgrade(&board.board);
+        state.complete_plugin_board(PluginBoardCompleted {
+            request,
+            outcome: BoardOutcome::Full(Ok(board)),
+        });
+        state.dispatch(Action::OpenFile(file));
+        let expires = state.plugin_board.deadline.unwrap();
+        state.sync_plugin_board(expires - Duration::from_secs(1));
+        assert!(weak.upgrade().is_some());
+        assert!(state.take_plugin_board_request().is_none());
+        assert!(state.plugin_board_open() && !state.plugin_board_active());
+        state.dispatch(Action::PluginBoard(root, PluginBoardAction::Activate));
+        state.sync_plugin_board(now);
+        assert!(state.plugin_board.ready());
+        assert!(state.plugin_board.deadline.is_none());
+        state.dispatch(Action::OpenFile(file));
+        let expires = state.plugin_board.deadline.unwrap();
+        state.sync_plugin_board(expires);
+        assert!(weak.upgrade().is_none());
+        assert!(state.plugin_board_open() && !state.plugin_board_active());
+        assert!(state.plugin_board.focused.is_none());
+        assert_eq!(state.plugin_board.signature, Some(signature));
+        assert!(state.take_plugin_board_request().is_none());
+        state.dispatch(Action::PluginBoard(root, PluginBoardAction::Activate));
+        state.sync_plugin_board(now);
+        assert!(state.take_plugin_board_request().is_some());
     }
 
     #[test]
